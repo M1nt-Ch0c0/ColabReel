@@ -23,6 +23,32 @@ JOBS = {"Build web and verify sources", "Actions and OpenAPI compatibility", "Pr
         "Test core", "Test browser", "PR CI"}
 ERRORS = ("ElementClickInterceptedException", "StaleElementReferenceException", "TimeoutException",
           "ReadTimeout", "ConnectionError", "AssertionError", "FileNotFoundError", "KeyError", "ImportError")
+CHECKS = {
+    "click_target": "查看 evidence-browser 的截图，在同一视口检查按钮中心的命中元素，核对遮挡、滚动及底栏位置。",
+    "browser_state": "对照失败截图与控制台日志，确认等待的元素、页面状态和视频解码能力。",
+    "stream_timing": "检查本地 HTTP 用例的连接与读取耗时，以及 heartbeat、session 和终止事件的先后顺序。",
+    "api_contract": "对同一组输入复核 FastAPI 和 Vite mock 的状态码、错误码及响应结构。",
+    "image_volume": "用候选镜像重复写入、重建容器、读取数据卷三步，核对 build_id 和运行用户。",
+    "runner_tools": "核对失败 job 的 Python、Node、pnpm、Chrome/Driver 与构建产物版本。",
+    "compare_revision": "在修复前后分别执行同一组测试，比较 JUnit 断言及失败附件。",
+}
+
+
+def options(signals):
+    jobs = set(signals["jobs"])
+    candidates = ["compare_revision", "runner_tools"]
+    if "Test browser" in jobs:
+        candidates.extend(["click_target", "browser_state"])
+    if jobs & {"Test core", "Build web and verify sources", "Actions and OpenAPI compatibility"}:
+        candidates.extend(["api_contract", "stream_timing"])
+    if "Production image and persistent volume" in jobs:
+        candidates.append("image_volume")
+    return {key: CHECKS[key] for key in candidates}
+
+
+def repro_commands(signals):
+    return [f"python .github/scripts/run_tests.py {suite}" for suite in ("core", "browser")
+            if "Test " + suite in signals["jobs"]]
 
 
 def trusted_cases():
@@ -85,8 +111,26 @@ def collect(run_id):
 
 
 def diagnostic_prompt(signals):
-    return ("为 ColabReel 的维护者提出最多两条具体的复核建议。只依据已观察到的测试名和异常类别，"
-            "区分事实和假设，给出一个可以在修复前后重跑的验证步骤。用简短中文纯文本。\n" + json.dumps(signals))
+    return ("按相关性为以下 ColabReel 失败证据选择最多两项调查，最值得先做的排第一。"
+            '只返回 JSON {"checks":["调查标识"]}。\n' + json.dumps({"evidence": signals, "choices": options(signals)},
+                                                                    ensure_ascii=False))
+
+
+def selection_schema(signals):
+    checks = {"type": "array", "minItems": 1, "maxItems": 2,
+              "items": {"type": "string", "enum": list(options(signals))}}
+    return {"type": "object", "properties": {"checks": checks},
+            "required": ["checks"], "additionalProperties": False}
+
+
+def render_selection(answer, signals):
+    selection = json.loads(answer)
+    keys = selection.get("checks") if isinstance(selection, dict) else None
+    choices = options(signals)
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 2 or not all(isinstance(k, str) and k in choices for k in keys):
+        raise ValueError("Model did not select known diagnostic checks")
+    rows = [choices[k] for k in dict.fromkeys(keys)]
+    return "\n".join(f"{i}. {row}" for i, row in enumerate(rows, 1))
 
 
 def advise(signals):
@@ -95,7 +139,8 @@ def advise(signals):
     if not key or not model:
         raise ValueError("Configure GEMINI_API_KEY and GEMINI_MODEL for AI suggestions")
     payload = {"contents": [{"parts": [{"text": diagnostic_prompt(signals)}]}],
-               "generationConfig": {"maxOutputTokens": 1200}}
+               "generationConfig": {"maxOutputTokens": 1200, "responseMimeType": "application/json",
+                                    "responseJsonSchema": selection_schema(signals)}}
     req = Request("https://generativelanguage.googleapis.com/v1beta/models/" + quote(model, safe="") + ":generateContent",
                   data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key})
     with urlopen(req, timeout=45) as response:
@@ -104,7 +149,7 @@ def advise(signals):
     answer = "\n".join(p["text"] for p in parts if p.get("text") and not p.get("thought")).strip()
     if not answer:
         raise ValueError("The model returned no suggestion")
-    return answer[:5000]
+    return render_selection(answer, signals)
 
 
 def local_advice(signals):
@@ -131,15 +176,17 @@ def local_advice(signals):
                 time.sleep(0.5)
             else:
                 raise TimeoutError("CPU model failed to become ready")
+            output_schema = {"name": "diagnosis", "strict": True, "schema": selection_schema(signals)}
             payload = {"messages": [{"role": "user", "content": diagnostic_prompt(signals)}],
-                       "temperature": 0.2, "max_tokens": 320, "seed": 42}
+                       "temperature": 0, "max_tokens": 96, "seed": 42,
+                       "response_format": {"type": "json_schema", "json_schema": output_schema}}
             request = Request(base + "/v1/chat/completions", data=json.dumps(payload).encode(),
                               headers={"Content-Type": "application/json"})
             with local_http.open(request, timeout=100) as response:
                 answer = json.load(response)["choices"][0]["message"]["content"].strip()
             if not answer:
                 raise ValueError("The CPU model returned no suggestion")
-            return answer[:5000]
+            return render_selection(answer, signals)
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -180,6 +227,8 @@ def main():
             print("\n可读的 JUnit 报告 " + (", ".join(signals["reports"]) or "0"), file=summary)
             for name, category in signals["tests"]:
                 print(f"\n- {name} · {category}", file=summary)
+            for command in repro_commands(signals):
+                print(f"\n`{command}`", file=summary)
             return 0
         elif args.command == "advise":
             try:

@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 
 from defusedxml.common import DTDForbidden
 
-from ci_triage import failure_signals, main
+from ci_triage import CHECKS, failure_signals, main, render_selection, repro_commands
 
 
 class TriageTests(unittest.TestCase):
@@ -27,6 +27,14 @@ class TriageTests(unittest.TestCase):
     def test_dtd_is_rejected(self):
         with self.assertRaises(DTDForbidden):
             failure_signals(b'<!DOCTYPE suite><suite/>', set())
+
+    def test_model_can_only_rank_applicable_investigations(self):
+        evidence = {"jobs": ["Test browser"]}
+        self.assertEqual(render_selection('{"checks":["click_target"]}', evidence), "1. " + CHECKS["click_target"])
+        for choice in ("image_volume", "invented command"):
+            with self.assertRaises(ValueError):
+                render_selection('{"checks":["' + choice + '"]}', evidence)
+        self.assertEqual(repro_commands(evidence), ["python .github/scripts/run_tests.py browser"])
 
     def test_http_failure_enables_only_an_explicit_cpu_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
