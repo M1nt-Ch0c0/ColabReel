@@ -393,7 +393,9 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
 | GET | `/agent/conversations/{key}` | 读取对话、提案状态及关联操作。 |
-| GET / POST | `/agent/plugins` / `/agent/plugins/{package}` | 读取内置能力与插件。写入 `action=install\|enable\|disable\|remove`。 |
+| GET | `/agent/dsh` | 读取伴随 `dsh-web` 服务状态、入口链接、可用模型与内置/已装扩展摘要。可选 `wait=1`。 |
+| POST | `/agent/dsh/model` | 设置伴随 `dsh-web` 的默认模型（`provider`、`model`、`reasoning_effort`）。 |
+| GET | `/agent/plugins` | 读取 `colabreel` 模式、内置能力（含技能与提示词规则）及来自 `dsh-web` 的全局插件清单；安装与管理在 `dsh-web` 完成。 |
 | GET | `/runs/{run_id}/shots` | 按可选的 `step_id` 读取分镜、字段版本及关联作品。 |
 | POST | `/runs/{run_id}/steps/{step_id}/shots/rewrite` | 用 `instruction`、可选 `shot_ids`、`field`、`reference_round_ids` 创建候选。空镜头列表选择该步全部镜头，最多 8 镜。 |
 | POST | `/agent/proposals/{proposal_id}/apply` | 分镜采用。默认 `atomicity=all`，`per_shot` 返回已写入项与冲突项。结果含 `undo_id`、`step_output` 和 `run_updated`。 |

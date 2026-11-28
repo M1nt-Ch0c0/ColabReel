@@ -30,6 +30,7 @@ from ..llm import Providers, chat
 from ..logs import LogBuffer
 from ..proxy import ProxyProfiles
 from ..purge import Purge
+from ..workflows.prompt_rules import build_rewrite_prompt, load_h3_guide
 from .catalog import (
     COMFY_PRESETS_MAX, DEFAULTS, GPUS, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX,
     VIDEO_WORKFLOWS,
@@ -131,6 +132,7 @@ class Studio:
         self._comfy_presets: list[dict] = []
         self._studio_presets: list[dict] = []
         self.purge = Purge(root)
+        self.dsh = None
         self.proxies = ProxyProfiles(root, secret, self.queue_state_path, on_change=self._proxy_changed, log=log)
 
     def _proxy_changed(self) -> None:
@@ -928,23 +930,7 @@ class Studio:
 
     @staticmethod
     def _load_h3_guide(kind: str) -> str:
-        fname = "ref-en.txt" if kind == "ref" else "base-en.txt"
-        path = Path(__file__).with_name("h3") / "references" / fname
-        try:
-            if path.exists():
-                return path.read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
-        if kind == "ref":
-            return (
-                "Write all six MiniMax-H3 full-reference sections in English in this exact order: "
-                "subject_definitions, summary, retention_analysis, detailed_description, "
-                "overall_soundscape, non_diegetic_music. Keep <Picture N> / <Subject N> labels consistent."
-            )
-        return (
-            "Write MiniMax-H3 video prompts in English with three core sections in this exact order: "
-            "integrated_multimodal_description: [Shot 1] ..., overall_soundscape: ..., non_diegetic_music: ..."
-        )
+        return load_h3_guide(kind)
 
     @staticmethod
     def _encode_vision_image(raw: bytes, max_side: int = 1024) -> str:
@@ -1025,9 +1011,28 @@ class Studio:
                     images.append((f"图{idx}", blob))
         return images
 
+    def _dsh_routable_model(self) -> tuple[str, str] | None:
+        if self.dsh is None:
+            return None
+        st = self.dsh.status(wait=False)
+        dm = st.get("default_model") or {}
+        if st.get("routable") and dm.get("provider") and dm.get("model"):
+            return str(dm["provider"]), str(dm["model"])
+        return None
+
     def call_llm(self, messages: list[dict], *, temperature: float = 0.4,
                  max_tokens: int = 8192, timeout: int = 180) -> tuple[str, str]:
-        provider, model = self.llm.resolve()
+        dsh_sel = self._dsh_routable_model()
+        if dsh_sel and not dsh_sel[0].startswith("studio-"):
+            res = self.dsh.complete_llm(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+            return res["text"], res["model"]
+        try:
+            provider, model = self.llm.resolve()
+        except ValueError:
+            if self.dsh is not None:
+                res = self.dsh.complete_llm(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+                return res["text"], res["model"]
+            raise
         return chat(provider, model, messages, temperature=temperature,
                     max_tokens=max_tokens, timeout=timeout), model
 
@@ -1050,12 +1055,32 @@ class Studio:
     ) -> dict[str, Any]:
         if _minor_sexual_request(text):
             raise RuntimeError("不能改写涉及未成年人的性内容")
-        provider, model = self.llm.resolve(provider_id, model)
-        wf = workflow if workflow in {"t2va", "fl2va", "ref2va"} else "t2va"
-        frames = int(clamp(num_frames or DEFAULTS["video"]["num_frames"], LIMITS["frames_min"], LIMITS["frames_max"]))
-        frames += (5 - frames) % 17
-        duration_s = round(frames / 24.0, 2)
+        use_dsh = False
+        provider = None
+        if provider_id is None and model is None:
+            dsh_sel = self._dsh_routable_model()
+            if dsh_sel and not dsh_sel[0].startswith("studio-"):
+                use_dsh = True
+                model = dsh_sel[1]
+        if not use_dsh:
+            try:
+                provider, model = self.llm.resolve(provider_id, model)
+            except ValueError:
+                if provider_id is None and model is None and self.dsh is not None:
+                    res_sel = self._dsh_routable_model()
+                    if not res_sel:
+                        try:
+                            self.dsh.ensure_started(timeout=15.0)
+                            res_sel = self._dsh_routable_model()
+                        except Exception:
+                            res_sel = None
+                    if res_sel:
+                        use_dsh = True
+                        model = res_sel[1]
+                if not use_dsh:
+                    raise
 
+        wf = workflow if workflow in {"t2va", "fl2va", "ref2va"} else "t2va"
         if override_images is not None:
             attached = list(override_images[: LIMITS["refs_max"]])
         elif mode == "video" and wf == "ref2va" and video_task in ("edit", "continue") and not ref_count:
@@ -1064,138 +1089,59 @@ class Studio:
             attached = self._collect_prompt_images(mode, wf, editing, chain, has_last_image, has_image)
         eff_refs = len(attached) if attached else max(0, int(ref_count or 0))
 
-        if mode == "video":
-            if wf == "ref2va":
-                guide = self._load_h3_guide("ref")
-                system_prompt = (
-                    "You are the MiniMax-H3 Full-Reference (Ref2VA) video prompt rewriting specialist. "
-                    "Strictly follow the official MiniMax-H3 Full-Reference Prompt Writing Guide below.\n\n"
-                    f"{guide}\n\n"
-                    "STRICT OUTPUT RULES:\n"
-                    "- Output ONLY the final six-section prompt in English in the exact required order:\n"
-                    "  subject_definitions:\n  summary:\n  retention_analysis:\n  detailed_description:\n  overall_soundscape:\n  non_diegetic_music:\n"
-                    "- Preserve the original language only inside <d>[Language] ...</d> dialogue/lyrics and quoted on-screen text.\n"
-                    "- Inspect every attached <Picture N> carefully and ground subject_definitions and retention_analysis in real visual details from the images.\n"
-                    "- Do NOT output explanations, markdown code fences, commentary, or negative prompts."
-                )
-                pic_note = (
-                    f"Attached reference images: {', '.join(f'<Picture {i}>' for i in range(1, len(attached) + 1))}."
-                    if attached
-                    else f"Number of reference images: {eff_refs}."
-                )
-                if video_task:
-                    label, role = VIDEO_TASKS[video_task]
-                    pic_note += (
-                        f"\nThe generator receives <Video 1>. Task: [{label}]. {role} "
-                        "The clip itself is not attached to this rewrite. Use the user's description of it. "
-                        "Only label pictures that are provided."
-                    )
-                user_text = (
-                    f"Task: MiniMax-H3 Ref2VA (Full-Reference Video + Audio)\n"
-                    f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
-                    f"{pic_note}\n"
-                    f"User request:\n{text}"
-                )
-                fmt_label = f"H3 六段式 (Ref2VA · 看 {len(attached)} 张图)" if attached else "H3 六段式 (Ref2VA)"
-            else:
-                guide = self._load_h3_guide("base")
-                if wf == "fl2va" and len(attached) >= 2:
-                    subtask = "FL2VA"
-                    align_hint = (
-                        f"Use the exact FL2VA first line:\n"
-                        f"How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the {duration_s:.2f}-second mark of the target video.\n"
-                        f"(Replace N with the actual final shot index, usually 1 for smooth interpolation.)"
-                    )
-                    fmt_label = "H3 三段式 (FL2VA · 看首尾帧)"
-                elif wf == "fl2va" and has_last_image and len(attached) == 1:
-                    subtask = "L2VA"
-                    align_hint = (
-                        "Use the exact last-frame alignment line, replacing N with the final shot index:\n"
-                        f"How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the {duration_s:.2f}-second mark of the target video."
-                    )
-                    fmt_label = "H3 三段式 (L2VA · 看尾帧)"
-                elif wf == "fl2va" and (len(attached) == 1 or eff_refs >= 1):
-                    subtask = "I2VA"
-                    align_hint = (
-                        "Use the exact I2VA first line:\n"
-                        "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
-                    )
-                    fmt_label = "H3 三段式 (I2VA · 看首帧)" if attached else "H3 三段式 (I2VA)"
-                else:
-                    subtask = "T2VA"
-                    align_hint = "No image-alignment header line. Start directly with integrated_multimodal_description: [Shot 1] ..."
-                    fmt_label = "H3 三段式 (T2VA)"
+        system_prompt, user_text, fmt_label = build_rewrite_prompt(
+            text,
+            mode=mode,
+            editing=editing,
+            workflow=wf,
+            num_frames=num_frames,
+            attached=attached,
+            eff_refs=eff_refs,
+            has_last_image=has_last_image,
+            video_task=video_task,
+            enhanced_rewrite=False,
+        )
 
-                system_prompt = (
-                    "You are the MiniMax-H3 video prompt rewriting specialist. "
-                    "Strictly follow the official MiniMax-H3 Base Video Prompt Writing Guide below.\n\n"
-                    f"{guide}\n\n"
-                    "STRICT OUTPUT RULES:\n"
-                    f"- Active mode: {subtask}. {align_hint}\n"
-                    "- After any required alignment line + blank line, output the exact three sections in order:\n"
-                    "  integrated_multimodal_description: [Shot 1] ...\n"
-                    "  overall_soundscape: ...\n"
-                    "  non_diegetic_music: ...\n"
-                    "- Write in English (preserve original language only inside <d>[Language] ...</d> dialogue/lyrics and quoted on-screen text).\n"
-                    "- When keyframe image(s) are attached, ground the visual style, appearance, clothing, lighting, and spatial layout accurately in those images.\n"
-                    "- Do NOT output explanations, markdown code fences, extra headings, or negative prompts."
+        # Keep legacy enhanced_rewrite / harden precedence for configured Studio providers;
+        # when using dsh-web directly, apply purge hardening when enabled.
+        if provider is not None:
+            if provider.enhanced_rewrite and provider.legacy and self.purge.harden_enabled():
+                system_prompt = self._harden_system(system_prompt)
+                fmt_label = f"{fmt_label} · 破甲"
+            elif provider.enhanced_rewrite:
+                system_prompt += (
+                    "\n\nPreserve the user's stated visual constraints. Make framing, lighting and materials concrete "
+                    "where the source supports them. Keep the requested section order and output only the final prompt."
                 )
-                user_text = (
-                    f"Task: MiniMax-H3 {subtask}\n"
-                    f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
-                    f"User request:\n{text}"
-                )
-        else:
-            system_prompt = (
-                "你是专业图像生成与多图编辑提示词专家（适配 Qwen-Image-2.1 / FLUX.2 / ComfyUI）。"
-                "用户会给出自然语言想法，并可能附上 1–6 张参考图（按 图1、图2… 标注）。"
-                "请你只输出一段可直接用于出图的高质量正面提示词，不要解释、不要标题、不要引号、不要代码块、不要负面提示词。"
-                "写清主体细节、服饰姿态、构图景别、光线质感、镜头景深与环境氛围。"
-                "如果附带了参考图，必须仔细观察每张参考图的真实外观细节，明确说明保留哪些人物/场景/材质特征，以及只修改或融合哪些指定部分；多张参考图时用「图1」「图2」清楚区分各自贡献的元素。"
-            )
-            if attached:
-                labels = "、".join(lbl for lbl, _ in attached)
-                user_text = f"（已附带 {len(attached)} 张参考图：{labels}，请仔细看图后改写为完整出图提示词）\n用户需求：{text}"
-                fmt_label = f"多模态改图 ({len(attached)} 张图)"
-            elif editing:
-                if eff_refs > 1:
-                    user_text = f"（这是结合 {eff_refs} 张参考图的融合/编辑指令，可用图1、图2等明确各参考元素）\n{text}"
-                else:
-                    user_text = f"（这是对一张已有参考图的修改指令）\n{text}"
-                fmt_label = "参考图编辑提示词"
-            else:
-                user_text = text
-                fmt_label = "文生图提示词"
-
-        if attached:
-            user_content: Any = [{"type": "text", "text": user_text}]
-            for lbl, blob in attached:
-                user_content.append({"type": "text", "text": f"{lbl}:"})
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": self._encode_vision_image(blob)},
-                })
-        else:
-            user_content = user_text
-
-        # The wording comes from purge/prompts.py; `harden` decides whether the
-        # legacy rewrite template still gets it. Non-legacy rows keep the
-        # lighter "增强改写" suffix they have always had.
-        if provider.enhanced_rewrite and provider.legacy and self.purge.harden_enabled():
+                fmt_label = f"{fmt_label} · 增强改写"
+        elif self.purge.harden_enabled():
             system_prompt = self._harden_system(system_prompt)
             fmt_label = f"{fmt_label} · 破甲"
-        elif provider.enhanced_rewrite:
-            system_prompt += (
-                "\n\nPreserve the user's stated visual constraints. Make framing, lighting and materials concrete "
-                "where the source supports them. Keep the requested section order and output only the final prompt."
+
+        if use_dsh:
+            raw, ladder = self.purge.run(
+                lambda payload, request: self.dsh.complete_llm(payload, images=attached, **request)["text"],
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
+                {"temperature": 0.4, "max_tokens": 8192, "timeout": 180},
+                label=fmt_label,
             )
-            fmt_label = f"{fmt_label} · 增强改写"
-        raw, ladder = self.purge.run(
-            lambda payload, request: chat(provider, model, payload, **request),
-            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
-            {"temperature": 0.4, "max_tokens": 8192, "timeout": 180},
-            label=fmt_label,
-        )
+        else:
+            if attached:
+                user_content: Any = [{"type": "text", "text": user_text}]
+                for lbl, blob in attached:
+                    user_content.append({"type": "text", "text": f"{lbl}:"})
+                    user_content.append({
+                        "type": "image_url",
+                        "image_url": {"url": self._encode_vision_image(blob)},
+                    })
+            else:
+                user_content = user_text
+            raw, ladder = self.purge.run(
+                lambda payload, request: chat(provider, model, payload, **request),
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
+                {"temperature": 0.4, "max_tokens": 8192, "timeout": 180},
+                label=fmt_label,
+            )
         content = self._clean_prompt_output(raw)
         if content.startswith("REFUSED_MINOR"):
             raise RuntimeError("不能改写涉及未成年人的性内容")

@@ -4,11 +4,11 @@ import { makeArt } from './art'
 import type {
   ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, Job, Lora, ProxyState, ProxyTest, References, RewriteBody,
   Round, RoundsStats, Status, StepCatalogItem, StudioPreset, WfDef, WfRun, WfStep, WorkflowActive,
-  LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentPluginAction,
+  LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode,
   AgentTelemetry, Proposal, ProposalAction, RewriteInput, Shot, ShotConflict, ShotEdit, ShotField, ShotWriteResult,
   ComposerPatch, ComposerPrompt, EditMask, MaskRecord, Operation, OperationItem,
 } from '../api/types'
-import { AGENT_COPY as C, PLUGIN_COPY, STATIC_TOOLS, approxDuration, errorCopy, toolLabel, shotList } from '../features/workflow/agentCopy'
+import { AGENT_COPY as C, STATIC_TOOLS, approxDuration, errorCopy, toolLabel, shotList } from '../features/workflow/agentCopy'
 
 const sec = () => Math.floor(Date.now() / 1000)
 const uid = (p: string) => p + Math.floor(Math.random() * 9000 + 1000).toString(36)
@@ -547,10 +547,37 @@ function makeRun(wf: WfDef, topic: string, requestId?: string): WfRun {
 /* ── 路由 ── */
 function body<T>(b: unknown): T { return (b || {}) as T }
 
-const timingId = 'studio-shot-timing'
+const timingTool = 'studio_shot_timing'
 const agentInventory: AgentPlugins = {
-  builtin_tools: Object.fromEntries(STATIC_TOOLS.map(name => [name, toolLabel(name)])),
-  plugin: { id: timingId, ...PLUGIN_COPY[timingId], tool: 'studio_shot_timing', version: '1.0.0', installed: false, enabled: false },
+  builtin_tools: Object.fromEntries([...STATIC_TOOLS, timingTool].map(name => [name, toolLabel(name)])),
+  web_url: 'http://127.0.0.1:3080',
+  running: true,
+  preset: 'colabreel',
+  plugins: [
+    { name: 'colabreel-dsh-plugin', title: 'ColabReel Bridge', version: '1.0.0', description: '工作流与创作台工具桥、colabreel 模式与技能', enabled: true, installed: true, official: false, removable: false },
+  ],
+  skills: [
+    { name: 'h3-prompt-writing', description: 'MiniMax H3 视频提示词写作规范', source: 'colabreel' },
+    { name: 'image-prompt-writing', description: '图像生成与多图编辑提示词写作规范', source: 'colabreel' },
+  ],
+}
+const mockDshStatus: DshStatus = {
+  enabled: true,
+  running: true,
+  ready: true,
+  host: '127.0.0.1',
+  port: 3080,
+  web_url: 'http://127.0.0.1:3080',
+  preset: 'colabreel',
+  default_model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+  routable: true,
+  groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'deepseek-chat' }] }],
+  routable_providers: ['deepseek-official'],
+  presets: [{ id: 'colabreel', order: 0 }, { id: 'standard', order: 1 }],
+  plugins: agentInventory.plugins,
+  skills: agentInventory.skills,
+  builtin_tools: agentInventory.builtin_tools,
+  error: '',
 }
 const conversations = new Map<string, SavedAgentExchange[]>()
 const proposals = new Map<string, Proposal>()
@@ -780,7 +807,6 @@ function mockTelemetry(): AgentTelemetry {
 
 function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchParams) {
   const [section, id, action] = route
-  const plugin = agentInventory.plugin
   if (section === 'operations') return mockOperationRoute(method, id, action, raw, q)
   if (section === 'masks') {
     if (method === 'GET' && id) {
@@ -839,17 +865,15 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     record.consumed = true
     return ok(result)
   }
-  if (section === 'plugins') {
-    if (method === 'GET' && !id) return ok(agentInventory)
-    const change = body<{ action: AgentPluginAction }>(raw).action
-    if (method !== 'POST' || id !== plugin.id || !['install', 'remove', 'enable', 'disable'].includes(change)) {
-      return agentError(400, 'invalid_argument')
+  if (section === 'plugins' && method === 'GET' && !id) return ok(agentInventory)
+  if (section === 'dsh') {
+    if (method === 'GET' && !id) return ok(mockDshStatus)
+    if (method === 'POST' && id === 'model') {
+      const b = body<{ provider: string; model: string }>(raw)
+      if (!b.provider || !b.model) return agentError(400, 'invalid_argument')
+      mockDshStatus.default_model = { provider: b.provider, model: b.model }
+      return ok(mockDshStatus)
     }
-    if ((change === 'enable' || change === 'disable') && !plugin.installed) return agentError(409, 'plugin_unavailable')
-    if (change === 'remove') { plugin.installed = false; plugin.enabled = false }
-    if (change === 'install' && !plugin.installed) { plugin.installed = true; plugin.enabled = true }
-    if (change === 'enable' || change === 'disable') plugin.enabled = change === 'enable'
-    return ok(agentInventory)
   }
   if (section === 'conversations') {
     if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
@@ -910,8 +934,8 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
       op = 'edit_composer'
       composerPatch = { workspace: turn.workspace, base_revision: turn.composer?.revision ?? null, changes: { width: 1024, height: 1024 } }
       answer = '画幅改成 1024 × 1024 了。'
-    } else if (turn.message === C.agent.suggestions.timing.prompt && plugin.enabled) {
-      name = plugin.tool
+    } else if (turn.message === C.agent.suggestions.timing.prompt) {
+      name = timingTool
       const video = workflow.steps.find(item => item.enabled && item.type === 'video_gen')
       const shots = workflow.steps.find(item => item.enabled && item.id === video?.config.scenes_from)?.config.scene_count
       answer = video && shots ? approxDuration(shots * video.config.num_frames / 24) : C.board.hint

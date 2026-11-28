@@ -1,0 +1,165 @@
+"""Prompt-rewriting rules and skill reference loaders shared between dsh skills and Studio."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
+from ..generation.parameters import clamp
+from ..generation.video_reference import VIDEO_TASKS
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1] / "dsh_plugin"
+SKILLS_DIR = PLUGIN_ROOT / "skills"
+H3_SKILL_DIR = SKILLS_DIR / "h3-prompt-writing"
+IMAGE_SKILL_DIR = SKILLS_DIR / "image-prompt-writing"
+
+
+def load_h3_guide(kind: str) -> str:
+    """Load the H3 base or full-reference guide from the bundled dsh skill."""
+    fname = "ref-en.txt" if kind == "ref" else "base-en.txt"
+    path = H3_SKILL_DIR / "references" / fname
+    try:
+        if path.exists():
+            return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    if kind == "ref":
+        return (
+            "Write all six MiniMax-H3 full-reference sections in English in this exact order: "
+            "subject_definitions, summary, retention_analysis, detailed_description, "
+            "overall_soundscape, non_diegetic_music. Keep <Picture N> / <Subject N> labels consistent."
+        )
+    return (
+        "Write MiniMax-H3 video prompts in English with three core sections in this exact order: "
+        "integrated_multimodal_description: [Shot 1] ..., overall_soundscape: ..., non_diegetic_music: ..."
+    )
+
+
+def build_rewrite_prompt(
+    text: str,
+    *,
+    mode: str = "image",
+    editing: bool = False,
+    workflow: str = "t2va",
+    num_frames: int = 124,
+    attached: list[tuple[str, bytes]] = (),
+    eff_refs: int = 0,
+    has_last_image: bool = False,
+    video_task: str | None = None,
+    enhanced_rewrite: bool = False,
+) -> tuple[str, str, str]:
+    """Build `(system_prompt, user_text, format_label)` for Studio prompt rewriting."""
+    wf = workflow if workflow in {row["id"] for row in VIDEO_WORKFLOWS} else "t2va"
+    frames = int(clamp(num_frames or DEFAULTS["video"]["num_frames"], LIMITS["frames_min"], LIMITS["frames_max"]))
+    frames += (5 - frames) % 17
+    duration_s = round(frames / 24.0, 2)
+
+    if mode == "video":
+        if wf == "ref2va":
+            guide = load_h3_guide("ref")
+            system_prompt = (
+                "You are the MiniMax-H3 Full-Reference (Ref2VA) video prompt rewriting specialist. "
+                "Strictly follow the official MiniMax-H3 Full-Reference Prompt Writing Guide below.\n\n"
+                f"{guide}\n\n"
+                "STRICT OUTPUT RULES:\n"
+                "- Output ONLY the final six-section prompt in English in the exact required order:\n"
+                "  subject_definitions:\n  summary:\n  retention_analysis:\n  detailed_description:\n  overall_soundscape:\n  non_diegetic_music:\n"
+                "- Preserve the original language only inside <d>[Language] ...</d> dialogue/lyrics and quoted on-screen text.\n"
+                "- Inspect every attached <Picture N> carefully and ground subject_definitions and retention_analysis in real visual details from the images.\n"
+                "- Do NOT output explanations, markdown code fences, commentary, or negative prompts."
+            )
+            pic_note = (
+                f"Attached reference images: {', '.join(f'<Picture {i}>' for i in range(1, len(attached) + 1))}."
+                if attached
+                else f"Number of reference images: {eff_refs}."
+            )
+            if video_task and video_task in VIDEO_TASKS:
+                label, role = VIDEO_TASKS[video_task]
+                pic_note += (
+                    f"\nThe generator receives <Video 1>. Task: [{label}]. {role} "
+                    "The clip itself is not attached to this rewrite. Use the user's description of it. "
+                    "Only label pictures that are provided."
+                )
+            user_text = (
+                "Task: MiniMax-H3 Ref2VA (Full-Reference Video + Audio)\n"
+                f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
+                f"{pic_note}\n"
+                f"User request:\n{text}"
+            )
+            fmt_label = f"H3 六段式 (Ref2VA · 看 {len(attached)} 张图)" if attached else "H3 六段式 (Ref2VA)"
+        else:
+            guide = load_h3_guide("base")
+            if wf == "fl2va" and len(attached) >= 2:
+                subtask = "FL2VA"
+                align_hint = (
+                    "Use the exact FL2VA first line:\n"
+                    f"How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the {duration_s:.2f}-second mark of the target video.\n"
+                    "(Replace N with the actual final shot index, usually 1 for smooth interpolation.)"
+                )
+                fmt_label = "H3 三段式 (FL2VA · 看首尾帧)"
+            elif wf == "fl2va" and has_last_image and len(attached) == 1:
+                subtask = "L2VA"
+                align_hint = (
+                    "Use the exact last-frame alignment line, replacing N with the final shot index:\n"
+                    f"How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the {duration_s:.2f}-second mark of the target video."
+                )
+                fmt_label = "H3 三段式 (L2VA · 看尾帧)"
+            elif wf == "fl2va" and (len(attached) == 1 or eff_refs >= 1):
+                subtask = "I2VA"
+                align_hint = (
+                    "Use the exact I2VA first line:\n"
+                    "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+                )
+                fmt_label = "H3 三段式 (I2VA · 看首帧)" if attached else "H3 三段式 (I2VA)"
+            else:
+                subtask = "T2VA"
+                align_hint = "No image-alignment header line. Start directly with integrated_multimodal_description: [Shot 1] ..."
+                fmt_label = "H3 三段式 (T2VA)"
+
+            system_prompt = (
+                "You are the MiniMax-H3 video prompt rewriting specialist. "
+                "Strictly follow the official MiniMax-H3 Base Video Prompt Writing Guide below.\n\n"
+                f"{guide}\n\n"
+                "STRICT OUTPUT RULES:\n"
+                f"- Active mode: {subtask}. {align_hint}\n"
+                "- After any required alignment line + blank line, output the exact three sections in order:\n"
+                "  integrated_multimodal_description: [Shot 1] ...\n"
+                "  overall_soundscape: ...\n"
+                "  non_diegetic_music: ...\n"
+                "- Write in English (preserve original language only inside <d>[Language] ...</d> dialogue/lyrics and quoted on-screen text).\n"
+                "- When keyframe image(s) are attached, ground the visual style, appearance, clothing, lighting, and spatial layout accurately in those images.\n"
+                "- Do NOT output explanations, markdown code fences, extra headings, or negative prompts."
+            )
+            user_text = (
+                f"Task: MiniMax-H3 {subtask}\n"
+                f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
+                f"User request:\n{text}"
+            )
+    else:
+        system_prompt = (
+            "你是专业图像生成与多图编辑提示词专家（适配 Qwen-Image-2.1 / FLUX.2 / ComfyUI）。"
+            "用户会给出自然语言想法，并可能附上 1–6 张参考图（按 图1、图2… 标注）。"
+            "请你只输出一段可直接用于出图的高质量正面提示词，不要解释、不要标题、不要引号、不要代码块、不要负面提示词。"
+            "写清主体细节、服饰姿态、构图景别、光线质感、镜头景深与环境氛围。"
+            "如果附带了参考图，必须仔细观察每张参考图的真实外观细节，明确说明保留哪些人物/场景/材质特征，以及只修改或融合哪些指定部分；多张参考图时用「图1」「图2」清楚区分各自贡献的元素。"
+        )
+        if attached:
+            labels = "、".join(lbl for lbl, _ in attached)
+            user_text = f"（已附带 {len(attached)} 张参考图：{labels}，请仔细看图后改写为完整出图提示词）\n用户需求：{text}"
+            fmt_label = f"多模态改图 ({len(attached)} 张图)"
+        elif editing:
+            if eff_refs > 1:
+                user_text = f"（这是结合 {eff_refs} 张参考图的融合/编辑指令，可用图1、图2等明确各参考元素）\n{text}"
+            else:
+                user_text = f"（这是对一张已有参考图的修改指令）\n{text}"
+            fmt_label = "参考图编辑提示词"
+        else:
+            user_text = text
+            fmt_label = "文生图提示词"
+
+    if enhanced_rewrite:
+        system_prompt += (
+            "\n\nPreserve the user's stated visual constraints. Make framing, lighting and materials concrete "
+            "where the source supports them. Keep the requested section order and output only the final prompt."
+        )
+        fmt_label = f"{fmt_label} · 增强改写"
+    return system_prompt, user_text, fmt_label

@@ -35,30 +35,36 @@ ColabReel 是可自托管的开源图像与视频创作工作台。可以从一�
 
 ## 快速开始
 
-准备好 **Docker Compose**，以及一个能申请 Colab GPU 的 Google 账号。下载项目后，在项目目录创建配置：
+准备好 **Python 3.13**、**Node.js 22.12+**、**FFmpeg**（含 `ffprobe`），以及一个能申请 Colab GPU 的 Google 账号。下载项目后，在项目目录直接在本机安装并启动：
 
 ```bash
 git clone https://github.com/M1nt-Ch0c0/colab-playground.git
 cd colab-playground
-mkdir -p data
-cp -n secret.env.example data/secret.env
-chmod 600 data/secret.env
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+npm --prefix web ci
+npm --prefix web run build
+cp -n secret.env.example secret.env
+chmod 600 secret.env
 ```
 
-编辑 `data/secret.env`，将 `password` 和 `token` 替换成各自独立的强随机值，然后启动：
+编辑 `secret.env`，将 `password` 和 `token` 替换成各自独立的强随机值，然后启动：
 
 ```bash
-docker compose up -d --build
+python3 app.py
 ```
 
-打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → Google Colab」完成授权。第一次可以先生成一张图，再从作品库选中它，试试「设为参考」。已有素材也可以直接导入。遇到数据目录权限问题，见[部署与运维](docs/deployment.md#docker-与数据目录)。
+打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → Google Colab」完成授权。启动 ColabReel 时会同时在本地拉起完整的 `dsh-web` 伴随服务（默认 [http://127.0.0.1:3080](http://127.0.0.1:3080)），并将 ColabReel 注册为其中的 `colabreel` 模式与内置技能插件：你可以在 `dsh-web` 自由配置模型、插件、Skills 与 MCP，并在 ColabReel 的轻量对话浮窗和提示词改写中直接复用。
+
+第一次可以先生成一张图，再从作品库选中它，试试「设为参考」；已有素材也可以直接导入。Windows PowerShell 的激活命令与可选容器化配置见[部署与运维](docs/deployment.md)。
 
 Colab GPU 的可用性、配额和费用由你的账号和套餐决定，不保证随时可用。不同模型的显存需求不同。ColabReel 是独立项目，与 Google Colab 无隶属关系。
 
 ## 文档与贡献
 
 - [创作指南](docs/guide.md)：改图、视频参考、续拍与工作流。
-- [部署与运维](docs/deployment.md)：不使用 Docker 的安装、配置、备份与自动发布。
+- [部署与运维](docs/deployment.md)：本机运行、环境变量、可选 Docker 配置与自动发布。
 - [贡献指南](CONTRIBUTING.md) · [后端设计](docs/backend-redesign.md) · [HTTP API](docs/API.md)
 
 欢迎通过 [Issues](https://github.com/M1nt-Ch0c0/colab-playground/issues) 报告问题或提出建议。按 [MIT License](LICENSE) 开源；外部模型和服务适用各自的许可与条款。

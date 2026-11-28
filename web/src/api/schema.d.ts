@@ -36,7 +36,22 @@ export interface components {
             builtin_tools: {
                 [key: string]: string;
             };
-            plugin: components["schemas"]["AgentPlugin"];
+            /** Web Url */
+            web_url?: string | null;
+            /**
+             * Running
+             * @default false
+             */
+            running?: boolean;
+            /**
+             * Preset
+             * @default colabreel
+             */
+            preset?: string;
+            /** Plugins */
+            plugins?: components["schemas"]["DshPluginItem"][];
+            /** Skills */
+            skills?: components["schemas"]["DshSkillItem"][];
         };
         /** AgentMessage */
         AgentMessage: {
@@ -47,23 +62,6 @@ export interface components {
             role: "user" | "assistant";
             /** Text */
             text: string;
-        };
-        /** AgentPlugin */
-        AgentPlugin: {
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /** Version */
-            version: string;
-            /** Description */
-            description: string;
-            /** Tool */
-            tool: string;
-            /** Installed */
-            installed: boolean;
-            /** Enabled */
-            enabled: boolean;
         };
         /** AgentTurn */
         AgentTurn: {
@@ -102,11 +100,6 @@ export interface components {
             draft_id?: string | null;
             /** Turn Id */
             turn_id?: string | null;
-            /**
-             * Reload Plugins
-             * @default false
-             */
-            reload_plugins?: boolean;
         };
         /** AssetInfo */
         AssetInfo: {
@@ -276,6 +269,123 @@ export interface components {
             /** Minor Gate */
             minor_gate: boolean;
         };
+        /** DshModelGroup */
+        DshModelGroup: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Models */
+            models: components["schemas"]["DshModelOption"][];
+        };
+        /** DshModelOption */
+        DshModelOption: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /** DshModelSelect */
+        DshModelSelect: {
+            /** Provider */
+            provider: string;
+            /** Model */
+            model: string;
+            /** Reasoning Effort */
+            reasoning_effort?: string | null;
+        };
+        /** DshModelSelection */
+        DshModelSelection: {
+            /** Provider */
+            provider: string;
+            /** Model */
+            model: string;
+            /** Reasoningeffort */
+            reasoningEffort?: string | null;
+        };
+        /** DshPluginItem */
+        DshPluginItem: {
+            /** Name */
+            name: string;
+            /** Title */
+            title: string;
+            /** Version */
+            version: string;
+            /** Description */
+            description: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Installed */
+            installed: boolean;
+            /** Official */
+            official: boolean;
+            /** Removable */
+            removable: boolean;
+        };
+        /** DshPresetItem */
+        DshPresetItem: {
+            /** Id */
+            id: string;
+            /**
+             * Order
+             * @default 0
+             */
+            order?: number;
+        };
+        /** DshSkillItem */
+        DshSkillItem: {
+            /** Name */
+            name: string;
+            /** Description */
+            description: string;
+            /** Source */
+            source: string;
+        };
+        /** DshStatus */
+        DshStatus: {
+            /** Enabled */
+            enabled: boolean;
+            /** Running */
+            running: boolean;
+            /** Ready */
+            ready: boolean;
+            /** Host */
+            host: string;
+            /** Port */
+            port?: number | null;
+            /** Web Url */
+            web_url?: string | null;
+            /**
+             * Preset
+             * @default colabreel
+             */
+            preset?: string;
+            default_model?: components["schemas"]["DshModelSelection"] | null;
+            /**
+             * Routable
+             * @default false
+             */
+            routable?: boolean;
+            /** Groups */
+            groups?: components["schemas"]["DshModelGroup"][];
+            /** Routable Providers */
+            routable_providers?: string[];
+            /** Presets */
+            presets?: components["schemas"]["DshPresetItem"][];
+            /** Plugins */
+            plugins?: components["schemas"]["DshPluginItem"][];
+            /** Skills */
+            skills?: components["schemas"]["DshSkillItem"][];
+            /** Builtin Tools */
+            builtin_tools?: {
+                [key: string]: string;
+            };
+            /**
+             * Error
+             * @default
+             */
+            error?: string;
+        };
         /** FrameRequest */
         FrameRequest: {
             /**
@@ -407,14 +517,6 @@ export interface components {
              * Format: password
              */
             password: string;
-        };
-        /** PluginAction */
-        PluginAction: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "install" | "enable" | "disable" | "remove";
         };
         /** Probe */
         Probe: {

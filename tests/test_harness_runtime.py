@@ -18,7 +18,8 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from draw_studio.workflows import agent_plugins as plugins, copilot
+from draw_studio.logs import redact_secrets
+from draw_studio.workflows import agent_plugins as plugins, copilot, dsh_daemon, prompt_rules
 from draw_studio.workflows.agent_bridge import ToolBridge
 from draw_studio.workflows.agent_tools import TOOLS, EditorTools
 from draw_studio.workflows.harness_errors import HarnessError
@@ -31,19 +32,6 @@ from tests.test_harness_tools import editor, step
 KEY = "wr_" + "a" * 32
 
 
-def notification(method, **fields):
-    return SimpleNamespace(method=method, payload={"sessionId": KEY, **fields})
-
-
-def event(kind, **data):
-    return notification("session.event", event={"type": kind, "data": data})
-
-
-ADMISSION = event("agent/inbox/spliced", inserted=[{"id": "current"}])
-IDLE = notification("session.status", status="idle")
-COMPLETE = event("turn/end", reason={"kind": "completed"})
-
-
 def provider(base="https://model.example/v1", **attrs):
     return SimpleNamespace(id="llm_a", kind="openai", base=base, key="fixture-key", **attrs)
 
@@ -54,87 +42,66 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def wait_turn(self, *notes, cancel=None, state="cancelled", clock=None):
-        conversation = copilot.Conversation(self.root, KEY, True)
-        conversation.bridge = Mock()
-        conversation.bridge.interrupt.return_value = state
-        updates = []
-        if clock is None:
-            clock = iter(range(100))
-        with patch.object(copilot.time, "monotonic", side_effect=clock):
-            try:
-                answer = conversation._wait_turn(SimpleNamespace(next=Mock(side_effect=notes)),
-                                                 "current", updates.append, cancel or threading.Event())
-            except HarnessError as error:
-                answer = error
-        return answer, updates, conversation.bridge.interrupt.call_count
-
-    def test_fixed_tool_registration_order_and_system_voice(self):
-        config = copilot._patch(provider(), "model", (128000, 8192, 4096))[-1]["insert"][0]["config"]
-        self.assertEqual([tool["name"] for tool in config["tools"]], list(TOOLS))
+    def test_fixed_tool_registration_order_system_voice_and_skills(self):
+        self.assertEqual([tool["name"] for tool in dsh_daemon.tools_payload()], list(TOOLS))
         spec = (Path(__file__).resolve().parents[1] / "docs/harness/ui-motion-spec.md").read_text(encoding="utf-8")
         voice, examples = spec.split("### 4.5", 1)[1].split("```text\n", 1)[1].split("```", 1)
         table = examples[examples.index("| 用户"):].split("\n\n", 1)[0]
-        self.assertTrue(copilot.SYSTEM.endswith(voice + "\n" + table + "\n"))
+        self.assertTrue(dsh_daemon.SYSTEM.endswith(voice + "\n" + table + "\n"))
+        self.assertTrue((dsh_daemon.SKILLS_DIR / "h3-prompt-writing" / "SKILL.md").is_file())
+        self.assertTrue((dsh_daemon.SKILLS_DIR / "image-prompt-writing" / "SKILL.md").is_file())
+        self.assertIn("Video Prompt Writing Guide", prompt_rules.load_h3_guide("i2va"))
 
-    def test_cancel_waits_for_the_current_receipt(self):
-        cancel = threading.Event()
-        cancel.set()
-        result, _, calls = self.wait_turn(IDLE, event("agent/inbox/spliced", inserted=[{"id": "older"}]),
-                                          IDLE, ADMISSION, IDLE, cancel=cancel, clock=iter([0, 0, 0, 0, 0, 0]))
-        self.assertIsInstance(result, copilot.SettledTurn)
-        self.assertEqual(result.code, "turn_stopped")
-        self.assertEqual(calls, 1)
-
-        result, _, calls = self.wait_turn(IDLE, cancel=cancel, clock=iter([0, 0, 6]))
-        self.assertIs(type(result), HarnessError)
-        self.assertEqual(result.code, "turn_stopped")
-        self.assertEqual(calls, 0)
-
-    def test_stop_results_and_timeout_control_reuse(self):
-        cancel = threading.Event()
-        cancel.set()
-        result, _, calls = self.wait_turn(ADMISSION, cancel=cancel, state="idle")
-        self.assertIsInstance(result, copilot.SettledTurn)
-        self.assertEqual((result.code, calls), ("turn_stopped", 1))
-        result, _, calls = self.wait_turn(ADMISSION, cancel=cancel, state="unconfirmed")
-        self.assertIs(type(result), HarnessError)
-        self.assertEqual((result.code, calls), ("turn_stopped", 1))
-        result, _, _ = self.wait_turn(ADMISSION, IDLE, clock=iter([0, 1, 181]))
-        self.assertEqual(result.code, "turn_timeout")
-
-    def test_error_followed_by_idle_finishes_without_a_turn_end(self):
-        result, _, _ = self.wait_turn(IDLE, ADMISSION, IDLE)
-        self.assertIsInstance(result, copilot.SettledTurn)
-        self.assertEqual(result.code, "model_error")
-        result, _, _ = self.wait_turn(IDLE, notification("session.error"), IDLE)
-        self.assertIs(type(result), HarnessError)
-        self.assertEqual(result.code, "model_error")
-        result, _, _ = self.wait_turn(IDLE, notification("session.status", status="running"), IDLE)
-        self.assertEqual(result.code, "model_error")
-        result, _, _ = self.wait_turn(ADMISSION, event("turn/end", reason={"kind": "error"}), IDLE)
-        self.assertEqual(result.code, "model_error")
+    def test_redact_secrets_masks_dsh_web_query_tokens(self):
+        line = "dsh web ready at http://127.0.0.1:3080/?token=super-secret-value&access_token=abc123&api_key=xyz789"
+        masked = redact_secrets(line)
+        self.assertNotIn("super-secret-value", masked)
+        self.assertNotIn("abc123", masked)
+        self.assertNotIn("xyz789", masked)
+        self.assertIn("?token=***", masked)
+        self.assertIn("&access_token=***", masked)
+        self.assertIn("&api_key=***", masked)
 
     def test_plugin_events_keep_all_names_and_ops_without_duplicate_builtins(self):
-        result, events, _ = self.wait_turn(
-            IDLE, ADMISSION,
-            event("tool/call", name="studio_read_workflow", callId="builtin"),
-            event("tool/result", message={"toolCallId": "builtin"}),
-            event("tool/call", name="studio_shot_timing", callId="timing", arguments="{}"),
-            event("tool/call", name="another_plugin", callId="plugin", arguments='{"op":"inspect"}'),
-            event("tool/result", message={"toolCallId": "plugin", "isError": True}),
-            event("tool/result", message={"toolCallId": "timing"}),
-            event("tool/result", message={"toolCallId": "plugin"}),
-            event("assistant/message", message={"content": [{"type": "text", "text": "Done"}]}),
-            COMPLETE, IDLE,
-        )
-        self.assertEqual(result, "Done")
-        self.assertEqual([(e["name"], e.get("op"), e["ok"]) for e in events], [
+        daemon = dsh_daemon.DshWebDaemon(SimpleNamespace(root=self.root, studio=SimpleNamespace(), log=lambda _: None))
+        self.addCleanup(daemon.shutdown)
+        bridge = ToolBridge()
+        bridge.control_port = 12345
+        daemon._bridge = bridge
+        daemon._ready.set()
+
+        ndjson = "\n".join(json.dumps(ev) for ev in [
+            {"type": "session", "state": "new", "process_id": 99},
+            {"type": "tool_call", "name": "studio_read_workflow", "call_id": "builtin"},
+            {"type": "tool_result", "name": "studio_read_workflow", "call_id": "builtin", "ok": True},
+            {"type": "tool_call", "name": "studio_shot_timing", "call_id": "timing", "args": {}},
+            {"type": "tool_call", "name": "another_plugin", "call_id": "plugin", "args": {"op": "inspect"}},
+            {"type": "tool_result", "name": "another_plugin", "call_id": "plugin", "args": {"op": "inspect"}, "ok": False},
+            {"type": "tool_result", "name": "studio_shot_timing", "call_id": "timing", "args": {}, "ok": True},
+            {"type": "usage", "hit": 5, "miss": 3},
+            {"type": "done", "message": "Done"},
+        ]).splitlines()
+
+        class FakeResp:
+            status_code = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def iter_lines(self, decode_unicode=True): return iter(ndjson)
+
+        events = []
+        ed = editor()
+        with patch.object(daemon, "ensure_started", return_value=bridge), \
+             patch.object(dsh_daemon.requests.Session, "post", return_value=FakeResp()):
+            answer = daemon.run_turn(ed, KEY, "t1", "hi", [], events.append, threading.Event())
+        self.assertEqual(answer, "Done")
+        tool_events = [e for e in events if e["type"] == "tool"]
+        self.assertEqual([(e["name"], e.get("op"), e["ok"]) for e in tool_events], [
             ("studio_shot_timing", None, None), ("another_plugin", "inspect", None),
             ("another_plugin", "inspect", False), ("studio_shot_timing", None, True),
         ])
-        self.assertNotIn("op", events[0])
-        self.assertEqual(events[1]["call_id"], events[2]["call_id"])
+        self.assertNotIn("op", tool_events[0])
+        self.assertEqual(tool_events[1]["call_id"], tool_events[2]["call_id"])
+        self.assertIn({"type": "_usage", "hit": 5, "miss": 3}, events)
 
     def test_bridge_auth_limits_ready_context_and_failure_events(self):
         bridge = ToolBridge()
@@ -210,217 +177,179 @@ class HarnessRuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the JavaScript bridge contract")
     def test_real_js_stop_bridge_has_three_states(self):
-        path = Path(copilot.__file__).with_name("dsh_tools.mjs").as_uri()
+        path = Path(dsh_daemon.__file__).resolve().parents[1] / "dsh_plugin" / "index.mjs"
         js = """
           const { apply } = await import(process.argv[1])
           const states = ['running', 'idle', undefined]
           let cancellations = 0
+          const handlers = {}
           await apply({
-            agents: { get() {
-              const status = states.shift()
-              return status && { status, cancel() { cancellations++ } }
-            } },
-            on() {}, tools: { register() {} },
-          }, { tools: [] })
+            root: {
+              get(key) {
+                if (key === 'agents') {
+                  return {
+                    get() {
+                      const status = states.shift()
+                      return status && { status, cancel() { cancellations++ } }
+                    },
+                    list() { return [] },
+                  }
+                }
+                return null
+              },
+              on() {},
+              off() {},
+            },
+            on(name, fn) { handlers[name] = fn },
+            logger() { return { warn() {} } },
+          }, {})
+          await handlers.ready?.()
           process.on('SIGTERM', () => process.exit(cancellations === 1 ? 0 : 1))
           console.log('ready')
         """
-        bridge = ToolBridge()
+        bridge = ToolBridge(allow_rebind=True)
         with bridge.serve() as env, subprocess.Popen(
-            ["node", "--input-type=module", "-e", js, path], env={**os.environ, **env, "STUDIO_SESSION_ID": KEY},
+            ["node", "--input-type=module", "-e", js, path.as_uri()], env={**os.environ, **env},
             stdout=subprocess.PIPE, text=True,
         ) as process:
             try:
                 self.assertEqual(process.stdout.readline().strip(), "ready")
+                for _ in range(40):
+                    if bridge.control_port:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(bridge.control_port)
                 with requests.Session() as http:
                     http.trust_env = False
                     response = http.post(f"http://127.0.0.1:{bridge.control_port}/stop",
-                                         headers={"Authorization": "Bearer wrong"}, timeout=3)
+                                         headers={"Authorization": "Bearer wrong"}, json={"session_id": KEY}, timeout=3)
                     self.assertEqual(response.status_code, 403)
-                self.assertEqual([bridge.interrupt() for _ in range(3)], ["cancelled", "idle", "unconfirmed"])
+                self.assertEqual([bridge.interrupt(KEY) for _ in range(3)], ["cancelled", "idle", "unconfirmed"])
             finally:
                 process.terminate()
                 self.assertEqual(process.wait(timeout=5), 0)
 
-    def test_corrupt_native_session_backup_and_private_files(self):
-        conversation = copilot.Conversation(self.root, KEY, True)
-        conversation.directory.mkdir(parents=True)
-        marker = conversation.directory / "native-session"
-        records = conversation.directory / "sessions"
-        records.mkdir()
-        marker.write_text(KEY)
-        (records / "retained.log").write_text("recoverable data")
-        resumes = []
-
-        @contextmanager
-        def start(*args, resume):
-            resumes.append(resume)
-            if resume:
-                raise copilot.NativeRestoreError()
-            plugins.write_private(marker, KEY)
-            yield object(), object()
-
-        self.addCleanup(conversation.dispose)
-        with patch.object(conversation, "_start", side_effect=start):
-            self.assertEqual(conversation.prepare(provider(), "demo"), "new")
-        self.assertEqual(resumes, [True, False])
-        self.assertEqual(next(conversation.directory.glob("native-session.corrupt.*")).read_text(), KEY)
-        self.assertEqual((next(conversation.directory.glob("sessions.corrupt.*")) / "retained.log").read_text(),
-                         "recoverable data")
-        recent = conversation.directory / "recent.json"
+    def test_recent_exchanges_and_private_file_modes(self):
+        conv_dir = plugins.private_dir(plugins.private_dir(plugins.profile_home(self.root)) / "conversations") / KEY
+        plugins.private_dir(conv_dir)
+        recent = conv_dir / "recent.json"
         recent.write_text("{broken")
         with self.assertLogs(copilot.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
-        with self.assertLogs(copilot.__name__, level="WARNING"):
-            conversation.remember({"id": "one", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
+        copilot._remember(self.root, KEY, {"id": "one", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
         self.assertEqual([row["id"] for row in copilot.recent_exchanges(self.root, KEY)], ["one"])
         recent.write_text('{"bad":"shape"}')
         with self.assertLogs(copilot.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
-        for path in (conversation.home, conversation.directory.parent, conversation.directory, records):
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
-        for path in (marker, recent, conversation.directory / "workflow.patch.yml", conversation.home / "active.json"):
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(conv_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(plugins.profile_home(self.root).stat().st_mode), 0o700)
 
-    def test_native_restore_leaves_an_occupied_record_in_place(self):
-        first = copilot.Conversation(self.root, KEY, True)
-        second = copilot.Conversation(self.root, KEY, True)
-        self.addCleanup(first.dispose)
-        self.addCleanup(second.dispose)
-        with stateful_model(self.root) as (gateway, _):
-            model = provider(gateway)
-            first.run(editor(), model, "test", "seed", (), lambda _: None, threading.Event())
-            record = next((first.directory / "sessions").rglob("session.*.jsonl"))
-            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(record.parent.stat().st_mode), 0o700)
-            with self.assertRaises(HarnessError) as caught:
-                second.prepare(model, "test")
-            self.assertEqual(caught.exception.code, "busy")
-            self.assertTrue(record.is_file())
-            self.assertEqual(list(first.directory.glob("*.corrupt.*")), [])
+    def test_ephemeral_bridge_call_and_clean_daemon_shutdown(self):
+        with local_runtime(self.root) as runtime:
+            bridge = ToolBridge(runtime=runtime, allow_rebind=True)
+            with bridge.serve():
+                ctx = bridge.handle("/context", {})
+                self.assertIn("steps", ctx)
+                self.assertIn("topic", ctx)
+                res = bridge.handle("/tool", {"name": "studio_get_catalog", "args": {"section": "limits"}})
+                self.assertIn("prompt_max", res)
 
-    def test_proxy_signature_private_bypass_and_model_budgets(self):
-        p = provider()
-        self.assertEqual(copilot._profile_signature(p, "a", environ={"HTTP_PROXY": "http://a"}),
-                         copilot._profile_signature(p, "a", environ={"hTtP_pRoXy": "http://a"}))
-        self.assertNotEqual(copilot._profile_signature(p, "a", environ={"http_proxy": "http://a"}),
-                            copilot._profile_signature(p, "a", environ={"http_proxy": "http://b"}))
-        outside = copilot._proxy_env(p, {"HTTPS_PROXY": "http://exit", "NO_PROXY": "example.local"})
+            # Real dsh-web daemon reuse across turns + clean child termination on shutdown.
+            with stateful_model(self.root, runtime=runtime) as (gateway, _backend):
+                runtime.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test"])
+                provider_obj, model_name = runtime.studio.llm.resolve()
+                ed = EditorTools(runtime, {"topic": "probe", "workflow": {"name": "Probe", "steps": []}},
+                                 scope=KEY, workspace="workflow")
+                first = json.loads(runtime.dsh.run_turn(
+                    ed, KEY, "t1", "first", [], lambda _: None, threading.Event(),
+                    provider=f"studio-{provider_obj.id}", model=model_name,
+                ))
+                second = json.loads(runtime.dsh.run_turn(
+                    ed, KEY, "t2", "second", [], lambda _: None, threading.Event(),
+                    provider=f"studio-{provider_obj.id}", model=model_name,
+                ))
+                self.assertEqual((first["pid"], first["count"], second["count"]), (second["pid"], 1, 2))
+                proc = runtime.dsh._proc
+                self.assertIsNotNone(proc)
+                runtime.dsh.shutdown()
+                self.assertIsNotNone(proc.poll())
+
+    def test_proxy_env_private_bypass_and_patch_layout(self):
+        environ = {"HTTPS_PROXY": "http://exit", "NO_PROXY": "example.local", "ALL_PROXY": "socks5h://proxy:1080"}
+        outside = dsh_daemon._proxy_env(environ)
         self.assertEqual(outside["https_proxy"], "http://exit")
+        self.assertEqual(outside["all_proxy"], "")
         self.assertIn("127.0.0.1", outside["no_proxy"])
-        for host in ("127.0.0.1", "192.168.1.1", "localhost", "host.docker.internal", "[::1]"):
-            with self.subTest(host=host):
-                env = copilot._proxy_env(provider(f"http://{host}:8080/v1"),
-                                         {"HTTP_PROXY": "http://exit", "all_proxy": "http://exit", "hTtPs_PrOxY": "http://exit"})
-                self.assertEqual([env[name] for name in ("HTTP_PROXY", "all_proxy", "hTtPs_PrOxY")], ["", "", ""])
-                self.assertIn(host.strip("[]"), env["NO_PROXY"])
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(copilot._budgets(p), (128000, 8192, 4096))
-        with patch.dict(os.environ, {"QP_HARNESS_CONTEXT_WINDOW": "40000", "QP_HARNESS_MODEL_MAX_TOKENS": "6000",
-                                     "QP_HARNESS_MAX_TOKENS": "5500"}):
-            self.assertEqual(copilot._budgets(p), (40000, 6000, 5500))
-            budgets = copilot._budgets(provider(context_window=1200, model_max_tokens=900, max_tokens=1000))
-            self.assertEqual(budgets, (1200, 900, 900))
-            insert = copilot._patch(p, "a", budgets)[-1]["insert"]
-            model_row = next(row for row in insert if row["id"] == "studio-model")
-            route = model_row["config"]["providers"]["studio"]["models"][0]
-            self.assertEqual((route["contextWindow"], route["maxTokens"]), (1200, 900))
+
+        bypassed = dsh_daemon._proxy_env(environ, extra_hosts=["host.docker.internal"])
+        self.assertIn("host.docker.internal", bypassed["NO_PROXY"])
+
+        with local_runtime(self.root) as runtime:
+            runtime.studio.llm.save(kind="openai", name="P1", base_url_value="http://127.0.0.1:9999/v1", api_key="k1", models=["m1"])
+            daemon = dsh_daemon.DshWebDaemon(runtime)
+            work_dir, env_keys, (patch_path, sig) = daemon._write_patch()
+            self.assertEqual(stat.S_IMODE(daemon.home.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(work_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(patch_path.stat().st_mode), 0o600)
+            self.assertTrue(env_keys)
+            self.assertTrue(sig)
+            patch_data = json.loads(patch_path.read_text(encoding="utf-8"))
+            insert = patch_data[-1]["insert"]
+            preset = next(item for item in insert if item["id"] == "preset-colabreel")
+            self.assertEqual(preset["config"]["id"], "colabreel")
+            self.assertEqual(insert[-1]["id"], "colabreel-bridge")
 
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()
 
-        @contextmanager
-        def lease(root, key, turn_id, cancel, purge=None):
-            class Slot:
-                def run(self, *args, **kwargs):
-                    args[-2]({"type": "session", "state": "new", "process_id": 1})
-                    if cancel.is_set():
-                        stopped.set()
-                    raise HarnessError("turn_stopped")
-            yield Slot()
+        def fake_run_turn(editor_arg, session_id, turn_id, message, history, publish, cancel, **kwargs):
+            publish({"type": "session", "state": "new", "process_id": 1})
+            if cancel.is_set():
+                stopped.set()
+            raise HarnessError("turn_stopped")
 
         async def check():
             tools = editor()
-            tools.runtime.harness_sessions = SimpleNamespace(lease=lease)
+            tools.runtime.log = lambda _: None
+            tools.runtime.harness_sessions = copilot.HarnessSessions()
+            tools.runtime.dsh = SimpleNamespace(
+                ensure_started=lambda **kw: None,
+                status=lambda **kw: {"routable": True, "default_model": {"provider": "openai", "model": "test"}},
+                run_turn=fake_run_turn,
+                stop_turn=lambda _k: False,
+                forget=lambda _k: None,
+            )
             tools.runtime.root = self.root
             loop = asyncio.get_running_loop()
-            with patch.object(loop, "call_soon_threadsafe", side_effect=RuntimeError("closed")):
-                stream = copilot.turn_events(tools, provider(), "test", "hello", None)
+            real_call_soon = loop.call_soon_threadsafe
+            calls = 0
+
+            def fail_after_started(fn, *args):
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    raise RuntimeError("closed")
+                return real_call_soon(fn, *args)
+
+            with patch.object(loop, "call_soon_threadsafe", side_effect=fail_after_started):
+                stream = copilot.turn_events(tools, "hello", None)
                 self.assertEqual((await anext(stream))["type"], "started")
                 self.assertTrue(stopped.wait(2))
                 await stream.aclose()
         asyncio.run(check())
 
-    def test_forget_blocks_same_key_and_disposes_without_the_lock(self):
+    def test_forget_blocks_same_key_and_clears_active_turn(self):
         sessions = copilot.HarnessSessions()
-        cancel, leased, finish, disposing, release = [threading.Event() for _ in range(5)]
-
-        def hold():
-            with sessions.lease(self.root, KEY, "turn", cancel) as slot:
-                def dispose():
-                    disposing.set()
-                    if not release.wait(3):
-                        raise TimeoutError
-                    raise RuntimeError("fixture dispose error")
-                slot.dispose = dispose
-                leased.set()
-                if not finish.wait(3):
-                    raise TimeoutError
-
-        with ThreadPoolExecutor(3) as pool:
-            current = pool.submit(hold)
-            try:
-                self.assertTrue(leased.wait(2))
-                removing = pool.submit(sessions.forget, self.root, KEY)
-                self.assertTrue(cancel.wait(2))
-                with self.assertRaises(HarnessError) as rejected:
-                    with sessions.lease(self.root, KEY, "second", threading.Event()):
-                        self.fail("forgetting key leased")
-                self.assertEqual(rejected.exception.code, "busy")
-                finish.set()
-                self.assertTrue(disposing.wait(2))
-                repeated = pool.submit(sessions.forget, self.root, KEY)
-                with sessions.lease(self.root, "wr_other", "available", threading.Event()):
-                    self.assertIn(KEY, sessions.forgetting)
-                release.set()
-                with self.assertRaisesRegex(RuntimeError, "fixture dispose error"):
-                    removing.result(2)
-                repeated.result(2)
-                current.result(2)
-                with sessions.lease(self.root, KEY, "third", threading.Event()):
-                    self.assertNotIn(KEY, sessions.forgetting)
-            finally:
-                finish.set()
-                release.set()
-        sessions.shutdown()
-
-    def test_eviction_and_ephemeral_cleanup_dont_hold_pool_lock(self):
-        sessions = copilot.HarnessSessions(capacity=1)
-        disposing, release = threading.Event(), threading.Event()
-        with sessions.lease(self.root, KEY, "one", threading.Event()) as old:
-            def dispose():
-                disposing.set()
-                if not release.wait(3):
-                    raise TimeoutError
-            old.dispose = dispose
-
-        def next_turn(cancel):
-            with sessions.lease(self.root, "wr_next", "two", cancel):
-                return cancel.is_set()
-
         cancel = threading.Event()
-        with ThreadPoolExecutor(1) as pool:
-            pending = pool.submit(next_turn, cancel)
-            try:
-                self.assertTrue(disposing.wait(2))
-                self.assertTrue(sessions.interrupt("wr_next", "two"))
-            finally:
-                release.set()
-            self.assertTrue(pending.result(2))
-        with self.assertRaisesRegex(RuntimeError, "fixture cleanup error"):
-            with sessions.lease(self.root, None, "temporary", threading.Event()) as temporary:
-                temporary.dispose = Mock(side_effect=RuntimeError("fixture cleanup error"))
-        self.assertFalse(sessions.disposing)
+        sessions.register_turn(KEY, "turn", cancel)
+        with self.assertRaises(HarnessError) as rejected:
+            sessions.register_turn(KEY, "second", threading.Event())
+        self.assertEqual(rejected.exception.code, "busy")
+        self.assertFalse(sessions.interrupt(KEY, "wrong"))
+        self.assertTrue(sessions.interrupt(KEY, "turn"))
+        self.assertTrue(cancel.is_set())
+        sessions.clear_turn(KEY)
+        sessions.register_turn(KEY, "third", threading.Event())
         sessions.shutdown()
 
     def test_ttl_only_reaps_expired_orphan_drafts(self):
@@ -434,60 +363,32 @@ class HarnessRuntimeTests(unittest.TestCase):
             if key != recent_key:
                 old = time.time() - 30
                 os.utime(draft, (old, old))
-        with sessions.lease(self.root, active_key, "held", threading.Event()):
-            sessions.prune_drafts(self.root, lambda key: key == saved_key, ttl=20)
+        sessions.register_turn(active_key, "held", threading.Event())
+        sessions.prune_drafts(self.root, lambda key: key == saved_key, ttl=20)
+        sessions.clear_turn(active_key)
         self.assertEqual(set(p.name for p in folder.iterdir()), {recent_key, saved_key, active_key, other})
         sessions.shutdown()
 
-    def test_versioned_profiles_publish_without_touching_pinned_modules(self):
+    def test_dsh_inventory_and_legacy_profile_pruning(self):
         home = plugins.profile_home(self.root)
-        def install(_, profile):
-            plugins._seed(home / "profiles" / profile.version, True)
+        legacy = plugins.private_dir(plugins.private_dir(home) / "profiles" / "v1")
+        self.assertTrue(legacy.is_dir())
+        plugins.prune_profiles(self.root)
+        self.assertFalse((home / "profiles").exists())
 
-        with patch.object(plugins, "_install", side_effect=install):
-            plugins.change_plugin(self.root, plugins.PACKAGE, "install")
-        with plugins.acquire_profile(self.root) as active:
-            modules = home / "profiles" / active.version / "node_modules" / plugins.PACKAGE
-            installed_script = (modules / "index.mjs").read_bytes()
-            self.assertTrue(plugins.inventory(self.root)["plugin"]["enabled"])
-            self.assertFalse(plugins.change_plugin(self.root, plugins.PACKAGE, "disable")["plugin"]["enabled"])
-            disabled = plugins.active_version(self.root)
-            self.assertNotEqual(active.version, disabled)
-            self.assertTrue(plugins.change_plugin(self.root, plugins.PACKAGE, "enable")["plugin"]["enabled"])
-            self.assertFalse((home / "profiles" / disabled).exists())
-            self.assertFalse(plugins.change_plugin(self.root, plugins.PACKAGE, "remove")["plugin"]["installed"])
-            self.assertEqual((modules / "index.mjs").read_bytes(), installed_script)
-            plugins.prune_profiles(self.root)
-            self.assertTrue(modules.exists())
-        self.assertFalse(modules.exists())
+        empty_inv = plugins.inventory(self.root)
+        self.assertEqual(empty_inv["preset"], "colabreel")
+        self.assertFalse(empty_inv["running"])
+        self.assertEqual(tuple(empty_inv["builtin_tools"]), tuple(TOOLS))
 
-        current = plugins.active_version(self.root)
-        with patch.object(plugins.shutil, "which", return_value=None), self.assertRaises(HarnessError) as unavailable:
-            plugins.change_plugin(self.root, plugins.PACKAGE, "install")
-        self.assertEqual(unavailable.exception.code, "plugin_unavailable")
-        self.assertEqual(plugins.active_version(self.root), current)
-        self.assertEqual([path.name for path in (home / "profiles").iterdir()], [current])
-
-    def test_inventory_and_acquisition_continue_during_plugin_install(self):
-        home = plugins.profile_home(self.root)
-        installing, release = threading.Event(), threading.Event()
-
-        def install(_, profile):
-            installing.set()
-            if not release.wait(3):
-                raise TimeoutError
-            plugins._seed(home / "profiles" / profile.version, True)
-
-        with patch.object(plugins, "_install", side_effect=install), ThreadPoolExecutor(1) as pool:
-            pending = pool.submit(plugins.change_plugin, self.root, plugins.PACKAGE, "install")
-            try:
-                self.assertTrue(installing.wait(2))
-                self.assertFalse(plugins.inventory(self.root)["plugin"]["installed"])
-                with plugins.acquire_profile(self.root) as current:
-                    self.assertFalse(current.installed)
-            finally:
-                release.set()
-            self.assertTrue(pending.result(2)["plugin"]["installed"])
+        fake_dsh = SimpleNamespace(status=lambda wait=False: {
+            "running": True, "web_url": "http://127.0.0.1:3080/?token=x",
+            "preset": "colabreel", "plugins": [{"name": "extra"}], "skills": [{"name": "h3-prompt-writing"}],
+        })
+        live_inv = plugins.inventory(self.root, fake_dsh)
+        self.assertTrue(live_inv["running"])
+        self.assertEqual(live_inv["skills"][0]["name"], "h3-prompt-writing")
+        self.assertEqual(live_inv["plugins"][0]["name"], "extra")
 
 
 class ShotPersistenceTests(unittest.TestCase):
@@ -911,30 +812,37 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(self.ops.get(only_unknown)["state"], "unknown")
         self.assertEqual(self.ops.cancel(only_unknown)["state"], "canceled")
 
-    def test_new_session_falls_back_to_client_history_or_saved_exchanges(self):
-        conversation = copilot.Conversation(self.root, KEY, True)
-        prompts = []
-        fake_client = SimpleNamespace(
-            subscribe_session_notifications=lambda _: contextmanager(lambda: (yield SimpleNamespace()))(),
-            session_prompt=lambda _key, blocks: prompts.append(blocks[0]["text"]) or "receipt",
+    def test_turn_events_passes_client_history_or_saved_exchanges(self):
+        seen_histories = []
+
+        def fake_run_turn(editor_arg, session_id, turn_id, message, history, publish, cancel, **kwargs):
+            seen_histories.append(list(history))
+            return "ok"
+
+        async def collect(ed, msg, hist=()):
+            out = []
+            async for ev in copilot.turn_events(ed, msg, None, KEY, None, hist):
+                out.append(ev)
+            return out
+
+        ed = editor()
+        ed.runtime.root = self.root
+        ed.runtime.log = lambda _: None
+        ed.runtime.workflows = SimpleNamespace(get_run=lambda _k: None)
+        ed.runtime.harness_store = None
+        ed.runtime.operations = SimpleNamespace(get=lambda _k: {})
+        ed.runtime.harness_sessions = copilot.HarnessSessions()
+        ed.runtime.studio = SimpleNamespace(llm=SimpleNamespace(resolve=lambda: (provider(), "demo")))
+        ed.runtime.dsh = SimpleNamespace(
+            enabled=True, ensure_started=lambda **kw: None,
+            status=lambda **kw: {"routable": True, "default_model": {"provider": "openai", "model": "demo"}},
+            run_turn=fake_run_turn, stop_turn=lambda _k: False, forget=lambda _k: None,
         )
-        conversation.harness = SimpleNamespace(client=fake_client)
-        conversation.bridge = SimpleNamespace(pid=42, bind=lambda *_: contextmanager(lambda: (yield))())
-        conversation.directory.mkdir(parents=True, exist_ok=True)
-        conversation.remember({"id": "turn1", "user": "saved user", "answer": "saved reply", "tools": [], "state": "done"})
-        with patch.object(conversation, "prepare", return_value="new"), \
-             patch.object(conversation, "_wait_turn", return_value="ok"):
-            conversation.run(editor(), provider(), "demo", "follow up", [{"role": "user", "text": "client turn"}],
-                             lambda _: None, threading.Event())
-            conversation.run(editor(), provider(), "demo", "after reload", (), lambda _: None, threading.Event())
-        with patch.object(conversation, "prepare", return_value="reused"), \
-             patch.object(conversation, "_wait_turn", return_value="ok"):
-            conversation.run(editor(), provider(), "demo", "steady turn", [{"role": "user", "text": "client turn"}],
-                             lambda _: None, threading.Event())
-        self.assertIn("client turn", prompts[0])
-        self.assertIn("saved user", prompts[1])
-        self.assertIn("saved reply", prompts[1])
-        self.assertEqual(prompts[2], "steady turn")
+        copilot._remember(self.root, KEY, {"id": "turn1", "user": "saved user", "answer": "saved reply", "tools": [], "state": "done"})
+        asyncio.run(collect(ed, "follow up", [{"role": "user", "text": "client turn"}]))
+        asyncio.run(collect(ed, "after reload", ()))
+        self.assertEqual(seen_histories[0], [{"role": "user", "text": "client turn"}])
+        self.assertEqual([row["text"] for row in seen_histories[1]], ["saved user", "saved reply", "follow up", "ok"])
 
     def test_approve_inherits_held_gpu_and_cleans_frozen_binaries_on_done(self):
         rid, _ = self.image_asset("navy")
@@ -993,12 +901,11 @@ class OperationTests(unittest.TestCase):
         reconciled = self.ops.get(oid)
         self.assertEqual((reconciled["state"], reconciled["items"][0]["round_id"]), ("done", rid))
 
-        # Explicit forget(expired=None) racing with prune_drafts(expired=cutoff) must still dispose & delete.
+        # Explicit forget(expired=None) racing with prune_drafts(expired=cutoff) still deletes the folder.
         sessions = copilot.HarnessSessions()
-        conv = copilot.Conversation(self.root, KEY, True)
-        conv.directory.mkdir(parents=True, exist_ok=True)
-        conv.dispose = Mock()
-        sessions.entries[KEY] = conv
+        conv_dir = plugins.profile_home(self.root) / "conversations" / KEY
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        (conv_dir / "recent.json").write_text("[]", encoding="utf-8")
         entered, release = threading.Event(), threading.Event()
 
         def slow_saved(k):
@@ -1015,9 +922,7 @@ class OperationTests(unittest.TestCase):
         release.set()
         t_prune.join(5)
         t_delete.join(5)
-        self.assertNotIn(KEY, sessions.entries)
-        self.assertFalse(conv.directory.exists())
-        conv.dispose.assert_called_once()
+        self.assertFalse(conv_dir.exists())
 
     def test_partial_comfy_spec_preserves_existing_and_staged_fields(self):
         comfy = {
@@ -1276,28 +1181,24 @@ class OperationTests(unittest.TestCase):
         ed2 = EditorTools(self.runtime, {"topic": run["topic"], "workflow": run["workflow"]},
                           run_id=rid, selected="script", scope=rid, workspace="workflow")
 
-        class TimeoutAfterWriteSlot:
-            def run(self, editor_arg, provider, model, prompt, history, publish, cancel, *, reload_plugins=False):
-                editor_arg.call("studio_apply_shot_edits", {"edits": [{
-                    "shot_id": shot2["shot_id"], "field": "keyframe_prompt",
-                    "generation": shot2["generation"], "expected_version": shot2["field_versions"]["keyframe_prompt"],
-                    "value": "v3",
-                }]})
-                raise TimeoutError("model hung")
+        def timeout_after_write(editor_arg, session_id, turn_id, message, history, publish, cancel, **kwargs):
+            editor_arg.call("studio_apply_shot_edits", {"edits": [{
+                "shot_id": shot2["shot_id"], "field": "keyframe_prompt",
+                "generation": shot2["generation"], "expected_version": shot2["field_versions"]["keyframe_prompt"],
+                "value": "v3",
+            }]})
+            raise TimeoutError("model hung")
 
-        @contextmanager
-        def fake_lease(*args, **kwargs):
-            yield TimeoutAfterWriteSlot()
-
-        provider = SimpleNamespace(id="p1", kind="openai", base="http://127.0.0.1:9/v1", key="k")
+        prov = SimpleNamespace(id="p1", kind="openai", base="http://127.0.0.1:9/v1", key="k")
 
         async def collect():
             out = []
-            async for ev in copilot.turn_events(ed2, provider, "demo", "edit", None, rid, "t1"):
+            async for ev in copilot.turn_events(ed2, "edit", None, rid, "t1"):
                 out.append(ev)
             return out
 
-        with patch.object(self.runtime.harness_sessions, "lease", side_effect=fake_lease):
+        with patch.object(self.runtime.studio.llm, "resolve", return_value=(prov, "demo")), \
+             patch.object(self.runtime.dsh, "run_turn", side_effect=timeout_after_write):
             events = asyncio.run(collect())
         err = next(ev for ev in events if ev["type"] == "error")
         self.assertEqual(err["code"], "turn_timeout")

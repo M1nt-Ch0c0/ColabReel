@@ -2,7 +2,7 @@
 import { create } from 'zustand'
 import { api, ApiError } from '../api/client'
 import type {
-  ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, EditMask, GeneratePayload,
+  ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
   LlmState, Lora, PurgeState, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
 } from '../api/types'
 import { LS_KEYS, lsGet, lsSet, migrateLocalStorage, now, parseHfLink, requestId, setClockSkew } from '../lib/util'
@@ -75,9 +75,11 @@ interface Store {
   theme: 'light' | 'dark' | 'system'
   wfData: WorkflowsResponse | null; wfRun: WfRun | null
   llm: LlmState | null
+  dsh: DshStatus | null
   hardening: PurgeState | null
   libraryOpen: boolean
   loadLlm: () => Promise<void>
+  loadDsh: () => Promise<void>
   loadHardening: () => Promise<void>
   setLibraryOpen: (v: boolean) => void
   grabPool: string[]; pollRounds: number; pollAllProxies: boolean
@@ -101,8 +103,6 @@ interface Store {
   applyPreset: (p: StudioPreset) => void
   loadWf: () => Promise<void>
   setWfRun: (r: WfRun | null) => void
-  agentPluginRev: number
-  bumpAgentPluginRev: () => void
 }
 
 let toastSeq = 1
@@ -144,10 +144,12 @@ export const useStore = create<Store>((set, get) => ({
   theme: initialTheme === 'light' || initialTheme === 'dark' ? initialTheme : 'system',
   wfData: null, wfRun: null,
   llm: null,
+  dsh: null,
   hardening: null,
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),
   loadLlm: async () => { try { set({ llm: await api.llm.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载改写模型失败', 'err') } },
+  loadDsh: async () => { try { set({ dsh: await api.wf.dsh() }) } catch { /* dsh-web 后台未启时静默忽略 */ } },
   loadHardening: async () => { try { set({ hardening: await api.hardening.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载破甲状态失败', 'err') } },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
   grabPool: lsGet<string[]>(LS_KEYS.grab, ['A100', 'H100']),
@@ -162,8 +164,7 @@ export const useStore = create<Store>((set, get) => ({
         const cfg = await api.config()
         set({ cfg, booted: true, bootError: '' })
         await get().refresh()
-        await get().loadLlm()
-        await get().loadHardening()
+        await Promise.all([get().loadLlm(), get().loadDsh(), get().loadHardening()])
       } catch (e) {
         set({ bootError: e instanceof Error ? e.message : '无法连接服务' })
       }
@@ -307,8 +308,6 @@ export const useStore = create<Store>((set, get) => ({
     } catch (e) { get().toast(e instanceof Error ? e.message : '加载工作流失败', 'err') }
   },
   setWfRun: r => set({ wfRun: r }),
-  agentPluginRev: 0,
-  bumpAgentPluginRev: () => set(s => ({ agentPluginRev: s.agentPluginRev + 1 })),
 }))
 
 export function selectPollInterval({ status }: Store) {

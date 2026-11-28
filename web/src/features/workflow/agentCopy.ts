@@ -179,7 +179,7 @@ export const STATIC_TOOLS = [
 
 export type StaticToolName = (typeof STATIC_TOOLS)[number]
 
-export const PLUGIN_TOOLS = ['studio_shot_timing'] as const
+export const PLUGIN_TOOLS = ['studio_shot_timing', 'skill'] as const
 
 export type PluginToolName = (typeof PLUGIN_TOOLS)[number]
 
@@ -214,6 +214,7 @@ export const TOOL_LABELS: Readonly<Record<ToolName, string>> = {
   studio_generation: '准备生成',
   studio_jobs: '查看任务',
   studio_shot_timing: '计算片长',
+  skill: '读取技能',
 }
 
 /** 带 op 的工具按 op 显示更具体的标签；缺省回落到 TOOL_LABELS。 */
@@ -238,11 +239,12 @@ export function isToolName(value: string): value is ToolName {
   return Object.hasOwn(TOOL_LABELS, value)
 }
 
-/** 徽章标签：优先 op 级标签，其次工具标签，未知工具显示「使用插件」。不显示工具 ID。 */
+/** 徽章标签：优先 op 级标签，其次工具标签，第三方插件工具直接显示工具名。 */
 export function toolLabel(name: string, op?: string): string {
   const byOp = op ? OP_LABEL_INDEX[name]?.[op] : undefined
   if (byOp) return byOp
-  return isToolName(name) ? TOOL_LABELS[name] : UNKNOWN_TOOL_LABEL
+  if (isToolName(name)) return TOOL_LABELS[name]
+  return name.trim() ? name.trim().slice(0, 28) : UNKNOWN_TOOL_LABEL
 }
 
 /* ── 插件展示名（按包 ID 覆盖服务端名称与描述） ── */

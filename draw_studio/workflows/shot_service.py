@@ -378,15 +378,16 @@ def _writer(runtime, text, mode, *, options, image_data, provider, model):
         for number, item in enumerate(image_data, 1)
     ]
     try:
+        kwargs = {"provider_id": provider.id, "model": model} if provider is not None else {}
         result = runtime.studio.write_prompt_rich(
             text, mode=mode, editing=bool(options.get("editing", mode == "image" and bool(override))),
             workflow=video_mode, num_frames=safe_frames, ref_count=len(override),
             chain=bool(options.get("chain")),
             has_image=bool(options.get("has_image", bool(override))),
             override_images=override,
-            provider_id=provider.id, model=model,
             video_task=video_task if isinstance(video_task, str) and video_task in VIDEO_TASKS else None,
             has_last_image=bool(options.get("has_last_image")),
+            **kwargs,
         )
     except (LlmError, ValueError, RuntimeError, OSError) as exc:
         raise HarnessError("model_error") from exc
@@ -428,12 +429,30 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
                 key: rows[sid][1][key] for key in ("video_round_id", "video_task", "last_frame_round_id") if key in rows[sid][1]
             }}) for sid in ids]
 
-    try:
-        provider, model = runtime.studio.llm.resolve()
-    except (LlmError, ValueError) as exc:
-        raise HarnessError("model_unconfigured") from exc
+    provider, model = None, ""
+    dsh = getattr(runtime, "dsh", None)
+    if dsh is not None:
+        st = dsh.status(wait=False)
+        dm = st.get("default_model") or {}
+        if st.get("routable") and dm.get("provider") and dm.get("model") and not str(dm["provider"]).startswith("studio-"):
+            model = str(dm["model"])
+    if not model:
+        try:
+            provider, model = runtime.studio.llm.resolve()
+        except (LlmError, ValueError) as exc:
+            if dsh is not None and dsh.enabled:
+                try:
+                    dsh.ensure_started(timeout=15.0)
+                    st = dsh.status(wait=False)
+                    dm = st.get("default_model") or {}
+                    if st.get("routable") and dm.get("model"):
+                        model = str(dm["model"])
+                except HarnessError:
+                    pass
+            if not model:
+                raise HarnessError("model_unconfigured") from exc
     if record_model:
-        record_model(model, provider.key)
+        record_model(model, provider.key if provider else "")
     before, after, reads, writes = [], [], [], []
     refs = {}
     for shot, options in targets:

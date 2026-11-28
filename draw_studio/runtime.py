@@ -16,6 +16,7 @@ from .generation.studio import Studio
 from .logs import LogBuffer
 from .workflows.agent_plugins import prune_profiles
 from .workflows.copilot import HarnessSessions
+from .workflows.dsh_daemon import DshWebDaemon
 from .workflows.engine import WorkflowEngine
 from .workflows.harness_errors import HarnessError
 from .workflows.harness_store import HarnessStore
@@ -32,6 +33,7 @@ class Runtime:
     studio: Studio
     workflows: WorkflowEngine
     harness_sessions: HarnessSessions = field(default_factory=HarnessSessions, repr=False)
+    dsh: DshWebDaemon = field(init=False, repr=False)
     harness_store: HarnessStore = field(init=False, repr=False)
     operations: Operations = field(init=False, repr=False)
 
@@ -40,6 +42,8 @@ class Runtime:
         self.workflows.harness_store = self.harness_store
         self.operations = Operations(self.harness_store, self.studio)
         self.studio.on_job_finished = self.operations.record_terminal
+        self.dsh = DshWebDaemon(self)
+        self.studio.dsh = self.dsh
 
     @classmethod
     def open(cls, root: Path) -> Runtime:
@@ -68,17 +72,21 @@ class Runtime:
         else:
             self.log("尚未授权 Google Colab，打开网页右上角「设置」完成授权")
         self.studio.recover()
+        self.dsh.start_async()
 
     def shutdown(self) -> None:
         try:
             self.harness_sessions.shutdown()
         finally:
             try:
-                with self.studio._lock:
-                    self.studio.on_job_finished = None
-                self.workflows.detach_harness()
+                self.dsh.shutdown()
             finally:
-                self.studio.shutdown()
+                try:
+                    with self.studio._lock:
+                        self.studio.on_job_finished = None
+                    self.workflows.detach_harness()
+                finally:
+                    self.studio.shutdown()
 
 
 @asynccontextmanager

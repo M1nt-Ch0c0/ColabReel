@@ -64,11 +64,12 @@ def signed_in_browser():
         root = Path(td)
         secret = root / "secret.env"
         secret.write_text("password=fixture\ntoken=browser-test\n")
-        app = create_app(root=root)
-        with patch.dict(os.environ, {"QP_SECRET": str(secret)}), serving(app) as url, chrome() as driver:
-            driver.get(url + "/healthz")
-            driver.add_cookie({"name": "qp_auth", "value": "browser-test", "path": "/"})
-            yield app.state.runtime, driver, url
+        with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}):
+            app = create_app(root=root)
+            with serving(app) as url, chrome() as driver:
+                driver.get(url + "/healthz")
+                driver.add_cookie({"name": "qp_auth", "value": "browser-test", "path": "/"})
+                yield app.state.runtime, driver, url
 
 
 class BrowserTest(unittest.TestCase):
@@ -334,7 +335,8 @@ class BrowserTest(unittest.TestCase):
             secret.write_text("password=browser-password\ntoken=browser-token\n")
             (root/"good.png").write_bytes(png())
             (root/"broken.png").write_bytes(b"broken image")
-            app = create_app(root=root)
+            with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}):
+                app = create_app(root=root)
             with patch.dict(os.environ, {"QP_SECRET": str(secret)}), serving(app) as url, gateway() as (upstream, key, _):
                 engine = app.state.runtime.workflows
                 engine.save_workflow({"name": "浏览器素材审核", "steps": [
@@ -380,6 +382,7 @@ class BrowserTest(unittest.TestCase):
                     click(box+' button[title="删除线路"]')
                     text_click("button", "删除")
                     wait.until(lambda d: "代理已改名" not in css(box).text and "当前使用系统网络" in css(box).text)
+                    wait.until(EC.element_to_be_clickable((By.XPATH, "//summary[contains(.,'备用直连改写服务商')]"))).click()
                     text_click("button", "添加服务商")
                     css("#llm-name").send_keys("测试网关")
                     css("#llm-base").send_keys(SHORTCUT, "a", Keys.NULL, upstream+"/open/v1")
@@ -915,9 +918,9 @@ class BrowserTest(unittest.TestCase):
 
             seen_histories = []
 
-            async def fake_turn(editor, provider, model, prompt, revision, key, turn_id, history, *, reload_plugins=False):
+            async def fake_turn(editor, prompt, revision, key, turn_id, history):
                 seen_histories.append(list(history))
-                yield {"type": "started", "model": model}
+                yield {"type": "started", "model": "demo"}
                 yield {"type": "done", "message": f"回复：{prompt}", "proposals": [], "operations": [],
                        "composer_patch": None, "mask_editor": None, "run_updated": [], "refresh_run": False,
                        "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
@@ -1046,9 +1049,9 @@ class BrowserTest(unittest.TestCase):
 
             seen_composers = []
 
-            async def fake_turn(editor, provider, model, prompt, revision, key, turn_id, history, *, reload_plugins=False):
+            async def fake_turn(editor, prompt, revision, key, turn_id, history):
                 seen_composers.append(dict(editor.composer or {}))
-                yield {"type": "started", "model": model}
+                yield {"type": "started", "model": "demo"}
                 yield {"type": "done", "message": f"收到：{prompt}", "proposals": [], "operations": [],
                        "composer_patch": None, "mask_editor": None, "run_updated": [], "refresh_run": False,
                        "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
@@ -1131,9 +1134,9 @@ class BrowserTest(unittest.TestCase):
 
             seen_composers = []
 
-            async def fake_turn(editor, provider, model, prompt, revision, key, turn_id, history, *, reload_plugins=False):
+            async def fake_turn(editor, prompt, revision, key, turn_id, history):
                 seen_composers.append(dict(editor.composer or {}))
-                yield {"type": "started", "model": model}
+                yield {"type": "started", "model": "demo"}
                 patch_obj = (
                     {"workspace": "image", "base_revision": revision, "changes": {"mask_id": "mk_" + "e" * 24}}
                     if editor.workspace == "image" else None
@@ -1196,14 +1199,14 @@ class BrowserTest(unittest.TestCase):
                 engine.start_run(rid)
                 WebDriverWait(driver, 10).until(lambda _: engine.get_run(rid)["status"] == "paused")
 
-            async def fail_after_commit(editor, provider, model, prompt, revision, key, turn_id, history, *, reload_plugins=False):
+            async def fail_after_commit(editor, prompt, revision, key, turn_id, history):
                 shot = read_shots(rt, rid, "script")[0]
                 res = apply_shot_edits(rt, run_id=rid, step_id="script", patches=[{
                     "shot_id": shot["shot_id"], "field": "keyframe_prompt",
                     "generation": shot["generation"], "expected_version": shot["field_versions"]["keyframe_prompt"],
                     "value": "agent committed",
                 }], scope=rid)
-                yield {"type": "started", "model": model}
+                yield {"type": "started", "model": "demo"}
                 yield {"type": "tool", "name": "studio_apply_shot_edits", "call_id": "c1", "ok": True,
                        "run_updated": [res["run_updated"]], "refresh_run": True}
                 yield {"type": "error", "code": "model_error", "message": "failed",
@@ -1231,6 +1234,46 @@ class BrowserTest(unittest.TestCase):
                 field.send_keys(SHORTCUT, "a", Keys.NULL, "human follow-up")
                 driver.find_element(By.CSS_SELECTOR, ".run-head textarea").click()
                 wait.until(lambda _: engine.get_run(rid)["step_states"]["script"]["output"]["scenes"][0]["keyframe_prompt"] == "human follow-up")
+
+    def test_dsh_web_controls_and_settings_render(self):
+        with signed_in_browser() as (rt, driver, url):
+            fake_status = {
+                "enabled": True,
+                "running": True,
+                "ready": True,
+                "host": "127.0.0.1",
+                "port": 3080,
+                "web_url": "http://127.0.0.1:3080/?token=test",
+                "preset": "colabreel",
+                "default_model": {"provider": "openai", "model": "gpt-4o"},
+                "routable": True,
+                "groups": [{"id": "openai", "name": "OpenAI", "models": [{"id": "gpt-4o", "name": "GPT-4o"}]}],
+                "routable_providers": ["openai"],
+                "presets": [{"id": "colabreel", "order": 0}],
+                "plugins": [{"name": "session-counter", "title": "Session Counter", "version": "1.0.0",
+                             "description": "Counter", "enabled": True, "installed": True,
+                             "official": False, "removable": True}],
+                "skills": [{"name": "h3-prompt-writing", "description": "H3 writing guide", "source": "colabreel"}],
+                "builtin_tools": rt.dsh.status(wait=False)["builtin_tools"],
+                "error": "",
+            }
+            with patch.object(rt.dsh, "status", return_value=fake_status):
+                driver.get(url)
+                wait = WebDriverWait(driver, 10)
+                pill = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, 'a[href="http://127.0.0.1:3080/?token=test"]')))
+                self.assertIn("dsh-web", pill.text)
+
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+                wait.until(EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'workflow-agent')]//button[@role='tab'][2]"))).click()
+                panel_text = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".workflow-agent"))).text
+                self.assertIn("colabreel", panel_text)
+                self.assertIn("h3-prompt-writing", panel_text)
+                self.assertIn("Session Counter", panel_text)
+
+                driver.find_element(By.CSS_SELECTOR, 'button[title="设置"]').click()
+                settings_text = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".drawer"))).text
+                self.assertIn("dsh-web", settings_text)
+                self.assertIn("gpt-4o", settings_text)
 
 
 if __name__ == "__main__":
