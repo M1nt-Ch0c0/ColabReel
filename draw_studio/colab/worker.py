@@ -1678,6 +1678,83 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _pid_start_ticks(pid: int) -> int | None:
+    stat_path = Path(f"/proc/{pid}/stat")
+    if not stat_path.exists():
+        return None
+    try:
+        text = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = text.rfind(")")
+        if rparen < 0:
+            return None
+        fields = text[rparen + 2 :].split()
+        # fields[0] is state (field 3), so starttime (field 22) is index 19.
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_cmdline(pid: int) -> str:
+    cmd_path = Path(f"/proc/{pid}/cmdline")
+    if cmd_path.exists():
+        try:
+            return cmd_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+    try:
+        return subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _is_comfy_cmdline(cmd: str) -> bool:
+    if not cmd:
+        return False
+    return str(COMFY_DIR / "main.py") in cmd or "ComfyUI/main.py" in cmd
+
+
+def _pid_matches_comfy(pid: int, expected_start_ticks: int | None = None) -> bool:
+    if not _pid_alive(pid):
+        return False
+    if not _is_comfy_cmdline(_pid_cmdline(pid)):
+        return False
+    if expected_start_ticks is not None:
+        actual_ticks = _pid_start_ticks(pid)
+        if actual_ticks is not None and actual_ticks != expected_start_ticks:
+            return False
+    return True
+
+
+def _read_comfy_pid_file() -> tuple[int, int | None] | None:
+    if not COMFY_PID_PATH.exists():
+        return None
+    try:
+        raw = COMFY_PID_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            pid = int(data.get("pid") or 0)
+            ticks_val = data.get("start_ticks")
+            start_ticks = int(ticks_val) if ticks_val is not None else None
+            return (pid, start_ticks) if pid > 0 else None
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    try:
+        pid = int(raw)
+        return (pid, None) if pid > 0 else None
+    except ValueError:
+        return None
+
+
 def _find_comfy_pids() -> list[int]:
     global _COMFY_PROC
     me = os.getpid()
@@ -1687,16 +1764,16 @@ def _find_comfy_pids() -> list[int]:
             pids.append(_COMFY_PROC.pid)
         else:
             _COMFY_PROC = None
-    if COMFY_PID_PATH.exists():
-        try:
-            raw_pid = int(COMFY_PID_PATH.read_text(encoding="utf-8").strip())
-            if raw_pid > 0 and raw_pid != me and raw_pid not in pids:
+    pid_entry = _read_comfy_pid_file()
+    if pid_entry is not None:
+        raw_pid, expected_ticks = pid_entry
+        if raw_pid != me and raw_pid not in pids:
+            if _pid_matches_comfy(raw_pid, expected_ticks):
                 pids.append(raw_pid)
-        except Exception:
-            pass
+            else:
+                COMFY_PID_PATH.unlink(missing_ok=True)
     proc_root = Path("/proc")
     if proc_root.is_dir():
-        main_target = str(COMFY_DIR / "main.py")
         for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
@@ -1707,7 +1784,7 @@ def _find_comfy_pids() -> list[int]:
                 cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
             except OSError:
                 continue
-            if main_target in cmd or "ComfyUI/main.py" in cmd:
+            if _is_comfy_cmdline(cmd):
                 pids.append(pid)
     return [p for p in pids if _pid_alive(p)]
 
@@ -1857,7 +1934,11 @@ def _ensure_comfy_server(vram_gb: float) -> None:
             start_new_session=True,
         )
     try:
-        COMFY_PID_PATH.write_text(f"{_COMFY_PROC.pid}\n", encoding="utf-8")
+        pid_meta = {
+            "pid": _COMFY_PROC.pid,
+            "start_ticks": _pid_start_ticks(_COMFY_PROC.pid),
+        }
+        COMFY_PID_PATH.write_text(json.dumps(pid_meta) + "\n", encoding="utf-8")
     except OSError:
         pass
     deadline = time.time() + 180.0

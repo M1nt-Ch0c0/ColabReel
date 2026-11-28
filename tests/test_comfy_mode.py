@@ -501,6 +501,61 @@ def test_apply_universal_offload_uses_usable_vram_and_cpu_fallback():
             sys.modules["diffusers.hooks"] = orig_diffusers_hooks
 
 
+def test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile():
+    with tempfile.TemporaryDirectory() as td:
+        pid_path = Path(td) / "comfyui.pid"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+
+        orig_pid_path = worker.COMFY_PID_PATH
+        orig_is_up = worker._comfy_is_up
+        orig_proc = worker._COMFY_PROC
+        orig_sig = worker._CACHE.get("comfy_sig")
+        orig_alive = worker._pid_alive
+        orig_cmd = worker._pid_cmdline
+        orig_ticks = worker._pid_start_ticks
+        try:
+            worker.COMFY_PID_PATH = pid_path
+            worker._COMFY_PROC = None
+            worker._comfy_is_up = lambda: False
+
+            # 1. JSON PID file pointing to an unrelated sleeping process
+            pid_path.write_text(json.dumps({"pid": proc.pid, "start_ticks": 12345}), encoding="utf-8")
+            worker._comfy_free_vram()
+            assert proc.poll() is None, "unrelated process must not be killed"
+            assert worker._pid_alive(proc.pid)
+            assert not pid_path.exists(), "stale PID file should be removed"
+
+            # 2. Legacy plain-integer PID file pointing to an unrelated process
+            pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+            worker._comfy_free_vram()
+            assert proc.poll() is None, "unrelated process must not be killed for legacy PID file"
+            assert worker._pid_alive(proc.pid)
+            assert not pid_path.exists()
+
+            # 3. Direct identity check: cmdline + start_ticks
+            worker._pid_alive = lambda _pid: True
+            worker._pid_cmdline = lambda _pid: "/usr/bin/python3 /content/ComfyUI/main.py --port 8188"
+            worker._pid_start_ticks = lambda _pid: 98765
+            assert worker._pid_matches_comfy(4242, 98765) is True
+            assert worker._pid_matches_comfy(4242, 11111) is False
+            worker._pid_cmdline = lambda _pid: "/usr/bin/python3 -m ipykernel_launcher"
+            assert worker._pid_matches_comfy(4242, 98765) is False
+        finally:
+            worker._pid_alive = orig_alive
+            worker._pid_cmdline = orig_cmd
+            worker._pid_start_ticks = orig_ticks
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            worker.COMFY_PID_PATH = orig_pid_path
+            worker._comfy_is_up = orig_is_up
+            worker._COMFY_PROC = orig_proc
+            worker._CACHE["comfy_sig"] = orig_sig
+
+
 if __name__ == "__main__":
     test_parse_model_link()
     test_normalize_job_comfy_and_loras()
@@ -510,4 +565,5 @@ if __name__ == "__main__":
     test_stop_comfy_server_terminates_process_and_cleans_pidfile()
     test_clear_cache_detaches_hooks_and_clears_last_exc()
     test_apply_universal_offload_uses_usable_vram_and_cpu_fallback()
+    test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile()
     print("ALL_COMFY_UNIT_TESTS_PASSED")
