@@ -1,0 +1,25 @@
+name: Product CI timing
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '47 4 * * 2'
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+  actions: read
+
+jobs:
+  timing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Summarize up to 20 merged PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_latency.py

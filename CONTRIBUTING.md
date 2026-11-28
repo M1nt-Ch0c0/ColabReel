@@ -36,6 +36,8 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 `main` 的必过检查为 `PR policy` 和 `PR CI`，合并前须解决逐行评审对话。[main 合并规则](.github/rulesets/main-pr-policy.json)
 
+如果另一条 PR 先合入，使用 GitHub 的 Update branch 或把最新 `origin/main` 合入候选分支，等待新 SHA 的产品检查和评审完成。每周或手动运行 **Product CI timing** 可查看实际合入前耗时，最近 20 个样本的 P95 超过 8 分钟时会给出提醒。
+
 在仓库中也可用已登录的 GitHub CLI 只读复核某个 PR。命令会列出检查结果和对应的评审报告链接。
 
 ```bash
