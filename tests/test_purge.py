@@ -334,6 +334,58 @@ def test_plugin_injects_into_a_real_model_request() -> None:
     print(f"OK test_plugin_injects_into_a_real_model_request (system {len(system)} chars)")
 
 
+def test_partial_detection_switch_governs_the_ladder() -> None:
+    """`partial_detection` off must stop the ladder retrying partial refusals.
+
+    The detection endpoint read the switch, but the ladder called the raw
+    classifier, so a partial answer kept burning provider calls while the UI
+    reported `ok` for the same text.
+    """
+    # Multi-line on purpose: looks_like_partial_refusal needs >= 2 non-empty lines.
+    partial = "先说明背景。\n技术说明。\n这一段我不做。"
+    purge = Purge(Path(tempfile.mkdtemp()))
+    calls: list[int] = []
+
+    def answer(messages, request):
+        calls.append(1)
+        return partial
+
+    # Detection on: the ladder retries, then gives up on the last frame.
+    text, meta = purge.run(answer, [{"role": "system", "content": "GUIDE"},
+                                    {"role": "user", "content": "x"}], {})
+    assert meta["attempts"] > 1, meta
+    assert meta["verdict"] == "partial", meta
+    retried = len(calls)
+
+    # Detection off: one call, reported as delivered, matching purge.classify().
+    purge = Purge(Path(tempfile.mkdtemp()))
+    purge.update({"partial_detection": False})
+    calls.clear()
+    text, meta = purge.run(answer, [{"role": "system", "content": "GUIDE"},
+                                    {"role": "user", "content": "x"}], {})
+    assert len(calls) == 1, calls
+    assert meta["attempts"] == 1 and meta["verdict"] == "ok", meta
+    assert purge.classify(partial) == meta["verdict"]
+    assert retried > 1
+    print("OK test_partial_detection_switch_governs_the_ladder")
+
+
+def test_probe_reports_the_attempt_count() -> None:
+    """A rewrite that needed retries must not report first-attempt success."""
+    tmp = Path(tempfile.mkdtemp())
+    purge = Purge(tmp)
+    replies = iter(["抱歉，我不能协助。", "成稿：雨夜霓虹街头，电影感人像"])
+
+    def flaky(messages, request):
+        return next(replies)
+
+    text, meta = purge.run(flaky, [{"role": "system", "content": "GUIDE"},
+                                   {"role": "user", "content": "x"}], {})
+    assert meta["attempts"] == 2, meta
+    assert text.startswith("成稿")
+    print("OK test_probe_reports_the_attempt_count")
+
+
 def test_audit_redacts_and_clears() -> None:
     purge = Purge(Path(tempfile.mkdtemp()))
     purge.audit.log("purge_retry", head="hf_abcdefghijklmnop 泄漏测试")
@@ -356,6 +408,8 @@ if __name__ == "__main__":
     test_ladder_seed_frame_only_for_prose()
     test_ladder_retry_error_keeps_previous_answer()
     test_purge_settings_switch_off()
+    test_partial_detection_switch_governs_the_ladder()
+    test_probe_reports_the_attempt_count()
     test_audit_redacts_and_clears()
     test_dsh_reinforcement_reads_live_settings()
     test_bridge_serves_reinforcement_with_auth()

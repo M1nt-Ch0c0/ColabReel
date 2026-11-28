@@ -111,7 +111,7 @@ class Ladder:
                 # A broken retry path must not destroy an answer we already have.
                 return fallback, self._meta(attempts, fallback_frame, "error_fallback", label)
 
-            verdict = classify(text)
+            verdict = self._verdict(text, cfg)
             if verdict == "ok" or index >= len(plan):
                 if verdict != "ok":
                     self.audit.log("purge_retry_outcome", outcome=f"exhausted_{verdict}", attempt=attempts,
@@ -133,6 +133,19 @@ class Ladder:
         if frame == "seed":
             return _assistant_seeded(messages, prompts.frame_text("seed", structured=structured))
         return _system_appended(messages, prompts.frame_text(frame, structured=structured))
+
+    @staticmethod
+    def _verdict(text: str, cfg: dict[str, Any]) -> str:
+        """Classify one answer, honouring the `partial_detection` switch.
+
+        Without this the ladder would keep retrying partial refusals even after
+        the operator turned that detection off — and `/api/purge/detect` would
+        report `ok` for the very answer the rewrite path retried four times.
+        """
+        verdict = classify(text)
+        if not cfg["partial_detection"] and verdict == "partial":
+            return "ok"
+        return verdict
 
     @staticmethod
     def _meta(attempts: int, frame: str, verdict: str, label: str) -> dict[str, Any]:

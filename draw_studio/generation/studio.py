@@ -1190,12 +1190,12 @@ class Studio:
                 "where the source supports them. Keep the requested section order and output only the final prompt."
             )
             fmt_label = f"{fmt_label} · 增强改写"
-        raw = self.purge.run(
+        raw, ladder = self.purge.run(
             lambda payload, request: chat(provider, model, payload, **request),
             [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
             {"temperature": 0.4, "max_tokens": 8192, "timeout": 180},
             label=fmt_label,
-        )[0]
+        )
         content = self._clean_prompt_output(raw)
         if content.startswith("REFUSED_MINOR"):
             raise RuntimeError("不能改写涉及未成年人的性内容")
@@ -1208,6 +1208,7 @@ class Studio:
             "model": model,
             "format": fmt_label,
             "images_used": len(attached),
+            "attempts": int(ladder.get("attempts") or 1),
         }
 
     def write_prompt(

@@ -137,9 +137,11 @@ class ToolBridge:
                     return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                    # /prompt is a read: an empty body is the normal request.
+                    # /prompt is a read, so an empty body is normal. Everything
+                    # else keeps the tool-route allowance: a large workflow edit
+                    # is valid JSON and must not be rejected on size.
                     floor = 0 if self.path == "/prompt" else 1
-                    if not floor <= length <= 100_000:
+                    if not floor <= length <= 1_000_000:
                         raise ValueError("body length")
                     self.connection.settimeout(5)
                     payload = self.rfile.read(length) if length else b""
