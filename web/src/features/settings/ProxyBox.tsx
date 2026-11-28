@@ -30,7 +30,8 @@ function RouteForm({ initial, done }: { initial: ProxyProfile | null; done: () =
     <label className="field"><span className="fl">代理地址</span>
       <input id="proxy-url" type="password" autoComplete="new-password" spellCheck={false}
         placeholder={initial ? '留空保留已保存的地址与凭据' : 'http://host:port 或 socks5://host:port'}
-        value={url} onChange={e => setUrl(e.target.value)} required={!initial} /></label>
+        value={url} onChange={e => setUrl(e.target.value)} required={!initial} />
+      <small className="help">Docker 容器内不能填 127.0.0.1，请填宿主机网关地址（如 host.docker.internal 或网桥 IP）并允许代理局域网连接。</small></label>
     <div className="row end">
       <button type="button" className="btn sm ghost" disabled={saving} onClick={done}>取消</button>
       <button className="btn sm primary" disabled={saving || !label.trim() || (!initial && !url.trim())}>保存线路</button>

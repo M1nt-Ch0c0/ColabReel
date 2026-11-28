@@ -5,6 +5,7 @@ import time
 from fastapi import APIRouter, Body, HTTPException
 
 from .. import __version__
+from ..colab.client import ColabOAuthError
 from ..gallery import TRASH_DAYS
 from ..generation.catalog import (
     COMFY_BUILTIN_PRESETS, COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
@@ -187,8 +188,11 @@ def colab_auth(s: State):
 def colab_complete(body: dict, s: State):
     try:
         report = s.colab.complete_oauth(str(body.get("code") or ""))
+    except ColabOAuthError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(400, "Colab 授权失败，请重新获取授权码") from exc
+        s.log(f"Google Colab 授权异常 ({type(exc).__name__})")
+        raise HTTPException(400, "Colab 授权失败，请重新获取授权链接后重试") from exc
     s.studio.resume_queue()
     return report
 

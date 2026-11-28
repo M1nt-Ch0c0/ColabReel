@@ -33,16 +33,19 @@ function ColabAccount() {
   const refresh = useStore(s => s.refresh)
   const ask = useConfirm(s => s.ask)
   const [url, setUrl] = useState(''); const [code, setCode] = useState(''); const [busy, setBusy] = useState(false)
+  const [starting, setStarting] = useState(false); const [err, setErr] = useState('')
   if (!c) return null
   const start = async () => {
-    try { const r = await api.colab.authStart(); setUrl(r.auth_url); window.open(r.auth_url, '_blank', 'noopener') }
-    catch (e) { toast(e instanceof Error ? e.message : '无法开始授权', 'err') }
+    setErr(''); setStarting(true)
+    try { const r = await api.colab.authStart(); setUrl(r.auth_url); setCode(''); window.open(r.auth_url, '_blank', 'noopener') }
+    catch (e) { const msg = e instanceof Error ? e.message : '无法开始授权'; setErr(msg); toast(msg, 'err') }
+    finally { setStarting(false) }
   }
   const complete = async () => {
-    setBusy(true)
-    try { await api.colab.authComplete(code.trim()); setUrl(''); setCode(''); toast('Colab 已连接', 'ok'); refresh() }
-    catch (e) { toast(e instanceof Error ? e.message : '授权失败', 'err') }
-    setBusy(false)
+    setErr(''); setBusy(true)
+    try { await api.colab.authComplete(code.trim()); setUrl(''); setCode(''); setErr(''); toast('Colab 已连接', 'ok'); refresh() }
+    catch (e) { const msg = e instanceof Error ? e.message : '授权失败'; setErr(msg); toast(msg, 'err') }
+    finally { setBusy(false) }
   }
   const logout = async () => {
     if (!(await ask({ title: '断开 Google Colab？', body: '会清除本机保存的授权。正在运行的实例不会被释放。', ok: '断开', danger: true }))) return
@@ -63,10 +66,20 @@ function ColabAccount() {
         </>
       ) : (
         <>
-          <p className="help">连接后才能申请 GPU。授权在新窗口完成，把页面显示的授权码粘贴回来。</p>
-          {!url ? <button className="btn primary" onClick={start}>连接 Google 账号</button> : (
-            <div className="row"><input type="text" value={code} placeholder="粘贴授权码" onChange={e => setCode(e.target.value)} /><button className="btn primary" disabled={!code.trim() || busy} onClick={complete}>完成</button></div>
+          <p className="help">连接后才能申请 GPU。授权在新窗口完成，把页面显示的授权码粘贴回来；如处于受限网络或 Docker 环境，请先在下方「出口线路」配置代理。</p>
+          {!url ? <button className="btn primary" disabled={starting} onClick={start}>{starting ? '正在生成…' : '连接 Google 账号'}</button> : (
+            <>
+              <div className="row">
+                <input type="text" value={code} placeholder="粘贴授权码" onChange={e => { setCode(e.target.value); if (err) setErr('') }} />
+                <button className="btn primary" disabled={!code.trim() || busy} onClick={complete}>{busy ? '验证中…' : '完成'}</button>
+              </div>
+              <div className="row wrap">
+                <a className="btn sm ghost" href={url} target="_blank" rel="noopener noreferrer">打开授权页 ↗</a>
+                <button className="btn sm ghost" disabled={starting || busy} onClick={start}>重新获取链接</button>
+              </div>
+            </>
           )}
+          {err && <div className="warnbox" role="alert">{err}</div>}
         </>
       )}
     </section>
