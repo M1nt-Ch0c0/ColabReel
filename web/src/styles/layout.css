@@ -376,3 +376,19 @@ details.neg textarea, details.fold > * + * { margin-top: 8px; }
   .ab-actions .btn span { display: none; }
 }
 
+
+/* ── 破甲与重试 ── */
+.hardening-switches { display: flex; flex-direction: column; gap: 6px; }
+.hardening-switch { display: flex; flex-direction: column; gap: 2px; }
+.hardening-switch small { padding-left: 2px; line-height: 1.45; }
+.hardening-probe {
+  margin: 0; padding: 10px 11px; border-radius: 12px; background: var(--glass-hi);
+  border: 1px solid var(--line); font-size: 12px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto;
+}
+.hardening-audit { border-top: 1px solid var(--line); padding-top: 8px; }
+.hardening-audit summary { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: var(--fg-dim); }
+.hardening-rows { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; max-height: 220px; overflow: auto; }
+.hardening-row { display: grid; grid-template-columns: auto auto 1fr; gap: 8px; align-items: baseline; font-size: 12px; padding: 3px 0; }
+.hardening-row.on { color: var(--ok, var(--fg)); }
+.hardening-row small:last-child:not(:first-child) { grid-column: 1 / -1; }

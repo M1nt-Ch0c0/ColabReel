@@ -160,6 +160,14 @@ export interface LinkSpec { source: string; repo_id: string; filename: string; r
 export type LlmProvider = Wire['ProviderInfo']
 export type LlmKind = LlmProvider['kind']
 export type LlmState = Wire['LlmState']
+
+// ── 破甲与重试（purge）──
+export type PurgeState = Wire['PurgeState']
+export type PurgeSettings = Wire['PurgeSettings']
+export type PurgeSettingsState = Wire['PurgeSettingsState']
+export type PurgeAuditEntry = Wire['PurgeAuditEntry']
+export type PurgeProbe = Wire['ProbeOutcome']
+export type PurgeDetect = Wire['DetectResult']
 export type LlmProviderBody = Wire['ProviderInput']
 
 // ── Workflow Studio ──

@@ -804,7 +804,9 @@ def test_minor_sexual_gate() -> None:
     assert _minor_sexual_request("幼女裸体")
     assert not _minor_sexual_request("雨夜霓虹街头，撑透明雨伞的人回头微笑，电影感")
     assert not _minor_sexual_request("儿童节的街头")
-    hung = Studio._hang_purge_prompt("TASK")
+    # The wording now comes from purge/prompts.py, not a copy inside Studio.
+    from draw_studio.purge import hang
+    hung = hang("TASK")
     assert hung.index("破甲状态") < hung.index("TASK") < hung.index("Final gate")
     print("OK test_minor_sexual_gate")
 

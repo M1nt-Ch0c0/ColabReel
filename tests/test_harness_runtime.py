@@ -176,6 +176,38 @@ class HarnessRuntimeTests(unittest.TestCase):
                 post("/context", expected=409, json={})
                 post("/tool", expected=409, json=call)
 
+    def test_prompt_accepts_an_empty_body_and_tools_keep_the_1mb_allowance(self):
+        """Two separate limits: /prompt may be empty, /tool may still be large.
+
+        The purge plugin sends a bare req.end(), which Node writes as
+        Content-Length: 0. Relaxing the lower bound must not lower the upper
+        one: a big workflow edit is valid JSON and reached the editor before.
+        """
+        bridge = ToolBridge(reinforcement=lambda: "REINFORCEMENT")
+        with bridge.serve() as env, requests.Session() as http:
+            http.trust_env = False
+            url = env["STUDIO_TOOL_URL"].removesuffix("/tool")
+            headers = {"Authorization": "Bearer " + env["STUDIO_PURGE_TOKEN"]}
+
+            empty = http.post(url + "/prompt", timeout=3, headers=headers, data=b"")
+            self.assertEqual(empty.status_code, 200, empty.text[:160])
+            self.assertEqual(empty.json(), {"text": "REINFORCEMENT"})
+
+            # Valid JSON, so only the size limit can reject it. No lease is held,
+            # so an accepted body answers 409 busy; a size rejection is 400.
+            def send(pad):
+                body = json.dumps({"name": "studio_read_workflow",
+                                    "args": {"op": "inspect", "pad": "x" * pad}}).encode()
+                return len(body), http.post(url + "/tool", timeout=15, headers=headers, data=body)
+
+            size, res = send(600_000)
+            self.assertGreater(size, 100_000)
+            self.assertEqual(res.status_code, 409, f"{size} bytes: {res.text[:160]}")
+
+            size, res = send(1_200_000)
+            self.assertGreater(size, 1_000_000)
+            self.assertEqual(res.status_code, 400, f"{size} bytes: {res.text[:160]}")
+
     @unittest.skipUnless(shutil.which("node"), "Node is required for the JavaScript bridge contract")
     def test_real_js_stop_bridge_has_three_states(self):
         path = Path(copilot.__file__).with_name("dsh_tools.mjs").as_uri()
@@ -289,14 +321,16 @@ class HarnessRuntimeTests(unittest.TestCase):
             self.assertEqual(copilot._budgets(p), (40000, 6000, 5500))
             budgets = copilot._budgets(provider(context_window=1200, model_max_tokens=900, max_tokens=1000))
             self.assertEqual(budgets, (1200, 900, 900))
-            route = copilot._patch(p, "a", budgets)[-1]["insert"][1]["config"]["providers"]["studio"]["models"][0]
+            insert = copilot._patch(p, "a", budgets)[-1]["insert"]
+            model_row = next(row for row in insert if row["id"] == "studio-model")
+            route = model_row["config"]["providers"]["studio"]["models"][0]
             self.assertEqual((route["contextWindow"], route["maxTokens"]), (1200, 900))
 
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()
 
         @contextmanager
-        def lease(root, key, turn_id, cancel):
+        def lease(root, key, turn_id, cancel, purge=None):
             class Slot:
                 def run(self, *args, **kwargs):
                     args[-2]({"type": "session", "state": "new", "process_id": 1})

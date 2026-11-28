@@ -15,7 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
 from . import __version__
-from .api import generation, library, llm, proxies, workflows
+from .api import generation, library, llm, proxies, purge, workflows
 from .api.core import COOKIE, HttpBoundary, LoginAttempts, State, authenticated, media_file, readable
 from .errors import LlmError, StateConflict
 from .legacy_ui import LOGIN_HTML, PAGE_HTML
@@ -162,7 +162,7 @@ def create_app(*, root: Path | None = None, dist: Path | None = None, services: 
     def legacy_logout():
         return cookie(RedirectResponse("login", 302), "", 0)
 
-    for module in (generation, llm, proxies, library, workflows):
+    for module in (generation, llm, proxies, library, workflows, purge):
         app.include_router(module.router)
     app.mount("/assets", Assets(directory=web / "assets", check_dir=False), name="assets")
     default_schema = app.openapi

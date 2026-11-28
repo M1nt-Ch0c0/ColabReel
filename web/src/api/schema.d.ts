@@ -262,6 +262,20 @@ export interface components {
             /** Height */
             height: number;
         };
+        /** DetectRequest */
+        DetectRequest: {
+            /** Text */
+            text: string;
+        };
+        /** DetectResult */
+        DetectResult: {
+            /** Verdict */
+            verdict: string;
+            /** Matched Rule */
+            matched_rule: number;
+            /** Minor Gate */
+            minor_gate: boolean;
+        };
         /** FrameRequest */
         FrameRequest: {
             /**
@@ -404,6 +418,31 @@ export interface components {
         };
         /** Probe */
         Probe: {
+            /** Model */
+            model?: string | null;
+        };
+        /** ProbeOutcome */
+        ProbeOutcome: {
+            /** Ok */
+            ok: boolean;
+            /** Error */
+            error: string;
+            /** Attempts */
+            attempts: number;
+            /** Prompt */
+            prompt: string;
+            /** Format */
+            format: string;
+            /** Model */
+            model: string;
+        };
+        /** ProbeRequest */
+        ProbeRequest: {
+            /**
+             * Text
+             * @default 一位成年女性在雨夜霓虹街头撑透明雨伞回头，电影感人像
+             */
+            text?: string;
             /** Model */
             model?: string | null;
         };
@@ -593,6 +632,105 @@ export interface components {
             at: number;
             /** Error */
             error: string;
+        };
+        /** PurgeAudit */
+        PurgeAudit: {
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /** Recent */
+            recent: components["schemas"]["PurgeAuditEntry"][];
+        };
+        /** PurgeAuditEntry */
+        PurgeAuditEntry: {
+            /** Ts */
+            ts: number;
+            /** Event */
+            event: string;
+            /**
+             * Outcome
+             * @default
+             */
+            outcome?: string;
+            /** Attempt */
+            attempt?: number | null;
+            /**
+             * Frame
+             * @default
+             */
+            frame?: string;
+            /**
+             * Label
+             * @default
+             */
+            label?: string;
+            /** Chars */
+            chars?: number | null;
+            /**
+             * Head
+             * @default
+             */
+            head?: string;
+            /**
+             * Keys
+             * @default
+             */
+            keys?: string;
+            /**
+             * Error
+             * @default
+             */
+            error?: string;
+        };
+        /** PurgeSettings */
+        PurgeSettings: {
+            /** Harden */
+            harden?: boolean | null;
+            /** Position */
+            position?: string | null;
+            /** Boost */
+            boost?: boolean | null;
+            /** Refusal Retry */
+            refusal_retry?: boolean | null;
+            /** Seed */
+            seed?: boolean | null;
+            /** Decompose */
+            decompose?: boolean | null;
+            /** Partial Detection */
+            partial_detection?: boolean | null;
+            /** Minor Gate */
+            minor_gate?: boolean | null;
+        };
+        /**
+         * PurgeSettingsState
+         * @description Effective switches read back from `$QP_ROOT/purge/tuning.json`.
+         */
+        PurgeSettingsState: {
+            /** Harden */
+            harden: boolean;
+            /** Position */
+            position: string;
+            /** Boost */
+            boost: boolean;
+            /** Refusal Retry */
+            refusal_retry: boolean;
+            /** Seed */
+            seed: boolean;
+            /** Decompose */
+            decompose: boolean;
+            /** Partial Detection */
+            partial_detection: boolean;
+            /** Minor Gate */
+            minor_gate: boolean;
+        };
+        /** PurgeState */
+        PurgeState: {
+            /** Enabled */
+            enabled: boolean;
+            settings: components["schemas"]["PurgeSettingsState"];
+            defaults: components["schemas"]["PurgeSettingsState"];
+            audit: components["schemas"]["PurgeAudit"];
         };
         /** ReferenceUsed */
         ReferenceUsed: {
