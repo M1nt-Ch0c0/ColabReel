@@ -45,7 +45,9 @@ def main():
         run = gh("api", f"repos/{repo}/actions/runs/{run_id}", allow_missing=True)
         if not run or run["path"] != ".github/workflows/quality.yml" or run["conclusion"] != "success" or run["updated_at"] > merged_at:
             continue
-        seconds = (datetime.fromisoformat(run["updated_at"]) - datetime.fromisoformat(run["run_started_at"])).total_seconds()
+        finished = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+        started = datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00"))
+        seconds = (finished - started).total_seconds()
         rows.append((number, run_id, int(seconds)))
         if len(rows) == LIMIT:
             break
