@@ -59,6 +59,8 @@ npm --prefix web run dev:mock
 
 ## 在本地复核 PR CI
 
+Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件，经由真实的提交接口、队列、文件传输和作品库验收成功、远端错误及释放流程。`Upstream compatibility` 在 worker、模型目录或探针变化时另行运行，也支持手动运行及每周巡检。它匿名核对 HF 文件清单，在 CPU 上加载固定版本及上游最新版本的 Diffusers、ComfyUI 与 GGUF 节点，核对工作流节点和端口。两条路径都无需 Colab 凭据、模型权重或 GPU。上游故障显示在独立检查中，详细 SHA 见 Actions 摘要。
+
 使用 Python 3.13、Node 22、pnpm 10.32.1、ffmpeg/ffprobe 和支持 H.264/AAC 的 Chrome，ChromeDriver 需与浏览器匹配。激活 Python 虚拟环境后在仓库根目录运行以下命令。
 
 ```bash
