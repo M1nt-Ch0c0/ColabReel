@@ -46,6 +46,8 @@ python3 .github/scripts/pr_policy.py 123
 
 ## 本地开发入口
 
+维护者可以在 Actions 手动运行 **Diagnose a failed product run**，选择 `main` 并输入失败的 Product quality 运行 ID。摘要列出失败任务、可读的 JUnit 报告及已识别的测试。勾选 AI 时，仅将可信源码中已有的测试名、异常类别和任务标识交给 Gemini。可用 `CI_TRIAGE_MODEL` 为诊断单独选模型，默认使用评审的 `GEMINI_MODEL`。建议写在诊断运行的 Summary 中，供维护者复核和补回归用例。
+
 按[部署与运维](docs/deployment.md#不使用-docker)安装本地依赖。修改前端、暂时不连接 Colab 时，可用模拟数据预览界面：
 
 ```bash
