@@ -48,6 +48,8 @@ python3 .github/scripts/pr_policy.py 123
 
 维护者可以在 Actions 手动运行 **Diagnose a failed product run**，选择 `main` 并输入失败的 Product quality 运行 ID。摘要列出失败任务、可读的 JUnit 报告及已识别的测试。勾选 AI 时，仅将可信源码中已有的测试名、异常类别和任务标识交给 Gemini。可用 `CI_TRIAGE_MODEL` 为诊断单独选模型，默认使用评审的 `GEMINI_MODEL`。建议写在诊断运行的 Summary 中，供维护者复核和补回归用例。
 
+勾选 `use_cpu` 可单独使用托管 runner 的 CPU 分析失败，同时勾选 `use_ai` 时优先使用 Gemini。CPU 路径下载并校验固定版本的 llama.cpp 和约 1.12 GB 的 Qwen2.5-1.5B-Instruct GGUF，只对本次手动诊断生效。模型只在对应任务的预设调查步骤中排序，复跑命令由仓库直接给出。`diagnosis` 附件包含识别后的证据与成功生成的建议。两个选项都关闭时仅展示测试证据。
+
 按[部署与运维](docs/deployment.md#不使用-docker)安装本地依赖。修改前端、暂时不连接 Colab 时，可用模拟数据预览界面：
 
 ```bash
