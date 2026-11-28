@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ..errors import LlmRefusal
 from . import prompts
 from .audit import Audit
 from .detect import classify, looks_like_partial_refusal
@@ -97,6 +98,19 @@ class Ladder:
             attempts = index + 1
             try:
                 text = chat(payload, request)
+            except LlmRefusal as exc:
+                # A provider-side refusal is a delivered answer, not a transport
+                # failure: advance through the frames instead of giving up. The
+                # message text cannot be classified — it is our own wording — so
+                # the verdict is forced rather than inferred.
+                self.audit.log("purge_retry", outcome="refused", attempt=attempts,
+                               frame=frame or "none", label=label, error=str(exc))
+                if index >= len(plan):
+                    self.audit.log("purge_retry_outcome", outcome="exhausted_refused",
+                                   attempt=attempts, frame=frame or "none", label=label)
+                    return str(exc), self._meta(attempts, frame or "", "refused", label)
+                fallback, fallback_frame = str(exc), frame or ""
+                continue
             except Exception as exc:  # noqa: BLE001 — provider errors must not mask the refusal
                 self.audit.log(
                     "purge_retry_outcome",

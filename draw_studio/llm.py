@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-from .errors import LlmError
+from .errors import LlmError, LlmRefusal
 from .proxy import is_local_or_private_host
 
 
@@ -348,7 +348,7 @@ def chat(p: Provider, model: str, messages: list[dict], *, max_tokens: int, time
         if p.kind == "openai":
             msg = data["choices"][0]["message"]
             if msg.get("refusal"):
-                raise LlmError(502, "模型拒绝了这次请求")
+                raise LlmRefusal(502, "模型拒绝了这次请求")
             content = msg["content"]
             if isinstance(content, list):
                 content = "".join(part["text"] for part in content if part.get("type") == "text")

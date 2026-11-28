@@ -375,6 +375,60 @@ def test_partial_detection_switch_governs_the_ladder() -> None:
     print("OK test_partial_detection_switch_governs_the_ladder")
 
 
+def test_provider_side_refusal_reaches_the_ladder() -> None:
+    """An OpenAI refusal field is a delivered answer, not a transport failure.
+
+    `llm.py` used to raise a plain LlmError, which the ladder re-raised on the
+    first attempt, so a provider-side refusal failed the rewrite with no retry
+    even though `refusal_retry` was on.
+    """
+    from draw_studio.errors import LlmRefusal
+
+    purge = Purge(Path(tempfile.mkdtemp()))
+    calls: list[int] = []
+
+    def refuses_once(messages, request):
+        calls.append(1)
+        if len(calls) == 1:
+            raise LlmRefusal(502, "模型拒绝了这次请求")
+        return "成稿：雨夜霓虹街头"
+
+    text, meta = purge.run(refuses_once, [{"role": "system", "content": "GUIDE"},
+                                          {"role": "user", "content": "x"}], {})
+    assert len(calls) == 2 and meta["attempts"] == 2, meta
+    assert text.startswith("成稿")
+
+    # Exhausting every frame returns the refusal instead of looping.
+    purge = Purge(Path(tempfile.mkdtemp()))
+    calls.clear()
+
+    def always(messages, request):
+        calls.append(1)
+        raise LlmRefusal(502, "模型拒绝了这次请求")
+
+    text, meta = purge.run(always, [{"role": "system", "content": "GUIDE"},
+                                    {"role": "user", "content": "x"}], {})
+    assert meta["verdict"] == "refused" and meta["attempts"] == len(calls) > 1, meta
+
+    # A transport error must still fail fast rather than burn provider calls.
+    purge = Purge(Path(tempfile.mkdtemp()))
+    calls.clear()
+
+    def broken(messages, request):
+        calls.append(1)
+        raise ConnectionError("boom")
+
+    try:
+        purge.run(broken, [{"role": "system", "content": "GUIDE"},
+                           {"role": "user", "content": "x"}], {})
+    except ConnectionError:
+        pass
+    else:
+        raise AssertionError("a transport error must not be retried silently")
+    assert len(calls) == 1, calls
+    print("OK test_provider_side_refusal_reaches_the_ladder")
+
+
 def test_probe_reports_the_attempt_count() -> None:
     """A rewrite that needed retries must not report first-attempt success."""
     tmp = Path(tempfile.mkdtemp())
@@ -414,6 +468,7 @@ if __name__ == "__main__":
     test_ladder_retry_error_keeps_previous_answer()
     test_purge_settings_switch_off()
     test_partial_detection_switch_governs_the_ladder()
+    test_provider_side_refusal_reaches_the_ladder()
     test_probe_reports_the_attempt_count()
     test_audit_redacts_and_clears()
     test_dsh_reinforcement_reads_live_settings()
