@@ -285,7 +285,8 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertIn("host.docker.internal", bypassed["NO_PROXY"])
 
         with local_runtime(self.root) as runtime:
-            runtime.studio.llm.save(kind="openai", name="P1", base_url_value="http://127.0.0.1:9999/v1", api_key="k1", models=["m1"])
+            saved = runtime.studio.llm.save(kind="openai", name="P1", base_url_value="http://127.0.0.1:9999/v1", api_key="k1", models=["m1"])
+            pid = saved["providers"][0]["id"]
             daemon = dsh_daemon.DshWebDaemon(runtime)
             work_dir, env_keys, (patch_path, sig) = daemon._write_patch()
             self.assertEqual(stat.S_IMODE(daemon.home.stat().st_mode), 0o700)
@@ -293,11 +294,17 @@ class HarnessRuntimeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(patch_path.stat().st_mode), 0o600)
             self.assertTrue(env_keys)
             self.assertTrue(sig)
-            patch_data = json.loads(patch_path.read_text(encoding="utf-8"))
+            patch_raw = patch_path.read_text(encoding="utf-8")
+            self.assertNotIn("k1", patch_raw)
+            patch_data = json.loads(patch_raw)
             insert = patch_data[-1]["insert"]
             preset = next(item for item in insert if item["id"] == "preset-colabreel")
             self.assertEqual(preset["config"]["id"], "colabreel")
             self.assertEqual(insert[-1]["id"], "colabreel-bridge")
+            # Rotating API key changes provider signature so running idle daemon refreshes credentials.
+            runtime.studio.llm.save(kind="openai", name="P1", base_url_value="http://127.0.0.1:9999/v1", api_key="k2-rotated", models=["m1"], provider_id=pid)
+            _, _, (_, sig_rotated) = daemon._write_patch()
+            self.assertNotEqual(sig, sig_rotated)
 
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()

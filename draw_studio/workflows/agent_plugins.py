@@ -38,6 +38,18 @@ def prune_profiles(root):
         shutil.rmtree(legacy, ignore_errors=True)
 
 
+def _compat_plugin() -> dict:
+    return {
+        "id": "colabreel",
+        "name": "colabreel-dsh-plugin",
+        "version": "1.0.0",
+        "description": "ColabReel dsh-web 模式与内置技能插件",
+        "tool": TOOL,
+        "installed": True,
+        "enabled": True,
+    }
+
+
 def inventory(root, dsh=None):
     from .agent_tools import TOOL_LABELS
 
@@ -45,6 +57,7 @@ def inventory(root, dsh=None):
         status = dsh.status(wait=False)
         return {
             "builtin_tools": TOOL_LABELS,
+            "plugin": _compat_plugin(),
             "web_url": status.get("web_url"),
             "running": bool(status.get("running")),
             "preset": status.get("preset") or "colabreel",
@@ -53,6 +66,7 @@ def inventory(root, dsh=None):
         }
     return {
         "builtin_tools": TOOL_LABELS,
+        "plugin": _compat_plugin(),
         "web_url": None,
         "running": False,
         "preset": "colabreel",

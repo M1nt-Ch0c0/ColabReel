@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -200,7 +201,8 @@ class DshWebDaemon:
                     ],
                     "retryPolicy": {"mode": "normal", "maxRetries": 0},
                 }
-                sig_items.append((pid, provider.kind, base, tuple(provider.models)))
+                key_digest = hashlib.sha256(provider.key.encode("utf-8")).hexdigest()[:16]
+                sig_items.append((pid, provider.kind, base, tuple(provider.models), key_digest))
         except Exception:
             pass
         return providers_cfg, env_keys, tuple(sig_items)
@@ -298,12 +300,12 @@ class DshWebDaemon:
                 **legacy_env,
                 "DSH_HOME": str(self.home),
             }
-            launch = [
-                "/bin/sh", "-c", 'umask 077; exec "$@"', "colabreel-dsh-web",
+            cmd = [
                 *resolve_bundled_launch_args(), "--profile", "web",
                 "--patch", str(patch_path),
                 "--no-open", "--host", self.host, "--port", str(self.requested_port),
             ]
+            launch = ["/bin/sh", "-c", 'umask 077; exec "$@"', "colabreel-dsh-web", *cmd] if os.name == "posix" else cmd
             proc = subprocess.Popen(
                 launch,
                 stdin=subprocess.DEVNULL,

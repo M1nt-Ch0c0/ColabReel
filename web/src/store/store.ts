@@ -76,6 +76,7 @@ interface Store {
   wfData: WorkflowsResponse | null; wfRun: WfRun | null
   llm: LlmState | null
   dsh: DshStatus | null
+  modelSource: 'dsh' | 'legacy' | null
   hardening: PurgeState | null
   libraryOpen: boolean
   loadLlm: () => Promise<void>
@@ -145,6 +146,7 @@ export const useStore = create<Store>((set, get) => ({
   wfData: null, wfRun: null,
   llm: null,
   dsh: null,
+  modelSource: null,
   hardening: null,
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),

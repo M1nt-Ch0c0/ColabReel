@@ -36,6 +36,7 @@ export interface components {
             builtin_tools: {
                 [key: string]: string;
             };
+            plugin: components["schemas"]["AgentPlugin"];
             /** Web Url */
             web_url?: string | null;
             /**
@@ -62,6 +63,23 @@ export interface components {
             role: "user" | "assistant";
             /** Text */
             text: string;
+        };
+        /** AgentPlugin */
+        AgentPlugin: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Version */
+            version: string;
+            /** Description */
+            description: string;
+            /** Tool */
+            tool: string;
+            /** Installed */
+            installed: boolean;
+            /** Enabled */
+            enabled: boolean;
         };
         /** AgentTurn */
         AgentTurn: {
@@ -100,6 +118,11 @@ export interface components {
             draft_id?: string | null;
             /** Turn Id */
             turn_id?: string | null;
+            /**
+             * Reload Plugins
+             * @default false
+             */
+            reload_plugins?: boolean;
         };
         /** AssetInfo */
         AssetInfo: {
@@ -517,6 +540,14 @@ export interface components {
              * Format: password
              */
             password: string;
+        };
+        /** PluginAction */
+        PluginAction: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "install" | "enable" | "disable" | "remove";
         };
         /** Probe */
         Probe: {

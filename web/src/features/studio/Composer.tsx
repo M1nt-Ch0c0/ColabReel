@@ -72,7 +72,8 @@ export function Composer() {
       const state = useStore.getState()
       const dsh = state.dsh
       const dshOwn = !!(dsh?.routable && dsh.default_model?.provider && !dsh.default_model.provider.startsWith('studio-'))
-      const active = dshOwn ? undefined : state.llm?.active
+      const useLegacy = (state.modelSource === 'legacy' || !dshOwn) && !!state.llm?.active
+      const active = useLegacy ? state.llm?.active : undefined
       const r = await api.rewrite({
         provider_id: active?.provider_id, model: active?.model,
         text: draft.idea.trim(), mode: video ? 'video' : 'image', workflow: draft.workflow, num_frames: draft.frames,
@@ -225,6 +226,7 @@ const KIND_LABEL: Record<LlmKind, string> = { openai: 'OpenAI', anthropic: 'Anth
 function ModelPicker() {
   const dsh = useStore(s => s.dsh)
   const llm = useStore(s => s.llm)
+  const modelSource = useStore(s => s.modelSource)
   const open = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
 
@@ -237,10 +239,12 @@ function ModelPicker() {
       ? <a className="btn sm ghost model-pick empty" href={dsh.web_url} target="_blank" rel="noopener noreferrer">去 dsh-web 配模型 ↗</a>
       : <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'llm' })}>配置改写模型</button>
   }
-  const dshDefault = dsh?.routable && dsh.default_model && !dsh.default_model.provider.startsWith('studio-')
-    ? `dsh::${dsh.default_model.provider}::${dsh.default_model.model}`
+  const dshOwn = !!(dsh?.routable && dsh.default_model && !dsh.default_model.provider.startsWith('studio-'))
+  const dshDefault = dshOwn
+    ? `dsh::${dsh!.default_model!.provider}::${dsh!.default_model!.model}`
     : ''
-  const value = dshDefault || (llm?.active ? `legacy::${llm.active.provider_id}::${llm.active.model}` : '')
+  const useLegacy = (modelSource === 'legacy' || !dshOwn) && !!llm?.active
+  const value = useLegacy ? `legacy::${llm!.active!.provider_id}::${llm!.active!.model}` : dshDefault
   const choose = async (v: string) => {
     if (v === '__dsh' && dsh?.web_url) { window.open(dsh.web_url, '_blank', 'noopener,noreferrer'); return }
     if (v === '__settings') { open('settings', { focus: 'llm' }); return }
@@ -248,9 +252,14 @@ function ModelPicker() {
     const model = rest.join('::')
     try {
       if (kind === 'dsh') {
-        useStore.setState({ dsh: await api.wf.selectDshModel(pid, model) })
+        useStore.setState({ dsh: await api.wf.selectDshModel(pid, model), modelSource: 'dsh' })
       } else {
-        useStore.setState({ llm: await api.llm.setActive(pid, model) })
+        useStore.setState({ llm: await api.llm.setActive(pid, model), modelSource: 'legacy' })
+        if (dsh?.running && routableSet.has(`studio-${pid}`)) {
+          try {
+            useStore.setState({ dsh: await api.wf.selectDshModel(`studio-${pid}`, model) })
+          } catch { /* dsh 刚变更配置重加载时保留前端 modelSource 偏好即可 */ }
+        }
       }
     } catch (e) { toast(e instanceof Error ? e.message : '切换失败', 'err') }
   }

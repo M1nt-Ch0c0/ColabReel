@@ -227,6 +227,8 @@ class WebTests(unittest.TestCase):
             (prefix + "/turn", {**turn, "run_id": run["id"], "topic": "Stale"}, 409,
              "revision_conflict", {"current_revision": editor_revision(run)}),
             (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "plugin_unavailable", {}),
+            (prefix + "/plugins/unknown", {"action": "install"}, 400, "invalid_argument", {}),
+            (prefix + "/plugins/colabreel-dsh-plugin", {"action": "enable"}, 409, "plugin_unavailable", {}),
         ]
         for path, payload, status, code, details in cases:
             with self.subTest(code=code, path=path):

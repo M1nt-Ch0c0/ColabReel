@@ -59,6 +59,7 @@ class AgentTurn(BaseModel):
     run_id: str | None = Field(default=None, max_length=80)
     draft_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     turn_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    reload_plugins: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -154,8 +155,23 @@ class DshModelSelect(BaseModel):
     reasoning_effort: str | None = None
 
 
+class PluginAction(BaseModel):
+    action: Literal["install", "enable", "disable", "remove"]
+
+
+class AgentPlugin(BaseModel):
+    id: str
+    name: str
+    version: str
+    description: str
+    tool: str
+    installed: bool
+    enabled: bool
+
+
 class AgentInventory(BaseModel):
     builtin_tools: dict[str, str]
+    plugin: AgentPlugin
     web_url: str | None = None
     running: bool = False
     preset: str = "colabreel"
@@ -166,6 +182,13 @@ class AgentInventory(BaseModel):
 @readable(router, "/agent/plugins", response_model=AgentInventory)
 def agent_plugin_list(s: State):
     return agent_plugins.inventory(s.root, getattr(s, "dsh", None))
+
+
+@router.post("/agent/plugins/{package}", response_model=AgentInventory, deprecated=True)
+def agent_plugin_action(package: str, body: PluginAction, s: State):
+    if package not in {"colabreel-dsh-plugin", agent_plugins.TOOL}:
+        raise HarnessError("invalid_argument")
+    raise HarnessError("plugin_unavailable")
 
 
 @readable(router, "/agent/dsh", response_model=DshStatus)

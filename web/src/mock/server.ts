@@ -550,6 +550,15 @@ function body<T>(b: unknown): T { return (b || {}) as T }
 const timingTool = 'studio_shot_timing'
 const agentInventory: AgentPlugins = {
   builtin_tools: Object.fromEntries([...STATIC_TOOLS, timingTool].map(name => [name, toolLabel(name)])),
+  plugin: {
+    id: 'colabreel',
+    name: 'colabreel-dsh-plugin',
+    version: '1.0.0',
+    description: 'ColabReel dsh-web 模式与内置技能插件',
+    tool: timingTool,
+    installed: true,
+    enabled: true,
+  },
   web_url: 'http://127.0.0.1:3080',
   running: true,
   preset: 'colabreel',
