@@ -512,6 +512,23 @@ class StudioV3Tests(unittest.TestCase):
             time.sleep(0.05)
         raise AssertionError("Workflow run timed out")
 
+    def test_failed_stitch_cleans_partial_files(self) -> None:
+        run = self.wf.create_run({"workflow_id": "builtin:agent-long-video"})
+        step = {"id": "final_cut", "config": {"clip_round_ids": ["001"]}}
+        staged = []
+
+        def fail(_clips, output, thumb, **_kwargs):
+            for path in (output, thumb):
+                path.write_bytes(b"partial")
+                staged.append(path)
+            raise RuntimeError("interrupted stitch")
+
+        with mock.patch.object(self.wf.store, "media_path", return_value=("video", self.tmp / "clip.mp4")), \
+             mock.patch.object(video, "stitch_videos", side_effect=fail), self.assertRaisesRegex(RuntimeError, "interrupted stitch"):
+            self.wf._exec_video_stitch(run, step)
+        self.assertFalse(any(path.exists() for path in staged))
+        self.assertEqual(self.wf.get_run(run["id"])["assets"], [])
+
     def test_full_7_step_agent_pipeline_and_tab_ref_isolation(self) -> None:
         # Put a sentinel user reference in Tab 1/2 to guarantee workflows NEVER touch it!
         tab1_sentinel = make_png(64, 64, (255, 0, 0))
@@ -594,6 +611,9 @@ class StudioV3Tests(unittest.TestCase):
             out_mp4.write_bytes(b"\x00\x00\x00\x20ftypisom" + (b"\x01" * 4096))
             if out_thumb:
                 out_thumb.write_bytes(b"\xff\xd8\xff" + (b"\x00" * 200))
+                assets = self.wf.get_run(run_id)["assets"]
+                self.assertNotIn(out_thumb.name, [asset["filename"] for asset in assets])
+            self.assertIsNone(self.wf.asset_path(run_id, out_mp4.name))
             return {"duration_s": 9.65, "clip_count": 2, "width": 1280, "height": 768, "fps": 24, "transition": "fade"}
 
         def fake_write_prompt_rich(text, **kwargs):
