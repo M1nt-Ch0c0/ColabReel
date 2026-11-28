@@ -104,9 +104,12 @@ def _proxy_env(provider, environ):
 
 
 def _profile_signature(provider, model, *, budgets=None, environ=None):
+    # The purge plugin is loaded by absolute path, so editing it must rebuild the process.
+    plugin = Path(__file__).with_name("purge_prompt.mjs")
     return (provider.id, provider.kind, provider.base, provider.key, model,
             budgets if budgets is not None else _budgets(provider),
-            _proxy_settings(os.environ if environ is None else environ))
+            _proxy_settings(os.environ if environ is None else environ),
+            plugin.read_bytes() if plugin.is_file() else None)
 
 
 def _patch(provider, model, budgets):
@@ -120,6 +123,8 @@ def _patch(provider, model, budgets):
         {"id": "studio-tools", "name": str(Path(__file__).with_name("dsh_tools.mjs").resolve()),
          "config": {"tools": [{"name": n, "description": desc, "parameters": schema}
                               for n, (desc, schema) in TOOLS.items()]}},
+        # Persona is fixed at process start, so reinforcement is injected per step.
+        {"id": "studio-purge", "name": str(Path(__file__).with_name("purge_prompt.mjs").resolve())},
         {"id": "studio-model", "name": "@deepseek-ai/dsh-llm-pi-ai", "config": {"providers": {"studio": route}}},
     ]}]
 
@@ -163,9 +168,11 @@ def _close_harness(harness):
 
 
 class Conversation:
-    def __init__(self, root, key, persistent):
+    def __init__(self, root, key, persistent, purge=None):
         self.root = Path(root).resolve()
         self.key = key
+        # Read on every model step so a settings change needs no restart.
+        self.purge = purge
         self.home = agent_plugins.profile_home(self.root)
         self.persistent = persistent
         self.temp = None
@@ -194,7 +201,7 @@ class Conversation:
 
     @contextmanager
     def _start(self, profile, patch_file, work, provider, model, budgets, environ, resume):
-        bridge = ToolBridge()
+        bridge = ToolBridge(reinforcement=self.purge.dsh_section if self.purge else None)
         with ExitStack() as resources:
             bridge_env = resources.enter_context(bridge.serve())
             # The SDK merges env and has no umask option. Set it only in the child.
@@ -424,7 +431,7 @@ class HarnessSessions:
                 self.changed.notify_all()
 
     @contextmanager
-    def lease(self, root, key, turn_id, cancel):
+    def lease(self, root, key, turn_id, cancel, purge=None):
         persistent = key is not None
         key = key or "once-" + secrets.token_hex(16)
         victim = None
@@ -441,7 +448,7 @@ class HarnessSessions:
                         raise HarnessError("busy")
                     self.entries.pop(victim.key)
                     self.disposing.add(victim.key)
-                slot = Conversation(root, key, persistent)
+                slot = Conversation(root, key, persistent, purge)
                 self.entries[key] = slot
             self.entries.move_to_end(key)
             slot.active = turn_id, cancel
@@ -562,7 +569,9 @@ async def turn_events(editor, provider, model, prompt, base_revision, conversati
 
         editor.cancel = cancel
         try:
-            with runtime.harness_sessions.lease(runtime.root, conversation_key, turn_id, cancel) as slot:
+            with runtime.harness_sessions.lease(
+                    runtime.root, conversation_key, turn_id, cancel,
+                    getattr(getattr(runtime, "studio", None), "purge", None)) as slot:
                 if conversation_key:
                     saved = runtime.workflows.get_run(conversation_key)
                     if not saved and editor.run_id:

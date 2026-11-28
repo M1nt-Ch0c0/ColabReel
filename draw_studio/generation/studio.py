@@ -29,6 +29,7 @@ from ..gallery import Store
 from ..llm import Providers, chat
 from ..logs import LogBuffer
 from ..proxy import ProxyProfiles
+from ..purge import Purge
 from .catalog import (
     COMFY_PRESETS_MAX, DEFAULTS, GPUS, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX,
     VIDEO_WORKFLOWS,
@@ -158,6 +159,7 @@ class Studio:
         self._recent_models: list[str] = []
         self._comfy_presets: list[dict] = []
         self._studio_presets: list[dict] = []
+        self.purge = Purge(root)
         self.proxies = ProxyProfiles(root, secret, self.queue_state_path, on_change=self._proxy_changed, log=log)
 
     def _proxy_changed(self) -> None:

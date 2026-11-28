@@ -289,14 +289,16 @@ class HarnessRuntimeTests(unittest.TestCase):
             self.assertEqual(copilot._budgets(p), (40000, 6000, 5500))
             budgets = copilot._budgets(provider(context_window=1200, model_max_tokens=900, max_tokens=1000))
             self.assertEqual(budgets, (1200, 900, 900))
-            route = copilot._patch(p, "a", budgets)[-1]["insert"][1]["config"]["providers"]["studio"]["models"][0]
+            insert = copilot._patch(p, "a", budgets)[-1]["insert"]
+            model_row = next(row for row in insert if row["id"] == "studio-model")
+            route = model_row["config"]["providers"]["studio"]["models"][0]
             self.assertEqual((route["contextWindow"], route["maxTokens"]), (1200, 900))
 
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()
 
         @contextmanager
-        def lease(root, key, turn_id, cancel):
+        def lease(root, key, turn_id, cancel, purge=None):
             class Slot:
                 def run(self, *args, **kwargs):
                     args[-2]({"type": "session", "state": "new", "process_id": 1})
