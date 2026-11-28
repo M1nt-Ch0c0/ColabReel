@@ -11,15 +11,35 @@ from draw_studio.colab import worker
 from draw_studio.generation.catalog import COMFY_TEMPLATES
 
 
+def input_names(schema):
+    required, accepted = set(), set()
+    for group in ("required", "optional"):
+        for name, spec in schema.get(group, {}).items():
+            if spec[0] == "COMFY_AUTOGROW_V3":
+                # The registry declares the group; /prompt receives its expanded dotted slots.
+                template = spec[1]["template"]
+                names = template.get("names")
+                if names is None:
+                    names = [template["prefix"] + str(i) for i in range(template["max"])]
+                slots = [f"{name}.{child}" for child in names]
+                accepted.update(slots)
+                if template["input"].get("required"):
+                    required.update(slots[:template["min"]])
+            else:
+                accepted.add(name)
+                if group == "required":
+                    required.add(name)
+    return required, accepted
+
+
 def check_graph(registry, graph):
     for node in graph.values():
         name = node["class_type"]
         assert name in registry, f"Missing ComfyUI node {name}"
-        inputs = registry[name]["input"]
-        accepted = {*inputs.get("required", {}), *inputs.get("optional", {})}
-        provided = {field.split(".", 1)[0] for field in node["inputs"]}
+        required, accepted = input_names(registry[name]["input"])
+        provided = set(node["inputs"])
         assert provided <= accepted, f"{name} removed inputs {provided - accepted}"
-        missing = set(inputs.get("required", {})) - provided
+        missing = required - provided
         assert not missing, f"{name} now requires {missing}"
         for field, value in node["inputs"].items():
             if isinstance(value, list):
