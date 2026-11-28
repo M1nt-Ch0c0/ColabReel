@@ -35,6 +35,23 @@ function Studio() {
 
   useEffect(() => { boot() }, [boot])
   useEffect(() => {
+    if (!booted) return
+    let last = 0
+    const syncDsh = () => {
+      if (document.visibilityState === 'hidden') return
+      const nowMs = Date.now()
+      if (nowMs - last < 3000) return
+      last = nowMs
+      void useStore.getState().loadDsh()
+    }
+    addEventListener('focus', syncDsh)
+    document.addEventListener('visibilitychange', syncDsh)
+    return () => {
+      removeEventListener('focus', syncDsh)
+      document.removeEventListener('visibilitychange', syncDsh)
+    }
+  }, [booted])
+  useEffect(() => {
     if (!roundsReady) return
     const url = new URL(location.href)
     const tool = url.searchParams.get('tool'), id = url.searchParams.get('round')

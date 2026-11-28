@@ -1265,7 +1265,8 @@ class BrowserTest(unittest.TestCase):
 
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
                 wait.until(EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'workflow-agent')]//button[@role='tab'][2]"))).click()
-                panel_text = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".workflow-agent"))).text
+                wait.until(lambda d: "Session Counter" in d.find_element(By.CSS_SELECTOR, ".workflow-agent").text)
+                panel_text = driver.find_element(By.CSS_SELECTOR, ".workflow-agent").text
                 self.assertIn("colabreel", panel_text)
                 self.assertIn("h3-prompt-writing", panel_text)
                 self.assertIn("Session Counter", panel_text)

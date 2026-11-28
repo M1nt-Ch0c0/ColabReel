@@ -253,6 +253,36 @@ class HarnessRuntimeTests(unittest.TestCase):
                 self.assertIn("topic", ctx)
                 res = bridge.handle("/tool", {"name": "studio_get_catalog", "args": {"section": "limits"}})
                 self.assertIn("prompt_max", res)
+                # Direct dsh-web sessions without an existing ColabReel run_id retain draft edits across calls.
+                sid = "dsh-web-draft-1"
+                edited = bridge.handle("/tool", {
+                    "session_id": sid,
+                    "name": "studio_edit_workflow",
+                    "args": {"operations": [{"op": "set_topic", "text": "保留直连草稿"}]},
+                })
+                self.assertEqual(edited["staged"], 1)
+                read_back = bridge.handle("/tool", {"session_id": sid, "name": "studio_read_workflow", "args": {}})
+                self.assertEqual(read_back["topic"], "保留直连草稿")
+                bridge.forget_ephemeral(sid)
+                after_forget = bridge.handle("/tool", {"session_id": sid, "name": "studio_read_workflow", "args": {}})
+                self.assertEqual(after_forget["topic"], "")
+
+            # _prepare_bridge_images normalizes large RGBA references and rejects oversized aggregate payloads.
+            import base64
+            import io
+            from PIL import Image
+            from draw_studio.errors import LlmError
+
+            buf = io.BytesIO()
+            Image.new("RGBA", (1800, 1800), (20, 80, 140, 128)).save(buf, format="PNG")
+            encoded = dsh_daemon._prepare_bridge_images([("图1", buf.getvalue())])
+            self.assertEqual(len(encoded), 1)
+            decoded = Image.open(io.BytesIO(base64.b64decode(encoded[0]["data_b64"])))
+            self.assertEqual(decoded.format, "JPEG")
+            self.assertLessEqual(max(decoded.size), 1024)
+            with patch.object(dsh_daemon, "MAX_BRIDGE_IMAGES_BYTES", 10):
+                with self.assertRaises(LlmError):
+                    dsh_daemon._prepare_bridge_images([("图1", b"x" * 20)])
 
             # Real dsh-web daemon reuse across turns + clean child termination on shutdown.
             with stateful_model(self.root, runtime=runtime) as (gateway, _backend):

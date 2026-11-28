@@ -69,6 +69,9 @@ export function Composer() {
       const keyframes = video && draft.workflow === 'fl2va'
       const hasFirst = draft.useFirstFrame && !!refs?.first.set
       const editing = !video && (!!mask || draft.useRef || draft.chain)
+      if (useStore.getState().modelSource !== 'legacy') {
+        await useStore.getState().loadDsh()
+      }
       const state = useStore.getState()
       const dsh = state.dsh
       const dshOwn = !!(dsh?.routable && dsh.default_model?.provider && !dsh.default_model.provider.startsWith('studio-'))

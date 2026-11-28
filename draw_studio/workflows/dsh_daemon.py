@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import logging
 import os
@@ -31,6 +32,42 @@ log = logging.getLogger(__name__)
 PROXY_KEYS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
 WEB_URL_RE = re.compile(r"dsh web:\s*(https?://\S+)")
 DEFAULT_DSH_PORT = 3080
+MAX_BRIDGE_IMAGES_BYTES = 10 * 1024 * 1024
+
+
+def _normalize_vision_bytes(raw: bytes, *, max_side: int = 1024, quality: int = 85) -> bytes:
+    """Resize/re-encode vision references as compact JPEG so bridge payloads stay bounded."""
+    try:
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(raw))
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            rgba = im.convert("RGBA")
+            bg.paste(rgba, mask=rgba.split()[-1])
+            im = bg
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+        if max(im.size) > max_side:
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return raw
+
+
+def _prepare_bridge_images(images: list[tuple[str, bytes]]) -> list[dict]:
+    """Normalize reference images and enforce an aggregate size budget below the 16 MiB bridge cap."""
+    normalized = [(label, _normalize_vision_bytes(blob, max_side=1024, quality=85)) for label, blob in images]
+    if sum(len(blob) for _, blob in normalized) > MAX_BRIDGE_IMAGES_BYTES:
+        normalized = [(label, _normalize_vision_bytes(blob, max_side=768, quality=72)) for label, blob in images]
+    if sum(len(blob) for _, blob in normalized) > MAX_BRIDGE_IMAGES_BYTES:
+        raise LlmError(400, "参考图总大小超出改写请求限制，请减少图片数量或缩小尺寸")
+    return [
+        {"label": label, "data_b64": base64.b64encode(blob).decode("ascii")}
+        for label, blob in normalized
+    ]
 SYSTEM = """你是 ColabReel 视频工作流的创作搭档。
 工具规则：
 - 只有需要最新工作流或分镜上下文，或发现外部有改动时，再读取 studio_read_workflow 或 studio_read_shots。
@@ -454,10 +491,7 @@ class DshWebDaemon:
         if provider and provider.startswith("studio-"):
             self._sync_legacy_providers_if_needed()
         bridge = self.ensure_started(timeout=20.0)
-        encoded_images = [
-            {"label": label, "data_b64": base64.b64encode(blob).decode("ascii")}
-            for label, blob in images
-        ]
+        encoded_images = _prepare_bridge_images(images)
         payload = {
             "system_prompt": system_prompt,
             "messages": messages,
@@ -616,6 +650,8 @@ class DshWebDaemon:
         return state in {"cancelled", "idle"}
 
     def forget(self, session_id: str) -> None:
+        if self._bridge:
+            self._bridge.forget_ephemeral(session_id)
         if not self._bridge or not self._ready.is_set():
             return
         try:

@@ -7,7 +7,8 @@ import json
 import logging
 import secrets
 import threading
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal
@@ -17,6 +18,7 @@ from .engine import RUN_ID_RE
 from .harness_errors import HarnessError
 
 StopState = Literal["cancelled", "idle", "unconfirmed"]
+EPHEMERAL_CAP = 32
 log = logging.getLogger(__name__)
 
 
@@ -32,6 +34,7 @@ class ToolBridge:
         self.token = secrets.token_urlsafe(32)
         self.active = None
         self.active_turns = {}
+        self._ephemeral_editors: OrderedDict[str, tuple[EditorTools, threading.Lock]] = OrderedDict()
         self.control_port = None
         self.pid = None
         self.runtime = runtime
@@ -62,29 +65,63 @@ class ToolBridge:
             self.control_port = None
             self.pid = None
 
+    def forget_ephemeral(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self.lock:
+            self._ephemeral_editors.pop(session_id, None)
+
     def _ephemeral_editor(self, session_id):
         if self.runtime is None:
-            return None
+            return None, None
         run = None
         run_id = session_id if isinstance(session_id, str) and RUN_ID_RE.fullmatch(session_id) else None
         if run_id:
             run = self.runtime.workflows.get_run(run_id)
         if run:
+            with self.lock:
+                self._ephemeral_editors.pop(session_id, None)
             snapshot = {"workflow": copy.deepcopy(run["workflow"]), "topic": run.get("topic", "")}
-            effective_run_id = run["id"]
-        else:
-            snapshot = {
-                "workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []},
-                "topic": "",
-            }
-            effective_run_id = None
+            return EditorTools(
+                self.runtime,
+                snapshot,
+                run_id=run["id"],
+                scope=session_id,
+                workspace="workflow",
+            ), None
+        if isinstance(session_id, str) and session_id:
+            with self.lock:
+                cached = self._ephemeral_editors.get(session_id)
+                if cached is not None:
+                    self._ephemeral_editors.move_to_end(session_id)
+                    return cached
+                snapshot = {
+                    "workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []},
+                    "topic": "",
+                }
+                ed = EditorTools(
+                    self.runtime,
+                    snapshot,
+                    run_id=None,
+                    scope=session_id,
+                    workspace="workflow",
+                )
+                entry = (ed, threading.Lock())
+                self._ephemeral_editors[session_id] = entry
+                while len(self._ephemeral_editors) > EPHEMERAL_CAP:
+                    self._ephemeral_editors.popitem(last=False)
+                return entry
+        snapshot = {
+            "workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []},
+            "topic": "",
+        }
         return EditorTools(
             self.runtime,
             snapshot,
-            run_id=effective_run_id,
-            scope=session_id or None,
+            run_id=None,
+            scope=None,
             workspace="workflow",
-        )
+        ), None
 
     def handle(self, path, body):
         if not isinstance(body, dict):
@@ -113,9 +150,10 @@ class ToolBridge:
             active = (self.active_turns.get(session_id) if session_id else None) or self.active
 
         ephemeral = False
+        ephemeral_lock = None
         if not active:
             # Allow direct tool calls originating inside dsh-web when no Studio turn lease is held.
-            editor = self._ephemeral_editor(session_id)
+            editor, ephemeral_lock = self._ephemeral_editor(session_id)
             if editor is None:
                 raise HarnessError("busy")
             emit = lambda _event: None  # noqa: E731
@@ -125,49 +163,50 @@ class ToolBridge:
                 raise HarnessError("busy")
             editor, emit, _ = active
 
-        if path == "/context":
-            return editor.context()
-        name, args = body.get("name"), body.get("args")
-        if not isinstance(name, str) or name not in TOOLS:
-            raise HarnessError("invalid_argument")
-        call_id = secrets.token_hex(8)
-        emit(tool_event(name, args, call_id, None))
-        ok, code, proposal_id, updates = False, "internal_error", None, {}
-        prev_updates = len(editor.run_updates)
-        prev_refresh_run = editor.refresh_run
-        prev_refresh_library = editor.refresh_library
-        try:
-            value = editor.call(name, args)
-            if ephemeral and editor.run_id and editor.editor != editor.original:
-                self.runtime.workflows.update_run_config(
-                    editor.run_id,
-                    {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]},
-                )
-            if name == "studio_rewrite_prompt":
-                proposal_id = value["proposal_id"]
-            if name in ("studio_generation", "studio_jobs") and args.get("op") in ("submit_image", "submit_video", "retry"):
-                if "operation" in value:
-                    updates["operations"] = [value["operation"]]
-            if name == "studio_generation" and "composer_patch" in value:
-                updates["composer_patch"] = value["composer_patch"]
-            if len(editor.run_updates) > prev_updates:
-                updates["run_updated"] = editor.run_updates[prev_updates:]
-            if editor.refresh_run and not prev_refresh_run:
-                updates["refresh_run"] = True
-            if editor.refresh_library and not prev_refresh_library:
-                updates["refresh_library"] = True
-            ok = True
-            return value
-        except HarnessError as exc:
-            code = exc.code
-            raise
-        finally:
-            result = {**tool_event(name, args, call_id, ok), **updates}
-            if not ok:
-                result["code"] = code
-            if proposal_id:
-                result["_proposal_id"] = proposal_id
-            emit(result)
+        with ephemeral_lock or nullcontext():
+            if path == "/context":
+                return editor.context()
+            name, args = body.get("name"), body.get("args")
+            if not isinstance(name, str) or name not in TOOLS:
+                raise HarnessError("invalid_argument")
+            call_id = secrets.token_hex(8)
+            emit(tool_event(name, args, call_id, None))
+            ok, code, proposal_id, updates = False, "internal_error", None, {}
+            prev_updates = len(editor.run_updates)
+            prev_refresh_run = editor.refresh_run
+            prev_refresh_library = editor.refresh_library
+            try:
+                value = editor.call(name, args)
+                if ephemeral and editor.run_id and editor.editor != editor.original:
+                    self.runtime.workflows.update_run_config(
+                        editor.run_id,
+                        {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]},
+                    )
+                if name == "studio_rewrite_prompt":
+                    proposal_id = value["proposal_id"]
+                if name in ("studio_generation", "studio_jobs") and args.get("op") in ("submit_image", "submit_video", "retry"):
+                    if "operation" in value:
+                        updates["operations"] = [value["operation"]]
+                if name == "studio_generation" and "composer_patch" in value:
+                    updates["composer_patch"] = value["composer_patch"]
+                if len(editor.run_updates) > prev_updates:
+                    updates["run_updated"] = editor.run_updates[prev_updates:]
+                if editor.refresh_run and not prev_refresh_run:
+                    updates["refresh_run"] = True
+                if editor.refresh_library and not prev_refresh_library:
+                    updates["refresh_library"] = True
+                ok = True
+                return value
+            except HarnessError as exc:
+                code = exc.code
+                raise
+            finally:
+                result = {**tool_event(name, args, call_id, ok), **updates}
+                if not ok:
+                    result["code"] = code
+                if proposal_id:
+                    result["_proposal_id"] = proposal_id
+                emit(result)
 
     def interrupt(self, session_id: str | None = None) -> StopState:
         with self.lock:
