@@ -2,7 +2,7 @@
 // Exposes an authenticated loopback HTTP API for ColabReel to drive turns,
 // query models/plugins/skills, stream tool calls, and execute multimodal LLM calls.
 import { timingSafeEqual } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 
@@ -274,12 +274,46 @@ export async function apply(ctx, config = {}) {
 
   async function handleForget(req, res) {
     const body = await readJsonBody(req)
-    const sessionId = typeof body.session_id === 'string' ? body.session_id : ''
+    const sessionId = typeof body.session_id === 'string' ? body.session_id.trim() : ''
+    if (!sessionId || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+      return sendJson(res, 200, { ok: true })
+    }
     const agents = ctx.root.get('agents')
-    const agent = sessionId && agents ? agents.get(sessionId) : null
+    const ss = ctx.root.get('sessions')
+    const sp = ctx.root.get('sessionPersistence')
+    const sq = ctx.root.get('sessionQuery')
+    const wr = ctx.root.get('workspaceRegistry')
+    const agent = agents?.get?.(sessionId)
     if (agent?.status === 'running') {
       agent.cancel({ kind: 'user' })
+      await Promise.race([agent.whenIdle().catch(() => {}), new Promise((r) => setTimeout(r, 1500))])
     }
+    const aEntry = agents?.store?.get?.(sessionId)
+    const sEntry = ss?.store?.get?.(sessionId)
+    if (aEntry) agents.detachEntered?.(aEntry)
+    if (sEntry) ss.detachEntered?.(sEntry)
+    const handles = new Set()
+    const wh = sp?.tracker?.writers?.get?.(sessionId)
+    const ph = sp?.tracker?.pending?.get?.(sessionId)
+    if (wh) handles.add(wh)
+    if (ph) handles.add(ph)
+    for (const h of handles) {
+      await sp?.releaseHandle?.(h)?.catch?.(() => {})
+    }
+    await sp?.tracker?.release?.(sessionId)?.catch?.(() => {})
+    sp?.coldLogMemo?.delete?.(sessionId)
+    const dshHome = process.env.DSH_HOME
+    if (dshHome) {
+      const sessionsRoot = join(dshHome, 'sessions')
+      if (existsSync(sessionsRoot)) {
+        for (const proj of readdirSync(sessionsRoot)) {
+          rmSync(join(sessionsRoot, proj, sessionId), { recursive: true, force: true })
+        }
+      }
+      rmSync(join(dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`), { force: true })
+    }
+    await sq?._deleteSession?.(sessionId)?.catch?.(() => {})
+    wr?.stopSessionActivity?.(sessionId)
     sendJson(res, 200, { ok: true })
   }
 

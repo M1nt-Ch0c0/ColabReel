@@ -336,6 +336,41 @@ class HarnessRuntimeTests(unittest.TestCase):
             _, _, (_, sig_rotated) = daemon._write_patch()
             self.assertNotEqual(sig, sig_rotated)
 
+            # Switching proxy env updates daemon signature and notifies idle daemon to refresh.
+            orig_dsh = (runtime.dsh, runtime.studio.dsh)
+            try:
+                with patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:8888"}):
+                    _, _, (_, sig_proxy) = daemon._write_patch()
+                    self.assertNotEqual(sig_rotated, sig_proxy)
+                    daemon._proc = SimpleNamespace(poll=lambda: None)
+                    daemon._provider_signature = sig_rotated
+                    with patch.object(daemon, "_stop_proc") as stop_mock, \
+                         patch.object(daemon, "start_async") as start_mock:
+                        runtime.dsh = daemon
+                        runtime.studio.dsh = daemon
+                        runtime.studio._proxy_changed()
+                    stop_mock.assert_called_once()
+                    start_mock.assert_called_once()
+
+                    # Deferred refresh (while an active turn was in flight) retries on the next implicit-provider turn.
+                    daemon._proc = SimpleNamespace(poll=lambda: None)
+                    daemon._provider_signature = sig_rotated
+                    daemon._bridge = SimpleNamespace(active_turns={"busy": True})
+                    with patch.object(daemon, "_stop_proc") as stop_deferred:
+                        daemon.notify_providers_changed()
+                    stop_deferred.assert_not_called()
+                    daemon._bridge = SimpleNamespace(active_turns={})
+                    with patch.object(daemon, "_stop_proc") as stop_retry, \
+                         patch.object(daemon, "ensure_started", side_effect=HarnessError("busy")):
+                        with self.assertRaises(HarnessError):
+                            daemon.run_turn(editor(), KEY, "t-sync", "hi", [], lambda _: None, threading.Event())
+                    stop_retry.assert_called_once()
+            finally:
+                daemon._proc = None
+                daemon._bridge = None
+                daemon._provider_signature = None
+                runtime.dsh, runtime.studio.dsh = orig_dsh
+
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()
 

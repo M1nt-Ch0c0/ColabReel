@@ -140,6 +140,8 @@ class Studio:
             self.colab.clear_gpu_health()
         else:
             self.colab.invalidate_status()
+        if self.dsh is not None:
+            self.dsh.notify_providers_changed()
 
     # ── recent models & ComfyUI presets ───────────────────────────────
 
@@ -1732,6 +1734,7 @@ class Studio:
                     self.active_gpu = f"{session.accelerator} ({session.machine_shape})"
                     self.phase = "ready"
                     self.error = ""
+                    self._grabbing = False
                     aborted = False
             if aborted:
                 self._release_late_session()

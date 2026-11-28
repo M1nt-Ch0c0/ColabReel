@@ -207,7 +207,8 @@ class WebTests(unittest.TestCase):
 
             self.req("DELETE", "/api/workflows/runs/" + run_id)
             self.assertEqual(self.req("GET", "/api/workflows/agent/conversations/"+run_id).json()["exchanges"], [])
-            # Deleting the run also forgot the native session in dsh-web so recreating/re-running starts fresh.
+            # Deleting the run also disposed and removed the native dsh session so reusing the draft key starts fresh.
+            self.assertEqual(result(turn("after delete"), "new")["topic"], "模板草稿")
             resumed = result(turn("after delete", run=other), "reused")
             self.assertEqual(resumed["topic"], other["topic"])
 

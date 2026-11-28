@@ -148,6 +148,12 @@ def _resolve_host_and_port() -> tuple[str, int, bool]:
     return raw_host, port, enabled
 
 
+def _proxy_signature(environ: dict[str, str] | None = None) -> tuple[tuple[str, str], ...]:
+    src = os.environ if environ is None else environ
+    values = {key.lower(): value for key, value in src.items() if key.lower() in PROXY_KEYS}
+    return tuple((key, values.get(key, "")) for key in PROXY_KEYS)
+
+
 def _proxy_env(environ: dict[str, str], extra_hosts: list[str] = ()) -> dict[str, str]:
     values = {key.lower(): value for key, value in environ.items() if key.lower() in PROXY_KEYS}
     settings = {key: environ.get(key, values.get(key, "")) for key in PROXY_KEYS}
@@ -204,7 +210,7 @@ class DshWebDaemon:
             self._bridge_env = env
             return bridge
 
-    def _legacy_providers_patch(self) -> tuple[dict, dict[str, str], tuple]:
+    def _legacy_providers_patch(self) -> tuple[dict, dict[str, str], tuple | None]:
         """Expose configured Studio legacy LLM providers inside dsh-web without storing keys on disk."""
         env_keys: dict[str, str] = {}
         providers_cfg: dict[str, dict] = {}
@@ -241,7 +247,7 @@ class DshWebDaemon:
                 key_digest = hashlib.sha256(provider.key.encode("utf-8")).hexdigest()[:16]
                 sig_items.append((pid, provider.kind, base, tuple(provider.models), key_digest))
         except Exception:
-            pass
+            return {}, {}, None
         return providers_cfg, env_keys, tuple(sig_items)
 
     def _write_patch(self) -> tuple[Path, dict[str, str], tuple]:
@@ -266,7 +272,8 @@ class DshWebDaemon:
                 ],
             },
         ]
-        providers_cfg, env_keys, sig = self._legacy_providers_patch()
+        providers_cfg, env_keys, providers_sig = self._legacy_providers_patch()
+        sig = (providers_sig or (), _proxy_signature())
         patch = []
         if providers_cfg:
             patch.append({"id": "llm-pi-ai", "config": {"providers": providers_cfg}})
@@ -326,9 +333,10 @@ class DshWebDaemon:
             self._last_error = ""
             work_dir, legacy_env, (patch_path, sig) = self._write_patch()
             self._provider_signature = sig
+            providers_sig = sig[0] if sig else ()
             local_hosts = [urlsplit(cfg["baseURL"]).hostname or "" for cfg in
                            (json.loads(patch_path.read_text(encoding="utf-8"))[0].get("config", {}).get("providers", {})
-                            if sig else {}).values()]
+                            if providers_sig else {}).values()]
             environ = dict(os.environ)
             env = {
                 **environ,
@@ -488,8 +496,7 @@ class DshWebDaemon:
         provider: str | None = None,
         model: str | None = None,
     ) -> dict:
-        if provider and provider.startswith("studio-"):
-            self._sync_legacy_providers_if_needed()
+        self._sync_legacy_providers_if_needed()
         bridge = self.ensure_started(timeout=20.0)
         encoded_images = _prepare_bridge_images(images)
         payload = {
@@ -566,8 +573,7 @@ class DshWebDaemon:
         provider: str | None = None,
         model: str | None = None,
     ) -> str:
-        if provider and provider.startswith("studio-"):
-            self._sync_legacy_providers_if_needed()
+        self._sync_legacy_providers_if_needed()
         bridge = self.ensure_started(timeout=20.0)
         if cancel.is_set():
             raise HarnessError("turn_stopped")
@@ -660,10 +666,12 @@ class DshWebDaemon:
             pass
 
     def _sync_legacy_providers_if_needed(self) -> bool:
-        """Stop an idle daemon if Studio legacy provider config changed since spawn."""
+        """Stop an idle daemon if Studio legacy provider or proxy config changed since spawn."""
         if not self.enabled or self._closing or self._proc is None or self._proc.poll() is not None:
             return False
-        _, _, sig = self._legacy_providers_patch()
+        _, _, providers_sig = self._legacy_providers_patch()
+        prev_providers_sig = self._provider_signature[0] if self._provider_signature else ()
+        sig = (prev_providers_sig if providers_sig is None else providers_sig, _proxy_signature())
         if sig == self._provider_signature:
             return False
         # Respawn only if idle (no active bound turns) so active conversations aren't dropped.
