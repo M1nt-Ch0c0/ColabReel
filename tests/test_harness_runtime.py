@@ -487,10 +487,23 @@ class HarnessRuntimeTests(unittest.TestCase):
                 old = time.time() - 30
                 os.utime(draft, (old, old))
         sessions.register_turn(active_key, "held", threading.Event())
-        sessions.prune_drafts(self.root, lambda key: key == saved_key, ttl=20)
+        forgotten = []
+        sessions.prune_drafts(self.root, lambda key: key == saved_key, ttl=20, on_forget=forgotten.append)
         sessions.clear_turn(active_key)
+        self.assertEqual(forgotten, [KEY])
         self.assertEqual(set(p.name for p in folder.iterdir()), {recent_key, saved_key, active_key, other})
         sessions.shutdown()
+
+        # Offline DshWebDaemon.forget() removes expired native sessions and projcache metadata on disk.
+        with local_runtime(self.root) as runtime:
+            proj_session = dsh_daemon.dsh_home(self.root) / "sessions" / "proj" / KEY
+            proj_cache = dsh_daemon.dsh_home(self.root) / "storages" / "session_projcache" / "sessions" / f"{KEY}.json"
+            proj_session.mkdir(parents=True, exist_ok=True)
+            proj_cache.parent.mkdir(parents=True, exist_ok=True)
+            proj_cache.write_text("{}", encoding="utf-8")
+            runtime.dsh.forget(KEY)
+            self.assertFalse(proj_session.exists())
+            self.assertFalse(proj_cache.exists())
 
     def test_dsh_inventory_and_legacy_profile_pruning(self):
         home = plugins.profile_home(self.root)

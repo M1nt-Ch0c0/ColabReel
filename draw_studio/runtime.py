@@ -116,7 +116,11 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
             while not stop.is_set():
                 s.store.auto_purge()
                 try:
-                    s.harness_sessions.prune_drafts(s.root, lambda key: (s.workflows.runs_dir / key / "run.json").is_file())
+                    s.harness_sessions.prune_drafts(
+                        s.root,
+                        lambda key: (s.workflows.runs_dir / key / "run.json").is_file(),
+                        on_forget=s.dsh.forget,
+                    )
                 except OSError as exc:
                     s.log(f"助手草稿对话未能清理 ({type(exc).__name__})")
                 try:

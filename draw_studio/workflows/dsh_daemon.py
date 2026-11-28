@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -31,6 +32,7 @@ from .prompt_rules import PLUGIN_ROOT, SKILLS_DIR
 log = logging.getLogger(__name__)
 PROXY_KEYS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
 WEB_URL_RE = re.compile(r"dsh web:\s*(https?://\S+)")
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 DEFAULT_DSH_PORT = 3080
 MAX_BRIDGE_IMAGES_BYTES = 10 * 1024 * 1024
 
@@ -681,15 +683,30 @@ class DshWebDaemon:
         state = self._bridge.interrupt(session_id)
         return state in {"cancelled", "idle"}
 
+    def _delete_session_files(self, session_id: str) -> None:
+        if not SESSION_ID_RE.fullmatch(session_id or ""):
+            return
+        sessions_root = self.home / "sessions"
+        if sessions_root.is_dir():
+            for proj in sessions_root.iterdir():
+                target = proj / session_id
+                if proj.is_dir() and not proj.is_symlink() and target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+        cache_file = self.home / "storages" / "session_projcache" / "sessions" / f"{session_id}.json"
+        if cache_file.is_file():
+            cache_file.unlink(missing_ok=True)
+
     def forget(self, session_id: str) -> None:
         if self._bridge:
             self._bridge.forget_ephemeral(session_id)
-        if not self._bridge or not self._ready.is_set():
-            return
-        try:
-            self._bridge_json("POST", "/forget", {"session_id": session_id}, timeout=3.0)
-        except (requests.RequestException, HarnessError):
-            pass
+        if self._bridge and self._ready.is_set():
+            try:
+                code, _ = self._bridge_json("POST", "/forget", {"session_id": session_id}, timeout=3.0)
+                if code < 400:
+                    return
+            except (requests.RequestException, HarnessError):
+                pass
+        self._delete_session_files(session_id)
 
     def _daemon_busy(self) -> bool:
         if self._bridge and self._bridge.active_turns:

@@ -85,7 +85,7 @@ class HarnessSessions:
             entry[1].set()
         return True
 
-    def forget(self, root, key, *, expired=None, saved=None):
+    def forget(self, root, key, *, expired=None, saved=None, on_forget=None):
         folder = agent_plugins.profile_home(root) / "conversations" / key
         with self.lock:
             active = self.active_turns.get(key)
@@ -100,10 +100,12 @@ class HarnessSessions:
                 return
             if last_active >= expired or saved(key):
                 return
+        if on_forget is not None:
+            on_forget(key)
         if folder.is_dir():
             shutil.rmtree(folder, ignore_errors=True)
 
-    def prune_drafts(self, root, saved, *, ttl=DRAFT_TTL_SECONDS):
+    def prune_drafts(self, root, saved, *, ttl=DRAFT_TTL_SECONDS, on_forget=None):
         folder = agent_plugins.profile_home(root) / "conversations"
         if not folder.is_dir():
             return
@@ -111,7 +113,7 @@ class HarnessSessions:
         for pattern, regex in (("wr_*", DRAFT_KEY), ("cr_*", COMPOSER_KEY)):
             for draft in folder.glob(pattern):
                 if regex.fullmatch(draft.name) and draft.is_dir():
-                    self.forget(root, draft.name, expired=cutoff, saved=saved)
+                    self.forget(root, draft.name, expired=cutoff, saved=saved, on_forget=on_forget)
 
     def shutdown(self):
         with self.lock:
