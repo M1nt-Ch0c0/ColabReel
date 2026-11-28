@@ -72,6 +72,18 @@ def signed_in_browser():
 
 
 class BrowserTest(unittest.TestCase):
+    def test_short_desktop_leaves_composer_actions_clickable(self):
+        with signed_in_browser() as (_, driver, url):
+            driver.set_window_size(1280, 800)
+            driver.get(url)
+            button = WebDriverWait(driver, 10).until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".btn.rewrite")))
+            self.assertTrue(driver.execute_script("""
+                const target = arguments[0];
+                target.scrollIntoView({block: 'end', behavior: 'instant'});
+                const r = target.getBoundingClientRect();
+                return target.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+            """, button))
+
     def test_library_toggle_keeps_the_stage_height(self):
         with signed_in_browser() as (rt, driver, url):
             src = rt.root / "preview.png"

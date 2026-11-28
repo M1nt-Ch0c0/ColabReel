@@ -71,6 +71,13 @@ jobs:
         with:
           chrome-version: '158.0.8127.88'
           install-chromedriver: true
+      - name: Install Chinese fonts for browser diagnostics
+        if: matrix.suite == 'browser'
+        run: |
+          if ! fc-list :lang=zh | grep . >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          fi
       - name: Run ${{ matrix.suite }} suite
         env:
           COLABREEL_CHROME_BINARY: ${{ steps.chrome.outputs.chrome-path }}
