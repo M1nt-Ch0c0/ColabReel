@@ -166,6 +166,24 @@ def _proxy_env(environ: dict[str, str], extra_hosts: list[str] = ()) -> dict[str
             for name in (key, key.upper(), *(k for k in environ if k.lower() == key))}
 
 
+def _model_budgets(provider) -> tuple[int, int]:
+    """Resolve contextWindow and maxTokens for an imported Studio provider, honoring harness env overrides."""
+    def _positive_int(attributes: tuple[str, ...], env_name: str, default: int, minimum: int = 1) -> int:
+        raw = next(
+            (getattr(provider, key) for key in attributes if getattr(provider, key, None) is not None),
+            os.environ.get(env_name, default),
+        )
+        if isinstance(raw, str) and raw.strip().isdigit():
+            raw = int(raw.strip())
+        if type(raw) is int and raw >= minimum:
+            return raw
+        return default
+
+    context = _positive_int(("context_window", "contextWindow"), "QP_HARNESS_CONTEXT_WINDOW", 128000, minimum=2)
+    output = _positive_int(("model_max_tokens", "maxTokens"), "QP_HARNESS_MODEL_MAX_TOKENS", 8192, minimum=1)
+    return context, min(output, context - 1)
+
+
 class DshWebDaemon:
     """Own the persistent `dsh --profile web` daemon and communicate with colabreel-bridge."""
 
@@ -229,6 +247,7 @@ class DshWebDaemon:
                 env_keys[env_name] = provider.key
                 base = provider.base + ("/v1beta" if provider.kind == "gemini" else "")
                 pid = f"studio-{provider.id}"
+                context_window, max_tokens = _model_budgets(provider)
                 providers_cfg[pid] = {
                     "api": API_TYPES[provider.kind],
                     "baseURL": base,
@@ -237,8 +256,8 @@ class DshWebDaemon:
                         {
                             "id": model_id,
                             "name": model_id,
-                            "contextWindow": 128000,
-                            "maxTokens": 8192,
+                            "contextWindow": context_window,
+                            "maxTokens": max_tokens,
                             "input": ["text", "image"],
                         }
                         for model_id in provider.models
@@ -246,7 +265,7 @@ class DshWebDaemon:
                     "retryPolicy": {"mode": "normal", "maxRetries": 0},
                 }
                 key_digest = hashlib.sha256(provider.key.encode("utf-8")).hexdigest()[:16]
-                sig_items.append((pid, provider.kind, base, tuple(provider.models), key_digest))
+                sig_items.append((pid, provider.kind, base, tuple(provider.models), key_digest, context_window, max_tokens))
         except Exception:
             return {}, {}, None
         return providers_cfg, env_keys, tuple(sig_items)

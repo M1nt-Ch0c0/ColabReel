@@ -13,7 +13,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal
 
-from .agent_tools import TOOLS, EditorTools
+from .agent_tools import TOOLS, EditorTools, editor_revision
 from .engine import RUN_ID_RE
 from .harness_errors import HarnessError
 
@@ -73,7 +73,7 @@ class ToolBridge:
 
     def _ephemeral_editor(self, session_id):
         if self.runtime is None:
-            return None, None, None
+            return None, None, None, None
         run = None
         run_id = session_id if isinstance(session_id, str) and RUN_ID_RE.fullmatch(session_id) else None
         if run_id:
@@ -88,13 +88,13 @@ class ToolBridge:
                 run_id=run["id"],
                 scope=session_id,
                 workspace="workflow",
-            ), None, None
+            ), None, None, editor_revision(run)
         if isinstance(session_id, str) and session_id:
             with self.lock:
                 cached = self._ephemeral_editors.get(session_id)
                 if cached is not None:
                     self._ephemeral_editors.move_to_end(session_id)
-                    return cached
+                    return (*cached, None)
                 snapshot = {
                     "workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []},
                     "topic": "",
@@ -110,7 +110,7 @@ class ToolBridge:
                 self._ephemeral_editors[session_id] = entry
                 while len(self._ephemeral_editors) > EPHEMERAL_CAP:
                     self._ephemeral_editors.popitem(last=False)
-                return entry
+                return (*entry, None)
         snapshot = {
             "workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []},
             "topic": "",
@@ -121,7 +121,7 @@ class ToolBridge:
             run_id=None,
             scope=None,
             workspace="workflow",
-        ), None, None
+        ), None, None, None
 
     def handle(self, path, body):
         if not isinstance(body, dict):
@@ -152,9 +152,10 @@ class ToolBridge:
         ephemeral = False
         ephemeral_lock = None
         ephemeral_epoch = None
+        snapshot_revision = None
         if not active:
             # Allow direct tool calls originating inside dsh-web when no Studio turn lease is held.
-            editor, ephemeral_lock, ephemeral_epoch = self._ephemeral_editor(session_id)
+            editor, ephemeral_lock, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id)
             if editor is None:
                 raise HarnessError("busy")
             emit = lambda _event: None  # noqa: E731
@@ -185,10 +186,10 @@ class ToolBridge:
             try:
                 value = editor.call(name, args)
                 if ephemeral and editor.run_id and editor.editor != editor.original:
-                    self.runtime.workflows.update_run_config(
-                        editor.run_id,
-                        {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]},
-                    )
+                    config_update = {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]}
+                    if snapshot_revision is not None:
+                        config_update["if_revision"] = snapshot_revision
+                    self.runtime.workflows.update_run_config(editor.run_id, config_update)
                 if name == "studio_rewrite_prompt":
                     proposal_id = value["proposal_id"]
                 if name in ("studio_generation", "studio_jobs") and args.get("op") in ("submit_image", "submit_video", "retry"):

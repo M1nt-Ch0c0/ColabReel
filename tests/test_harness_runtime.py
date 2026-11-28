@@ -276,6 +276,28 @@ class HarnessRuntimeTests(unittest.TestCase):
                 after_forget = bridge.handle("/tool", {"session_id": sid, "name": "studio_read_workflow", "args": {}})
                 self.assertEqual(after_forget["topic"], "")
 
+                # Direct dsh-web edits to an existing run fail with revision_conflict if browser edited concurrently.
+                run = runtime.workflows.create_run({
+                    "workflow": {"name": "Concurrent", "steps": [{"id": "s1", "type": "llm_script"}]},
+                    "topic": "initial",
+                })
+                real_get_run = runtime.workflows.get_run
+
+                def concurrent_browser_edit(rid):
+                    snap = real_get_run(rid)
+                    runtime.workflows.update_run_config(rid, {"topic": "browser-edit"})
+                    return snap
+
+                with patch.object(runtime.workflows, "get_run", side_effect=concurrent_browser_edit):
+                    with self.assertRaises(HarnessError) as conflict:
+                        bridge.handle("/tool", {
+                            "session_id": run["id"],
+                            "name": "studio_edit_workflow",
+                            "args": {"operations": [{"op": "set_topic", "text": "stale-direct"}]},
+                        })
+                self.assertEqual(conflict.exception.code, "revision_conflict")
+                self.assertEqual(runtime.workflows.get_run(run["id"])["topic"], "browser-edit")
+
             # _prepare_bridge_images normalizes large RGBA references and rejects oversized aggregate payloads.
             import base64
             import io
@@ -344,6 +366,13 @@ class HarnessRuntimeTests(unittest.TestCase):
             runtime.studio.llm.save(kind="openai", name="P1", base_url_value="http://127.0.0.1:9999/v1", api_key="k2-rotated", models=["m1"], provider_id=pid)
             _, _, (_, sig_rotated) = daemon._write_patch()
             self.assertNotEqual(sig, sig_rotated)
+
+            # QP_HARNESS_CONTEXT_WINDOW / QP_HARNESS_MODEL_MAX_TOKENS populate and clamp imported model budgets.
+            with patch.dict(os.environ, {"QP_HARNESS_CONTEXT_WINDOW": "1200", "QP_HARNESS_MODEL_MAX_TOKENS": "5000"}):
+                _, _, (budget_patch, sig_budget) = daemon._write_patch()
+                self.assertNotEqual(sig_rotated, sig_budget)
+                budget_cfg = json.loads(budget_patch.read_text(encoding="utf-8"))[0]["config"]["providers"][f"studio-{pid}"]
+                self.assertEqual((budget_cfg["models"][0]["contextWindow"], budget_cfg["models"][0]["maxTokens"]), (1200, 1199))
 
             # Switching proxy env updates daemon signature and notifies idle daemon to refresh.
             orig_dsh = (runtime.dsh, runtime.studio.dsh)
