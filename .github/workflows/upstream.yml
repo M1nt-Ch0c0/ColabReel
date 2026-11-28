@@ -1,0 +1,104 @@
+name: Upstream compatibility
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 2'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/upstream.yml'
+      - '.github/scripts/check_hub_models.py'
+      - '.github/scripts/check_upstream_api.py'
+      - 'draw_studio/colab/worker.py'
+      - 'draw_studio/generation/catalog.py'
+      - 'draw_studio/generation/parameters.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hub:
+    name: Public model metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: |
+          python -m pip install 'requests>=2.32,<3'
+          python .github/scripts/check_hub_models.py >> "$GITHUB_STEP_SUMMARY"
+
+  runtime:
+    name: CPU libraries (${{ matrix.track }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - track: pinned
+            comfy: 5f0d863aa0c52425ff27d48747bc45f9ab83c454
+            diffusers: ffd566461df1ab130c46bee8b0131469bcc756ed
+            gguf: 6ea2651e7df66d7585f6ffee804b20e92fb38b8a
+          - track: latest
+            comfy: ''
+            diffusers: ''
+            gguf: ''
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Comfy-Org/ComfyUI
+          ref: ${{ matrix.comfy }}
+          path: vendor/ComfyUI
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: city96/ComfyUI-GGUF
+          ref: ${{ matrix.gguf }}
+          path: vendor/ComfyUI/custom_nodes/ComfyUI-GGUF
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: huggingface/diffusers
+          ref: ${{ matrix.diffusers }}
+          path: vendor/diffusers
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Record resolved upstream revisions
+        run: |
+          for checkout in vendor/ComfyUI vendor/diffusers vendor/ComfyUI/custom_nodes/ComfyUI-GGUF; do
+            echo "$checkout $(git -C "$checkout" rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Install CPU libraries
+        env:
+          PIP_NO_CACHE_DIR: '1'
+        run: |
+          python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install ./vendor/diffusers -r vendor/ComfyUI/requirements.txt -r vendor/ComfyUI/custom_nodes/ComfyUI-GGUF/requirements.txt accelerate peft
+      - name: Check the worker against the real node registry
+        env:
+          CUDA_VISIBLE_DEVICES: ''
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: python .github/scripts/check_upstream_api.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: comfy-cpu-${{ matrix.track }}
+          path: ${{ runner.temp }}/comfy-cpu.log
+          retention-days: 7
+          if-no-files-found: ignore
