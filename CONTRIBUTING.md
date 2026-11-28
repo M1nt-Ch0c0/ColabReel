@@ -34,7 +34,7 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 `PR policy` 检查标题、正文的类型和范围、三个必填板块，以及 Codex 机器人在该 PR 报告的提交 SHA 和评审结果。等待评审时显示 pending。点击检查详情可查看待处理项。维护者还需要核对普通讨论中的反馈和验证证据。
 
-`main` 通过 PR 合入，要求 `PR policy` 成功并解决逐行评审对话。GitHub 仓库规则由管理员在检查上线后启用。[main 合并规则](.github/rulesets/main-pr-policy.json)
+`main` 的必过检查为 `PR policy` 和 `PR CI`，合并前须解决逐行评审对话。[main 合并规则](.github/rulesets/main-pr-policy.json)
 
 在仓库中也可用已登录的 GitHub CLI 只读复核某个 PR。命令会列出检查结果和对应的评审报告链接。
 
@@ -53,3 +53,20 @@ npm --prefix web run dev:mock
 ```
 
 模拟预览不会申请 GPU，也不能验证真实生成。不同模块的入口和状态归属见[后端设计](docs/backend-redesign.md)，接口见 [HTTP API](docs/API.md)。维护者的发布变量和部署配置见[发布说明](docs/deployment.md#github-自动发布维护者)。
+
+
+## 在本地复核 PR CI
+
+使用 Python 3.13、Node 22、pnpm 10.32.1、ffmpeg/ffprobe 和支持 H.264/AAC 的 Chrome，ChromeDriver 需与浏览器匹配。激活 Python 虚拟环境后在仓库根目录运行以下命令。
+
+```bash
+python -m pip install -r requirements-ci.txt
+npm --prefix web ci
+npm --prefix web run api:check
+npm --prefix web run build
+npm --prefix web run build:mock
+python .github/scripts/run_tests.py core
+python .github/scripts/run_tests.py browser
+```
+
+`core` 自动收集产品和 PR 策略测试。`browser` 收集 `tests/test_web_browser*.py`，用生产构建连接本地 FastAPI，并检查可离线打开的 mock 页面。两组使用临时数据和本地服务，无需外部凭据。可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，Actions 的 evidence 附件保留七天，浏览器断言失败时附截图和控制台日志。意外跳过、失败和取消都会阻止汇总检查通过。标签与手动发布复用同一个测试工作流。

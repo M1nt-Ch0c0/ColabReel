@@ -1,0 +1,102 @@
+name: Product quality
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build web and verify sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-environment
+      - name: Check Python and legacy JavaScript
+        run: |
+          python -m compileall -q app.py draw_studio
+          python -c 'import subprocess; from draw_studio import legacy_ui; subprocess.run(["node", "--check"], input=legacy_ui._JS, text=True, check=True)'
+      - name: Build both web entry points
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run api:check
+          npm run build
+          npm run build:mock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: web-build
+          path: |
+            web/dist
+            web/dist-mock
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: true
+
+  tests:
+    name: Test ${{ matrix.suite }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, browser]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-environment
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: web-build
+          path: web
+      - name: Install matched Chrome and driver
+        id: chrome
+        if: matrix.suite == 'browser'
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2
+        with:
+          chrome-version: '158.0.8127.88'
+          install-chromedriver: true
+      - name: Run ${{ matrix.suite }} suite
+        env:
+          COLABREEL_CHROME_BINARY: ${{ steps.chrome.outputs.chrome-path }}
+          COLABREEL_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          CI_ARTIFACTS: ${{ runner.temp }}/test-evidence
+        run: python .github/scripts/run_tests.py "${{ matrix.suite }}"
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evidence-${{ matrix.suite }}
+          path: ${{ runner.temp }}/test-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+          overwrite: true
+
+  gate:
+    name: PR CI
+    if: always()
+    needs: [build, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every product job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key)  \(.value.result)"' <<< "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$RESULTS"

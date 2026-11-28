@@ -1,5 +1,7 @@
 """Chromium smoke test against the production Vite build and a real local ASGI server."""
+import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -28,15 +30,32 @@ from http_fixture import gateway, mp4, png, serving
 SHORTCUT = Keys.COMMAND if sys.platform == "darwin" else Keys.CONTROL
 
 
+@contextmanager
 def chrome():
     options = webdriver.ChromeOptions()
     for option in ("--headless", "--no-sandbox", "--disable-dev-shm-usage", "--window-size=1440,1000"):
         options.add_argument(option)
     # The hosted Ubuntu runner's Chromium lacks the H.264/AAC codecs used by the MP4 tests.
-    binary = shutil.which("google-chrome") or shutil.which("chromium")
+    binary = os.environ.get("COLABREEL_CHROME_BINARY") or shutil.which("google-chrome") or shutil.which("chromium")
     if binary:
         options.binary_location = binary
-    return webdriver.Chrome(options=options, service=Service(shutil.which("chromedriver")))
+    service = Service(os.environ.get("COLABREEL_CHROMEDRIVER") or shutil.which("chromedriver"))
+    options.set_capability("goog:loggingPrefs", {"browser": "ALL"})
+    with webdriver.Chrome(options=options, service=service) as driver:
+        try:
+            yield driver
+        except Exception:
+            directory = os.environ.get("CI_ARTIFACTS")
+            if directory:
+                case = os.environ.get("PYTEST_CURRENT_TEST", "browser").split(" ")[0].split("::")[-1]
+                stem = Path(directory) / re.sub(r"[^\w.-]", "_", case)
+                try:
+                    stem.parent.mkdir(parents=True, exist_ok=True)
+                    driver.save_screenshot(str(stem.with_suffix(".png")))
+                    stem.with_suffix(".json").write_text(json.dumps(driver.get_log("browser")), encoding="utf-8")
+                except Exception as diagnostic:
+                    print(f"Could not capture browser evidence: {type(diagnostic).__name__}", file=sys.stderr)
+            raise
 
 
 @contextmanager
