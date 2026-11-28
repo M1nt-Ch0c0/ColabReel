@@ -1370,7 +1370,12 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         const b = body<{ from_step_id?: string; single_step?: boolean }>(raw)
         driveRun(run, b.from_step_id, !!b.single_step); return ok({ ok: true, run }, 202)
       }
-      if (action === 'cancel' && method === 'POST') { run.status = 'canceled'; run.current_step_id = null; wfLog(run, '已终止'); return ok({ ok: true, run }) }
+      if (action === 'cancel' && method === 'POST') {
+        if (run.status === 'running' || run.status === 'paused') {
+          run.status = 'canceled'; run.current_step_id = null; wfLog(run, '已终止')
+        }
+        return ok({ ok: true, run })
+      }
       if (action === 'steps' && seg[5] === 'retry' && method === 'POST') { driveRun(run, seg[4], !!body<{ single_step?: boolean }>(raw).single_step); return ok({ ok: true, run }, 202) }
       if (action === 'steps' && seg[5] === 'shots' && seg[6] === 'rewrite' && method === 'POST') {
         const step = run.workflow.steps.find(item => item.id === seg[4])

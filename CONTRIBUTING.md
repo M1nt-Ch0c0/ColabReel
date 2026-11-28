@@ -70,3 +70,7 @@ python .github/scripts/run_tests.py browser
 ```
 
 `core` 自动收集产品和 PR 策略测试。`browser` 收集 `tests/test_web_browser*.py`，用生产构建连接本地 FastAPI，并检查可离线打开的 mock 页面。两组使用临时数据和本地服务，无需外部凭据。可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，Actions 的 evidence 附件保留七天，浏览器断言失败时附截图和控制台日志。意外跳过、失败和取消都会阻止汇总检查通过。标签与手动发布复用同一个测试工作流。
+
+修改接口时，运行 `python .github/scripts/verify_contracts.py`。它让同一份前端客户端分别连接真实 FastAPI 和 Vite mock，验证登录、作品库、幂等建草稿、版本冲突、流式工具事件、停止和重试错误。Actions 另外在各自的 Python 依赖环境中导出基线和候选版本的 OpenAPI，使用 oasdiff 1.41.0 拦截删除路由或破坏兼容的模型变更。需要迁移客户端时先新增兼容入口。
+
+本地可用 `docker build --build-arg BUILD_ID=local -t colabreel:ci .` 和 `python .github/scripts/image_smoke.py colabreel:ci local` 检查实际镜像。测试创建临时数据卷，断开外网，以镜像默认用户启动两次，并验证预设能跨容器保存。
