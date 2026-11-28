@@ -36,6 +36,8 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 `main` 的必过检查为 `PR policy` 和 `PR CI`，合并前须解决逐行评审对话。[main 合并规则](.github/rulesets/main-pr-policy.json)
 
+如果另一条 PR 先合入，使用 GitHub 的 Update branch 或把最新 `origin/main` 合入候选分支，等待新 SHA 的产品检查和评审完成。每周或手动运行 **Product CI timing** 可查看实际合入前耗时，最近 20 个样本的 P95 超过 8 分钟时会给出提醒。
+
 在仓库中也可用已登录的 GitHub CLI 只读复核某个 PR。命令会列出检查结果和对应的评审报告链接。
 
 ```bash
@@ -45,6 +47,10 @@ python3 .github/scripts/pr_policy.py 123
 若评论已更新但检查状态未刷新，可在 Actions 中手动运行「PR policy」，输入 PR 编号复核。如果需要修复检查本身，仓库管理员可在 Settings → Rules → Rulesets 临时停用这条规则，验证修复后恢复 Active。
 
 ## 本地开发入口
+
+维护者可以在 Actions 手动运行 **Diagnose a failed product run**，选择 `main` 并输入失败的 Product quality 运行 ID。摘要列出失败任务、可读的 JUnit 报告及已识别的测试。勾选 AI 时，仅将可信源码中已有的测试名、异常类别和任务标识交给 Gemini。可用 `CI_TRIAGE_MODEL` 为诊断单独选模型，默认使用评审的 `GEMINI_MODEL`。建议写在诊断运行的 Summary 中，供维护者复核和补回归用例。
+
+勾选 `use_cpu` 可单独使用托管 runner 的 CPU 分析失败，同时勾选 `use_ai` 时优先使用 Gemini。CPU 路径下载并校验固定版本的 llama.cpp 和约 1.12 GB 的 Qwen2.5-1.5B-Instruct GGUF，只对本次手动诊断生效。模型只在对应任务的预设调查步骤中排序，复跑命令由仓库直接给出。`diagnosis` 附件包含识别后的证据与成功生成的建议。两个选项都关闭时仅展示测试证据。
 
 按[部署与运维](docs/deployment.md#不使用-docker)安装本地依赖。修改前端、暂时不连接 Colab 时，可用模拟数据预览界面：
 
@@ -56,6 +62,8 @@ npm --prefix web run dev:mock
 
 
 ## 在本地复核 PR CI
+
+Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件，经由真实的提交接口、队列、文件传输和作品库验收成功、远端错误及释放流程。`Upstream compatibility` 在 worker、模型目录或探针变化时另行运行，也支持手动运行及每周巡检。它匿名核对 HF 文件清单，在 CPU 上加载固定版本及上游最新版本的 Diffusers、ComfyUI 与 GGUF 节点，核对工作流节点和端口。两条路径都无需 Colab 凭据、模型权重或 GPU。上游故障显示在独立检查中，详细 SHA 见 Actions 摘要。
 
 使用 Python 3.13、Node 22、pnpm 10.32.1、ffmpeg/ffprobe 和支持 H.264/AAC 的 Chrome，ChromeDriver 需与浏览器匹配。激活 Python 虚拟环境后在仓库根目录运行以下命令。
 
