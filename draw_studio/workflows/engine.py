@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import traceback
@@ -1431,35 +1432,33 @@ class WorkflowEngine:
             raise RuntimeError("没有找到可拼接的视频作品（请确认上一步视频生成已完成或手动填入作品 ID）")
 
         self._set_step_progress(run["id"], step["id"], f"FFmpeg 正在剪辑合成 {len(clip_paths)} 段视频…")
-        adir = self._assets_dir(run["id"])
-        out_mp4 = adir / f"stitched_{step['id']}_{int(time.time())}.mp4"
-        out_thumb = adir / f"stitched_{step['id']}_thumb.jpg"
-
-        info = video.stitch_videos(
-            clip_paths,
-            out_mp4,
-            out_thumb,
-            target_width=int(cfg.get("target_width") or 1280),
-            target_height=int(cfg.get("target_height") or 768),
-            fps=int(cfg.get("fps") or 24),
-            transition=cfg.get("transition", "fade"),
-            fade_s=float(cfg.get("fade_s") or 0.35),
-        )
-        meta = {
-            "prompt": f"[长视频工作流成片] {run.get('topic') or run['workflow'].get('name')}",
-            "model": "Workflow Studio · FFmpeg",
-            "workflow": "stitch",
-            "width": info["width"],
-            "height": info["height"],
-            "duration_s": info["duration_s"],
-            "workflow_run_id": run["id"],
-            "workflow_step_id": step["id"],
-            "source_rounds": valid_rids,
-            "transition": info["transition"],
-        }
-        final_rid = self.store.save(out_mp4, "video", meta, out_thumb if out_thumb.exists() else None)
-        out_mp4.unlink(missing_ok=True)
-        out_thumb.unlink(missing_ok=True)
+        # The asset list is public while stitching. Publish only the finished gallery round.
+        with tempfile.TemporaryDirectory(prefix=".stitch-", dir=self._run_dir(run["id"])) as stage:
+            out_mp4 = Path(stage) / "final.mp4"
+            out_thumb = Path(stage) / "thumb.jpg"
+            info = video.stitch_videos(
+                clip_paths,
+                out_mp4,
+                out_thumb,
+                target_width=int(cfg.get("target_width") or 1280),
+                target_height=int(cfg.get("target_height") or 768),
+                fps=int(cfg.get("fps") or 24),
+                transition=cfg.get("transition", "fade"),
+                fade_s=float(cfg.get("fade_s") or 0.35),
+            )
+            meta = {
+                "prompt": f"[长视频工作流成片] {run.get('topic') or run['workflow'].get('name')}",
+                "model": "Workflow Studio · FFmpeg",
+                "workflow": "stitch",
+                "width": info["width"],
+                "height": info["height"],
+                "duration_s": info["duration_s"],
+                "workflow_run_id": run["id"],
+                "workflow_step_id": step["id"],
+                "source_rounds": valid_rids,
+                "transition": info["transition"],
+            }
+            final_rid = self.store.save(out_mp4, "video", meta, out_thumb if out_thumb.exists() else None)
         return {
             "final_round_id": final_rid,
             "source_rounds": valid_rids,
