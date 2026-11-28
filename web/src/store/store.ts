@@ -151,7 +151,17 @@ export const useStore = create<Store>((set, get) => ({
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),
   loadLlm: async () => { try { set({ llm: await api.llm.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载改写模型失败', 'err') } },
-  loadDsh: async () => { try { set({ dsh: await api.wf.dsh() }) } catch { /* dsh-web 后台未启时静默忽略 */ } },
+  loadDsh: async () => {
+    try {
+      const next = await api.wf.dsh()
+      const prev = get().dsh
+      const changed = !!prev && (
+        prev.default_model?.provider !== next.default_model?.provider
+        || prev.default_model?.model !== next.default_model?.model
+      )
+      set(changed ? { dsh: next, modelSource: 'dsh' } : { dsh: next })
+    } catch { /* dsh-web 后台未启时静默忽略 */ }
+  },
   loadHardening: async () => { try { set({ hardening: await api.hardening.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载破甲状态失败', 'err') } },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
   grabPool: lsGet<string[]>(LS_KEYS.grab, ['A100', 'H100']),

@@ -1022,19 +1022,52 @@ class Studio:
             return str(dm["provider"]), str(dm["model"])
         return None
 
-    def call_llm(self, messages: list[dict], *, temperature: float = 0.4,
-                 max_tokens: int = 8192, timeout: int = 180) -> tuple[str, str]:
+    def _resolve_dsh_selection(self, dsh_sel: tuple[str, str]) -> tuple[Any | None, str, bool]:
+        dsh_provider, dsh_model = dsh_sel
+        if dsh_provider.startswith("studio-"):
+            try:
+                provider, resolved = self.llm.resolve(dsh_provider[len("studio-"):], dsh_model)
+                return provider, resolved, False
+            except ValueError:
+                return None, dsh_model, True
+        return None, dsh_model, True
+
+    def _resolve_llm_target(
+        self,
+        provider_id: str | None = None,
+        model: str | None = None,
+        *,
+        ensure_dsh_on_fallback: bool = True,
+    ) -> tuple[Any | None, str, bool]:
+        """Resolve (legacy_provider, model, use_dsh) honoring explicit overrides, dsh default (including studio-*), then legacy active."""
+        if provider_id is not None or model is not None:
+            provider, resolved = self.llm.resolve(provider_id, model)
+            return provider, resolved, False
         dsh_sel = self._dsh_routable_model()
-        if dsh_sel and not dsh_sel[0].startswith("studio-"):
-            res = self.dsh.complete_llm(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
-            return res["text"], res["model"]
+        if dsh_sel:
+            return self._resolve_dsh_selection(dsh_sel)
         try:
-            provider, model = self.llm.resolve()
+            provider, resolved = self.llm.resolve()
+            return provider, resolved, False
         except ValueError:
             if self.dsh is not None:
-                res = self.dsh.complete_llm(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
-                return res["text"], res["model"]
+                if not ensure_dsh_on_fallback:
+                    return None, "", True
+                try:
+                    self.dsh.ensure_started(timeout=15.0)
+                    res_sel = self._dsh_routable_model()
+                except Exception:
+                    res_sel = None
+                if res_sel:
+                    return self._resolve_dsh_selection(res_sel)
             raise
+
+    def call_llm(self, messages: list[dict], *, temperature: float = 0.4,
+                 max_tokens: int = 8192, timeout: int = 180) -> tuple[str, str]:
+        provider, model, use_dsh = self._resolve_llm_target(ensure_dsh_on_fallback=False)
+        if use_dsh:
+            res = self.dsh.complete_llm(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+            return res["text"], res["model"]
         return chat(provider, model, messages, temperature=temperature,
                     max_tokens=max_tokens, timeout=timeout), model
 
@@ -1057,30 +1090,7 @@ class Studio:
     ) -> dict[str, Any]:
         if _minor_sexual_request(text):
             raise RuntimeError("不能改写涉及未成年人的性内容")
-        use_dsh = False
-        provider = None
-        if provider_id is None and model is None:
-            dsh_sel = self._dsh_routable_model()
-            if dsh_sel and not dsh_sel[0].startswith("studio-"):
-                use_dsh = True
-                model = dsh_sel[1]
-        if not use_dsh:
-            try:
-                provider, model = self.llm.resolve(provider_id, model)
-            except ValueError:
-                if provider_id is None and model is None and self.dsh is not None:
-                    res_sel = self._dsh_routable_model()
-                    if not res_sel:
-                        try:
-                            self.dsh.ensure_started(timeout=15.0)
-                            res_sel = self._dsh_routable_model()
-                        except Exception:
-                            res_sel = None
-                    if res_sel:
-                        use_dsh = True
-                        model = res_sel[1]
-                if not use_dsh:
-                    raise
+        provider, model, use_dsh = self._resolve_llm_target(provider_id, model, ensure_dsh_on_fallback=True)
 
         wf = workflow if workflow in {"t2va", "fl2va", "ref2va"} else "t2va"
         if override_images is not None:

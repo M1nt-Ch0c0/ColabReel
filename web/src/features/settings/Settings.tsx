@@ -210,7 +210,7 @@ function DshBox() {
     if (!provider || !model) return
     setSaving(true)
     try {
-      useStore.setState({ dsh: await api.wf.selectDshModel(provider, model) })
+      useStore.setState({ dsh: await api.wf.selectDshModel(provider, model), modelSource: 'dsh' })
       toast(`已切换到 ${model}`, 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : '切换模型失败', 'err')

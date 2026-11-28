@@ -257,12 +257,21 @@ class HarnessRuntimeTests(unittest.TestCase):
                 sid = "dsh-web-draft-1"
                 edited = bridge.handle("/tool", {
                     "session_id": sid,
+                    "turn_epoch": 0,
                     "name": "studio_edit_workflow",
                     "args": {"operations": [{"op": "set_topic", "text": "保留直连草稿"}]},
                 })
                 self.assertEqual(edited["staged"], 1)
-                read_back = bridge.handle("/tool", {"session_id": sid, "name": "studio_read_workflow", "args": {}})
+                read_back = bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
                 self.assertEqual(read_back["topic"], "保留直连草稿")
+                # Ephemeral tool budget is enforced within a single turn epoch and resets on the next turn while preserving drafts.
+                for _ in range(30):
+                    bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
+                with self.assertRaises(HarnessError) as limited:
+                    bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
+                self.assertEqual(limited.exception.code, "tool_limit_reached")
+                next_turn = bridge.handle("/tool", {"session_id": sid, "turn_epoch": 1, "name": "studio_read_workflow", "args": {}})
+                self.assertEqual(next_turn["topic"], "保留直连草稿")
                 bridge.forget_ephemeral(sid)
                 after_forget = bridge.handle("/tool", {"session_id": sid, "name": "studio_read_workflow", "args": {}})
                 self.assertEqual(after_forget["topic"], "")

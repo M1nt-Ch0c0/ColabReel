@@ -128,11 +128,19 @@ async function notifyStudioReady(port) {
   }
 }
 
+const TURN_EPOCH_KEY = Symbol.for('colabreel.sessionTurnEpoch')
+const sessionTurnEpochs = globalThis[TURN_EPOCH_KEY] ?? (globalThis[TURN_EPOCH_KEY] = new Map())
+
 export async function apply(ctx, config = {}) {
   const expectedAuth = Buffer.from('Bearer ' + (process.env.STUDIO_DSH_BRIDGE_TOKEN || process.env.STUDIO_TOOL_TOKEN || ''))
   const activeTurnAborts = new Set()
   const deferredModelBySession = new Map()
   let activeLlmCount = 0
+  const offTurnEpoch = ctx.root.on('session/event', (session, ev) => {
+    if (ev?.type === 'turn/end' && session?.id) {
+      sessionTurnEpochs.set(session.id, (sessionTurnEpochs.get(session.id) || 0) + 1)
+    }
+  })
 
   function isAuthorized(req) {
     const received = Buffer.from(req.headers.authorization ?? '')
@@ -291,6 +299,7 @@ export async function apply(ctx, config = {}) {
       return sendJson(res, 200, { ok: true })
     }
     deferredModelBySession.delete(sessionId)
+    sessionTurnEpochs.delete(sessionId)
     const agents = ctx.root.get('agents')
     const ss = ctx.root.get('sessions')
     const sp = ctx.root.get('sessionPersistence')
@@ -669,6 +678,7 @@ export async function apply(ctx, config = {}) {
   })
 
   ctx.on('dispose', () => {
+    offTurnEpoch()
     for (const ac of activeTurnAborts) ac.abort()
     activeTurnAborts.clear()
     server.closeAllConnections()

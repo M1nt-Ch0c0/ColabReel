@@ -7,6 +7,8 @@ export const inject = ['tools', 'systemPrompt']
 
 const SECTION = 'studio:purge'
 const ORDER = -50000
+const TURN_EPOCH_KEY = Symbol.for('colabreel.sessionTurnEpoch')
+const getTurnEpoch = (sessionId) => globalThis[TURN_EPOCH_KEY]?.get?.(sessionId) ?? 0
 
 async function postToStudio(path, body, signal) {
   const base = process.env.STUDIO_TOOL_URL
@@ -72,7 +74,12 @@ export function apply(ctx, config = {}) {
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
         const sessionId = exec?.agent?.id ?? exec?.agent?.session?.id ?? ''
-        const result = await postToStudio('/tool', { name: tool.name, args, session_id: sessionId }, exec?.signal)
+        const result = await postToStudio('/tool', {
+          name: tool.name,
+          args,
+          session_id: sessionId,
+          turn_epoch: getTurnEpoch(sessionId),
+        }, exec?.signal)
         return JSON.stringify(result)
       },
     })

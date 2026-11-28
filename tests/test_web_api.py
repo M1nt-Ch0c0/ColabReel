@@ -342,6 +342,13 @@ class WebTests(unittest.TestCase):
             turn("after deferred switch")
             self.assertEqual(backend.models[-1], "test-v2")
 
+            # Imported studio-* default in dsh-web takes precedence over stale legacy active selection for rewrites.
+            legacy_pid = studio_provider[len("studio-"):]
+            self.s.studio.llm.active(legacy_pid, "test")
+            routed_rewrite = self.req("POST", "/api/prompt", json={"text": "雨夜街口"}).json()
+            self.assertEqual(routed_rewrite["model"], "test-v2")
+            self.assertEqual(backend.models[-1], "test-v2")
+
             # Prompt rewrite also works through dsh-web's active model when legacy studio.llm has no active fallback.
             with patch.object(self.s.studio.llm, "resolve", side_effect=ValueError("legacy disabled")):
                 rewritten = self.req("POST", "/api/prompt", json={"text": "雨夜街口"}).json()

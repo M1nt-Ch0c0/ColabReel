@@ -34,7 +34,7 @@ class ToolBridge:
         self.token = secrets.token_urlsafe(32)
         self.active = None
         self.active_turns = {}
-        self._ephemeral_editors: OrderedDict[str, tuple[EditorTools, threading.Lock]] = OrderedDict()
+        self._ephemeral_editors: OrderedDict[str, tuple[EditorTools, threading.Lock, list[int | None]]] = OrderedDict()
         self.control_port = None
         self.pid = None
         self.runtime = runtime
@@ -73,7 +73,7 @@ class ToolBridge:
 
     def _ephemeral_editor(self, session_id):
         if self.runtime is None:
-            return None, None
+            return None, None, None
         run = None
         run_id = session_id if isinstance(session_id, str) and RUN_ID_RE.fullmatch(session_id) else None
         if run_id:
@@ -88,7 +88,7 @@ class ToolBridge:
                 run_id=run["id"],
                 scope=session_id,
                 workspace="workflow",
-            ), None
+            ), None, None
         if isinstance(session_id, str) and session_id:
             with self.lock:
                 cached = self._ephemeral_editors.get(session_id)
@@ -106,7 +106,7 @@ class ToolBridge:
                     scope=session_id,
                     workspace="workflow",
                 )
-                entry = (ed, threading.Lock())
+                entry = (ed, threading.Lock(), [None])
                 self._ephemeral_editors[session_id] = entry
                 while len(self._ephemeral_editors) > EPHEMERAL_CAP:
                     self._ephemeral_editors.popitem(last=False)
@@ -121,7 +121,7 @@ class ToolBridge:
             run_id=None,
             scope=None,
             workspace="workflow",
-        ), None
+        ), None, None
 
     def handle(self, path, body):
         if not isinstance(body, dict):
@@ -151,9 +151,10 @@ class ToolBridge:
 
         ephemeral = False
         ephemeral_lock = None
+        ephemeral_epoch = None
         if not active:
             # Allow direct tool calls originating inside dsh-web when no Studio turn lease is held.
-            editor, ephemeral_lock = self._ephemeral_editor(session_id)
+            editor, ephemeral_lock, ephemeral_epoch = self._ephemeral_editor(session_id)
             if editor is None:
                 raise HarnessError("busy")
             emit = lambda _event: None  # noqa: E731
@@ -166,6 +167,12 @@ class ToolBridge:
         with ephemeral_lock or nullcontext():
             if path == "/context":
                 return editor.context()
+            turn_epoch = body.get("turn_epoch")
+            if ephemeral and ephemeral_epoch is not None and isinstance(turn_epoch, int) and not isinstance(turn_epoch, bool):
+                if ephemeral_epoch[0] != turn_epoch:
+                    ephemeral_epoch[0] = turn_epoch
+                    with editor.lock:
+                        editor.calls.clear()
             name, args = body.get("name"), body.get("args")
             if not isinstance(name, str) or name not in TOOLS:
                 raise HarnessError("invalid_argument")

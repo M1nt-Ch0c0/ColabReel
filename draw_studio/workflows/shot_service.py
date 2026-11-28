@@ -431,11 +431,23 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
 
     provider, model = None, ""
     dsh = getattr(runtime, "dsh", None)
-    if dsh is not None:
+
+    def _dsh_default_target() -> tuple[Any | None, str]:
+        if dsh is None:
+            return None, ""
         st = dsh.status(wait=False)
         dm = st.get("default_model") or {}
-        if st.get("routable") and dm.get("provider") and dm.get("model") and not str(dm["provider"]).startswith("studio-"):
-            model = str(dm["model"])
+        if not (st.get("routable") and dm.get("provider") and dm.get("model")):
+            return None, ""
+        dm_provider, dm_model = str(dm["provider"]), str(dm["model"])
+        if dm_provider.startswith("studio-"):
+            try:
+                return runtime.studio.llm.resolve(dm_provider[len("studio-"):], dm_model)
+            except (LlmError, ValueError):
+                return None, dm_model
+        return None, dm_model
+
+    provider, model = _dsh_default_target()
     if not model:
         try:
             provider, model = runtime.studio.llm.resolve()
@@ -443,10 +455,7 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
             if dsh is not None and dsh.enabled:
                 try:
                     dsh.ensure_started(timeout=15.0)
-                    st = dsh.status(wait=False)
-                    dm = st.get("default_model") or {}
-                    if st.get("routable") and dm.get("model"):
-                        model = str(dm["model"])
+                    provider, model = _dsh_default_target()
                 except HarnessError:
                     pass
             if not model:

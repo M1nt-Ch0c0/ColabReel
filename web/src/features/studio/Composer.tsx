@@ -74,8 +74,8 @@ export function Composer() {
       }
       const state = useStore.getState()
       const dsh = state.dsh
-      const dshOwn = !!(dsh?.routable && dsh.default_model?.provider && !dsh.default_model.provider.startsWith('studio-'))
-      const useLegacy = (state.modelSource === 'legacy' || !dshOwn) && !!state.llm?.active
+      const dshReady = !!(dsh?.routable && dsh.default_model?.provider && dsh.default_model?.model)
+      const useLegacy = (state.modelSource === 'legacy' || !dshReady) && !!state.llm?.active
       const active = useLegacy ? state.llm?.active : undefined
       const r = await api.rewrite({
         provider_id: active?.provider_id, model: active?.model,
@@ -242,11 +242,16 @@ function ModelPicker() {
       ? <a className="btn sm ghost model-pick empty" href={dsh.web_url} target="_blank" rel="noopener noreferrer">去 dsh-web 配模型 ↗</a>
       : <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'llm' })}>配置改写模型</button>
   }
-  const dshOwn = !!(dsh?.routable && dsh.default_model && !dsh.default_model.provider.startsWith('studio-'))
-  const dshDefault = dshOwn
-    ? `dsh::${dsh!.default_model!.provider}::${dsh!.default_model!.model}`
-    : ''
-  const useLegacy = (modelSource === 'legacy' || !dshOwn) && !!llm?.active
+  const dshDefaultProvider = dsh?.routable ? (dsh.default_model?.provider ?? '') : ''
+  const dshDefaultModel = dsh?.routable ? (dsh.default_model?.model ?? '') : ''
+  const dshReady = !!(dshDefaultProvider && dshDefaultModel)
+  const dshLegacyId = dshDefaultProvider.startsWith('studio-') ? dshDefaultProvider.slice('studio-'.length) : ''
+  const dshDefault = !dshReady
+    ? ''
+    : dshLegacyId && usable.some(p => p.id === dshLegacyId && p.models.includes(dshDefaultModel))
+      ? `legacy::${dshLegacyId}::${dshDefaultModel}`
+      : `dsh::${dshDefaultProvider}::${dshDefaultModel}`
+  const useLegacy = (modelSource === 'legacy' || !dshReady) && !!llm?.active
   const value = useLegacy ? `legacy::${llm!.active!.provider_id}::${llm!.active!.model}` : dshDefault
   const choose = async (v: string) => {
     if (v === '__dsh' && dsh?.web_url) { window.open(dsh.web_url, '_blank', 'noopener,noreferrer'); return }
