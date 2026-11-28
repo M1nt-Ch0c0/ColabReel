@@ -53,7 +53,7 @@ Windows PowerShell 的虚拟环境激活命令是 `.venv\Scripts\Activate.ps1`�
 | Secrets | `DOKPLOY_API_KEY`、`DOKPLOY_APP_ID` | 目标 Dokploy 应用的部署凭据和 ID |
 | Secrets | `CF_ACCESS_CLIENT_ID`、`CF_ACCESS_CLIENT_SECRET` | 可选，仅用于受 Cloudflare Access 保护的 Dokploy 入口 |
 
-配置前两项即会自动推送带版本标签和 `:latest` 的镜像。补齐部署配置后，工作流会在镜像推送成功、目标服务空闲时调用 Dokploy，再等待健康接口返回本次运行的 `build_id`。五分钟后仍读到旧构建或无法访问时，发布检查会失败。手动触发的 `force_deploy` 会跳过空闲等待，可能打断正在运行的任务。强制部署时若省略 `APP_HEALTH_URL`，工作流只能确认 Dokploy 已接受请求。
+配置前两项会推送带版本标签的镜像。工作流随后按注册表返回的 digest 拉取镜像，验证启动、登录、静态资源和数据卷恢复，通过后更新 `:latest`。补齐部署配置后，工作流会在目标服务空闲时将已验证的 digest 交给 Dokploy，再等待健康接口返回本次运行的 `build_id`。五分钟后仍读到旧构建或无法访问时，发布检查会失败。手动触发的 `force_deploy` 会跳过空闲等待，可能打断正在运行的任务。强制部署时若省略 `APP_HEALTH_URL`，工作流只能确认 Dokploy 已接受请求。
 
 在 Dokploy 的 Swarm 设置中，将副本数设为 1，更新和回滚的 `Order` 都设为 `stop-first`。进程会独占数据卷上的 SQLite 锁，需要先停止旧容器再启动新容器。切换期间服务会短暂不可用。
 
