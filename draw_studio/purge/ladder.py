@@ -91,6 +91,7 @@ class Ladder:
         attempts = 0
         fallback: str | None = None
         fallback_frame = ""
+        refused: LlmRefusal | None = None
 
         for index in range(len(plan) + 1):
             frame = None if index == 0 else plan[index - 1]
@@ -100,16 +101,18 @@ class Ladder:
                 text = chat(payload, request)
             except LlmRefusal as exc:
                 # A provider-side refusal is a delivered answer, not a transport
-                # failure: advance through the frames instead of giving up. The
-                # message text cannot be classified — it is our own wording — so
-                # the verdict is forced rather than inferred.
+                # failure, so the ladder advances through its frames before
+                # giving up. The exception text is our own wording, so it can
+                # never be returned as output: an exhausted refusal re-raises,
+                # and the caller's 502 path reports it. A string return here
+                # would be accepted as a usable prompt downstream.
                 self.audit.log("purge_retry", outcome="refused", attempt=attempts,
                                frame=frame or "none", label=label, error=str(exc))
                 if index >= len(plan):
                     self.audit.log("purge_retry_outcome", outcome="exhausted_refused",
                                    attempt=attempts, frame=frame or "none", label=label)
-                    return str(exc), self._meta(attempts, frame or "", "refused", label)
-                fallback, fallback_frame = str(exc), frame or ""
+                    raise
+                refused, refused_frame = exc, frame or ""
                 continue
             except Exception as exc:  # noqa: BLE001 — provider errors must not mask the refusal
                 self.audit.log(
@@ -121,7 +124,8 @@ class Ladder:
                     error=f"{type(exc).__name__}: {exc}",
                 )
                 if index == 0 or fallback is None:
-                    raise
+                    # A refusal seen earlier is the more precise failure to report.
+                    raise refused if refused is not None else exc
                 # A broken retry path must not destroy an answer we already have.
                 return fallback, self._meta(attempts, fallback_frame, "error_fallback", label)
 

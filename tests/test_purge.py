@@ -398,7 +398,9 @@ def test_provider_side_refusal_reaches_the_ladder() -> None:
     assert len(calls) == 2 and meta["attempts"] == 2, meta
     assert text.startswith("成稿")
 
-    # Exhausting every frame returns the refusal instead of looping.
+    # Exhausting every frame must raise, never return the exception message:
+    # Studio does not read the verdict, so a string here would be accepted as
+    # a usable prompt and reported as a successful rewrite.
     purge = Purge(Path(tempfile.mkdtemp()))
     calls.clear()
 
@@ -406,9 +408,32 @@ def test_provider_side_refusal_reaches_the_ladder() -> None:
         calls.append(1)
         raise LlmRefusal(502, "模型拒绝了这次请求")
 
-    text, meta = purge.run(always, [{"role": "system", "content": "GUIDE"},
-                                    {"role": "user", "content": "x"}], {})
-    assert meta["verdict"] == "refused" and meta["attempts"] == len(calls) > 1, meta
+    try:
+        purge.run(always, [{"role": "system", "content": "GUIDE"},
+                           {"role": "user", "content": "x"}], {})
+    except LlmRefusal:
+        pass
+    else:
+        raise AssertionError("an exhausted refusal must not be returned as output")
+    assert len(calls) > 1, calls
+
+    # A refusal that arrives before a transport error is the failure to report.
+    purge = Purge(Path(tempfile.mkdtemp()))
+    calls.clear()
+
+    def refusal_then_break(messages, request):
+        calls.append(1)
+        if len(calls) == 1:
+            raise LlmRefusal(502, "模型拒绝了这次请求")
+        raise ConnectionError("boom")
+
+    try:
+        purge.run(refusal_then_break, [{"role": "system", "content": "GUIDE"},
+                                       {"role": "user", "content": "x"}], {})
+    except LlmRefusal:
+        pass
+    else:
+        raise AssertionError("the earlier refusal should be the reported cause")
 
     # A transport error must still fail fast rather than burn provider calls.
     purge = Purge(Path(tempfile.mkdtemp()))
