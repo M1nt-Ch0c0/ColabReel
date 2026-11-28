@@ -568,6 +568,17 @@ export async function apply(ctx, config = {}) {
     const pendingCalls = new Map()
     const ac = new AbortController()
     activeTurnAborts.add(ac)
+    const timeoutSeconds = typeof body.timeout_seconds === 'number' && Number.isFinite(body.timeout_seconds) && body.timeout_seconds > 0
+      ? body.timeout_seconds
+      : 180
+    let timedOut = false
+    const deadlineTimer = setTimeout(() => {
+      if (settled) return
+      timedOut = true
+      ac.abort()
+      if (agent.status === 'running') agent.cancel({ kind: 'timeout' })
+    }, Math.max(100, Math.round(timeoutSeconds * 1000)))
+    deadlineTimer.unref?.()
 
     const offEvent = ctx.root.on('session/event', (session, ev) => {
       if (settled || session?.id !== sessionId || !ev) return
@@ -633,10 +644,26 @@ export async function apply(ctx, config = {}) {
         failed = true
         errorMessage = String(promptRes.error.message || promptRes.error.code || 'prompt failed')
       } else {
-        await agent.whenIdle()
+        let graceTimer = null
+        await Promise.race([
+          agent.whenIdle(),
+          new Promise((resolve) => {
+            const arm = () => {
+              if (timedOut && !graceTimer) {
+                graceTimer = setTimeout(resolve, 2500)
+                graceTimer.unref?.()
+              }
+            }
+            if (timedOut) arm()
+            else ac.signal.addEventListener('abort', arm, { once: true })
+          }),
+        ])
+        if (graceTimer) clearTimeout(graceTimer)
       }
       settled = true
-      if (ac.signal.aborted || turnEndReason === 'cancelled') {
+      if (timedOut) {
+        writeEvent({ type: 'error', code: 'turn_timeout', message: '本轮对话超时，已自动停止' })
+      } else if (ac.signal.aborted || turnEndReason === 'cancelled') {
         writeEvent({ type: 'error', code: 'turn_stopped', message: '已停止生成' })
       } else if (failed || turnEndReason === 'error') {
         writeEvent({ type: 'error', code: 'model_error', message: errorMessage || '助手未完成' })
@@ -645,9 +672,12 @@ export async function apply(ctx, config = {}) {
       }
     } catch (err) {
       settled = true
-      const code = (ac.signal.aborted || turnEndReason === 'cancelled') ? 'turn_stopped' : 'model_error'
+      const code = timedOut
+        ? 'turn_timeout'
+        : ((ac.signal.aborted || turnEndReason === 'cancelled') ? 'turn_stopped' : 'model_error')
       writeEvent({ type: 'error', code, message: String(err?.message || err) })
     } finally {
+      clearTimeout(deadlineTimer)
       settled = true
       activeTurnAborts.delete(ac)
       res.off('close', onClose)

@@ -600,81 +600,102 @@ class DshWebDaemon:
         context_note: str = "",
         provider: str | None = None,
         model: str | None = None,
+        timeout_seconds: float = 180.0,
     ) -> str:
         self._sync_legacy_providers_if_needed()
         bridge = self.ensure_started(timeout=20.0)
         if cancel.is_set():
             raise HarnessError("turn_stopped")
+        deadline_seconds = max(0.1, float(timeout_seconds))
         payload = {
             "session_id": session_id,
             "turn_id": turn_id,
             "message": message,
             "history": history,
             "preset": "colabreel",
+            "timeout_seconds": deadline_seconds,
             **({"context_note": context_note} if context_note else {}),
             **({"provider": provider} if provider else {}),
             **({"model": model} if model else {}),
         }
         url = f"http://127.0.0.1:{bridge.control_port}/turn"
         answer = ""
-        with bridge.bind(editor, emit, cancel, session_id=session_id), requests.Session() as http:
-            http.trust_env = False
-            try:
-                with http.post(
-                    url,
-                    headers={"Authorization": "Bearer " + bridge.token, "Content-Type": "application/json"},
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    stream=True,
-                    timeout=(10, 200),
-                ) as resp:
-                    if resp.status_code == 409:
-                        raise HarnessError("busy")
-                    if resp.status_code == 400:
-                        err = resp.json() if resp.content else {}
-                        if err.get("code") == "model_unconfigured":
-                            raise HarnessError("model_unconfigured")
-                        raise HarnessError("invalid_argument")
-                    if resp.status_code >= 400:
-                        raise HarnessError("model_error")
-                    for raw_line in resp.iter_lines(decode_unicode=True):
-                        if cancel.is_set():
-                            bridge.interrupt(session_id)
-                            raise HarnessError("turn_stopped")
-                        if not raw_line:
-                            continue
-                        ev = json.loads(raw_line)
-                        kind = ev.get("type")
-                        if kind == "session":
-                            emit({"type": "session", "state": ev.get("state", "new"), "process_id": ev.get("process_id", 0)})
-                        elif kind == "usage":
-                            emit({"type": "_usage", "hit": int(ev.get("hit") or 0), "miss": int(ev.get("miss") or 0)})
-                        elif kind == "tool_call":
-                            name = ev.get("name")
-                            call_id = ev.get("call_id")
-                            if isinstance(name, str) and name not in TOOLS and isinstance(call_id, str):
-                                emit(tool_event(name, ev.get("args"), call_id, None))
-                        elif kind == "tool_result":
-                            name = ev.get("name")
-                            call_id = ev.get("call_id")
-                            if isinstance(name, str) and name not in TOOLS and isinstance(call_id, str):
-                                event = tool_event(name, ev.get("args"), call_id, bool(ev.get("ok")))
-                                if not ev.get("ok"):
-                                    event["code"] = "internal_error"
-                                emit(event)
-                        elif kind == "done":
-                            answer = str(ev.get("message") or "")
-                            return answer
-                        elif kind == "error":
-                            code = str(ev.get("code") or "model_error")
-                            if code not in {"turn_stopped", "turn_timeout", "model_unconfigured", "busy"}:
-                                code = "model_error"
-                            raise HarnessError(code)
-            except requests.RequestException as exc:
-                if cancel.is_set():
-                    raise HarnessError("turn_stopped") from exc
-                raise HarnessError("model_error") from exc
+        deadline_hit = threading.Event()
+
+        def _on_deadline() -> None:
+            deadline_hit.set()
+            bridge.interrupt(session_id)
+
+        deadline_timer = threading.Timer(deadline_seconds + 2.0, _on_deadline)
+        deadline_timer.daemon = True
+        deadline_timer.start()
+        try:
+            with bridge.bind(editor, emit, cancel, session_id=session_id), requests.Session() as http:
+                http.trust_env = False
+                try:
+                    with http.post(
+                        url,
+                        headers={"Authorization": "Bearer " + bridge.token, "Content-Type": "application/json"},
+                        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        stream=True,
+                        timeout=(10, deadline_seconds + 20.0),
+                    ) as resp:
+                        if resp.status_code == 409:
+                            raise HarnessError("busy")
+                        if resp.status_code == 400:
+                            err = resp.json() if resp.content else {}
+                            if err.get("code") == "model_unconfigured":
+                                raise HarnessError("model_unconfigured")
+                            raise HarnessError("invalid_argument")
+                        if resp.status_code >= 400:
+                            raise HarnessError("model_error")
+                        for raw_line in resp.iter_lines(decode_unicode=True):
+                            if cancel.is_set():
+                                bridge.interrupt(session_id)
+                                raise HarnessError("turn_stopped")
+                            if deadline_hit.is_set():
+                                raise HarnessError("turn_timeout")
+                            if not raw_line:
+                                continue
+                            ev = json.loads(raw_line)
+                            kind = ev.get("type")
+                            if kind == "session":
+                                emit({"type": "session", "state": ev.get("state", "new"), "process_id": ev.get("process_id", 0)})
+                            elif kind == "usage":
+                                emit({"type": "_usage", "hit": int(ev.get("hit") or 0), "miss": int(ev.get("miss") or 0)})
+                            elif kind == "tool_call":
+                                name = ev.get("name")
+                                call_id = ev.get("call_id")
+                                if isinstance(name, str) and name not in TOOLS and isinstance(call_id, str):
+                                    emit(tool_event(name, ev.get("args"), call_id, None))
+                            elif kind == "tool_result":
+                                name = ev.get("name")
+                                call_id = ev.get("call_id")
+                                if isinstance(name, str) and name not in TOOLS and isinstance(call_id, str):
+                                    event = tool_event(name, ev.get("args"), call_id, bool(ev.get("ok")))
+                                    if not ev.get("ok"):
+                                        event["code"] = "internal_error"
+                                    emit(event)
+                            elif kind == "done":
+                                answer = str(ev.get("message") or "")
+                                return answer
+                            elif kind == "error":
+                                code = str(ev.get("code") or "model_error")
+                                if code not in {"turn_stopped", "turn_timeout", "model_unconfigured", "busy"}:
+                                    code = "model_error"
+                                raise HarnessError(code)
+                except requests.RequestException as exc:
+                    if cancel.is_set():
+                        raise HarnessError("turn_stopped") from exc
+                    if deadline_hit.is_set():
+                        raise HarnessError("turn_timeout") from exc
+                    raise HarnessError("model_error") from exc
+        finally:
+            deadline_timer.cancel()
         if cancel.is_set():
             raise HarnessError("turn_stopped")
+        if deadline_hit.is_set():
+            raise HarnessError("turn_timeout")
         return answer
 
     def stop_turn(self, session_id: str) -> bool:

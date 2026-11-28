@@ -330,6 +330,13 @@ class HarnessRuntimeTests(unittest.TestCase):
                     provider=f"studio-{provider_obj.id}", model=model_name,
                 ))
                 self.assertEqual((first["pid"], first["count"], second["count"]), (second["pid"], 1, 2))
+                with self.assertRaises(HarnessError) as timed_out:
+                    runtime.dsh.run_turn(
+                        ed, KEY, "t-timeout", "HOLD_ACTIVE_TURN", [], lambda _: None, threading.Event(),
+                        provider=f"studio-{provider_obj.id}", model=model_name, timeout_seconds=0.35,
+                    )
+                self.assertEqual(timed_out.exception.code, "turn_timeout")
+                _backend.release.set()
                 proc = runtime.dsh._proc
                 self.assertIsNotNone(proc)
                 runtime.dsh.shutdown()
