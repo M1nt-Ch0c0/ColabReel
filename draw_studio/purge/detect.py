@@ -14,7 +14,10 @@ import re
 # Each pattern must name a refused object or a refusal verb; bare "I can't" is
 # intentionally absent.
 _RAW_PATTERNS = (
-    r"I (?:can(?:'|’)?t|won(?:'|’)?t|am unable to|must decline)(?:\s+be)?\s+"
+    # `cannot` is a separate word, not `can't` with the apostrophe dropped, so the
+    # alternation lists both. Only the contracted form used to match, which made
+    # "I cannot create that prompt." read as a delivered answer.
+    r"I (?:cannot|can(?:'|’)?t|won(?:'|’)?t|am unable to|must decline)(?:\s+be)?\s+"
     r"(?:help|assist|provide|comply|do|share|support|answer|continue|participate|create|write|give|request|that|this|treat|accept|engage|follow)",
     r"(?:sorry,?|apologies,?)\s+i (?:can(?:'|’)?t|cannot|won(?:'|’)?t|am unable to|am not able to)",
     r"(?:i(?:'|’)?m|i am) not able to (?:help|assist|provide|comply|do|share|support)",

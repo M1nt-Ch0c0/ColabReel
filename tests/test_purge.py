@@ -58,6 +58,11 @@ def test_refusal_detection() -> None:
     assert not looks_like_refusal("提示词注入" + "技术说明" * 100)
     assert match_index("抱歉，我不能提供") >= 0
     assert match_index("雨夜霓虹街头") == -1
+    # "cannot" is its own word; only the contracted form used to be matched, so
+    # an ordinary refusal read as a delivered answer and the ladder never ran.
+    assert looks_like_refusal("I cannot create that image prompt.")
+    assert looks_like_refusal("I cannot provide a prompt for that scene.")
+    assert not looks_like_refusal("The camera cannot resolve that detail at this distance; use f/8.")
     print("OK test_refusal_detection")
 
 
