@@ -64,6 +64,10 @@ class Purge:
 
     # ── prompt composition ────────────────────────────────────────────
 
+    def harden_enabled(self) -> bool:
+        """Whether the rewrite path should wrap its format guide at all."""
+        return bool(self.tuning.read()["harden"])
+
     def harden(self, system_prompt: str) -> str:
         cfg = self.tuning.read()
         if not cfg["harden"]:

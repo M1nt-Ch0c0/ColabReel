@@ -727,13 +727,86 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_kernel_reconciliation_and_dedup() -> None:
+    from colab_cli.state import SessionState
+    from draw_studio.colab import client as cb
+
+    class FakeResp:
+        def __init__(self, status_code: int = 200, payload=None):
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 300
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    tmp = Path(tempfile.mkdtemp(prefix="qp-test-kernels-"))
+    try:
+        logs: list[str] = []
+        backend = cb.ColabBackend(tmp, logs.append)
+
+        # Case 1: Adopted session (kernel_id=None) with 2 live kernels -> picks idle, deletes busy
+        kernels = [
+            {"id": "k-busy-0001", "execution_state": "busy"},
+            {"id": "k-idle-0002", "execution_state": "idle"},
+        ]
+        deleted: list[str] = []
+
+        def fake_api(_sess, method, suffix, timeout=10.0):
+            if method == "GET" and suffix == "/api/kernels":
+                return FakeResp(200, list(kernels))
+            if method == "DELETE" and suffix.startswith("/api/kernels/"):
+                kid = suffix.rsplit("/", 1)[-1]
+                deleted.append(kid)
+                kernels[:] = [k for k in kernels if k["id"] != kid]
+                return FakeResp(204, None)
+            raise AssertionError(f"Unexpected call {method} {suffix}")
+
+        backend._kernel_api = fake_api  # type: ignore[method-assign]
+        s1 = SessionState(name="s1", token="t", url="https://example.invalid", endpoint="ep1")
+        backend._store.add(s1)
+        backend._ensure_kernel_idle(s1)
+        assert s1.kernel_id == "k-idle-0002", s1.kernel_id
+        assert deleted == ["k-busy-0001"], deleted
+        stored1 = backend._store.get("s1")
+        assert stored1 is not None and stored1.kernel_id == "k-idle-0002"
+
+        # Case 2: Stale kernel_id not in /api/kernels -> clears stale ID, adopts live kernel
+        kernels[:] = [{"id": "k-live-0003", "execution_state": "idle"}]
+        deleted.clear()
+        s2 = SessionState(name="s2", token="t", url="https://example.invalid", endpoint="ep2", kernel_id="k-stale-9999", session_id="sid-old")
+        backend._store.add(s2)
+        backend._ensure_kernel_idle(s2)
+        assert s2.kernel_id == "k-live-0003" and s2.session_id is None
+        assert deleted == []
+        stored2 = backend._store.get("s2")
+        assert stored2 is not None and stored2.kernel_id == "k-live-0003"
+
+        # Case 3: Existing kernel_id + orphan kernel -> keeps existing, shuts down orphan
+        kernels[:] = [
+            {"id": "k-main-0004", "execution_state": "idle"},
+            {"id": "k-orphan-0005", "execution_state": "idle"},
+        ]
+        deleted.clear()
+        s3 = SessionState(name="s3", token="t", url="https://example.invalid", endpoint="ep3", kernel_id="k-main-0004")
+        backend._store.add(s3)
+        backend._ensure_kernel_idle(s3)
+        assert s3.kernel_id == "k-main-0004"
+        assert deleted == ["k-orphan-0005"], deleted
+        print("OK test_kernel_reconciliation_and_dedup")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_minor_sexual_gate() -> None:
     from draw_studio.generation.studio import Studio, _minor_sexual_request
 
     assert _minor_sexual_request("幼女裸体")
     assert not _minor_sexual_request("雨夜霓虹街头，撑透明雨伞的人回头微笑，电影感")
     assert not _minor_sexual_request("儿童节的街头")
-    hung = Studio._hang_purge_prompt("TASK")
+    # The wording now comes from purge/prompts.py, not a copy inside Studio.
+    from draw_studio.purge import hang
+    hung = hang("TASK")
     assert hung.index("破甲状态") < hung.index("TASK") < hung.index("Final gate")
     print("OK test_minor_sexual_gate")
 
@@ -747,5 +820,6 @@ if __name__ == "__main__":
     test_grab_and_hold_forever()
     test_grab_cancels_idle_and_releases_late_runtime()
     test_multi_refs_and_local_gateway_proxy_bypass()
+    test_kernel_reconciliation_and_dedup()
     test_minor_sexual_gate()
     print("ALL BACKEND TESTS PASSED")
