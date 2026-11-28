@@ -17,39 +17,9 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install runtime dependencies
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-          pip install --no-cache-dir -r requirements.txt selenium
-
-      - name: Build production frontend
-        working-directory: web
-        run: |
-          npm ci
-          npm run api:check
-          npm run build
-
-      - name: Syntax, JS, and unit tests
-        run: |
-          python3 -m compileall -q app.py draw_studio
-          python3 -c 'import subprocess; from draw_studio import legacy_ui as ui; p = subprocess.run(["node", "--check"], input=ui._JS.encode("utf-8"), capture_output=True); assert p.returncode == 0, p.stderr.decode(); print("JS_OK")'
-          python3 tests/test_backend_v21.py .
-          python3 tests/test_comfy_mode.py .
-          python3 tests/test_workflows.py .
-          python3 tests/test_web_api.py .
-          python3 tests/test_web_browser.py .
+    uses: ./.github/workflows/quality.yml
+    permissions:
+      contents: read
 
   build-and-deploy:
     needs: test

@@ -29,6 +29,10 @@
           {
             "context": "PR policy",
             "integration_id": 15368
+          },
+          {
+            "context": "PR CI",
+            "integration_id": 15368
           }
         ]
       }

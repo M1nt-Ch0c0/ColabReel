@@ -53,7 +53,10 @@ class WebTests(unittest.TestCase):
         headers = kw.pop("headers", {})
         if auth:
             headers = {"Authorization": "Bearer fixture-token", **headers}
-        response = self.http.request(method, self.url + path, headers=headers, timeout=5, allow_redirects=False, **kw)
+        # Installing a plugin or restarting the bundled Node runtime can take several seconds on a cold runner.
+        slow = method == "POST" and (path == "/api/workflows/agent/turn" or path.startswith("/api/workflows/agent/plugins/"))
+        response = self.http.request(method, self.url + path, headers=headers, timeout=(5, 45 if slow else 5),
+                                     allow_redirects=False, **kw)
         self.assertEqual(response.status_code, expected, (method, path, response.status_code, response.text[:160]))
         return response
 
@@ -287,18 +290,19 @@ class WebTests(unittest.TestCase):
         }):
             self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test"])
             original = turn("before install")
-            pid = original[1]["process_id"]
+            pid = next(event["process_id"] for event in original if event["type"] == "session")
             self.assertEqual(json.loads(original[-1]["message"])["count"], 1)
             plugins = self.req("POST", api_plugin, json={"action": "install"}).json()["plugin"]
             self.assertTrue(plugins["installed"] and plugins["enabled"])
             next_turn = turn("same process")
-            self.assertEqual(next_turn[1]["process_id"], pid)
+            self.assertEqual(next(event["process_id"] for event in next_turn if event["type"] == "session"), pid)
             self.assertEqual(json.loads(next_turn[-1]["message"])["count"], 2)
             self.assertNotIn(agent_plugins.TOOL, backend.tools[-1])
 
             timing = turn("USE_TIMING", reload=True)
-            self.assertNotEqual(timing[1]["process_id"], pid)
-            self.assertEqual(timing[1]["state"], "resumed")
+            session = next(event for event in timing if event["type"] == "session")
+            self.assertNotEqual(session["process_id"], pid)
+            self.assertEqual(session["state"], "resumed")
             self.assertEqual([e["name"] for e in timing if e["type"] == "tool"], [agent_plugins.TOOL] * 2)
             value = json.loads(timing[-1]["message"])
             self.assertEqual((value["shots"], value["frames_per_shot"], value["fps"], value["total_seconds"]),
