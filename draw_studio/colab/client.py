@@ -817,18 +817,71 @@ class ColabBackend:
         except Exception:
             return None
 
-    def _kernel_state(self, session: SessionState) -> Optional[str]:
-        if not session or not session.kernel_id:
+    def _list_kernels(self, session: SessionState) -> Optional[list[dict[str, Any]]]:
+        if not session:
             return None
         resp = self._kernel_api(session, "GET", "/api/kernels", timeout=10.0)
         if resp is None or not resp.ok:
             return None
         try:
-            for item in resp.json() or []:
-                if isinstance(item, dict) and item.get("id") == session.kernel_id:
-                    return str(item.get("execution_state") or "")
+            data = resp.json() or []
         except Exception:
             return None
+        if not isinstance(data, list):
+            return None
+        return [item for item in data if isinstance(item, dict) and item.get("id")]
+
+    def _shutdown_kernel(self, session: SessionState, kernel_id: str) -> bool:
+        if not session or not kernel_id:
+            return False
+        resp = self._kernel_api(session, "DELETE", f"/api/kernels/{kernel_id}", timeout=10.0)
+        return bool(resp is not None and (resp.ok or resp.status_code == 404))
+
+    def _kernel_state(self, session: SessionState) -> Optional[str]:
+        if not session or not session.kernel_id:
+            return None
+        kernels = self._list_kernels(session)
+        if kernels is None:
+            return None
+        for item in kernels:
+            if item.get("id") == session.kernel_id:
+                return str(item.get("execution_state") or "")
+        return None
+
+    def _reconcile_kernels(self, session: SessionState) -> Optional[str]:
+        """Adopt an existing live kernel and shut down any duplicate/orphan kernels."""
+        kernels = self._list_kernels(session)
+        if kernels is None:
+            return self._kernel_state(session) if session.kernel_id else None
+
+        by_id: dict[str, dict[str, Any]] = {str(k["id"]): k for k in kernels}
+        if session.kernel_id:
+            cur = by_id.get(session.kernel_id)
+            cur_state = str(cur.get("execution_state") or "") if cur else ""
+            if cur is None or cur_state == "dead":
+                if cur is not None:
+                    self._shutdown_kernel(session, session.kernel_id)
+                    by_id.pop(session.kernel_id, None)
+                session.kernel_id = None
+                session.session_id = None
+                self._store.add(session)
+
+        if not session.kernel_id and by_id:
+            alive = [k for k in by_id.values() if str(k.get("execution_state") or "") != "dead"]
+            if alive:
+                chosen = next((k for k in alive if str(k.get("execution_state") or "") == "idle"), alive[0])
+                session.kernel_id = str(chosen["id"])
+                session.session_id = None
+                self._store.add(session)
+                self.log(f"复用 Colab 已有 Kernel {session.kernel_id[:8]}，避免重复启动占用显存")
+
+        for other_id in list(by_id.keys()):
+            if other_id != session.kernel_id:
+                if self._shutdown_kernel(session, other_id):
+                    self.log(f"已关闭 Colab 多余的残留 Kernel {other_id[:8]} 以释放显存")
+
+        if session.kernel_id and session.kernel_id in by_id:
+            return str(by_id[session.kernel_id].get("execution_state") or "")
         return None
 
     def _interrupt_kernel(self, session: SessionState) -> bool:
@@ -852,11 +905,9 @@ class ColabBackend:
         return True
 
     def _ensure_kernel_idle(self, session: SessionState) -> None:
-        """If a previous cancelled job left the Jupyter kernel busy, interrupt or restart it cleanly."""
-        if not session.kernel_id:
-            return
-        state = self._kernel_state(session)
-        if state != "busy":
+        """Reconcile runtime kernels and interrupt/restart if a previous job left ours busy."""
+        state = self._reconcile_kernels(session)
+        if not session.kernel_id or state != "busy":
             return
         self.log("检测到上次任务仍在 Colab Kernel 后台运行，正在发送中断信号…")
         self._interrupt_kernel(session)

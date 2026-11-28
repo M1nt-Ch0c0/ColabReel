@@ -22,9 +22,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -36,6 +38,7 @@ COMFY_DIR = Path("/content/ComfyUI")
 COMFY_ENV_MARKER = Path("/content/.comfy_env_v1")
 COMFY_CACHE_DIR = Path("/content/comfy_cache")
 COMFY_LOG_PATH = Path("/content/comfyui.log")
+COMFY_PID_PATH = Path("/content/comfyui.pid")
 COMFY_PORT = 8188
 COMFY_BASE_URL = f"http://127.0.0.1:{COMFY_PORT}"
 MODELS_DIR = Path("/content/models")
@@ -48,7 +51,10 @@ if "_CACHE" not in globals():
         "manager": None,
         "plan": None,
         "loras": [],
+        "comfy_sig": None,
     }
+else:
+    _CACHE.setdefault("comfy_sig", None)
 if "_COMFY_PROC" not in globals():
     _COMFY_PROC: subprocess.Popen | None = None
 
@@ -112,22 +118,194 @@ def ensure_env() -> None:
     print("Colab 依赖准备完成", flush=True)
 
 
-def _clear_cache() -> None:
-    import torch
+def _clear_last_exception() -> None:
+    """Clear traceback frames & IPython last-result refs that can pin CUDA tensors."""
+    tb = getattr(sys, "last_traceback", None)
+    if tb is not None:
+        try:
+            traceback.clear_frames(tb)
+        except Exception:
+            pass
+    for attr in ("last_traceback", "last_value", "last_type", "last_exc"):
+        if hasattr(sys, attr):
+            try:
+                setattr(sys, attr, None)
+            except Exception:
+                pass
+    try:
+        ip = sys.modules.get("IPython")
+        get_ip = getattr(ip, "get_ipython", None) if ip is not None else None
+        shell = get_ip() if callable(get_ip) else None
+        if shell is not None:
+            if hasattr(shell, "last_execution_result"):
+                shell.last_execution_result = None
+            ns = getattr(shell, "user_ns", None)
+            if isinstance(ns, dict):
+                for key in ("_", "__", "___", "_oh", "_dh"):
+                    val = ns.get(key)
+                    if isinstance(val, dict):
+                        val.clear()
+                    elif isinstance(val, list):
+                        val.clear()
+                    elif key in ns:
+                        ns[key] = None
+    except Exception:
+        pass
 
-    if _CACHE["pipe"] is not None:
+
+def _clear_cache() -> None:
+    _clear_last_exception()
+    try:
+        import torch
+    except ImportError:
+        torch = None  # type: ignore[assignment]
+
+    had_cached = (_CACHE.get("pipe") is not None) or (_CACHE.get("manager") is not None)
+    if had_cached:
         print("切换模型/工作流，释放旧显存…", flush=True)
+        pipe = _CACHE.get("pipe")
+        manager = _CACHE.get("manager")
         _CACHE["pipe"] = None
         _CACHE["manager"] = None
         _CACHE["plan"] = None
         _CACHE["key"] = None
         _CACHE["loras"] = []
-        gc.collect()
-        if torch.cuda.is_available():
+
+        if pipe is not None:
+            maybe_free = getattr(pipe, "maybe_free_model_hooks", None)
+            if callable(maybe_free):
+                try:
+                    maybe_free()
+                except Exception:
+                    pass
+            try:
+                from diffusers.hooks import remove_group_offloading
+            except Exception:
+                remove_group_offloading = None  # type: ignore[assignment]
+            try:
+                from accelerate.hooks import remove_hook_from_module
+            except Exception:
+                remove_hook_from_module = None  # type: ignore[assignment]
+
+            for mod in _iter_pipeline_modules(pipe).values():
+                if remove_group_offloading is not None:
+                    try:
+                        remove_group_offloading(mod, recursive=True)
+                    except Exception:
+                        pass
+                if remove_hook_from_module is not None:
+                    try:
+                        remove_hook_from_module(mod, recurse=True)
+                    except Exception:
+                        pass
+                try:
+                    mod.to("cpu")
+                except Exception:
+                    pass
+            comps = getattr(pipe, "components", None)
+            if isinstance(comps, dict):
+                try:
+                    comps.clear()
+                except Exception:
+                    pass
+
+        if manager is not None:
+            for m_attr in ("disable_auto_cpu_offload", "remove_all"):
+                m_fn = getattr(manager, m_attr, None)
+                if callable(m_fn):
+                    try:
+                        m_fn()
+                    except Exception:
+                        pass
+            m_comps = getattr(manager, "_components", None)
+            if isinstance(m_comps, dict):
+                try:
+                    m_comps.clear()
+                except Exception:
+                    pass
+
+        pipe = None
+        manager = None
+
+    gc.collect()
+    gc.collect()
+
+    if torch is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        try:
             torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+        if had_cached:
+            vram_total, vram_free = _gpu_vram_gb()
+            print(f"旧模型显存已释放（当前空闲 VRAM {vram_free:.1f}/{vram_total:.1f}G）", flush=True)
+
     offload_root = Path("/content/offload_cache")
     if offload_root.exists():
         shutil.rmtree(offload_root, ignore_errors=True)
+
+
+def _release_transient_vram(pipe: Any = None, plan: dict[str, Any] | None = None) -> None:
+    """Release per-run activations/hooks and return cached CUDA allocations."""
+    if pipe is not None and (plan or {}).get("mode") != "none":
+        maybe_free = getattr(pipe, "maybe_free_model_hooks", None)
+        if callable(maybe_free):
+            try:
+                maybe_free()
+            except Exception:
+                pass
+    gc.collect()
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+
+def _list_other_gpu_processes() -> list[tuple[int, str, str]]:
+    """Return [(pid, name, used_memory)] for other processes using GPU compute."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5.0,
+        )
+    except Exception:
+        return []
+    me = os.getpid()
+    found: list[tuple[int, str, str]] = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid == me:
+            continue
+        found.append((pid, parts[1], parts[2]))
+    return found
 
 
 def _normalize_loras(raw_loras: list[dict] | None) -> list[dict]:
@@ -692,17 +870,36 @@ def _apply_universal_offload(
     """Measure loaded pipeline components and apply the universal memory plan."""
     import torch
 
-    vram_total, _ = _gpu_vram_gb()
+    vram_total, vram_free = _gpu_vram_gb()
+    own_reserved = (
+        torch.cuda.memory_reserved(0) / 1024**3
+        if torch.cuda.is_available() and torch.cuda.is_initialized()
+        else 0.0
+    )
+    usable_vram = min(vram_total, vram_free + own_reserved)
+    if usable_vram <= 0.0:
+        usable_vram = vram_total
+    external_used = vram_total - usable_vram
+    if external_used > 2.0:
+        others = _list_other_gpu_processes()
+        proc_detail = ""
+        if others:
+            proc_detail = "（" + ", ".join(f"PID {pid} {name}: {mem}" for pid, name, mem in others[:4]) + "）"
+        print(
+            f"警告：GPU 0 仍有 {external_used:.1f}G 显存被其他进程占用{proc_detail}，将按实际可用 {usable_vram:.1f}G 规划 Offload",
+            flush=True,
+        )
+
     ram_total, _ = _sys_ram_gb()
     comp_sizes = _measure_pipeline_components(pipe)
-    plan = plan_memory_strategy(comp_sizes, vram_total, ram_total, requested_mode=requested_mode)
+    plan = plan_memory_strategy(comp_sizes, usable_vram, ram_total, requested_mode=requested_mode)
     eff = plan["mode"]
 
     comp_summary = ", ".join(f"{k}={v:.1f}G" for k, v in sorted(comp_sizes.items(), key=lambda kv: -kv[1]))
     ram_txt = f" / RAM {ram_total:.1f}G" if ram_total > 0 else ""
     print(
         f"显存规划：权重总计 {plan['total_gb']:.1f}G（{comp_summary or 'n/a'}），"
-        f"实测 VRAM {vram_total:.1f}G{ram_txt} → 策略={eff}",
+        f"实测 VRAM {vram_total:.1f}G（可用 {usable_vram:.1f}G）{ram_txt} → 策略={eff}",
         flush=True,
     )
 
@@ -711,9 +908,19 @@ def _apply_universal_offload(
             pipe.to("cuda")
             return plan
         except torch.OutOfMemoryError:
+            for mod in _iter_pipeline_modules(pipe).values():
+                try:
+                    mod.to("cpu")
+                except Exception:
+                    pass
+            gc.collect()
             torch.cuda.empty_cache()
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
             print("全常驻显存不足，自动降级为组件级 Offload…", flush=True)
-            plan = plan_memory_strategy(comp_sizes, vram_total, ram_total, requested_mode="component")
+            plan = plan_memory_strategy(comp_sizes, usable_vram, ram_total, requested_mode="component")
             eff = "component"
 
     if eff == "component":
@@ -726,7 +933,7 @@ def _apply_universal_offload(
             print("已启用组件级 Offload（enable_model_cpu_offload）", flush=True)
             return plan
         # Fallback to group offload if pipeline lacks enable_model_cpu_offload
-        plan = plan_memory_strategy(comp_sizes, vram_total, ram_total, requested_mode="group")
+        plan = plan_memory_strategy(comp_sizes, usable_vram, ram_total, requested_mode="group")
         eff = "group"
 
     if eff == "group":
@@ -844,9 +1051,10 @@ def _load_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
     else:
         raise RuntimeError(f"未知生图模型：{model_key}")
 
-    _apply_universal_offload(pipe, requested_mode="auto")
+    plan = _apply_universal_offload(pipe, requested_mode="auto")
     _CACHE["key"] = cache_id
     _CACHE["pipe"] = pipe
+    _CACHE["plan"] = plan
     print(f"模型加载完成，耗时 {time.time() - t0:.1f}s", flush=True)
     return pipe
 
@@ -935,20 +1143,27 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
 
     torch.cuda.reset_peak_memory_stats()
     try:
-        image = call_once(width, height)
-    except torch.OutOfMemoryError:
-        print("显存不足，自动降分辨率到 512x768 重试…", flush=True)
-        torch.cuda.empty_cache()
-        image = call_once(512, 768)
+        try:
+            image = call_once(width, height)
+        except torch.OutOfMemoryError:
+            print("显存不足，自动降分辨率到 512x768 重试…", flush=True)
+            _release_transient_vram(pipe, _CACHE.get("plan"))
+            image = call_once(512, 768)
+    except (torch.OutOfMemoryError, KeyboardInterrupt):
+        _clear_cache()
+        raise
+    except Exception:
+        _release_transient_vram(pipe, _CACHE.get("plan"))
+        raise
 
     out_path = Path("/content/generated.png")
     image.save(out_path)
     _save_thumb(image)
     peak = round(torch.cuda.max_memory_allocated() / 1024**3, 2)
     print(f"saved_image {image.size} peak_mem_gb={peak}", flush=True)
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    image = None
+    refs = []
+    _release_transient_vram(pipe, _CACHE.get("plan"))
 
 
 def _save_thumb(img: Any) -> None:
@@ -1275,8 +1490,8 @@ def _run_video_job(job: dict, hf_token: str | None) -> None:
     eff_offload_mode = plan.get("mode", "component")
 
     loras = _normalize_loras(job.get("loras"))
-    lora_sig_before = _CACHE.get("loras")
-    lora_will_change = [(x["repo_id"], x["weight_name"], x["scale"]) for x in loras] != lora_sig_before
+    lora_sig_before = _CACHE.get("loras") or []
+    lora_will_change = loras != lora_sig_before
     denoiser_name = "transformer_ref" if workflow == "ref2va" and getattr(pipe, "transformer_ref", None) is not None else "transformer"
     denoiser = getattr(pipe, denoiser_name, None)
     if eff_offload_mode == "group" and lora_will_change and denoiser is not None:
@@ -1362,10 +1577,12 @@ def _run_video_job(job: dict, hf_token: str | None) -> None:
         except TypeError:
             # Fallback if output=[...] kwarg isn't supported
             results = pipe(**kwargs)
-    finally:
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    except (torch.OutOfMemoryError, KeyboardInterrupt):
+        _clear_cache()
+        raise
+    except Exception:
+        _release_transient_vram(pipe, plan)
+        raise
 
     # Extract frames + audio across ModularPipeline return variants
     frames = None
@@ -1407,6 +1624,10 @@ def _run_video_job(job: dict, hf_token: str | None) -> None:
     size_kb = out_path.stat().st_size // 1024
     peak = round(torch.cuda.max_memory_allocated() / 1024**3, 2)
     print(f"saved_video {size_kb}KB peak_mem_gb={peak}", flush=True)
+    results = None
+    frames = None
+    audio = None
+    _release_transient_vram(pipe, plan)
 
 
 # ── ComfyUI engine ────────────────────────────────────────────────────
@@ -1438,14 +1659,209 @@ def _comfy_is_up() -> bool:
         return False
 
 
-def _comfy_free_vram() -> None:
-    if not _comfy_is_up():
-        return
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
-        _comfy_http("/free", {"unload_models": True, "free_memory": True}, timeout=10.0)
-        print("已通知 ComfyUI 释放显存以便切换到 Diffusers…", flush=True)
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            text = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = text.rfind(")")
+            if rparen >= 0 and len(text) > rparen + 2 and text[rparen + 2] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def _pid_start_ticks(pid: int) -> int | None:
+    stat_path = Path(f"/proc/{pid}/stat")
+    if not stat_path.exists():
+        return None
+    try:
+        text = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = text.rfind(")")
+        if rparen < 0:
+            return None
+        fields = text[rparen + 2 :].split()
+        # fields[0] is state (field 3), so starttime (field 22) is index 19.
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_cmdline(pid: int) -> str:
+    cmd_path = Path(f"/proc/{pid}/cmdline")
+    if cmd_path.exists():
+        try:
+            return cmd_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+    try:
+        return subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        ).strip()
     except Exception:
+        return ""
+
+
+def _is_comfy_cmdline(cmd: str) -> bool:
+    if not cmd:
+        return False
+    return str(COMFY_DIR / "main.py") in cmd or "ComfyUI/main.py" in cmd
+
+
+def _pid_matches_comfy(pid: int, expected_start_ticks: int | None = None) -> bool:
+    if not _pid_alive(pid):
+        return False
+    if not _is_comfy_cmdline(_pid_cmdline(pid)):
+        return False
+    if expected_start_ticks is not None:
+        actual_ticks = _pid_start_ticks(pid)
+        if actual_ticks is not None and actual_ticks != expected_start_ticks:
+            return False
+    return True
+
+
+def _read_comfy_pid_file() -> tuple[int, int | None] | None:
+    if not COMFY_PID_PATH.exists():
+        return None
+    try:
+        raw = COMFY_PID_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            pid = int(data.get("pid") or 0)
+            ticks_val = data.get("start_ticks")
+            start_ticks = int(ticks_val) if ticks_val is not None else None
+            return (pid, start_ticks) if pid > 0 else None
+    except (json.JSONDecodeError, TypeError, ValueError):
         pass
+    try:
+        pid = int(raw)
+        return (pid, None) if pid > 0 else None
+    except ValueError:
+        return None
+
+
+def _find_comfy_pids() -> list[int]:
+    global _COMFY_PROC
+    me = os.getpid()
+    pids: list[int] = []
+    if _COMFY_PROC is not None:
+        if _COMFY_PROC.poll() is None and _COMFY_PROC.pid != me:
+            pids.append(_COMFY_PROC.pid)
+        else:
+            _COMFY_PROC = None
+    pid_entry = _read_comfy_pid_file()
+    if pid_entry is not None:
+        raw_pid, expected_ticks = pid_entry
+        if raw_pid != me and raw_pid not in pids:
+            if _pid_matches_comfy(raw_pid, expected_ticks):
+                pids.append(raw_pid)
+            else:
+                COMFY_PID_PATH.unlink(missing_ok=True)
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == me or pid in pids:
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            if _is_comfy_cmdline(cmd):
+                pids.append(pid)
+    return [p for p in pids if _pid_alive(p)]
+
+
+def _signal_pid_or_group(pid: int, sig: int) -> None:
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, sig)
+            return
+    except OSError:
+        pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def _stop_comfy_server(reason: str = "", wait_s: float = 8.0) -> bool:
+    global _COMFY_PROC
+    was_up = _comfy_is_up()
+    if was_up:
+        try:
+            _comfy_http("/interrupt", {}, timeout=3.0)
+        except Exception:
+            pass
+        try:
+            _comfy_http("/free", {"unload_models": True, "free_memory": True}, timeout=3.0)
+        except Exception:
+            pass
+
+    pids = _find_comfy_pids()
+    if not pids and not was_up:
+        COMFY_PID_PATH.unlink(missing_ok=True)
+        _CACHE["comfy_sig"] = None
+        return False
+
+    for pid in pids:
+        _signal_pid_or_group(pid, signal.SIGTERM)
+
+    deadline = time.time() + max(0.5, float(wait_s))
+    while time.time() < deadline:
+        if _COMFY_PROC is not None and _COMFY_PROC.poll() is not None:
+            _COMFY_PROC = None
+        if not any(_pid_alive(pid) for pid in pids):
+            break
+        time.sleep(0.2)
+
+    still_alive = [pid for pid in pids if _pid_alive(pid)]
+    if still_alive:
+        for pid in still_alive:
+            _signal_pid_or_group(pid, signal.SIGKILL)
+        kill_deadline = time.time() + 3.0
+        while time.time() < kill_deadline:
+            if _COMFY_PROC is not None and _COMFY_PROC.poll() is not None:
+                _COMFY_PROC = None
+            if not any(_pid_alive(pid) for pid in still_alive):
+                break
+            time.sleep(0.1)
+
+    if _COMFY_PROC is not None:
+        try:
+            _COMFY_PROC.wait(timeout=1.0)
+        except Exception:
+            pass
+        _COMFY_PROC = None
+
+    COMFY_PID_PATH.unlink(missing_ok=True)
+    _CACHE["comfy_sig"] = None
+    pid_txt = ", ".join(str(p) for p in pids) if pids else "none"
+    reason_txt = f"（{reason}）" if reason else ""
+    print(f"已停止常驻 ComfyUI 进程（PID: {pid_txt}）以彻底释放显存{reason_txt}", flush=True)
+    return True
+
+
+def _comfy_free_vram() -> None:
+    _stop_comfy_server(reason="切换到 Diffusers")
 
 
 def ensure_comfy_env() -> None:
@@ -1508,14 +1924,23 @@ def _ensure_comfy_server(vram_gb: float) -> None:
         "--disable-auto-launch",
     ]
     print(f"启动常驻 ComfyUI 服务（动态显存管理 · VRAM={vram_gb:.1f}G）…", flush=True)
-    log_fh = COMFY_LOG_PATH.open("ab")
-    _COMFY_PROC = subprocess.Popen(
-        cmd,
-        cwd=str(COMFY_DIR),
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        env=os.environ.copy(),
-    )
+    with COMFY_LOG_PATH.open("ab") as log_fh:
+        _COMFY_PROC = subprocess.Popen(
+            cmd,
+            cwd=str(COMFY_DIR),
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            env=os.environ.copy(),
+            start_new_session=True,
+        )
+    try:
+        pid_meta = {
+            "pid": _COMFY_PROC.pid,
+            "start_ticks": _pid_start_ticks(_COMFY_PROC.pid),
+        }
+        COMFY_PID_PATH.write_text(json.dumps(pid_meta) + "\n", encoding="utf-8")
+    except OSError:
+        pass
     deadline = time.time() + 180.0
     while time.time() < deadline:
         if _comfy_is_up():
@@ -1869,6 +2294,20 @@ def _run_comfy_image_job(job: dict, hf_token: str | None, vram_gb: float) -> Non
 
     _ensure_comfy_server(vram_gb)
 
+    comfy_sig = (
+        diff_name,
+        te_name,
+        vae_name,
+        tuple((x["filename"], x["scale"]) for x in lora_files),
+    )
+    if _CACHE.get("comfy_sig") is not None and _CACHE.get("comfy_sig") != comfy_sig:
+        try:
+            _comfy_http("/free", {"unload_models": True, "free_memory": True}, timeout=10.0)
+            print("ComfyUI 模型组合变化，先卸载旧权重…", flush=True)
+        except Exception:
+            pass
+    _CACHE["comfy_sig"] = comfy_sig
+
     graph, labels = _build_comfy_prompt(
         job,
         {"diffusion": diff_name, "text_encoder": te_name, "vae": vae_name, "loras": lora_files},
@@ -1933,6 +2372,9 @@ def _run_comfy_image_job(job: dict, hf_token: str | None, vram_gb: float) -> Non
             elif mtype == "execution_error":
                 ntype = mdata.get("node_type") or mdata.get("node_id") or "unknown"
                 emsg = mdata.get("exception_message") or str(mdata)
+                low_emsg = str(emsg).lower()
+                if "out of memory" in low_emsg or ("cuda" in low_emsg and "oom" in low_emsg):
+                    _stop_comfy_server(reason="ComfyUI 显存溢出，重启以释放显存")
                 raise RuntimeError(f"ComfyUI 执行失败（{ntype}）：{emsg}")
     except KeyboardInterrupt:
         try:
@@ -1972,6 +2414,7 @@ def _run_comfy_image_job(job: dict, hf_token: str | None, vram_gb: float) -> Non
 
 
 def run_job(job_path: str = "/content/job.json") -> None:
+    _clear_last_exception()
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     hf_token = os.environ.get("HF_TOKEN") or ""
     mode = str(job.get("mode") or "image")

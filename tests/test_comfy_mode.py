@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
@@ -264,10 +266,304 @@ def test_minimax_h3_comfy_lora_conversion():
         worker._cat_dim0 = orig_cat
 
 
+def test_stop_comfy_server_terminates_process_and_cleans_pidfile():
+    with tempfile.TemporaryDirectory() as td:
+        pid_path = Path(td) / "comfyui.pid"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+
+        http_calls = []
+        orig_pid_path = worker.COMFY_PID_PATH
+        orig_is_up = worker._comfy_is_up
+        orig_http = worker._comfy_http
+        orig_proc = worker._COMFY_PROC
+        orig_sig = worker._CACHE.get("comfy_sig")
+        try:
+            worker.COMFY_PID_PATH = pid_path
+            worker._COMFY_PROC = proc
+            worker._CACHE["comfy_sig"] = ("d", "t", "v", ())
+            worker._comfy_is_up = lambda: True
+
+            def fake_http(path, data=None, timeout=20.0):
+                http_calls.append((path, data))
+                return {}
+
+            worker._comfy_http = fake_http
+            worker._comfy_free_vram()
+
+            assert any(p == "/free" for p, _ in http_calls), http_calls
+            assert proc.poll() is not None, "ComfyUI process should have terminated"
+            assert not worker._pid_alive(proc.pid)
+            assert not pid_path.exists()
+            assert worker._COMFY_PROC is None
+            assert worker._CACHE["comfy_sig"] is None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            worker.COMFY_PID_PATH = orig_pid_path
+            worker._comfy_is_up = orig_is_up
+            worker._comfy_http = orig_http
+            worker._COMFY_PROC = orig_proc
+            worker._CACHE["comfy_sig"] = orig_sig
+
+
+def test_clear_cache_detaches_hooks_and_clears_last_exc():
+    class DummyMod:
+        def __init__(self):
+            self.moved_to = []
+
+        def parameters(self):
+            return []
+
+        def to(self, dev):
+            self.moved_to.append(dev)
+            return self
+
+    class DummyPipe:
+        def __init__(self):
+            self.freed = False
+            self.mod = DummyMod()
+            self.components = {"transformer": self.mod}
+
+        def maybe_free_model_hooks(self):
+            self.freed = True
+
+    class DummyManager:
+        def __init__(self):
+            self.disabled = False
+            self.removed = False
+            self._components = {"transformer": object()}
+
+        def disable_auto_cpu_offload(self):
+            self.disabled = True
+
+        def remove_all(self):
+            self.removed = True
+
+    pipe = DummyPipe()
+    mod = pipe.mod
+    manager = DummyManager()
+
+    orig_cache = dict(worker._CACHE)
+    orig_torch = sys.modules.get("torch")
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: False,
+        is_initialized=lambda: False,
+    )
+    sys.modules["torch"] = fake_torch
+
+    try:
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as exc:
+            sys.last_type = type(exc)
+            sys.last_value = exc
+            sys.last_traceback = exc.__traceback__
+
+        worker._CACHE.update({
+            "key": "k1",
+            "pipe": pipe,
+            "manager": manager,
+            "plan": {"mode": "component"},
+            "loras": [{"repo_id": "a/b", "weight_name": "", "scale": 1.0}],
+        })
+        worker._clear_cache()
+
+        assert pipe.freed is True
+        assert mod.moved_to == ["cpu"]
+        assert pipe.components == {}
+        assert manager.disabled is True
+        assert manager.removed is True
+        assert manager._components == {}
+        assert worker._CACHE["pipe"] is None
+        assert worker._CACHE["manager"] is None
+        assert worker._CACHE["key"] is None
+        assert worker._CACHE["plan"] is None
+        assert worker._CACHE["loras"] == []
+        assert getattr(sys, "last_traceback", None) is None
+        assert getattr(sys, "last_value", None) is None
+
+        # Calling again with empty cache must remain safe and no-op cleanly
+        worker._clear_cache()
+    finally:
+        worker._CACHE.update(orig_cache)
+        if orig_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = orig_torch
+
+
+def test_apply_universal_offload_uses_usable_vram_and_cpu_fallback():
+    class DummyOutOfMemoryError(RuntimeError):
+        pass
+
+    class DummyMod:
+        def __init__(self):
+            self.devices = []
+
+        def parameters(self):
+            return []
+
+        def to(self, dev):
+            self.devices.append(dev)
+            return self
+
+        def requires_grad_(self, _flag):
+            return self
+
+    class DummyPipe:
+        def __init__(self, fail_to_cuda=False):
+            self.fail_to_cuda = fail_to_cuda
+            self.offload_enabled = False
+            self.mod_tr = DummyMod()
+            self.mod_te = DummyMod()
+            self.mod_vae = DummyMod()
+            self.components = {
+                "transformer": self.mod_tr,
+                "text_encoder": self.mod_te,
+                "vae": self.mod_vae,
+            }
+
+        def to(self, dev):
+            if self.fail_to_cuda and dev == "cuda":
+                raise DummyOutOfMemoryError("CUDA out of memory")
+            return self
+
+        def enable_model_cpu_offload(self):
+            self.offload_enabled = True
+
+    orig_torch = sys.modules.get("torch")
+    orig_diffusers_hooks = sys.modules.get("diffusers.hooks")
+    orig_vram = worker._gpu_vram_gb
+    orig_ram = worker._sys_ram_gb
+    orig_measure = worker._measure_pipeline_components
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.OutOfMemoryError = DummyOutOfMemoryError
+    fake_torch.device = lambda d: d
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        memory_reserved=lambda _idx=0: 0,
+        empty_cache=lambda: None,
+        ipc_collect=lambda: None,
+    )
+    fake_hooks = types.ModuleType("diffusers.hooks")
+    fake_hooks.apply_group_offloading = lambda *a, **kw: None
+    sys.modules["torch"] = fake_torch
+    sys.modules["diffusers.hooks"] = fake_hooks
+
+    try:
+        # 1. External process holds 30.75 GiB on 79.25 GiB GPU -> only 48.5 GiB free.
+        # H3 (66G transformer, 64G text_encoder) must downgrade from 'component' to 'group'!
+        worker._gpu_vram_gb = lambda: (79.25, 48.5)
+        worker._sys_ram_gb = lambda: (167.0, 120.0)
+        worker._measure_pipeline_components = lambda _p: {
+            "transformer": 66.0,
+            "text_encoder": 64.0,
+            "vae": 1.2,
+        }
+        p_h3 = DummyPipe()
+        plan = worker._apply_universal_offload(p_h3, requested_mode="auto")
+        assert plan["mode"] == "group", plan
+        assert plan["vram_gb"] == 48.5, plan
+
+        # 2. If 'none' OOMs on pipe.to('cuda'), modules must be returned to CPU before enable_model_cpu_offload()
+        worker._gpu_vram_gb = lambda: (79.25, 79.25)
+        worker._measure_pipeline_components = lambda _p: {
+            "transformer": 22.0,
+            "text_encoder": 10.5,
+            "vae": 0.5,
+        }
+        p_img = DummyPipe(fail_to_cuda=True)
+        plan2 = worker._apply_universal_offload(p_img, requested_mode="auto")
+        assert plan2["mode"] == "component", plan2
+        assert p_img.offload_enabled is True
+        assert "cpu" in p_img.mod_tr.devices
+        assert "cpu" in p_img.mod_te.devices
+        assert "cpu" in p_img.mod_vae.devices
+    finally:
+        worker._gpu_vram_gb = orig_vram
+        worker._sys_ram_gb = orig_ram
+        worker._measure_pipeline_components = orig_measure
+        if orig_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = orig_torch
+        if orig_diffusers_hooks is None:
+            sys.modules.pop("diffusers.hooks", None)
+        else:
+            sys.modules["diffusers.hooks"] = orig_diffusers_hooks
+
+
+def test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile():
+    with tempfile.TemporaryDirectory() as td:
+        pid_path = Path(td) / "comfyui.pid"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+
+        orig_pid_path = worker.COMFY_PID_PATH
+        orig_is_up = worker._comfy_is_up
+        orig_proc = worker._COMFY_PROC
+        orig_sig = worker._CACHE.get("comfy_sig")
+        orig_alive = worker._pid_alive
+        orig_cmd = worker._pid_cmdline
+        orig_ticks = worker._pid_start_ticks
+        try:
+            worker.COMFY_PID_PATH = pid_path
+            worker._COMFY_PROC = None
+            worker._comfy_is_up = lambda: False
+
+            # 1. JSON PID file pointing to an unrelated sleeping process
+            pid_path.write_text(json.dumps({"pid": proc.pid, "start_ticks": 12345}), encoding="utf-8")
+            worker._comfy_free_vram()
+            assert proc.poll() is None, "unrelated process must not be killed"
+            assert worker._pid_alive(proc.pid)
+            assert not pid_path.exists(), "stale PID file should be removed"
+
+            # 2. Legacy plain-integer PID file pointing to an unrelated process
+            pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+            worker._comfy_free_vram()
+            assert proc.poll() is None, "unrelated process must not be killed for legacy PID file"
+            assert worker._pid_alive(proc.pid)
+            assert not pid_path.exists()
+
+            # 3. Direct identity check: cmdline + start_ticks
+            worker._pid_alive = lambda _pid: True
+            worker._pid_cmdline = lambda _pid: "/usr/bin/python3 /content/ComfyUI/main.py --port 8188"
+            worker._pid_start_ticks = lambda _pid: 98765
+            assert worker._pid_matches_comfy(4242, 98765) is True
+            assert worker._pid_matches_comfy(4242, 11111) is False
+            worker._pid_cmdline = lambda _pid: "/usr/bin/python3 -m ipykernel_launcher"
+            assert worker._pid_matches_comfy(4242, 98765) is False
+        finally:
+            worker._pid_alive = orig_alive
+            worker._pid_cmdline = orig_cmd
+            worker._pid_start_ticks = orig_ticks
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            worker.COMFY_PID_PATH = orig_pid_path
+            worker._comfy_is_up = orig_is_up
+            worker._COMFY_PROC = orig_proc
+            worker._CACHE["comfy_sig"] = orig_sig
+
+
 if __name__ == "__main__":
     test_parse_model_link()
     test_normalize_job_comfy_and_loras()
     test_comfy_presets_persistence()
     test_build_comfy_prompt_graphs()
     test_minimax_h3_comfy_lora_conversion()
+    test_stop_comfy_server_terminates_process_and_cleans_pidfile()
+    test_clear_cache_detaches_hooks_and_clears_last_exc()
+    test_apply_universal_offload_uses_usable_vram_and_cpu_fallback()
+    test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile()
     print("ALL_COMFY_UNIT_TESTS_PASSED")
