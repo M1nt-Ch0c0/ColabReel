@@ -1,5 +1,5 @@
 // 设置抽屉：Colab 账号、抢卡、出口代理、空闲释放、HF Token、存储与外观。
-import { Bot, Cpu, HardDrive, KeyRound, LogOut, Palette, Pencil, Plus, Power, RefreshCw, Settings as Gear, Timer, Trash2, Zap } from 'lucide-react'
+import { Blocks, Bot, Cpu, ExternalLink, HardDrive, KeyRound, LogOut, Palette, Pencil, Plus, Power, RefreshCw, Settings as Gear, Timer, Trash2, Zap } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import type { LlmKind, LlmProvider } from '../../api/types'
@@ -20,6 +20,7 @@ export function SettingsSheet() {
       <GrabBox />
       <IdleBox />
       <ProxyBox />
+      <DshBox />
       <LlmBox />
       <HardeningBox />
       <HfBox />
@@ -192,6 +193,72 @@ const KINDS: { id: LlmKind; label: string; base: string; keyHint: string }[] = [
 ]
 const kindLabel = (k: LlmKind) => KINDS.find(x => x.id === k)?.label || k
 
+function DshBox() {
+  const dsh = useStore(s => s.dsh)
+  const loadDsh = useStore(s => s.loadDsh)
+  const toast = useStore(s => s.toast)
+  const [saving, setSaving] = useState(false)
+  useEffect(() => { void loadDsh() }, [loadDsh])
+
+  const routableSet = new Set(dsh?.routable_providers ?? [])
+  const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0)
+  const value = dsh?.default_model ? `${dsh.default_model.provider}::${dsh.default_model.model}` : ''
+
+  const select = async (next: string) => {
+    const [provider, ...rest] = next.split('::')
+    const model = rest.join('::')
+    if (!provider || !model) return
+    setSaving(true)
+    try {
+      useStore.setState({ dsh: await api.wf.selectDshModel(provider, model), modelSource: 'dsh' })
+      toast(`已切换到 ${model}`, 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '切换模型失败', 'err')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <section className="sect card">
+      <h4><Blocks size={14} />dsh-web 助手与插件平台</h4>
+      <p className="help">
+        完整 dsh-web 在本机独立端口运行。可以在 dsh-web 里自由安装插件、配置 MCP、技能与模型，ColabReel 的工作流助手和 AI 改写会自动使用这里选定的模型。
+      </p>
+      <div className="kv">
+        <span>服务状态</span>
+        <span>{!dsh ? '读取中' : !dsh.enabled ? '已禁用' : dsh.running ? `运行中 · ${dsh.preset} 模式` : '启动中'}</span>
+        <span>当前模型</span>
+        <span>{dsh?.routable && dsh.default_model ? `${dsh.default_model.provider} / ${dsh.default_model.model}` : '未在 dsh-web 配置可用模型'}</span>
+        <span>插件 / 技能</span>
+        <span className="tabular">{dsh ? `${dsh.plugins?.length ?? 0} 个插件包 · ${dsh.skills?.length ?? 0} 个技能` : '—'}</span>
+      </div>
+      {groups.length > 0 && (
+        <label className="field">
+          <span className="fl">选择默认模型</span>
+          <select value={value} disabled={saving} onChange={e => void select(e.target.value)}>
+            {!groups.some(g => g.models.some(m => `${g.id}::${m.id}` === value)) && <option value="">选择可用模型</option>}
+            {groups.map(g => (
+              <optgroup key={g.id} label={g.name}>
+                {g.models.map(m => <option key={m.id} value={`${g.id}::${m.id}`}>{m.name || m.id}</option>)}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+      )}
+      <div className="row">
+        <button className="btn sm ghost" onClick={() => void loadDsh()}><RefreshCw size={13} />刷新状态</button>
+        <span className="grow" />
+        {dsh?.web_url && (
+          <a className="btn sm primary" href={dsh.web_url} target="_blank" rel="noopener noreferrer">
+            <ExternalLink size={13} />打开 dsh-web
+          </a>
+        )}
+      </div>
+    </section>
+  )
+}
+
 function LlmBox() {
   const llm = useStore(s => s.llm)
   const load = useStore(s => s.loadLlm)
@@ -227,8 +294,11 @@ function LlmBox() {
 
   return (
     <section className="sect card" ref={ref}>
-      <h4><Bot size={14} />改写模型</h4>
-      <p className="help">「AI 改写为提示词」用这里的模型。Key 只存在服务器上，页面不回显。</p>
+      <details open={focus === 'llm' || providers.length > 0 || editing !== null}>
+        <summary style={{ cursor: 'pointer' }}>
+          <h4 style={{ display: 'inline-flex', margin: 0 }}><Bot size={14} />备用直连改写服务商（兼容）</h4>
+        </summary>
+        <p className="help" style={{ marginTop: 8 }}>如已在 dsh-web 配好模型，这里可留空。仅在需要直连独立 OpenAI / Anthropic / Gemini 端点或启用逐家「增强改写」时填写。</p>
       {providers.length > 0 && (
         <div className="llm-list">
           {providers.map(p => {
@@ -256,6 +326,7 @@ function LlmBox() {
       ) : (
         <button className="btn sm" onClick={() => setEditing('new')}><Plus size={13} />添加服务商</button>
       )}
+      </details>
     </section>
   )
 }

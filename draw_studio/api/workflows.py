@@ -91,6 +91,70 @@ class StopResult(BaseModel):
     stopped: bool
 
 
+class DshModelSelection(BaseModel):
+    provider: str
+    model: str
+    reasoningEffort: str | None = None
+
+
+class DshModelOption(BaseModel):
+    id: str
+    name: str
+
+
+class DshModelGroup(BaseModel):
+    id: str
+    name: str
+    models: list[DshModelOption]
+
+
+class DshPluginItem(BaseModel):
+    name: str
+    title: str
+    version: str
+    description: str
+    enabled: bool
+    installed: bool
+    official: bool
+    removable: bool
+
+
+class DshSkillItem(BaseModel):
+    name: str
+    description: str
+    source: str
+
+
+class DshPresetItem(BaseModel):
+    id: str
+    order: int = 0
+
+
+class DshStatus(BaseModel):
+    enabled: bool
+    running: bool
+    ready: bool
+    host: str
+    port: int | None = None
+    web_url: str | None = None
+    preset: str = "colabreel"
+    default_model: DshModelSelection | None = None
+    routable: bool = False
+    groups: list[DshModelGroup] = Field(default_factory=list)
+    routable_providers: list[str] = Field(default_factory=list)
+    presets: list[DshPresetItem] = Field(default_factory=list)
+    plugins: list[DshPluginItem] = Field(default_factory=list)
+    skills: list[DshSkillItem] = Field(default_factory=list)
+    builtin_tools: dict[str, str] = Field(default_factory=dict)
+    error: str = ""
+
+
+class DshModelSelect(BaseModel):
+    provider: str = Field(min_length=1, max_length=120)
+    model: str = Field(min_length=1, max_length=200)
+    reasoning_effort: str | None = None
+
+
 class PluginAction(BaseModel):
     action: Literal["install", "enable", "disable", "remove"]
 
@@ -108,16 +172,33 @@ class AgentPlugin(BaseModel):
 class AgentInventory(BaseModel):
     builtin_tools: dict[str, str]
     plugin: AgentPlugin
+    web_url: str | None = None
+    running: bool = False
+    preset: str = "colabreel"
+    plugins: list[DshPluginItem] = Field(default_factory=list)
+    skills: list[DshSkillItem] = Field(default_factory=list)
 
 
 @readable(router, "/agent/plugins", response_model=AgentInventory)
 def agent_plugin_list(s: State):
-    return agent_plugins.inventory(s.root)
+    return agent_plugins.inventory(s.root, getattr(s, "dsh", None))
 
 
-@router.post("/agent/plugins/{package}", response_model=AgentInventory)
+@router.post("/agent/plugins/{package}", response_model=AgentInventory, deprecated=True)
 def agent_plugin_action(package: str, body: PluginAction, s: State):
-    return agent_plugins.change_plugin(s.root, package, body.action)
+    if package not in {"colabreel-dsh-plugin", agent_plugins.TOOL}:
+        raise HarnessError("invalid_argument")
+    raise HarnessError("plugin_unavailable")
+
+
+@readable(router, "/agent/dsh", response_model=DshStatus)
+def agent_dsh_status(s: State):
+    return s.dsh.status(wait=False)
+
+
+@router.post("/agent/dsh/model", response_model=DshStatus)
+def agent_dsh_select_model(body: DshModelSelect, s: State):
+    return s.dsh.select_model(body.provider, body.model, body.reasoning_effort)
 
 
 @readable(router, "/agent/conversations/{key}", response_model=AgentConversation)
@@ -137,7 +218,10 @@ def agent_conversation(key: str, s: State):
 def interrupt_turn(key: str, body: InterruptTurn, s: State):
     if not RUN_ID_RE.fullmatch(key) and not re_composer(key):
         raise HarnessError("invalid_argument")
-    return {"stopped": s.harness_sessions.interrupt(key, body.turn_id)}
+    stopped = s.harness_sessions.interrupt(key, body.turn_id)
+    if stopped and getattr(s, "dsh", None) is not None:
+        s.dsh.stop_turn(key)
+    return {"stopped": stopped}
 
 
 @router.post("/agent/turn", response_class=StreamingResponse, responses={200: {
@@ -179,10 +263,21 @@ def agent_turn(body: AgentTurn, s: State):
     elif key and body.workspace == "workflow" and s.workflows.get_run(key):
         raise HarnessError("draft_already_saved", details={"run_id": key})
 
-    try:
-        provider, model = s.studio.llm.resolve()
-    except (ValueError, LlmError) as exc:
-        raise HarnessError("model_unconfigured") from exc
+    dsh = getattr(s, "dsh", None)
+    has_model = bool(dsh and dsh.has_routable_model())
+    if not has_model:
+        try:
+            s.studio.llm.resolve()
+            has_model = True
+        except (ValueError, LlmError):
+            if dsh is not None and dsh.enabled:
+                try:
+                    dsh.ensure_started(timeout=15.0)
+                    has_model = dsh.has_routable_model()
+                except HarnessError:
+                    pass
+    if not has_model:
+        raise HarnessError("model_unconfigured")
     if body.workspace != "workflow" and (body.run_id or body.selected_step or body.selected_shot):
         raise HarnessError("invalid_argument")
     editor = EditorTools(s, snapshot, selected=body.selected_step, run_id=body.run_id, scope=key, revision=revision,
@@ -190,9 +285,8 @@ def agent_turn(body: AgentTurn, s: State):
                          composer=body.composer.model_dump(exclude_none=True) if body.composer else None)
 
     async def stream():
-        async for event in turn_events(editor, provider, model, body.message.strip(), revision, key, body.turn_id,
-                                       [message.model_dump() for message in body.history],
-                                       reload_plugins=body.reload_plugins):
+        async for event in turn_events(editor, body.message.strip(), revision, key, body.turn_id,
+                                       [message.model_dump() for message in body.history]):
             yield json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n"
 
     return StreamingResponse(stream(), media_type="application/x-ndjson",
@@ -338,6 +432,8 @@ def delete_run(run_id: str, s: State):
     if not s.workflows.delete_run(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
     s.harness_sessions.forget(s.root, run_id)
+    if getattr(s, "dsh", None) is not None:
+        s.dsh.forget(run_id)
     return {"ok": True}
 
 

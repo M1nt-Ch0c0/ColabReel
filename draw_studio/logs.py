@@ -7,11 +7,13 @@ import time
 
 HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
 PROXY_CRED_RE = re.compile(r"((?:https?|socks5h?)://)[^/\s?#]+@", re.IGNORECASE)
+URL_TOKEN_RE = re.compile(r"([?&](?:token|access_token|api_key)=)[^&\s]+", re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:
     text = HF_TOKEN_RE.sub("hf_***", text)
-    return PROXY_CRED_RE.sub(r"\1***@", text)
+    text = PROXY_CRED_RE.sub(r"\1***@", text)
+    return URL_TOKEN_RE.sub(r"\1***", text)
 
 
 class LogBuffer:

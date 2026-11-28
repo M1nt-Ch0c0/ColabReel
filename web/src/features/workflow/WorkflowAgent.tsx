@@ -1,4 +1,4 @@
-import { ArrowUp, ArrowUpDown, Check, ChevronRight, CircleAlert, MessageSquare, Minus, PanelRight, Play, Square, Workflow, X } from 'lucide-react'
+import { ArrowUp, ArrowUpDown, Check, ChevronRight, CircleAlert, ExternalLink, MessageSquare, Minus, PanelRight, Play, Square, Workflow, X } from 'lucide-react'
 import { animate, AnimatePresence, motion, useMotionValue, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import { createPortal } from 'react-dom'
@@ -40,7 +40,6 @@ interface Exchange extends Omit<SavedAgentExchange, 'state'> {
 }
 
 const chat = C.agent
-const syncedPluginRev = new Map<string, number>()
 const RECONCILE_BACKOFF = [1500, 3000, 6000, 12000] as const
 const tabs = [{ id: 'chat', label: chat.tabs.chat }, { id: 'plugins', label: chat.tabs.plugins }] as const
 type Tab = typeof tabs[number]['id']
@@ -191,8 +190,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const titleId = useId()
   const settings = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
+  const dsh = useStore(s => s.dsh)
   const colabAuthed = useStore(s => s.status?.colab.authed)
-  const bumpPluginRev = useStore(s => s.bumpAgentPluginRev)
   const locked = !!binding.locked
 
   function rememberOperations(incoming: Operation[], polled = false) {
@@ -450,7 +449,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     composer.current?.focus()
   }
 
-  async function send(text: string, consumeDraft = false, restartWithPlugins = false) {
+  async function send(text: string, consumeDraft = false) {
     const message = text.trim()
     if (!message || request.current || latest.current.locked) return
     const active = { controller: new AbortController(), id: requestId(), started: false }
@@ -471,17 +470,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const base = latest.current
       if (base.locked) throw new ApiError(409, '', 'busy')
       original = version(base.editor)
-      const pluginRev = useStore.getState().agentPluginRev
-      const needsPluginReload = restartWithPlugins || (key ? (syncedPluginRev.get(key) ?? 0) < pluginRev : pluginRev > 0)
       const done = await api.wf.agentTurn({
         ...base.editor, selected_step: selected, selected_shot: selectedShot?.id,
         run_id: base.runId, draft_id: base.draftId, turn_id: id, message,
         history: turnHistory(exchangeRef.current),
         workspace: base.workspace, composer_scope: base.composerScope, composer: base.workspace ? assistantComposerContext() : undefined,
-        reload_plugins: needsPluginReload,
       }, controller.signal, event => {
         if (event.type === 'started') active.started = true
-        if (event.type === 'session' && key) syncedPluginRev.set(key, pluginRev)
         if (event.type === 'error') {
           if (event.run_updated?.length) for (const update of event.run_updated) latest.current.onShotUpdate?.(update)
           if (event.refresh_run) needsRunRefresh = true
@@ -610,7 +605,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     : !step ? chat.suggestions.workflow
     : step.type === 'llm_script' ? [chat.suggestions.sceneCount(step.config.scene_count === 5 ? 3 : 5), chat.suggestions.polish, chat.suggestions.step]
     : step.type === 'h3_prompt' ? [chat.suggestions.polish, chat.suggestions.step] : [chat.suggestions.step]
-  const choices = !binding.workspace && inventory?.plugin.enabled ? [...suggestions.slice(0, 2), chat.suggestions.timing] : suggestions
+  const choices = !binding.workspace && (inventory?.running ?? true) ? [...suggestions.slice(0, 2), chat.suggestions.timing] : suggestions
+  const dshUrl = inventory?.web_url || dsh?.web_url
   const emptyHeading = binding.workspace ? chat.empty[binding.workspace] : step ? chat.empty.step : chat.empty.workflow
   const activeVersion = version(binding.editor)
   const operationOwners = new Map(exchanges.flatMap(item => item.operation_id ? [[item.operation_id, item.id] as const] : []))
@@ -638,6 +634,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         onDoubleClick={event => { if (!(event.target as Element).closest('button')) resetDock() }}>
         <h2 id={titleId}>{chat.title}</h2>
         <Seg value={tab} onChange={selectTab} options={[...tabs]} ariaLabel={chat.tabs.aria} /><span className="grow" />
+        {dshUrl && <a className="iconbtn sm" href={dshUrl} target="_blank" rel="noopener noreferrer" aria-label="打开 dsh-web" title="打开 dsh-web">
+          <ExternalLink size={15} />
+        </a>}
         <button className="iconbtn sm" aria-label={dock === 'sheet' ? sheetTop ? chat.moveDown : chat.moveUp : chat.moveAside} onClick={moveAside}>
           {dock === 'sheet' ? <ArrowUpDown size={16} /> : <PanelRight size={16} />}
         </button>
@@ -646,8 +645,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       <motion.div key={tab} className="agent-tab" initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }}
         transition={reduce ? instant : quick}>
         {tab === 'plugins' ? <AgentPlugins data={inventory} loadFailed={loadFailed} retry={() => setLoadAttempt(value => value + 1)}
-          disabled={busy || locked} changed={data => { setInventory(data); bumpPluginRev() }}
-          tryTiming={() => { selectTab('chat'); void send(chat.suggestions.timing.prompt, false, true) }} /> : <>
+          disabled={busy || locked}
+          tryTiming={() => { selectTab('chat'); void send(chat.suggestions.timing.prompt, false) }} /> : <>
           <div className="agent-context" aria-label={chat.context.aria}>
             <Workflow size={14} /><span data-user-content>{binding.editor.workflow.name}</span>
             {step && <><ChevronRight size={12} /><b data-user-content>{step.name.replace(/^\d+[.、]\s*/, '')}</b>

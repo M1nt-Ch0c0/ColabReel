@@ -180,7 +180,7 @@ export interface EditorSnapshot { workflow: WfDef; topic: string }
 export interface AgentRunRequest { step_id: string; single_step: boolean }
 export type AgentTurnBody = Omit<Wire['AgentTurn'], 'workflow'> & EditorSnapshot
 export type AgentPlugins = Wire['AgentInventory']
-export type AgentPluginAction = Wire['PluginAction']['action']
+export type DshStatus = Wire['DshStatus']
 export type AgentErrorCode = Wire['HarnessError']['code']
 export type Shot = Wire['Shot']
 export type ShotEdit = Wire['ShotEdit']

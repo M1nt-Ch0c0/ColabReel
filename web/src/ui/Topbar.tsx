@@ -1,6 +1,6 @@
 // 顶栏：品牌、工作台切换、算力状态、主题、日志、设置。
 import { AnimatePresence, motion } from 'motion/react'
-import { Clapperboard, Film, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
+import { Clapperboard, ExternalLink, Film, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
 import { useSyncExternalStore } from 'react'
 import { api } from '../api/client'
 import { useStore } from '../store/store'
@@ -16,6 +16,7 @@ const PHASE_DOT: Record<Phase, string> = { idle: '', starting: 'busy', ready: 'o
 export function Topbar() {
   const st = useStore(s => s.status)
   const cfg = useStore(s => s.cfg)
+  const dsh = useStore(s => s.dsh)
   const ws = useStore(s => s.workspace)
   const setWs = useStore(s => s.setWorkspace)
   const open = useStore(s => s.openSheet)
@@ -55,6 +56,12 @@ export function Topbar() {
         )}
       </AnimatePresence>
       <span className="grow" />
+      {dsh?.web_url && (
+        <a className="status-pill btn-pill" href={dsh.web_url} target="_blank" rel="noopener noreferrer"
+          title="打开完整 dsh-web 管理插件、技能与模型">
+          <i className="dot ok" /><span className="hide-sm">dsh-web</span><ExternalLink size={12} />
+        </a>
+      )}
       <button className="status-pill btn-pill" onClick={() => open('settings')} title="Colab 账号与算力">
         <i className={cx('dot', !colab?.authed ? 'warn' : !colab.ok ? 'bad' : colab.any_running ? 'busy' : 'ok')} />
         <span className="hide-sm">{!colab?.authed ? '连接 Colab' : !colab.ok ? 'Colab 异常' : colab.any_running ? `${colab.sessions.length} 台 · ${Number(colab.rate_per_hour || 0).toFixed(1)} CU/h` : `余额 ${bal ?? '?'} CU`}</span>

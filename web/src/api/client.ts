@@ -4,7 +4,7 @@ import type {
   AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
   LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
-  AgentPlugins, AgentPluginAction, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
+  AgentPlugins, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
   Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult,
   PurgeDetect, PurgeProbe, PurgeSettings, PurgeState,
@@ -212,7 +212,8 @@ export const api = {
     conversation: (key: string) => get<{ exchanges: SavedAgentExchange[] }>(`api/workflows/agent/conversations/${enc(key)}`),
     stopTurn: (key: string, turn_id: string) => post<{ stopped: boolean }>(`api/workflows/agent/conversations/${enc(key)}/stop`, { turn_id }),
     plugins: () => get<AgentPlugins>('api/workflows/agent/plugins'),
-    changePlugin: (id: string, action: AgentPluginAction) => post<AgentPlugins>(`api/workflows/agent/plugins/${enc(id)}`, { action }),
+    dsh: () => get<DshStatus>('api/workflows/agent/dsh'),
+    selectDshModel: (provider: string, model: string) => post<DshStatus>('api/workflows/agent/dsh/model', { provider, model }),
     shots: (id: string, step?: string) => get<{ shots: Shot[] }>(`api/workflows/runs/${enc(id)}/shots${step ? '?step_id=' + enc(step) : ''}`),
     rewriteShots: (id: string, step: string, body: RewriteInput) =>
       post<Proposal>(`api/workflows/runs/${enc(id)}/steps/${enc(step)}/shots/rewrite`, body),

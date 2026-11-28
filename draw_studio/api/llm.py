@@ -85,19 +85,28 @@ def list_providers(s: State):
 
 @router.post("/llm/providers", response_model=LlmState)
 def save_provider(body: ProviderInput, s: State):
-    return s.studio.llm.save(kind=body.kind, name=body.name, base_url_value=body.base_url,
-                             api_key=body.api_key.get_secret_value() if body.api_key else "",
-                             models=body.models, provider_id=body.id, enhanced_rewrite=body.enhanced_rewrite)
+    state = s.studio.llm.save(kind=body.kind, name=body.name, base_url_value=body.base_url,
+                               api_key=body.api_key.get_secret_value() if body.api_key else "",
+                               models=body.models, provider_id=body.id, enhanced_rewrite=body.enhanced_rewrite)
+    if getattr(s, "dsh", None) is not None:
+        s.dsh.notify_providers_changed()
+    return state
 
 
 @router.delete("/llm/providers/{provider_id}", response_model=LlmState)
 def delete_provider(provider_id: str, s: State):
-    return s.studio.llm.delete(provider_id)
+    state = s.studio.llm.delete(provider_id)
+    if getattr(s, "dsh", None) is not None:
+        s.dsh.notify_providers_changed()
+    return state
 
 
 @router.post("/llm/providers/{provider_id}/models", response_model=LlmState)
 def fetch_models(provider_id: str, s: State):
-    return s.studio.llm.refresh(provider_id)
+    state = s.studio.llm.refresh(provider_id)
+    if getattr(s, "dsh", None) is not None:
+        s.dsh.notify_providers_changed()
+    return state
 
 
 @router.post("/llm/providers/{provider_id}/test", response_model=ProbeResult)
@@ -107,7 +116,10 @@ def test_provider(provider_id: str, s: State, body: Probe = Body(default_factory
 
 @router.post("/llm/active", response_model=LlmState)
 def select_provider(body: Selection, s: State):
-    return s.studio.llm.active(body.provider_id, body.model)
+    state = s.studio.llm.active(body.provider_id, body.model)
+    if getattr(s, "dsh", None) is not None:
+        s.dsh.notify_providers_changed()
+    return state
 
 
 @router.post("/prompt", response_model=RewriteResult)
