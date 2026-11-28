@@ -167,7 +167,7 @@ class WebTests(unittest.TestCase):
             return value
 
         with stateful_model(self.root, runtime=self.s) as (gateway, backend):
-            self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test"])
+            self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test", "test-v2"])
             first_events = turn("first message")
             first = result(first_events, "new")
             self.assertEqual([(event["name"], event.get("op"), event["ok"]) for event in first_events
@@ -289,7 +289,7 @@ class WebTests(unittest.TestCase):
             "HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1",
             "HTTPS_PROXY": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": "",
         }):
-            self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test"])
+            self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test", "test-v2"])
             first = turn("before select")
             pid = next(event["process_id"] for event in first if event["type"] == "session")
             self.assertEqual(json.loads(first[-1]["message"])["count"], 1)
@@ -325,6 +325,22 @@ class WebTests(unittest.TestCase):
             self.assertEqual(data["by_tool"][agent_plugins.TOOL]["total"], 1)
             self.assertEqual(data["by_tool"]["plugin"]["total"], 1)
             self.assertEqual(data["by_tool"]["plugin"]["success_rate"], 1)
+
+            # Model selection made while a turn is running takes effect on the next implicit-model turn.
+            held_results = []
+            held_thread = threading.Thread(target=lambda: held_results.append(turn("HOLD_ACTIVE_TURN")))
+            held_thread.start()
+            try:
+                self.assertTrue(backend.held.wait(10))
+                self.assertTrue(self.s.dsh._daemon_busy())
+                switched_status = self.req("POST", prefix + "/dsh/model", json={"provider": studio_provider, "model": "test-v2"}).json()
+                self.assertEqual(switched_status["default_model"]["model"], "test-v2")
+            finally:
+                backend.release.set()
+                held_thread.join(timeout=15)
+            self.assertEqual(len(held_results), 1)
+            turn("after deferred switch")
+            self.assertEqual(backend.models[-1], "test-v2")
 
             # Prompt rewrite also works through dsh-web's active model when legacy studio.llm has no active fallback.
             with patch.object(self.s.studio.llm, "resolve", side_effect=ValueError("legacy disabled")):

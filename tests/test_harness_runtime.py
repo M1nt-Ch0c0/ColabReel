@@ -352,7 +352,7 @@ class HarnessRuntimeTests(unittest.TestCase):
                     stop_mock.assert_called_once()
                     start_mock.assert_called_once()
 
-                    # Deferred refresh (while an active turn was in flight) retries on the next implicit-provider turn.
+                    # Deferred refresh (while an active turn, /llm rewrite, or direct dsh-web turn is in flight) retries once idle.
                     daemon._proc = SimpleNamespace(poll=lambda: None)
                     daemon._provider_signature = sig_rotated
                     daemon._bridge = SimpleNamespace(active_turns={"busy": True})
@@ -360,6 +360,17 @@ class HarnessRuntimeTests(unittest.TestCase):
                         daemon.notify_providers_changed()
                     stop_deferred.assert_not_called()
                     daemon._bridge = SimpleNamespace(active_turns={})
+                    daemon._inflight_llm = 1
+                    with patch.object(daemon, "_stop_proc") as stop_llm_busy:
+                        daemon.notify_providers_changed()
+                    stop_llm_busy.assert_not_called()
+                    daemon._inflight_llm = 0
+                    daemon._ready.set()
+                    with patch.object(daemon, "_bridge_json", return_value=(200, {"busy": True})), \
+                         patch.object(daemon, "_stop_proc") as stop_dsh_busy:
+                        daemon.notify_providers_changed()
+                    stop_dsh_busy.assert_not_called()
+                    daemon._ready.clear()
                     with patch.object(daemon, "_stop_proc") as stop_retry, \
                          patch.object(daemon, "ensure_started", side_effect=HarnessError("busy")):
                         with self.assertRaises(HarnessError):
@@ -368,6 +379,8 @@ class HarnessRuntimeTests(unittest.TestCase):
             finally:
                 daemon._proc = None
                 daemon._bridge = None
+                daemon._inflight_llm = 0
+                daemon._ready.clear()
                 daemon._provider_signature = None
                 runtime.dsh, runtime.studio.dsh = orig_dsh
 

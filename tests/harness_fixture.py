@@ -48,7 +48,7 @@ export function apply(ctx) {
   })
 }
 """, encoding="utf-8")
-    state = SimpleNamespace(held=threading.Event(), release=threading.Event(), requests=[], tools=[])
+    state = SimpleNamespace(held=threading.Event(), release=threading.Event(), requests=[], tools=[], models=[])
     original_write_patch = DshWebDaemon._write_patch
 
     def with_plugin(self):
@@ -67,6 +67,7 @@ export function apply(ctx) {
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             rows = payload["messages"]
             state.requests.append(rows)
+            state.models.append(payload.get("model"))
             state.tools.append([tool["function"]["name"] for tool in payload.get("tools", [])])
             if not payload.get("stream"):
                 raw = json.dumps({"choices": [{"message": {"content": "The camera tracks low through warm evening light."}}]}).encode()

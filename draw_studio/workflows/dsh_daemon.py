@@ -188,6 +188,7 @@ class DshWebDaemon:
         self._last_error: str = ""
         self._closing = False
         self._provider_signature: tuple | None = None
+        self._inflight_llm = 0
 
     def _on_bridge_ready(self, port: int, pid: int) -> None:
         self._ready.set()
@@ -497,26 +498,32 @@ class DshWebDaemon:
         model: str | None = None,
     ) -> dict:
         self._sync_legacy_providers_if_needed()
-        bridge = self.ensure_started(timeout=20.0)
-        encoded_images = _prepare_bridge_images(images)
-        payload = {
-            "system_prompt": system_prompt,
-            "messages": messages,
-            "images": encoded_images,
-            "max_tokens": max_tokens,
-            **({"temperature": temperature} if temperature is not None else {}),
-            **({"provider": provider} if provider else {}),
-            **({"model": model} if model else {}),
-        }
-        url = f"http://127.0.0.1:{bridge.control_port}/llm"
-        with requests.Session() as http:
-            http.trust_env = False
-            resp = http.post(
-                url,
-                headers={"Authorization": "Bearer " + bridge.token, "Content-Type": "application/json"},
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                timeout=(10, timeout),
-            )
+        with self._lock:
+            self._inflight_llm += 1
+        try:
+            bridge = self.ensure_started(timeout=20.0)
+            encoded_images = _prepare_bridge_images(images)
+            payload = {
+                "system_prompt": system_prompt,
+                "messages": messages,
+                "images": encoded_images,
+                "max_tokens": max_tokens,
+                **({"temperature": temperature} if temperature is not None else {}),
+                **({"provider": provider} if provider else {}),
+                **({"model": model} if model else {}),
+            }
+            url = f"http://127.0.0.1:{bridge.control_port}/llm"
+            with requests.Session() as http:
+                http.trust_env = False
+                resp = http.post(
+                    url,
+                    headers={"Authorization": "Bearer " + bridge.token, "Content-Type": "application/json"},
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    timeout=(10, timeout),
+                )
+        finally:
+            with self._lock:
+                self._inflight_llm = max(0, self._inflight_llm - 1)
         try:
             data = resp.json()
         except ValueError:
@@ -665,6 +672,21 @@ class DshWebDaemon:
         except (requests.RequestException, HarnessError):
             pass
 
+    def _daemon_busy(self) -> bool:
+        if self._bridge and self._bridge.active_turns:
+            return True
+        with self._lock:
+            if self._inflight_llm > 0:
+                return True
+        if self._ready.is_set() and self._bridge:
+            try:
+                code, data = self._bridge_json("GET", "/status", timeout=1.5)
+                if code == 200 and data.get("busy"):
+                    return True
+            except (requests.RequestException, HarnessError):
+                pass
+        return False
+
     def _sync_legacy_providers_if_needed(self) -> bool:
         """Stop an idle daemon if Studio legacy provider or proxy config changed since spawn."""
         if not self.enabled or self._closing or self._proc is None or self._proc.poll() is not None:
@@ -674,8 +696,8 @@ class DshWebDaemon:
         sig = (prev_providers_sig if providers_sig is None else providers_sig, _proxy_signature())
         if sig == self._provider_signature:
             return False
-        # Respawn only if idle (no active bound turns) so active conversations aren't dropped.
-        if self._bridge and self._bridge.active_turns:
+        # Respawn only when idle across agent turns, /llm rewrites, and direct dsh-web sessions.
+        if self._daemon_busy():
             return False
         self._stop_proc()
         return True

@@ -131,6 +131,8 @@ async function notifyStudioReady(port) {
 export async function apply(ctx, config = {}) {
   const expectedAuth = Buffer.from('Bearer ' + (process.env.STUDIO_DSH_BRIDGE_TOKEN || process.env.STUDIO_TOOL_TOKEN || ''))
   const activeTurnAborts = new Set()
+  const deferredModelBySession = new Map()
+  let activeLlmCount = 0
 
   function isAuthorized(req) {
     const received = Buffer.from(req.headers.authorization ?? '')
@@ -183,27 +185,28 @@ export async function apply(ctx, config = {}) {
 
     const skills = parseFrontmatterSkills(config.skillsDir)
     const agents = ctx.root.get('agents')
-    if (agents) {
-      for (const agent of agents.list()) {
-        const listFn = agent?.ctx?.get?.('skills')?.list
-        if (!listFn) continue
-        try {
-          for (const sk of await listFn()) {
-            if (!sk?.name || skills.some((item) => item.name === sk.name)) continue
-            skills.push({
-              name: sk.name,
-              description: String(sk.description || ''),
-              source: String(sk.source || sk.provider || 'dsh'),
-            })
-          }
-        } catch { /* ignore */ }
-      }
+    const agentList = agents ? agents.list() : []
+    const busy = activeTurnAborts.size > 0 || activeLlmCount > 0 || agentList.some((a) => a.status !== 'idle')
+    for (const agent of agentList) {
+      const listFn = agent?.ctx?.get?.('skills')?.list
+      if (!listFn) continue
+      try {
+        for (const sk of await listFn()) {
+          if (!sk?.name || skills.some((item) => item.name === sk.name)) continue
+          skills.push({
+            name: sk.name,
+            description: String(sk.description || ''),
+            source: String(sk.source || sk.provider || 'dsh'),
+          })
+        }
+      } catch { /* ignore */ }
     }
 
     return {
       ready: !!(sc && llm && dm),
       pid: process.pid,
       preset: 'colabreel',
+      busy,
       default_model: defaultModel,
       routable,
       groups: catalog?.groups ?? [],
@@ -244,8 +247,17 @@ export async function apply(ctx, config = {}) {
     await dm.saveSelection(selection)
     if (agents) {
       for (const agent of agents.list()) {
+        const agentSid = agent.sessionId ?? agent.id ?? agent.session?.id
         if (agent.status === 'idle') {
+          if (agentSid) deferredModelBySession.delete(agentSid)
           try { agent.model.select(selection) } catch { /* ignore */ }
+        } else if (agentSid) {
+          deferredModelBySession.set(agentSid, selection)
+          agent.whenIdle?.().then(() => {
+            if (deferredModelBySession.get(agentSid) !== selection || agent.status !== 'idle') return
+            deferredModelBySession.delete(agentSid)
+            try { agent.model.select(selection) } catch { /* ignore */ }
+          }).catch(() => {})
         }
       }
     }
@@ -278,6 +290,7 @@ export async function apply(ctx, config = {}) {
     if (!sessionId || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
       return sendJson(res, 200, { ok: true })
     }
+    deferredModelBySession.delete(sessionId)
     const agents = ctx.root.get('agents')
     const ss = ctx.root.get('sessions')
     const sp = ctx.root.get('sessionPersistence')
@@ -319,107 +332,112 @@ export async function apply(ctx, config = {}) {
 
   async function handleLlm(req, res) {
     const body = await readJsonBody(req)
-    const llm = ctx.root.get('llm')
-    const dm = ctx.root.get('agentDefaultModel')
-    const att = ctx.root.get('attachments')
-    if (!llm || !dm) {
-      return sendJson(res, 503, { code: 'internal_error', error: 'dsh llm service unavailable' })
-    }
-    const selection = dm.currentSelection()
-    const provider = (typeof body.provider === 'string' && body.provider.trim()) || selection?.provider || ''
-    const model = (typeof body.model === 'string' && body.model.trim()) || selection?.model || ''
-    if (!provider || !model) {
-      return sendJson(res, 400, { code: 'model_unconfigured', error: '尚未配置可用模型，请先在 dsh-web 模型设置中完成配置' })
-    }
+    activeLlmCount += 1
     try {
-      await llm.resolveCallConfig({ provider, model })
-    } catch (err) {
-      return sendJson(res, 400, { code: 'model_unconfigured', error: String(err?.message || err) })
-    }
-
-    const inputMessages = Array.isArray(body.messages) ? body.messages : []
-    const images = Array.isArray(body.images) ? body.images : []
-    let systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt : ''
-    const formatted = []
-    for (const msg of inputMessages) {
-      if (!msg || typeof msg !== 'object') continue
-      if (msg.role === 'system') {
-        const text = extractTextContent(msg.content)
-        if (text) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${text}` : text
-        continue
+      const llm = ctx.root.get('llm')
+      const dm = ctx.root.get('agentDefaultModel')
+      const att = ctx.root.get('attachments')
+      if (!llm || !dm) {
+        return sendJson(res, 503, { code: 'internal_error', error: 'dsh llm service unavailable' })
       }
-      if (msg.role !== 'user' && msg.role !== 'assistant') continue
-      const parts = []
-      if (typeof msg.content === 'string') {
-        if (msg.content) parts.push({ type: 'text', text: msg.content })
-      } else if (Array.isArray(msg.content)) {
-        for (const item of msg.content) {
-          if (item?.type === 'text' && item.text) parts.push({ type: 'text', text: String(item.text) })
+      const selection = dm.currentSelection()
+      const provider = (typeof body.provider === 'string' && body.provider.trim()) || selection?.provider || ''
+      const model = (typeof body.model === 'string' && body.model.trim()) || selection?.model || ''
+      if (!provider || !model) {
+        return sendJson(res, 400, { code: 'model_unconfigured', error: '尚未配置可用模型，请先在 dsh-web 模型设置中完成配置' })
+      }
+      try {
+        await llm.resolveCallConfig({ provider, model })
+      } catch (err) {
+        return sendJson(res, 400, { code: 'model_unconfigured', error: String(err?.message || err) })
+      }
+
+      const inputMessages = Array.isArray(body.messages) ? body.messages : []
+      const images = Array.isArray(body.images) ? body.images : []
+      let systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt : ''
+      const formatted = []
+      for (const msg of inputMessages) {
+        if (!msg || typeof msg !== 'object') continue
+        if (msg.role === 'system') {
+          const text = extractTextContent(msg.content)
+          if (text) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${text}` : text
+          continue
         }
-      }
-      formatted.push({ role: msg.role, content: parts })
-    }
-
-    if (images.length > 0) {
-      if (!att) return sendJson(res, 503, { code: 'internal_error', error: 'attachments service unavailable' })
-      let target = [...formatted].reverse().find((m) => m.role === 'user')
-      if (!target) {
-        target = { role: 'user', content: [] }
-        formatted.push(target)
-      }
-      for (const img of images) {
-        const b64 = typeof img?.data_b64 === 'string' ? img.data_b64 : ''
-        if (!b64) continue
-        const buf = Buffer.from(b64, 'base64')
-        const mediaType = detectImageMediaType(buf)
-        if (!mediaType) continue
-        const saved = await att.saveImage({ data: buf, mediaType })
-        if (img.label) target.content.push({ type: 'text', text: `${img.label}:` })
-        target.content.push({ type: 'image', attachment: saved })
-      }
-    }
-
-    if (formatted.length === 0) {
-      return sendJson(res, 400, { code: 'invalid_argument', error: 'messages required' })
-    }
-
-    const ac = new AbortController()
-    const onClose = () => {
-      if (!res.writableFinished) ac.abort()
-    }
-    res.on('close', onClose)
-    try {
-      let text = ''
-      let finishReason = 'stop'
-      let failure = null
-      const stream = llm.stream({
-        provider,
-        model,
-        maxTokens: Number.isInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 8192,
-        ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
-        ...(systemPrompt ? { systemPrompt } : {}),
-        messages: formatted,
-        signal: ac.signal,
-      })
-      for await (const chunk of stream) {
-        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
-          text += chunk.text
-        } else if (chunk?.type === 'finish') {
-          finishReason = chunk.reason?.kind ?? finishReason
-          if (chunk.reason?.kind === 'error') {
-            failure = chunk.reason.failure ?? { message: 'Model stream error' }
+        if (msg.role !== 'user' && msg.role !== 'assistant') continue
+        const parts = []
+        if (typeof msg.content === 'string') {
+          if (msg.content) parts.push({ type: 'text', text: msg.content })
+        } else if (Array.isArray(msg.content)) {
+          for (const item of msg.content) {
+            if (item?.type === 'text' && item.text) parts.push({ type: 'text', text: String(item.text) })
           }
         }
+        formatted.push({ role: msg.role, content: parts })
       }
-      if (failure) {
-        return sendJson(res, 502, {
-          code: failure.code === 'MISSING_CREDENTIAL' ? 'model_unconfigured' : 'model_error',
-          error: String(failure.message || 'Model call failed'),
+
+      if (images.length > 0) {
+        if (!att) return sendJson(res, 503, { code: 'internal_error', error: 'attachments service unavailable' })
+        let target = [...formatted].reverse().find((m) => m.role === 'user')
+        if (!target) {
+          target = { role: 'user', content: [] }
+          formatted.push(target)
+        }
+        for (const img of images) {
+          const b64 = typeof img?.data_b64 === 'string' ? img.data_b64 : ''
+          if (!b64) continue
+          const buf = Buffer.from(b64, 'base64')
+          const mediaType = detectImageMediaType(buf)
+          if (!mediaType) continue
+          const saved = await att.saveImage({ data: buf, mediaType })
+          if (img.label) target.content.push({ type: 'text', text: `${img.label}:` })
+          target.content.push({ type: 'image', attachment: saved })
+        }
+      }
+
+      if (formatted.length === 0) {
+        return sendJson(res, 400, { code: 'invalid_argument', error: 'messages required' })
+      }
+
+      const ac = new AbortController()
+      const onClose = () => {
+        if (!res.writableFinished) ac.abort()
+      }
+      res.on('close', onClose)
+      try {
+        let text = ''
+        let finishReason = 'stop'
+        let failure = null
+        const stream = llm.stream({
+          provider,
+          model,
+          maxTokens: Number.isInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 8192,
+          ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
+          ...(systemPrompt ? { systemPrompt } : {}),
+          messages: formatted,
+          signal: ac.signal,
         })
+        for await (const chunk of stream) {
+          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+            text += chunk.text
+          } else if (chunk?.type === 'finish') {
+            finishReason = chunk.reason?.kind ?? finishReason
+            if (chunk.reason?.kind === 'error') {
+              failure = chunk.reason.failure ?? { message: 'Model stream error' }
+            }
+          }
+        }
+        if (failure) {
+          return sendJson(res, 502, {
+            code: failure.code === 'MISSING_CREDENTIAL' ? 'model_unconfigured' : 'model_error',
+            error: String(failure.message || 'Model call failed'),
+          })
+        }
+        sendJson(res, 200, { text, model, provider, finish_reason: finishReason })
+      } finally {
+        res.off('close', onClose)
       }
-      sendJson(res, 200, { text, model, provider, finish_reason: finishReason })
     } finally {
-      res.off('close', onClose)
+      activeLlmCount = Math.max(0, activeLlmCount - 1)
     }
   }
 
@@ -475,6 +493,7 @@ export async function apply(ctx, config = {}) {
     }
 
     if (typeof body.provider === 'string' && body.provider && typeof body.model === 'string' && body.model) {
+      deferredModelBySession.delete(sessionId)
       try {
         await llm.resolveCallConfig({ provider: body.provider, model: body.model })
         agent.model.select({ provider: body.provider, model: body.model })
@@ -482,7 +501,24 @@ export async function apply(ctx, config = {}) {
         return sendJson(res, 400, { code: 'model_unconfigured', error: String(err?.message || err) })
       }
     } else {
-      const current = agent.model.current()
+      const pending = deferredModelBySession.get(sessionId)
+      deferredModelBySession.delete(sessionId)
+      const dmSelection = ctx.root.get('agentDefaultModel')?.currentSelection?.()
+      const target = pending ?? (dmSelection?.provider && dmSelection?.model ? dmSelection : null)
+      let current = agent.model.current()
+      if (target && (
+        current?.provider !== target.provider
+        || current?.model !== target.model
+        || (target.reasoningEffort || '') !== (current?.reasoningEffort || '')
+      )) {
+        try {
+          await llm.resolveCallConfig({ provider: target.provider, model: target.model })
+          agent.model.select(target)
+          current = agent.model.current()
+        } catch (err) {
+          return sendJson(res, 400, { code: 'model_unconfigured', error: String(err?.message || err) })
+        }
+      }
       if (!current?.provider || !current?.model) {
         return sendJson(res, 400, { code: 'model_unconfigured', error: '尚未配置可用模型' })
       }
