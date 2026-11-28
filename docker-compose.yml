@@ -6,6 +6,8 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     environment:
+      # Restricted networks: pass HTTP_PROXY/HTTPS_PROXY/NO_PROXY via docker-compose.override.yml,
+      # or configure an outbound route in Settings -> 出口线路 (avoid 127.0.0.1 inside Docker).
       - QP_ROOT=/data
       - QP_HOST=0.0.0.0
       - QP_PORT=8787

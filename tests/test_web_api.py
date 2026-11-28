@@ -1100,6 +1100,56 @@ class WebTests(unittest.TestCase):
         self.req("GET", url+"?thumb=1", expected=404)
         self.assertFalse((self.root/"workflows"/"runs"/rid/"thumbs"/(name+".jpg")).exists())
 
+    def test_colab_oauth_error_classification_and_retry(self):
+        from oauthlib.oauth2 import InvalidGrantError
+
+        self.assertEqual(self.req("POST", "/api/colab/auth/complete", json={"code": "   "}, expected=400).json()["error"],
+                         "授权码不能为空")
+        self.assertIn("授权会话已失效",
+                      self.req("POST", "/api/colab/auth/complete", json={"code": "4/0A-stale"}, expected=400).json()["error"])
+
+        started = self.req("POST", "/api/colab/auth/start").json()
+        self.assertIn("https://", started["auth_url"])
+        self.assertIsNotNone(self.s.colab._pending_flow)
+
+        cases = [
+            (requests.exceptions.ConnectionError("dns failed"), "无法连接 Google 授权服务器", "出口线路"),
+            (requests.exceptions.ProxyError("proxy down"), "当前代理", "出口线路"),
+            (requests.exceptions.Timeout("timed out"), "超时", "出口线路"),
+            (InvalidGrantError("bad code"), "授权码无效", "重新获取授权链接"),
+        ]
+        for exc, first_hint, second_hint in cases:
+            with self.subTest(exc=type(exc).__name__), patch.object(self.s.colab._pending_flow, "fetch_token", side_effect=exc):
+                msg = self.req("POST", "/api/colab/auth/complete", json={"code": "4/0A-test"}, expected=400).json()["error"]
+                self.assertIn(first_hint, msg)
+                self.assertIn(second_hint, msg)
+                self.assertIsNotNone(self.s.colab._pending_flow)
+        logs, _ = self.s.log.since(0)
+        self.assertTrue(any("Google Colab 授权失败" in line for line in logs))
+
+        fake_creds = SimpleNamespace(to_json=lambda: json.dumps({"token": "ok"}))
+        with patch.object(self.s.colab._pending_flow, "fetch_token", return_value={"access_token": "ok"}) as fetch_mock, \
+             patch.object(type(self.s.colab._pending_flow), "credentials", property(lambda _self: fake_creds), create=True), \
+             patch.object(self.s.colab, "_fetch_email", return_value="user@example.com"), \
+             patch.object(self.s.colab, "status_report", return_value={"authed": True, "ok": True, "email": "user@example.com"}):
+            done = self.req("POST", "/api/colab/auth/complete", json={"code": "4/0A-good"}).json()
+        fetch_mock.assert_called_once_with(code="4/0A-good")
+        self.assertTrue(done["authed"])
+        self.assertIsNone(self.s.colab._pending_flow)
+
+    def test_proxy_test_loopback_hint_in_docker(self):
+        saved = self.s.studio.proxies.save("本地代理", "http://127.0.0.1:7897")
+        pid = saved["profiles"][0]["id"]
+        with patch("requests.Session.get", side_effect=requests.exceptions.ConnectionError("refused")):
+            with patch("draw_studio.proxy._in_docker", return_value=True):
+                res = self.req("POST", "/api/proxy/test", json={"profile": pid}).json()
+                self.assertFalse(res["ok"])
+                self.assertIn("127.0.0.1", res["error"])
+            with patch("draw_studio.proxy._in_docker", return_value=False):
+                res = self.req("POST", "/api/proxy/test", json={"profile": pid}).json()
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["error"], "代理连接失败或超时，请检查地址与凭据")
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

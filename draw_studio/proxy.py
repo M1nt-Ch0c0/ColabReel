@@ -31,6 +31,20 @@ def is_local_or_private_host(host: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
+def _in_docker() -> bool:
+    return Path("/.dockerenv").exists()
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").strip().lower().strip("[]")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class ProxyNotFound(ValueError):
     pass
 
@@ -236,7 +250,10 @@ class ProxyProfiles:
                         if not (re.fullmatch(r"[A-Z]{2}", loc) and re.fullmatch(r"[A-Z0-9]{3,6}", colo)):
                             loc, colo, error = "", "", "代理测试响应格式无效"
         except requests.RequestException:
-            error = "代理连接失败或超时，请检查地址与凭据"
+            if _in_docker() and _is_loopback_url(route.url):
+                error = "代理连接失败：Docker 容器内不能用 127.0.0.1/localhost 访问宿主机代理，请改用宿主机网关地址（如 host.docker.internal 或网桥 IP）"
+            else:
+                error = "代理连接失败或超时，请检查地址与凭据"
         result = {"profile": pid, "ok": not error, "loc": loc, "colo": colo,
                   "ms": round((time.monotonic() - start) * 1000), "at": int(time.time()), "error": error}
         with self._lock:

@@ -24,6 +24,7 @@ import requests
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
+from oauthlib.oauth2 import OAuth2Error
 
 from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI
 from colab_cli.client import (
@@ -117,6 +118,37 @@ def _load_bundled_oauth_config() -> dict:
     return json.loads(cfg.read_text(encoding="utf-8"))
 
 
+class ColabOAuthError(RuntimeError):
+    """User-facing OAuth failure with a safe message."""
+
+
+def _iter_exceptions(exc: BaseException) -> list[BaseException]:
+    seen: set[int] = set()
+    chain: list[BaseException] = []
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return chain
+
+
+def _classify_oauth_error(exc: Exception) -> str:
+    chain = _iter_exceptions(exc)
+    if any(isinstance(err, requests.exceptions.ProxyError) for err in chain):
+        return "无法通过当前代理连接 Google 授权服务器，请检查「出口线路」配置与连通性后重试"
+    if any(isinstance(err, requests.exceptions.Timeout) for err in chain):
+        return "连接 Google 授权服务器超时，请检查网络或先在下方「出口线路」配置代理后重试"
+    if any(isinstance(err, (requests.exceptions.SSLError, requests.exceptions.ConnectionError, OSError)) for err in chain):
+        return "无法连接 Google 授权服务器，请检查网络或先在下方「出口线路」配置代理后重试"
+    for err in chain:
+        if isinstance(err, OAuth2Error):
+            if getattr(err, "error", "") == "invalid_grant":
+                return "授权码无效、已使用或已过期，请重新获取授权链接并粘贴新的授权码"
+            return "Google 拒绝了本次授权请求，请重新获取授权链接后重试"
+    return "Colab 授权失败，请重新获取授权链接后重试"
+
+
 class ColabBackend:
     """Thread-safe manager for headless Google Colab GPU sessions."""
 
@@ -197,15 +229,18 @@ class ColabBackend:
     def complete_oauth(self, code: str) -> dict:
         code = code.strip()
         if not code:
-            raise RuntimeError("授权码不能为空")
+            raise ColabOAuthError("授权码不能为空")
         with self._auth_lock:
             if self._pending_flow is None or time.time() - self._pending_flow_at > 900:
-                raise RuntimeError("授权会话已过期，请重新点击「生成授权链接」")
+                raise ColabOAuthError("授权会话已失效（可能已超时或服务重启），请重新获取授权链接")
             flow = self._pending_flow
             try:
                 flow.fetch_token(code=code)
             except Exception as exc:
-                raise RuntimeError(f"换取 Google 凭据失败：{exc}") from exc
+                msg = _classify_oauth_error(exc)
+                detail = next((getattr(e, "error", "") for e in _iter_exceptions(exc) if getattr(e, "error", "")), "") or type(exc).__name__
+                self.log(f"Google Colab 授权失败：{msg} ({detail})")
+                raise ColabOAuthError(msg) from exc
             creds = flow.credentials
             _write_private(self.token_path, creds.to_json())
             self._pending_flow = None
