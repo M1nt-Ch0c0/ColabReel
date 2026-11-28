@@ -1,8 +1,15 @@
+import io
+import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from defusedxml.common import DTDForbidden
 
-from ci_triage import failure_signals
+from ci_triage import failure_signals, main
 
 
 class TriageTests(unittest.TestCase):
@@ -20,3 +27,18 @@ class TriageTests(unittest.TestCase):
     def test_dtd_is_rejected(self):
         with self.assertRaises(DTDForbidden):
             failure_signals(b'<!DOCTYPE suite><suite/>', set())
+
+    def test_http_failure_enables_only_an_explicit_cpu_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            signals = Path(directory) / "signals.json"
+            summary = Path(directory) / "summary.md"
+            signals.write_text("{}")
+            for fallback, expected in [("false", 1), ("true", 0)]:
+                error = HTTPError("https://example.test", 403, "Forbidden", {},
+                                  io.BytesIO(b'{"error":{"message":"sensitive", "status":"PERMISSION_DENIED"}}'))
+                with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary), "CPU_FALLBACK": fallback}), \
+                     patch.object(sys, "argv", ["triage", "advise", str(signals)]), \
+                     patch("ci_triage.advise", side_effect=error):
+                    self.assertEqual(main(), expected)
+            self.assertIn("Gemini HTTP 403 PERMISSION_DENIED", summary.read_text())
+            self.assertNotIn("sensitive", summary.read_text())
