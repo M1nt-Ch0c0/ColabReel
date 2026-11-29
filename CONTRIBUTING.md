@@ -52,7 +52,7 @@ python3 .github/scripts/pr_policy.py 123
 
 勾选 `use_cpu` 可单独使用托管 runner 的 CPU 分析失败，同时勾选 `use_ai` 时优先使用 Gemini。CPU 路径下载并校验固定版本的 llama.cpp 和约 1.12 GB 的 Qwen2.5-1.5B-Instruct GGUF，只对本次手动诊断生效。模型只在对应任务的预设调查步骤中排序，复跑命令由仓库直接给出。`diagnosis` 附件包含识别后的证据与成功生成的建议。两个选项都关闭时仅展示测试证据。
 
-按[部署与运维](docs/deployment.md#不使用-docker)安装本地依赖。修改前端、暂时不连接 Colab 时，可用模拟数据预览界面：
+按[部署与运维](docs/deployment.md#本机运行推荐)安装本地依赖。修改前端、暂时不连接 Colab 时，可用模拟数据预览界面：
 
 ```bash
 npm --prefix web run dev:mock
@@ -68,7 +68,7 @@ Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件
 使用 Python 3.13、Node 22、pnpm 10.32.1、ffmpeg/ffprobe 和支持 H.264/AAC 的 Chrome，ChromeDriver 需与浏览器匹配。激活 Python 虚拟环境后在仓库根目录运行以下命令。
 
 ```bash
-python -m pip install -r requirements-ci.txt
+uv pip install --python .venv -r requirements-ci.txt
 npm --prefix web ci
 npm --prefix web run api:check
 npm --prefix web run build

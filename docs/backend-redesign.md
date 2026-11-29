@@ -92,7 +92,7 @@ python tests/test_backend_v21.py .
 python tests/test_comfy_mode.py .
 python tests/test_workflows.py .
 python tests/test_web_api.py .
-python -m pip install selenium
+uv pip install --python .venv selenium
 python tests/test_web_browser.py .
 ```
 
