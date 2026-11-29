@@ -131,12 +131,7 @@ class DshBridge:
         self._token_path = self.root / "private" / "dsh-bridge.json"
         self._bridge_token = self._load_or_create_token()
 
-        purge = getattr(self.runtime.studio, "purge", None) if getattr(self.runtime, "studio", None) else None
-        self._bridge = ToolBridge(
-            reinforcement=purge.dsh_section if purge else None,
-            runtime=self.runtime,
-            allow_rebind=True,
-        )
+        self._bridge = ToolBridge(runtime=self.runtime, allow_rebind=True)
 
         self._ws: WebSocket | None = None
         self._ws_lock: asyncio.Lock | None = None

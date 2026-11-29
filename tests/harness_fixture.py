@@ -192,14 +192,7 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
                 state.sessions_seen.add(session_id)
 
                 hist = state.session_history.setdefault(session_id, [])
-                prompt_extra = ""
-                try:
-                    p_res = await rpc_to_studio(sock, "/prompt", {})
-                    prompt_extra = str(p_res.get("text") or "")
-                except Exception:
-                    pass
                 full_msgs = [
-                    *([{"role": "system", "content": prompt_extra}] if prompt_extra else []),
                     *hist,
                     {"role": "user", "content": message},
                 ]

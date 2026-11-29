@@ -1298,6 +1298,10 @@ class BrowserTest(unittest.TestCase):
                 self.assertIn("pair-token-xyz", settings_text)
                 self.assertIn("gpt-4o", settings_text)
                 self.assertNotIn("添加服务商", settings_text)
+                self.assertNotIn("破甲与重试", settings_text)
+                self.assertFalse(driver.execute_script("""
+                  return performance.getEntriesByType('resource').some(e => new URL(e.name).pathname === '/api/purge')
+                """))
 
     def test_floating_ai_slash_commands_sessions_and_offline_guide(self):
         with signed_in_browser() as (rt, driver, url):

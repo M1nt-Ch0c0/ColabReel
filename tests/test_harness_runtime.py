@@ -174,29 +174,19 @@ class HarnessRuntimeTests(unittest.TestCase):
                 post("/context", expected=409, json={})
                 post("/tool", expected=409, json=call)
 
-    def test_prompt_accepts_an_empty_body_and_tools_keep_the_1mb_allowance(self):
-        """Two separate limits: /prompt may be empty, /tool may still be large.
-
-        The purge plugin sends a bare req.end(), which Node writes as
-        Content-Length: 0. Relaxing the lower bound must not lower the upper
-        one: a big workflow edit is valid JSON and reached the editor before.
-        """
-        bridge = ToolBridge(reinforcement=lambda: "REINFORCEMENT")
-        with bridge.serve() as env, requests.Session() as http:
+    def test_tool_bridge_request_size_limits(self):
+        with ToolBridge().serve() as env, requests.Session() as http:
             http.trust_env = False
-            url = env["STUDIO_TOOL_URL"].removesuffix("/tool")
-            headers = {"Authorization": "Bearer " + env["STUDIO_PURGE_TOKEN"]}
-
-            empty = http.post(url + "/prompt", timeout=3, headers=headers, data=b"")
-            self.assertEqual(empty.status_code, 200, empty.text[:160])
-            self.assertEqual(empty.json(), {"text": "REINFORCEMENT"})
+            url = env["STUDIO_TOOL_URL"]
+            headers = {"Authorization": "Bearer " + env["STUDIO_TOOL_TOKEN"]}
+            self.assertEqual(http.post(url, timeout=3, headers=headers, data=b"").status_code, 400)
 
             # Valid JSON, so only the size limit can reject it. No lease is held,
             # so an accepted body answers 409 busy; a size rejection is 400.
             def send(pad):
                 body = json.dumps({"name": "studio_read_workflow",
                                     "args": {"op": "inspect", "pad": "x" * pad}}).encode()
-                return len(body), http.post(url + "/tool", timeout=15, headers=headers, data=body)
+                return len(body), http.post(url, timeout=15, headers=headers, data=body)
 
             size, res = send(600_000)
             self.assertGreater(size, 100_000)
