@@ -225,7 +225,7 @@ export function Composer() {
 
 const KIND_LABEL: Record<LlmKind, string> = { openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Gemini' }
 
-/** 改写与助手用的模型。优先展示 dsh-web 中已配置的服务商，同时兼容备用直连服务商。 */
+/** 改写与助手用的模型。优先展示已连接助手端的可用模型，兼容备用直连服务商。 */
 function ModelPicker() {
   const dsh = useStore(s => s.dsh)
   const llm = useStore(s => s.llm)
@@ -237,10 +237,17 @@ function ModelPicker() {
   const dshGroups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
   const usable = (llm?.providers ?? []).filter(p => p.key_set && p.models.length)
   if (!dsh && !llm) return null
+  if (!dsh?.connected && !usable.length) {
+    return (
+      <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'host' })}>
+        连接助手端
+      </button>
+    )
+  }
   if (!dshGroups.length && !usable.length) {
     return dsh?.web_url
-      ? <a className="btn sm ghost model-pick empty" href={dsh.web_url} target="_blank" rel="noopener noreferrer">去 dsh-web 配模型 ↗</a>
-      : <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'llm' })}>配置改写模型</button>
+      ? <a className="btn sm ghost model-pick empty" href={dsh.web_url} target="_blank" rel="noopener noreferrer">在助手网页端配模型 ↗</a>
+      : <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'host' })}>选择改写模型</button>
   }
   const dshDefaultProvider = dsh?.routable ? (dsh.default_model?.provider ?? '') : ''
   const dshDefaultModel = dsh?.routable ? (dsh.default_model?.model ?? '') : ''
@@ -255,7 +262,7 @@ function ModelPicker() {
   const value = useLegacy ? `legacy::${llm!.active!.provider_id}::${llm!.active!.model}` : dshDefault
   const choose = async (v: string) => {
     if (v === '__dsh' && dsh?.web_url) { window.open(dsh.web_url, '_blank', 'noopener,noreferrer'); return }
-    if (v === '__settings') { open('settings', { focus: 'llm' }); return }
+    if (v === '__settings') { open('settings', { focus: 'host' }); return }
     const [kind, pid, ...rest] = v.split('::')
     const model = rest.join('::')
     try {
@@ -263,10 +270,10 @@ function ModelPicker() {
         useStore.setState({ dsh: await api.wf.selectDshModel(pid, model), modelSource: 'dsh' })
       } else {
         useStore.setState({ llm: await api.llm.setActive(pid, model), modelSource: 'legacy' })
-        if (dsh?.running && routableSet.has(`studio-${pid}`)) {
+        if (dsh?.connected && routableSet.has(`studio-${pid}`)) {
           try {
             useStore.setState({ dsh: await api.wf.selectDshModel(`studio-${pid}`, model) })
-          } catch { /* dsh 刚变更配置重加载时保留前端 modelSource 偏好即可 */ }
+          } catch { /* 助手端同步偏好中，保留前端选择即可 */ }
         }
       }
     } catch (e) { toast(e instanceof Error ? e.message : '切换失败', 'err') }
@@ -275,7 +282,7 @@ function ModelPicker() {
     <select className="model-pick" value={value} onChange={e => void choose(e.target.value)} aria-label="改写用的模型" title="改写用的模型">
       {!value && <option value="">选择模型</option>}
       {dshGroups.map(g => (
-        <optgroup key={`dsh-${g.id}`} label={`${g.name} · dsh-web`}>
+        <optgroup key={`dsh-${g.id}`} label={`${g.name} · 助手端`}>
           {g.models.map(m => <option key={m.id} value={`dsh::${g.id}::${m.id}`}>{m.name || m.id}</option>)}
         </optgroup>
       ))}
@@ -284,8 +291,8 @@ function ModelPicker() {
           {p.models.map(m => <option key={m} value={`legacy::${p.id}::${m}`}>{m}</option>)}
         </optgroup>
       ))}
-      {dsh?.web_url && <option value="__dsh">在 dsh-web 中管理模型…</option>}
-      <option value="__settings">备用直连服务商…</option>
+      {dsh?.web_url && <option value="__dsh">在助手网页端中管理模型…</option>}
+      <option value="__settings">助手端连接设置…</option>
     </select>
   )
 }

@@ -1,0 +1,372 @@
+import { ArrowUp, Square } from 'lucide-react'
+import { AnimatePresence } from 'motion/react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { useStore } from '../../store/store'
+import { AGENT_COPY as C } from './agentCopy'
+import { SlashCommandMenu, type SlashMenuItem } from './SlashCommandMenu'
+import {
+  disabledReason, parseSlash, rankCommands, readRecentCommands, recordRecentCommand,
+  type CommandState, type SlashCommand,
+} from './slashCommands'
+
+export interface AgentComposerProps {
+  textareaRef: RefObject<HTMLTextAreaElement | null>
+  value: string
+  onChange: (v: string) => void
+  placeholder: string
+  disabled: boolean
+  busy: boolean
+  stopping: boolean
+  commands: SlashCommand[]
+  commandState: CommandState
+  onSubmit: (text: string) => void
+  onCommand: (cmd: SlashCommand, args: string) => void
+  onStop: () => void
+  status: ReactNode
+  banner?: ReactNode
+  slashOpen: boolean
+  onSlashOpenChange: (open: boolean) => void
+  onBeforeSlashOpen?: () => void
+}
+
+function nextEnabledIndex(items: readonly SlashMenuItem[], start: number, step: 1 | -1): number {
+  if (!items.length) return -1
+  for (let offset = 1; offset <= items.length; offset++) {
+    const idx = (start + offset * step + items.length) % items.length
+    if (!items[idx].disabled) return idx
+  }
+  return start
+}
+
+export function AgentComposer({
+  textareaRef, value, onChange, placeholder, disabled, busy, stopping,
+  commands, commandState, onSubmit, onCommand, onStop, status, banner,
+  slashOpen, onSlashOpenChange, onBeforeSlashOpen,
+}: AgentComposerProps) {
+  const toast = useStore(s => s.toast)
+  const slashId = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const [caret, setCaret] = useState(value.length)
+  const [dismissed, setDismissed] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [recentVersion, setRecentVersion] = useState(0)
+
+  const parsed = useMemo(() => parseSlash(value, caret), [value, caret])
+  const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked && !commandState.previewing
+  const menuVisible = slashOpen && (canMenuFromText || (disabled && !commandState.locked && !commandState.previewing))
+
+  useEffect(() => {
+    if (!menuVisible) return
+    function handleOutside(event: globalThis.PointerEvent) {
+      if (formRef.current?.contains(event.target as Node)) return
+      onSlashOpenChange(false)
+    }
+    document.addEventListener('pointerdown', handleOutside)
+    return () => document.removeEventListener('pointerdown', handleOutside)
+  }, [menuVisible, onSlashOpenChange])
+
+  useEffect(() => {
+    if (canMenuFromText && !dismissed) {
+      if (!slashOpen) {
+        onBeforeSlashOpen?.()
+        onSlashOpenChange(true)
+      }
+    } else if (!canMenuFromText && slashOpen && !disabled) {
+      onSlashOpenChange(false)
+    }
+  }, [canMenuFromText, dismissed, disabled, slashOpen]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const query = parsed?.mode === 'menu' ? parsed.query : ''
+  const grouped = query.trim() === ''
+
+  const menuItems = useMemo<SlashMenuItem[]>(() => {
+    void recentVersion
+    if (grouped) {
+      const recentNames = readRecentCommands()
+      const recentItems: SlashMenuItem[] = recentNames
+        .map(name => commands.find(c => c.name === name))
+        .filter((cmd): cmd is SlashCommand => !!cmd)
+        .map(cmd => ({ cmd, marks: [], disabled: disabledReason(cmd, commandState), recent: true }))
+      const regularItems: SlashMenuItem[] = commands.map(cmd => ({
+        cmd,
+        marks: [],
+        disabled: disabledReason(cmd, commandState),
+      }))
+      return [...recentItems, ...regularItems]
+    }
+    return rankCommands(commands, query).map(({ cmd, marks }) => ({
+      cmd,
+      marks,
+      disabled: disabledReason(cmd, commandState),
+    }))
+  }, [commands, commandState, grouped, query, recentVersion])
+
+  useEffect(() => {
+    if (!menuVisible) return
+    const firstEnabled = menuItems.findIndex(item => !item.disabled)
+    setActiveIndex(firstEnabled >= 0 ? firstEnabled : 0)
+  }, [query, menuVisible]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (activeIndex >= menuItems.length) {
+      setActiveIndex(Math.max(0, menuItems.length - 1))
+    }
+  }, [menuItems.length, activeIndex])
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(140, Math.max(44, el.scrollHeight))}px`
+  }, [value, textareaRef])
+
+  const argsCommand = useMemo(() => {
+    if (parsed?.mode !== 'args') return null
+    const lower = parsed.name.toLowerCase()
+    return commands.find(c => c.name.toLowerCase() === lower || c.aliases?.some(a => a.toLowerCase() === lower)) ?? null
+  }, [parsed, commands])
+
+  function syncCaret(el: HTMLTextAreaElement) {
+    setCaret(el.selectionStart ?? el.value.length)
+  }
+
+  function completeCommand(cmd: SlashCommand) {
+    const next = `/${cmd.name}${cmd.argsHint ? ' ' : ''}`
+    onChange(next)
+    setCaret(next.length)
+    setDismissed(true)
+    onSlashOpenChange(false)
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el) {
+        el.focus({ preventScroll: true })
+        el.setSelectionRange(next.length, next.length)
+      }
+    })
+  }
+
+  function runCommand(cmd: SlashCommand, args: string) {
+    recordRecentCommand(cmd.name)
+    setRecentVersion(v => v + 1)
+    onSlashOpenChange(false)
+    setDismissed(false)
+    onCommand(cmd, args)
+  }
+
+  function pickMenuIndex(index: number) {
+    const item = menuItems[index]
+    if (!item || item.disabled) return
+    if (item.cmd.argsHint) {
+      completeCommand(item.cmd)
+    } else {
+      runCommand(item.cmd, '')
+    }
+  }
+
+  function submitText(raw: string) {
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    if (trimmed.startsWith('/')) {
+      const wsIdx = trimmed.search(/\s/)
+      const word = (wsIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, wsIdx)).toLowerCase()
+      const args = wsIdx === -1 ? '' : trimmed.slice(wsIdx + 1).trim()
+      const match = commands.find(
+        c => c.name.toLowerCase() === word || c.aliases?.some(a => a.toLowerCase() === word),
+      )
+      if (match) {
+        const reason = disabledReason(match, commandState)
+        if (reason) {
+          toast(reason, 'err')
+          return
+        }
+        runCommand(match, args)
+        return
+      }
+    }
+    if (disabled) return
+    onSlashOpenChange(false)
+    onSubmit(raw)
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+
+    if (menuVisible) {
+      if (event.key === 'ArrowDown' || (event.ctrlKey && event.key.toLowerCase() === 'n')) {
+        event.preventDefault()
+        setActiveIndex(idx => nextEnabledIndex(menuItems, idx, 1))
+        return
+      }
+      if (event.key === 'ArrowUp' || (event.ctrlKey && event.key.toLowerCase() === 'p')) {
+        event.preventDefault()
+        setActiveIndex(idx => nextEnabledIndex(menuItems, idx, -1))
+        return
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault()
+        const item = menuItems[activeIndex]
+        if (item && !item.disabled) completeCommand(item.cmd)
+        return
+      }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault()
+        if (menuItems.length > 0) pickMenuIndex(activeIndex)
+        else submitText(value)
+        return
+      }
+      if (event.key === 'Enter' && event.shiftKey) {
+        setDismissed(true)
+        onSlashOpenChange(false)
+        return
+      }
+    }
+
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      submitText(value)
+    }
+  }
+
+  function openSlashByButton() {
+    if (commandState.locked || commandState.previewing) return
+    onBeforeSlashOpen?.()
+    setDismissed(false)
+    if (!disabled) {
+      const next = value.startsWith('/') ? value : '/'
+      if (!value.startsWith('/')) {
+        onChange(next)
+        setCaret(next.length)
+      }
+      onSlashOpenChange(true)
+      requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (el) {
+          el.focus({ preventScroll: true })
+          el.setSelectionRange(next.length, next.length)
+        }
+      })
+    } else {
+      onSlashOpenChange(!slashOpen)
+    }
+  }
+
+  const activeOption = menuVisible && menuItems[activeIndex] && !menuItems[activeIndex].disabled
+    ? `${slashId}-opt-${activeIndex}`
+    : undefined
+
+  return (
+    <form
+      ref={formRef}
+      className="agent-compose"
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return
+        if (menuVisible && event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          setDismissed(true)
+          onSlashOpenChange(false)
+        }
+      }}
+      onSubmit={event => {
+        event.preventDefault()
+        submitText(value)
+      }}
+    >
+      <AnimatePresence>
+        {menuVisible && (
+          <SlashCommandMenu
+            id={slashId}
+            items={menuItems}
+            grouped={grouped}
+            activeIndex={activeIndex}
+            onHover={setActiveIndex}
+            onPick={pickMenuIndex}
+          />
+        )}
+      </AnimatePresence>
+
+      {banner}
+
+      <div className="agent-compose-box">
+        <textarea
+          ref={textareaRef}
+          rows={2}
+          maxLength={4000}
+          value={value}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={menuVisible}
+          aria-controls={slashId}
+          aria-activedescendant={activeOption}
+          aria-label={C.agent.composer.aria}
+          disabled={disabled}
+          placeholder={placeholder}
+          onChange={e => {
+            const nextVal = e.target.value
+            setDismissed(false)
+            onChange(nextVal)
+            syncCaret(e.currentTarget)
+          }}
+          onClick={e => syncCaret(e.currentTarget)}
+          onKeyUp={e => syncCaret(e.currentTarget)}
+          onSelect={e => syncCaret(e.currentTarget)}
+          onBlur={() => {
+            if (menuVisible) onSlashOpenChange(false)
+          }}
+          onKeyDown={handleKeyDown}
+        />
+
+        {argsCommand && (
+          <div className="agent-compose-hint">
+            <span className="mono" data-user-content={argsCommand.source !== 'app' ? '' : undefined}>
+              /{argsCommand.name}{argsCommand.argsHint ? ` ${argsCommand.argsHint}` : ''}
+            </span>
+            <span>·</span>
+            <span data-user-content={argsCommand.source !== 'app' ? '' : undefined}>
+              {argsCommand.description}
+            </span>
+          </div>
+        )}
+
+        <div className="agent-compose-bar">
+          {status}
+          <span className="grow" />
+          <button
+            type="button"
+            className="iconbtn sm agent-slash-trigger"
+            aria-label={C.agent.slash.open}
+            aria-expanded={menuVisible}
+            disabled={commandState.locked || commandState.previewing}
+            onClick={openSlashByButton}
+          >
+            /
+          </button>
+          {busy ? (
+            <button
+              type="button"
+              className="agent-send"
+              aria-label={C.agent.composer.stop}
+              disabled={stopping}
+              onClick={onStop}
+            >
+              <Square size={14} />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="agent-send"
+              aria-label={C.agent.composer.send}
+              disabled={disabled || !value.trim()}
+            >
+              <ArrowUp size={17} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="sr-only" aria-live="polite">
+        {menuVisible ? C.agent.slash.count(menuItems.length) : ''}
+      </div>
+    </form>
+  )
+}

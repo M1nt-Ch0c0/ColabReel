@@ -181,7 +181,11 @@ export interface AgentRunRequest { step_id: string; single_step: boolean }
 export type AgentTurnBody = Omit<Wire['AgentTurn'], 'workflow'> & EditorSnapshot
 export type AgentPlugins = Wire['AgentInventory']
 export type DshStatus = Wire['DshStatus']
-export type AgentErrorCode = Wire['HarnessError']['code']
+export type DshCommandItem = Wire['DshCommandItem']
+export type AgentCommandCall = Wire['AgentCommandCall']
+export type AgentSession = Wire['AgentSession']
+export type CreateSessionBody = Wire['AgentSessionCreate']
+export type AgentErrorCode = Wire['AgentError']['code']
 export type Shot = Wire['Shot']
 export type ShotEdit = Wire['ShotEdit']
 export type ShotField = ShotEdit['field']
@@ -206,7 +210,7 @@ export interface AgentTool {
 export type SavedAgentExchange = Omit<Wire['AgentExchange'], 'tools'> & { tools: AgentTool[] }
 export type AgentEvent =
   | { type: 'started'; model: string }
-  | { type: 'session'; state: 'new' | 'reused' | 'resumed'; process_id: number }
+  | { type: 'session'; state?: 'new' | 'reused' | 'resumed'; process_id?: number; key?: string; title?: string }
   | ({ type: 'tool'; operations?: Operation[]; composer_patch?: ComposerPatch; run_updated?: RunShotUpdate[];
       refresh_run?: boolean; refresh_library?: boolean } & AgentTool)
   | { type: 'heartbeat' }

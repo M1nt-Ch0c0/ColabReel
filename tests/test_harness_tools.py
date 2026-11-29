@@ -10,7 +10,7 @@ from unittest.mock import patch
 from draw_studio.workflows.agent_plugins import inventory
 from draw_studio.workflows.agent_tools import TOOLS, EditorTools, editor_revision
 from draw_studio.workflows.definitions import normalize_workflow_def
-from draw_studio.workflows.harness_errors import ERROR_DEFAULTS, HARNESS_ERROR_CODES, HarnessError
+from draw_studio.workflows.harness_errors import AGENT_ERROR_CODES, ERROR_DEFAULTS, HARNESS_ERROR_CODES, HarnessError
 from tests.harness_fixture import local_runtime
 from tests.http_fixture import png
 
@@ -225,7 +225,8 @@ class HarnessToolTests(unittest.TestCase):
 
     def test_error_contract_has_all_standard_codes(self):
         self.assertEqual(len(HARNESS_ERROR_CODES), 18)
-        self.assertEqual(set(HARNESS_ERROR_CODES), set(ERROR_DEFAULTS))
+        self.assertEqual(len(AGENT_ERROR_CODES), 20)
+        self.assertEqual(set(AGENT_ERROR_CODES), set(ERROR_DEFAULTS))
         error = HarnessError("revision_conflict", details={"current_revision": "abc"})
         self.assertEqual(error.status, 409)
         self.assertEqual(error.body(), {"error": error.message, "code": "revision_conflict", "details": {"current_revision": "abc"}})

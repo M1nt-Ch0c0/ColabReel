@@ -11,6 +11,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .agent_plugins import private_dir, profile_home
@@ -70,6 +71,20 @@ CREATE TABLE IF NOT EXISTS tool_telemetry (
     proposal_outcome TEXT, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS telemetry_created ON tool_telemetry (created_at);
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    key TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    workspace TEXT NOT NULL DEFAULT 'workflow',
+    run_id TEXT,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    preview TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_sessions_scope ON agent_sessions (scope, active, updated_at DESC);
+CREATE INDEX IF NOT EXISTS agent_sessions_updated ON agent_sessions (updated_at DESC);
 """
 
 
@@ -316,3 +331,187 @@ class HarnessStore:
                 "by_error": dict(errors), "cache_hit_tokens": sum(row["cache_hit_tokens"] for row in rows),
                 "cache_miss_tokens": sum(row["cache_miss_tokens"] for row in rows), "proposal_outcomes": dict(outcomes),
                 "proposal_adoption_rate": adopted / decided if decided else 0}
+
+    @staticmethod
+    def _iso_now() -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    @staticmethod
+    def _session_dict(row) -> dict:
+        return {
+            "key": row["key"],
+            "scope": row["scope"],
+            "title": row["title"] or "",
+            "workspace": row["workspace"] if row["workspace"] in {"workflow", "image", "video"} else "workflow",
+            "updated_at": row["updated_at"],
+            "message_count": int(row["message_count"] or 0),
+            "preview": row["preview"] or "",
+            "active": bool(row["active"]),
+            "running": False,
+            "run_id": row["run_id"],
+            "active_operations": 0,
+        }
+
+    def list_sessions(self, *, limit: int = 30, scope: str | None = None) -> list[dict]:
+        cap = max(1, min(int(limit), 100))
+        with self.transaction() as db:
+            if scope:
+                rows = db.execute(
+                    "SELECT * FROM agent_sessions WHERE scope = ? ORDER BY updated_at DESC LIMIT ?",
+                    (scope, cap),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM agent_sessions ORDER BY updated_at DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+        return [self._session_dict(row) for row in rows]
+
+    def get_session(self, key: str) -> dict | None:
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        return self._session_dict(row) if row else None
+
+    def create_session(
+        self,
+        *,
+        scope: str,
+        workspace: str = "workflow",
+        run_id: str | None = None,
+        title: str = "",
+        preferred_key: str | None = None,
+        activate: bool = True,
+    ) -> dict:
+        ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
+        now = self._iso_now()
+        with self.transaction() as db:
+            existing_for_scope = db.execute(
+                "SELECT COUNT(*) FROM agent_sessions WHERE scope = ?",
+                (scope,),
+            ).fetchone()[0]
+            if preferred_key:
+                key = preferred_key
+            elif existing_for_scope == 0:
+                key = scope
+            else:
+                key = f"as_{secrets.token_hex(16)}"
+            if activate:
+                db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (scope,))
+            db.execute(
+                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, 0, '', ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at""",
+                (key, scope, (title or "")[:80], ws, run_id, 1 if activate else 0, now, now),
+            )
+            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        return self._session_dict(row)
+
+    def ensure_session(
+        self,
+        *,
+        key: str,
+        scope: str,
+        workspace: str = "workflow",
+        run_id: str | None = None,
+        title: str = "",
+        message_count: int = 0,
+        preview: str = "",
+        activate: bool = True,
+    ) -> dict:
+        ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
+        now = self._iso_now()
+        with self.transaction() as db:
+            existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            if existing is not None:
+                if activate and not existing["active"]:
+                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (existing["scope"],))
+                    db.execute("UPDATE agent_sessions SET active = 1 WHERE key = ?", (key,))
+                    existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+                return self._session_dict(existing)
+            if activate:
+                db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (scope,))
+            db.execute(
+                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (key, scope, (title or "")[:80], ws, run_id, max(0, int(message_count)), (preview or "")[:80], 1 if activate else 0, now, now),
+            )
+            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        return self._session_dict(row)
+
+    def touch_session(
+        self,
+        key: str,
+        *,
+        scope: str,
+        workspace: str = "workflow",
+        run_id: str | None = None,
+        title: str | None = None,
+        preview: str | None = None,
+        increment_count: bool = False,
+        activate: bool = True,
+    ) -> dict:
+        ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
+        now = self._iso_now()
+        with self.transaction() as db:
+            existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            eff_scope = existing["scope"] if existing is not None else scope
+            if activate:
+                db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (eff_scope,))
+            if existing is None:
+                clean_title = (title or "").strip()[:48]
+                clean_preview = re.sub(r"\s+", " ", (preview or "")).strip()[:80]
+                db.execute(
+                    """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, scope, clean_title, ws, run_id, 1 if increment_count else 0, clean_preview, 1 if activate else 0, now, now),
+                )
+            else:
+                new_title = existing["title"] or ((title or "").strip()[:48])
+                new_preview = re.sub(r"\s+", " ", (preview or "")).strip()[:80] if preview is not None else existing["preview"]
+                new_count = int(existing["message_count"] or 0) + (1 if increment_count else 0)
+                db.execute(
+                    """UPDATE agent_sessions
+                       SET title = ?, preview = ?, message_count = ?, run_id = COALESCE(run_id, ?),
+                           active = CASE WHEN ? THEN 1 ELSE active END,
+                           updated_at = ?
+                       WHERE key = ?""",
+                    (new_title, new_preview, new_count, run_id, 1 if activate else 0, now, key),
+                )
+            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        return self._session_dict(row)
+
+    def bind_scope_run_id(self, scope: str, run_id: str | None = None) -> None:
+        target_run_id = run_id or scope
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE agent_sessions SET run_id = COALESCE(run_id, ?) WHERE scope = ?",
+                (target_run_id, scope),
+            )
+
+    def activate_session(self, key: str) -> dict | None:
+        now = self._iso_now()
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (row["scope"],))
+            db.execute("UPDATE agent_sessions SET active = 1, updated_at = ? WHERE key = ?", (now, key))
+            updated = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        return self._session_dict(updated)
+
+    def delete_session(self, key: str) -> dict | None:
+        """Delete a session row and return the deleted record if it existed."""
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                return None
+            info = self._session_dict(row)
+            db.execute("DELETE FROM agent_sessions WHERE key = ?", (key,))
+        return info
+
+    def delete_scope_sessions(self, scope: str) -> list[str]:
+        with self.transaction() as db:
+            rows = db.execute("SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope)).fetchall()
+            keys = [row["key"] for row in rows]
+            db.execute("DELETE FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope))
+        return keys

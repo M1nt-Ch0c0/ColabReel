@@ -7,14 +7,11 @@ from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
 from ..generation.parameters import clamp
 from ..generation.video_reference import VIDEO_TASKS
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[1] / "dsh_plugin"
-SKILLS_DIR = PLUGIN_ROOT / "skills"
-H3_SKILL_DIR = SKILLS_DIR / "h3-prompt-writing"
-IMAGE_SKILL_DIR = SKILLS_DIR / "image-prompt-writing"
+H3_SKILL_DIR = Path(__file__).resolve().parent / "prompts" / "h3"
 
 
 def load_h3_guide(kind: str) -> str:
-    """Load the H3 base or full-reference guide from the bundled dsh skill."""
+    """Load the H3 base or full-reference guide from bundled prompt references."""
     fname = "ref-en.txt" if kind == "ref" else "base-en.txt"
     path = H3_SKILL_DIR / "references" / fname
     try:

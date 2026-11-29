@@ -14,7 +14,7 @@ from ..errors import LlmError
 from ..gallery import Store
 from ..generation.catalog import LIMITS, VIDEO_WORKFLOWS
 from ..generation.video_reference import VIDEO_TASKS
-from .harness_errors import HarnessError
+from .harness_errors import HarnessError, host_disconnected_error
 from .harness_store import PROPOSAL_TTL, SHOT_FIELDS, SHOT_LISTS, UNDO_TTL, dump, shot_seq
 
 ShotId = Annotated[str, Field(pattern=r"^sh_[a-f0-9]{12}$")]
@@ -452,14 +452,9 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
         try:
             provider, model = runtime.studio.llm.resolve()
         except (LlmError, ValueError) as exc:
-            if dsh is not None and dsh.enabled:
-                try:
-                    dsh.ensure_started(timeout=15.0)
-                    provider, model = _dsh_default_target()
-                except HarnessError:
-                    pass
-            if not model:
-                raise HarnessError("model_unconfigured") from exc
+            if dsh is not None and dsh.enabled and not dsh.connected:
+                raise host_disconnected_error() from exc
+            raise HarnessError("model_unconfigured") from exc
     if record_model:
         record_model(model, provider.key if provider else "")
     before, after, reads, writes = [], [], [], []

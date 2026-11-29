@@ -25,7 +25,7 @@ from .harness_store import dump
 from .shot_service import ReferenceUsed, RoundId
 
 OPERATION_ID = r"op_[a-f0-9]{24}"
-SCOPE_KEY = r"(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|once-[a-f0-9]{32})"
+SCOPE_KEY = r"(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32}|once-[a-f0-9]{32})"
 OperationState = Literal["awaiting_approval", "queued", "running", "partial", "done", "failed", "canceled", "unknown"]
 ItemState = Literal["awaiting_approval", "queued", "running", "done", "failed", "canceled", "unknown"]
 JOB_STATES = {"queued": "queued", "running": "running", "done": "done", "error": "failed", "canceled": "canceled"}

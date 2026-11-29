@@ -1,6 +1,6 @@
 # 部署与运维
 
-ColabReel 面向个人自托管工作台，推荐在本机直接运行（见[快速开始](../README.md#快速开始)）。工作台、作品库、队列数据与 `dsh-web` 插件状态由本地运行目录保存，生成任务需要访问 Google Colab；部署成功不代表账号有可用的 GPU 或额度。
+ColabReel 面向个人自托管工作台，推荐在本机直接运行（见[快速开始](../README.md#快速开始)）。工作台、作品库、队列与配对凭据由本地运行目录保存，生成任务需要访问 Google Colab；部署成功不代表账号有可用的 GPU 或额度。
 
 ## 本机运行（推荐）
 
@@ -20,16 +20,16 @@ python3 app.py
 
 Windows PowerShell 的虚拟环境激活命令是 `.venv\Scripts\Activate.ps1`。启动后从本机浏览器访问 [http://127.0.0.1:8787](http://127.0.0.1:8787)。
 
-默认情况下，`app.py` 会在后台启动随包内置的 `dsh --profile web --no-open` 伴随服务（默认监听 `127.0.0.1:3080`，端口被占用时自动改用可用端口），数据与插件状态保存在 `$QP_ROOT/private/dsh-home`。ColabReel 通过 `--patch` 以 `colabreel` 模式与内置技能插件（`draw_studio/dsh_plugin/`）接入其中；你可以直接打开 `dsh-web` 界面自由安装或管理第三方插件、Skills、MCP 与模型配置，创作浮窗与提示词改写会自动共用这里的可用模型。如需关闭自动拉起，可设置 `QP_DSH_ENABLED=0`。
+ColabReel 不再内嵌捆绑 `deepseek-harness-sdk` 子进程，而是通过反向 WebSocket 桥接（`/api/workflows/agent/dsh/bridge`）接入宿主机上的 DeepSeek Harness 实例（Desktop 客户端或 `dsh web`）。在宿主机助手端安装 [colabreel-dsh-plugin](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin) 后，将「设置 → 助手端连接与模型」显示的后端地址与配对码（保存在 `$QP_ROOT/private/dsh-bridge.json`，`0600` 权限）填入插件设置即可自动握手并接入 `colabreel` 模式、Studio 工具集与内置技能，复用宿主机现有的模型凭据、第三方插件、Skills 与 MCP 服务。如需彻底关闭桥接功能，可设置 `QP_DSH_ENABLED=0`。
 
 ## Docker（可选）
 
 如果希望使用容器隔离环境，也可通过 `docker compose up -d --build` 启动（先在项目目录准备 `data/secret.env` 并设置 `0600` 权限）。`docker-compose.yml` 缺省只把服务发布到宿主机的 `127.0.0.1:8787`，容器里的 `/data` 映射到项目根目录下的 `data/`。容器进程以 UID 1000 运行；如果新建的数据目录或配置文件不可读写，请在宿主机将归属调整为运行用户，不要放宽凭据文件的权限。
 
 - 对外访问时使用 HTTPS 反向代理和适当的访问限制，不要直接开放后端端口。若代理转发客户端地址，只信任自己的入口代理。Colab 工作进程在远端下载模型权重；宿主机保存运行配置、队列、素材和成品。
-- 代理与模型可在 `dsh-web` 或设置页配置；旧版「设置 → 兼容模型配置」入口仍保留在折叠面板中。代理线路可单独命名、测试、切换和删除，编辑时地址留空会保留原凭据。
+- 代理线路可在设置页「出口线路」中单独命名、测试、切换和删除，编辑时地址留空会保留原凭据。模型凭据与扩展能力统一由已连接的宿主机助手端维护；若配对码泄露，可在「设置 → 助手端连接与模型」点击重置。
 - **Docker 网络与宿主机代理**：容器默认不会继承宿主机的系统代理（如 `127.0.0.1:7890`）。在受限网络下，请在授权 Google Colab 前先在「设置 → 出口线路」添加代理并测试通过，或通过本地 `docker-compose.override.yml` 传入 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`。容器内访问宿主机代理不能填 `127.0.0.1`，需改用宿主机网关地址（Docker Desktop 使用 `host.docker.internal`，Colima 使用宿主机网桥 IP 如 `192.168.5.2`），并在代理软件中允许局域网连接。
-- 停服后备份整个数据目录，包括作品、队列、工作流、配置与 `private/dsh-home`；备份包含敏感凭据，应加密保存。不要在同一数据卷上并行运行两个实例。
+- 停服后备份整个数据目录，包括作品、队列、工作流、配置与 `private/dsh-bridge.json`；备份包含敏感凭据，应加密保存。不要在同一数据卷上并行运行两个实例。
 
 ## 环境变量
 
@@ -39,9 +39,8 @@ Windows PowerShell 的虚拟环境激活命令是 `.venv\Scripts\Activate.ps1`�
 | `QP_SECRET` | `$QP_ROOT/secret.env` | 配置文件路径 |
 | `QP_HOST` | `127.0.0.1`（Docker 内为 `0.0.0.0`） | 监听地址 |
 | `QP_PORT` | `8787` | 监听端口 |
-| `QP_DSH_ENABLED` | `1` | 是否随 ColabReel 自动启动本地 `dsh-web` 伴随服务 |
-| `QP_DSH_HOST` | `127.0.0.1` | 伴随 `dsh-web` 监听地址（始终限制在本地回环） |
-| `QP_DSH_PORT` | `3080` | 伴随 `dsh-web` 首选端口（未显式指定且被占用时自动分配空闲端口） |
+| `QP_DSH_ENABLED` | `1` | 是否启用宿主机助手端反向 WebSocket 桥接 |
+| `QP_DSH_BRIDGE_TOKEN` | 自动生成 | 可选；覆盖 `$QP_ROOT/private/dsh-bridge.json` 中的配对码 |
 | `QP_IDLE_SECONDS` | `600` | 默认空闲自动释放秒数（页面可调 5–60 分钟，或设为永不超期） |
 | `QP_TRASH_DAYS` | `7` | 回收站自动清理保留天数 |
 

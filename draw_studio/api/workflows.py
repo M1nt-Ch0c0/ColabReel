@@ -3,18 +3,18 @@ import re
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Body, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Path, Query, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ..errors import LlmError
 from ..workflows import agent_plugins
 from ..workflows.agent_tools import EditorTools, editor_revision, editor_value
-from ..workflows.copilot import recent_exchanges, turn_events
+from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE
-from ..workflows.harness_errors import HarnessError
+from ..workflows.harness_errors import HarnessError, host_disconnected_error
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import MaskInput, MaskRecord, OPERATION_ID, Operation, OperationList, RetryItems, SCOPE_KEY
 from ..workflows.shot_service import (
@@ -46,6 +46,12 @@ class AgentMessage(BaseModel):
     text: str = Field(max_length=3000)
 
 
+class AgentCommandCall(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    args: str = Field(default="", max_length=2000)
+    source: str = Field(default="command", max_length=80)
+
+
 class AgentTurn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     history: list[AgentMessage] = Field(default_factory=list, max_length=12)
@@ -58,6 +64,8 @@ class AgentTurn(BaseModel):
     composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
     run_id: str | None = Field(default=None, max_length=80)
     draft_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    conversation_key: str | None = Field(default=None, max_length=80)
+    command: AgentCommandCall | None = None
     turn_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     reload_plugins: bool = False
 
@@ -130,12 +138,25 @@ class DshPresetItem(BaseModel):
     order: int = 0
 
 
+class DshCommandItem(BaseModel):
+    name: str
+    description: str
+    args_hint: str | None = None
+    source: str = "command"
+
+
 class DshStatus(BaseModel):
     enabled: bool
+    connected: bool = False
     running: bool
     ready: bool
     host: str
     port: int | None = None
+    host_profile: str | None = None
+    host_version: str = ""
+    plugin_version: str = ""
+    bridge_token: str = ""
+    connected_at: str | None = None
     web_url: str | None = None
     preset: str = "colabreel"
     default_model: DshModelSelection | None = None
@@ -145,8 +166,66 @@ class DshStatus(BaseModel):
     presets: list[DshPresetItem] = Field(default_factory=list)
     plugins: list[DshPluginItem] = Field(default_factory=list)
     skills: list[DshSkillItem] = Field(default_factory=list)
+    commands: list[DshCommandItem] = Field(default_factory=list)
     builtin_tools: dict[str, str] = Field(default_factory=dict)
     error: str = ""
+
+
+class AgentSession(BaseModel):
+    key: str
+    scope: str
+    title: str = ""
+    workspace: Literal["workflow", "image", "video"] = "workflow"
+    updated_at: str
+    message_count: int = 0
+    preview: str = ""
+    active: bool = False
+    running: bool = False
+    run_id: str | None = None
+    active_operations: int = 0
+
+
+class AgentSessionCreate(BaseModel):
+    scope: str = Field(min_length=1, max_length=80)
+    workspace: Literal["workflow", "image", "video"] = "workflow"
+    run_id: str | None = Field(default=None, max_length=80)
+    draft_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
+    title: str = Field(default="", max_length=80)
+
+
+class AgentSessionList(BaseModel):
+    sessions: list[AgentSession]
+
+
+class AgentConversationDeleteResult(BaseModel):
+    deleted: bool = True
+    next_active: AgentSession | None = None
+
+
+def _valid_conversation_key(key: str) -> bool:
+    return bool(
+        RUN_ID_RE.fullmatch(key)
+        or DRAFT_KEY.fullmatch(key)
+        or COMPOSER_KEY.fullmatch(key)
+        or re_composer(key)
+        or AGENT_SESSION_KEY.fullmatch(key)
+    )
+
+
+def _hydrate_session(s: State, row: dict) -> dict:
+    key = row["key"]
+    active_ops = 0
+    try:
+        ops = s.operations.list(key, 20)
+        active_ops = sum(1 for op in ops if op.get("state") in {"awaiting_approval", "queued", "running"})
+    except Exception:
+        pass
+    return {
+        **row,
+        "running": s.harness_sessions.is_turn_active(key),
+        "active_operations": active_ops,
+    }
 
 
 class DshModelSelect(BaseModel):
@@ -191,9 +270,15 @@ def agent_plugin_action(package: str, body: PluginAction, s: State):
     raise HarnessError("plugin_unavailable")
 
 
+@router.websocket("/agent/dsh/bridge")
+async def agent_dsh_bridge(websocket: WebSocket):
+    runtime = websocket.app.state.runtime
+    await runtime.dsh.handle_websocket(websocket)
+
+
 @readable(router, "/agent/dsh", response_model=DshStatus)
 def agent_dsh_status(s: State):
-    return s.dsh.status(wait=False)
+    return s.dsh.status(wait=bool(getattr(s.dsh, "connected", False)))
 
 
 @router.post("/agent/dsh/model", response_model=DshStatus)
@@ -201,9 +286,88 @@ def agent_dsh_select_model(body: DshModelSelect, s: State):
     return s.dsh.select_model(body.provider, body.model, body.reasoning_effort)
 
 
+@router.post("/agent/dsh/token/rotate", response_model=DshStatus)
+def agent_dsh_rotate_token(s: State):
+    return s.dsh.rotate_token()
+
+
+def _seed_scope_session_if_needed(s: State, scope: str) -> None:
+    if not scope or not _valid_conversation_key(scope):
+        return
+    if s.harness_store.list_sessions(scope=scope, limit=1):
+        return
+    exchanges = recent_exchanges(s.root, scope)
+    if not exchanges:
+        return
+    last = exchanges[-1]
+    workspace = "image" if COMPOSER_KEY.fullmatch(scope) else "workflow"
+    run_id = scope if RUN_ID_RE.fullmatch(scope) and s.workflows.get_run(scope) else None
+    s.harness_store.ensure_session(
+        key=scope,
+        scope=scope,
+        workspace=workspace,
+        run_id=run_id,
+        title=exchanges[0].get("user", "")[:48],
+        message_count=len(exchanges),
+        preview=last.get("answer", ""),
+        activate=True,
+    )
+
+
+@readable(router, "/agent/sessions", response_model=AgentSessionList)
+def agent_sessions(
+    s: State,
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    scope: Annotated[str | None, Query(max_length=80)] = None,
+):
+    if scope:
+        if not _valid_conversation_key(scope):
+            raise HarnessError("invalid_argument")
+        _seed_scope_session_if_needed(s, scope)
+    rows = s.harness_store.list_sessions(limit=limit, scope=scope)
+    return {"sessions": [_hydrate_session(s, row) for row in rows]}
+
+
+@router.post("/agent/sessions", response_model=AgentSession)
+def create_agent_session(body: AgentSessionCreate, s: State):
+    if not _valid_conversation_key(body.scope):
+        raise HarnessError("invalid_argument")
+    _seed_scope_session_if_needed(s, body.scope)
+    existing = s.harness_store.list_sessions(limit=50, scope=body.scope)
+    if any(s.harness_sessions.is_turn_active(row["key"]) for row in existing):
+        raise HarnessError("session_busy")
+    row = s.harness_store.create_session(
+        scope=body.scope,
+        workspace=body.workspace,
+        run_id=body.run_id,
+        title=body.title,
+        activate=True,
+    )
+    return _hydrate_session(s, row)
+
+
+@router.post("/agent/sessions/{key}/activate", response_model=AgentSession)
+def activate_agent_session(key: str, s: State):
+    if not _valid_conversation_key(key):
+        raise HarnessError("invalid_argument")
+    row = s.harness_store.get_session(key)
+    if row is None:
+        _seed_scope_session_if_needed(s, key)
+        row = s.harness_store.get_session(key)
+    if row is None:
+        raise HarnessError("not_found")
+    peers = s.harness_store.list_sessions(limit=50, scope=row["scope"])
+    if s.harness_sessions.is_turn_active(key) or any(s.harness_sessions.is_turn_active(r["key"]) for r in peers):
+        raise HarnessError("session_busy")
+    activated = s.harness_store.activate_session(key)
+    if activated is None:
+        raise HarnessError("not_found")
+    return _hydrate_session(s, activated)
+
+
 @readable(router, "/agent/conversations/{key}", response_model=AgentConversation)
 def agent_conversation(key: str, s: State):
-    if not RUN_ID_RE.fullmatch(key) and not re_composer(key):
+    if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
     store = s.harness_store
     exchanges = recent_exchanges(s.root, key)
@@ -214,9 +378,32 @@ def agent_conversation(key: str, s: State):
     return {"exchanges": exchanges}
 
 
+@router.delete("/agent/conversations/{key}", response_model=AgentConversationDeleteResult)
+def delete_agent_conversation(key: str, s: State):
+    if not _valid_conversation_key(key):
+        raise HarnessError("invalid_argument")
+    if s.harness_sessions.is_turn_active(key):
+        raise HarnessError("session_busy")
+    deleted_row = s.harness_store.delete_session(key)
+    s.harness_sessions.forget(s.root, key, on_forget=s.dsh.forget)
+    if deleted_row is None:
+        return {"deleted": True, "next_active": None}
+    if deleted_row["active"]:
+        next_row = s.harness_store.create_session(
+            scope=deleted_row["scope"],
+            workspace=deleted_row["workspace"],
+            run_id=deleted_row["run_id"],
+            activate=True,
+        )
+        return {"deleted": True, "next_active": _hydrate_session(s, next_row)}
+    active_peers = [r for r in s.harness_store.list_sessions(limit=50, scope=deleted_row["scope"]) if r["active"]]
+    next_active = _hydrate_session(s, active_peers[0]) if active_peers else None
+    return {"deleted": True, "next_active": next_active}
+
+
 @router.post("/agent/conversations/{key}/stop", response_model=StopResult)
 def interrupt_turn(key: str, body: InterruptTurn, s: State):
-    if not RUN_ID_RE.fullmatch(key) and not re_composer(key):
+    if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
     stopped = s.harness_sessions.interrupt(key, body.turn_id)
     if stopped and getattr(s, "dsh", None) is not None:
@@ -235,7 +422,13 @@ def agent_turn(body: AgentTurn, s: State):
         raise HarnessError("invalid_argument")
     if body.composer_scope and (body.workspace == "workflow" or body.run_id or body.draft_id):
         raise HarnessError("invalid_argument")
-    key = body.run_id or (f"wr_{body.draft_id}" if body.draft_id else body.composer_scope)
+    scope_key = body.run_id or (f"wr_{body.draft_id}" if body.draft_id else body.composer_scope)
+    if body.conversation_key is not None:
+        if not _valid_conversation_key(body.conversation_key):
+            raise HarnessError("invalid_argument")
+        key = body.conversation_key
+    else:
+        key = scope_key
     raw = body.workflow
     if raw.get("steps") == [] and not body.run_id:
         wf = {"name": str(raw.get("name") or "工作流")[:80], "steps": [],
@@ -264,18 +457,15 @@ def agent_turn(body: AgentTurn, s: State):
         raise HarnessError("draft_already_saved", details={"run_id": key})
 
     dsh = getattr(s, "dsh", None)
-    has_model = bool(dsh and dsh.has_routable_model())
+    if dsh is None or not dsh.connected:
+        raise host_disconnected_error()
+    has_model = bool(dsh.has_routable_model())
     if not has_model:
         try:
             s.studio.llm.resolve()
             has_model = True
         except (ValueError, LlmError):
-            if dsh is not None and dsh.enabled:
-                try:
-                    dsh.ensure_started(timeout=15.0)
-                    has_model = dsh.has_routable_model()
-                except HarnessError:
-                    pass
+            pass
     if not has_model:
         raise HarnessError("model_unconfigured")
     if body.workspace != "workflow" and (body.run_id or body.selected_step or body.selected_shot):
@@ -284,9 +474,19 @@ def agent_turn(body: AgentTurn, s: State):
                          workspace=body.workspace, selected_shot=body.selected_shot,
                          composer=body.composer.model_dump(exclude_none=True) if body.composer else None)
 
+    cmd = body.command.model_dump() if body.command else None
+
     async def stream():
-        async for event in turn_events(editor, body.message.strip(), revision, key, body.turn_id,
-                                       [message.model_dump() for message in body.history]):
+        async for event in turn_events(
+            editor,
+            body.message.strip(),
+            revision,
+            key,
+            body.turn_id,
+            [message.model_dump() for message in body.history],
+            session_scope=scope_key or key,
+            command=cmd,
+        ):
             yield json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n"
 
     return StreamingResponse(stream(), media_type="application/x-ndjson",
@@ -411,7 +611,9 @@ def list_runs(s: State):
 
 @router.post("/runs", status_code=201)
 def create_run(body: dict, s: State):
-    return {"ok": True, "run": s.workflows.create_run(body)}
+    run = s.workflows.create_run(body)
+    s.harness_store.bind_scope_run_id(run["id"])
+    return {"ok": True, "run": run}
 
 
 @readable(router, "/runs/{run_id}")
@@ -431,6 +633,8 @@ def update_run(run_id: str, body: dict, s: State):
 def delete_run(run_id: str, s: State):
     if not s.workflows.delete_run(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
+    for extra_key in s.harness_store.delete_scope_sessions(run_id):
+        s.harness_sessions.forget(s.root, extra_key, on_forget=s.dsh.forget if getattr(s, "dsh", None) is not None else None)
     s.harness_sessions.forget(s.root, run_id)
     if getattr(s, "dsh", None) is not None:
         s.dsh.forget(run_id)

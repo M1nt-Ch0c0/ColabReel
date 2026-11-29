@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import requests
 
@@ -48,8 +48,8 @@ class HarnessRuntimeTests(unittest.TestCase):
         voice, examples = spec.split("### 4.5", 1)[1].split("```text\n", 1)[1].split("```", 1)
         table = examples[examples.index("| 用户"):].split("\n\n", 1)[0]
         self.assertTrue(dsh_daemon.SYSTEM.endswith(voice + "\n" + table + "\n"))
-        self.assertTrue((dsh_daemon.SKILLS_DIR / "h3-prompt-writing" / "SKILL.md").is_file())
-        self.assertTrue((dsh_daemon.SKILLS_DIR / "image-prompt-writing" / "SKILL.md").is_file())
+        self.assertTrue((prompt_rules.H3_SKILL_DIR / "references" / "base-en.txt").is_file())
+        self.assertTrue((prompt_rules.H3_SKILL_DIR / "references" / "ref-en.txt").is_file())
         self.assertIn("Video Prompt Writing Guide", prompt_rules.load_h3_guide("i2va"))
 
     def test_redact_secrets_masks_dsh_web_query_tokens(self):
@@ -63,14 +63,19 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertIn("&api_key=***", masked)
 
     def test_plugin_events_keep_all_names_and_ops_without_duplicate_builtins(self):
+        from fastapi import FastAPI, WebSocket
+        import websockets
+        from tests.http_fixture import serving
+
         daemon = dsh_daemon.DshWebDaemon(SimpleNamespace(root=self.root, studio=SimpleNamespace(), log=lambda _: None))
         self.addCleanup(daemon.shutdown)
-        bridge = ToolBridge()
-        bridge.control_port = 12345
-        daemon._bridge = bridge
-        daemon._ready.set()
+        app = FastAPI()
 
-        ndjson = "\n".join(json.dumps(ev) for ev in [
+        @app.websocket("/api/workflows/agent/dsh/bridge")
+        async def bridge_ws(ws: WebSocket):
+            await daemon.handle_websocket(ws)
+
+        stream_events = [
             {"type": "session", "state": "new", "process_id": 99},
             {"type": "tool_call", "name": "studio_read_workflow", "call_id": "builtin"},
             {"type": "tool_result", "name": "studio_read_workflow", "call_id": "builtin", "ok": True},
@@ -80,19 +85,45 @@ class HarnessRuntimeTests(unittest.TestCase):
             {"type": "tool_result", "name": "studio_shot_timing", "call_id": "timing", "args": {}, "ok": True},
             {"type": "usage", "hit": 5, "miss": 3},
             {"type": "done", "message": "Done"},
-        ]).splitlines()
+        ]
+        ready = threading.Event()
+        stop = threading.Event()
 
-        class FakeResp:
-            status_code = 200
-            def __enter__(self): return self
-            def __exit__(self, *a): pass
-            def iter_lines(self, decode_unicode=True): return iter(ndjson)
+        def host_client(ws_url: str, token: str):
+            async def run():
+                async with websockets.connect(ws_url) as sock:
+                    await sock.send(json.dumps({
+                        "type": "hello", "token": token, "host_profile": "desktop",
+                        "status": {"ready": True, "routable": True, "default_model": {"provider": "openai", "model": "test"}},
+                    }))
+                    await sock.recv()
+                    ready.set()
+                    while not stop.is_set():
+                        try:
+                            raw = await asyncio.wait_for(sock.recv(), timeout=0.1)
+                        except TimeoutError:
+                            continue
+                        msg = json.loads(raw)
+                        if msg.get("type") == "request" and msg.get("op") == "turn":
+                            req_id = msg["req_id"]
+                            for ev in stream_events:
+                                await sock.send(json.dumps({"type": "stream", "req_id": req_id, "event": ev}))
+                            await sock.send(json.dumps({"type": "response", "req_id": req_id, "ok": True, "status": 200}))
+            asyncio.run(run())
 
-        events = []
-        ed = editor()
-        with patch.object(daemon, "ensure_started", return_value=bridge), \
-             patch.object(dsh_daemon.requests.Session, "post", return_value=FakeResp()):
+        with serving(app) as base_url:
+            ws_url = "ws://" + base_url.removeprefix("http://") + "/api/workflows/agent/dsh/bridge"
+            t = threading.Thread(target=host_client, args=(ws_url, daemon.bridge_token), daemon=True)
+            t.start()
+            self.assertTrue(ready.wait(5))
+            deadline = time.monotonic() + 5
+            while not daemon.connected and time.monotonic() < deadline:
+                time.sleep(0.01)
+            events = []
+            ed = editor()
             answer = daemon.run_turn(ed, KEY, "t1", "hi", [], events.append, threading.Event())
+            stop.set()
+            t.join(timeout=3)
         self.assertEqual(answer, "Done")
         tool_events = [e for e in events if e["type"] == "tool"]
         self.assertEqual([(e["name"], e.get("op"), e["ok"]) for e in tool_events], [
@@ -175,59 +206,87 @@ class HarnessRuntimeTests(unittest.TestCase):
             self.assertGreater(size, 1_000_000)
             self.assertEqual(res.status_code, 400, f"{size} bytes: {res.text[:160]}")
 
-    @unittest.skipUnless(shutil.which("node"), "Node is required for the JavaScript bridge contract")
-    def test_real_js_stop_bridge_has_three_states(self):
-        path = Path(dsh_daemon.__file__).resolve().parents[1] / "dsh_plugin" / "index.mjs"
-        js = """
-          const { apply } = await import(process.argv[1])
-          const states = ['running', 'idle', undefined]
-          let cancellations = 0
-          const handlers = {}
-          await apply({
-            root: {
-              get(key) {
-                if (key === 'agents') {
-                  return {
-                    get() {
-                      const status = states.shift()
-                      return status && { status, cancel() { cancellations++ } }
-                    },
-                    list() { return [] },
-                  }
-                }
-                return null
-              },
-              on() {},
-              off() {},
-            },
-            on(name, fn) { handlers[name] = fn },
-            logger() { return { warn() {} } },
-          }, {})
-          await handlers.ready?.()
-          process.on('SIGTERM', () => process.exit(cancellations === 1 ? 0 : 1))
-          console.log('ready')
-        """
-        bridge = ToolBridge(allow_rebind=True)
-        with bridge.serve() as env, subprocess.Popen(
-            ["node", "--input-type=module", "-e", js, path.as_uri()], env={**os.environ, **env},
-            stdout=subprocess.PIPE, text=True,
-        ) as process:
-            try:
-                self.assertEqual(process.stdout.readline().strip(), "ready")
-                for _ in range(40):
-                    if bridge.control_port:
-                        break
-                    time.sleep(0.05)
-                self.assertTrue(bridge.control_port)
-                with requests.Session() as http:
-                    http.trust_env = False
-                    response = http.post(f"http://127.0.0.1:{bridge.control_port}/stop",
-                                         headers={"Authorization": "Bearer wrong"}, json={"session_id": KEY}, timeout=3)
-                    self.assertEqual(response.status_code, 403)
-                self.assertEqual([bridge.interrupt(KEY) for _ in range(3)], ["cancelled", "idle", "unconfirmed"])
-            finally:
-                process.terminate()
-                self.assertEqual(process.wait(timeout=5), 0)
+    def test_ws_bridge_auth_probe_supersede_and_rotation(self):
+        from fastapi import FastAPI, WebSocket
+        import websockets
+        from tests.http_fixture import serving
+
+        with local_runtime(self.root) as runtime:
+            daemon = dsh_daemon.DshBridge(runtime)
+            self.addCleanup(daemon.shutdown)
+            token_file = self.root / "private" / "dsh-bridge.json"
+            self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
+            initial_token = daemon.bridge_token
+            self.assertEqual(daemon.status()["bridge_token"], initial_token)
+
+            app = FastAPI()
+
+            @app.websocket("/api/workflows/agent/dsh/bridge")
+            async def bridge_ws(ws: WebSocket):
+                await daemon.handle_websocket(ws)
+
+            async def exercise(ws_url: str):
+                # 1. Wrong token rejected with 4401.
+                async with websockets.connect(ws_url) as bad_ws:
+                    await bad_ws.send(json.dumps({"type": "hello", "token": "wrong"}))
+                    ack = json.loads(await bad_ws.recv())
+                    self.assertFalse(ack["ok"])
+                    with self.assertRaises(websockets.exceptions.ConnectionClosedError) as closed:
+                        await bad_ws.recv()
+                    self.assertEqual(closed.exception.rcvd.code, 4401)
+                self.assertFalse(daemon.connected)
+
+                # 2. Main connection succeeds and sends ping/pong.
+                main_ws = await websockets.connect(ws_url)
+                await main_ws.send(json.dumps({
+                    "type": "hello", "token": initial_token, "host_profile": "desktop",
+                    "host_version": "0.1.0", "plugin_version": "1.0.0", "pid": 4321,
+                    "status": {"ready": True, "routable": False},
+                }))
+                ack_main = json.loads(await main_ws.recv())
+                self.assertTrue(ack_main["ok"])
+                await main_ws.send(json.dumps({"type": "ping", "ts": 123}))
+                pong = json.loads(await main_ws.recv())
+                self.assertEqual(pong, {"type": "pong", "ts": 123})
+                self.assertTrue(daemon.connected)
+                self.assertEqual(daemon.status()["host_profile"], "desktop")
+
+                # 3. Probe connection checks auth without superseding active main socket.
+                async with websockets.connect(ws_url) as probe_ws:
+                    await probe_ws.send(json.dumps({"type": "hello", "token": initial_token, "probe": True}))
+                    ack_probe = json.loads(await probe_ws.recv())
+                    self.assertTrue(ack_probe["ok"])
+                self.assertTrue(daemon.connected)
+
+                # 4. Second normal host connection supersedes first with 4001.
+                second_ws = await websockets.connect(ws_url)
+                await second_ws.send(json.dumps({"type": "hello", "token": initial_token, "host_profile": "web"}))
+                ack_second = json.loads(await second_ws.recv())
+                self.assertTrue(ack_second["ok"])
+                with self.assertRaises(websockets.exceptions.ConnectionClosedError) as sup:
+                    await main_ws.recv()
+                self.assertEqual(sup.exception.rcvd.code, 4001)
+                self.assertEqual(daemon.status()["host_profile"], "web")
+
+                # 5. Token rotation disconnects active socket with 4001 and updates file.
+                rotated = daemon.rotate_token()
+                self.assertNotEqual(rotated["bridge_token"], initial_token)
+                with self.assertRaises(websockets.exceptions.ConnectionClosedError) as rot_closed:
+                    await second_ws.recv()
+                self.assertEqual(rot_closed.exception.rcvd.code, 4001)
+                self.assertFalse(daemon.connected)
+
+                # 6. Disabled bridge rejects incoming connections before accept.
+                daemon.enabled = False
+                with self.assertRaises((websockets.exceptions.InvalidStatus, websockets.exceptions.ConnectionClosed)):
+                    disabled_ws = await websockets.connect(ws_url)
+                    await disabled_ws.send(json.dumps({"type": "hello", "token": daemon.bridge_token}))
+                    await disabled_ws.recv()
+                self.assertFalse(daemon.connected)
+
+            with serving(app) as base_url:
+                ws_url = "ws://" + base_url.removeprefix("http://") + "/api/workflows/agent/dsh/bridge"
+                asyncio.run(exercise(ws_url))
 
     def test_recent_exchanges_and_private_file_modes(self):
         conv_dir = plugins.private_dir(plugins.private_dir(plugins.profile_home(self.root)) / "conversations") / KEY
@@ -337,97 +396,30 @@ class HarnessRuntimeTests(unittest.TestCase):
                     )
                 self.assertEqual(timed_out.exception.code, "turn_timeout")
                 _backend.release.set()
-                proc = runtime.dsh._proc
-                self.assertIsNotNone(proc)
+                self.assertTrue(runtime.dsh.connected)
                 runtime.dsh.shutdown()
-                self.assertIsNotNone(proc.poll())
+                self.assertFalse(runtime.dsh.connected)
 
-    def test_proxy_env_private_bypass_and_patch_layout(self):
-        environ = {"HTTPS_PROXY": "http://exit", "NO_PROXY": "example.local", "ALL_PROXY": "socks5h://proxy:1080"}
-        outside = dsh_daemon._proxy_env(environ)
-        self.assertEqual(outside["https_proxy"], "http://exit")
-        self.assertEqual(outside["all_proxy"], "")
-        self.assertIn("127.0.0.1", outside["no_proxy"])
-
-        bypassed = dsh_daemon._proxy_env(environ, extra_hosts=["host.docker.internal"])
-        self.assertIn("host.docker.internal", bypassed["NO_PROXY"])
-
+    def test_agent_sessions_store_crud_and_activation(self):
         with local_runtime(self.root) as runtime:
-            saved = runtime.studio.llm.save(kind="openai", name="P1", base_url_value="http://127.0.0.1:9999/v1", api_key="k1", models=["m1"])
-            pid = saved["providers"][0]["id"]
-            daemon = dsh_daemon.DshWebDaemon(runtime)
-            work_dir, env_keys, (patch_path, sig) = daemon._write_patch()
-            self.assertEqual(stat.S_IMODE(daemon.home.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(work_dir.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(patch_path.stat().st_mode), 0o600)
-            self.assertTrue(env_keys)
-            self.assertTrue(sig)
-            patch_raw = patch_path.read_text(encoding="utf-8")
-            self.assertNotIn("k1", patch_raw)
-            patch_data = json.loads(patch_raw)
-            insert = patch_data[-1]["insert"]
-            preset = next(item for item in insert if item["id"] == "preset-colabreel")
-            self.assertEqual(preset["config"]["id"], "colabreel")
-            self.assertEqual(insert[-1]["id"], "colabreel-bridge")
-            # Rotating API key changes provider signature so running idle daemon refreshes credentials.
-            runtime.studio.llm.save(kind="openai", name="P1", base_url_value="http://127.0.0.1:9999/v1", api_key="k2-rotated", models=["m1"], provider_id=pid)
-            _, _, (_, sig_rotated) = daemon._write_patch()
-            self.assertNotEqual(sig, sig_rotated)
-
-            # QP_HARNESS_CONTEXT_WINDOW / QP_HARNESS_MODEL_MAX_TOKENS populate and clamp imported model budgets.
-            with patch.dict(os.environ, {"QP_HARNESS_CONTEXT_WINDOW": "1200", "QP_HARNESS_MODEL_MAX_TOKENS": "5000"}):
-                _, _, (budget_patch, sig_budget) = daemon._write_patch()
-                self.assertNotEqual(sig_rotated, sig_budget)
-                budget_cfg = json.loads(budget_patch.read_text(encoding="utf-8"))[0]["config"]["providers"][f"studio-{pid}"]
-                self.assertEqual((budget_cfg["models"][0]["contextWindow"], budget_cfg["models"][0]["maxTokens"]), (1200, 1199))
-
-            # Switching proxy env updates daemon signature and notifies idle daemon to refresh.
-            orig_dsh = (runtime.dsh, runtime.studio.dsh)
-            try:
-                with patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:8888"}):
-                    _, _, (_, sig_proxy) = daemon._write_patch()
-                    self.assertNotEqual(sig_rotated, sig_proxy)
-                    daemon._proc = SimpleNamespace(poll=lambda: None)
-                    daemon._provider_signature = sig_rotated
-                    with patch.object(daemon, "_stop_proc") as stop_mock, \
-                         patch.object(daemon, "start_async") as start_mock:
-                        runtime.dsh = daemon
-                        runtime.studio.dsh = daemon
-                        runtime.studio._proxy_changed()
-                    stop_mock.assert_called_once()
-                    start_mock.assert_called_once()
-
-                    # Deferred refresh (while an active turn, /llm rewrite, or direct dsh-web turn is in flight) retries once idle.
-                    daemon._proc = SimpleNamespace(poll=lambda: None)
-                    daemon._provider_signature = sig_rotated
-                    daemon._bridge = SimpleNamespace(active_turns={"busy": True})
-                    with patch.object(daemon, "_stop_proc") as stop_deferred:
-                        daemon.notify_providers_changed()
-                    stop_deferred.assert_not_called()
-                    daemon._bridge = SimpleNamespace(active_turns={})
-                    daemon._inflight_llm = 1
-                    with patch.object(daemon, "_stop_proc") as stop_llm_busy:
-                        daemon.notify_providers_changed()
-                    stop_llm_busy.assert_not_called()
-                    daemon._inflight_llm = 0
-                    daemon._ready.set()
-                    with patch.object(daemon, "_bridge_json", return_value=(200, {"busy": True})), \
-                         patch.object(daemon, "_stop_proc") as stop_dsh_busy:
-                        daemon.notify_providers_changed()
-                    stop_dsh_busy.assert_not_called()
-                    daemon._ready.clear()
-                    with patch.object(daemon, "_stop_proc") as stop_retry, \
-                         patch.object(daemon, "ensure_started", side_effect=HarnessError("busy")):
-                        with self.assertRaises(HarnessError):
-                            daemon.run_turn(editor(), KEY, "t-sync", "hi", [], lambda _: None, threading.Event())
-                    stop_retry.assert_called_once()
-            finally:
-                daemon._proc = None
-                daemon._bridge = None
-                daemon._inflight_llm = 0
-                daemon._ready.clear()
-                daemon._provider_signature = None
-                runtime.dsh, runtime.studio.dsh = orig_dsh
+            store = runtime.harness_store
+            s1 = store.create_session(scope=KEY, workspace="workflow", title="")
+            self.assertEqual(s1["key"], KEY)
+            self.assertTrue(s1["active"])
+            s2 = store.create_session(scope=KEY, workspace="workflow", title="第二段")
+            self.assertTrue(s2["key"].startswith("as_"))
+            self.assertTrue(s2["active"])
+            self.assertFalse(store.get_session(KEY)["active"])
+            store.touch_session(s2["key"], scope=KEY, preview="结果预览\n第二行", increment_count=True)
+            updated = store.get_session(s2["key"])
+            self.assertEqual((updated["message_count"], updated["preview"]), (1, "结果预览 第二行"))
+            store.touch_session(s2["key"], scope=KEY, run_id=KEY)
+            self.assertEqual(store.get_session(s2["key"])["run_id"], KEY)
+            reactivated = store.activate_session(KEY)
+            self.assertTrue(reactivated["active"])
+            self.assertFalse(store.get_session(s2["key"])["active"])
+            store.delete_session(s2["key"])
+            self.assertIsNone(store.get_session(s2["key"]))
 
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()
@@ -443,6 +435,7 @@ class HarnessRuntimeTests(unittest.TestCase):
             tools.runtime.log = lambda _: None
             tools.runtime.harness_sessions = copilot.HarnessSessions()
             tools.runtime.dsh = SimpleNamespace(
+                connected=True,
                 ensure_started=lambda **kw: None,
                 status=lambda **kw: {"routable": True, "default_model": {"provider": "openai", "model": "test"}},
                 run_turn=fake_run_turn,
@@ -501,16 +494,10 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertEqual(set(p.name for p in folder.iterdir()), {recent_key, saved_key, active_key, other})
         sessions.shutdown()
 
-        # Offline DshWebDaemon.forget() removes expired native sessions and projcache metadata on disk.
+        # Offline forget() safely clears cached ephemeral state without errors.
         with local_runtime(self.root) as runtime:
-            proj_session = dsh_daemon.dsh_home(self.root) / "sessions" / "proj" / KEY
-            proj_cache = dsh_daemon.dsh_home(self.root) / "storages" / "session_projcache" / "sessions" / f"{KEY}.json"
-            proj_session.mkdir(parents=True, exist_ok=True)
-            proj_cache.parent.mkdir(parents=True, exist_ok=True)
-            proj_cache.write_text("{}", encoding="utf-8")
             runtime.dsh.forget(KEY)
-            self.assertFalse(proj_session.exists())
-            self.assertFalse(proj_cache.exists())
+            self.assertFalse(runtime.dsh.connected)
 
     def test_dsh_inventory_and_legacy_profile_pruning(self):
         home = plugins.profile_home(self.root)
@@ -588,7 +575,7 @@ class ShotPersistenceTests(unittest.TestCase):
         with self.store.transaction() as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")},
-                             {"shots", "proposals", "undo_records", "tool_telemetry", "masks", "operations", "operation_items"})
+                             {"shots", "proposals", "undo_records", "tool_telemetry", "masks", "operations", "operation_items", "agent_sessions"})
             self.assertEqual([row[0] for row in db.execute("SELECT shot_id FROM shots ORDER BY seq")], [shot["shot_id"] for shot in shots])
         proposal = self.proposal(shots[:1])
         self.runtime.shutdown()
@@ -977,7 +964,7 @@ class OperationTests(unittest.TestCase):
         ed.runtime.harness_sessions = copilot.HarnessSessions()
         ed.runtime.studio = SimpleNamespace(llm=SimpleNamespace(resolve=lambda: (provider(), "demo")))
         ed.runtime.dsh = SimpleNamespace(
-            enabled=True, ensure_started=lambda **kw: None,
+            enabled=True, connected=True, ensure_started=lambda **kw: None,
             status=lambda **kw: {"routable": True, "default_model": {"provider": "openai", "model": "demo"}},
             run_turn=fake_run_turn, stop_turn=lambda _k: False, forget=lambda _k: None,
         )
@@ -1341,6 +1328,7 @@ class OperationTests(unittest.TestCase):
             return out
 
         with patch.object(self.runtime.studio.llm, "resolve", return_value=(prov, "demo")), \
+             patch.object(type(self.runtime.dsh), "connected", new_callable=PropertyMock, return_value=True), \
              patch.object(self.runtime.dsh, "run_turn", side_effect=timeout_after_write):
             events = asyncio.run(collect())
         err = next(ev for ev in events if ev["type"] == "error")

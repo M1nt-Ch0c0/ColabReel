@@ -1,6 +1,6 @@
 // 顶栏：品牌、工作台切换、算力状态、主题、日志、设置。
 import { AnimatePresence, motion } from 'motion/react'
-import { Clapperboard, ExternalLink, Film, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
+import { Clapperboard, Film, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
 import { useSyncExternalStore } from 'react'
 import { api } from '../api/client'
 import { useStore } from '../store/store'
@@ -56,11 +56,12 @@ export function Topbar() {
         )}
       </AnimatePresence>
       <span className="grow" />
-      {dsh?.web_url && (
-        <a className="status-pill btn-pill" href={dsh.web_url} target="_blank" rel="noopener noreferrer"
-          title="打开完整 dsh-web 管理插件、技能与模型">
-          <i className="dot ok" /><span className="hide-sm">dsh-web</span><ExternalLink size={12} />
-        </a>
+      {dsh && (
+        <button className="status-pill btn-pill" onClick={() => open('settings', { focus: 'host' })}
+          title={dsh.connected ? '查看助手端连接与默认模型' : '在设置中连接本机助手端'}>
+          <i className={cx('dot', dsh.connected ? (dsh.routable ? 'ok' : 'warn') : 'warn')} />
+          <span className="hide-sm">{dsh.connected ? '助手端已连' : '连接助手端'}</span>
+        </button>
       )}
       <button className="status-pill btn-pill" onClick={() => open('settings')} title="Colab 账号与算力">
         <i className={cx('dot', !colab?.authed ? 'warn' : !colab.ok ? 'bad' : colab.any_running ? 'busy' : 'ok')} />

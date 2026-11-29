@@ -78,6 +78,8 @@ export const HARNESS_ERROR_CODES = [
   'draft_already_saved',
   'model_unconfigured',
   'model_error',
+  'host_disconnected',
+  'session_busy',
   'turn_stopped',
   'turn_timeout',
   'plugin_unavailable',
@@ -92,7 +94,7 @@ export const HARNESS_ERROR_CODES = [
 export type HarnessErrorCode = (typeof HARNESS_ERROR_CODES)[number]
 
 /** 错误提示旁最多一个动作按钮。 */
-export type ErrorAction = 'retry' | 'regenerate' | 'edit' | 'openModelSettings' | 'openCompute' | 'openRun'
+export type ErrorAction = 'retry' | 'regenerate' | 'edit' | 'openModelSettings' | 'openHostSettings' | 'openCompute' | 'openRun'
 
 export interface ErrorCopy {
   readonly text: string
@@ -109,9 +111,11 @@ export const HARNESS_ERROR_COPY: Readonly<Record<HarnessErrorCode, ErrorCopy>> =
   draft_already_saved: { text: '草稿已存为运行记录', action: 'openRun' },
   model_unconfigured: { text: '还没选对话模型', action: 'openModelSettings' },
   model_error: { text: '模型这次没有回应', action: 'retry' },
+  host_disconnected: { text: '助手端没连上', action: 'openHostSettings' },
+  session_busy: { text: '这段对话还在回复', action: 'retry' },
   turn_stopped: { text: '已停止' },
   turn_timeout: { text: '响应超时', action: 'retry' },
-  plugin_unavailable: { text: '插件暂不可用' },
+  plugin_unavailable: { text: '助手端还没连上', action: 'openHostSettings' },
   approval_required: { text: '等你确认后再执行' },
   queue_full: { text: '队列已满，稍后再提交' },
   colab_unauthed: { text: '还没连接算力', action: 'openCompute' },
@@ -125,6 +129,7 @@ export const ERROR_ACTION_LABELS: Readonly<Record<ErrorAction, string>> = {
   regenerate: '重新生成',
   edit: '重新编辑',
   openModelSettings: '去设置',
+  openHostSettings: '去设置',
   openCompute: '去连接',
   openRun: '打开记录',
 }
@@ -368,10 +373,98 @@ export const AGENT_COPY = {
     },
     composer: {
       aria: '给助手的话',
-      placeholder: '说说想怎么改',
-      placeholderStep: '这一步想怎么改',
+      placeholder: '说说想怎么改，输入 / 用命令',
+      placeholderStep: '这一步想怎么改，输入 / 用命令',
+      placeholderOffline: '连上助手端后就能对话',
+      placeholderPreview: '回到当前对话后再发',
       send: '发送',
       stop: '停止',
+    },
+    session: {
+      open: '最近会话',
+      new: '新对话',
+      title: '最近会话',
+      back: '返回对话',
+      here: '这里',
+      all: '全部',
+      search: '搜标题或内容',
+      untitled: '新对话',
+      current: '当前',
+      empty: '还没有对话记录',
+      loadFailed: '会话列表没加载出来',
+      retry: '重试',
+      groups: { today: '今天', yesterday: '昨天', week: '近 7 天', older: '更早' },
+      workspace: { workflow: '工作流', image: '生图', video: '视频' },
+      count: (n: number) => `${n} 条`,
+      generating: '生成中',
+      removeAria: (t: string) => `删除「${t}」`,
+      removeAsk: '删除这段对话？删除后找不回来',
+      remove: '删除',
+      cancel: '取消',
+      removeFailed: '没删掉，再试一次',
+      removeBusy: '回复还没结束',
+      viewingPrefix: '正在看：',
+      viewing: (t: string, when: string) => `正在看：${t} · ${when}`,
+      backToCurrent: '回到当前对话',
+      openAndContinue: '打开并继续',
+      newReply: '当前对话有新回复',
+    },
+    pending: {
+      ask: '回复还没结束，先停下？',
+      wait: '继续等待',
+      confirm: { switch: '停止并切换', new: '停止并新建', clear: '停止并清空', delete: '停止并删除' },
+    },
+    clear: { ask: '清空这段对话？清空后找不回来', confirm: '清空', cancel: '取消' },
+    host: {
+      loading: '检测中',
+      offline: '未连接',
+      noModel: '未选模型',
+      desktop: '桌面端',
+      web: '网页端',
+      neutral: '助手端',
+      aria: {
+        ready: (p: string) => `助手端已连接，${p}`,
+        offline: '助手端未连接，去设置',
+        noModel: '还没选对话模型',
+        loading: '正在检测助手端连接',
+      },
+      guideTitle: '助手端还没连上',
+      guideBody: '打开桌面端，或启动网页端，连上后这里会自动刷新',
+      guideSettings: '去设置',
+      guideRetry: '重新检测',
+      waiting: '正在等待连接',
+      offlineBar: '助手端已断开',
+      offlineAction: '去设置',
+      openWeb: '打开网页端',
+    },
+    model: {
+      aria: (m: string) => `对话模型：${m}，点击切换`,
+      listAria: '选择对话模型',
+      search: '搜模型',
+      empty: '没有匹配的模型',
+      switched: (m: string) => `已换成 ${m}`,
+      more: '去设置添加模型',
+    },
+    slash: {
+      open: '命令',
+      aria: '命令',
+      count: (n: number) => `${n} 个命令`,
+      empty: '没有匹配的命令，回车直接发送',
+      foot: { move: '选择', complete: '补全', run: '执行', close: '关闭' },
+      groups: { recent: '最近用过', app: '快捷', host: '助手端命令', skill: '技能', plugin: '插件' },
+      disabled: {
+        busy: '正在回复',
+        idle: '没有在回复',
+        offline: '先连上助手端',
+        locked: '工作流运行中',
+        empty: '对话是空的',
+        preview: '先回到当前对话',
+      },
+    },
+    note: {
+      helpTitle: '命令和快捷键',
+      close: '关闭',
+      shortcutLine: 'Tab 补全 · Enter 执行或发送 · Esc 关闭',
     },
     status: {
       working: '处理中',
@@ -417,6 +510,14 @@ export const AGENT_COPY = {
     removeAria: (name: string) => `卸载${name}`,
     tryTiming: '算片长',
     builtins: '内置能力',
+    modeSuffix: '模式',
+    connected: '已连接',
+    connecting: '等待连接',
+    syncDesc: '插件、技能和模型在助手端安装管理，这里会自动同步',
+    openWeb: '打开网页端',
+    skills: '技能',
+    packages: '已加载插件包',
+    commands: '可用命令',
   },
 
   proposal: {
@@ -575,3 +676,79 @@ export const STEP_OUTPUT_COPY = {
   stitched: (count: number, seconds: number, id: string) => `已合成 ${count} 段，约 ${seconds} 秒，成片 ${id}。`,
   assets: '已登记素材，供后续步骤引用。',
 } as const
+
+export interface BuiltinCommandDef {
+  readonly name: string
+  readonly aliases?: readonly string[]
+  readonly argsHint?: string
+  readonly description: string
+}
+
+export const BUILTIN_COMMANDS: readonly BuiltinCommandDef[] = [
+  { name: 'new', description: '开一段新对话' },
+  { name: 'clear', description: '清空当前对话' },
+  { name: 'history', aliases: ['h'], description: '看最近的对话' },
+  { name: 'model', aliases: ['m'], argsHint: '模型名', description: '换对话模型' },
+  { name: 'plugins', description: '看插件和技能' },
+  { name: 'timing', description: '算一下现在的片长' },
+  { name: 'stop', description: '停下当前回复' },
+  { name: 'help', aliases: ['?'], description: '看所有命令' },
+]
+
+export const COMMAND_SOURCE_LABELS: Readonly<Record<string, string>> = {
+  app: '快捷',
+  host: '助手端',
+  command: '助手端',
+  skill: '技能',
+  plugin: '插件',
+  project: '项目',
+  user: '自定义',
+}
+
+export function commandSourceLabel(source: string): string {
+  if (Object.hasOwn(COMMAND_SOURCE_LABELS, source)) return COMMAND_SOURCE_LABELS[source]
+  const prefix = source.split(':', 1)[0]
+  if (Object.hasOwn(COMMAND_SOURCE_LABELS, prefix)) return COMMAND_SOURCE_LABELS[prefix]
+  return COMMAND_SOURCE_LABELS.host
+}
+
+function sameCalendarDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+}
+
+export function relativeTime(iso: string, nowMs = Date.now()): string {
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return ''
+  const diff = Math.max(0, nowMs - ts)
+  if (diff < 60_000) return '刚刚'
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
+  const date = new Date(ts)
+  const nowDate = new Date(nowMs)
+  if (sameCalendarDay(date, nowDate)) return `${Math.floor(diff / 3_600_000)} 小时前`
+  const yesterday = new Date(nowDate)
+  yesterday.setDate(nowDate.getDate() - 1)
+  if (sameCalendarDay(date, yesterday)) {
+    const hh = String(date.getHours()).padStart(2, '0')
+    const mm = String(date.getMinutes()).padStart(2, '0')
+    return `昨天 ${hh}:${mm}`
+  }
+  if (date.getFullYear() === nowDate.getFullYear()) {
+    return `${date.getMonth() + 1}月${date.getDate()}日`
+  }
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
+}
+
+export type SessionGroupKey = 'today' | 'yesterday' | 'week' | 'older'
+
+export function sessionGroup(iso: string, nowMs = Date.now()): SessionGroupKey {
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return 'older'
+  const date = new Date(ts)
+  const nowDate = new Date(nowMs)
+  if (sameCalendarDay(date, nowDate)) return 'today'
+  const yesterday = new Date(nowDate)
+  yesterday.setDate(nowDate.getDate() - 1)
+  if (sameCalendarDay(date, yesterday)) return 'yesterday'
+  if (nowMs - ts < 7 * 86_400_000) return 'week'
+  return 'older'
+}
