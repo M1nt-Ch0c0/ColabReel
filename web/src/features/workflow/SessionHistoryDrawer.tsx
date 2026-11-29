@@ -157,9 +157,9 @@ export function SessionHistoryDrawer({
           className="agent-sessions"
           role="region"
           aria-label={C.agent.session.title}
-          initial={reduce ? false : { opacity: 0, x: -12 }}
-          animate={{ opacity: 1, x: 0 }}
-          exit={reduce ? { opacity: 0 } : { opacity: 0, x: -8, transition: quick }}
+          initial={reduce ? false : { x: -12 }}
+          animate={{ x: 0 }}
+          exit={reduce ? undefined : { x: -8, transition: quick }}
           transition={reduce ? instant : spring}
           onKeyDown={handleKeyDown}
         >
