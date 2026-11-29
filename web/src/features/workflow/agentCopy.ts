@@ -115,7 +115,7 @@ export const HARNESS_ERROR_COPY: Readonly<Record<HarnessErrorCode, ErrorCopy>> =
   session_busy: { text: '这段对话还在回复', action: 'retry' },
   turn_stopped: { text: '已停止' },
   turn_timeout: { text: '响应超时', action: 'retry' },
-  plugin_unavailable: { text: '插件暂不可用' },
+  plugin_unavailable: { text: '助手端还没连上', action: 'openHostSettings' },
   approval_required: { text: '等你确认后再执行' },
   queue_full: { text: '队列已满，稍后再提交' },
   colab_unauthed: { text: '还没连接算力', action: 'openCompute' },

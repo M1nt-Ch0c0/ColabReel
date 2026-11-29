@@ -898,7 +898,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
   if (section === 'dsh') {
     if (method === 'GET' && !id) return ok(mockDshStatus)
     if (method === 'POST' && id === 'model') {
-      if (!mockDshStatus.connected) return agentError(409, 'host_disconnected')
+      if (!mockDshStatus.connected) return agentError(409, 'plugin_unavailable', { reason: 'host_disconnected' })
       const b = body<{ provider: string; model: string }>(raw)
       if (!b.provider || !b.model) return agentError(400, 'invalid_argument')
       mockDshStatus.default_model = { provider: b.provider, model: b.model }
@@ -993,7 +993,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     const start = performance.now()
     const turn = body<AgentTurnBody>(raw)
     if (!turn.message?.trim() || !Array.isArray(turn.workflow?.steps)) return agentError(400, 'invalid_argument')
-    if (!mockDshStatus.connected) return agentError(409, 'host_disconnected')
+    if (!mockDshStatus.connected) return agentError(409, 'plugin_unavailable', { reason: 'host_disconnected' })
     if (!mockDshStatus.routable && !S.llm.active) return agentError(400, 'model_unconfigured')
     const scopeKey = turn.run_id || turn.composer_scope || (turn.draft_id && 'wr_' + turn.draft_id) || ''
     const key = turn.conversation_key || scopeKey

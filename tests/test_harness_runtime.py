@@ -276,6 +276,14 @@ class HarnessRuntimeTests(unittest.TestCase):
                 self.assertEqual(rot_closed.exception.rcvd.code, 4001)
                 self.assertFalse(daemon.connected)
 
+                # 6. Disabled bridge rejects incoming connections before accept.
+                daemon.enabled = False
+                with self.assertRaises((websockets.exceptions.InvalidStatus, websockets.exceptions.ConnectionClosed)):
+                    disabled_ws = await websockets.connect(ws_url)
+                    await disabled_ws.send(json.dumps({"type": "hello", "token": daemon.bridge_token}))
+                    await disabled_ws.recv()
+                self.assertFalse(daemon.connected)
+
             with serving(app) as base_url:
                 ws_url = "ws://" + base_url.removeprefix("http://") + "/api/workflows/agent/dsh/bridge"
                 asyncio.run(exercise(ws_url))

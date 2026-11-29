@@ -9,12 +9,18 @@ from pydantic import BaseModel
 HarnessErrorCode = Literal[
     "invalid_argument", "not_found", "revision_conflict", "shot_conflict", "busy",
     "running_locked", "draft_already_saved", "model_unconfigured", "model_error",
+    "turn_stopped", "turn_timeout", "plugin_unavailable", "approval_required",
+    "queue_full", "colab_unauthed", "media_invalid", "tool_limit_reached", "internal_error",
+]
+AgentErrorCode = Literal[
+    "invalid_argument", "not_found", "revision_conflict", "shot_conflict", "busy",
+    "running_locked", "draft_already_saved", "model_unconfigured", "model_error",
     "host_disconnected", "session_busy",
     "turn_stopped", "turn_timeout", "plugin_unavailable", "approval_required",
     "queue_full", "colab_unauthed", "media_invalid", "tool_limit_reached", "internal_error",
 ]
 
-ERROR_DEFAULTS: dict[HarnessErrorCode, tuple[int, str]] = {
+ERROR_DEFAULTS: dict[AgentErrorCode, tuple[int, str]] = {
     "invalid_argument": (400, "参数有误"),
     "not_found": (404, "内容已不存在"),
     "revision_conflict": (409, "原内容已变"),
@@ -38,6 +44,7 @@ ERROR_DEFAULTS: dict[HarnessErrorCode, tuple[int, str]] = {
 }
 
 HARNESS_ERROR_CODES = get_args(HarnessErrorCode)
+AGENT_ERROR_CODES = get_args(AgentErrorCode)
 
 
 class HarnessErrorBody(BaseModel):
@@ -46,8 +53,14 @@ class HarnessErrorBody(BaseModel):
     details: dict[str, object]
 
 
+class AgentErrorBody(BaseModel):
+    error: str
+    code: AgentErrorCode
+    details: dict[str, object]
+
+
 class HarnessError(Exception):
-    def __init__(self, code: HarnessErrorCode, status: int | None = None,
+    def __init__(self, code: AgentErrorCode, status: int | None = None,
                  message: str | None = None, details: dict | None = None):
         default_status, default_message = ERROR_DEFAULTS[code]
         self.code = code
@@ -61,6 +74,10 @@ class HarnessError(Exception):
 
     def event(self) -> dict:
         return {"type": "error", "code": self.code, "message": self.message}
+
+
+def host_disconnected_error() -> HarnessError:
+    return HarnessError("plugin_unavailable", message="助手端还没连上", details={"reason": "host_disconnected"})
 
 
 def is_agent_path(path: str) -> bool:

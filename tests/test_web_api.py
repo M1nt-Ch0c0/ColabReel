@@ -223,11 +223,11 @@ class WebTests(unittest.TestCase):
         cases = [
             (prefix + "/turn", {**turn, "message": " "}, 400, "invalid_argument", {}),
             (prefix + "/turn", {**turn, "run_id": "wr_none"}, 404, "not_found", {}),
-            (prefix + "/turn", turn, 409, "host_disconnected", {}),
+            (prefix + "/turn", turn, 409, "plugin_unavailable", {"reason": "host_disconnected"}),
             (prefix + "/turn", {**turn, "draft_id": draft_id}, 409, "draft_already_saved", {"run_id": run["id"]}),
             (prefix + "/turn", {**turn, "run_id": run["id"], "topic": "Stale"}, 409,
              "revision_conflict", {"current_revision": editor_revision(run)}),
-            (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "host_disconnected", {}),
+            (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "plugin_unavailable", {"reason": "host_disconnected"}),
             (prefix + "/plugins/unknown", {"action": "install"}, 400, "invalid_argument", {}),
             (prefix + "/plugins/colabreel-dsh-plugin", {"action": "enable"}, 409, "plugin_unavailable", {}),
         ]
@@ -376,6 +376,12 @@ class WebTests(unittest.TestCase):
             }).json()
             self.assertTrue(created_sess["key"].startswith("as_"))
             self.assertTrue(created_sess["active"])
+            extra_turn = self.req("POST", prefix + "/turn", json={
+                "message": "secondary session check", "workflow": run["workflow"], "run_id": run["id"],
+                "topic": run["topic"], "conversation_key": created_sess["key"],
+            })
+            extra_events = [json.loads(line) for line in extra_turn.iter_lines()]
+            self.assertEqual(extra_events[-1]["type"], "done", extra_events)
             reactivated = self.req("POST", prefix + "/sessions/" + run["id"] + "/activate", json={}).json()
             self.assertTrue(reactivated["active"])
             deleted = self.req("DELETE", prefix + "/conversations/" + run["id"]).json()

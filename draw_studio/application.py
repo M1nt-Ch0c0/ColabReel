@@ -22,7 +22,7 @@ from .legacy_ui import LOGIN_HTML, PAGE_HTML
 from .logs import redact_secrets
 from .proxy import ProxyNotFound
 from .runtime import Runtime, open_runtime
-from .workflows.harness_errors import HarnessError, HarnessErrorBody, is_agent_path
+from .workflows.harness_errors import AgentErrorBody, HarnessError, HarnessErrorBody, is_agent_path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -183,15 +183,24 @@ def create_app(*, root: Path | None = None, dist: Path | None = None, services: 
             "type": "object", "required": ["error"], "properties": {"error": {"type": "string"}},
         }
         components["schemas"]["HarnessError"] = HarnessErrorBody.model_json_schema()
+        components["schemas"]["AgentError"] = AgentErrorBody.model_json_schema()
         error = {"description": "中文错误说明", "content": {
             "application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}},
         }}
         agent_error = {"description": "助手错误码", "content": {
             "application/json": {"schema": {"$ref": "#/components/schemas/HarnessError"}},
         }}
+        extended_agent_error = {"description": "助手错误码", "content": {
+            "application/json": {"schema": {"$ref": "#/components/schemas/AgentError"}},
+        }}
         for path, methods in schema["paths"].items():
-            path_error = agent_error if is_agent_path(path) else error
             for method, op in methods.items():
+                is_extended = (
+                    path.startswith("/api/workflows/agent/sessions")
+                    or (path == "/api/workflows/agent/conversations/{key}" and method == "delete")
+                    or path == "/api/workflows/agent/dsh/token/rotate"
+                )
+                path_error = extended_agent_error if is_extended else (agent_error if is_agent_path(path) else error)
                 responses = op["responses"]
                 if "422" in responses:
                     del responses["422"]

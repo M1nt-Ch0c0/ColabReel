@@ -14,7 +14,7 @@ from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, rece
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE
-from ..workflows.harness_errors import HarnessError
+from ..workflows.harness_errors import HarnessError, host_disconnected_error
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import MaskInput, MaskRecord, OPERATION_ID, Operation, OperationList, RetryItems, SCOPE_KEY
 from ..workflows.shot_service import (
@@ -458,7 +458,7 @@ def agent_turn(body: AgentTurn, s: State):
 
     dsh = getattr(s, "dsh", None)
     if dsh is None or not dsh.connected:
-        raise HarnessError("host_disconnected")
+        raise host_disconnected_error()
     has_model = bool(dsh.has_routable_model())
     if not has_model:
         try:

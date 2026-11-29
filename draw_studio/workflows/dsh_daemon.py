@@ -24,7 +24,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from ..errors import LlmError
 from .agent_bridge import ToolBridge, tool_event
 from .agent_tools import TOOL_LABELS, TOOLS
-from .harness_errors import HarnessError
+from .harness_errors import HarnessError, host_disconnected_error
 
 log = logging.getLogger(__name__)
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -221,7 +221,7 @@ class DshBridge:
                 self._stream_queues.pop(rid, None)
         for _rid, fut in rpc_items:
             if not fut.done():
-                fut.set_exception(HarnessError("host_disconnected"))
+                fut.set_exception(host_disconnected_error())
         for _rid, q in q_items:
             q.put({"_bridge_disconnected": True})
 
@@ -255,6 +255,9 @@ class DshBridge:
 
     async def handle_websocket(self, websocket: WebSocket) -> None:
         """Accept and serve an authenticated host DSH WebSocket bridge connection."""
+        if not self.enabled:
+            await websocket.close(code=1008, reason="bridge disabled")
+            return
         await websocket.accept()
         send_lock = asyncio.Lock()
         registered = False
@@ -391,19 +394,19 @@ class DshBridge:
         stream_queue: queue.Queue | None = None,
     ) -> dict:
         if not self.enabled:
-            raise HarnessError("host_disconnected")
+            raise host_disconnected_error()
         with self._lock:
             ws = self._ws
             send_lock = self._ws_lock
             loop = self._loop
         if ws is None or send_lock is None or loop is None or loop.is_closed():
-            raise HarnessError("host_disconnected")
+            raise host_disconnected_error()
 
         req_id = uuid.uuid4().hex
         fut: concurrent.futures.Future = concurrent.futures.Future()
         with self._lock:
             if self._ws is not ws:
-                raise HarnessError("host_disconnected")
+                raise host_disconnected_error()
             self._pending_rpcs[req_id] = (ws, fut)
             if stream_queue is not None:
                 self._stream_queues[req_id] = (ws, stream_queue)
@@ -419,7 +422,7 @@ class DshBridge:
             raise HarnessError("turn_timeout") from exc
         except Exception as exc:
             if not self.connected:
-                raise HarnessError("host_disconnected") from exc
+                raise host_disconnected_error() from exc
             raise HarnessError("model_error") from exc
         finally:
             with self._lock:
@@ -433,7 +436,7 @@ class DshBridge:
     def ensure_started(self, timeout: float = 20.0) -> ToolBridge:
         del timeout
         if not self.enabled or not self.connected:
-            raise HarnessError("host_disconnected")
+            raise host_disconnected_error()
         return self._bridge
 
     def has_routable_model(self) -> bool:
@@ -492,7 +495,7 @@ class DshBridge:
 
     def select_model(self, provider: str, model: str, reasoning_effort: str | None = None) -> dict:
         if not self.connected:
-            raise HarnessError("host_disconnected")
+            raise host_disconnected_error()
         payload = {"provider": provider, "model": model}
         if reasoning_effort:
             payload["reasoningEffort"] = reasoning_effort
@@ -611,13 +614,13 @@ class DshBridge:
             send_lock = self._ws_lock
             loop = self._loop
         if ws is None or send_lock is None or loop is None or loop.is_closed():
-            raise HarnessError("host_disconnected")
+            raise host_disconnected_error()
 
         req_id = uuid.uuid4().hex
         fut: concurrent.futures.Future = concurrent.futures.Future()
         with self._lock:
             if self._ws is not ws:
-                raise HarnessError("host_disconnected")
+                raise host_disconnected_error()
             self._pending_rpcs[req_id] = (ws, fut)
             self._stream_queues[req_id] = (ws, ev_queue)
 
@@ -663,7 +666,9 @@ class DshBridge:
                                         raise HarnessError("model_unconfigured")
                                     if code == "invalid_argument":
                                         raise HarnessError("invalid_argument")
-                                    if code in {"turn_stopped", "turn_timeout", "host_disconnected"}:
+                                    if code == "host_disconnected":
+                                        raise host_disconnected_error()
+                                    if code in {"turn_stopped", "turn_timeout"}:
                                         raise HarnessError(code)  # type: ignore[arg-type]
                                     raise HarnessError("model_error")
                                 return answer
@@ -674,7 +679,7 @@ class DshBridge:
                     if ev.get("_bridge_disconnected"):
                         if cancel.is_set():
                             raise HarnessError("turn_stopped")
-                        raise HarnessError("host_disconnected")
+                        raise host_disconnected_error()
                     if ev.get("_bridge_timeout"):
                         raise HarnessError("turn_timeout")
 
@@ -701,7 +706,9 @@ class DshBridge:
                         return answer
                     elif kind == "error":
                         code = str(ev.get("code") or "model_error")
-                        if code not in {"turn_stopped", "turn_timeout", "model_unconfigured", "busy", "host_disconnected"}:
+                        if code == "host_disconnected":
+                            raise host_disconnected_error()
+                        if code not in {"turn_stopped", "turn_timeout", "model_unconfigured", "busy"}:
                             code = "model_error"
                         raise HarnessError(code)  # type: ignore[arg-type]
         except HarnessError:
@@ -712,7 +719,7 @@ class DshBridge:
             if deadline_hit.is_set():
                 raise HarnessError("turn_timeout") from exc
             if not self.connected:
-                raise HarnessError("host_disconnected") from exc
+                raise host_disconnected_error() from exc
             raise HarnessError("model_error") from exc
         finally:
             deadline_timer.cancel()

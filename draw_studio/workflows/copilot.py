@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import agent_plugins
 from .dsh_daemon import SYSTEM
-from .harness_errors import HarnessError
+from .harness_errors import HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
 
 DRAFT_KEY = re.compile(r"wr_[a-f0-9]{32}")
@@ -134,7 +134,7 @@ def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple
     """Prefer connected host DSH active model; fall back to legacy Studio provider if configured."""
     dsh = getattr(runtime, "dsh", None)
     if dsh is None or not dsh.connected:
-        raise HarnessError("host_disconnected")
+        raise host_disconnected_error()
     st = dsh.status(wait=False)
     dm = st.get("default_model") or {}
     if st.get("routable") and dm.get("provider") and dm.get("model"):
@@ -184,12 +184,11 @@ async def turn_events(
             metrics = TurnTelemetry(runtime, exchange_id, editor.scope, display_model, secrets=secrets_tuple)
             emit({"type": "started", "model": display_model})
 
-            if conversation_key:
-                saved = runtime.workflows.get_run(conversation_key)
-                if not saved and editor.run_id:
+            if editor.run_id:
+                if not runtime.workflows.get_run(editor.run_id):
                     raise HarnessError("not_found")
-                if saved and not editor.run_id and editor.workspace == "workflow":
-                    raise HarnessError("draft_already_saved", details={"run_id": conversation_key})
+            elif conversation_key and editor.workspace == "workflow" and runtime.workflows.get_run(conversation_key):
+                raise HarnessError("draft_already_saved", details={"run_id": conversation_key})
 
             runtime.harness_sessions.register_turn(session_key, turn_id, cancel)
             registered = True

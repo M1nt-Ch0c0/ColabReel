@@ -390,7 +390,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；未连接宿主助手时返回 409 `host_disconnected`。 |
+| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
 | GET | `/agent/conversations/{key}` | 读取对话、提案状态及关联操作。 |
 | DELETE | `/agent/conversations/{key}` | 清空/删除对话（回复进行中返回 409 `session_busy`）；删除活动会话时返回新建的 `next_active`。 |
@@ -399,7 +399,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/agent/sessions/{key}/activate` | 切换并激活同一上下文内的已有会话（生成中返回 409 `session_busy`）。 |
 | WS | `/agent/dsh/bridge` | 宿主机 `colabreel-dsh-plugin` 反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001）。 |
 | GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、可用模型、插件、技能与命令清单）。 |
-| POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `host_disconnected`。 |
+| POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `plugin_unavailable`。 |
 | POST | `/agent/dsh/token/rotate` | 轮换配对码、原子落盘并断开现有连接（4001），返回最新 `DshStatus`。 |
 | GET | `/agent/plugins` | 读取 `colabreel` 模式、内置能力（含技能与提示词规则）及已连接宿主的插件/技能摘要。 |
 | GET | `/runs/{run_id}/shots` | 按可选的 `step_id` 读取分镜、字段版本及关联作品。 |
