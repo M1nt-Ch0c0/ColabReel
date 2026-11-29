@@ -89,3 +89,138 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error):
             rt.colab.release_all(SESSION_NAME)
             cloud.unassign.assert_called_once_with("fixture-endpoint")
             assert rt.colab._store.get(SESSION_NAME) is None
+
+
+def _make_session(url: str = "https://8080-gpu.prod.r.colab.dev") -> client.SessionState:
+    return client.SessionState(
+        name="colab-studio",
+        token="fixture",
+        url=url,
+        endpoint="gpu-ep",
+        token_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        variant="GPU",
+        accelerator="G4",
+        machine_shape="HIGH_RAM",
+    )
+
+
+def test_execute_code_retries_socks_ruleset_error_and_stops_failed_runtime(tmp_path):
+    logs: list[str] = []
+    backend = client.ColabBackend(tmp_path, logs.append)
+    sess = _make_session()
+    err_0x02 = requests.exceptions.ConnectionError(
+        "SOCKSHTTPSConnectionPool(host='8080-gpu.prod.r.colab.dev', port=443): "
+        "Failed to establish a new connection: 0x02: Connection not allowed by ruleset"
+    )
+    runtimes = []
+
+    def make_runtime(*args, **kwargs):
+        rt = Mock()
+        idx = len(runtimes)
+        runtimes.append(rt)
+        if idx < 2:
+            rt.execute_code.side_effect = err_0x02
+        else:
+            rt.execute_code.side_effect = [
+                [],
+                [{"output_type": "stream", "text": "done\n"}],
+            ]
+        return rt
+
+    with patch.object(client, "ColabRuntime", side_effect=make_runtime), \
+         patch.object(backend, "_ensure_kernel_idle"), \
+         patch.object(backend, "_sleep_with_cancel"):
+        outputs = backend.execute_code(sess, "print('ok')")
+
+    assert outputs == [{"output_type": "stream", "text": "done\n"}]
+    assert len(runtimes) == 3
+    runtimes[0].stop.assert_called_once_with(shutdown_kernel=False)
+    runtimes[1].stop.assert_called_once_with(shutdown_kernel=False)
+    runtimes[2].stop.assert_called_once_with(shutdown_kernel=False)
+    assert any("重试" in ln for ln in logs)
+
+
+def test_execute_code_raises_clear_message_when_socks_ruleset_persists(tmp_path):
+    logs: list[str] = []
+    backend = client.ColabBackend(tmp_path, logs.append)
+    sess = _make_session()
+    err_0x02 = requests.exceptions.ConnectionError(
+        "SOCKSHTTPSConnection(host='8080-gpu.prod.r.colab.dev', port=443): "
+        "Failed to establish a new connection: 0x02: Connection not allowed by ruleset"
+    )
+
+    with patch.object(client, "ColabRuntime") as rt_cls, \
+         patch.object(backend, "_ensure_kernel_idle"), \
+         patch.object(backend, "_sleep_with_cancel"):
+        rt_cls.return_value.execute_code.side_effect = err_0x02
+        with pytest.raises(RuntimeError) as exc_info:
+            backend.execute_code(sess, "print('ok')")
+
+    msg = str(exc_info.value)
+    assert "0x02" in msg and "代理并发连接数" in msg
+    assert rt_cls.call_count == 4
+
+
+def test_upload_file_retries_transient_connection_error(tmp_path):
+    logs: list[str] = []
+    backend = client.ColabBackend(tmp_path, logs.append)
+    sess = _make_session()
+    local_file = tmp_path / "payload.txt"
+    local_file.write_text("hello", encoding="utf-8")
+
+    attempts = {"n": 0}
+
+    def fake_upload(_local, _remote):
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise requests.exceptions.ConnectionError("0x02: Connection not allowed by ruleset")
+
+    with patch.object(client, "ContentsClient") as cc_cls, \
+         patch.object(backend, "_sleep_with_cancel"):
+        cc_cls.return_value.upload.side_effect = fake_upload
+        backend.upload_file(sess, local_file, "content/payload.txt")
+
+    assert attempts["n"] == 2
+    assert any("上传文件 payload.txt" in ln for ln in logs)
+
+
+def test_client_sessions_are_closed_after_status_and_ensure_session(tmp_path):
+    logs: list[str] = []
+    backend = client.ColabBackend(tmp_path, logs.append)
+    backend.token_path.write_text("{}", encoding="utf-8")
+
+    status_session = Mock()
+    status_client = Mock(spec=client.Client)
+    status_client.session = status_session
+    status_client.colab_domain = "https://colab.research.google.com"
+    status_client._strip_xssi_prefix.return_value = "{}"
+    status_client.get_consumption_user_info.return_value = SimpleNamespace(
+        paid_compute_units_balance=10.0,
+        consumption_rate_hourly=1.0,
+        assignments_count=0,
+    )
+    status_client.list_assignments.return_value = []
+
+    with patch.object(backend, "_client", return_value=status_client):
+        rep = backend._fetch_status_sync()
+    assert rep["ok"] is True
+    status_session.close.assert_called_once()
+
+    ensure_session = Mock()
+    ensure_client = Mock(spec=client.Client)
+    ensure_client.session = ensure_session
+    ensure_client.list_assignments.return_value = []
+    ensure_client._get_assignment.return_value = SimpleNamespace(token="xsrf")
+    ensure_client._post_assignment.return_value = SimpleNamespace(
+        endpoint="ep-1",
+        runtime_proxy_info=SimpleNamespace(
+            token="tok",
+            url="https://example.invalid",
+            expires_at=lambda: datetime.now(timezone.utc) + timedelta(hours=1),
+        ),
+    )
+
+    with patch.object(backend, "_client", return_value=ensure_client):
+        sess = backend.ensure_session(gpu="G4", high_mem=True)
+    assert sess.endpoint == "ep-1"
+    ensure_session.close.assert_called_once()
