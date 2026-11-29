@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import tempfile
 import threading
 import time
@@ -77,18 +78,54 @@ def install_websocket_socks_support() -> None:
             if pport <= 0:
                 raise ws_exc.WebSocketProxyException("Cannot use port 0 when proxy_host specified")
 
-            sk = socks.socksocket()
             try:
-                timeout = proxy.proxy_timeout if proxy.proxy_timeout is not None else options.timeout
-                sk.settimeout(timeout)
-                for opts in ws_http.DEFAULT_SOCKET_OPTION:
-                    sk.setsockopt(*opts)
-                for opts in getattr(options, "sockopt", ()) or ():
-                    sk.setsockopt(*opts)
-                ptype = socks.SOCKS5 if scheme.startswith("socks5") else socks.SOCKS4
-                rdns = scheme in {"socks5h", "socks4a"}
-                sk.set_proxy(ptype, phost, pport, rdns=rdns, username=username, password=password)
-                sk.connect((hostname, port))
+                addrinfos = socket.getaddrinfo(phost.strip("[]"), pport, 0, socket.SOCK_STREAM, socket.SOL_TCP)
+            except socket.gaierror as exc:
+                raise ws_exc.WebSocketAddressException(exc) from exc
+            if not addrinfos:
+                raise ws_exc.WebSocketException(f"Host not found.: {phost}:{pport}")
+
+            ptype = socks.SOCKS5 if scheme.startswith("socks5") else socks.SOCKS4
+            rdns = scheme in {"socks5h", "socks4a"}
+            timeout = proxy.proxy_timeout if proxy.proxy_timeout is not None else options.timeout
+            last_err: BaseException | None = None
+            sk = None
+            for family, socktype, proto, _, sockaddr in addrinfos:
+                candidate = socks.socksocket(family, socktype, proto)
+                try:
+                    candidate.settimeout(timeout)
+                    for opts in ws_http.DEFAULT_SOCKET_OPTION:
+                        candidate.setsockopt(*opts)
+                    for opts in getattr(options, "sockopt", ()) or ():
+                        candidate.setsockopt(*opts)
+                    candidate.set_proxy(ptype, sockaddr[0], pport, rdns=rdns, username=username, password=password)
+                    candidate.connect((hostname, port))
+                    sk = candidate
+                    break
+                except socks.GeneralProxyError:
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                    raise
+                except (socks.ProxyConnectionError, OSError) as exc:
+                    last_err = exc
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                except Exception:
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                    raise
+
+            if sk is None:
+                assert last_err is not None
+                raise last_err
+
+            try:
                 if is_secure:
                     if ws_http.HAVE_SSL:
                         sk = ws_http._ssl_socket(sk, options.sslopt, hostname)

@@ -964,6 +964,7 @@ class WebTests(unittest.TestCase):
             self.assertTrue((root/"proxy_custom.txt").exists())
 
     def test_websocket_socks_support(self):
+        import socket
         import socks
         import websocket._core
         import websocket._http
@@ -974,13 +975,19 @@ class WebTests(unittest.TestCase):
         options = SimpleNamespace(timeout=12, sockopt=[], sslopt={})
         proxy = websocket._http.proxy_info()
 
+        created = []
+
         class FakeSocksSocket:
-            def __init__(self):
+            def __init__(self, family=socket.AF_INET, socktype=socket.SOCK_STREAM, proto=0):
+                self.family = family
+                self.socktype = socktype
+                self.proto = proto
                 self.timeout = None
                 self.sockopts = []
                 self.proxy_args = None
                 self.connected = None
                 self.closed = False
+                created.append(self)
 
             def settimeout(self, t):
                 self.timeout = t
@@ -992,12 +999,16 @@ class WebTests(unittest.TestCase):
                 self.proxy_args = (ptype, host, port, rdns, username, password)
 
             def connect(self, addr):
+                if self.proxy_args[1] == "2001:db8::1":
+                    raise socks.ProxyConnectionError("v6 unreachable")
                 self.connected = addr
 
             def close(self):
                 self.closed = True
 
+        addr_v4 = [(socket.AF_INET, socket.SOCK_STREAM, socket.SOL_TCP, "", ("198.51.100.10", 12324))]
         with patch.dict(os.environ, {"https_proxy": "socks5h://u%401:p%402@proxy.example:12324", "no_proxy": "localhost,127.0.0.1"}, clear=True), \
+             patch("draw_studio.proxy.socket.getaddrinfo", return_value=addr_v4) as gai, \
              patch.object(socks, "socksocket", FakeSocksSocket), \
              patch.object(websocket._http, "_ssl_socket", side_effect=lambda sk, sslopt, host: ("TLS", sk, host)) as wrap_ssl:
             sock, target = websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
@@ -1005,9 +1016,40 @@ class WebTests(unittest.TestCase):
             self.assertEqual(sock[0], "TLS")
             self.assertEqual(sock[2], "gpu.colab.dev")
             fake = sock[1]
-            self.assertEqual(fake.proxy_args, (socks.SOCKS5, "proxy.example", 12324, True, "u@1", "p@2"))
+            self.assertEqual(fake.family, socket.AF_INET)
+            self.assertEqual(fake.proxy_args, (socks.SOCKS5, "198.51.100.10", 12324, True, "u@1", "p@2"))
             self.assertEqual(fake.connected, ("gpu.colab.dev", 443))
+            gai.assert_called_once_with("proxy.example", 12324, 0, socket.SOCK_STREAM, socket.SOL_TCP)
             wrap_ssl.assert_called_once()
+
+        created.clear()
+        addr_v6 = [(socket.AF_INET6, socket.SOCK_STREAM, socket.SOL_TCP, "", ("::1", 1080, 0, 0))]
+        with patch.dict(os.environ, {"https_proxy": "socks5://[::1]:1080"}, clear=True), \
+             patch("draw_studio.proxy.socket.getaddrinfo", return_value=addr_v6) as gai_v6, \
+             patch.object(socks, "socksocket", FakeSocksSocket), \
+             patch.object(websocket._http, "_ssl_socket", side_effect=lambda sk, sslopt, host: ("TLS", sk, host)):
+            sock, _ = websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
+            fake_v6 = sock[1]
+            self.assertEqual(fake_v6.family, socket.AF_INET6)
+            self.assertEqual(fake_v6.proxy_args, (socks.SOCKS5, "::1", 1080, False, None, None))
+            gai_v6.assert_called_once_with("::1", 1080, 0, socket.SOCK_STREAM, socket.SOL_TCP)
+
+        created.clear()
+        addr_dual = [
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.SOL_TCP, "", ("2001:db8::1", 1080, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.SOL_TCP, "", ("198.51.100.20", 1080)),
+        ]
+        with patch.dict(os.environ, {"https_proxy": "socks5h://dual.example:1080"}, clear=True), \
+             patch("draw_studio.proxy.socket.getaddrinfo", return_value=addr_dual), \
+             patch.object(socks, "socksocket", FakeSocksSocket), \
+             patch.object(websocket._http, "_ssl_socket", side_effect=lambda sk, sslopt, host: ("TLS", sk, host)):
+            sock, _ = websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
+            self.assertEqual(len(created), 2)
+            self.assertEqual(created[0].family, socket.AF_INET6)
+            self.assertTrue(created[0].closed)
+            self.assertEqual(sock[1], created[1])
+            self.assertEqual(created[1].family, socket.AF_INET)
+            self.assertEqual(created[1].proxy_args[1], "198.51.100.20")
 
         with patch.dict(os.environ, {"https_proxy": "http://http-proxy.example:8080", "no_proxy": "localhost"}, clear=True), \
              patch.object(socks, "socksocket", side_effect=AssertionError("should not use socksocket")), \
