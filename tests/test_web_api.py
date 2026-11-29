@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import requests
 from PIL import Image
@@ -84,7 +84,7 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(tool["op"], args["op"])
             return tool, events[-1]
 
-        with stateful_model(self.root, runtime=self.s) as (base, provider):
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (base, provider):
             self.s.studio.llm.save(kind="openai", name="Fixture", base_url_value=base, api_key="model-fixture-key", models=["test"])
             event, edited = turn("studio_generation", {"op": "edit_composer", "spec": {"width": 1010}})
             composer_patch = edited["composer_patch"]
@@ -166,7 +166,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(session["process_id"], value["pid"])
             return value
 
-        with stateful_model(self.root, runtime=self.s) as (gateway, backend):
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (gateway, backend):
             self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test", "test-v2"])
             first_events = turn("first message")
             first = result(first_events, "new")
@@ -176,7 +176,7 @@ class WebTests(unittest.TestCase):
             self.assertTrue(submitted_tools)
             self.assertEqual(set(submitted_tools[0]), {"test_counter", "skill", "studio_shot_timing", "working_directory", *TOOLS.keys()})
             self.assertEqual((first["count"], first["topic"]), (1, "模板草稿"))
-            self.assertEqual(self.s.dsh._bridge.interrupt(run_id), "idle")
+            self.assertTrue(self.s.dsh.stop_turn(run_id))
             run = self.s.workflows.create_run({"request_id": key, "workflow": wf, "topic": "已保存的第二稿"})
             second = result(turn("second message", "two", run), "reused")
             self.assertEqual(second, {"pid": first["pid"], "count": 2, "selected": "two", "topic": run["topic"]})
@@ -223,11 +223,11 @@ class WebTests(unittest.TestCase):
         cases = [
             (prefix + "/turn", {**turn, "message": " "}, 400, "invalid_argument", {}),
             (prefix + "/turn", {**turn, "run_id": "wr_none"}, 404, "not_found", {}),
-            (prefix + "/turn", turn, 400, "model_unconfigured", {}),
+            (prefix + "/turn", turn, 409, "host_disconnected", {}),
             (prefix + "/turn", {**turn, "draft_id": draft_id}, 409, "draft_already_saved", {"run_id": run["id"]}),
             (prefix + "/turn", {**turn, "run_id": run["id"], "topic": "Stale"}, 409,
              "revision_conflict", {"current_revision": editor_revision(run)}),
-            (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "plugin_unavailable", {}),
+            (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "host_disconnected", {}),
             (prefix + "/plugins/unknown", {"action": "install"}, 400, "invalid_argument", {}),
             (prefix + "/plugins/colabreel-dsh-plugin", {"action": "enable"}, 409, "plugin_unavailable", {}),
         ]
@@ -262,7 +262,8 @@ class WebTests(unittest.TestCase):
         async def fake_events(editor, *_args, **_kwargs):
             yield {"type": "done", "workflow": editor.editor["workflow"]}
 
-        with patch("draw_studio.api.workflows.turn_events", fake_events):
+        with patch("draw_studio.api.workflows.turn_events", fake_events), \
+             patch.object(type(self.s.dsh), "connected", new_callable=PropertyMock, return_value=True):
             record = self.req("POST", prefix + "/turn", json={**turn, "workflow": {
                 "name": "Empty", "steps": [], "default_topic": "Night", "variables": {"look": "film"},
             }}).json()["workflow"]
@@ -285,7 +286,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(events[-1]["type"], "done", events)
             return events
 
-        with stateful_model(self.root, runtime=self.s) as (gateway, backend), patch.dict(os.environ, {
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (gateway, backend), patch.dict(os.environ, {
             "HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1",
             "HTTPS_PROXY": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": "",
         }):
@@ -295,10 +296,13 @@ class WebTests(unittest.TestCase):
             self.assertEqual(json.loads(first[-1]["message"])["count"], 1)
 
             dsh_status = self.req("GET", prefix + "/dsh").json()
-            self.assertTrue(dsh_status["running"] and dsh_status["ready"])
+            self.assertTrue(dsh_status["connected"] and dsh_status["running"] and dsh_status["ready"])
+            self.assertEqual(dsh_status["host_profile"], "web")
+            self.assertTrue(dsh_status["bridge_token"])
             self.assertRegex(dsh_status["web_url"] or "", r"^http://127\.0\.0\.1:\d+/\?token=")
             self.assertEqual(dsh_status["preset"], "colabreel")
             self.assertTrue(any(p["id"] == "colabreel" for p in dsh_status["presets"]))
+            self.assertTrue(any(c["name"] == "compact" for c in dsh_status["commands"]))
             skill_names = {s["name"] for s in dsh_status["skills"]}
             self.assertTrue({"h3-prompt-writing", "image-prompt-writing"}.issubset(skill_names), skill_names)
             self.assertIsInstance(dsh_status["plugins"], list)
@@ -307,11 +311,11 @@ class WebTests(unittest.TestCase):
             self.assertEqual(inv["preset"], "colabreel")
             self.assertIn("h3-prompt-writing", {s["name"] for s in inv["skills"]})
 
-            studio_provider = next(p for p in dsh_status["routable_providers"] if p.startswith("studio-"))
-            selected = self.req("POST", prefix + "/dsh/model", json={"provider": studio_provider, "model": "test"}).json()
+            host_provider = next(p for p in dsh_status["routable_providers"] if not p.startswith("studio-"))
+            selected = self.req("POST", prefix + "/dsh/model", json={"provider": host_provider, "model": "test"}).json()
             self.assertTrue(selected["routable"])
-            self.assertEqual(selected["default_model"]["provider"], studio_provider)
-            self.req("POST", prefix + "/dsh/model", json={"provider": studio_provider, "model": "absent"}, expected=400)
+            self.assertEqual(selected["default_model"]["provider"], host_provider)
+            self.req("POST", prefix + "/dsh/model", json={"provider": host_provider, "model": "absent"}, expected=400)
 
             timing = turn("USE_TIMING")
             session = next(event for event in timing if event["type"] == "session")
@@ -332,8 +336,13 @@ class WebTests(unittest.TestCase):
             held_thread.start()
             try:
                 self.assertTrue(backend.held.wait(10))
-                self.assertTrue(self.s.dsh._daemon_busy())
-                switched_status = self.req("POST", prefix + "/dsh/model", json={"provider": studio_provider, "model": "test-v2"}).json()
+                with self.s.dsh._lock:
+                    self.assertTrue(bool(self.s.dsh._pending_rpcs))
+                self.assertEqual(
+                    self.req("DELETE", prefix + "/conversations/" + run["id"], expected=409).json()["code"],
+                    "session_busy",
+                )
+                switched_status = self.req("POST", prefix + "/dsh/model", json={"provider": host_provider, "model": "test-v2"}).json()
                 self.assertEqual(switched_status["default_model"]["model"], "test-v2")
             finally:
                 backend.release.set()
@@ -342,17 +351,42 @@ class WebTests(unittest.TestCase):
             turn("after deferred switch")
             self.assertEqual(backend.models[-1], "test-v2")
 
-            # Imported studio-* default in dsh-web takes precedence over stale legacy active selection for rewrites.
-            legacy_pid = studio_provider[len("studio-"):]
-            self.s.studio.llm.active(legacy_pid, "test")
             routed_rewrite = self.req("POST", "/api/prompt", json={"text": "雨夜街口"}).json()
             self.assertEqual(routed_rewrite["model"], "test-v2")
             self.assertEqual(backend.models[-1], "test-v2")
-
-            # Prompt rewrite also works through dsh-web's active model when legacy studio.llm has no active fallback.
             with patch.object(self.s.studio.llm, "resolve", side_effect=ValueError("legacy disabled")):
                 rewritten = self.req("POST", "/api/prompt", json={"text": "雨夜街口"}).json()
             self.assertIn("camera tracks low", rewritten["prompt"])
+
+            # Command metadata passthrough, sessions API, and token rotation.
+            cmd_res = self.req("POST", prefix + "/turn", json={
+                "message": "PING_CMD", "workflow": run["workflow"], "run_id": run["id"], "topic": run["topic"],
+                "conversation_key": run["id"],
+                "command": {"name": "h3-prompt-writing", "args": "雨夜街口", "source": "skill:colabreel"},
+            })
+            cmd_events = [json.loads(line) for line in cmd_res.iter_lines()]
+            self.assertEqual(cmd_events[-1]["type"], "done")
+            self.assertEqual(backend.commands[-1], {"name": "h3-prompt-writing", "args": "雨夜街口", "source": "skill:colabreel"})
+
+            sessions_resp = self.req("GET", prefix + "/sessions?scope=" + run["id"]).json()
+            self.assertEqual(len(sessions_resp["sessions"]), 1)
+            self.assertTrue(sessions_resp["sessions"][0]["active"])
+            created_sess = self.req("POST", prefix + "/sessions", json={
+                "scope": run["id"], "workspace": "workflow", "run_id": run["id"], "title": "新分支",
+            }).json()
+            self.assertTrue(created_sess["key"].startswith("as_"))
+            self.assertTrue(created_sess["active"])
+            reactivated = self.req("POST", prefix + "/sessions/" + run["id"] + "/activate", json={}).json()
+            self.assertTrue(reactivated["active"])
+            deleted = self.req("DELETE", prefix + "/conversations/" + run["id"]).json()
+            self.assertTrue(deleted["deleted"])
+            self.assertIsNotNone(deleted["next_active"])
+            self.assertTrue(deleted["next_active"]["active"])
+
+            old_tok = dsh_status["bridge_token"]
+            rotated = self.req("POST", prefix + "/dsh/token/rotate", json={}).json()
+            self.assertNotEqual(rotated["bridge_token"], old_tok)
+            self.assertFalse(rotated["connected"])
 
     def test_inline_shot_proposal_apply_reject_undo_and_telemetry(self):
         prefix = "/api/workflows/agent"
@@ -440,7 +474,7 @@ class WebTests(unittest.TestCase):
             self.assertTrue(all(not item["type"].startswith("_") for item in events))
             return events[-1]
 
-        with stateful_model(self.root, runtime=self.s) as (base, backend):
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (base, backend):
             self.s.studio.llm.save(kind="openai", name="test", base_url_value=base, api_key="fixture-model-secret", models=["test"])
             rewrite = turn("studio_rewrite_prompt", {"instruction": "Evening light"})
             self.assertEqual(rewrite["run_updated"], [])

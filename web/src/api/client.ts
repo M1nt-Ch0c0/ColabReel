@@ -4,7 +4,7 @@ import type {
   AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
   LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
-  AgentPlugins, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
+  AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
   Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult,
   PurgeDetect, PurgeProbe, PurgeSettings, PurgeState,
@@ -210,10 +210,21 @@ export const api = {
   wf: {
     agentTurn,
     conversation: (key: string) => get<{ exchanges: SavedAgentExchange[] }>(`api/workflows/agent/conversations/${enc(key)}`),
+    deleteConversation: (key: string) => del<{ deleted: boolean; next_active: AgentSession | null }>(`api/workflows/agent/conversations/${enc(key)}`),
     stopTurn: (key: string, turn_id: string) => post<{ stopped: boolean }>(`api/workflows/agent/conversations/${enc(key)}/stop`, { turn_id }),
+    sessions: (q?: { scope?: string; limit?: number }) => {
+      const params = new URLSearchParams()
+      if (q?.scope) params.set('scope', q.scope)
+      if (q?.limit != null) params.set('limit', String(q.limit))
+      const qs = params.toString()
+      return get<{ sessions: AgentSession[] }>(`api/workflows/agent/sessions${qs ? `?${qs}` : ''}`)
+    },
+    createSession: (b: CreateSessionBody) => post<AgentSession>('api/workflows/agent/sessions', b),
+    activateSession: (key: string) => post<AgentSession>(`api/workflows/agent/sessions/${enc(key)}/activate`, {}),
     plugins: () => get<AgentPlugins>('api/workflows/agent/plugins'),
     dsh: () => get<DshStatus>('api/workflows/agent/dsh'),
     selectDshModel: (provider: string, model: string) => post<DshStatus>('api/workflows/agent/dsh/model', { provider, model }),
+    rotateDshToken: () => post<DshStatus>('api/workflows/agent/dsh/token/rotate'),
     shots: (id: string, step?: string) => get<{ shots: Shot[] }>(`api/workflows/runs/${enc(id)}/shots${step ? '?step_id=' + enc(step) : ''}`),
     rewriteShots: (id: string, step: string, body: RewriteInput) =>
       post<Proposal>(`api/workflows/runs/${enc(id)}/steps/${enc(step)}/shots/rewrite`, body),

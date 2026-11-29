@@ -20,7 +20,9 @@ def main():
         secret = root / "secret.env"
         secret.write_text("password=contract-fixture\ntoken=fixture-only\n", encoding="utf-8")
         app = create_app(root=root)
-        with patch.dict(os.environ, {"QP_SECRET": str(secret)}), serving(app) as url, stateful_model(root) as (gateway, _):
+        with patch.dict(os.environ, {"QP_SECRET": str(secret)}), serving(app) as url, stateful_model(
+            root, runtime=app.state.runtime, url=url
+        ) as (gateway, _):
             app.state.runtime.studio.llm.save(kind="openai", name="fixture", base_url_value=gateway,
                                               api_key="fixture", models=["test"])
             subprocess.run(["node", "scripts/client-contract.mjs", url], cwd=ROOT / "web", check=True, timeout=150)

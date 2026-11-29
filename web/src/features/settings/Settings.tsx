@@ -1,8 +1,7 @@
-// 设置抽屉：Colab 账号、抢卡、出口代理、空闲释放、HF Token、存储与外观。
-import { Blocks, Bot, Cpu, ExternalLink, HardDrive, KeyRound, LogOut, Palette, Pencil, Plus, Power, RefreshCw, Settings as Gear, Timer, Trash2, Zap } from 'lucide-react'
+// 设置抽屉：Colab 账号、抢卡、出口代理、空闲释放、助手端连接、HF Token、存储与外观。
+import { Blocks, Check, Copy, Cpu, ExternalLink, HardDrive, KeyRound, LogOut, Palette, Power, RefreshCw, RotateCw, Settings as Gear, Timer, Zap } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
-import type { LlmKind, LlmProvider } from '../../api/types'
 import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
@@ -21,7 +20,6 @@ export function SettingsSheet() {
       <IdleBox />
       <ProxyBox />
       <DshBox />
-      <LlmBox />
       <HardeningBox />
       <HfBox />
       <StorageBox />
@@ -186,23 +184,41 @@ function IdleBox() {
   )
 }
 
-const KINDS: { id: LlmKind; label: string; base: string; keyHint: string }[] = [
-  { id: 'openai', label: 'OpenAI', base: 'https://api.openai.com/v1', keyHint: 'sk-…，兼容 OpenAI 协议的网关也选这个' },
-  { id: 'anthropic', label: 'Anthropic', base: 'https://api.anthropic.com', keyHint: 'sk-ant-…' },
-  { id: 'gemini', label: 'Gemini', base: 'https://generativelanguage.googleapis.com', keyHint: 'AIza…' },
-]
-const kindLabel = (k: LlmKind) => KINDS.find(x => x.id === k)?.label || k
+const INSTALL_DESKTOP_CMD = 'dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin'
+const INSTALL_WEB_CMD = 'dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin'
 
 function DshBox() {
   const dsh = useStore(s => s.dsh)
   const loadDsh = useStore(s => s.loadDsh)
   const toast = useStore(s => s.toast)
+  const focus = useStore(s => s.sheetArgs.focus)
+  const ask = useConfirm(s => s.ask)
+  const ref = useRef<HTMLElement>(null)
   const [saving, setSaving] = useState(false)
+  const [rotating, setRotating] = useState(false)
+  const [copied, setCopied] = useState('')
   useEffect(() => { void loadDsh() }, [loadDsh])
+  useEffect(() => {
+    if (focus === 'host' || focus === 'llm') ref.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, [focus])
 
   const routableSet = new Set(dsh?.routable_providers ?? [])
-  const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0)
+  const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
   const value = dsh?.default_model ? `${dsh.default_model.provider}::${dsh.default_model.model}` : ''
+  const backendUrl = typeof window !== 'undefined' ? window.location.origin : ''
+  const hostProfileLabel = dsh?.host_profile === 'desktop' ? '桌面端' : '网页端'
+
+  const copy = async (id: string, text: string, label: string) => {
+    if (!text) return
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(id)
+      toast(`已复制${label}`, 'ok')
+      window.setTimeout(() => setCopied(cur => (cur === id ? '' : cur)), 1600)
+    } catch {
+      toast(`复制${label}失败，请手动选中复制`, 'err')
+    }
+  }
 
   const select = async (next: string) => {
     const [provider, ...rest] = next.split('::')
@@ -219,24 +235,62 @@ function DshBox() {
     }
   }
 
+  const rotate = async () => {
+    if (dsh?.connected && !(await ask({
+      title: '重置配对码？',
+      body: '重置后当前已连接的助手端会断开，需要在助手端插件设置中填入新配对码。',
+      ok: '重置',
+      danger: true,
+    }))) return
+    setRotating(true)
+    try {
+      const next = await api.wf.rotateDshToken()
+      useStore.setState({ dsh: next })
+      toast('已生成新的配对码', 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '重置配对码失败', 'err')
+    } finally {
+      setRotating(false)
+    }
+  }
+
   return (
-    <section className="sect card">
-      <h4><Blocks size={14} />dsh-web 助手与插件平台</h4>
+    <section ref={ref} className="sect card" aria-label="助手端连接与模型">
+      <h4><Blocks size={14} />助手端连接与模型</h4>
       <p className="help">
-        完整 dsh-web 在本机独立端口运行。可以在 dsh-web 里自由安装插件、配置 MCP、技能与模型，ColabReel 的工作流助手和 AI 改写会自动使用这里选定的模型。
+        在本机助手端安装桥接插件并填入下方地址与配对码，即可共用助手端里已配置的模型、扩展工具与技能，不再在这里单独填密钥。
       </p>
       <div className="kv">
-        <span>服务状态</span>
-        <span>{!dsh ? '读取中' : !dsh.enabled ? '已禁用' : dsh.running ? `运行中 · ${dsh.preset} 模式` : '启动中'}</span>
+        <span>连接状态</span>
+        <span>
+          <i className={cx('dot', dsh?.connected ? 'ok' : dsh?.enabled === false ? 'bad' : 'warn')} style={{ marginRight: 6 }} />
+          {!dsh ? '读取中' : !dsh.enabled ? '已禁用' : dsh.connected
+            ? `已连接 · ${hostProfileLabel}${dsh.host_version ? ` ${dsh.host_version}` : ''}`
+            : '等待助手端接入'}
+        </span>
         <span>当前模型</span>
-        <span>{dsh?.routable && dsh.default_model ? `${dsh.default_model.provider} / ${dsh.default_model.model}` : '未在 dsh-web 配置可用模型'}</span>
-        <span>插件 / 技能</span>
-        <span className="tabular">{dsh ? `${dsh.plugins?.length ?? 0} 个插件包 · ${dsh.skills?.length ?? 0} 个技能` : '—'}</span>
+        <span data-user-content="">
+          {dsh?.routable && dsh.default_model
+            ? `${dsh.default_model.provider} / ${dsh.default_model.model}`
+            : dsh?.connected ? '请在下方选择默认模型' : '连上助手端后可用'}
+        </span>
+        <span>扩展与技能</span>
+        <span className="tabular">
+          {dsh?.connected
+            ? `${dsh.plugins?.length ?? 0} 个扩展 · ${dsh.skills?.length ?? 0} 个技能 · ${dsh.commands?.length ?? 0} 个指令`
+            : '—'}
+        </span>
+        {dsh?.connected && dsh.connected_at && (
+          <>
+            <span>接入时间</span>
+            <span className="tabular">{ago(Math.floor(Date.parse(dsh.connected_at) / 1000))}</span>
+          </>
+        )}
       </div>
-      {groups.length > 0 && (
+      {dsh?.connected && groups.length > 0 && (
         <label className="field">
-          <span className="fl">选择默认模型</span>
-          <select value={value} disabled={saving} onChange={e => void select(e.target.value)}>
+          <span className="fl">默认模型</span>
+          <select value={value} disabled={saving} onChange={e => void select(e.target.value)} data-user-content="">
             {!groups.some(g => g.models.some(m => `${g.id}::${m.id}` === value)) && <option value="">选择可用模型</option>}
             {groups.map(g => (
               <optgroup key={g.id} label={g.name}>
@@ -246,135 +300,65 @@ function DshBox() {
           </select>
         </label>
       )}
+      <div className="field">
+        <span className="fl">后端地址</span>
+        <div className="row" style={{ gap: 6 }}>
+          <code data-user-content="" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, padding: '6px 8px', background: 'var(--bg-subtle, rgba(0,0,0,.04))', borderRadius: 8 }}>
+            {backendUrl}
+          </code>
+          <button type="button" className="btn sm ghost" onClick={() => void copy('url', backendUrl, '后端地址')}>
+            {copied === 'url' ? <Check size={13} /> : <Copy size={13} />}复制
+          </button>
+        </div>
+      </div>
+      <div className="field">
+        <span className="fl">配对码</span>
+        <div className="row" style={{ gap: 6 }}>
+          <code data-user-content="" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, padding: '6px 8px', background: 'var(--bg-subtle, rgba(0,0,0,.04))', borderRadius: 8 }}>
+            {dsh?.bridge_token || '—'}
+          </code>
+          <button type="button" className="btn sm ghost" disabled={!dsh?.bridge_token} onClick={() => void copy('token', dsh?.bridge_token || '', '配对码')}>
+            {copied === 'token' ? <Check size={13} /> : <Copy size={13} />}复制
+          </button>
+          <button type="button" className="btn sm ghost" disabled={rotating} onClick={() => void rotate()}>
+            <RotateCw size={13} />重置配对码
+          </button>
+        </div>
+      </div>
+      <details>
+        <summary style={{ cursor: 'pointer', fontSize: 12.5, fontWeight: 550 }}>安装与配对指引</summary>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+          <div className="row" style={{ gap: 6 }}>
+            <span className="dim" style={{ fontSize: 12, minWidth: 46 }}>桌面端</span>
+            <code data-user-content="" style={{ flex: 1, overflow: 'auto', fontSize: 11.5, padding: '4px 6px', background: 'var(--bg-subtle, rgba(0,0,0,.04))', borderRadius: 6 }}>
+              {INSTALL_DESKTOP_CMD}
+            </code>
+            <button type="button" className="btn sm ghost" onClick={() => void copy('desktop', INSTALL_DESKTOP_CMD, '桌面端安装命令')}>
+              {copied === 'desktop' ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+          </div>
+          <div className="row" style={{ gap: 6 }}>
+            <span className="dim" style={{ fontSize: 12, minWidth: 46 }}>网页端</span>
+            <code data-user-content="" style={{ flex: 1, overflow: 'auto', fontSize: 11.5, padding: '4px 6px', background: 'var(--bg-subtle, rgba(0,0,0,.04))', borderRadius: 6 }}>
+              {INSTALL_WEB_CMD}
+            </code>
+            <button type="button" className="btn sm ghost" onClick={() => void copy('web', INSTALL_WEB_CMD, '网页端安装命令')}>
+              {copied === 'web' ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+          </div>
+          <small className="dim">安装插件并启动助手端后，在插件设置页填写上面的后端地址与配对码并保存即可自动连接。</small>
+        </div>
+      </details>
       <div className="row">
-        <button className="btn sm ghost" onClick={() => void loadDsh()}><RefreshCw size={13} />刷新状态</button>
+        <button type="button" className="btn sm ghost" onClick={() => void loadDsh()}><RefreshCw size={13} />刷新状态</button>
         <span className="grow" />
-        {dsh?.web_url && (
+        {dsh?.connected && dsh.web_url && (
           <a className="btn sm primary" href={dsh.web_url} target="_blank" rel="noopener noreferrer">
-            <ExternalLink size={13} />打开 dsh-web
+            <ExternalLink size={13} />打开助手网页端
           </a>
         )}
       </div>
     </section>
-  )
-}
-
-function LlmBox() {
-  const llm = useStore(s => s.llm)
-  const load = useStore(s => s.loadLlm)
-  const toast = useStore(s => s.toast)
-  const focus = useStore(s => s.sheetArgs.focus)
-  const ask = useConfirm(s => s.ask)
-  const [editing, setEditing] = useState<LlmProvider | 'new' | null>(null)
-  const [busy, setBusy] = useState('')
-  const ref = useRef<HTMLElement>(null)
-  useEffect(() => { load() }, [load])
-  useEffect(() => { if (focus === 'llm') ref.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }) }, [focus])
-  const providers = llm?.providers || []
-
-  const run = async (key: string, fn: () => Promise<void>) => {
-    setBusy(key)
-    try { await fn() } catch (e) { toast(e instanceof Error ? e.message : '操作失败', 'err') }
-    setBusy('')
-  }
-  const fetchModels = (p: LlmProvider) => run('m' + p.id, async () => {
-    const st = await api.llm.fetchModels(p.id)
-    useStore.setState({ llm: st })
-    const n = st.providers.find(x => x.id === p.id)?.models.length || 0
-    toast(`「${p.name}」拉到 ${n} 个模型`, 'ok')
-  })
-  const test = (p: LlmProvider) => run('t' + p.id, async () => {
-    const r = await api.llm.test(p.id, llm?.active?.provider_id === p.id ? llm.active.model : undefined)
-    toast(r.ok ? `连通 · ${r.model} · ${r.ms}ms` : `连不上：${r.error}`, r.ok ? 'ok' : 'err')
-  })
-  const remove = async (p: LlmProvider) => {
-    if (!(await ask({ title: `删除「${p.name}」？`, body: '服务器上保存的 API Key 会一起删除。', ok: '删除', danger: true }))) return
-    run('d' + p.id, async () => { useStore.setState({ llm: await api.llm.remove(p.id) }); toast('已删除', 'ok') })
-  }
-
-  return (
-    <section className="sect card" ref={ref}>
-      <details open={focus === 'llm' || providers.length > 0 || editing !== null}>
-        <summary style={{ cursor: 'pointer' }}>
-          <h4 style={{ display: 'inline-flex', margin: 0 }}><Bot size={14} />备用直连改写服务商（兼容）</h4>
-        </summary>
-        <p className="help" style={{ marginTop: 8 }}>如已在 dsh-web 配好模型，这里可留空。仅在需要直连独立 OpenAI / Anthropic / Gemini 端点或启用逐家「增强改写」时填写。</p>
-      {providers.length > 0 && (
-        <div className="llm-list">
-          {providers.map(p => {
-            const active = llm?.active?.provider_id === p.id
-            return (
-              <div key={p.id} className={cx('llm-row', active && 'on')}>
-                <div className="llm-main">
-                  <div className="row"><b>{p.name}</b><span className="tag">{kindLabel(p.kind)}</span>{active && <span className="tag run">使用中 · {llm!.active!.model}</span>}</div>
-                  <small className="mono dim">{p.base_url}</small>
-                  <small className="dim">{p.key_set ? `Key ${p.key_masked}` : '未填 Key'} · {p.models.length ? `${p.models.length} 个模型${p.models_fetched_at ? ` · ${ago(p.models_fetched_at)}拉取` : ''}` : '还没拉取模型'}</small>
-                </div>
-                <div className="llm-acts">
-                  <button className="iconbtn sm" title="拉取模型列表" disabled={!!busy || !p.key_set} onClick={() => fetchModels(p)}>{busy === 'm' + p.id ? <span className="spinner" /> : <RefreshCw size={14} />}</button>
-                  <button className="btn sm ghost" disabled={!!busy || !p.key_set || !p.models.length} onClick={() => test(p)}>{busy === 't' + p.id ? <span className="spinner" /> : '测试'}</button>
-                  <button className="iconbtn sm" title="编辑" onClick={() => setEditing(p)}><Pencil size={14} /></button>
-                  <button className="iconbtn sm" title="删除" disabled={!!busy} onClick={() => remove(p)}><Trash2 size={14} /></button>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
-      {editing ? (
-        <LlmForm key={editing === 'new' ? 'new' : editing.id} initial={editing === 'new' ? null : editing} onDone={() => setEditing(null)} />
-      ) : (
-        <button className="btn sm" onClick={() => setEditing('new')}><Plus size={13} />添加服务商</button>
-      )}
-      </details>
-    </section>
-  )
-}
-
-function LlmForm({ initial, onDone }: { initial: LlmProvider | null; onDone: () => void }) {
-  const toast = useStore(s => s.toast)
-  const [kind, setKind] = useState<LlmKind>(initial?.kind || 'openai')
-  const [name, setName] = useState(initial?.name || '')
-  const [base, setBase] = useState(initial?.base_url || KINDS[0].base)
-  const [key, setKey] = useState('')
-  const [models, setModels] = useState((initial?.models || []).join(', '))
-  const [enhanced, setEnhanced] = useState(initial?.enhanced_rewrite || false)
-  const [saving, setSaving] = useState(false)
-  const meta = KINDS.find(k => k.id === kind)!
-  // 切换类型时，如果 BASE_URL 还是上一个类型的默认值，就跟着换
-  const switchKind = (k: LlmKind) => {
-    if (!base.trim() || KINDS.some(x => x.base === base.trim())) setBase(KINDS.find(x => x.id === k)!.base)
-    setKind(k)
-  }
-  const save = async () => {
-    setSaving(true)
-    try {
-      const list = models.split(/[,，\s]+/).map(m => m.trim()).filter(Boolean)
-      const st = await api.llm.save({ id: initial?.id, kind, name: name.trim() || meta.label, base_url: base.trim(), api_key: key.trim() || undefined, models: list, enhanced_rewrite: enhanced })
-      useStore.setState({ llm: st })
-      toast(initial ? '已保存' : `已添加「${name.trim() || meta.label}」`, 'ok')
-      onDone()
-    } catch (e) { toast(e instanceof Error ? e.message : '保存失败', 'err') }
-    setSaving(false)
-  }
-  return (
-    <div className="llm-form">
-      <Seg ariaLabel="服务商类型" value={kind} onChange={switchKind} options={KINDS.map(k => ({ id: k.id, label: k.label }))} />
-      <label className="field"><span className="fl">名称</span><input id="llm-name" type="text" value={name} placeholder={meta.label} onChange={e => setName(e.target.value)} /></label>
-      <label className="field"><span className="fl">BASE_URL</span><input id="llm-base" type="text" value={base} placeholder={meta.base} onChange={e => setBase(e.target.value)} spellCheck={false} /></label>
-      <label className="field"><span className="fl">API_KEY{initial?.key_set && <span className="dim">已保存 {initial.key_masked}，留空不改</span>}</span>
-        <input id="llm-key" type="password" value={key} placeholder={meta.keyHint} autoComplete="off" onChange={e => setKey(e.target.value)} spellCheck={false} /></label>
-      <label className="field"><span className="fl">模型<span className="dim">留空则保存后点刷新按钮拉取；也可以手填，逗号分隔</span></span>
-        <input id="llm-models" type="text" value={models} placeholder="填写服务商返回的模型 ID，多个用逗号分隔" onChange={e => setModels(e.target.value)} spellCheck={false} /></label>
-      <Toggle on={enhanced} onChange={setEnhanced}>增强改写（破甲）</Toggle>
-      <small className="dim">{initial?.legacy_template
-        ? '此服务商沿用旧版破甲模板。关闭时使用标准改写。'
-        : '加强画面细节和输出格式，适用于创作台改写和工作流 H3 提示词。'}</small>
-      <div className="row end">
-        <button className="btn sm ghost" onClick={onDone}>取消</button>
-        <button className="btn sm primary" disabled={saving || !base.trim() || (!initial && !key.trim())} onClick={save}>{saving ? <span className="spinner" /> : null}{initial ? '保存' : '添加'}</button>
-      </div>
-    </div>
   )
 }
 

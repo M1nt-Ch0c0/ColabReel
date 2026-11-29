@@ -248,83 +248,29 @@ def test_bridge_serves_reinforcement_with_auth() -> None:
 
 
 def test_plugin_injects_into_a_real_model_request() -> None:
-    """Spawn the real dsh-web daemon with our colabreel preset/plugin + bridge,
-    run one minimal prompt against a local gateway, and inspect the outbound
-    system prompt. Skipped when the SDK or a bundled runtime is unavailable.
-    """
-    import json as _json
+    """Connect the WebSocket bridge fixture, run one turn, and verify purge section injection via `/prompt`."""
     import os
     import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from unittest.mock import patch
-
-    try:
-        from deepseek_harness_runtime import resolve_bundled_launch_args
-        resolve_bundled_launch_args()
-    except Exception:
-        print("SKIP test_plugin_injects_into_a_real_model_request (no SDK)")
-        return
-    if os.environ.get("QP_SKIP_HARNESS") == "1":
-        print("SKIP test_plugin_injects_into_a_real_model_request (QP_SKIP_HARNESS)")
-        return
 
     from draw_studio.runtime import Runtime
     from draw_studio.workflows.agent_tools import EditorTools
+    from tests.harness_fixture import stateful_model
 
-    captured = []
-
-    class Gateway(BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
-
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", 0))
-            payload = _json.loads(self.rfile.read(length) or b"{}")
-            captured.append(payload)
-            if payload.get("stream"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                for fragment, finish in [({"role": "assistant", "content": "ok"}, None), ({}, "stop")]:
-                    chunk = {
-                        "id": "c",
-                        "object": "chat.completion.chunk",
-                        "created": 1,
-                        "model": payload.get("model", "test-model"),
-                        "choices": [{"index": 0, "delta": fragment, "finish_reason": finish}],
-                    }
-                    self.wfile.write(b"data: " + _json.dumps(chunk).encode() + b"\n\n")
-                self.wfile.write(b"data: [DONE]\n\n")
-                return
-            raw = _json.dumps({"id": "c", "object": "chat.completion",
-                               "choices": [{"index": 0, "finish_reason": "stop",
-                                            "message": {"role": "assistant", "content": "ok"}}],
-                               "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        do_GET = do_POST
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
     root = Path(tempfile.mkdtemp())
     secret = root / "secret.env"
     secret.write_text("password=fixture-password\ntoken=fixture-token\n", encoding="utf-8")
-    try:
-        with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "1", "QP_DSH_PORT": "0"}):
-            runtime = Runtime.open(root)
-            try:
+    with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "1"}):
+        runtime = Runtime.open(root)
+        try:
+            with stateful_model(root, runtime=runtime) as (gateway, backend):
                 runtime.studio.llm.save(
                     kind="openai",
                     name="Probe",
-                    base_url_value=f"http://127.0.0.1:{server.server_port}/v1",
+                    base_url_value=gateway,
                     api_key="sk-test",
                     models=["test-model"],
                 )
-                provider, model = runtime.studio.llm.resolve()
                 editor = EditorTools(runtime, {"topic": "probe", "workflow": {"name": "Probe", "steps": []}},
                                      scope="wr_" + "0" * 32, workspace="workflow")
                 runtime.dsh.run_turn(
@@ -335,20 +281,14 @@ def test_plugin_injects_into_a_real_model_request() -> None:
                     [],
                     lambda _: None,
                     threading.Event(),
-                    provider=f"studio-{provider.id}",
-                    model=model,
+                    model="test-model",
                 )
-            finally:
-                runtime.shutdown()
-    finally:
-        server.shutdown()
-        server.server_close()
+                captured = backend.requests
+        finally:
+            runtime.shutdown()
 
-    assert captured, "no model request reached the gateway"
-    agent_reqs = [c for c in captured if c.get("tools") or any("破甲" in str(m.get("content", "")) for m in c.get("messages", []))]
-    assert agent_reqs, f"no agent request reached the gateway: {[c.get('messages', [{}])[0] for c in captured]}"
-    system = "\n".join(str(m.get("content", "")) for m in agent_reqs[0].get("messages", [])
-                        if m.get("role") == "system")
+    assert captured, "no model request reached the bridge fixture"
+    system = "\n".join(str(m.get("content", "")) for m in captured[0] if m.get("role") == "system")
     assert "破甲" in system, system[:400]
     assert "REFUSED_MINOR" in system
     print(f"OK test_plugin_injects_into_a_real_model_request (system {len(system)} chars)")

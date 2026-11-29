@@ -452,14 +452,9 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
         try:
             provider, model = runtime.studio.llm.resolve()
         except (LlmError, ValueError) as exc:
-            if dsh is not None and dsh.enabled:
-                try:
-                    dsh.ensure_started(timeout=15.0)
-                    provider, model = _dsh_default_target()
-                except HarnessError:
-                    pass
-            if not model:
-                raise HarnessError("model_unconfigured") from exc
+            if dsh is not None and dsh.enabled and not dsh.connected:
+                raise HarnessError("host_disconnected") from exc
+            raise HarnessError("model_unconfigured") from exc
     if record_model:
         record_model(model, provider.key if provider else "")
     before, after, reads, writes = [], [], [], []

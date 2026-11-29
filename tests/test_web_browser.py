@@ -10,7 +10,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from selenium import webdriver
 from selenium.webdriver.common.action_chains import ActionChains
@@ -25,6 +25,7 @@ from app import create_app
 from draw_studio.api import workflows as workflow_api
 from draw_studio.generation.parameters import normalize_job
 from draw_studio.workflows.harness_errors import HarnessError
+from tests.harness_fixture import stateful_model
 from http_fixture import gateway, mp4, png, serving
 
 SHORTCUT = Keys.COMMAND if sys.platform == "darwin" else Keys.CONTROL
@@ -70,6 +71,40 @@ def signed_in_browser():
                 driver.get(url + "/healthz")
                 driver.add_cookie({"name": "qp_auth", "value": "browser-test", "path": "/"})
                 yield app.state.runtime, driver, url
+
+
+@contextmanager
+def connected_fake_dsh(rt, extra=None):
+    fake_status = {
+        "enabled": True,
+        "connected": True,
+        "running": True,
+        "ready": True,
+        "host": "127.0.0.1",
+        "port": None,
+        "host_profile": "desktop",
+        "host_version": "0.1.0",
+        "plugin_version": "1.0.0",
+        "bridge_token": rt.dsh.bridge_token,
+        "connected_at": "2026-11-29T00:00:00Z",
+        "web_url": None,
+        "preset": "colabreel",
+        "default_model": {"provider": "openai", "model": "demo"},
+        "routable": True,
+        "groups": [{"id": "openai", "name": "OpenAI", "models": [{"id": "demo", "name": "demo"}]}],
+        "routable_providers": ["openai"],
+        "presets": [{"id": "colabreel", "order": 0}],
+        "plugins": [],
+        "skills": [{"name": "h3-prompt-writing", "description": "H3 writing guide", "source": "colabreel"}],
+        "commands": [{"name": "compact", "description": "压缩当前对话上下文", "args_hint": "", "source": "command"}],
+        "builtin_tools": rt.dsh.status(wait=False)["builtin_tools"],
+        "error": "",
+        **(extra or {}),
+    }
+    with patch.object(type(rt.dsh), "connected", new_callable=PropertyMock, return_value=True), \
+         patch.object(rt.dsh, "enabled", True), \
+         patch.object(rt.dsh, "status", return_value=fake_status):
+        yield fake_status
 
 
 class BrowserTest(unittest.TestCase):
@@ -382,19 +417,13 @@ class BrowserTest(unittest.TestCase):
                     click(box+' button[title="删除线路"]')
                     text_click("button", "删除")
                     wait.until(lambda d: "代理已改名" not in css(box).text and "当前使用系统网络" in css(box).text)
-                    wait.until(EC.element_to_be_clickable((By.XPATH, "//summary[contains(.,'备用直连改写服务商')]"))).click()
-                    text_click("button", "添加服务商")
-                    css("#llm-name").send_keys("测试网关")
-                    css("#llm-base").send_keys(SHORTCUT, "a", Keys.NULL, upstream+"/open/v1")
-                    css("#llm-key").send_keys(key)
-                    switch = css('.llm-form button[role="switch"]')
-                    self.assertEqual(switch.get_attribute("aria-checked"), "false")
-                    switch.click()
-                    text_click("button", "添加")
-                    click('button[title="拉取模型列表"]')
-                    wait.until(lambda _: "open-model" in css('.llm-row:has(button[title="拉取模型列表"])').text)
-                    click('button[title="编辑"]')
-                    self.assertEqual(css('.llm-form button[role="switch"]').get_attribute("aria-checked"), "true")
+                    dsh_box = 'section[aria-label="助手端连接与模型"]'
+                    wait.until(lambda d: app.state.runtime.dsh.bridge_token in css(dsh_box).text)
+                    self.assertFalse(driver.find_elements(By.XPATH, "//button[normalize-space(.)='添加服务商']"))
+                    app.state.runtime.studio.llm.save(
+                        kind="openai", name="测试网关", base_url_value=upstream + "/open/v1",
+                        api_key=key, models=["open-model"], enhanced_rewrite=True,
+                    )
                     click('button[aria-label="关闭"]')
                     css("textarea[rows='2']").send_keys("画山")
                     click(".btn.rewrite")
@@ -918,7 +947,7 @@ class BrowserTest(unittest.TestCase):
 
             seen_histories = []
 
-            async def fake_turn(editor, prompt, revision, key, turn_id, history):
+            async def fake_turn(editor, prompt, revision, key, turn_id, history, **kwargs):
                 seen_histories.append(list(history))
                 yield {"type": "started", "model": "demo"}
                 yield {"type": "done", "message": f"回复：{prompt}", "proposals": [], "operations": [],
@@ -926,7 +955,8 @@ class BrowserTest(unittest.TestCase):
                        "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
 
             fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
-            with patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
+            with connected_fake_dsh(rt), \
+                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fake_turn):
                 driver.get(f"{url}/?workflow={scope}")
                 wait = WebDriverWait(driver, 10)
@@ -968,7 +998,8 @@ class BrowserTest(unittest.TestCase):
                 return {**status_base, "authed": authed_state["ok"], "ok": authed_state["ok"], "sessions": []}
             scope = "cr_" + "b" * 32
             op = rt.operations.create(scope, "unauthed-unlock", normalize_job({"mode": "image", "prompt": "Sunset", "count": 1, "seed": 5}))
-            with patch.object(rt.colab, "status_report", side_effect=status_report), \
+            with connected_fake_dsh(rt), \
+                 patch.object(rt.colab, "status_report", side_effect=status_report), \
                  patch.object(rt.colab, "has_credentials", side_effect=lambda: authed_state["ok"]), \
                  patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
                 driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
@@ -1049,7 +1080,7 @@ class BrowserTest(unittest.TestCase):
 
             seen_composers = []
 
-            async def fake_turn(editor, prompt, revision, key, turn_id, history):
+            async def fake_turn(editor, prompt, revision, key, turn_id, history, **kwargs):
                 seen_composers.append(dict(editor.composer or {}))
                 yield {"type": "started", "model": "demo"}
                 yield {"type": "done", "message": f"收到：{prompt}", "proposals": [], "operations": [],
@@ -1075,7 +1106,8 @@ class BrowserTest(unittest.TestCase):
                 "gpu": "A100",
             }
             fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
-            with patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
+            with connected_fake_dsh(rt), \
+                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fake_turn):
                 driver.get(url)
                 driver.execute_script(
@@ -1134,7 +1166,7 @@ class BrowserTest(unittest.TestCase):
 
             seen_composers = []
 
-            async def fake_turn(editor, prompt, revision, key, turn_id, history):
+            async def fake_turn(editor, prompt, revision, key, turn_id, history, **kwargs):
                 seen_composers.append(dict(editor.composer or {}))
                 yield {"type": "started", "model": "demo"}
                 patch_obj = (
@@ -1146,7 +1178,8 @@ class BrowserTest(unittest.TestCase):
                        "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
 
             fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
-            with patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
+            with connected_fake_dsh(rt), \
+                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fake_turn):
                 driver.get(url)
                 driver.execute_script(
@@ -1199,7 +1232,7 @@ class BrowserTest(unittest.TestCase):
                 engine.start_run(rid)
                 WebDriverWait(driver, 10).until(lambda _: engine.get_run(rid)["status"] == "paused")
 
-            async def fail_after_commit(editor, prompt, revision, key, turn_id, history):
+            async def fail_after_commit(editor, prompt, revision, key, turn_id, history, **kwargs):
                 shot = read_shots(rt, rid, "script")[0]
                 res = apply_shot_edits(rt, run_id=rid, step_id="script", patches=[{
                     "shot_id": shot["shot_id"], "field": "keyframe_prompt",
@@ -1213,7 +1246,8 @@ class BrowserTest(unittest.TestCase):
                        "run_updated": [res["run_updated"]], "refresh_run": True}
 
             fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
-            with patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
+            with connected_fake_dsh(rt), \
+                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fail_after_commit):
                 driver.get(f"{url}/?workflow={rid}")
                 wait = WebDriverWait(driver, 12)
@@ -1237,31 +1271,17 @@ class BrowserTest(unittest.TestCase):
 
     def test_dsh_web_controls_and_settings_render(self):
         with signed_in_browser() as (rt, driver, url):
-            fake_status = {
-                "enabled": True,
-                "running": True,
-                "ready": True,
-                "host": "127.0.0.1",
-                "port": 3080,
-                "web_url": "http://127.0.0.1:3080/?token=test",
-                "preset": "colabreel",
-                "default_model": {"provider": "openai", "model": "gpt-4o"},
-                "routable": True,
-                "groups": [{"id": "openai", "name": "OpenAI", "models": [{"id": "gpt-4o", "name": "GPT-4o"}]}],
-                "routable_providers": ["openai"],
-                "presets": [{"id": "colabreel", "order": 0}],
-                "plugins": [{"name": "session-counter", "title": "Session Counter", "version": "1.0.0",
+            plugins_list = [{"name": "session-counter", "title": "Session Counter", "version": "1.0.0",
                              "description": "Counter", "enabled": True, "installed": True,
-                             "official": False, "removable": True}],
-                "skills": [{"name": "h3-prompt-writing", "description": "H3 writing guide", "source": "colabreel"}],
-                "builtin_tools": rt.dsh.status(wait=False)["builtin_tools"],
-                "error": "",
-            }
-            with patch.object(rt.dsh, "status", return_value=fake_status):
+                             "official": False, "removable": True}]
+            with connected_fake_dsh(rt, {"default_model": {"provider": "openai", "model": "gpt-4o"},
+                                         "groups": [{"id": "openai", "name": "OpenAI", "models": [{"id": "gpt-4o", "name": "GPT-4o"}]}],
+                                         "bridge_token": "pair-token-xyz",
+                                         "plugins": plugins_list}):
                 driver.get(url)
                 wait = WebDriverWait(driver, 10)
-                pill = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, 'a[href="http://127.0.0.1:3080/?token=test"]')))
-                self.assertIn("dsh-web", pill.text)
+                pill = wait.until(EC.element_to_be_clickable((By.XPATH, "//header//button[contains(.,'助手端已连')]")))
+                self.assertIn("助手端已连", pill.text)
 
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
                 wait.until(EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'workflow-agent')]//button[@role='tab'][2]"))).click()
@@ -1273,8 +1293,45 @@ class BrowserTest(unittest.TestCase):
 
                 driver.find_element(By.CSS_SELECTOR, 'button[title="设置"]').click()
                 settings_text = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".drawer"))).text
-                self.assertIn("dsh-web", settings_text)
+                self.assertIn("助手端连接与模型", settings_text)
+                self.assertIn("桌面端", settings_text)
+                self.assertIn("pair-token-xyz", settings_text)
                 self.assertIn("gpt-4o", settings_text)
+                self.assertNotIn("添加服务商", settings_text)
+
+    def test_floating_ai_slash_commands_sessions_and_offline_guide(self):
+        with signed_in_browser() as (rt, driver, url):
+            run = rt.workflows.create_run({"workflow": {"name": "交互流程", "steps": [{"id": "refs", "type": "asset_input"}]}})
+            driver.get(f"{url}/?workflow={run['id']}")
+            wait = WebDriverWait(driver, 12)
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+
+            # 1. Offline state renders connect guide and keeps composer textarea disabled.
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-connect")))
+            box = driver.find_element(By.CSS_SELECTOR, ".agent-compose textarea")
+            self.assertFalse(box.is_enabled())
+
+            # 2. Live WebSocket bridge enables slash command palette and recent session drawer.
+            with stateful_model(rt.root, runtime=rt, url=url):
+                driver.get(f"{url}/?workflow={run['id']}")
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+                wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".agent-compose textarea").is_enabled())
+                box = driver.find_element(By.CSS_SELECTOR, ".agent-compose textarea")
+                box.send_keys("/")
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-slash[role='listbox']")))
+                box.send_keys("help")
+                box.send_keys(Keys.ENTER)
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-note")))
+
+                box.send_keys("hello world")
+                driver.find_element(By.CSS_SELECTOR, ".agent-send").click()
+                wait.until(lambda d: "hello world" in d.find_element(By.CSS_SELECTOR, ".agent-log").text and "count" in d.find_element(By.CSS_SELECTOR, ".agent-log").text)
+
+                driver.find_element(By.CSS_SELECTOR, 'button[aria-label="最近会话"]').click()
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions")))
+                self.assertIn("hello world", driver.find_element(By.CSS_SELECTOR, ".agent-sessions").text)
+                driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+                wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions")))
 
 
 if __name__ == "__main__":

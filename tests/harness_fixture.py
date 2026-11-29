@@ -1,23 +1,28 @@
-"""Deterministic streaming model and real dsh-web plugin harness for integration tests."""
+"""Deterministic reverse WebSocket host bridge simulator for integration tests."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import ExitStack, contextmanager
 import json
 import os
 import threading
+import time
 import uuid
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+
+from fastapi import FastAPI, WebSocket
+import websockets
 
 from draw_studio.runtime import Runtime
-from draw_studio.workflows.dsh_daemon import DshWebDaemon
+from draw_studio.workflows.agent_tools import TOOLS
+from tests.http_fixture import serving
 
 
 @contextmanager
 def local_runtime(directory):
     secret = directory / "secret.env"
     secret.write_text("password=fixture-password\ntoken=fixture-token\n", encoding="utf-8")
-    with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}):
+    with patch_env({"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}):
         runtime = Runtime.open(directory)
     try:
         yield runtime
@@ -26,138 +31,386 @@ def local_runtime(directory):
 
 
 @contextmanager
-def stateful_model(directory, *, runtime=None):
-    plugin = Path(directory) / "session-counter.mjs"
-    plugin.write_text("""
-export const name = 'session-counter'
-export const inject = ['tools']
-export function apply(ctx) {
-  let count = 0
-  ctx.tools.register({
-    name: 'test_counter', description: 'Inspect this plugin instance and the current editor',
-    parameters: {type:'object',properties:{op:{type:'string'}},additionalProperties:false},
-    output: {schema:{type:'string'},render:(_,value)=>[{type:'text',text:value}]},
-    async execute(_args, exec) {
-      const sessionId = exec?.agent?.id ?? exec?.agent?.session?.id ?? ''
-      const response = await fetch(new URL('/context', process.env.STUDIO_TOOL_URL), {method:'POST',signal:exec.signal,
-        headers:{Authorization:'Bearer '+process.env.STUDIO_TOOL_TOKEN,'Content-Type':'application/json'},
-        body:JSON.stringify({session_id:sessionId})})
-      const editor = await response.json()
-      return JSON.stringify({count:++count,pid:process.pid,selected:editor.selected_step,topic:editor.topic})
-    },
-  })
-}
-""", encoding="utf-8")
-    state = SimpleNamespace(held=threading.Event(), release=threading.Event(), requests=[], tools=[], models=[])
-    original_write_patch = DshWebDaemon._write_patch
-
-    def with_plugin(self):
-        work_dir, env_keys, (patch_path, sig) = original_write_patch(self)
-        patch_data = json.loads(patch_path.read_text(encoding="utf-8"))
-        patch_data.append({"insert": [{"id": "session-counter", "name": str(plugin.resolve())}]})
-        patch_path.write_text(json.dumps(patch_data, ensure_ascii=False), encoding="utf-8")
-        patch_path.chmod(0o600)
-        return work_dir, env_keys, (patch_path, sig)
-
-    class Model(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            rows = payload["messages"]
-            state.requests.append(rows)
-            state.models.append(payload.get("model"))
-            state.tools.append([tool["function"]["name"] for tool in payload.get("tools", [])])
-            if not payload.get("stream"):
-                raw = json.dumps({"choices": [{"message": {"content": "The camera tracks low through warm evening light."}}]}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-
-            def text_of(message):
-                text = message.get("content") or ""
-                return "".join(part.get("text", "") for part in text) if isinstance(text, list) else text
-
-            last = next(row for row in reversed(rows) if not text_of(row).startswith("<system-reminder>"))
-            content = text_of(last)
-            if "MODEL_FAIL" in content:
-                self.send_response(400)
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
-            if last["role"] == "tool":
-                delta, reason = {"role": "assistant", "content": content}, "stop"
-            elif "HOLD_ACTIVE_TURN" in content:
-                state.held.set()
-                state.release.wait(12)
-                delta, reason = {"role": "assistant", "content": "late"}, "stop"
-            elif not payload.get("tools"):
-                delta, reason = {"role": "assistant", "content": "The camera tracks low through warm evening light."}, "stop"
+def patch_env(values: dict[str, str]):
+    old = {k: os.environ.get(k) for k in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for k, prev in old.items():
+            if prev is None:
+                os.environ.pop(k, None)
             else:
-                if "USE_CREATIVE_TOOL " in content:
-                    encoded = content.split("USE_CREATIVE_TOOL ", 1)[1]
-                    (tool, arguments), _ = json.JSONDecoder().raw_decode(encoded)
-                    args = json.dumps(arguments)
-                elif "USE_TIMING" in content:
-                    tool, args = "studio_shot_timing", "{}"
-                else:
-                    tool, args = "test_counter", '{"op":"inspect"}'
-                delta = {
-                    "role": "assistant",
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": "call_" + uuid.uuid4().hex,
-                        "type": "function",
-                        "function": {"name": tool, "arguments": args},
-                    }],
-                }
-                reason = "tool_calls"
-            try:
-                for fragment, finish in [(delta, None), ({}, reason)]:
-                    chunk = {
-                        "id": "chat-test",
-                        "model": payload["model"],
-                        "object": "chat.completion.chunk",
-                        "created": 1,
-                        "choices": [{"index": 0, "delta": fragment, "finish_reason": finish}],
-                    }
-                    self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
-                usage_chunk = {
-                    **chunk,
-                    "choices": [],
-                    "usage": {
-                        "prompt_tokens": 14,
-                        "completion_tokens": 3,
-                        "total_tokens": 17,
-                        "prompt_cache_hit_tokens": 8,
-                        "prompt_cache_miss_tokens": 6,
-                        "prompt_tokens_details": {"cached_tokens": 8},
-                    },
-                }
-                self.wfile.write(b"data: " + json.dumps(usage_chunk).encode() + b"\n\n")
-                self.wfile.write(b"data: [DONE]\n\n")
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                os.environ[k] = prev
 
+
+def _ws_bridge_url(http_url: str) -> str:
+    clean = http_url.rstrip("/")
+    if clean.startswith("https://"):
+        return "wss://" + clean[len("https://"):] + "/api/workflows/agent/dsh/bridge"
+    return "ws://" + clean[len("http://"):] + "/api/workflows/agent/dsh/bridge"
+
+
+@contextmanager
+def stateful_model(directory, *, runtime=None, url: str | None = None):
+    """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""
+    del directory
+    state = SimpleNamespace(
+        held=threading.Event(),
+        release=threading.Event(),
+        connected=threading.Event(),
+        requests=[],
+        tools=[],
+        models=[],
+        commands=[],
+        sessions_seen=set(),
+        session_history={},
+        counter=0,
+        default_model={"provider": "openai", "model": "test"},
+        active_cancels={},
+        cancel_lock=threading.Lock(),
+    )
+
+    prev_enabled = runtime.dsh.enabled if runtime is not None else True
     if runtime is not None:
         runtime.dsh._closing = False
         runtime.dsh.enabled = True
-        runtime.dsh.requested_port = 0
-        runtime.dsh._stop_proc()
-    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server, patch.object(DshWebDaemon, "_write_patch", with_plugin):
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    def build_status() -> dict:
+        studio_providers = []
+        if runtime is not None and getattr(runtime.studio, "llm", None) is not None:
+            for row in runtime.studio.llm.state().get("providers", []):
+                if row.get("key_set") and row.get("models"):
+                    studio_providers.append(row)
+        groups = [
+            {
+                "id": "openai",
+                "name": "OpenAI (Fixture)",
+                "models": [{"id": "test", "name": "test"}, {"id": "test-v2", "name": "test-v2"}],
+            },
+            *[
+                {
+                    "id": f"studio-{row['id']}",
+                    "name": row.get("name") or f"studio-{row['id']}",
+                    "models": [{"id": m, "name": m} for m in row.get("models", [])],
+                }
+                for row in studio_providers
+            ],
+        ]
+        routable_providers = [g["id"] for g in groups]
+        dm = state.default_model
+        routable = bool(
+            dm
+            and dm.get("provider") in routable_providers
+            and any(m["id"] == dm.get("model") for g in groups if g["id"] == dm["provider"] for m in g["models"])
+        )
+        return {
+            "connected": True,
+            "ready": True,
+            "pid": os.getpid(),
+            "host_profile": "web",
+            "host_version": "0.1.0-fixture",
+            "plugin_version": "1.0.0",
+            "web_url": "http://127.0.0.1:3080/?token=fixture-dsh-token",
+            "preset": "colabreel",
+            "busy": False,
+            "default_model": dm,
+            "routable": routable,
+            "groups": groups,
+            "routable_providers": routable_providers,
+            "presets": [{"id": "colabreel", "order": 0}, {"id": "default", "order": 1}],
+            "plugins": [
+                {
+                    "name": "colabreel-dsh-plugin",
+                    "title": "ColabReel 助手插件",
+                    "version": "1.0.0",
+                    "description": "ColabReel 助手端预设与内置技能插件",
+                    "enabled": True,
+                    "installed": True,
+                    "official": False,
+                    "removable": True,
+                }
+            ],
+            "skills": [
+                {"name": "h3-prompt-writing", "description": "MiniMax-H3 视频提示词写作技巧", "source": "colabreel"},
+                {"name": "image-prompt-writing", "description": "图像生成提示词写作技巧", "source": "colabreel"},
+            ],
+            "commands": [
+                {"name": "compact", "description": "压缩当前对话上下文", "args_hint": "", "source": "command"},
+                {"name": "h3-prompt-writing", "description": "编写 MiniMax-H3 视频提示词", "args_hint": "<画面描述>", "source": "skill:colabreel"},
+            ],
+        }
+
+    with ExitStack() as stack:
+        target_url = url
+        if target_url is None:
+            if runtime is None:
+                raise ValueError("stateful_model requires runtime when url is omitted")
+            ws_app = FastAPI()
+
+            @ws_app.websocket("/api/workflows/agent/dsh/bridge")
+            async def _bridge_ws(websocket: WebSocket):
+                await runtime.dsh.handle_websocket(websocket)
+
+            target_url = stack.enter_context(serving(ws_app))
+
+        ws_url = _ws_bridge_url(target_url)
+        token = runtime.dsh.bridge_token if runtime is not None else "fixture-token"
+        stop_flag = threading.Event()
+        thread_error: list[BaseException] = []
+
+        async def run_client() -> None:
+            send_lock = asyncio.Lock()
+            pending_studio: dict[str, asyncio.Future] = {}
+
+            async def send_frame(sock, payload: dict) -> None:
+                async with send_lock:
+                    await sock.send(json.dumps(payload, ensure_ascii=False))
+
+            async def rpc_to_studio(sock, path: str, body: dict) -> dict:
+                req_id = uuid.uuid4().hex
+                fut = asyncio.get_running_loop().create_future()
+                pending_studio[req_id] = fut
+                try:
+                    await send_frame(sock, {"type": "rpc_to_studio", "req_id": req_id, "path": path, "body": body})
+                    msg = await asyncio.wait_for(fut, timeout=15.0)
+                    if not msg.get("ok"):
+                        raise RuntimeError(json.dumps(msg.get("error") or {}, ensure_ascii=False))
+                    return msg.get("result") or {}
+                finally:
+                    pending_studio.pop(req_id, None)
+
+            async def handle_turn(sock, req_id: str, payload: dict) -> None:
+                session_id = str(payload.get("session_id") or "")
+                message = str(payload.get("message") or "")
+                model = str(payload.get("model") or (state.default_model or {}).get("model") or "test")
+                command = payload.get("command")
+                if command:
+                    state.commands.append(command)
+                state.models.append(model)
+                is_reused = session_id in state.sessions_seen
+                state.sessions_seen.add(session_id)
+
+                hist = state.session_history.setdefault(session_id, [])
+                prompt_extra = ""
+                try:
+                    p_res = await rpc_to_studio(sock, "/prompt", {})
+                    prompt_extra = str(p_res.get("text") or "")
+                except Exception:
+                    pass
+                full_msgs = [
+                    *([{"role": "system", "content": prompt_extra}] if prompt_extra else []),
+                    *hist,
+                    {"role": "user", "content": message},
+                ]
+                state.requests.append(full_msgs)
+                state.tools.append([*TOOLS.keys(), "studio_shot_timing", "skill", "working_directory", "test_counter"])
+
+                cancel_ev = threading.Event()
+                with state.cancel_lock:
+                    state.active_cancels[session_id] = cancel_ev
+
+                async def emit(ev: dict) -> None:
+                    await send_frame(sock, {"type": "stream", "req_id": req_id, "event": ev})
+
+                try:
+                    await emit({
+                        "type": "session",
+                        "state": "reused" if is_reused else "new",
+                        "process_id": os.getpid(),
+                    })
+
+                    if "MODEL_FAIL" in message:
+                        await emit({"type": "error", "code": "model_error", "message": "Model request failed"})
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"settled": True}})
+                        return
+
+                    if "HOLD_ACTIVE_TURN" in message:
+                        state.held.set()
+                        deadline = time.monotonic() + float(payload.get("timeout_seconds") or 12.0)
+                        while not cancel_ev.is_set() and not state.release.is_set() and time.monotonic() < deadline:
+                            await asyncio.sleep(0.03)
+                        if cancel_ev.is_set():
+                            await emit({"type": "error", "code": "turn_stopped", "message": "已停止"})
+                        elif time.monotonic() >= deadline and not state.release.is_set():
+                            await emit({"type": "error", "code": "turn_timeout", "message": "本轮对话超时"})
+                        else:
+                            await emit({"type": "done", "message": "late"})
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"settled": True}})
+                        return
+
+                    await emit({"type": "usage", "hit": 8, "miss": 6})
+                    if "USE_CREATIVE_TOOL " in message:
+                        encoded = message.split("USE_CREATIVE_TOOL ", 1)[1]
+                        (tool_name, arguments), _ = json.JSONDecoder().raw_decode(encoded)
+                        rpc_res = await rpc_to_studio(sock, "/tool", {
+                            "session_id": session_id,
+                            "name": tool_name,
+                            "args": arguments,
+                        })
+                        answer = json.dumps(rpc_res, ensure_ascii=False)
+                        await emit({"type": "usage", "hit": 8, "miss": 6})
+                    elif "USE_TIMING" in message:
+                        call_id = "call_" + uuid.uuid4().hex
+                        await emit({"type": "tool_call", "name": "studio_shot_timing", "call_id": call_id, "args": {}})
+                        wf_res = await rpc_to_studio(sock, "/context", {"session_id": session_id})
+                        steps = wf_res.get("steps") or []
+                        script_step = next((s for s in steps if s.get("type") == "llm_script"), None)
+                        video_step = next((s for s in steps if s.get("type") == "video_gen"), None)
+                        shots = int((script_step or {}).get("config", {}).get("scene_count") or 1)
+                        frames = int((video_step or {}).get("config", {}).get("num_frames") or 129)
+                        fps = 24
+                        timing_val = {
+                            "shots": shots,
+                            "frames_per_shot": frames,
+                            "fps": fps,
+                            "total_seconds": round((shots * frames) / fps, 2),
+                        }
+                        await emit({"type": "tool_result", "name": "studio_shot_timing", "call_id": call_id, "args": {}, "ok": True})
+                        answer = json.dumps(timing_val, ensure_ascii=False)
+                        await emit({"type": "usage", "hit": 8, "miss": 6})
+                    else:
+                        ctx = await rpc_to_studio(sock, "/context", {"session_id": session_id})
+                        call_id = "call_" + uuid.uuid4().hex
+                        await emit({"type": "tool_call", "name": "test_counter", "call_id": call_id, "args": {"op": "inspect"}})
+                        state.counter += 1
+                        counter_val = {
+                            "count": state.counter,
+                            "pid": os.getpid(),
+                            "selected": ctx.get("selected_step", ""),
+                            "topic": ctx.get("topic", ""),
+                        }
+                        await emit({"type": "tool_result", "name": "test_counter", "call_id": call_id, "args": {"op": "inspect"}, "ok": True})
+                        answer = json.dumps(counter_val, ensure_ascii=False)
+                        await emit({"type": "usage", "hit": 8, "miss": 6})
+
+                    hist.append({"role": "user", "content": message})
+                    hist.append({"role": "assistant", "content": answer})
+                    await emit({"type": "done", "message": answer})
+                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"settled": True}})
+                except Exception as exc:
+                    await emit({"type": "error", "code": "model_error", "message": str(exc)})
+                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False, "status": 502, "code": "model_error", "error": str(exc)})
+                finally:
+                    with state.cancel_lock:
+                        if state.active_cancels.get(session_id) is cancel_ev:
+                            state.active_cancels.pop(session_id, None)
+
+            async def handle_request(sock, msg: dict) -> None:
+                req_id = msg["req_id"]
+                op = msg.get("op")
+                payload = msg.get("payload") or {}
+                if op == "status":
+                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": build_status()})
+                elif op == "select_model":
+                    provider = str(payload.get("provider") or "").strip()
+                    model = str(payload.get("model") or "").strip()
+                    st = build_status()
+                    group = next((g for g in st["groups"] if g["id"] == provider), None)
+                    if not group or not any(m["id"] == model for m in group["models"]):
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False, "status": 400, "code": "model_unconfigured", "error": "Model not configured"})
+                        return
+                    state.default_model = {"provider": provider, "model": model}
+                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": build_status()})
+                elif op == "stop":
+                    sid = str(payload.get("session_id") or "")
+                    with state.cancel_lock:
+                        ev = state.active_cancels.get(sid)
+                    if ev is not None:
+                        ev.set()
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"state": "cancelled"}})
+                    else:
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"state": "idle"}})
+                elif op == "forget":
+                    sid = str(payload.get("session_id") or "")
+                    state.sessions_seen.discard(sid)
+                    state.session_history.pop(sid, None)
+                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"ok": True}})
+                elif op == "llm":
+                    model = str(payload.get("model") or (state.default_model or {}).get("model") or "test")
+                    provider = str(payload.get("provider") or (state.default_model or {}).get("provider") or "openai")
+                    state.models.append(model)
+                    state.requests.append(list(payload.get("messages") or []))
+                    joined = json.dumps(payload.get("messages") or [], ensure_ascii=False)
+                    if "MODEL_FAIL" in joined:
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False, "status": 502, "code": "model_error", "error": "fixture failure"})
+                        return
+                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {
+                        "text": "The camera tracks low through warm evening light.",
+                        "model": model,
+                        "provider": provider,
+                        "finish_reason": "stop",
+                    }})
+                elif op == "turn":
+                    asyncio.create_task(handle_turn(sock, req_id, payload))
+
+            async with websockets.connect(ws_url) as sock:
+                init_status = build_status()
+                await send_frame(sock, {
+                    "type": "hello",
+                    "token": token,
+                    "protocol": 1,
+                    "host_profile": "web",
+                    "host_version": "0.1.0-fixture",
+                    "plugin_version": "1.0.0",
+                    "pid": os.getpid(),
+                    "web_url": init_status["web_url"],
+                    "status": init_status,
+                })
+                ack = json.loads(await sock.recv())
+                if not ack.get("ok"):
+                    raise RuntimeError(f"Fixture bridge rejected hello: {ack}")
+                state.connected.set()
+
+                async def watchdog() -> None:
+                    while not stop_flag.is_set():
+                        await asyncio.sleep(0.05)
+                    await sock.close()
+
+                wd_task = asyncio.create_task(watchdog())
+                try:
+                    async for raw in sock:
+                        msg = json.loads(raw)
+                        mtype = msg.get("type")
+                        if mtype == "ping":
+                            await send_frame(sock, {"type": "pong", "ts": msg.get("ts")})
+                        elif mtype == "rpc_from_studio":
+                            fut = pending_studio.get(msg.get("req_id"))
+                            if fut and not fut.done():
+                                fut.set_result(msg)
+                        elif mtype == "request":
+                            asyncio.create_task(handle_request(sock, msg))
+                except websockets.exceptions.ConnectionClosed:
+                    pass
+                finally:
+                    wd_task.cancel()
+
+        def worker() -> None:
+            try:
+                asyncio.run(run_client())
+            except BaseException as exc:
+                thread_error.append(exc)
+            finally:
+                state.connected.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
         thread.start()
+        if not state.connected.wait(10.0):
+            raise RuntimeError("Fixture WebSocket bridge failed to connect within 10s")
+        if thread_error:
+            raise thread_error[0]
+
+        # Wait briefly until DshBridge finishes registering self._ws before yielding.
+        if runtime is not None:
+            deadline = time.monotonic() + 5.0
+            while not runtime.dsh.connected and time.monotonic() < deadline:
+                time.sleep(0.01)
+
         try:
-            yield f"http://127.0.0.1:{server.server_port}/v1", state
+            yield f"{target_url}/v1", state
         finally:
             state.release.set()
+            stop_flag.set()
+            thread.join(timeout=5.0)
             if runtime is not None:
-                runtime.dsh._stop_proc()
-            server.shutdown()
-            thread.join()
+                runtime.dsh.enabled = prev_enabled

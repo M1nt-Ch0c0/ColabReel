@@ -1,18 +1,35 @@
-import { ArrowUp, ArrowUpDown, Check, ChevronRight, CircleAlert, ExternalLink, MessageSquare, Minus, PanelRight, Play, Square, Workflow, X } from 'lucide-react'
+import {
+  ArrowUpDown, Check, CircleAlert, ChevronRight, Eye, History,
+  MessageSquare, Minus, PanelRight, Play, SquarePen, Workflow, X,
+} from 'lucide-react'
 import { animate, AnimatePresence, motion, useMotionValue, useReducedMotion } from 'motion/react'
-import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { api, ApiError } from '../../api/client'
-import type { AgentPlugins as Inventory, AgentRunRequest, AgentTool, EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange } from '../../api/types'
+import type {
+  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession,
+  EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange,
+} from '../../api/types'
 import { clamp, requestId } from '../../lib/util'
 import { applyAssistantComposerPatch, assistantComposerContext, useStore } from '../../store/store'
-import { fade, instant, quick, spring, springSmall } from '../../ui/motion'
+import { expand, fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { Seg } from '../../ui/Overlay'
+import { AgentComposer } from './AgentComposer'
+import { AgentConnectGuide } from './AgentConnectGuide'
 import { AgentPlugins } from './AgentPlugins'
-import { AGENT_COPY as C, ERROR_ACTION_LABELS, errorCopy, toolLabel, type ErrorAction, type HarnessErrorCode } from './agentCopy'
+import { AgentStatusCapsule } from './AgentStatusCapsule'
+import {
+  AGENT_COPY as C, ERROR_ACTION_LABELS, errorCopy, relativeTime,
+  type ErrorAction, type HarnessErrorCode,
+} from './agentCopy'
 import { ConflictBar } from './ConflictBar'
-import { WorkflowProposal } from './ProposalCard'
+import { ModelPicker } from './ModelPicker'
 import { OperationCard, operationActive, operationReconciling } from './OperationCard'
+import { WorkflowProposal } from './ProposalCard'
+import { SessionHistoryDrawer, type PendingAction } from './SessionHistoryDrawer'
+import { buildCommands, matchModel, type SlashCommand } from './slashCommands'
+import { ToolBadges } from './ToolBadges'
+import { useAgentSessions } from './useAgentSessions'
 
 export interface AgentBinding {
   editor: EditorSnapshot
@@ -37,6 +54,13 @@ interface Exchange extends Omit<SavedAgentExchange, 'state'> {
   action?: AgentRunRequest | null
   version?: string
   error?: { code?: HarnessErrorCode; runId?: string; unsaved?: boolean }
+}
+
+interface PreviewState {
+  session: AgentSession
+  exchanges: Exchange[]
+  operations: Operation[]
+  hadNewReply: boolean
 }
 
 const chat = C.agent
@@ -98,51 +122,21 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
       ordered.push({ ...own, proposals })
     } else {
       ordered.push({
-        id: row.id, user: row.user, answer: row.answer, state: row.state, tools: row.tools.filter(tool => typeof tool.name === 'string'),
-        applied: own?.applied, action: own?.action, version: own?.version, proposals, operation_id: row.operation_id ?? own?.operation_id,
+        id: row.id, user: row.user, answer: row.answer, state: row.state,
+        tools: row.tools.filter(tool => typeof tool.name === 'string'),
+        applied: own?.applied, action: own?.action, version: own?.version, proposals,
+        operation_id: row.operation_id ?? own?.operation_id,
       })
     }
   }
   return [...ordered, ...tail]
 }
 
-function ToolBadges({ tools, fresh }: { tools: AgentTool[]; fresh: boolean }) {
-  const reduce = useReducedMotion()
-  const [expanded, setExpanded] = useState(false)
-  const badges: (AgentTool & { count: number })[] = []
-  for (const tool of tools) {
-    const previous = badges.at(-1)
-    if (previous?.name === tool.name && previous.op === tool.op) {
-      previous.count++
-      previous.ok = previous.ok === false || tool.ok === false ? false
-        : previous.ok === null || tool.ok === null ? null : true
-    } else {
-      badges.push({ ...tool, count: 1 })
-    }
-  }
-  return <div className="agent-tools">
-    {(expanded ? badges : badges.slice(0, 4)).map(({ name, op, ok, call_id, count }, index) => {
-      const text = toolLabel(name, typeof op === 'string' ? op : undefined)
-      return <motion.span key={call_id ?? index} className="tag agent-tool"
-        initial={reduce || !fresh ? false : { opacity: 0, scale: .85, x: -4 }}
-        animate={{ opacity: 1, scale: 1, x: 0 }} transition={reduce ? instant : { ...springSmall, delay: Math.min(index, 4) * .04 }}>
-        <span className="agent-tool-icon">
-          <AnimatePresence mode="popLayout" initial={false}>
-            <motion.span key={String(ok)} initial={reduce ? false : { opacity: 0, scale: .6 }}
-              animate={{ opacity: 1, scale: 1 }} exit={reduce ? { opacity: 0 } : { opacity: 0, scale: .6 }}
-              transition={reduce ? instant : springSmall}>
-              {ok === null ? <span className="spinner" /> : ok ? <Check size={12} className="tool-ok" />
-                : <CircleAlert size={12} className="tool-failed" aria-label={chat.tools.failedAria(text)} role="img" />}
-            </motion.span>
-          </AnimatePresence>
-        </span>
-        {text}{count > 1 && <span className="tabular">{chat.tools.repeat(count)}</span>}
-      </motion.span>
-    })}
-    {badges.length > 4 && <button className="tag agent-more" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
-      {expanded ? chat.collapse : chat.tools.more(badges.length - 4)}
-    </button>}
-  </div>
+function splitCommandBubble(text: string): { cmd: string; rest: string } | null {
+  if (!text.startsWith('/')) return null
+  const match = /^(\/[^\s]+)([\s\S]*)$/.exec(text)
+  if (!match) return null
+  return { cmd: match[1], rest: match[2] }
 }
 
 export function WorkflowAgent({ binding, selected, selectedShot, clearSelection, open, setOpen }: {
@@ -150,6 +144,15 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   clearSelection: () => void; open: boolean; setOpen: (open: boolean) => void
 }) {
   const reduce = useReducedMotion()
+  const scopeKey = binding.runId || binding.composerScope || (binding.draftId ? 'wr_' + binding.draftId : '')
+  const [activeKey, setActiveKey] = useState(scopeKey)
+  const [resolvedScope, setResolvedScope] = useState('')
+  const [preview, setPreview] = useState<PreviewState | null>(null)
+  const drafts = useRef(new Map<string, string>())
+  const [pending, setPending] = useState<PendingAction | null>(null)
+  const pendingConfirmed = useRef(false)
+  const openAfterScope = useRef<{ scope: string; key: string } | null>(null)
+
   const [exchanges, setExchanges] = useState<Exchange[]>([])
   const exchangeRef = useRef(exchanges)
   exchangeRef.current = exchanges
@@ -161,6 +164,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const [stopping, setStopping] = useState(false)
   const [unread, setUnread] = useState(false)
   const [tab, setTab] = useState<Tab>('chat')
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [slashOpen, setSlashOpen] = useState(false)
+  const [modelOpen, setModelOpen] = useState(false)
+  const [modelQuery, setModelQuery] = useState('')
+  const [clearConfirm, setClearConfirm] = useState(false)
+  const [helpNote, setHelpNote] = useState(false)
+  const [retryingConnect, setRetryingConnect] = useState(false)
   const [inventory, setInventory] = useState<Inventory | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
@@ -176,23 +186,106 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const drag = useRef<{ start: Point; translation: Point; moved: boolean } | null>(null)
   const panel = useRef<HTMLElement>(null)
   const launcher = useRef<HTMLButtonElement>(null)
+  const historyBtn = useRef<HTMLButtonElement>(null)
   const launchRect = useRef<DOMRect | null>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const nearBottom = useRef(true)
+  const immediateScroll = useRef(false)
   const latest = useRef(binding)
   latest.current = binding
-  const shown = useRef({ open, tab })
-  shown.current = { open, tab }
-  const request = useRef<{ controller: AbortController; id: string; started: boolean } | null>(null)
-  const key = binding.runId || binding.composerScope || (binding.draftId ? 'wr_' + binding.draftId : '')
+  const shown = useRef({ open, tab, drawerOpen, preview: !!preview })
+  shown.current = { open, tab, drawerOpen, preview: !!preview }
+  const request = useRef<{ controller: AbortController; id: string; started: boolean; key: string } | null>(null)
+
   const step = binding.editor.workflow.steps.find(item => item.id === selected)
   const titleId = useId()
+  const drawerId = useId()
   const settings = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
   const dsh = useStore(s => s.dsh)
+  const loadDsh = useStore(s => s.loadDsh)
   const colabAuthed = useStore(s => s.status?.colab.authed)
   const locked = !!binding.locked
+  const connected = !!dsh?.connected
+
+  const sessionsHook = useAgentSessions(scopeKey)
+  const commands = useMemo(() => buildCommands(dsh?.commands), [dsh?.commands])
+
+  const prevScopeRef = useRef(scopeKey)
+  const activeKeyRef = useRef(activeKey)
+  activeKeyRef.current = activeKey
+  const inputRef = useRef(input)
+  inputRef.current = input
+
+  function switchActiveSession(nextKey: string, preserveInput = false) {
+    if (activeKeyRef.current && !preserveInput) {
+      drafts.current.set(activeKeyRef.current, inputRef.current)
+    }
+    setExchanges([])
+    setOperations([])
+    operationRef.current = []
+    operationVersion.current++
+    setPreview(null)
+    setClearConfirm(false)
+    setHelpNote(false)
+    setSlashOpen(false)
+    setModelOpen(false)
+    immediateScroll.current = true
+    setActiveKey(nextKey)
+    if (!preserveInput) {
+      setInput(drafts.current.get(nextKey) ?? '')
+    }
+  }
+
+  // 上下文（scopeKey）切换或首次挂载时，解析当前上下文的活动会话
+  useEffect(() => {
+    const scopeChanged = prevScopeRef.current !== scopeKey
+    if (scopeChanged) {
+      if (prevScopeRef.current) drafts.current.set(activeKeyRef.current, inputRef.current)
+      prevScopeRef.current = scopeKey
+      setExchanges([])
+      setOperations([])
+      operationRef.current = []
+      operationVersion.current++
+      setPreview(null)
+      setPending(null)
+      pendingConfirmed.current = false
+      setClearConfirm(false)
+      setHelpNote(false)
+      setActiveKey(scopeKey)
+      setInput(drafts.current.get(scopeKey) ?? '')
+    }
+    if (!scopeKey) {
+      setResolvedScope('')
+      return
+    }
+    let alive = true
+    const targetOpen = openAfterScope.current
+    if (targetOpen && targetOpen.scope === scopeKey) {
+      openAfterScope.current = null
+      void api.wf.activateSession(targetOpen.key).then(activated => {
+        if (!alive) return
+        if (activated.key !== activeKeyRef.current) switchActiveSession(activated.key)
+        setResolvedScope(scopeKey)
+      }).catch(() => {
+        if (alive) setResolvedScope(scopeKey)
+      })
+      return () => { alive = false }
+    }
+    void api.wf.sessions({ scope: scopeKey, limit: 30 }).then(res => {
+      if (!alive) return
+      const activeSession = res.sessions.find(s => s.scope === scopeKey && s.active)
+      const resolvedKey = activeSession?.key || scopeKey
+      if (resolvedKey !== activeKeyRef.current) {
+        switchActiveSession(resolvedKey)
+      }
+      setResolvedScope(scopeKey)
+    }).catch(() => {
+      if (alive) setResolvedScope(scopeKey)
+    })
+    return () => { alive = false }
+  }, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
   function rememberOperations(incoming: Operation[], polled = false) {
     const previous = operationRef.current
@@ -221,16 +314,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const watching = operations.some(op => operationActive(op.state))
   const reconciling = open && !watching && operations.some(operationReconciling)
   useEffect(() => {
-    if (!key) return
+    if (!activeKey || resolvedScope !== scopeKey) return
     let active = true
     let timer = 0
     let reconcileAttempt = 0
     setSyncStalled(false)
     async function poll() {
-      const version = operationVersion.current
+      const ver = operationVersion.current
       try {
-        const result = await api.wf.operations(key)
-        if (active && version === operationVersion.current) rememberOperations(result.operations, true)
+        const result = await api.wf.operations(activeKey)
+        if (active && ver === operationVersion.current) rememberOperations(result.operations, true)
       } catch { /* The next poll will reload the ledger. */ }
       if (!active) return
       if (operationRef.current.some(op => operationActive(op.state))) {
@@ -247,16 +340,46 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     }
     void poll()
     return () => { active = false; clearTimeout(timer) }
-  }, [key, open, watching, reconciling, colabAuthed, syncNonce]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeKey, scopeKey, resolvedScope, open, watching, reconciling, colabAuthed, syncNonce]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!open || !key) return
+    if (!open || !activeKey || resolvedScope !== scopeKey) return
     let active = true
-    api.wf.conversation(key).then(({ exchanges: saved }) => {
+    api.wf.conversation(activeKey).then(({ exchanges: saved }) => {
       if (active) setExchanges(current => mergeHistory(saved, current))
     }).catch(() => { if (active) toast(C.toast.historyFailed, 'err') })
     return () => { active = false }
-  }, [key, open, toast])
+  }, [activeKey, scopeKey, resolvedScope, open, toast])
+
+  // 面板打开且离线时轮询连接状态：4 秒 × 3 次，之后 15 秒一次；连上或关闭后停止
+  useEffect(() => {
+    if (!open) return
+    if (dsh === null) {
+      void loadDsh()
+      return
+    }
+    if (dsh.connected) return
+    let alive = true
+    let attempts = 0
+    let timer = 0
+    function scheduleNext() {
+      const delay = attempts < 3 ? 4000 : 15000
+      timer = window.setTimeout(async () => {
+        attempts++
+        await loadDsh()
+        if (alive && !useStore.getState().dsh?.connected) scheduleNext()
+      }, delay)
+    }
+    scheduleNext()
+    return () => { alive = false; clearTimeout(timer) }
+  }, [open, dsh?.connected, dsh === null, loadDsh])
+
+  // 打开历史抽屉时拉取会话列表
+  useEffect(() => {
+    if (open && drawerOpen) {
+      void sessionsHook.reload()
+    }
+  }, [open, drawerOpen, sessionsHook.reload])
 
   useEffect(() => {
     if (!open) return
@@ -264,7 +387,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     setLoadFailed(false)
     api.wf.plugins().then(data => { if (active) setInventory(data) }).catch(() => { if (active) setLoadFailed(true) })
     return () => { active = false }
-  }, [open, loadAttempt])
+  }, [open, loadAttempt, dsh?.connected])
 
   useEffect(() => () => { request.current?.controller.abort() }, [])
   useEffect(() => {
@@ -275,6 +398,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       drag.current = null
       x.jump(0)
       y.jump(0)
+      setSlashOpen(false)
+      setModelOpen(false)
       setScreen(screenDock())
       setFree(false)
       setSheetTop(false)
@@ -295,20 +420,32 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!open || tab !== 'chat') return
+    if (!open || tab !== 'chat' || drawerOpen) return
     nearBottom.current = true
     setJump(false)
     setUnread(false)
     if (log.current) log.current.scrollTop = log.current.scrollHeight
-    if (matchMedia('(pointer: fine)').matches) composer.current?.focus({ preventScroll: true })
-  }, [open, tab])
+    if (matchMedia('(pointer: fine)').matches && !preview && connected) {
+      composer.current?.focus({ preventScroll: true })
+    }
+  }, [open, tab, drawerOpen]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = log.current
-    if (open && tab === 'chat' && element && nearBottom.current) {
+    if (!open || tab !== 'chat' || drawerOpen || !element) return
+    if (immediateScroll.current) {
+      element.scrollTop = element.scrollHeight
+      nearBottom.current = true
+      setJump(false)
+      if (exchanges.length > 0 || operations.length > 0 || preview || helpNote) {
+        immediateScroll.current = false
+      }
+      return
+    }
+    if (nearBottom.current) {
       element.scrollTo({ top: element.scrollHeight, behavior: reduce ? 'auto' : 'smooth' })
     }
-  }, [exchanges, operations, open, tab, reduce])
+  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce])
 
   function openPanel() {
     launchRect.current = launcher.current?.getBoundingClientRect() ?? null
@@ -319,6 +456,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   function close() {
     setOrigin(launchRect.current)
     setExchanges(rows => rows.map(row => row.fresh ? { ...row, fresh: false } : row))
+    setSlashOpen(false)
+    setModelOpen(false)
     setOpen(false)
     requestAnimationFrame(() => launcher.current?.focus({ preventScroll: true }))
   }
@@ -327,6 +466,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (tab === next) return
     setExchanges(rows => rows.map(row => row.fresh ? { ...row, fresh: false } : row))
     if (next === 'chat') setUnread(false)
+    setSlashOpen(false)
+    setModelOpen(false)
     setTab(next)
   }
 
@@ -348,6 +489,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   function movePanel(point: Point, targetDock: 'free' | Dock) {
     const element = panel.current
     if (!element) return
+    setSlashOpen(false)
+    setModelOpen(false)
     moveAnimation.current?.stop()
     moveAnimation.current = null
     const target = inside(element, point)
@@ -385,6 +528,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   function moveAside() {
     const element = panel.current
     if (!element) return
+    setSlashOpen(false)
+    setModelOpen(false)
     if (screen === 'sheet') { setSheetTop(value => !value); return }
     const current = element.getBoundingClientRect()
     const gap = screen === 'right' ? 16 : 20
@@ -404,6 +549,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   function dragStart(event: PointerEvent<HTMLElement>) {
     if (screen === 'sheet' || event.button !== 0 || (event.target as Element).closest('button')) return
+    setSlashOpen(false)
+    setModelOpen(false)
     moveAnimation.current?.stop()
     moveAnimation.current = null
     pendingJump.current = null
@@ -443,16 +590,17 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     }))
   }
 
-  function fill(text: string) {
-    if (latest.current.locked) return
+  function fill(text: string, opts?: { force?: boolean }) {
+    if (latest.current.locked || (preview && !opts?.force)) return
     setInput(text)
-    composer.current?.focus()
+    requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
   }
 
-  async function send(text: string, consumeDraft = false) {
+  async function send(text: string, consumeDraft = false, command?: AgentCommandCall) {
     const message = text.trim()
-    if (!message || request.current || latest.current.locked) return
-    const active = { controller: new AbortController(), id: requestId(), started: false }
+    if (!message || request.current || latest.current.locked || preview) return
+    const targetKey = activeKeyRef.current
+    const active = { controller: new AbortController(), id: requestId(), started: false, key: targetKey }
     const { id, controller } = active
     request.current = active
     setBusy(true)
@@ -473,10 +621,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const done = await api.wf.agentTurn({
         ...base.editor, selected_step: selected, selected_shot: selectedShot?.id,
         run_id: base.runId, draft_id: base.draftId, turn_id: id, message,
+        conversation_key: targetKey || undefined,
+        command: command ?? undefined,
         history: turnHistory(exchangeRef.current),
-        workspace: base.workspace, composer_scope: base.composerScope, composer: base.workspace ? assistantComposerContext() : undefined,
+        workspace: base.workspace, composer_scope: base.composerScope,
+        composer: base.workspace ? assistantComposerContext() : undefined,
       }, controller.signal, event => {
         if (event.type === 'started') active.started = true
+        if (event.type === 'session' && event.key && event.title) {
+          sessionsHook.upsertSession({ key: event.key, title: event.title })
+        }
         if (event.type === 'error') {
           if (event.run_updated?.length) for (const update of event.run_updated) latest.current.onShotUpdate?.(update)
           if (event.refresh_run) needsRunRefresh = true
@@ -578,6 +732,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       setBusy(false)
       setStopping(false)
       if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
+      if (shown.current.preview) {
+        setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
+      }
+      if (shown.current.drawerOpen) {
+        void sessionsHook.reload()
+      }
     }
   }
 
@@ -585,20 +745,301 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     const active = request.current
     if (!active || stopping) return
     setStopping(true)
-    if (key && active.started) {
+    if (active.key && active.started) {
       try {
-        if ((await api.wf.stopTurn(key, active.id)).stopped) return
+        if ((await api.wf.stopTurn(active.key, active.id)).stopped) return
       } catch { /* A disconnected stream is cancelled by the server. */ }
     }
     active.controller.abort()
   }
 
+  function openHostSettings() {
+    settings('settings', { focus: 'host' })
+  }
+
   function errorAction(action: ErrorAction, item: Exchange) {
     if (action === 'edit') fill(item.user)
     if (action === 'retry' || action === 'regenerate') void send(item.user)
-    if (action === 'openModelSettings') settings('settings', { focus: 'llm' })
+    if (action === 'openModelSettings' || action === 'openHostSettings') openHostSettings()
     if (action === 'openCompute') settings('settings')
     if (action === 'openRun' && item.error?.runId) binding.openRun(item.error.runId)
+  }
+
+  async function executeNewSession() {
+    try {
+      const created = await sessionsHook.create({
+        scope: scopeKey,
+        workspace: binding.workspace ?? 'workflow',
+        run_id: binding.runId ?? null,
+        draft_id: binding.draftId ?? null,
+        composer_scope: binding.composerScope ?? null,
+      })
+      switchActiveSession(created.key)
+      setDrawerOpen(false)
+      setTab('chat')
+    } catch (err) {
+      toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
+    }
+  }
+
+  async function executeSwitchSession(targetKey: string) {
+    try {
+      await sessionsHook.activate(targetKey)
+      switchActiveSession(targetKey)
+      setDrawerOpen(false)
+      setTab('chat')
+    } catch (err) {
+      toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
+    }
+  }
+
+  async function executeClearSession() {
+    try {
+      const target = activeKeyRef.current
+      const res = await sessionsHook.remove(target)
+      const nextKey = res.next_active?.key || scopeKey
+      drafts.current.delete(target)
+      setClearConfirm(false)
+      switchActiveSession(nextKey)
+    } catch (err) {
+      toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
+    }
+  }
+
+  async function executeDeleteSession(targetKey: string) {
+    try {
+      const res = await sessionsHook.remove(targetKey)
+      if (targetKey === activeKeyRef.current) {
+        const nextKey = res.next_active?.key || scopeKey
+        drafts.current.delete(targetKey)
+        switchActiveSession(nextKey)
+      }
+    } catch (err) {
+      toast(err instanceof ApiError && err.code === 'session_busy'
+        ? errorCopy('session_busy').text
+        : chat.session.removeFailed, 'err')
+    }
+  }
+
+  function handleNewSessionClick() {
+    if (busy) {
+      setPending({ kind: 'new' })
+      return
+    }
+    void executeNewSession()
+  }
+
+  async function handleOpenSession(s: AgentSession) {
+    if (s.key === activeKey) {
+      setPreview(null)
+      setDrawerOpen(false)
+      setTab('chat')
+      return
+    }
+    if (s.scope === scopeKey) {
+      if (busy) {
+        setPending({ kind: 'switch', key: s.key })
+        return
+      }
+      await executeSwitchSession(s.key)
+      return
+    }
+    try {
+      const [{ exchanges: saved }, opsRes] = await Promise.all([
+        api.wf.conversation(s.key),
+        api.wf.operations(s.key).catch(() => ({ operations: [] as Operation[] })),
+      ])
+      setPreview({
+        session: s,
+        exchanges: saved.map(row => ({
+          id: row.id,
+          user: row.user,
+          answer: row.answer,
+          state: row.state,
+          tools: row.tools.filter(t => typeof t.name === 'string'),
+          proposals: row.proposals,
+          operation_id: row.operation_id,
+          fresh: false,
+        })),
+        operations: opsRes.operations,
+        hadNewReply: false,
+      })
+      setDrawerOpen(false)
+      setTab('chat')
+    } catch {
+      toast(C.toast.historyFailed, 'err')
+    }
+  }
+
+  async function handleDeleteSession(s: AgentSession) {
+    if (s.running) return
+    if (s.key === activeKey && busy) {
+      setPending({ kind: 'delete', key: s.key })
+      return
+    }
+    await executeDeleteSession(s.key)
+  }
+
+  function runPendingAction(action: PendingAction) {
+    if (action.kind === 'new') void executeNewSession()
+    else if (action.kind === 'switch' && action.key) void executeSwitchSession(action.key)
+    else if (action.kind === 'clear') void executeClearSession()
+    else if (action.kind === 'delete' && action.key) void executeDeleteSession(action.key)
+  }
+
+  function handleConfirmPending() {
+    if (!pending) return
+    if (!request.current) {
+      pendingConfirmed.current = false
+      const action = pending
+      setPending(null)
+      runPendingAction(action)
+      return
+    }
+    pendingConfirmed.current = true
+    void stop()
+  }
+
+  function handleCancelPending() {
+    pendingConfirmed.current = false
+    setPending(null)
+  }
+
+  useEffect(() => {
+    if (busy || !pending) return
+    if (pendingConfirmed.current) {
+      pendingConfirmed.current = false
+      const action = pending
+      setPending(null)
+      runPendingAction(action)
+    } else {
+      setPending(null)
+    }
+  }, [busy, pending]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  function handleOpenAndContinue(s: AgentSession) {
+    if (!s.run_id) return
+    openAfterScope.current = { scope: s.run_id, key: s.key }
+    setPreview(null)
+    binding.openRun(s.run_id)
+  }
+
+  async function handleCommand(cmd: SlashCommand, args: string) {
+    if (cmd.source === 'app') {
+      switch (cmd.name) {
+        case 'new':
+          setInput('')
+          handleNewSessionClick()
+          return
+        case 'clear':
+          setInput('')
+          if (busy) setPending({ kind: 'clear' })
+          else setClearConfirm(true)
+          return
+        case 'history':
+          setInput('')
+          setDrawerOpen(true)
+          return
+        case 'model': {
+          setInput('')
+          const q = args.trim()
+          if (!q) {
+            setModelQuery('')
+            setModelOpen(true)
+            return
+          }
+          const matches = matchModel(dsh?.groups ?? [], dsh?.routable_providers ?? [], q)
+          if (matches.length === 1) {
+            const pick = matches[0]
+            try {
+              const next = await api.wf.selectDshModel(pick.provider, pick.model)
+              useStore.setState({ dsh: next, modelSource: 'dsh' })
+              toast(chat.model.switched(pick.model), 'ok')
+            } catch (err) {
+              toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
+            }
+          } else {
+            setModelQuery(q)
+            setModelOpen(true)
+          }
+          return
+        }
+        case 'plugins':
+          setInput('')
+          selectTab('plugins')
+          return
+        case 'timing':
+          setInput('')
+          void send(chat.suggestions.timing.prompt, false)
+          return
+        case 'stop':
+          setInput('')
+          void stop()
+          return
+        case 'help':
+          setInput('')
+          setHelpNote(true)
+          immediateScroll.current = true
+          return
+      }
+    }
+    const rawText = args.trim() ? `/${cmd.name} ${args.trim()}` : `/${cmd.name}`
+    void send(rawText, true, {
+      name: cmd.name,
+      args: args.trim(),
+      source: cmd.rawSource ?? cmd.source,
+    })
+  }
+
+  async function retryConnect() {
+    setRetryingConnect(true)
+    try { await loadDsh() }
+    finally { setRetryingConnect(false) }
+  }
+
+  function handlePanelKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      if (slashOpen) {
+        setSlashOpen(false)
+        return
+      }
+      if (modelOpen) {
+        setModelOpen(false)
+        return
+      }
+      if (pending) {
+        handleCancelPending()
+        return
+      }
+      if (clearConfirm) {
+        setClearConfirm(false)
+        return
+      }
+      if (drawerOpen) {
+        setDrawerOpen(false)
+        requestAnimationFrame(() => historyBtn.current?.focus({ preventScroll: true }))
+        return
+      }
+      if (preview) {
+        setPreview(null)
+        return
+      }
+      close()
+      return
+    }
+
+    if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const target = event.target as Element | null
+      if (target?.matches('input, textarea, select')) return
+      if (locked || preview || !connected || tab !== 'chat' || drawerOpen) return
+      event.preventDefault()
+      setInput('/')
+      setSlashOpen(true)
+      requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
+    }
   }
 
   const suggestions = binding.workspace ? chat.suggestions[binding.workspace]
@@ -606,11 +1047,97 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     : step.type === 'llm_script' ? [chat.suggestions.sceneCount(step.config.scene_count === 5 ? 3 : 5), chat.suggestions.polish, chat.suggestions.step]
     : step.type === 'h3_prompt' ? [chat.suggestions.polish, chat.suggestions.step] : [chat.suggestions.step]
   const choices = !binding.workspace && (inventory?.running ?? true) ? [...suggestions.slice(0, 2), chat.suggestions.timing] : suggestions
-  const dshUrl = inventory?.web_url || dsh?.web_url
   const emptyHeading = binding.workspace ? chat.empty[binding.workspace] : step ? chat.empty.step : chat.empty.workflow
   const activeVersion = version(binding.editor)
-  const operationOwners = new Map(exchanges.flatMap(item => item.operation_id ? [[item.operation_id, item.id] as const] : []))
+  const displayExchanges = preview ? preview.exchanges : exchanges
+  const displayOperations = preview ? preview.operations : operations
+  const operationOwners = new Map(displayExchanges.flatMap(item => item.operation_id ? [[item.operation_id, item.id] as const] : []))
   const panelTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
+
+  const composerDisabled = locked || !!preview || !connected
+  const composerPlaceholder = preview
+    ? chat.composer.placeholderPreview
+    : !connected
+      ? chat.composer.placeholderOffline
+      : step
+        ? chat.composer.placeholderStep
+        : chat.composer.placeholder
+
+  const commandState = {
+    busy,
+    locked,
+    connected,
+    previewing: !!preview,
+    empty: !exchanges.length && !operations.length,
+  }
+
+  const composerBanner = (
+    <AnimatePresence initial={false}>
+      {pending && !drawerOpen && (
+        <motion.div
+          key="busy-pending"
+          className="agent-confirm-wrap"
+          initial={reduce ? false : { height: 0, opacity: 0 }}
+          animate={{ height: 'auto', opacity: 1 }}
+          exit={reduce ? { opacity: 0 } : { height: 0, opacity: 0 }}
+          transition={reduce ? instant : expand}
+        >
+          <div className="warnbox agent-confirm" role="alert">
+            <CircleAlert size={14} />
+            <span className="grow">{chat.pending.ask}</span>
+            <div className="agent-confirm-actions">
+              <button type="button" className="btn sm ghost" onClick={handleCancelPending}>
+                {chat.pending.wait}
+              </button>
+              <button type="button" className="btn sm primary" onClick={handleConfirmPending}>
+                {chat.pending.confirm[pending.kind]}
+              </button>
+            </div>
+          </div>
+        </motion.div>
+      )}
+      {clearConfirm && !pending && (
+        <motion.div
+          key="clear-confirm"
+          className="agent-confirm-wrap"
+          initial={reduce ? false : { height: 0, opacity: 0 }}
+          animate={{ height: 'auto', opacity: 1 }}
+          exit={reduce ? { opacity: 0 } : { height: 0, opacity: 0 }}
+          transition={reduce ? instant : expand}
+        >
+          <div className="warnbox agent-confirm" role="alert">
+            <CircleAlert size={14} />
+            <span className="grow">{chat.clear.ask}</span>
+            <div className="agent-confirm-actions">
+              <button type="button" className="btn sm ghost" onClick={() => setClearConfirm(false)}>
+                {chat.clear.cancel}
+              </button>
+              <button type="button" className="btn sm danger" onClick={() => void executeClearSession()}>
+                {chat.clear.confirm}
+              </button>
+            </div>
+          </div>
+        </motion.div>
+      )}
+      {!connected && dsh !== null && (displayExchanges.length > 0 || displayOperations.length > 0) && !preview && (
+        <motion.div
+          key="offline-bar"
+          className="agent-offline"
+          initial={reduce ? false : { height: 0, opacity: 0 }}
+          animate={{ height: 'auto', opacity: 1 }}
+          exit={reduce ? { opacity: 0 } : { height: 0, opacity: 0 }}
+          transition={reduce ? instant : expand}
+        >
+          <span className="dot bad" />
+          <span className="grow">{chat.host.offlineBar}</span>
+          <button type="button" className="mini-link" onClick={openHostSettings}>
+            {chat.host.offlineAction}
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  )
+
   return createPortal(<AnimatePresence initial={false}>
     {!open ? <motion.button key="launch" ref={launcher} className="agent-launch glass" aria-haspopup="dialog" aria-expanded={false}
       data-composer={binding.workspace}
@@ -629,56 +1156,173 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       transition={panelTransition}
       onAnimationStart={() => { panel.current?.setAttribute('data-animating', '') }}
       onAnimationComplete={() => { panel.current?.removeAttribute('data-animating') }}
-      onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); close() } }}>
+      onKeyDown={handlePanelKeyDown}>
       <header className="agent-head" onPointerDown={dragStart} onPointerMove={dragMove} onPointerUp={dragEnd} onLostPointerCapture={dragEnd}
         onDoubleClick={event => { if (!(event.target as Element).closest('button')) resetDock() }}>
         <h2 id={titleId}>{chat.title}</h2>
         <Seg value={tab} onChange={selectTab} options={[...tabs]} ariaLabel={chat.tabs.aria} /><span className="grow" />
-        {dshUrl && <a className="iconbtn sm" href={dshUrl} target="_blank" rel="noopener noreferrer" aria-label="打开 dsh-web" title="打开 dsh-web">
-          <ExternalLink size={15} />
-        </a>}
-        <button className="iconbtn sm" aria-label={dock === 'sheet' ? sheetTop ? chat.moveDown : chat.moveUp : chat.moveAside} onClick={moveAside}>
+        <button
+          ref={historyBtn}
+          type="button"
+          className="iconbtn sm"
+          aria-label={chat.session.open}
+          aria-expanded={drawerOpen}
+          aria-controls={drawerId}
+          data-open={drawerOpen ? '' : undefined}
+          onClick={() => {
+            setSlashOpen(false)
+            setModelOpen(false)
+            setDrawerOpen(v => !v)
+          }}
+        >
+          <History size={16} />
+        </button>
+        <button type="button" className="iconbtn sm" aria-label={chat.session.new} onClick={handleNewSessionClick}>
+          <SquarePen size={16} />
+        </button>
+        <button type="button" className="iconbtn sm" aria-label={dock === 'sheet' ? sheetTop ? chat.moveDown : chat.moveUp : chat.moveAside} onClick={moveAside}>
           {dock === 'sheet' ? <ArrowUpDown size={16} /> : <PanelRight size={16} />}
         </button>
-        <button className="iconbtn sm" aria-label={chat.collapse} onClick={close}><Minus size={17} /></button>
+        <button type="button" className="iconbtn sm" aria-label={chat.collapse} onClick={close}><Minus size={17} /></button>
       </header>
+
+      <SessionHistoryDrawer
+        id={drawerId}
+        open={drawerOpen}
+        scopeKey={scopeKey}
+        activeKey={activeKey}
+        sessions={sessionsHook.sessions}
+        failed={sessionsHook.failed}
+        pending={pending}
+        onRetry={() => void sessionsHook.reload()}
+        onClose={() => {
+          setDrawerOpen(false)
+          requestAnimationFrame(() => historyBtn.current?.focus({ preventScroll: true }))
+        }}
+        onNew={handleNewSessionClick}
+        onOpen={s => void handleOpenSession(s)}
+        onDelete={handleDeleteSession}
+        onConfirmPending={handleConfirmPending}
+        onCancelPending={handleCancelPending}
+      />
+
       <motion.div key={tab} className="agent-tab" initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }}
         transition={reduce ? instant : quick}>
-        {tab === 'plugins' ? <AgentPlugins data={inventory} loadFailed={loadFailed} retry={() => setLoadAttempt(value => value + 1)}
-          disabled={busy || locked}
-          tryTiming={() => { selectTab('chat'); void send(chat.suggestions.timing.prompt, false) }} /> : <>
+        {tab === 'plugins' ? (
+          <AgentPlugins
+            data={inventory}
+            dsh={dsh}
+            commands={commands}
+            loadFailed={loadFailed}
+            retry={() => setLoadAttempt(value => value + 1)}
+            disabled={busy || locked || !connected}
+            tryTiming={() => { selectTab('chat'); void send(chat.suggestions.timing.prompt, false) }}
+            onPickCommand={cmd => {
+              selectTab('chat')
+              setPreview(null)
+              fill(`/${cmd.name} `, { force: true })
+            }}
+          />
+        ) : <>
           <div className="agent-context" aria-label={chat.context.aria}>
-            <Workflow size={14} /><span data-user-content>{binding.editor.workflow.name}</span>
-            {step && <><ChevronRight size={12} /><b data-user-content>{step.name.replace(/^\d+[.、]\s*/, '')}</b>
-              {selectedShot && <><ChevronRight size={12} /><span>{chat.context.shot(selectedShot.n)}</span></>}
-              <button className="iconbtn sm" aria-label={chat.context.clear} onClick={clearSelection}><X size={13} /></button>
-            </>}
+            <Workflow size={14} />
+            {preview ? (
+              <span>
+                {chat.session.workspace[preview.session.workspace ?? 'workflow']}
+                {' · '}
+                {preview.session.title ? <span data-user-content="">{preview.session.title}</span> : chat.session.untitled}
+              </span>
+            ) : (
+              <>
+                <span data-user-content="">{binding.editor.workflow.name}</span>
+                {step && <><ChevronRight size={12} /><b data-user-content="">{step.name.replace(/^\d+[.、]\s*/, '')}</b>
+                  {selectedShot && <><ChevronRight size={12} /><span>{chat.context.shot(selectedShot.n)}</span></>}
+                  <button type="button" className="iconbtn sm" aria-label={chat.context.clear} onClick={clearSelection}><X size={13} /></button>
+                </>}
+              </>
+            )}
           </div>
           <div className="agent-history">
-            <div ref={log} className="agent-log" role="log" aria-live="polite" aria-label={chat.status.historyAria}
+            {preview && (
+              <div className="agent-preview-bar">
+                <Eye size={14} />
+                <span className="agent-preview-title">
+                  {chat.session.viewingPrefix}
+                  {preview.session.title ? <span data-user-content="">{preview.session.title}</span> : chat.session.untitled}
+                  {' · '}
+                  {relativeTime(preview.session.updated_at)}
+                </span>
+                <div className="agent-preview-actions">
+                  {preview.hadNewReply && (
+                    <span className="agent-preview-new">
+                      <span className="badge-dot" />
+                      {chat.session.newReply}
+                    </span>
+                  )}
+                  <button type="button" className="btn sm ghost" onClick={() => setPreview(null)}>
+                    {chat.session.backToCurrent}
+                  </button>
+                  {preview.session.run_id && (
+                    <button type="button" className="btn sm primary" onClick={() => handleOpenAndContinue(preview.session)}>
+                      {chat.session.openAndContinue}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            <motion.div
+              key={preview ? `preview-${preview.session.key}` : activeKey}
+              ref={log}
+              className="agent-log"
+              role="log"
+              aria-live="polite"
+              aria-label={chat.status.historyAria}
+              initial={reduce ? false : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={reduce ? instant : quick}
               onScroll={event => {
                 const element = event.currentTarget
                 nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight <= 48
                 setJump(!nearBottom.current)
-              }}>
-              {!exchanges.length && !operations.length && <div className="agent-empty">
-                <h3>{emptyHeading}</h3>
-                {choices.map(item => <button key={item.label} disabled={locked} onClick={() => fill(item.prompt)}>
-                  {item.label}<ChevronRight size={14} />
-                </button>)}
-              </div>}
-              {exchanges.map(item => {
-                const fresh = item.fresh && !reduce
+              }}
+            >
+              {!displayExchanges.length && !displayOperations.length && (
+                !preview && dsh !== null && !connected ? (
+                  <AgentConnectGuide
+                    onOpenSettings={openHostSettings}
+                    onRetry={() => void retryConnect()}
+                    retrying={retryingConnect}
+                  />
+                ) : (
+                  <div className="agent-empty">
+                    <h3>{emptyHeading}</h3>
+                    {choices.map(item => <button type="button" key={item.label} disabled={locked || !!preview} onClick={() => fill(item.prompt)}>
+                      {item.label}<ChevronRight size={14} />
+                    </button>)}
+                  </div>
+                )
+              )}
+              {displayExchanges.map(item => {
+                const fresh = item.fresh && !reduce && !preview
                 const info = errorCopy(item.error?.code)
                 const actions: ErrorAction[] = info.action && info.action !== 'edit' ? [info.action, 'edit'] : ['edit']
-                const action = item.action
+                const action = preview ? null : item.action
                 const operation = operationOwners.get(item.operation_id ?? '') === item.id
-                  ? operations.find(op => op.operation_id === item.operation_id) : undefined
+                  ? displayOperations.find(op => op.operation_id === item.operation_id) : undefined
                 const target = action?.step_id && binding.editor.workflow.steps.find(node => node.id === action.step_id && node.enabled)
+                const cmdParts = splitCommandBubble(item.user)
                 return <div key={item.id} className="agent-exchange">
-                  <motion.p className="agent-user" data-user-content style={{ originX: 1, originY: 1, whiteSpace: 'pre-wrap' }}
-                    initial={fresh ? { opacity: 0, y: 8, scale: .98 } : false} animate={{ opacity: 1, y: 0, scale: 1 }}
-                    transition={panelTransition}>{item.user}</motion.p>
+                  <motion.p
+                    className="agent-user"
+                    data-user-content=""
+                    data-command={cmdParts ? '' : undefined}
+                    style={{ originX: 1, originY: 1, whiteSpace: 'pre-wrap' }}
+                    initial={fresh ? { opacity: 0, y: 8, scale: .98 } : false}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    transition={panelTransition}
+                  >
+                    {cmdParts ? <><span className="agent-cmd">{cmdParts.cmd}</span>{cmdParts.rest}</> : item.user}
+                  </motion.p>
                   {!!item.tools.length && <ToolBadges tools={item.tools} fresh={!!fresh} />}
                   {item.answer && <motion.p className="agent-answer" data-user-content="answer" style={{ whiteSpace: 'pre-wrap' }}
                     initial={fresh ? { opacity: 0, y: 4 } : false} animate={{ opacity: 1, y: 0 }}
@@ -688,25 +1332,25 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     <Check size={12} />{item.applied}
                   </motion.span>}
                   {item.proposals?.slice(-2).map(proposal => <WorkflowProposal key={proposal.proposal_id} proposal={proposal}
-                    variant="panel" animateEntry={!!item.fresh} disabled={locked || busy || binding.status === 'running'}
+                    variant="panel" animateEntry={!!item.fresh && !preview} disabled={!!preview || locked || !connected || busy || binding.status === 'running'}
                     beforeWrite={() => latest.current.beforeSend?.() ?? Promise.resolve(true)}
                     onUpdate={(update, output) => latest.current.onShotUpdate?.(update, output)}
                     onChange={next => updateProposal(item.id, proposal.proposal_id, next)}
                     onRegenerateComposer={() => void send(proposal.target.instruction)}
                     onDismiss={() => updateProposal(item.id, proposal.proposal_id)} />)}
                   {operation && <OperationCard key={operation.operation_id} operation={operation}
-                    update={next => rememberOperations([next])} animateEntry={!!item.fresh} disabled={locked}
+                    update={next => rememberOperations([next])} animateEntry={!!item.fresh && !preview} disabled={!!preview || locked || !connected}
                     reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />}
-                  <AnimatePresence initial={false}>
-                    {item.state === 'stale' && <ConflictBar key="stale" conflict={{ kind: 'stale' }} disabled={locked || busy}
+                  {!preview && <AnimatePresence initial={false}>
+                    {item.state === 'stale' && <ConflictBar key="stale" conflict={{ kind: 'stale' }} disabled={locked || busy || !connected}
                       onRegenerate={() => { amend(item.id, { state: 'done' }); void send(item.user) }}
                       onKeep={() => amend(item.id, { state: 'done' })} />}
-                  </AnimatePresence>
+                  </AnimatePresence>}
                   {item.state === 'error' && <div className="agent-error" role="alert">
                     <CircleAlert size={14} /><span>{item.error?.unsaved ? chat.unsaved : info.text}</span>
-                    <div className="agent-links">{actions.map(action => <button key={action} className="mini-link"
-                      disabled={locked || (busy && (action === 'retry' || action === 'regenerate'))}
-                      onClick={() => errorAction(action, item)}>{ERROR_ACTION_LABELS[action]}</button>)}</div>
+                    {!preview && <div className="agent-links">{actions.map(act => <button type="button" key={act} className="mini-link"
+                      disabled={locked || (busy && (act === 'retry' || act === 'regenerate'))}
+                      onClick={() => errorAction(act, item)}>{ERROR_ACTION_LABELS[act]}</button>)}</div>}
                   </div>}
                   {item.state === 'working' && <motion.span className="agent-working"
                     initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }}
@@ -715,7 +1359,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   </motion.span>}
                   {item.state === 'stopped' && <span className="agent-stopped">{chat.status.stopped}</span>}
                   {action && item.version === activeVersion && (!action.step_id || target) && binding.status !== 'running' &&
-                    <button className="btn sm" disabled={busy || locked} onClick={() => {
+                    <button type="button" className="btn sm" disabled={busy || locked} onClick={() => {
                       binding.run(action)
                       amend(item.id, { action: null })
                     }}><Play size={13} />
@@ -724,14 +1368,33 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     </button>}
                 </div>
               })}
-              {operations.filter(op => !operationOwners.has(op.operation_id)).slice().reverse().map(op =>
+              {displayOperations.filter(op => !operationOwners.has(op.operation_id)).slice().reverse().map(op =>
                 <div className="agent-exchange" key={op.operation_id}>
-                  <OperationCard operation={op} update={next => rememberOperations([next])} animateEntry={false} disabled={locked}
+                  <OperationCard operation={op} update={next => rememberOperations([next])} animateEntry={false} disabled={!!preview || locked || !connected}
                     reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />
                 </div>)}
-            </div>
+              {helpNote && !preview && (
+                <div className="agent-note">
+                  <div className="agent-note-head">
+                    <b>{chat.note.helpTitle}</b>
+                    <button type="button" className="iconbtn sm" aria-label={chat.note.close} onClick={() => setHelpNote(false)}>
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="agent-note-grid">
+                    {commands.map(cmd => (
+                      <div key={cmd.name} className="agent-note-row">
+                        <span className="mono" data-user-content={cmd.source !== 'app' ? '' : undefined}>/{cmd.name}</span>
+                        <span data-user-content={cmd.source !== 'app' ? '' : undefined}>{cmd.description}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="agent-note-foot">{chat.note.shortcutLine}</p>
+                </div>
+              )}
+            </motion.div>
             <AnimatePresence>
-              {jump && <motion.button className="chip agent-jump" initial={reduce ? false : { opacity: 0, y: 6 }}
+              {jump && <motion.button type="button" className="chip agent-jump" initial={reduce ? false : { opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }} exit={reduce ? { opacity: 0 } : { opacity: 0, y: 6 }}
                 transition={reduce ? instant : springSmall} onClick={() => {
                   const element = log.current
@@ -739,19 +1402,51 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 }}>{chat.status.jumpLatest}</motion.button>}
             </AnimatePresence>
           </div>
-          <form className="agent-compose" onSubmit={event => { event.preventDefault(); void send(input, true) }}>
-            <textarea ref={composer} rows={2} maxLength={4000} value={input} aria-label={chat.composer.aria}
-              disabled={locked} placeholder={step ? chat.composer.placeholderStep : chat.composer.placeholder}
-              onChange={event => setInput(event.target.value)} onKeyDown={event => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  void send(input, true)
-                }
-              }} />
-            {busy ? <button type="button" className="agent-send" aria-label={chat.composer.stop} disabled={stopping}
-              onClick={() => void stop()}><Square size={14} /></button> : <button type="submit" className="agent-send"
-              aria-label={chat.composer.send} disabled={locked || !input.trim()}><ArrowUp size={17} /></button>}
-          </form>
+          <AgentComposer
+            textareaRef={composer}
+            value={input}
+            onChange={setInput}
+            placeholder={composerPlaceholder}
+            disabled={composerDisabled}
+            busy={busy}
+            stopping={stopping}
+            commands={commands}
+            commandState={commandState}
+            onSubmit={text => void send(text, true)}
+            onCommand={(cmd, args) => void handleCommand(cmd, args)}
+            onStop={() => void stop()}
+            slashOpen={slashOpen}
+            onSlashOpenChange={openNext => {
+              if (openNext) setModelOpen(false)
+              setSlashOpen(openNext)
+            }}
+            onBeforeSlashOpen={() => setModelOpen(false)}
+            banner={composerBanner}
+            status={
+              <>
+                <AgentStatusCapsule
+                  dsh={dsh}
+                  onOpenSettings={openHostSettings}
+                  onOpenModels={() => {
+                    setSlashOpen(false)
+                    setModelQuery('')
+                    setModelOpen(true)
+                  }}
+                  onOpenPlugins={() => selectTab('plugins')}
+                />
+                <ModelPicker
+                  dsh={dsh}
+                  open={modelOpen}
+                  onOpenChange={openNext => {
+                    if (openNext) setSlashOpen(false)
+                    setModelOpen(openNext)
+                  }}
+                  initialQuery={modelQuery}
+                  onOpenSettings={openHostSettings}
+                />
+              </>
+            }
+          />
         </>}
       </motion.div>
     </motion.section>}

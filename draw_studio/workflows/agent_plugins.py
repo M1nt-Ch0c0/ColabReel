@@ -1,4 +1,4 @@
-"""Query dsh-web plugin/skill inventory and provide private workflow-harness paths."""
+"""Query host assistant plugin/skill inventory and provide private workflow-harness paths."""
 from __future__ import annotations
 
 import shutil
@@ -43,7 +43,7 @@ def _compat_plugin() -> dict:
         "id": "colabreel",
         "name": "colabreel-dsh-plugin",
         "version": "1.0.0",
-        "description": "ColabReel dsh-web 模式与内置技能插件",
+        "description": "ColabReel 助手端预设与内置技能插件",
         "tool": TOOL,
         "installed": True,
         "enabled": True,

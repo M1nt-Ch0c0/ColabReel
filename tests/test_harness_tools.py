@@ -224,7 +224,7 @@ class HarnessToolTests(unittest.TestCase):
         self.assertNotEqual(editor_revision(tools.original), editor_revision(tools.editor))
 
     def test_error_contract_has_all_standard_codes(self):
-        self.assertEqual(len(HARNESS_ERROR_CODES), 18)
+        self.assertEqual(len(HARNESS_ERROR_CODES), 20)
         self.assertEqual(set(HARNESS_ERROR_CODES), set(ERROR_DEFAULTS))
         error = HarnessError("revision_conflict", details={"current_revision": "abc"})
         self.assertEqual(error.status, 409)

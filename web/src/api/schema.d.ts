@@ -3,10 +3,34 @@ export type paths = Record<string, never>;
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AgentCommandCall */
+        AgentCommandCall: {
+            /** Name */
+            name: string;
+            /**
+             * Args
+             * @default
+             */
+            args?: string;
+            /**
+             * Source
+             * @default command
+             */
+            source?: string;
+        };
         /** AgentConversation */
         AgentConversation: {
             /** Exchanges */
             exchanges: components["schemas"]["AgentExchange"][];
+        };
+        /** AgentConversationDeleteResult */
+        AgentConversationDeleteResult: {
+            /**
+             * Deleted
+             * @default true
+             */
+            deleted?: boolean;
+            next_active?: components["schemas"]["AgentSession"] | null;
         };
         /** AgentExchange */
         AgentExchange: {
@@ -81,6 +105,80 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** AgentSession */
+        AgentSession: {
+            /** Key */
+            key: string;
+            /** Scope */
+            scope: string;
+            /**
+             * Title
+             * @default
+             */
+            title?: string;
+            /**
+             * Workspace
+             * @default workflow
+             * @enum {string}
+             */
+            workspace?: "workflow" | "image" | "video";
+            /** Updated At */
+            updated_at: string;
+            /**
+             * Message Count
+             * @default 0
+             */
+            message_count?: number;
+            /**
+             * Preview
+             * @default
+             */
+            preview?: string;
+            /**
+             * Active
+             * @default false
+             */
+            active?: boolean;
+            /**
+             * Running
+             * @default false
+             */
+            running?: boolean;
+            /** Run Id */
+            run_id?: string | null;
+            /**
+             * Active Operations
+             * @default 0
+             */
+            active_operations?: number;
+        };
+        /** AgentSessionCreate */
+        AgentSessionCreate: {
+            /** Scope */
+            scope: string;
+            /**
+             * Workspace
+             * @default workflow
+             * @enum {string}
+             */
+            workspace?: "workflow" | "image" | "video";
+            /** Run Id */
+            run_id?: string | null;
+            /** Draft Id */
+            draft_id?: string | null;
+            /** Composer Scope */
+            composer_scope?: string | null;
+            /**
+             * Title
+             * @default
+             */
+            title?: string;
+        };
+        /** AgentSessionList */
+        AgentSessionList: {
+            /** Sessions */
+            sessions: components["schemas"]["AgentSession"][];
+        };
         /** AgentTurn */
         AgentTurn: {
             /** Message */
@@ -116,6 +214,9 @@ export interface components {
             run_id?: string | null;
             /** Draft Id */
             draft_id?: string | null;
+            /** Conversation Key */
+            conversation_key?: string | null;
+            command?: components["schemas"]["AgentCommandCall"] | null;
             /** Turn Id */
             turn_id?: string | null;
             /**
@@ -292,6 +393,20 @@ export interface components {
             /** Minor Gate */
             minor_gate: boolean;
         };
+        /** DshCommandItem */
+        DshCommandItem: {
+            /** Name */
+            name: string;
+            /** Description */
+            description: string;
+            /** Args Hint */
+            args_hint?: string | null;
+            /**
+             * Source
+             * @default command
+             */
+            source?: string;
+        };
         /** DshModelGroup */
         DshModelGroup: {
             /** Id */
@@ -368,6 +483,11 @@ export interface components {
         DshStatus: {
             /** Enabled */
             enabled: boolean;
+            /**
+             * Connected
+             * @default false
+             */
+            connected?: boolean;
             /** Running */
             running: boolean;
             /** Ready */
@@ -376,6 +496,25 @@ export interface components {
             host: string;
             /** Port */
             port?: number | null;
+            /** Host Profile */
+            host_profile?: string | null;
+            /**
+             * Host Version
+             * @default
+             */
+            host_version?: string;
+            /**
+             * Plugin Version
+             * @default
+             */
+            plugin_version?: string;
+            /**
+             * Bridge Token
+             * @default
+             */
+            bridge_token?: string;
+            /** Connected At */
+            connected_at?: string | null;
             /** Web Url */
             web_url?: string | null;
             /**
@@ -399,6 +538,8 @@ export interface components {
             plugins?: components["schemas"]["DshPluginItem"][];
             /** Skills */
             skills?: components["schemas"]["DshSkillItem"][];
+            /** Commands */
+            commands?: components["schemas"]["DshCommandItem"][];
             /** Builtin Tools */
             builtin_tools?: {
                 [key: string]: string;
@@ -526,7 +667,7 @@ export interface components {
             /** Round Id */
             round_id: string | null;
             /** Error Code */
-            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
+            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
         };
         /** OperationList */
         OperationList: {
@@ -1152,7 +1293,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error";
+            code: "invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error";
             /** Details */
             details: {
                 [key: string]: unknown;

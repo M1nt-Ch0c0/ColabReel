@@ -21,10 +21,6 @@ def main():
     for name in ("node", "pnpm", "ffmpeg", "ffprobe"):
         if not shutil.which(name):
             parser.exit(1, f"Missing test dependency: {name}\n")
-    if os.environ.get("QP_SKIP_HARNESS") == "1":
-        parser.exit(1, "The CI suite requires the bundled harness runtime\n")
-    from deepseek_harness_runtime import resolve_bundled_launch_args
-    resolve_bundled_launch_args()
 
     pattern = "test_web_browser*.py"
     if suite == "core":

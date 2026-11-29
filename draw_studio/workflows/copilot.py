@@ -18,6 +18,7 @@ from .harness_telemetry import TurnTelemetry
 
 DRAFT_KEY = re.compile(r"wr_[a-f0-9]{32}")
 COMPOSER_KEY = re.compile(r"cr_[a-f0-9]{32}")
+AGENT_SESSION_KEY = re.compile(r"as_[a-f0-9]{32}")
 DRAFT_TTL_SECONDS = 7 * 86400
 log = logging.getLogger(__name__)
 
@@ -85,6 +86,14 @@ class HarnessSessions:
             entry[1].set()
         return True
 
+    def is_turn_active(self, key: str) -> bool:
+        with self.lock:
+            return key in self.active_turns
+
+    def active_keys(self) -> set[str]:
+        with self.lock:
+            return set(self.active_turns)
+
     def forget(self, root, key, *, expired=None, saved=None, on_forget=None):
         folder = agent_plugins.profile_home(root) / "conversations" / key
         with self.lock:
@@ -122,17 +131,14 @@ class HarnessSessions:
 
 
 def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple[str, ...]]:
-    """Prefer dsh-web's configured active model; fall back to legacy Studio provider if needed."""
+    """Prefer connected host DSH active model; fall back to legacy Studio provider if configured."""
     dsh = getattr(runtime, "dsh", None)
-    if dsh is not None:
-        try:
-            dsh.ensure_started(timeout=15.0)
-            st = dsh.status(wait=False)
-            dm = st.get("default_model") or {}
-            if st.get("routable") and dm.get("provider") and dm.get("model"):
-                return None, None, str(dm["model"]), ()
-        except HarnessError:
-            pass
+    if dsh is None or not dsh.connected:
+        raise HarnessError("host_disconnected")
+    st = dsh.status(wait=False)
+    dm = st.get("default_model") or {}
+    if st.get("routable") and dm.get("provider") and dm.get("model"):
+        return None, None, str(dm["model"]), ()
     llm = getattr(runtime.studio, "llm", None)
     if llm is not None:
         try:
@@ -143,7 +149,17 @@ def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple
     raise HarnessError("model_unconfigured")
 
 
-async def turn_events(editor, prompt, base_revision, conversation_key=None, turn_id=None, history=()):
+async def turn_events(
+    editor,
+    prompt,
+    base_revision,
+    conversation_key=None,
+    turn_id=None,
+    history=(),
+    *,
+    session_scope=None,
+    command=None,
+):
     loop = asyncio.get_running_loop()
     queue = asyncio.Queue()
     cancel, disconnected = threading.Event(), threading.Event()
@@ -207,6 +223,7 @@ async def turn_events(editor, prompt, base_revision, conversation_key=None, turn
                 publish,
                 cancel,
                 context_note=_context_note(editor),
+                command=command,
                 provider=dsh_provider,
                 model=dsh_model,
             )
@@ -225,6 +242,19 @@ async def turn_events(editor, prompt, base_revision, conversation_key=None, turn
                     })
                 except (ValueError, OSError) as exc:
                     runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
+                store = getattr(runtime, "harness_store", None)
+                if store is not None:
+                    touched = store.touch_session(
+                        conversation_key,
+                        scope=session_scope or editor.run_id or conversation_key,
+                        workspace=editor.workspace,
+                        run_id=editor.run_id,
+                        title=prompt.strip()[:48],
+                        preview=answer,
+                        increment_count=True,
+                        activate=True,
+                    )
+                    emit({"type": "session", "key": conversation_key, "title": touched["title"]})
             proposal_ids = list(dict.fromkeys(editor.proposal_ids))[-2:]
             store = getattr(runtime, "harness_store", None)
             proposals = [store.public_proposal(p) for pid in proposal_ids if store and (p := store.get_proposal(pid))]

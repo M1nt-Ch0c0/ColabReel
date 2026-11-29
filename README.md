@@ -55,7 +55,7 @@ chmod 600 secret.env
 python3 app.py
 ```
 
-打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → Google Colab」完成授权。启动 ColabReel 时会同时在本地拉起完整的 `dsh-web` 伴随服务（默认 [http://127.0.0.1:3080](http://127.0.0.1:3080)），并将 ColabReel 注册为其中的 `colabreel` 模式与内置技能插件：你可以在 `dsh-web` 自由配置模型、插件、Skills 与 MCP，并在 ColabReel 的轻量对话浮窗和提示词改写中直接复用。
+打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → Google Colab」完成授权。然后在你的宿主机 DeepSeek Harness（桌面端或 `dsh web`）安装 [colabreel-dsh-plugin](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)，复制「设置 → 助手端连接与模型」里的后端地址与配对码填入插件设置，即可通过认证反向 WebSocket 桥接复用宿主已配置的模型、插件、Skills 与 MCP。
 
 第一次可以先生成一张图，再从作品库选中它，试试「设为参考」；已有素材也可以直接导入。Windows PowerShell 的激活命令与可选容器化配置见[部署与运维](docs/deployment.md)。
 

@@ -4,8 +4,9 @@ import { makeArt } from './art'
 import type {
   ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, Job, Lora, ProxyState, ProxyTest, References, RewriteBody,
   Round, RoundsStats, Status, StepCatalogItem, StudioPreset, WfDef, WfRun, WfStep, WorkflowActive,
-  LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode,
-  AgentTelemetry, Proposal, ProposalAction, RewriteInput, Shot, ShotConflict, ShotEdit, ShotField, ShotWriteResult,
+  LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, AgentSession, CreateSessionBody,
+  DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentTelemetry, Proposal, ProposalAction,
+  RewriteInput, Shot, ShotConflict, ShotEdit, ShotField, ShotWriteResult,
   ComposerPatch, ComposerPrompt, EditMask, MaskRecord, Operation, OperationItem,
 } from '../api/types'
 import { AGENT_COPY as C, STATIC_TOOLS, approxDuration, errorCopy, toolLabel, shotList } from '../features/workflow/agentCopy'
@@ -554,7 +555,7 @@ const agentInventory: AgentPlugins = {
     id: 'colabreel',
     name: 'colabreel-dsh-plugin',
     version: '1.0.0',
-    description: 'ColabReel dsh-web 模式与内置技能插件',
+    description: 'ColabReel 助手端预设与内置技能插件',
     tool: timingTool,
     installed: true,
     enabled: true,
@@ -563,7 +564,7 @@ const agentInventory: AgentPlugins = {
   running: true,
   preset: 'colabreel',
   plugins: [
-    { name: 'colabreel-dsh-plugin', title: 'ColabReel Bridge', version: '1.0.0', description: '工作流与创作台工具桥、colabreel 模式与技能', enabled: true, installed: true, official: false, removable: false },
+    { name: 'colabreel-dsh-plugin', title: 'ColabReel Bridge', version: '1.0.0', description: '工作流与创作台工具桥、colabreel 模式与技能', enabled: true, installed: true, official: false, removable: true },
   ],
   skills: [
     { name: 'h3-prompt-writing', description: 'MiniMax H3 视频提示词写作规范', source: 'colabreel' },
@@ -572,23 +573,42 @@ const agentInventory: AgentPlugins = {
 }
 const mockDshStatus: DshStatus = {
   enabled: true,
+  connected: true,
   running: true,
   ready: true,
   host: '127.0.0.1',
-  port: 3080,
-  web_url: 'http://127.0.0.1:3080',
+  port: null,
+  host_profile: 'desktop',
+  host_version: '0.1.0',
+  plugin_version: '1.0.0',
+  bridge_token: 'mock-bridge-token-123456',
+  connected_at: '2026-11-29T00:00:00Z',
+  web_url: null,
   preset: 'colabreel',
   default_model: { provider: 'deepseek-official', model: 'deepseek-chat' },
   routable: true,
-  groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'deepseek-chat' }] }],
+  groups: [{
+    id: 'deepseek-official',
+    name: 'DeepSeek',
+    models: [
+      { id: 'deepseek-chat', name: 'deepseek-chat' },
+      { id: 'deepseek-reasoner', name: 'deepseek-reasoner' },
+    ],
+  }],
   routable_providers: ['deepseek-official'],
   presets: [{ id: 'colabreel', order: 0 }, { id: 'standard', order: 1 }],
   plugins: agentInventory.plugins,
   skills: agentInventory.skills,
+  commands: [
+    { name: 'compact', description: '压缩当前对话上下文', args_hint: '', source: 'command' },
+    { name: 'h3-prompt-writing', description: '编写 MiniMax-H3 视频提示词', args_hint: '<画面描述>', source: 'skill:colabreel' },
+    { name: 'image-prompt-writing', description: '编写或改写生图与多图编辑提示词', args_hint: '<画面描述>', source: 'skill:colabreel' },
+  ],
   builtin_tools: agentInventory.builtin_tools,
   error: '',
 }
 const conversations = new Map<string, SavedAgentExchange[]>()
+const mockSessions = new Map<string, AgentSession>()
 const proposals = new Map<string, Proposal>()
 const adoptedProposals = new Map<string, ShotWriteResult>()
 const mockOperations = new Map<string, Operation>()
@@ -878,20 +898,92 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
   if (section === 'dsh') {
     if (method === 'GET' && !id) return ok(mockDshStatus)
     if (method === 'POST' && id === 'model') {
+      if (!mockDshStatus.connected) return agentError(409, 'host_disconnected')
       const b = body<{ provider: string; model: string }>(raw)
       if (!b.provider || !b.model) return agentError(400, 'invalid_argument')
       mockDshStatus.default_model = { provider: b.provider, model: b.model }
       return ok(mockDshStatus)
     }
+    if (method === 'POST' && id === 'token' && action === 'rotate') {
+      mockDshStatus.bridge_token = uid('tok_')
+      return ok(mockDshStatus)
+    }
+  }
+  if (section === 'sessions') {
+    if (method === 'GET' && !id) {
+      const scope = q.get('scope') || ''
+      const limit = Number(q.get('limit') || 30)
+      const list = [...mockSessions.values()]
+        .filter(item => !scope || item.scope === scope)
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+        .slice(0, limit)
+      return ok({ sessions: list })
+    }
+    if (method === 'POST' && !id) {
+      const b = body<CreateSessionBody>(raw)
+      if (!b.scope) return agentError(400, 'invalid_argument')
+      const existing = [...mockSessions.values()].filter(s => s.scope === b.scope)
+      existing.forEach(s => { s.active = false })
+      const key = existing.length === 0 ? b.scope : mockId('as_', 32)
+      const created: AgentSession = {
+        key,
+        scope: b.scope,
+        title: b.title || '',
+        workspace: b.workspace || 'workflow',
+        updated_at: new Date().toISOString(),
+        message_count: 0,
+        preview: '',
+        active: true,
+        running: false,
+        run_id: b.run_id ?? null,
+        active_operations: 0,
+      }
+      mockSessions.set(key, created)
+      return ok(created)
+    }
+    if (method === 'POST' && id && action === 'activate') {
+      const target = mockSessions.get(id)
+      if (!target) return agentError(404, 'not_found')
+      for (const s of mockSessions.values()) {
+        if (s.scope === target.scope) s.active = s.key === id
+      }
+      target.updated_at = new Date().toISOString()
+      return ok(target)
+    }
   }
   if (section === 'conversations') {
-    if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
+    if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
     if (method === 'GET' && !action) return ok({ exchanges: (conversations.get(id) ?? []).map(exchange => ({ ...exchange,
       proposals: exchange.proposals?.flatMap(item => {
         const proposal = proposals.get(item.proposal_id)
         return proposal ? [proposalView(proposal)] : []
       }),
     })) })
+    if (method === 'DELETE' && !action) {
+      const deletedRow = mockSessions.get(id)
+      mockSessions.delete(id)
+      conversations.delete(id)
+      let next_active: AgentSession | null = null
+      if (deletedRow?.active) {
+        const hasPeers = [...mockSessions.values()].some(s => s.scope === deletedRow.scope)
+        const nextKey = hasPeers ? mockId('as_', 32) : deletedRow.scope
+        next_active = {
+          key: nextKey,
+          scope: deletedRow.scope,
+          title: '',
+          workspace: deletedRow.workspace,
+          updated_at: new Date().toISOString(),
+          message_count: 0,
+          preview: '',
+          active: true,
+          running: false,
+          run_id: deletedRow.run_id ?? null,
+          active_operations: 0,
+        }
+        mockSessions.set(nextKey, next_active)
+      }
+      return ok({ deleted: true, next_active })
+    }
     if (method === 'POST' && action === 'stop') {
       if (!/^[a-f0-9]{32}$/.test(body<{ turn_id: string }>(raw).turn_id ?? '')) return agentError(400, 'invalid_argument')
       return ok({ stopped: false })
@@ -901,9 +993,11 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     const start = performance.now()
     const turn = body<AgentTurnBody>(raw)
     if (!turn.message?.trim() || !Array.isArray(turn.workflow?.steps)) return agentError(400, 'invalid_argument')
-    if (!S.llm.active) return agentError(400, 'model_unconfigured')
-    const key = turn.run_id || turn.composer_scope || (turn.draft_id && 'wr_' + turn.draft_id)
-    const run = key ? S.runs.find(item => item.id === key) : undefined
+    if (!mockDshStatus.connected) return agentError(409, 'host_disconnected')
+    if (!mockDshStatus.routable && !S.llm.active) return agentError(400, 'model_unconfigured')
+    const scopeKey = turn.run_id || turn.composer_scope || (turn.draft_id && 'wr_' + turn.draft_id) || ''
+    const key = turn.conversation_key || scopeKey
+    const run = (turn.run_id || scopeKey) ? S.runs.find(item => item.id === (turn.run_id || scopeKey)) : undefined
     if (run && !turn.run_id) return agentError(409, 'draft_already_saved', { run_id: run.id })
     if (!run && turn.run_id) return agentError(404, 'not_found')
 
@@ -968,13 +1062,34 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     ] : [tool]
     const cards = proposal ? [proposal] : []
     recordMockUse(name, start, code, proposal?.proposal_id)
-    if (key) conversations.set(key, [...(conversations.get(key) ?? []).slice(-23),
-      { id: exchangeId, user: turn.message, answer, tools, state: 'done', proposals: cards, operation_id: operation?.operation_id }])
+    if (key) {
+      conversations.set(key, [...(conversations.get(key) ?? []).slice(-23),
+        { id: exchangeId, user: turn.message, answer, tools, state: 'done', proposals: cards, operation_id: operation?.operation_id }])
+      const effScope = scopeKey || key
+      for (const s of mockSessions.values()) {
+        if (s.scope === effScope) s.active = false
+      }
+      const prevSession = mockSessions.get(key)
+      mockSessions.set(key, {
+        key,
+        scope: effScope,
+        title: prevSession?.title || turn.message.trim().slice(0, 48),
+        workspace: turn.workspace || 'workflow',
+        updated_at: new Date().toISOString(),
+        message_count: (prevSession?.message_count ?? 0) + 1,
+        preview: answer.replace(/\s+/g, ' ').slice(0, 80),
+        active: true,
+        running: false,
+        run_id: turn.run_id ?? null,
+        active_operations: 0,
+      })
+    }
     return ok([
-      { type: 'started', model: 'mock' },
+      { type: 'started', model: mockDshStatus.default_model?.model || 'mock' },
       ...tools.map(row => ({ type: 'tool' as const, ...row, ok: null })),
       ...tools.map(row => ({ type: 'tool' as const, ...row,
         ...(operation ? { operations: [structuredClone(operation)] } : {}), ...(composerPatch ? { composer_patch: composerPatch } : {}) })),
+      ...(key ? [{ type: 'session' as const, key, title: mockSessions.get(key)?.title || '' }] : []),
       { type: 'done', message: answer, editor: changed ? { topic, workflow } : null,
         run_request: changed && run && script ? { step_id: script.id, single_step: true } : null,
         base_revision: run ? mockRevision(run) : null, proposals: cards, operations: operation ? [structuredClone(operation)] : [], composer_patch: composerPatch },

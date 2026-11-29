@@ -9,6 +9,7 @@ from pydantic import BaseModel
 HarnessErrorCode = Literal[
     "invalid_argument", "not_found", "revision_conflict", "shot_conflict", "busy",
     "running_locked", "draft_already_saved", "model_unconfigured", "model_error",
+    "host_disconnected", "session_busy",
     "turn_stopped", "turn_timeout", "plugin_unavailable", "approval_required",
     "queue_full", "colab_unauthed", "media_invalid", "tool_limit_reached", "internal_error",
 ]
@@ -23,6 +24,8 @@ ERROR_DEFAULTS: dict[HarnessErrorCode, tuple[int, str]] = {
     "draft_already_saved": (409, "草稿已存为运行记录"),
     "model_unconfigured": (400, "还没选对话模型"),
     "model_error": (502, "模型这次没有回应"),
+    "host_disconnected": (409, "助手端没连上"),
+    "session_busy": (409, "这段对话还在回复"),
     "turn_stopped": (200, "已停止"),
     "turn_timeout": (504, "响应超时"),
     "plugin_unavailable": (409, "插件暂不可用"),
