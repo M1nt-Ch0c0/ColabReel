@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import uuid
 from typing import Annotated, Literal
@@ -136,6 +137,16 @@ class DshSkillItem(BaseModel):
 class DshPresetItem(BaseModel):
     id: str
     order: int = 0
+    host_order: float | None = Field(default=None, description="Exact DSH order when it includes a fraction.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_fractional_order(cls, item):
+        if isinstance(item, dict):
+            order = item.get("order")
+            if isinstance(order, float) and math.isfinite(order) and not order.is_integer():
+                return {**item, "order": math.floor(order), "host_order": order}
+        return item
 
 
 class DshCommandItem(BaseModel):

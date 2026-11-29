@@ -1299,6 +1299,18 @@ class BrowserTest(unittest.TestCase):
                 self.assertIn("gpt-4o", settings_text)
                 self.assertNotIn("添加服务商", settings_text)
 
+                panel = driver.find_element(By.CSS_SELECTOR, 'section[aria-label="助手端连接与模型"]')
+                status = panel.find_element(By.CSS_SELECTOR, "[role='status']")
+                self.assertEqual(status.find_element(By.CSS_SELECTOR, ".tag.ok").text, "已连接")
+                refresh = panel.find_element(By.XPATH, ".//button[normalize-space()='刷新状态']")
+                with patch.object(rt.dsh, "status", side_effect=HarnessError("host_disconnected")):
+                    refresh.click()
+                    wait.until(lambda _: status.find_element(By.CSS_SELECTOR, ".tag.bad").text == "读取失败（HTTP 409）")
+                    self.assertFalse(status.find_elements(By.CSS_SELECTOR, ".tag.ok"))
+                refresh.click()
+                wait.until(lambda _: status.find_element(By.CSS_SELECTOR, ".tag.ok").text == "已连接")
+                self.assertIn("桌面端", status.text)
+
     def test_floating_ai_slash_commands_sessions_and_offline_guide(self):
         with signed_in_browser() as (rt, driver, url):
             run = rt.workflows.create_run({"workflow": {"name": "交互流程", "steps": [{"id": "refs", "type": "asset_input"}]}})

@@ -76,6 +76,7 @@ interface Store {
   wfData: WorkflowsResponse | null; wfRun: WfRun | null
   llm: LlmState | null
   dsh: DshStatus | null
+  dshStatusError: string
   modelSource: 'dsh' | 'legacy' | null
   hardening: PurgeState | null
   libraryOpen: boolean
@@ -110,6 +111,7 @@ let toastSeq = 1
 let saveTimer = 0
 let booting: Promise<void> | null = null
 let statusRequest = 0
+let dshRequest = 0
 const initialTheme = document.documentElement.dataset.theme
 
 function shouldNotifyError(st: Status, previous: Status | null) {
@@ -146,22 +148,28 @@ export const useStore = create<Store>((set, get) => ({
   wfData: null, wfRun: null,
   llm: null,
   dsh: null,
+  dshStatusError: '',
   modelSource: null,
   hardening: null,
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),
   loadLlm: async () => { try { set({ llm: await api.llm.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载改写模型失败', 'err') } },
   loadDsh: async () => {
+    const request = ++dshRequest
     try {
       const next = await api.wf.dsh()
+      if (request !== dshRequest) return
       const prev = get().dsh
       const changed = !!prev && (
         prev.connected !== next.connected
         || prev.default_model?.provider !== next.default_model?.provider
         || prev.default_model?.model !== next.default_model?.model
       )
-      set(changed ? { dsh: next, modelSource: 'dsh' } : { dsh: next })
-    } catch { /* 助手端未连接时静默忽略 */ }
+      set({ dsh: next, dshStatusError: '', modelSource: changed ? 'dsh' : get().modelSource })
+    } catch (e) {
+      if (request !== dshRequest) return
+      set({ dshStatusError: e instanceof ApiError ? `读取失败（HTTP ${e.status}）` : '读取失败，请重试' })
+    }
   },
   loadHardening: async () => { try { set({ hardening: await api.hardening.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载破甲状态失败', 'err') } },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
