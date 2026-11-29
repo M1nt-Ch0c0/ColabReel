@@ -88,6 +88,7 @@ class HarnessRuntimeTests(unittest.TestCase):
         ]
         ready = threading.Event()
         stop = threading.Event()
+        turns = []
 
         def host_client(ws_url: str, token: str):
             async def run():
@@ -105,6 +106,7 @@ class HarnessRuntimeTests(unittest.TestCase):
                             continue
                         msg = json.loads(raw)
                         if msg.get("type") == "request" and msg.get("op") == "turn":
+                            turns.append(msg["payload"])
                             req_id = msg["req_id"]
                             for ev in stream_events:
                                 await sock.send(json.dumps({"type": "stream", "req_id": req_id, "event": ev}))
@@ -121,10 +123,12 @@ class HarnessRuntimeTests(unittest.TestCase):
                 time.sleep(0.01)
             events = []
             ed = editor()
-            answer = daemon.run_turn(ed, KEY, "t1", "hi", [], events.append, threading.Event())
+            answer = daemon.run_turn(ed, KEY, "t1", "hi", [], events.append, threading.Event(), context_note="选中镜头=3")
             stop.set()
             t.join(timeout=3)
         self.assertEqual(answer, "Done")
+        self.assertNotIn("preset", turns[0])
+        self.assertEqual(turns[0]["context_note"], "选中镜头=3")
         tool_events = [e for e in events if e["type"] == "tool"]
         self.assertEqual([(e["name"], e.get("op"), e["ok"]) for e in tool_events], [
             ("studio_shot_timing", None, None), ("another_plugin", "inspect", None),
@@ -497,16 +501,17 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertFalse((home / "profiles").exists())
 
         empty_inv = plugins.inventory(self.root)
-        self.assertEqual(empty_inv["preset"], "colabreel")
+        self.assertEqual(empty_inv["preset"], "")
         self.assertFalse(empty_inv["running"])
         self.assertEqual(tuple(empty_inv["builtin_tools"]), tuple(TOOLS))
 
         fake_dsh = SimpleNamespace(status=lambda wait=False: {
             "running": True, "web_url": "http://127.0.0.1:3080/?token=x",
-            "preset": "colabreel", "plugins": [{"name": "extra"}], "skills": [{"name": "h3-prompt-writing"}],
+            "preset": "ptc", "plugins": [{"name": "extra"}], "skills": [{"name": "h3-prompt-writing"}],
         })
         live_inv = plugins.inventory(self.root, fake_dsh)
         self.assertTrue(live_inv["running"])
+        self.assertEqual(live_inv["preset"], "ptc")
         self.assertEqual(live_inv["skills"][0]["name"], "h3-prompt-writing")
         self.assertEqual(live_inv["plugins"][0]["name"], "extra")
 

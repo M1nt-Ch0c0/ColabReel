@@ -89,12 +89,12 @@ def connected_fake_dsh(rt, extra=None):
         "bridge_token": rt.dsh.bridge_token,
         "connected_at": "2026-11-29T00:00:00Z",
         "web_url": None,
-        "preset": "colabreel",
+        "preset": "standard",
         "default_model": {"provider": "openai", "model": "demo"},
         "routable": True,
         "groups": [{"id": "openai", "name": "OpenAI", "models": [{"id": "demo", "name": "demo"}]}],
         "routable_providers": ["openai"],
-        "presets": [{"id": "colabreel", "order": 0}],
+        "presets": [{"id": "standard", "order": 1}],
         "plugins": [],
         "skills": [{"name": "h3-prompt-writing", "description": "H3 writing guide", "source": "colabreel"}],
         "commands": [{"name": "compact", "description": "压缩当前对话上下文", "args_hint": "", "source": "command"}],
@@ -1339,7 +1339,7 @@ class BrowserTest(unittest.TestCase):
                 wait.until(EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'workflow-agent')]//button[@role='tab'][2]"))).click()
                 wait.until(lambda d: "Session Counter" in d.find_element(By.CSS_SELECTOR, ".workflow-agent").text)
                 panel_text = driver.find_element(By.CSS_SELECTOR, ".workflow-agent").text
-                self.assertIn("colabreel", panel_text)
+                self.assertNotIn("colabreel 模式", panel_text)
                 self.assertIn("h3-prompt-writing", panel_text)
                 self.assertIn("Session Counter", panel_text)
 

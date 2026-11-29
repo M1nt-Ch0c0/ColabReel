@@ -240,7 +240,7 @@ class WebTests(unittest.TestCase):
                          ["message", "workflow"])
         self.assertEqual(self.req("GET", prefix + "/dsh", auth=False, expected=401).json()["code"], "invalid_argument")
         dsh_info = self.req("GET", prefix + "/dsh").json()
-        self.assertEqual((dsh_info["enabled"], dsh_info["running"], dsh_info["preset"]), (False, False, "colabreel"))
+        self.assertEqual((dsh_info["enabled"], dsh_info["running"], dsh_info["preset"]), (False, False, ""))
         self.assertEqual(self.req("GET", prefix + "/plugins", auth=False, expected=401).json()["code"], "invalid_argument")
         self.req("HEAD", prefix + "/plugins")
         self.assertEqual(self.req("GET", prefix + "/plugins").json()["builtin_tools"].keys(), TOOLS.keys())
@@ -300,8 +300,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual(dsh_status["host_profile"], "web")
             self.assertTrue(dsh_status["bridge_token"])
             self.assertRegex(dsh_status["web_url"] or "", r"^http://127\.0\.0\.1:\d+/\?token=")
-            self.assertEqual(dsh_status["preset"], "colabreel")
-            self.assertIn({"id": "colabreel", "order": 20, "host_order": 20.1}, dsh_status["presets"])
+            self.assertEqual(dsh_status["preset"], "standard")
+            self.assertIn({"id": "custom", "order": 20, "host_order": 20.1}, dsh_status["presets"])
             self.assertIs(type(dsh_status["presets"][0]["order"]), int)
             self.assertTrue(any(c["name"] == "compact" for c in dsh_status["commands"]))
             skill_names = {s["name"] for s in dsh_status["skills"]}
@@ -309,7 +309,7 @@ class WebTests(unittest.TestCase):
             self.assertIsInstance(dsh_status["plugins"], list)
 
             inv = self.req("GET", prefix + "/plugins").json()
-            self.assertEqual(inv["preset"], "colabreel")
+            self.assertEqual(inv["preset"], "standard")
             self.assertIn("h3-prompt-writing", {s["name"] for s in inv["skills"]})
 
             host_provider = next(p for p in dsh_status["routable_providers"] if not p.startswith("studio-"))

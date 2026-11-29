@@ -510,7 +510,6 @@ export const AGENT_COPY = {
     removeAria: (name: string) => `卸载${name}`,
     tryTiming: '算片长',
     builtins: '内置能力',
-    modeSuffix: '模式',
     connected: '已连接',
     connecting: '等待连接',
     syncDesc: '插件、技能和模型在助手端安装管理，这里会自动同步',
