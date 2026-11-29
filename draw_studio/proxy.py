@@ -252,6 +252,8 @@ class ProxyProfiles:
         except requests.RequestException:
             if _in_docker() and _is_loopback_url(route.url):
                 error = "代理连接失败：Docker 容器内不能用 127.0.0.1/localhost 访问宿主机代理，请改用宿主机网关地址（如 host.docker.internal 或网桥 IP）"
+            elif urlsplit(route.url).scheme.lower() == "socks5":
+                error = "代理连接失败或超时：socks5:// 会在本机解析 DNS（在 Clash Fake-IP 或 DNS 污染环境下易超时），建议改用 socks5h:// 由代理端解析，并核对地址、端口与凭据"
             else:
                 error = "代理连接失败或超时，请检查地址与凭据"
         result = {"profile": pid, "ok": not error, "loc": loc, "colo": colo,

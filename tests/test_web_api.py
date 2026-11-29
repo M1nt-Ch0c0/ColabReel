@@ -1330,6 +1330,30 @@ class WebTests(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["error"], "代理连接失败或超时，请检查地址与凭据")
 
+    def test_proxy_test_socks5_remote_dns_hint(self):
+        s5 = self.s.studio.proxies.save("S5", "socks5://user:fixture-pass@proxy.example:1080")["profiles"][0]["id"]
+        s5h = self.s.studio.proxies.save("S5H", "socks5h://user:fixture-pass@proxy.example:1080")["profiles"][1]["id"]
+        s5_local = self.s.studio.proxies.save("S5Local", "socks5://127.0.0.1:7897")["profiles"][2]["id"]
+        with patch("draw_studio.proxy.requests.Session.get", side_effect=requests.exceptions.ConnectTimeout("timed out")):
+            with patch("draw_studio.proxy._in_docker", return_value=False):
+                resp5 = self.req("POST", "/api/proxy/test", json={"profile": s5})
+                res5 = resp5.json()
+                self.assertFalse(res5["ok"])
+                self.assertIn("socks5h://", res5["error"])
+                self.assertNotIn("fixture-pass", resp5.text)
+                self.assertNotIn("user", resp5.text)
+
+                resp5h = self.req("POST", "/api/proxy/test", json={"profile": s5h})
+                res5h = resp5h.json()
+                self.assertFalse(res5h["ok"])
+                self.assertEqual(res5h["error"], "代理连接失败或超时，请检查地址与凭据")
+                self.assertNotIn("fixture-pass", resp5h.text)
+
+            with patch("draw_studio.proxy._in_docker", return_value=True):
+                res_local = self.req("POST", "/api/proxy/test", json={"profile": s5_local}).json()
+                self.assertFalse(res_local["ok"])
+                self.assertIn("127.0.0.1", res_local["error"])
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

@@ -2915,7 +2915,7 @@ function openSettings(){
           </div>
           <div class="row" style="margin-top:8px">
             <input type="text" id="proxyLabel" aria-label="线路名称" placeholder="线路名称" maxlength="80">
-            <input type="password" id="customProxyUrl" autocomplete="new-password" aria-label="代理地址" placeholder="http://host:port 或 socks5://host:port">
+            <input type="text" id="customProxyUrl" autocomplete="off" aria-label="代理地址" placeholder="http://[user:pass@]host:port 或 socks5h://[user:pass@]host:port">
             <button type="button" class="btn sm" id="saveCustomProxyBtn">保存线路</button>
           </div>
           <div class="help" id="proxyHelp"></div>
@@ -3028,7 +3028,7 @@ function openSettings(){
     const selected = S.proxy?.profiles.find(p => p.id === editor.value);
     $('#proxyLabel', scrim).value = selected?.label || '';
     $('#customProxyUrl', scrim).value = '';
-    $('#customProxyUrl', scrim).placeholder = selected ? '留空保留地址与凭据' : 'http://host:port 或 socks5://host:port';
+    $('#customProxyUrl', scrim).placeholder = selected ? '留空保留地址与凭据' : 'http://[user:pass@]host:port 或 socks5h://[user:pass@]host:port';
     $('#removeProxyBtn', scrim).disabled = !selected;
   };
   $('#removeProxyBtn', scrim).onclick = async () => {
