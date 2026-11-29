@@ -1,4 +1,4 @@
-import { Globe, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Eye, EyeOff, Globe, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '../../api/client'
 import type { ProxyProfile, ProxyState } from '../../api/types'
@@ -13,6 +13,7 @@ function applyState(proxy: ProxyState) {
 function RouteForm({ initial, done }: { initial: ProxyProfile | null; done: () => void }) {
   const [label, setLabel] = useState(initial?.label || '')
   const [url, setUrl] = useState('')
+  const [masked, setMasked] = useState(false)
   const [saving, setSaving] = useState(false)
   const toast = useStore(s => s.toast)
   return <form className="llm-form" onSubmit={async e => {
@@ -26,12 +27,18 @@ function RouteForm({ initial, done }: { initial: ProxyProfile | null; done: () =
     finally { setSaving(false) }
   }}>
     <label className="field"><span className="fl">线路名称</span>
-      <input id="proxy-label" value={label} onChange={e => setLabel(e.target.value)} maxLength={80} required /></label>
+      <input id="proxy-label" type="text" placeholder="如：美西 / 欧洲" value={label} onChange={e => setLabel(e.target.value)} maxLength={80} required /></label>
     <label className="field"><span className="fl">代理地址</span>
-      <input id="proxy-url" type="password" autoComplete="new-password" spellCheck={false}
-        placeholder={initial ? '留空保留已保存的地址与凭据' : 'http://host:port 或 socks5://host:port'}
-        value={url} onChange={e => setUrl(e.target.value)} required={!initial} />
-      <small className="help">Docker 容器内不能填 127.0.0.1，请填宿主机网关地址（如 host.docker.internal 或网桥 IP）并允许代理局域网连接。</small></label>
+      <div className="row">
+        <input id="proxy-url" type={masked ? 'password' : 'text'} autoComplete={masked ? 'new-password' : 'off'} spellCheck={false}
+          placeholder={initial ? '留空保留已保存的地址与凭据' : 'http://[user:pass@]host:port 或 socks5h://[user:pass@]host:port'}
+          value={url} onChange={e => setUrl(e.target.value)} required={!initial} />
+        <button type="button" className="iconbtn sm" title={masked ? '显示代理地址' : '隐藏代理地址'}
+          aria-label={masked ? '显示代理地址' : '隐藏代理地址'} onClick={() => setMasked(v => !v)}>
+          {masked ? <Eye size={14} /> : <EyeOff size={14} />}
+        </button>
+      </div>
+      <small className="help">支持 http / https / socks5 / socks5h（推荐 socks5h:// 由代理端解析 DNS，避免本机 DNS 污染或 Clash Fake-IP 导致超时）；带密码请填 user:pass@host:port（密码含 @、#、?、: 等特殊字符需 URL 编码）。Docker 容器内不能填 127.0.0.1，请填宿主机网关地址（如 host.docker.internal 或网桥 IP）并允许代理局域网连接。</small></label>
     <div className="row end">
       <button type="button" className="btn sm ghost" disabled={saving} onClick={done}>取消</button>
       <button className="btn sm primary" disabled={saving || !label.trim() || (!initial && !url.trim())}>保存线路</button>
