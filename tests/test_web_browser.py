@@ -1300,6 +1300,10 @@ class BrowserTest(unittest.TestCase):
                 self.assertIn("pair-token-xyz", settings_text)
                 self.assertIn("gpt-4o", settings_text)
                 self.assertNotIn("添加服务商", settings_text)
+                self.assertNotIn("破甲与重试", settings_text)
+                self.assertFalse(driver.execute_script("""
+                  return performance.getEntriesByType('resource').some(e => new URL(e.name).pathname === '/api/purge')
+                """))
 
                 panel = driver.find_element(By.CSS_SELECTOR, 'section[aria-label="助手端连接与模型"]')
                 status = panel.find_element(By.CSS_SELECTOR, "[role='status']")

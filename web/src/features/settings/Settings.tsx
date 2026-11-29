@@ -7,7 +7,6 @@ import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
 
-import { HardeningBox } from './HardeningBox'
 import { ProxyBox } from './ProxyBox'
 
 const IDLE = [0, 5, 10, 20, 30, 60]
@@ -21,7 +20,6 @@ export function SettingsSheet() {
       <IdleBox />
       <ProxyBox />
       <DshBox />
-      <HardeningBox />
       <HfBox />
       <StorageBox />
       <AppearanceBox />

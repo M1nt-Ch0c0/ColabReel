@@ -171,6 +171,8 @@ H="Authorization: Bearer $QP_TOKEN"
 - `workflow=ref2va` 时，`video_task` 可指定 `edit`、`continue` 或 `motion`。改写器根据用途、文字描述和选用的参考图写提示词，原视频由生成模型读取。
 - 可选的 `provider_id` 和 `model` 成对指定，省略时使用当前选择。返回 `{prompt, model, format, images_used}`。未配置模型返回 400，上游失败返回 502。
 
+工作台每次改写只提交一次模型请求。旧版 `/api/purge` 系列接口已弃用。读取返回 `enabled: false`，尝试更改固定设置返回 410，分类返回 `verdict: "disabled"`，探针返回 `ok: false` 和 `attempts: 0`。旧审计文件保留在 `$QP_ROOT/purge/audit.jsonl`。文件存在时清理接口返回 410。
+
 ### `POST /api/generate`：提交任务（进持久化队列，异步执行）
 
 公共字段：

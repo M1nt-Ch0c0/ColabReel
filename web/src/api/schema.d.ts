@@ -983,7 +983,7 @@ export interface components {
         };
         /**
          * PurgeSettingsState
-         * @description Effective switches read back from `$QP_ROOT/purge/tuning.json`.
+         * @description Switches reported to older clients after local hardening was retired.
          */
         PurgeSettingsState: {
             /** Harden */
