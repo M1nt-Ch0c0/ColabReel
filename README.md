@@ -35,31 +35,41 @@ ColabReel 是可自托管的开源图像与视频创作工作台。可以从一�
 
 ## 快速开始
 
-准备好 **Python 3.13**、**Node.js 22.12+**、**FFmpeg**（含 `ffprobe`），以及一个能申请 Colab GPU 的 Google 账号。下载项目后，在项目目录直接在本机安装并启动：
+准备好 **uv**、**Node.js 22.12+**、**FFmpeg**（含 `ffprobe`），以及一个能申请 Colab GPU 的 Google 账号。首次安装时，用 uv 创建 Python 3.13 虚拟环境，再构建前端。
 
 ```bash
 git clone https://github.com/M1nt-Ch0c0/colab-playground.git
 cd colab-playground
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+uv venv --python 3.13
+uv pip install --python .venv -r requirements.txt
 npm --prefix web ci
 npm --prefix web run build
 cp -n secret.env.example secret.env
 chmod 600 secret.env
 ```
 
-编辑 `secret.env`，将 `password` 和 `token` 替换成各自独立的强随机值，然后启动：
+编辑 `secret.env`，将 `password` 和 `token` 替换成各自独立的强随机值。之后每次在项目目录运行以下命令即可启动工作台。
 
 ```bash
-python3 app.py
+uv run --python .venv app.py
 ```
 
-打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → Google Colab」完成授权。然后在你的宿主机 DeepSeek Harness（桌面端或 `dsh web`）安装 [colabreel-dsh-plugin](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)，复制「设置 → 助手端连接与模型」里的后端地址与配对码填入插件设置，即可通过认证反向 WebSocket 桥接复用宿主已配置的模型、插件、Skills 与 MCP。
+打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → Google Colab」完成授权。
 
-第一次可以先生成一张图，再从作品库选中它，试试「设为参考」；已有素材也可以直接导入。Windows PowerShell 的激活命令与可选容器化配置见[部署与运维](docs/deployment.md)。
+第一次可以先生成一张图，再从作品库选中它，试试「设为参考」；已有素材也可以直接导入。Windows 和 Docker 的配置见[部署与运维](docs/deployment.md)。
 
 Colab GPU 的可用性、配额和费用由你的账号和套餐决定，不保证随时可用。不同模型的显存需求不同。ColabReel 是独立项目，与 Google Colab 无隶属关系。
+
+### 连接 DeepSeek Harness
+
+要让浮窗助手和提示词改写使用 DeepSeek Harness（DSH）里的模型，在运行 DSH 的电脑上按客户端选一条命令安装桥接插件。[GitHub 插件仓库](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)
+
+| DSH 客户端 | 首次安装 | 安装后 |
+| --- | --- | --- |
+| 桌面版 | `dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin` | 打开 DeepSeek Harness Desktop |
+| 网页版 | `dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin` | 运行 `dsh web` |
+
+登录 ColabReel，在「设置 → 助手端连接与模型」复制后端地址和配对码。将两项粘贴到 DSH 的「设置 → ColabReel」，点「保存并连接」。回到工作台，点「刷新状态」即可确认连接。[完整配对步骤](docs/deployment.md#连接-deepseek-harness)
 
 ## 文档与贡献
 
