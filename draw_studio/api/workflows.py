@@ -169,7 +169,7 @@ class DshStatus(BaseModel):
     bridge_token: str = ""
     connected_at: str | None = None
     web_url: str | None = None
-    preset: str = "colabreel"
+    preset: str = ""
     default_model: DshModelSelection | None = None
     routable: bool = False
     groups: list[DshModelGroup] = Field(default_factory=list)
@@ -264,7 +264,7 @@ class AgentInventory(BaseModel):
     plugin: AgentPlugin
     web_url: str | None = None
     running: bool = False
-    preset: str = "colabreel"
+    preset: str = ""
     plugins: list[DshPluginItem] = Field(default_factory=list)
     skills: list[DshSkillItem] = Field(default_factory=list)
 

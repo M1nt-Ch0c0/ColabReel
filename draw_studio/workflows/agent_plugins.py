@@ -43,7 +43,7 @@ def _compat_plugin() -> dict:
         "id": "colabreel",
         "name": "colabreel-dsh-plugin",
         "version": "1.0.0",
-        "description": "ColabReel 助手端预设与内置技能插件",
+        "description": "ColabReel 工作台会话的创作工具与提示词技能",
         "tool": TOOL,
         "installed": True,
         "enabled": True,
@@ -60,7 +60,7 @@ def inventory(root, dsh=None):
             "plugin": _compat_plugin(),
             "web_url": status.get("web_url"),
             "running": bool(status.get("running")),
-            "preset": status.get("preset") or "colabreel",
+            "preset": status.get("preset") or "",
             "plugins": status.get("plugins") or [],
             "skills": status.get("skills") or [],
         }
@@ -69,7 +69,7 @@ def inventory(root, dsh=None):
         "plugin": _compat_plugin(),
         "web_url": None,
         "running": False,
-        "preset": "colabreel",
+        "preset": "",
         "plugins": [],
         "skills": [],
     }

@@ -99,7 +99,7 @@ def _prepare_bridge_images(images: list[tuple[str, bytes]]) -> list[dict]:
 
 
 def tools_payload() -> list[dict]:
-    """Return fixed-order Studio tool schemas for the colabreel preset plugin."""
+    """Return fixed-order Studio tool schemas for the ColabReel bridge plugin."""
     return [
         {"name": name, "description": desc, "parameters": schema}
         for name, (desc, schema) in TOOLS.items()
@@ -475,7 +475,7 @@ class DshBridge:
             "connected_at": meta.get("connected_at") if is_conn else None,
             "web_url": (snap.get("web_url") if is_conn else None) or (meta.get("web_url") if is_conn else None),
             "pid": snap.get("pid") if is_conn else None,
-            "preset": str(snap.get("preset") or "colabreel"),
+            "preset": str(snap.get("preset") or "") if is_conn else "",
             "default_model": snap.get("default_model") if is_conn else None,
             "routable": bool(snap.get("routable")) if is_conn else False,
             "groups": list(snap.get("groups") or []) if is_conn else [],
@@ -595,7 +595,6 @@ class DshBridge:
             "turn_id": turn_id,
             "message": message,
             "history": history,
-            "preset": "colabreel",
             "timeout_seconds": deadline_seconds,
             **({"context_note": context_note} if context_note else {}),
             **({"command": command} if command else {}),

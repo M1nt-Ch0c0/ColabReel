@@ -20,7 +20,6 @@ export function AgentPlugins({
   const tools = Object.keys(dsh?.builtin_tools ?? data?.builtin_tools ?? {})
   const plugins = dsh?.plugins?.length ? dsh.plugins : (data?.plugins ?? [])
   const skills = dsh?.skills?.length ? dsh.skills : (data?.skills ?? [])
-  const preset = dsh?.preset || data?.preset || ''
   const connected = dsh ? !!dsh.connected : !!data?.running
   const hostProfile = dsh?.host_profile === 'desktop'
     ? C.agent.host.desktop
@@ -49,10 +48,7 @@ export function AgentPlugins({
         <article className="agent-package">
           <div className="package-heading">
             <span className="package-icon"><Blocks size={20} /></span>
-            <b>
-              {hostProfile}
-              {preset ? <> · <span data-user-content="">{preset}</span> {C.plugins.modeSuffix}</> : null}
-            </b>
+            <b>{hostProfile}</b>
             <span className="grow" />
             <span className={connected ? 'tag ok' : 'tag'}>
               {connected ? C.plugins.connected : C.plugins.connecting}
