@@ -70,7 +70,7 @@ export interface components {
             running?: boolean;
             /**
              * Preset
-             * @default colabreel
+             * @default
              */
             preset?: string;
             /** Plugins */
@@ -524,7 +524,7 @@ export interface components {
             web_url?: string | null;
             /**
              * Preset
-             * @default colabreel
+             * @default
              */
             preset?: string;
             default_model?: components["schemas"]["DshModelSelection"] | null;

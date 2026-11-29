@@ -2,7 +2,7 @@
 
 **设计决定**　让浏览器和 dsh 成为同一个 Studio 创作引擎的两个客户端。**Harness 只负责界面内的创作与编排操作，运维与基础设施管理（抢/释 GPU、代理与服务商密钥、永久清理等）全部留在设置页，不进入 Harness。** 节点详情里的「AI 改写」直接调用领域服务，浮窗通过同一服务协作。服务端保管草稿、任务、会话和插件配置。dsh 专注理解意图、选择工具、组织多步创作。
 
-> **2026-11 演进实现（伴随 `dsh web` + 插件化模式）**：当前主线实现通过 [`DshWebDaemon`](../../draw_studio/workflows/dsh_daemon.py) 在本地伴随端口（默认 `127.0.0.1:3080`）常驻运行完整的 `dsh --profile web --no-open`，并通过 `--patch` 加载自包含 Cordis 插件 [`draw_studio/dsh_plugin/`](../../draw_studio/dsh_plugin/index.mjs)。该插件向 `dsh-web` 注册 `colabreel` 模式（`preset-colabreel`）、内置技能（`h3-prompt-writing`、`image-prompt-writing`）以及回环桥接服务 `colabreel-bridge`：用户在 `dsh-web` 中自由安装的全局插件、Skills、MCP 与模型会自动接入 `colabreel` 模式，ColabReel 的轻量化对话浮窗与提示词 AI 改写服务通过 bridge 透传事件与规则。下方历史设计文档记录早期基线调研，部分接口已演进为 `GET /api/workflows/agent/dsh` 与 `POST /api/workflows/agent/dsh/model`。
+> 当前实现通过宿主机 DSH 桥接插件连接工作台。由工作台发起的会话沿用 DSH 的模式，插件只向这些会话提供创作工具、提示词技能和上下文。配对方法见[部署说明](../deployment.md#连接-deepseek-harness)。下文记录早期设计。
 
 本次设计基线为 2026-11-28 从远端取得的 `origin/main@61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa`。其中包含媒体编辑 PR #5、#6 以及 PR 规范 PR #7。原型位于 `codex/workflow-harness-wip@16ae892`，两者的共同祖先是 `2189c97`。本文同时标记主干事实、分支验证和待开发契约。工具逐项评估及全路由映射放在单独目录。[主干修订](https://github.com/M1nt-Ch0c0/colab-playground/tree/61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa) · [77 项工具目录](./tool-catalog.md) · [详细设计](./detailed-design.md)
 

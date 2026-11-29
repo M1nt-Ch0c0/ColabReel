@@ -555,16 +555,16 @@ const agentInventory: AgentPlugins = {
     id: 'colabreel',
     name: 'colabreel-dsh-plugin',
     version: '1.0.0',
-    description: 'ColabReel 助手端预设与内置技能插件',
+    description: 'ColabReel 工作台会话的创作工具与提示词技能',
     tool: timingTool,
     installed: true,
     enabled: true,
   },
   web_url: 'http://127.0.0.1:3080',
   running: true,
-  preset: 'colabreel',
+  preset: 'standard',
   plugins: [
-    { name: 'colabreel-dsh-plugin', title: 'ColabReel Bridge', version: '1.0.0', description: '工作流与创作台工具桥、colabreel 模式与技能', enabled: true, installed: true, official: false, removable: true },
+    { name: 'colabreel-dsh-plugin', title: 'ColabReel Bridge', version: '1.0.0', description: '为工作台会话提供创作工具与提示词技能', enabled: true, installed: true, official: false, removable: true },
   ],
   skills: [
     { name: 'h3-prompt-writing', description: 'MiniMax H3 视频提示词写作规范', source: 'colabreel' },
@@ -584,7 +584,7 @@ const mockDshStatus: DshStatus = {
   bridge_token: 'mock-bridge-token-123456',
   connected_at: '2026-11-29T00:00:00Z',
   web_url: null,
-  preset: 'colabreel',
+  preset: 'standard',
   default_model: { provider: 'deepseek-official', model: 'deepseek-chat' },
   routable: true,
   groups: [{
@@ -596,7 +596,7 @@ const mockDshStatus: DshStatus = {
     ],
   }],
   routable_providers: ['deepseek-official'],
-  presets: [{ id: 'colabreel', order: 0 }, { id: 'standard', order: 1 }],
+  presets: [{ id: 'standard', order: 1 }, { id: 'minimal', order: 3 }],
   plugins: agentInventory.plugins,
   skills: agentInventory.skills,
   commands: [

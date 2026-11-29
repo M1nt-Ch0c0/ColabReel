@@ -404,7 +404,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、可用模型、插件、技能与命令清单）。预设排序的 `order` 是向下取整的整数。宿主提供小数排序时，`host_order` 保存原值。 |
 | POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `plugin_unavailable`。 |
 | POST | `/agent/dsh/token/rotate` | 轮换配对码、原子落盘并断开现有连接（4001），返回最新 `DshStatus`。 |
-| GET | `/agent/plugins` | 读取 `colabreel` 模式、内置能力（含技能与提示词规则）及已连接宿主的插件/技能摘要。 |
+| GET | `/agent/plugins` | 读取工作台会话的内置能力及已连接宿主的插件、技能摘要。`preset` 为宿主报告的默认模式，未报告时为空字符串。 |
 | GET | `/runs/{run_id}/shots` | 按可选的 `step_id` 读取分镜、字段版本及关联作品。 |
 | POST | `/runs/{run_id}/steps/{step_id}/shots/rewrite` | 用 `instruction`、可选 `shot_ids`、`field`、`reference_round_ids` 创建候选。空镜头列表选择该步全部镜头，最多 8 镜。 |
 | POST | `/agent/proposals/{proposal_id}/apply` | 分镜采用。默认 `atomicity=all`，`per_shot` 返回已写入项与冲突项。结果含 `undo_id`、`step_output` 和 `run_updated`。 |
