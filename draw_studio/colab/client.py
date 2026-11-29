@@ -43,6 +43,7 @@ from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState, StateStore
 
 from ..logs import redact_secrets
+from ..proxy import install_websocket_socks_support
 
 TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 STATUS_TTL_SECONDS = 15.0
@@ -133,6 +134,56 @@ def _iter_exceptions(exc: BaseException) -> list[BaseException]:
     return chain
 
 
+def _close_client(client: Any) -> None:
+    session = getattr(client, "session", None)
+    close = getattr(session, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _is_socks_ruleset_error(exc: BaseException) -> bool:
+    for err in _iter_exceptions(exc):
+        msg = str(err).lower()
+        if "0x02" in msg or "connection not allowed by ruleset" in msg:
+            return True
+    return False
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    types: list[type[BaseException]] = [
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+    ]
+    try:
+        import socks
+
+        types.append(socks.ProxyError)
+    except ImportError:
+        pass
+    try:
+        import websocket
+
+        types.append(websocket.WebSocketException)
+    except ImportError:
+        pass
+    err_tuple = tuple(types)
+    return any(isinstance(err, err_tuple) for err in _iter_exceptions(exc))
+
+
+def _format_network_error(action: str, exc: Exception) -> str:
+    detail = redact_secrets(str(exc))
+    if _is_socks_ruleset_error(exc):
+        return (
+            f"{action}失败：当前 SOCKS5 代理拒绝建立连接（0x02: Connection not allowed by ruleset，"
+            f"常见原因为代理并发连接数达上限或规则限制），已重试仍未成功。可稍后重试、切换其他出口线路或改用 HTTP 代理。"
+            f"（{detail[:220]}）"
+        )
+    return detail
+
+
 def _classify_oauth_error(exc: Exception) -> str:
     chain = _iter_exceptions(exc)
     if any(isinstance(err, requests.exceptions.ProxyError) for err in chain):
@@ -153,6 +204,7 @@ class ColabBackend:
     """Thread-safe manager for headless Google Colab GPU sessions."""
 
     def __init__(self, root: Path, logger: Callable[[str], None]) -> None:
+        install_websocket_socks_support()
         self.root = root
         self.log = logger
         self.token_path = root / "colab_token.json"
@@ -362,6 +414,7 @@ class ColabBackend:
                 self._status_at = time.time()
             return dict(report)
 
+        client = None
         try:
             client = self._client()
             usage = client.get_consumption_user_info()
@@ -417,6 +470,8 @@ class ColabBackend:
                 "hf_token_set": bool(self.get_hf_token()),
                 "refreshing": False,
             }
+        finally:
+            _close_client(client)
         with self._status_lock:
             self._status_cache = report
             self._status_at = time.time() - (0.0 if report["ok"] else 10.0)
@@ -492,6 +547,48 @@ class ColabBackend:
 
     # ── Session Lifecycle ─────────────────────────────────────────────
 
+    @staticmethod
+    def _sleep_with_cancel(delay: float, cancel_check: Optional[Callable[[], bool]] = None) -> None:
+        slept = 0.0
+        while slept < delay:
+            if cancel_check and cancel_check():
+                raise RuntimeError("任务已取消")
+            step = min(0.25, delay - slept)
+            time.sleep(step)
+            slept += step
+
+    def _retry_transient(
+        self,
+        action: str,
+        fn: Callable[[], Any],
+        *,
+        attempts: int = 4,
+        base_delay: float = 1.5,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        wrap_ruleset: bool = True,
+    ) -> Any:
+        total = max(1, int(attempts))
+        for attempt in range(1, total + 1):
+            if cancel_check and cancel_check():
+                raise RuntimeError("任务已取消")
+            try:
+                return fn()
+            except Exception as exc:
+                if cancel_check and cancel_check():
+                    raise RuntimeError("任务已取消") from exc
+                if not _is_transient_network_error(exc):
+                    raise
+                if attempt >= total:
+                    if wrap_ruleset and _is_socks_ruleset_error(exc):
+                        raise RuntimeError(_format_network_error(action, exc)) from exc
+                    raise
+                delay = min(6.0, base_delay * (2 ** (attempt - 1)))
+                self.log(
+                    f"{action}遇到临时网络/代理错误（{redact_secrets(str(exc))[:140]}），"
+                    f"{delay:.1f} 秒后第 {attempt + 1}/{total} 次重试…"
+                )
+                self._sleep_with_cancel(delay, cancel_check)
+
     def _unavailable_error(self, gpu: str, code: int, detail: str) -> RuntimeError:
         if detail:
             self.log(f"{gpu} 申请返回 HTTP {code}：{detail}")
@@ -515,7 +612,14 @@ class ColabBackend:
         )
         backoff = max(0.0, float(os.getenv("COLAB_CLI_RETRY_BACKOFF", "10")))
 
-        assignment = client._get_assignment(nbh, Variant.GPU, accelerator, shape)
+        assignment = self._retry_transient(
+            "申请 Colab 运行时",
+            lambda: client._get_assignment(nbh, Variant.GPU, accelerator, shape),
+            attempts=max(1, retries + 1),
+            base_delay=1.5,
+            cancel_check=cancel_check,
+            wrap_ruleset=False,
+        )
         if not hasattr(assignment, "token"):
             return assignment
 
@@ -526,7 +630,7 @@ class ColabBackend:
                 return client._post_assignment(
                     nbh, assignment.token, Variant.GPU, accelerator, shape
                 )
-            except (ColabRequestError, requests.exceptions.ReadTimeout) as exc:
+            except (ColabRequestError, requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
                 status = (
                     exc.response.status_code
                     if isinstance(exc, ColabRequestError) and exc.response is not None
@@ -534,10 +638,15 @@ class ColabBackend:
                 )
                 if status == 412:
                     raise TooManyAssignmentsError(str(exc)) from exc
-                retryable = isinstance(exc, requests.exceptions.ReadTimeout) or status in (502, 503, 504)
+                is_net_err = isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+                retryable = is_net_err or status in (502, 503, 504)
                 if not retryable or attempt >= retries:
                     raise
-                delay = backoff * (2**attempt)
+                delay = (
+                    min(6.0, 1.5 * (2**attempt))
+                    if is_net_err
+                    else backoff * (2**attempt)
+                )
                 detail = ""
                 if isinstance(exc, ColabRequestError) and getattr(exc, "response_body", None):
                     raw_body = re.sub(r"<style[^>]*>.*?</style>", " ", str(exc.response_body), flags=re.S | re.I)
@@ -546,18 +655,24 @@ class ColabBackend:
                     raw_body = re.sub(r"\s+", " ", raw_body).strip()
                     if raw_body:
                         detail = f" · {redact_secrets(raw_body)[:100]}"
-                reason = "超时" if status is None else f"HTTP {status}（暂无空闲库存或服务繁忙{detail}）"
+                if isinstance(exc, requests.exceptions.Timeout):
+                    reason = "超时"
+                elif isinstance(exc, requests.exceptions.ConnectionError):
+                    reason = f"网络/代理连接异常（{redact_secrets(str(exc))[:100]}）"
+                else:
+                    reason = f"HTTP {status}（暂无空闲库存或服务繁忙{detail}）"
                 self.log(
                     f"申请 {gpu_key} 遇到 {reason}，{int(delay)} 秒后进行第 {attempt + 2}/{retries + 1} 次尝试…"
                 )
-                slept = 0.0
-                while slept < delay:
-                    if cancel_check and cancel_check():
-                        raise RuntimeError("任务已取消")
-                    step = min(0.5, delay - slept)
-                    time.sleep(step)
-                    slept += step
-                assignment = client._get_assignment(nbh, Variant.GPU, accelerator, shape)
+                self._sleep_with_cancel(delay, cancel_check)
+                assignment = self._retry_transient(
+                    "申请 Colab 运行时",
+                    lambda: client._get_assignment(nbh, Variant.GPU, accelerator, shape),
+                    attempts=max(1, retries + 1),
+                    base_delay=1.5,
+                    cancel_check=cancel_check,
+                    wrap_ruleset=False,
+                )
                 if not hasattr(assignment, "token"):
                     return assignment
 
@@ -584,191 +699,213 @@ class ColabBackend:
 
         accelerator = GPU_MAP[gpu_key]
         client = self._client()
-
-        assignments = client.list_assignments()
-        by_ep = {a.endpoint: a for a in assignments}
-        existing = self._store.get(session_name)
-
-        if existing and existing.endpoint in by_ep:
-            live = by_ep[existing.endpoint]
-            if live.accelerator == accelerator or (len(candidates) > 1 and live.accelerator.value in candidates):
-                existing.token = live.runtime_proxy_info.token
-                existing.url = live.runtime_proxy_info.url
-                existing.token_expires_at = live.runtime_proxy_info.expires_at()
-                self._store.add(existing)
-                self._record_gpu_health(live.accelerator.value, "ok", 200, "运行中")
-                self.log(
-                    f"复用运行中的 Colab {live.accelerator.value}（{shape_display_label(live.machine_shape)}），"
-                    "沿用常驻 Kernel 与已缓存模型"
-                )
-                self.invalidate_status()
-                return existing
-            self.log(
-                f"切换 GPU：{existing.accelerator} → {'/'.join(candidates)}，先释放旧运行时 {existing.endpoint}"
+        try:
+            assignments = self._retry_transient(
+                "查询 Colab 运行时列表",
+                client.list_assignments,
+                cancel_check=cancel_check,
             )
-            self._unassign_endpoint(client, existing.endpoint, existing)
-            self._store.remove(session_name)
+            by_ep = {a.endpoint: a for a in assignments}
+            existing = self._store.get(session_name)
 
-        # Also check if there's an existing assignment with matching GPU we can adopt
-        for a in assignments:
-            if a.accelerator == accelerator or (len(candidates) > 1 and a.accelerator.value in candidates):
-                s = SessionState(
-                    name=session_name,
-                    token=a.runtime_proxy_info.token,
-                    url=a.runtime_proxy_info.url,
-                    endpoint=a.endpoint,
-                    token_expires_at=a.runtime_proxy_info.expires_at(),
-                    variant=Variant.GPU.value,
-                    accelerator=a.accelerator.value,
-                    machine_shape=a.machine_shape.name,
-                )
-                self._store.add(s)
-                self._record_gpu_health(a.accelerator.value, "ok", 200, "运行中")
-                self.log(f"接管已有 Colab {a.accelerator.value} 实例 {a.endpoint}")
-                self.invalidate_status()
-                return s
-
-        rounds = max(1, min(10, int(poll_rounds or 1)))
-        proxies: list[tuple[str, Optional[Callable[[], None]]]] = (
-            list(proxy_hooks) if proxy_hooks else [("", None)]
-        )
-        total_slots = rounds * len(proxies) * len(candidates)
-        # Fail fast (1 attempt per slot) whenever polling across multiple GPUs, proxies, or rounds.
-        per_gpu_retries = 0 if total_slots > 1 else None
-        last_err: Optional[Exception] = None
-        slot_idx = 0
-
-        for r_idx in range(1, rounds + 1):
-            for p_idx, (p_label, switch_fn) in enumerate(proxies):
-                if cancel_check and cancel_check():
-                    raise RuntimeError("任务已取消")
-                if switch_fn is not None:
-                    switch_fn()
-                    client = self._client()
-                    if len(proxies) > 1:
-                        self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(proxies)}）")
-
-                for g_idx, cand_key in enumerate(candidates):
-                    if cancel_check and cancel_check():
-                        raise RuntimeError("任务已取消")
-                    slot_idx += 1
-                    has_more = slot_idx < total_slots
-                    cand_acc = GPU_MAP[cand_key]
-                    shape: Optional[Shape] = (
-                        None if cand_key in SINGLE_SHAPE_GPUS else resolve_assign_shape(cand_acc, high_mem=high_mem)
-                    )
-                    ctx_parts = []
-                    if rounds > 1:
-                        ctx_parts.append(f"第 {r_idx}/{rounds} 轮")
-                    if p_label:
-                        ctx_parts.append(p_label)
-                    if len(candidates) > 1:
-                        ctx_parts.append(f"候选 {g_idx + 1}/{len(candidates)}")
-                    ctx = f"（{' · '.join(ctx_parts)}）" if ctx_parts else ""
+            if existing and existing.endpoint in by_ep:
+                live = by_ep[existing.endpoint]
+                if live.accelerator == accelerator or (len(candidates) > 1 and live.accelerator.value in candidates):
+                    existing.token = live.runtime_proxy_info.token
+                    existing.url = live.runtime_proxy_info.url
+                    existing.token_expires_at = live.runtime_proxy_info.expires_at()
+                    self._store.add(existing)
+                    self._record_gpu_health(live.accelerator.value, "ok", 200, "运行中")
                     self.log(
-                        f"正在向 Google Colab 申请 {cand_key}"
-                        + ("（High-RAM）" if shape == Shape.HIGH_RAM else "")
-                        + f" 运行时{ctx}…"
+                        f"复用运行中的 Colab {live.accelerator.value}（{shape_display_label(live.machine_shape)}），"
+                        "沿用常驻 Kernel 与已缓存模型"
                     )
-                    try:
-                        res = self._assign_with_retries(
-                            client, cand_key, cand_acc, shape, cancel_check=cancel_check, retries_override=per_gpu_retries
-                        )
-                    except TooManyAssignmentsError as exc:
-                        self._record_gpu_health(cand_key, "error", 412, "活跃实例过多")
-                        raise RuntimeError(
-                            "Colab 拒绝分配（活跃实例过多或当前卡型暂时无库存）。请先点「释放算力」或换一档 GPU 重试。"
-                        ) from exc
-                    except ColabRequestError as exc:
-                        code = exc.response.status_code if exc.response is not None else None
-                        body_txt = _short_error_body(exc)
-                        body_sfx = f" | 响应: {body_txt}" if body_txt else ""
-                        if code in (400, 502, 503, 504) and shape == Shape.HIGH_RAM:
-                            if code == 400:
-                                self.log(f"{cand_key} 不接受 shape=hm 参数{body_sfx}，改用标准规格重试…")
-                            else:
-                                self.log(f"{cand_key}（High-RAM）返回 HTTP {code}{body_sfx}，自动降级尝试标准内存规格…")
-                            shape = None
-                            try:
-                                res = self._assign_with_retries(
-                                    client, cand_key, cand_acc, None, cancel_check=cancel_check, retries_override=per_gpu_retries
-                                )
-                            except (ColabRequestError, requests.exceptions.ReadTimeout) as exc2:
-                                code2 = exc2.response.status_code if isinstance(exc2, ColabRequestError) and exc2.response is not None else 504
-                                body2 = _short_error_body(exc2)
-                                body2_sfx = f" | 响应: {body2}" if body2 else ""
-                                self._record_gpu_health(cand_key, "unavailable" if code2 in (502, 503, 504) else "error", int(code2 or 0), f"HTTP {code2}")
-                                last_err = exc2
-                                if has_more:
-                                    self.log(f"{cand_key} 标准规格返回 HTTP {code2}{body2_sfx}，继续下一轮询项…")
-                                    continue
-                                if code2 == 503:
-                                    raise self._unavailable_error(cand_key, code2, body2) from exc2
-                                raise RuntimeError(f"账号暂不支持或暂无 {cand_key} 配额（HTTP {code2}{body2_sfx}），请切换其他 GPU。") from exc2
-                        elif code in (502, 503, 504):
-                            self._record_gpu_health(cand_key, "unavailable", int(code), f"HTTP {code} 无库存/超时")
-                            last_err = exc
-                            if has_more:
-                                self.log(f"{cand_key} 返回 HTTP {code}{body_sfx}，继续下一轮询项…")
-                                continue
-                            raise self._unavailable_error(cand_key, code, body_txt) from exc
-                        elif code == 400:
-                            self._record_gpu_health(cand_key, "error", 400, "HTTP 400 不支持")
-                            last_err = exc
-                            if has_more:
-                                self.log(f"{cand_key} 返回 HTTP 400{body_sfx}，继续下一轮询项…")
-                                continue
-                            raise RuntimeError(
-                                f"Colab 拒绝了 {cand_key} 申请（HTTP 400{body_sfx}），请切换其他 GPU。"
-                            ) from exc
-                        else:
-                            self._record_gpu_health(cand_key, "error", int(code or 0), f"HTTP {code}")
-                            raise RuntimeError(f"Colab 申请运行时失败（HTTP {code}{body_sfx}）：{exc}") from exc
-                    except requests.exceptions.ReadTimeout as exc:
-                        self._record_gpu_health(cand_key, "unavailable", 504, "申请超时")
-                        last_err = exc
-                        if has_more:
-                            self.log(f"{cand_key} 申请超时，继续下一轮询项…")
-                            continue
-                        raise RuntimeError(
-                            f"向 Google Colab 申请 {cand_key} 多次超时，请稍后重试或切换其他 GPU。"
-                        ) from exc
+                    self.invalidate_status()
+                    return existing
+                self.log(
+                    f"切换 GPU：{existing.accelerator} → {'/'.join(candidates)}，先释放旧运行时 {existing.endpoint}"
+                )
+                self._unassign_endpoint(client, existing.endpoint, existing)
+                self._store.remove(session_name)
 
-                    self._record_gpu_health(cand_key, "ok", 200, "已就绪")
+            # Also check if there's an existing assignment with matching GPU we can adopt
+            for a in assignments:
+                if a.accelerator == accelerator or (len(candidates) > 1 and a.accelerator.value in candidates):
                     s = SessionState(
                         name=session_name,
-                        token=res.runtime_proxy_info.token,
-                        url=res.runtime_proxy_info.url,
-                        endpoint=res.endpoint,
-                        token_expires_at=res.runtime_proxy_info.expires_at(),
+                        token=a.runtime_proxy_info.token,
+                        url=a.runtime_proxy_info.url,
+                        endpoint=a.endpoint,
+                        token_expires_at=a.runtime_proxy_info.expires_at(),
                         variant=Variant.GPU.value,
-                        accelerator=cand_acc.value,
-                        machine_shape=(
-                            Shape.HIGH_RAM.name
-                            if (shape == Shape.HIGH_RAM or cand_key in SINGLE_SHAPE_GPUS)
-                            else Shape.STANDARD.name
-                        ),
+                        accelerator=a.accelerator.value,
+                        machine_shape=a.machine_shape.name,
                     )
                     self._store.add(s)
+                    self._record_gpu_health(a.accelerator.value, "ok", 200, "运行中")
+                    self.log(f"接管已有 Colab {a.accelerator.value} 实例 {a.endpoint}")
                     self.invalidate_status()
-                    self.log(f"Colab {cand_key} 已就绪（{p_label + ' · ' if p_label else ''}{s.endpoint}）")
                     return s
 
-            if r_idx < rounds:
-                self.log(f"第 {r_idx}/{rounds} 轮未抢到空闲卡，5 秒后开始下一轮轮询…")
-                slept = 0.0
-                while slept < 5.0:
+            rounds = max(1, min(10, int(poll_rounds or 1)))
+            proxies: list[tuple[str, Optional[Callable[[], None]]]] = (
+                list(proxy_hooks) if proxy_hooks else [("", None)]
+            )
+            total_slots = rounds * len(proxies) * len(candidates)
+            # Fail fast (1 attempt per slot) whenever polling across multiple GPUs, proxies, or rounds.
+            per_gpu_retries = 0 if total_slots > 1 else None
+            last_err: Optional[Exception] = None
+            slot_idx = 0
+
+            for r_idx in range(1, rounds + 1):
+                for p_idx, (p_label, switch_fn) in enumerate(proxies):
                     if cancel_check and cancel_check():
                         raise RuntimeError("任务已取消")
-                    time.sleep(0.5)
-                    slept += 0.5
+                    if switch_fn is not None:
+                        _close_client(client)
+                        switch_fn()
+                        client = self._client()
+                        if len(proxies) > 1:
+                            self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(proxies)}）")
 
-        proxy_names = " / ".join(lbl for lbl, _ in proxies if lbl)
-        raise RuntimeError(
-            f"已完成 {rounds} 轮轮询（GPU：{' / '.join(candidates)}"
-            + (f"，线路：{proxy_names}" if proxy_names else "")
-            + f"），目前均无空闲库存（{last_err}）。请稍后重试或勾选更多 GPU。"
-        )
+                    for g_idx, cand_key in enumerate(candidates):
+                        if cancel_check and cancel_check():
+                            raise RuntimeError("任务已取消")
+                        slot_idx += 1
+                        has_more = slot_idx < total_slots
+                        cand_acc = GPU_MAP[cand_key]
+                        shape: Optional[Shape] = (
+                            None if cand_key in SINGLE_SHAPE_GPUS else resolve_assign_shape(cand_acc, high_mem=high_mem)
+                        )
+                        ctx_parts = []
+                        if rounds > 1:
+                            ctx_parts.append(f"第 {r_idx}/{rounds} 轮")
+                        if p_label:
+                            ctx_parts.append(p_label)
+                        if len(candidates) > 1:
+                            ctx_parts.append(f"候选 {g_idx + 1}/{len(candidates)}")
+                        ctx = f"（{' · '.join(ctx_parts)}）" if ctx_parts else ""
+                        self.log(
+                            f"正在向 Google Colab 申请 {cand_key}"
+                            + ("（High-RAM）" if shape == Shape.HIGH_RAM else "")
+                            + f" 运行时{ctx}…"
+                        )
+                        try:
+                            res = self._assign_with_retries(
+                                client, cand_key, cand_acc, shape, cancel_check=cancel_check, retries_override=per_gpu_retries
+                            )
+                        except TooManyAssignmentsError as exc:
+                            self._record_gpu_health(cand_key, "error", 412, "活跃实例过多")
+                            raise RuntimeError(
+                                "Colab 拒绝分配（活跃实例过多或当前卡型暂时无库存）。请先点「释放算力」或换一档 GPU 重试。"
+                            ) from exc
+                        except ColabRequestError as exc:
+                            code = exc.response.status_code if exc.response is not None else None
+                            body_txt = _short_error_body(exc)
+                            body_sfx = f" | 响应: {body_txt}" if body_txt else ""
+                            if code in (400, 502, 503, 504) and shape == Shape.HIGH_RAM:
+                                if code == 400:
+                                    self.log(f"{cand_key} 不接受 shape=hm 参数{body_sfx}，改用标准规格重试…")
+                                else:
+                                    self.log(f"{cand_key}（High-RAM）返回 HTTP {code}{body_sfx}，自动降级尝试标准内存规格…")
+                                shape = None
+                                try:
+                                    res = self._assign_with_retries(
+                                        client, cand_key, cand_acc, None, cancel_check=cancel_check, retries_override=per_gpu_retries
+                                    )
+                                except (ColabRequestError, requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc2:
+                                    if isinstance(exc2, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+                                        self._record_gpu_health(cand_key, "unavailable", 504, "网络/代理连接异常")
+                                        last_err = exc2
+                                        if has_more:
+                                            self.log(f"{cand_key} 标准规格网络/代理异常（{redact_secrets(str(exc2))[:120]}），继续下一轮询项…")
+                                            continue
+                                        raise RuntimeError(_format_network_error(f"向 Google Colab 申请 {cand_key}", exc2)) from exc2
+                                    code2 = exc2.response.status_code if exc2.response is not None else 504
+                                    body2 = _short_error_body(exc2)
+                                    body2_sfx = f" | 响应: {body2}" if body2 else ""
+                                    self._record_gpu_health(cand_key, "unavailable" if code2 in (502, 503, 504) else "error", int(code2 or 0), f"HTTP {code2}")
+                                    last_err = exc2
+                                    if has_more:
+                                        self.log(f"{cand_key} 标准规格返回 HTTP {code2}{body2_sfx}，继续下一轮询项…")
+                                        continue
+                                    if code2 == 503:
+                                        raise self._unavailable_error(cand_key, code2, body2) from exc2
+                                    raise RuntimeError(f"账号暂不支持或暂无 {cand_key} 配额（HTTP {code2}{body2_sfx}），请切换其他 GPU。") from exc2
+                            elif code in (502, 503, 504):
+                                self._record_gpu_health(cand_key, "unavailable", int(code), f"HTTP {code} 无库存/超时")
+                                last_err = exc
+                                if has_more:
+                                    self.log(f"{cand_key} 返回 HTTP {code}{body_sfx}，继续下一轮询项…")
+                                    continue
+                                raise self._unavailable_error(cand_key, code, body_txt) from exc
+                            elif code == 400:
+                                self._record_gpu_health(cand_key, "error", 400, "HTTP 400 不支持")
+                                last_err = exc
+                                if has_more:
+                                    self.log(f"{cand_key} 返回 HTTP 400{body_sfx}，继续下一轮询项…")
+                                    continue
+                                raise RuntimeError(
+                                    f"Colab 拒绝了 {cand_key} 申请（HTTP 400{body_sfx}），请切换其他 GPU。"
+                                ) from exc
+                            else:
+                                self._record_gpu_health(cand_key, "error", int(code or 0), f"HTTP {code}")
+                                raise RuntimeError(f"Colab 申请运行时失败（HTTP {code}{body_sfx}）：{exc}") from exc
+                        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                            self._record_gpu_health(
+                                cand_key,
+                                "unavailable",
+                                504,
+                                "代理连接受限" if _is_socks_ruleset_error(exc) else "申请超时/连接失败",
+                            )
+                            last_err = exc
+                            if has_more:
+                                self.log(
+                                    f"{cand_key} 网络/代理连接异常（{redact_secrets(str(exc))[:120]}），继续下一轮询项…"
+                                )
+                                continue
+                            if _is_socks_ruleset_error(exc):
+                                raise RuntimeError(_format_network_error(f"向 Google Colab 申请 {cand_key}", exc)) from exc
+                            if isinstance(exc, requests.exceptions.Timeout):
+                                raise RuntimeError(
+                                    f"向 Google Colab 申请 {cand_key} 多次超时，请稍后重试或切换其他 GPU。"
+                                ) from exc
+                            raise RuntimeError(
+                                f"向 Google Colab 申请 {cand_key} 失败（{redact_secrets(str(exc))[:220]}），请检查网络或切换出口线路。"
+                            ) from exc
+
+                        self._record_gpu_health(cand_key, "ok", 200, "已就绪")
+                        s = SessionState(
+                            name=session_name,
+                            token=res.runtime_proxy_info.token,
+                            url=res.runtime_proxy_info.url,
+                            endpoint=res.endpoint,
+                            token_expires_at=res.runtime_proxy_info.expires_at(),
+                            variant=Variant.GPU.value,
+                            accelerator=cand_acc.value,
+                            machine_shape=(
+                                Shape.HIGH_RAM.name
+                                if (shape == Shape.HIGH_RAM or cand_key in SINGLE_SHAPE_GPUS)
+                                else Shape.STANDARD.name
+                            ),
+                        )
+                        self._store.add(s)
+                        self.invalidate_status()
+                        self.log(f"Colab {cand_key} 已就绪（{p_label + ' · ' if p_label else ''}{s.endpoint}）")
+                        return s
+
+                if r_idx < rounds:
+                    self.log(f"第 {r_idx}/{rounds} 轮未抢到空闲卡，5 秒后开始下一轮轮询…")
+                    self._sleep_with_cancel(5.0, cancel_check)
+
+            proxy_names = " / ".join(lbl for lbl, _ in proxies if lbl)
+            raise RuntimeError(
+                f"已完成 {rounds} 轮轮询（GPU：{' / '.join(candidates)}"
+                + (f"，线路：{proxy_names}" if proxy_names else "")
+                + f"），目前均无空闲库存（{last_err}）。请稍后重试或勾选更多 GPU。"
+            )
+        finally:
+            _close_client(client)
 
     def refresh_session(self, session: SessionState) -> SessionState:
         if (
@@ -776,8 +913,18 @@ class ColabBackend:
             and session.token_expires_at - datetime.now(timezone.utc) > TOKEN_REFRESH_MARGIN
         ):
             return session
-        client = self._client()
-        by_ep = {a.endpoint: a for a in client.list_assignments()}
+
+        def _fetch_assignments():
+            client = self._client()
+            try:
+                return client.list_assignments()
+            finally:
+                _close_client(client)
+
+        by_ep = {
+            a.endpoint: a
+            for a in self._retry_transient("刷新 Colab 会话", _fetch_assignments)
+        }
         if session.endpoint not in by_ep:
             self._store.remove(session.name)
             raise RuntimeError("Colab 运行时已断开或被回收，请重新点击生成")
@@ -790,32 +937,46 @@ class ColabBackend:
 
     def upload_file(self, session: SessionState, local: Path, remote: str) -> None:
         session = self.refresh_session(session)
-        contents = ContentsClient(session)
-        contents.upload(str(local), remote.lstrip("/"))
+        remote_path = remote.lstrip("/")
+        self._retry_transient(
+            f"上传文件 {local.name}",
+            lambda: ContentsClient(session).upload(str(local), remote_path),
+            attempts=4,
+            base_delay=1.2,
+        )
 
     def download_file(self, session: SessionState, remote: str, local: Path) -> None:
         session = self.refresh_session(session)
         local.parent.mkdir(parents=True, exist_ok=True)
-        contents = ContentsClient(session)
-        contents.download(remote.lstrip("/"), str(local))
+        remote_path = remote.lstrip("/")
+        self._retry_transient(
+            f"下载文件 {local.name}",
+            lambda: ContentsClient(session).download(remote_path, str(local)),
+            attempts=4,
+            base_delay=1.2,
+        )
 
     def _kernel_api(
         self, session: SessionState, method: str, suffix: str, timeout: float = 10.0
     ) -> Optional[requests.Response]:
         if not session or not session.url or not session.token:
             return None
-        try:
-            return requests.request(
-                method,
-                session.url.rstrip("/") + suffix,
-                headers={
-                    "X-Colab-Runtime-Proxy-Token": session.token,
-                    "X-Colab-Client-Agent": "cli",
-                },
-                timeout=timeout,
-            )
-        except Exception:
-            return None
+        url = session.url.rstrip("/") + suffix
+        headers = {
+            "X-Colab-Runtime-Proxy-Token": session.token,
+            "X-Colab-Client-Agent": "cli",
+        }
+        for attempt in range(2):
+            try:
+                return requests.request(method, url, headers=headers, timeout=timeout)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                return None
+            except Exception:
+                return None
+        return None
 
     def _list_kernels(self, session: SessionState) -> Optional[list[dict[str, Any]]]:
         if not session:
@@ -852,7 +1013,7 @@ class ColabBackend:
         """Adopt an existing live kernel and shut down any duplicate/orphan kernels."""
         kernels = self._list_kernels(session)
         if kernels is None:
-            return self._kernel_state(session) if session.kernel_id else None
+            return None
 
         by_id: dict[str, dict[str, Any]] = {str(k["id"]): k for k in kernels}
         if session.kernel_id:
@@ -939,17 +1100,51 @@ class ColabBackend:
             session.session_id = sid
             self._store.add(session)
 
-        runtime = ColabRuntime(
-            session.url,
-            session.token,
-            session_name=session.name,
-            kernel_id=session.kernel_id,
-            session_id=session.session_id,
-            on_kernel_started=on_kernel,
-            on_session_started=on_sess,
-        )
-        self._active_runtime = runtime
-        self._active_session = session
+        runtime: Optional[ColabRuntime] = None
+        for attempt in range(1, 5):
+            if cancel_check and cancel_check():
+                raise RuntimeError("任务已取消")
+            candidate = ColabRuntime(
+                session.url,
+                session.token,
+                session_name=session.name,
+                kernel_id=session.kernel_id,
+                session_id=session.session_id,
+                on_kernel_started=on_kernel,
+                on_session_started=on_sess,
+            )
+            self._active_runtime = candidate
+            self._active_session = session
+            try:
+                candidate.execute_code(
+                    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                    timeout=60.0,
+                )
+                runtime = candidate
+                break
+            except Exception as exc:
+                self._active_runtime = None
+                self._active_session = None
+                try:
+                    candidate.stop(shutdown_kernel=False)
+                except Exception:
+                    pass
+                if cancel_check and cancel_check():
+                    raise RuntimeError("任务已取消") from exc
+                if not _is_transient_network_error(exc):
+                    raise
+                if attempt >= 4:
+                    if _is_socks_ruleset_error(exc):
+                        raise RuntimeError(_format_network_error("连接 Colab Kernel", exc)) from exc
+                    raise
+                delay = min(6.0, 1.5 * (2 ** (attempt - 1)))
+                self.log(
+                    f"连接 Colab Kernel 遇到临时网络/代理错误（{redact_secrets(str(exc))[:140]}），"
+                    f"{delay:.1f} 秒后第 {attempt + 1}/4 次重试…"
+                )
+                self._sleep_with_cancel(delay, cancel_check)
+
+        assert runtime is not None
 
         stream_buf = {"line": ""}
         errors: list[str] = []
@@ -1013,10 +1208,6 @@ class ColabBackend:
                             self.log("  " + redact_secrets(sub.strip())[-350:])
 
         try:
-            runtime.execute_code(
-                "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                timeout=60.0,
-            )
             outputs = runtime.execute_code(
                 code,
                 output_hook=hook,
@@ -1069,30 +1260,33 @@ class ColabBackend:
         if not self.has_credentials():
             return []
         client = self._client()
-        local = self._store.list()
-        assignments = client.list_assignments()
-        released: list[str] = []
+        try:
+            local = self._store.list()
+            assignments = self._retry_transient("查询 Colab 运行时列表", client.list_assignments)
+            released: list[str] = []
 
-        if session_name:
-            target = local.get(session_name)
-            if target:
+            if session_name:
+                target = local.get(session_name)
+                if target:
+                    try:
+                        self._unassign_endpoint(client, target.endpoint, target)
+                        released.append(f"{target.accelerator} ({target.endpoint})")
+                    except Exception as exc:
+                        self.log(f"释放 {target.endpoint} 提示：{exc}")
+                    self._store.remove(session_name)
+                self.invalidate_status()
+                return released
+
+            local_by_ep = {s.endpoint: s for s in local.values()}
+            for a in assignments:
                 try:
-                    self._unassign_endpoint(client, target.endpoint, target)
-                    released.append(f"{target.accelerator} ({target.endpoint})")
+                    self._unassign_endpoint(client, a.endpoint, local_by_ep.get(a.endpoint))
+                    released.append(f"{a.accelerator.value} ({a.endpoint})")
                 except Exception as exc:
-                    self.log(f"释放 {target.endpoint} 提示：{exc}")
-                self._store.remove(session_name)
+                    self.log(f"释放 {a.endpoint} 失败：{exc}")
+            for lname in list(local.keys()):
+                self._store.remove(lname)
             self.invalidate_status()
             return released
-
-        local_by_ep = {s.endpoint: s for s in local.values()}
-        for a in assignments:
-            try:
-                self._unassign_endpoint(client, a.endpoint, local_by_ep.get(a.endpoint))
-                released.append(f"{a.accelerator.value} ({a.endpoint})")
-            except Exception as exc:
-                self.log(f"释放 {a.endpoint} 失败：{exc}")
-        for lname in list(local.keys()):
-            self._store.remove(lname)
-        self.invalidate_status()
-        return released
+        finally:
+            _close_client(client)

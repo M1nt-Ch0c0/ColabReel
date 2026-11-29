@@ -27,7 +27,7 @@ ROOT = Path(sys.argv[1]).resolve() if __name__ == "__main__" and len(sys.argv) >
 sys.path.insert(0, str(ROOT))
 from app import create_app
 from draw_studio.llm import Providers
-from draw_studio.proxy import ProxyProfiles
+from draw_studio.proxy import ProxyProfiles, install_websocket_socks_support
 from draw_studio.workflows.engine import WorkflowEngine
 from draw_studio.workflows import agent_plugins
 from draw_studio.workflows.agent_tools import TOOLS, editor_revision
@@ -886,6 +886,8 @@ class WebTests(unittest.TestCase):
         first = created.json()["active"]
         self.assertEqual(created.json()["profiles"][0]["masked"], "socks5h://***@[::1]:1080")
         self.assertEqual(os.environ["HTTPS_PROXY"], url)
+        self.assertEqual(os.environ["ALL_PROXY"], url)
+        self.assertEqual(os.environ["all_proxy"], url)
         self.assertEqual(stat.S_IMODE(self.s.studio.proxies.path.stat().st_mode), 0o600)
         added = self.req("POST", create, json={"label": "Backup", "url": "http://backup.example:8080"}).json()
         second = added["profiles"][1]["id"]
@@ -907,6 +909,12 @@ class WebTests(unittest.TestCase):
             failed = self.req("POST", base+"/test", json={"profile": first})
             self.assertFalse(failed.json()["ok"])
             self.assertNotIn("fixture-password", failed.text)
+        with patch("draw_studio.proxy.requests.Session.get",
+                   side_effect=requests.exceptions.ConnectionError(f"0x02: Connection not allowed by ruleset ({url})")):
+            ruleset = self.req("POST", base+"/test", json={"profile": first})
+            self.assertFalse(ruleset.json()["ok"])
+            self.assertIn("0x02", ruleset.json()["error"])
+            self.assertNotIn("fixture-password", ruleset.text)
 
         self.req("POST", base, json={"active": ""})
         self.assertTrue(os.environ.get("HTTPS_PROXY") == previous)
@@ -954,6 +962,64 @@ class WebTests(unittest.TestCase):
             self.assertEqual(os.environ["HTTP_PROXY"], "http://system.example:8080")
             self.assertEqual(reopen().state()["profiles"], [])
             self.assertTrue((root/"proxy_custom.txt").exists())
+
+    def test_websocket_socks_support(self):
+        import socks
+        import websocket._core
+        import websocket._http
+
+        install_websocket_socks_support()
+        self.assertIs(websocket._core.connect, websocket._http.connect)
+
+        options = SimpleNamespace(timeout=12, sockopt=[], sslopt={})
+        proxy = websocket._http.proxy_info()
+
+        class FakeSocksSocket:
+            def __init__(self):
+                self.timeout = None
+                self.sockopts = []
+                self.proxy_args = None
+                self.connected = None
+                self.closed = False
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def setsockopt(self, *args):
+                self.sockopts.append(args)
+
+            def set_proxy(self, ptype, host, port, rdns=True, username=None, password=None):
+                self.proxy_args = (ptype, host, port, rdns, username, password)
+
+            def connect(self, addr):
+                self.connected = addr
+
+            def close(self):
+                self.closed = True
+
+        with patch.dict(os.environ, {"https_proxy": "socks5h://u%401:p%402@proxy.example:12324", "no_proxy": "localhost,127.0.0.1"}, clear=True), \
+             patch.object(socks, "socksocket", FakeSocksSocket), \
+             patch.object(websocket._http, "_ssl_socket", side_effect=lambda sk, sslopt, host: ("TLS", sk, host)) as wrap_ssl:
+            sock, target = websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
+            self.assertEqual(target, ("gpu.colab.dev", 443, "/api/kernels/1/channels"))
+            self.assertEqual(sock[0], "TLS")
+            self.assertEqual(sock[2], "gpu.colab.dev")
+            fake = sock[1]
+            self.assertEqual(fake.proxy_args, (socks.SOCKS5, "proxy.example", 12324, True, "u@1", "p@2"))
+            self.assertEqual(fake.connected, ("gpu.colab.dev", 443))
+            wrap_ssl.assert_called_once()
+
+        with patch.dict(os.environ, {"https_proxy": "http://http-proxy.example:8080", "no_proxy": "localhost"}, clear=True), \
+             patch.object(socks, "socksocket", side_effect=AssertionError("should not use socksocket")), \
+             patch.object(websocket._http, "_get_addrinfo_list", return_value=([], False, None)), \
+             self.assertRaises(websocket._exceptions.WebSocketException):
+            websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
+
+        with patch.dict(os.environ, {"https_proxy": "socks5h://proxy.example:12324", "no_proxy": "localhost"}, clear=True), \
+             patch.object(socks, "socksocket", side_effect=AssertionError("should bypass no_proxy")), \
+             patch.object(websocket._http, "_get_addrinfo_list", return_value=([], False, None)), \
+             self.assertRaises(websocket._exceptions.WebSocketException):
+            websocket._core.connect("wss://localhost:8787/ws", options, proxy, None)
 
     def test_volume_owner_and_chunked_body_limit(self):
         async def open_second():

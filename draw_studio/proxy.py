@@ -12,12 +12,99 @@ import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 
-PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
 BYPASS_ENV = ("NO_PROXY", "no_proxy")
+_WS_SOCKS_LOCK = threading.Lock()
+_WS_SOCKS_PATCHED = False
+
+
+def install_websocket_socks_support() -> None:
+    """Patch websocket-client to route SOCKS4/5/5H proxies through PySocks."""
+    global _WS_SOCKS_PATCHED
+    with _WS_SOCKS_LOCK:
+        if _WS_SOCKS_PATCHED:
+            return
+        try:
+            import socks
+            import websocket._core as ws_core
+            import websocket._exceptions as ws_exc
+            import websocket._http as ws_http
+            import websocket._url as ws_url
+        except ImportError:
+            return
+
+        orig_connect = ws_http.connect
+
+        def _connect_with_socks(url, options, proxy, sock):
+            if sock is not None:
+                return orig_connect(url, options, proxy, sock)
+            hostname, port, resource, is_secure = ws_http.parse_url(url)
+            if ws_url._is_no_proxy_host(hostname, proxy.no_proxy):
+                return orig_connect(url, options, proxy, sock)
+
+            if proxy.proxy_host:
+                if proxy.proxy_protocol not in {"socks4", "socks4a", "socks5", "socks5h"}:
+                    return orig_connect(url, options, proxy, sock)
+                scheme = proxy.proxy_protocol
+                phost = proxy.proxy_host
+                pport = int(proxy.proxy_port or 0)
+                username = proxy.auth[0] if proxy.auth else None
+                password = proxy.auth[1] if proxy.auth else None
+            else:
+                env_key = "https_proxy" if is_secure else "http_proxy"
+                raw = (
+                    os.environ.get(env_key)
+                    or os.environ.get(env_key.upper())
+                    or os.environ.get("all_proxy")
+                    or os.environ.get("ALL_PROXY")
+                    or ""
+                ).strip()
+                if not raw:
+                    return orig_connect(url, options, proxy, sock)
+                u = urlsplit(raw)
+                scheme = u.scheme.lower()
+                if scheme not in {"socks4", "socks4a", "socks5", "socks5h"} or not u.hostname:
+                    return orig_connect(url, options, proxy, sock)
+                phost = u.hostname
+                pport = int(u.port or 1080)
+                username = unquote(u.username) if u.username is not None else None
+                password = unquote(u.password) if u.password is not None else None
+
+            if pport <= 0:
+                raise ws_exc.WebSocketProxyException("Cannot use port 0 when proxy_host specified")
+
+            sk = socks.socksocket()
+            try:
+                timeout = proxy.proxy_timeout if proxy.proxy_timeout is not None else options.timeout
+                sk.settimeout(timeout)
+                for opts in ws_http.DEFAULT_SOCKET_OPTION:
+                    sk.setsockopt(*opts)
+                for opts in getattr(options, "sockopt", ()) or ():
+                    sk.setsockopt(*opts)
+                ptype = socks.SOCKS5 if scheme.startswith("socks5") else socks.SOCKS4
+                rdns = scheme in {"socks5h", "socks4a"}
+                sk.set_proxy(ptype, phost, pport, rdns=rdns, username=username, password=password)
+                sk.connect((hostname, port))
+                if is_secure:
+                    if ws_http.HAVE_SSL:
+                        sk = ws_http._ssl_socket(sk, options.sslopt, hostname)
+                    else:
+                        raise ws_exc.WebSocketException("SSL not available.")
+                return sk, (hostname, port, resource)
+            except Exception:
+                try:
+                    sk.close()
+                except Exception:
+                    pass
+                raise
+
+        ws_http.connect = _connect_with_socks
+        ws_core.connect = _connect_with_socks
+        _WS_SOCKS_PATCHED = True
 
 
 def is_local_or_private_host(host: str) -> bool:
@@ -81,6 +168,7 @@ class Route:
 class ProxyProfiles:
     def __init__(self, root: Path, secret: dict, queue_path: Path, *, on_change: Callable[[], None],
                  log: Callable[[str], None]):
+        install_websocket_socks_support()
         directory = root / "private"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "proxies.json"
@@ -249,8 +337,11 @@ class ProxyProfiles:
                         loc, colo = trace.get("loc", ""), trace.get("colo", "")
                         if not (re.fullmatch(r"[A-Z]{2}", loc) and re.fullmatch(r"[A-Z0-9]{3,6}", colo)):
                             loc, colo, error = "", "", "代理测试响应格式无效"
-        except requests.RequestException:
-            if _in_docker() and _is_loopback_url(route.url):
+        except requests.RequestException as exc:
+            msg = str(exc)
+            if "0x02" in msg or "Connection not allowed by ruleset" in msg:
+                error = "代理拒绝连接（0x02: ruleset，可能是并发连接数达到上限或规则限制）"
+            elif _in_docker() and _is_loopback_url(route.url):
                 error = "代理连接失败：Docker 容器内不能用 127.0.0.1/localhost 访问宿主机代理，请改用宿主机网关地址（如 host.docker.internal 或网桥 IP）"
             elif urlsplit(route.url).scheme.lower() == "socks5":
                 error = "代理连接失败或超时：socks5:// 会在本机解析 DNS（在 Clash Fake-IP 或 DNS 污染环境下易超时），建议改用 socks5h:// 由代理端解析，并核对地址、端口与凭据"
