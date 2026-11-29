@@ -508,19 +508,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       }
     }
     if (reduce) { finish(); return }
-    element.setAttribute('data-animating', '')
     const horizontal = animate(x, target.x - element.offsetLeft, spring)
     const vertical = animate(y, target.y - element.offsetTop, spring)
     const control = { stop: () => {
       horizontal.stop()
       vertical.stop()
-      element.removeAttribute('data-animating')
     } }
     moveAnimation.current = control
     void Promise.all([horizontal, vertical]).then(() => {
       if (moveAnimation.current !== control) return
       moveAnimation.current = null
-      element.removeAttribute('data-animating')
       finish()
     })
   }
@@ -1150,15 +1147,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       transition={reduce ? instant : { ...springSmall, delay: .06 }} onClick={openPanel}>
       <MessageSquare size={17} /><span>{chat.launcher}</span>
       {busy ? <span className="dot busy" /> : unread && <span className="badge-dot" />}
-    </motion.button> : <motion.section key="panel" ref={panel} className="workflow-agent glass" role="dialog" aria-modal={false}
+    </motion.button> : <motion.section key="panel" ref={panel} className="workflow-agent" role="dialog" aria-modal={false}
       aria-labelledby={titleId} data-dock={dock} data-sheet-top={dock === 'sheet' && sheetTop ? '' : undefined}
       style={dock === 'sheet' ? undefined : { x, y, originX, originY }}
-      initial={reduce ? false : dock === 'sheet' ? { opacity: 0, y: 24 } : { opacity: 0, scale: .94 }}
-      animate={dock === 'sheet' ? { opacity: 1, y: 0 } : { opacity: 1, scale: 1 }}
-      exit={reduce ? { opacity: 0 } : dock === 'sheet' ? { opacity: 0, y: 16 } : { opacity: 0, scale: .96 }}
+      initial={reduce ? false : dock === 'sheet' ? { y: 24 } : { scale: .94 }}
+      animate={dock === 'sheet' ? { y: 0 } : { scale: 1 }}
+      exit={reduce ? undefined : dock === 'sheet' ? { y: 16 } : { scale: .96 }}
       transition={panelTransition}
-      onAnimationStart={() => { panel.current?.setAttribute('data-animating', '') }}
-      onAnimationComplete={() => { panel.current?.removeAttribute('data-animating') }}
       onKeyDown={handlePanelKeyDown}>
       <header className="agent-head" onPointerDown={dragStart} onPointerMove={dragMove} onPointerUp={dragEnd} onLostPointerCapture={dragEnd}
         onDoubleClick={event => { if (!(event.target as Element).closest('button')) resetDock() }}>

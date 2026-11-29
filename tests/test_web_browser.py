@@ -18,6 +18,7 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.color import Color
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1402,8 +1403,11 @@ class BrowserTest(unittest.TestCase):
                 wait.until(lambda d: "hello world" in d.find_element(By.CSS_SELECTOR, ".agent-log").text and "count" in d.find_element(By.CSS_SELECTOR, ".agent-log").text)
 
                 driver.find_element(By.CSS_SELECTOR, 'button[aria-label="最近会话"]').click()
-                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions")))
-                self.assertIn("hello world", driver.find_element(By.CSS_SELECTOR, ".agent-sessions").text)
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-sessions"), "hello world"))
+                for selector in (".workflow-agent", ".agent-sessions", ".agent-session-group"):
+                    surface = driver.find_element(By.CSS_SELECTOR, selector)
+                    background = Color.from_string(surface.value_of_css_property("background-color"))
+                    self.assertEqual(background.alpha, "1", selector)
                 driver.switch_to.active_element.send_keys(Keys.ESCAPE)
                 wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions")))
 
