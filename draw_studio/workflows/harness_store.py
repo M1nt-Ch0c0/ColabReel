@@ -471,13 +471,22 @@ class HarnessStore:
                 new_count = int(existing["message_count"] or 0) + (1 if increment_count else 0)
                 db.execute(
                     """UPDATE agent_sessions
-                       SET title = ?, preview = ?, message_count = ?, active = CASE WHEN ? THEN 1 ELSE active END,
+                       SET title = ?, preview = ?, message_count = ?, run_id = COALESCE(run_id, ?),
+                           active = CASE WHEN ? THEN 1 ELSE active END,
                            updated_at = ?
                        WHERE key = ?""",
-                    (new_title, new_preview, new_count, 1 if activate else 0, now, key),
+                    (new_title, new_preview, new_count, run_id, 1 if activate else 0, now, key),
                 )
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)
+
+    def bind_scope_run_id(self, scope: str, run_id: str | None = None) -> None:
+        target_run_id = run_id or scope
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE agent_sessions SET run_id = COALESCE(run_id, ?) WHERE scope = ?",
+                (target_run_id, scope),
+            )
 
     def activate_session(self, key: str) -> dict | None:
         now = self._iso_now()

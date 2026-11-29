@@ -382,6 +382,17 @@ class WebTests(unittest.TestCase):
             })
             extra_events = [json.loads(line) for line in extra_turn.iter_lines()]
             self.assertEqual(extra_events[-1]["type"], "done", extra_events)
+
+            draft_hex = uuid.uuid4().hex
+            draft_scope = f"wr_{draft_hex}"
+            draft_sess = self.req("POST", prefix + "/sessions", json={
+                "scope": draft_scope, "workspace": "workflow", "title": "草稿会话",
+            }).json()
+            self.assertIsNone(draft_sess["run_id"])
+            self.req("POST", "/api/workflows/runs", json={"request_id": draft_hex, "workflow": run["workflow"]}, expected=201)
+            saved_sessions = self.req("GET", prefix + "/sessions?scope=" + draft_scope).json()["sessions"]
+            self.assertEqual(saved_sessions[0]["run_id"], draft_scope)
+
             reactivated = self.req("POST", prefix + "/sessions/" + run["id"] + "/activate", json={}).json()
             self.assertTrue(reactivated["active"])
             deleted = self.req("DELETE", prefix + "/conversations/" + run["id"]).json()

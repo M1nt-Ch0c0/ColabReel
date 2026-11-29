@@ -917,9 +917,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     }
   }, [busy, pending]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  function handleOpenAndContinue(s: AgentSession) {
+  async function handleOpenAndContinue(s: AgentSession) {
     if (!s.run_id) return
     openAfterScope.current = { scope: s.run_id, key: s.key }
+    try {
+      await api.wf.activateSession(s.key)
+    } catch { /* 若激活受阻仍切到目标工作流 */ }
     setPreview(null)
     binding.openRun(s.run_id)
   }

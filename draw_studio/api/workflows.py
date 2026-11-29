@@ -611,7 +611,9 @@ def list_runs(s: State):
 
 @router.post("/runs", status_code=201)
 def create_run(body: dict, s: State):
-    return {"ok": True, "run": s.workflows.create_run(body)}
+    run = s.workflows.create_run(body)
+    s.harness_store.bind_scope_run_id(run["id"])
+    return {"ok": True, "run": run}
 
 
 @readable(router, "/runs/{run_id}")

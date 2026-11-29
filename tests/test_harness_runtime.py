@@ -413,6 +413,8 @@ class HarnessRuntimeTests(unittest.TestCase):
             store.touch_session(s2["key"], scope=KEY, preview="结果预览\n第二行", increment_count=True)
             updated = store.get_session(s2["key"])
             self.assertEqual((updated["message_count"], updated["preview"]), (1, "结果预览 第二行"))
+            store.touch_session(s2["key"], scope=KEY, run_id=KEY)
+            self.assertEqual(store.get_session(s2["key"])["run_id"], KEY)
             reactivated = store.activate_session(KEY)
             self.assertTrue(reactivated["active"])
             self.assertFalse(store.get_session(s2["key"])["active"])
