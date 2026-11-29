@@ -237,18 +237,52 @@ function ClapperIcon() { return <Film size={14} /> }
 
 function FailedJobs() {
   const history = useStore(s => s.status?.history) || EMPTY_QUEUE
-  const [pending, setPending] = useState('')
   const failed = history.filter(j => j.retryable)
   if (!failed.length) return null
-  const retry = async (job: Job) => {
-    const s = useStore.getState()
-    setPending(job.id)
-    try { await api.retry(job.id); await s.refresh(); s.toast('已按原参数和素材重新排队', 'ok') }
-    catch (e) { s.toast(e instanceof Error ? e.message : '重试失败', 'err') }
-    finally { setPending('') }
+  return (
+    <section className="queue glass">
+      <b>可重试的任务</b>
+      {failed.map(job => <FailedJobRow key={job.id} job={job} />)}
+    </section>
+  )
+}
+
+function FailedJobRow({ job }: { job: Job }) {
+  const [pending, setPending] = useState<'retry' | 'delete' | null>(null)
+  const ask = useConfirm(s => s.ask)
+  const act = async (action: 'retry' | 'delete') => {
+    const deleting = action === 'delete'
+    if (deleting) {
+      const confirmed = await ask({
+        title: '删除这条失败任务？', body: '任务记录和重试用的素材快照会一起删除。', ok: '删除', danger: true,
+      })
+      if (!confirmed) return
+    }
+    setPending(action)
+    const { toast, refresh } = useStore.getState()
+    try {
+      if (deleting) await api.deleteFailedJob(job.id)
+      else await api.retry(job.id)
+      toast(deleting ? '已删除任务' : '已按原参数和素材重新排队', 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '操作失败', 'err')
+    } finally {
+      await refresh()
+      setPending(null)
+    }
   }
-  return <section className="queue glass"><b>可重试的任务</b>{failed.map(j => <div key={j.id} className="qrow">
-    <span className="failed-detail"><span>{j.prompt}</span><small className="dim">{j.error}</small></span>
-    <button className="btn sm" disabled={!!pending} onClick={() => retry(j)}><RefreshCw size={13} />{pending === j.id ? '提交中' : '重试'}</button>
-  </div>)}</section>
+  return (
+    <div className="qrow failed-job">
+      <span>{job.prompt}</span>
+      {job.error && <small>{job.error}</small>}
+      <div className="row wrap">
+        <button className="btn sm" disabled={!!pending} onClick={() => act('retry')}>
+          <RefreshCw size={13} />{pending === 'retry' ? '提交中' : '重试'}
+        </button>
+        <button className="btn sm danger" disabled={!!pending} onClick={() => act('delete')}>
+          <Trash2 size={13} />{pending === 'delete' ? '删除中' : '删除'}
+        </button>
+      </div>
+    </div>
+  )
 }

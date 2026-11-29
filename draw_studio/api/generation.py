@@ -122,6 +122,13 @@ def retry_job(job_id: str, s: State):
     return {"id": s.studio.retry_job(job_id)}
 
 
+@router.delete("/queue/history/{job_id}")
+def delete_failed_job(job_id: str, s: State):
+    if not s.studio.delete_failed_job(job_id):
+        raise HTTPException(404, "找不到这条任务记录")
+    return {"ok": True}
+
+
 @router.delete("/queue/{job_id}")
 @router.post("/queue/{job_id}/cancel")
 def unqueue(job_id: str, s: State):

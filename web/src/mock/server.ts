@@ -1139,6 +1139,14 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
     return ok({ ok: true })
   }
   if (head === 'queue') {
+    if (seg[1] === 'history' && seg[2] && method === 'DELETE') {
+      const index = S.history.findIndex(job => job.id === seg[2])
+      if (index < 0) return err(404, '找不到这条任务记录')
+      const job = S.history[index]
+      if (job.status !== 'error' || !job.retryable || job.retried_as) return err(409, '只能删除仍可重试的失败任务')
+      S.history.splice(index, 1)
+      return ok({ ok: true })
+    }
     if (seg[1] === 'clear' && method === 'POST') { const n = S.queue.length; S.queue = []; return ok({ ok: true, removed: n }) }
     if (seg[1] && method === 'DELETE') { const i = S.queue.findIndex(j => j.id === seg[1]); if (i < 0) return err(404, '任务不在队列中'); S.queue.splice(i, 1); return ok({ ok: true }) }
   }

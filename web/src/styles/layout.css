@@ -193,6 +193,8 @@ details.neg textarea, details.fold > * + * { margin-top: 8px; }
 .qrow .n { width: 20px; height: 20px; border-radius: 7px; background: var(--shade-2); display: grid; place-items: center; font-size: 11px; font-weight: 650; flex: none; }
 .q-prompt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qrow .dim { font-size: 12px; white-space: nowrap; }
+.failed-job { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; overflow-wrap: anywhere; }
+.failed-job small { color: var(--muted); font-size: 12px; white-space: pre-wrap; }
 
 .actionbar { border-radius: var(--r-lg); padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; }
 .ab-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
@@ -347,7 +349,6 @@ details.neg textarea, details.fold > * + * { margin-top: 8px; }
 .clip-preview { display: block; width: 100%; max-height: 44dvh; background: #171717; border-radius: var(--r); }
 .clip-times { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .clip-times input { width: 100%; }
-.failed-detail { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; }
 
 @media (max-width: 1180px) {
   .lib-head .dock-close { display: inline-flex; }
@@ -362,6 +363,8 @@ details.neg textarea, details.fold > * + * { margin-top: 8px; }
   .composer-scroll { flex: none; overflow: visible; padding-bottom: 12px; }
   .go-bar { position: sticky; bottom: 8px; }
   .stage-frame { min-height: 300px; }
+  /* 给上移的助手按钮留出滚动空间，让最后一条报错也能完整读到。 */
+  .queue:has(> .failed-job) { margin-bottom: 64px; }
   .wf { grid-template-columns: 1fr; }
   .wf-side { max-height: 320px; }
   .step-cfg { grid-template-columns: 1fr; }

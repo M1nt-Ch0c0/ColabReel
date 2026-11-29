@@ -96,6 +96,10 @@ _REFUSAL_PREFIXES = (
 SESSION_NAME = "colab-studio"
 
 
+def _can_retry(job: dict) -> bool:
+    return job.get("status") == "error" and bool(job.get("retryable")) and not job.get("retried_as")
+
+
 class Studio:
     """Owns the job queue (persisted to disk) and the Colab runtime lifecycle."""
 
@@ -553,7 +557,7 @@ class Studio:
                 recovered_queued += 1
 
             # Prune orphan ref blobs
-            active_ids.update(h["id"] for h in self._history if h.get("retryable") and not h.get("retried_as"))
+            active_ids.update(h["id"] for h in self._history if _can_retry(h))
             if self.queue_refs_dir.exists():
                 for p in self.queue_refs_dir.iterdir():
                     if not p.is_file():
@@ -1265,7 +1269,7 @@ class Studio:
             "boot_s": job.get("boot_s"),
             "infer_s": job.get("infer_s"),
             "error": job.get("error", ""),
-            "retryable": bool(job.get("retryable") and not job.get("retried_as")),
+            "retryable": _can_retry(job),
             "retried_as": job.get("retried_as"),
         }
 
@@ -1443,7 +1447,7 @@ class Studio:
                 raise ValueError("找不到这次失败的任务")
             if job.get("retried_as"):
                 return job["retried_as"]
-            if job["status"] != "error" or not job.get("retryable"):
+            if not _can_retry(job):
                 raise StateConflict("这条历史记录没有可重试的素材快照")
             p = dict(job["payload"], retry_of=job_id, count=1)
             slots = ["first", *(f"ref_{i}" for i in range(1, p.get("ref_count", 1)))] if p.get("has_image") else []
@@ -1458,6 +1462,27 @@ class Studio:
                 raise StateConflict("这次任务的素材快照已丢失，请重新选择素材") from exc
             self._cleanup_job_refs(job_id)
             return created[0]["id"]
+
+    def delete_failed_job(self, job_id: str) -> bool:
+        with self._lock:
+            for index, job in enumerate(self._history):
+                if job["id"] != job_id:
+                    continue
+                if not _can_retry(job):
+                    raise StateConflict("只能删除仍可重试的失败任务")
+                del self._history[index]
+                try:
+                    self._save_state_locked(strict=True)
+                except Exception:
+                    self._history.insert(index, job)
+                    raise
+                try:
+                    self._cleanup_job_refs(job_id)
+                except OSError as exc:
+                    # Recovery prunes leftover snapshots once the history change is durable.
+                    self.log(f"清理已删除任务 {job_id} 的素材快照失败：{exc}")
+                return True
+            return False
 
     def find_job(self, job_id: str) -> dict | None:
         with self._lock:
