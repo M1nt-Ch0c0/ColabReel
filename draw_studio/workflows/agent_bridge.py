@@ -30,7 +30,7 @@ def tool_event(name, args, call_id, ok):
 
 
 class ToolBridge:
-    def __init__(self, reinforcement=None, *, runtime=None, allow_rebind=False, on_ready=None):
+    def __init__(self, *, runtime=None, allow_rebind=False, on_ready=None):
         self.token = secrets.token_urlsafe(32)
         self.active = None
         self.active_turns = {}
@@ -41,8 +41,6 @@ class ToolBridge:
         self.allow_rebind = allow_rebind
         self.on_ready = on_ready
         self.lock = threading.Lock()
-        # Called once per model step by the colabreel-tools plugin; returns '' when off.
-        self.reinforcement = reinforcement
 
     @contextmanager
     def bind(self, editor, emit, cancel, session_id=None):
@@ -126,10 +124,6 @@ class ToolBridge:
     def handle(self, path, body):
         if not isinstance(body, dict):
             raise HarnessError("invalid_argument")
-        if path == "/prompt":
-            # Read per model step so a settings change applies without a restart.
-            text = self.reinforcement() if self.reinforcement else ""
-            return {"text": text if isinstance(text, str) else ""}
         ready_callback = None
         with self.lock:
             if path == "/ready":
@@ -256,15 +250,11 @@ class ToolBridge:
                     return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                    # /prompt is a read, so an empty body is normal. Everything
-                    # else keeps the tool-route allowance: a large workflow edit
-                    # is valid JSON and must not be rejected on size.
-                    floor = 0 if self.path == "/prompt" else 1
-                    if not floor <= length <= 1_000_000:
+                    if not 1 <= length <= 1_000_000:
                         raise ValueError("body length")
                     self.connection.settimeout(5)
-                    payload = self.rfile.read(length) if length else b""
-                    body = json.loads(payload or b"{}", parse_constant=reject_constant)
+                    payload = self.rfile.read(length)
+                    body = json.loads(payload, parse_constant=reject_constant)
                 except (ValueError, OSError):
                     self.reply(400, HarnessError("invalid_argument").body())
                     return
@@ -298,9 +288,7 @@ class ToolBridge:
             try:
                 yield {"STUDIO_TOOL_URL": f"http://127.0.0.1:{server.server_port}/tool",
                        "STUDIO_TOOL_TOKEN": self.token,
-                       "STUDIO_DSH_BRIDGE_TOKEN": self.token,
-                       "STUDIO_PURGE_URL": f"http://127.0.0.1:{server.server_port}",
-                       "STUDIO_PURGE_TOKEN": self.token}
+                       "STUDIO_DSH_BRIDGE_TOKEN": self.token}
             finally:
                 server.shutdown()
                 thread.join()

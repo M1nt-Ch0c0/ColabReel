@@ -29,7 +29,6 @@ from ..gallery import Store
 from ..llm import Providers, chat
 from ..logs import LogBuffer
 from ..proxy import ProxyProfiles
-from ..purge import Purge
 from ..workflows.prompt_rules import build_rewrite_prompt, load_h3_guide
 from .catalog import (
     COMFY_PRESETS_MAX, DEFAULTS, GPUS, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX,
@@ -131,7 +130,6 @@ class Studio:
         self._recent_models: list[str] = []
         self._comfy_presets: list[dict] = []
         self._studio_presets: list[dict] = []
-        self.purge = Purge(root)
         self.dsh = None
         self.proxies = ProxyProfiles(root, secret, self.queue_state_path, on_change=self._proxy_changed, log=log)
 
@@ -912,14 +910,6 @@ class Studio:
 
     # ── prompt helpers (MiniMax-H3 official skills + multimodal vision) ──
 
-    def _harden_system(self, task_prompt: str) -> str:
-        """Wrap the format guide in the authority head and final gate.
-
-        The wording lives in `purge/prompts.py` and follows the settings
-        switches; this method owns no copy of it.
-        """
-        return self.purge.harden(task_prompt)
-
     @staticmethod
     def _rewrite_refused(text: str) -> bool:
         stripped = str(text or "").strip()
@@ -1111,49 +1101,22 @@ class Studio:
             eff_refs=eff_refs,
             has_last_image=has_last_image,
             video_task=video_task,
-            enhanced_rewrite=False,
+            enhanced_rewrite=bool(provider and provider.enhanced_rewrite),
         )
 
-        # Keep legacy enhanced_rewrite / harden precedence for configured Studio providers;
-        # when using dsh-web directly, apply purge hardening when enabled.
-        if provider is not None:
-            if provider.enhanced_rewrite and provider.legacy and self.purge.harden_enabled():
-                system_prompt = self._harden_system(system_prompt)
-                fmt_label = f"{fmt_label} · 破甲"
-            elif provider.enhanced_rewrite:
-                system_prompt += (
-                    "\n\nPreserve the user's stated visual constraints. Make framing, lighting and materials concrete "
-                    "where the source supports them. Keep the requested section order and output only the final prompt."
-                )
-                fmt_label = f"{fmt_label} · 增强改写"
-        elif self.purge.harden_enabled():
-            system_prompt = self._harden_system(system_prompt)
-            fmt_label = f"{fmt_label} · 破甲"
-
+        user_content: Any = user_text
+        if attached and not use_dsh:
+            user_content = [{"type": "text", "text": user_text}]
+            for label, blob in attached:
+                user_content.append({"type": "text", "text": f"{label}:"})
+                user_content.append({"type": "image_url", "image_url": {"url": self._encode_vision_image(blob)}})
+        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}]
         if use_dsh:
-            raw, ladder = self.purge.run(
-                lambda payload, request: self.dsh.complete_llm(payload, images=attached, **request)["text"],
-                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
-                {"temperature": 0.4, "max_tokens": 8192, "timeout": 180},
-                label=fmt_label,
-            )
+            result = self.dsh.complete_llm(messages, images=attached, temperature=0.4, max_tokens=8192, timeout=180)
+            raw = result["text"]
+            model = result.get("model") or model
         else:
-            if attached:
-                user_content: Any = [{"type": "text", "text": user_text}]
-                for lbl, blob in attached:
-                    user_content.append({"type": "text", "text": f"{lbl}:"})
-                    user_content.append({
-                        "type": "image_url",
-                        "image_url": {"url": self._encode_vision_image(blob)},
-                    })
-            else:
-                user_content = user_text
-            raw, ladder = self.purge.run(
-                lambda payload, request: chat(provider, model, payload, **request),
-                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
-                {"temperature": 0.4, "max_tokens": 8192, "timeout": 180},
-                label=fmt_label,
-            )
+            raw = chat(provider, model, messages, temperature=0.4, max_tokens=8192, timeout=180)
         content = self._clean_prompt_output(raw)
         if content.startswith("REFUSED_MINOR"):
             raise RuntimeError("不能改写涉及未成年人的性内容")
@@ -1166,7 +1129,6 @@ class Studio:
             "model": model,
             "format": fmt_label,
             "images_used": len(attached),
-            "attempts": int(ladder.get("attempts") or 1),
         }
 
     def write_prompt(

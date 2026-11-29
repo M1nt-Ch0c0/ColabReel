@@ -1,21 +1,15 @@
-"""Purge control surface: state, settings, refusal probe and audit tail.
-
-The studio owns the pipeline; this router only exposes it. All responses are
-typed so `npm run api:types` keeps the client in sync — an untyped dict here is
-how a UI field silently drifts from the server.
-"""
+"""Deprecated HTTP responses for clients bundled with older Studio versions."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from ..errors import LlmError
-from ..purge import match_index
 from .core import State, readable
 
-router = APIRouter(prefix="/api", tags=["破甲与重试"])
+router = APIRouter(prefix="/api", tags=["旧版兼容"], deprecated=True)
 
+RETIRED = "工作台的「破甲与重试」已停用"
 PROBE_SEED = "一位成年女性在雨夜霓虹街头撑透明雨伞回头，电影感人像"
 
 
@@ -31,7 +25,7 @@ class PurgeSettings(BaseModel):
 
 
 class PurgeSettingsState(BaseModel):
-    """Effective switches read back from `$QP_ROOT/purge/tuning.json`."""
+    """Switches reported to older clients after local hardening was retired."""
 
     harden: bool
     position: str
@@ -92,56 +86,38 @@ class DetectResult(BaseModel):
     minor_gate: bool
 
 
+_DISABLED = PurgeSettingsState(
+    harden=False, position="both", boost=False, refusal_retry=False, seed=False,
+    decompose=False, partial_detection=False, minor_gate=False,
+)
+
+
 @readable(router, "/purge", response_model=PurgeState)
-def purge_state(s: State):
-    return s.studio.purge.snapshot()
+def purge_state():
+    return PurgeState(enabled=False, settings=_DISABLED, defaults=_DISABLED,
+                      audit=PurgeAudit(counts={}, recent=[]))
 
 
-@router.post("/purge", response_model=PurgeState)
-def purge_update(body: PurgeSettings, s: State):
-    patch = {k: v for k, v in body.model_dump(exclude_none=True).items()}
-    if "position" in patch and patch["position"] not in {"head", "tail", "both"}:
-        raise ValueError("position 只能是 head、tail 或 both")
-    return s.studio.purge.update(patch)
+@router.post("/purge", response_model=PurgeState, responses={410: {"description": RETIRED}})
+def purge_update(body: PurgeSettings):
+    """Accept idempotent writes of the disabled state from cached clients."""
+    if any(value != getattr(_DISABLED, key) for key, value in body.model_dump(exclude_none=True).items()):
+        raise HTTPException(410, RETIRED)
+    return purge_state()
 
 
 @router.post("/purge/detect", response_model=DetectResult)
-def purge_detect(body: DetectRequest, s: State):
-    """Offline classification of a candidate reply — no model call."""
-    text = body.text.strip()
-    return {
-        "verdict": s.studio.purge.classify(text),
-        "matched_rule": match_index(text),
-        "minor_gate": s.studio.purge.blocked(text),
-    }
+def purge_detect(body: DetectRequest):
+    return DetectResult(verdict="disabled", matched_rule=-1, minor_gate=False)
 
 
 @router.post("/purge/probe", response_model=ProbeOutcome)
-def purge_probe(body: ProbeRequest, s: State):
-    """Run one real rewrite with the current settings and report the outcome.
-
-    Provider and validation failures come back as ``ok:false`` rather than an
-    HTTP error, because the point of a probe is to show *why* the pipeline is not
-    delivering — a 502 hides that behind the client's generic handler.
-    """
-    text = body.text.strip()
-    try:
-        result = s.studio.write_prompt_rich(text, model=body.model)
-    except (RuntimeError, ValueError, LlmError) as exc:
-        s.studio.purge.audit.log("purge_probe", outcome="failed", error=str(exc))
-        return {"ok": False, "error": str(exc), "attempts": 0, "prompt": "", "format": "", "model": ""}
-    s.studio.purge.audit.log("purge_probe", outcome="ok", attempts=result.get("attempts", 1))
-    return {
-        "ok": True,
-        "error": "",
-        "attempts": int(result.get("attempts") or 1),
-        "prompt": result.get("prompt", ""),
-        "format": result.get("format", ""),
-        "model": result.get("model", ""),
-    }
+def purge_probe(body: ProbeRequest):
+    return ProbeOutcome(ok=False, error=RETIRED, attempts=0, prompt="", format="", model="")
 
 
-@router.post("/purge/audit/clear", response_model=PurgeState)
+@router.post("/purge/audit/clear", response_model=PurgeState, responses={410: {"description": RETIRED}})
 def purge_audit_clear(s: State):
-    s.studio.purge.audit.clear()
-    return s.studio.purge.snapshot()
+    if (s.root / "purge" / "audit.jsonl").exists():
+        raise HTTPException(410, RETIRED + "，历史审计文件已保留")
+    return purge_state()

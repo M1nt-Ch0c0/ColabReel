@@ -7,7 +7,6 @@ import type {
   AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
   Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult,
-  PurgeDetect, PurgeProbe, PurgeSettings, PurgeState,
 } from './types'
 
 export class ApiError extends Error {
@@ -181,15 +180,6 @@ export const api = {
     fetchModels: (id: string) => post<LlmState>(`api/llm/providers/${enc(id)}/models`, {}),
     test: (id: string, model?: string) => post<ProbeResult>(`api/llm/providers/${enc(id)}/test`, { model }),
     setActive: (provider_id: string, model: string) => post<LlmState>('api/llm/active', { provider_id, model }),
-  },
-
-  // 「破甲」占用 hardening：api.purge 已经是回收站的彻底删除，名字不复用。
-  hardening: {
-    get: () => get<PurgeState>('api/purge'),
-    save: (b: PurgeSettings) => post<PurgeState>('api/purge', b),
-    detect: (text: string) => post<PurgeDetect>('api/purge/detect', { text }),
-    probe: (text: string, model?: string) => post<PurgeProbe>('api/purge/probe', { text, model }),
-    clearAudit: () => post<PurgeState>('api/purge/audit/clear', {}),
   },
 
   colab: {

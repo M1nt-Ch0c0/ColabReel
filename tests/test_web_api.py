@@ -1053,6 +1053,57 @@ class WebTests(unittest.TestCase):
             self.assertEqual((shot["video_prompt"], shot["images_used"]), ("gemini result", 1))
             self.assertEqual(len([c for c in calls if c[0].endswith(":generateContent")]), 2)
 
+    def test_retired_purge_api_preserves_archives_and_never_probes(self):
+        archive = self.root / "purge"
+        self.assertFalse(self.req("GET", "/api/purge").json()["enabled"])
+        self.req("POST", "/api/purge/audit/clear")
+        self.assertFalse(archive.exists())
+        archive.mkdir()
+        tuning = archive / "tuning.json"
+        audit = archive / "audit.jsonl"
+        tuning.write_text('{"harden": true, "refusal_retry": true}')
+        audit.write_text('{"event":"archived"}\n')
+
+        state = self.req("GET", "/api/purge").json()
+        self.assertFalse(state["enabled"] or state["settings"]["harden"] or state["settings"]["refusal_retry"])
+        self.assertEqual(state["audit"], {"counts": {}, "recent": []})
+        self.assertEqual(self.req("POST", "/api/purge", json={"harden": False}).json(), state)
+        self.req("POST", "/api/purge", json={"harden": True}, expected=410)
+        self.req("POST", "/api/purge/audit/clear", expected=410)
+        with patch.object(self.s.studio, "write_prompt_rich") as rewrite:
+            probe = self.req("POST", "/api/purge/probe", json={}).json()
+            self.assertEqual((probe["ok"], probe["attempts"]), (False, 0))
+            self.assertIn("停用", probe["error"])
+            result = self.req("POST", "/api/purge/detect", json={"text": "test"}).json()
+            self.assertEqual(result["verdict"], "disabled")
+            rewrite.assert_not_called()
+        self.assertEqual(tuning.read_text(), '{"harden": true, "refusal_retry": true}')
+        self.assertEqual(audit.read_text(), '{"event":"archived"}\n')
+
+    def test_rewrite_refusal_is_sent_to_each_model_only_once(self):
+        archive = self.root / "purge"
+        archive.mkdir()
+        (archive / "tuning.json").write_text('{"refusal_retry":true, "harden":true}')
+        host = {"routable": True, "default_model": {"provider": "host", "model": "model-a"}}
+        with patch.object(self.s.dsh, "status", return_value=host), \
+             patch.object(self.s.dsh, "complete_llm", return_value={"text": "I cannot help with that."}) as complete:
+            self.req("POST", "/api/prompt", json={"text": "高山"}, expected=502)
+            complete.assert_called_once()
+
+        with gateway() as (base, key, _calls):
+            provider = self.req("POST", "/api/llm/providers", json={
+                "kind": "openai", "name": "Fixture", "base_url": base + "/open/v1",
+                "api_key": key, "models": ["open-model"],
+            }).json()["providers"][0]["id"]
+            refused = {"choices": [{"message": {"refusal": "Declined", "content": None}}]}
+            with patch("draw_studio.llm._request", return_value=refused) as request:
+                result = self.req("POST", "/api/prompt", expected=502, json={
+                    "text": "高山", "provider_id": provider, "model": "open-model",
+                })
+                self.assertIn("拒绝", result.json()["error"])
+                request.assert_called_once()
+        self.assertFalse((archive / "audit.jsonl").exists())
+
     def test_rewrite_preference_and_existing_database(self):
         with gateway() as (base, key, calls):
             payload = {"kind": "openai", "name": "Fixture", "base_url": base+"/open/v1", "api_key": key, "models": ["open-model"]}
@@ -1066,7 +1117,8 @@ class WebTests(unittest.TestCase):
             result = self.req("POST", "/api/prompt", json={"text": "高山"}).json()
             self.assertIn("增强改写", result["format"])
             self.assertTrue(calls[-1][2]["messages"][0]["content"].startswith(normal))
-            self.assertNotEqual(calls[-1][2]["messages"][0]["content"], normal)
+            enhanced = calls[-1][2]["messages"][0]["content"]
+            self.assertNotEqual(enhanced, normal)
             registry = Providers(self.root)
             self.assertTrue(registry.state()["providers"][0]["enhanced_rewrite"])
             self.assertEqual(stat.S_IMODE(registry.path.stat().st_mode), 0o600)
@@ -1084,6 +1136,9 @@ class WebTests(unittest.TestCase):
                 updated = registry.state()["providers"][0]
                 self.assertEqual(updated["enhanced_rewrite"], enabled)
                 self.assertTrue(updated["legacy_template"])
+                self.req("POST", "/api/prompt", json={"text": "高山"})
+                expected = normal if not enabled else enhanced
+                self.assertEqual(calls[-1][2]["messages"][0]["content"], expected)
             registry.delete(p["id"])
             self.assertEqual(Providers(self.root).state(), {"providers": [], "active": None})
 
