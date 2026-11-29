@@ -469,6 +469,11 @@ export interface components {
              * @default 0
              */
             order?: number;
+            /**
+             * Host Order
+             * @description Exact DSH order when it includes a fraction.
+             */
+            host_order?: number | null;
         };
         /** DshSkillItem */
         DshSkillItem: {

@@ -1275,7 +1275,9 @@ class BrowserTest(unittest.TestCase):
                              "description": "Counter", "enabled": True, "installed": True,
                              "official": False, "removable": True}]
             with connected_fake_dsh(rt, {"default_model": {"provider": "openai", "model": "gpt-4o"},
-                                         "groups": [{"id": "openai", "name": "OpenAI", "models": [{"id": "gpt-4o", "name": "GPT-4o"}]}],
+                                         "groups": [{"id": "openai", "name": "OpenAI", "models": [
+                                             {"id": "gpt-4o", "name": "GPT-4o"}, {"id": "second", "name": "Second"},
+                                         ]}],
                                          "bridge_token": "pair-token-xyz",
                                          "plugins": plugins_list}):
                 driver.get(url)
@@ -1302,6 +1304,25 @@ class BrowserTest(unittest.TestCase):
                 self.assertFalse(driver.execute_script("""
                   return performance.getEntriesByType('resource').some(e => new URL(e.name).pathname === '/api/purge')
                 """))
+
+                panel = driver.find_element(By.CSS_SELECTOR, 'section[aria-label="助手端连接与模型"]')
+                status = panel.find_element(By.CSS_SELECTOR, "[role='status']")
+                self.assertEqual(status.find_element(By.CSS_SELECTOR, ".tag.ok").text, "已连接")
+                refresh = panel.find_element(By.XPATH, ".//button[normalize-space()='刷新状态']")
+                selected = {**rt.dsh.status(), "default_model": {"provider": "openai", "model": "second"}}
+                with patch.object(rt.dsh, "status", side_effect=HarnessError("host_disconnected")):
+                    refresh.click()
+                    wait.until(lambda _: status.find_element(By.CSS_SELECTOR, ".tag.bad").text == "读取失败（HTTP 409）")
+                    self.assertFalse(status.find_elements(By.CSS_SELECTOR, ".tag.ok"))
+                    with patch.object(rt.dsh, "select_model", return_value=selected):
+                        Select(panel.find_element(By.CSS_SELECTOR, "select")).select_by_value("openai::second")
+                        wait.until(lambda _: status.find_element(By.CSS_SELECTOR, ".tag.ok").text == "已连接")
+                        self.assertIn("openai / second", panel.text)
+                    refresh.click()
+                    wait.until(lambda _: status.find_element(By.CSS_SELECTOR, ".tag.bad").is_displayed())
+                refresh.click()
+                wait.until(lambda _: status.find_element(By.CSS_SELECTOR, ".tag.ok").text == "已连接")
+                self.assertIn("桌面端", status.text)
 
     def test_floating_ai_slash_commands_sessions_and_offline_guide(self):
         with signed_in_browser() as (rt, driver, url):

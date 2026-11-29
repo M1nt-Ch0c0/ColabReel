@@ -267,12 +267,12 @@ function ModelPicker() {
     const model = rest.join('::')
     try {
       if (kind === 'dsh') {
-        useStore.setState({ dsh: await api.wf.selectDshModel(pid, model), modelSource: 'dsh' })
+        useStore.getState().setDshStatus(await api.wf.selectDshModel(pid, model), 'dsh')
       } else {
         useStore.setState({ llm: await api.llm.setActive(pid, model), modelSource: 'legacy' })
         if (dsh?.connected && routableSet.has(`studio-${pid}`)) {
           try {
-            useStore.setState({ dsh: await api.wf.selectDshModel(`studio-${pid}`, model) })
+            useStore.getState().setDshStatus(await api.wf.selectDshModel(`studio-${pid}`, model))
           } catch { /* 助手端同步偏好中，保留前端选择即可 */ }
         }
       }

@@ -2,6 +2,7 @@
 import { Blocks, Check, Copy, Cpu, ExternalLink, HardDrive, KeyRound, LogOut, Palette, Power, RefreshCw, RotateCw, Settings as Gear, Timer, Zap } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
+import type { DshStatus } from '../../api/types'
 import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
@@ -185,8 +186,18 @@ function IdleBox() {
 const INSTALL_DESKTOP_CMD = 'dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin'
 const INSTALL_WEB_CMD = 'dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin'
 
+function DshConnectionStatus({ dsh, error }: { dsh: DshStatus | null; error: string }) {
+  if (error) return <span className="tag bad">{error}</span>
+  if (!dsh || !dsh.enabled) return <span className="tag">{dsh ? '已禁用' : '读取中'}</span>
+  if (!dsh.connected) return <span className="tag warn">等待助手端接入</span>
+
+  const host = dsh.host_profile === 'desktop' ? '桌面端' : '网页端'
+  return <><span className="tag ok">已连接</span> · {host}{dsh.host_version && ` ${dsh.host_version}`}</>
+}
+
 function DshBox() {
   const dsh = useStore(s => s.dsh)
+  const statusError = useStore(s => s.dshStatusError)
   const loadDsh = useStore(s => s.loadDsh)
   const toast = useStore(s => s.toast)
   const focus = useStore(s => s.sheetArgs.focus)
@@ -204,7 +215,6 @@ function DshBox() {
   const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
   const value = dsh?.default_model ? `${dsh.default_model.provider}::${dsh.default_model.model}` : ''
   const backendUrl = typeof window !== 'undefined' ? window.location.origin : ''
-  const hostProfileLabel = dsh?.host_profile === 'desktop' ? '桌面端' : '网页端'
 
   const copy = async (id: string, text: string, label: string) => {
     if (!text) return
@@ -224,7 +234,7 @@ function DshBox() {
     if (!provider || !model) return
     setSaving(true)
     try {
-      useStore.setState({ dsh: await api.wf.selectDshModel(provider, model), modelSource: 'dsh' })
+      useStore.getState().setDshStatus(await api.wf.selectDshModel(provider, model), 'dsh')
       toast(`已切换到 ${model}`, 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : '切换模型失败', 'err')
@@ -243,7 +253,7 @@ function DshBox() {
     setRotating(true)
     try {
       const next = await api.wf.rotateDshToken()
-      useStore.setState({ dsh: next })
+      useStore.getState().setDshStatus(next)
       toast('已生成新的配对码', 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : '重置配对码失败', 'err')
@@ -260,11 +270,8 @@ function DshBox() {
       </p>
       <div className="kv">
         <span>连接状态</span>
-        <span>
-          <i className={cx('dot', dsh?.connected ? 'ok' : dsh?.enabled === false ? 'bad' : 'warn')} style={{ marginRight: 6 }} />
-          {!dsh ? '读取中' : !dsh.enabled ? '已禁用' : dsh.connected
-            ? `已连接 · ${hostProfileLabel}${dsh.host_version ? ` ${dsh.host_version}` : ''}`
-            : '等待助手端接入'}
+        <span className="dsh-connection" role="status">
+          <DshConnectionStatus dsh={dsh} error={statusError} />
         </span>
         <span>当前模型</span>
         <span data-user-content="">

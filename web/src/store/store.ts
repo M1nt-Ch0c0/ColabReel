@@ -76,10 +76,12 @@ interface Store {
   wfData: WorkflowsResponse | null; wfRun: WfRun | null
   llm: LlmState | null
   dsh: DshStatus | null
+  dshStatusError: string
   modelSource: 'dsh' | 'legacy' | null
   libraryOpen: boolean
   loadLlm: () => Promise<void>
   loadDsh: () => Promise<void>
+  setDshStatus: (next: DshStatus, modelSource?: 'dsh' | 'legacy') => void
   setLibraryOpen: (v: boolean) => void
   grabPool: string[]; pollRounds: number; pollAllProxies: boolean
   setGrabPool: (pool: string[]) => void
@@ -108,6 +110,7 @@ let toastSeq = 1
 let saveTimer = 0
 let booting: Promise<void> | null = null
 let statusRequest = 0
+let dshRequest = 0
 const initialTheme = document.documentElement.dataset.theme
 
 function shouldNotifyError(st: Status, previous: Status | null) {
@@ -144,21 +147,31 @@ export const useStore = create<Store>((set, get) => ({
   wfData: null, wfRun: null,
   llm: null,
   dsh: null,
+  dshStatusError: '',
   modelSource: null,
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),
   loadLlm: async () => { try { set({ llm: await api.llm.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载改写模型失败', 'err') } },
   loadDsh: async () => {
+    const request = ++dshRequest
     try {
       const next = await api.wf.dsh()
+      if (request !== dshRequest) return
       const prev = get().dsh
       const changed = !!prev && (
         prev.connected !== next.connected
         || prev.default_model?.provider !== next.default_model?.provider
         || prev.default_model?.model !== next.default_model?.model
       )
-      set(changed ? { dsh: next, modelSource: 'dsh' } : { dsh: next })
-    } catch { /* 助手端未连接时静默忽略 */ }
+      get().setDshStatus(next, changed ? 'dsh' : undefined)
+    } catch (e) {
+      if (request !== dshRequest) return
+      set({ dshStatusError: e instanceof ApiError ? `读取失败（HTTP ${e.status}）` : '读取失败，请重试' })
+    }
+  },
+  setDshStatus: (next, modelSource) => {
+    ++dshRequest
+    set({ dsh: next, dshStatusError: '', modelSource: modelSource ?? get().modelSource })
   },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
   grabPool: lsGet<string[]>(LS_KEYS.grab, ['A100', 'H100']),

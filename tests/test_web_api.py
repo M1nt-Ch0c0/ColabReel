@@ -301,7 +301,8 @@ class WebTests(unittest.TestCase):
             self.assertTrue(dsh_status["bridge_token"])
             self.assertRegex(dsh_status["web_url"] or "", r"^http://127\.0\.0\.1:\d+/\?token=")
             self.assertEqual(dsh_status["preset"], "colabreel")
-            self.assertTrue(any(p["id"] == "colabreel" for p in dsh_status["presets"]))
+            self.assertIn({"id": "colabreel", "order": 20, "host_order": 20.1}, dsh_status["presets"])
+            self.assertIs(type(dsh_status["presets"][0]["order"]), int)
             self.assertTrue(any(c["name"] == "compact" for c in dsh_status["commands"]))
             skill_names = {s["name"] for s in dsh_status["skills"]}
             self.assertTrue({"h3-prompt-writing", "image-prompt-writing"}.issubset(skill_names), skill_names)

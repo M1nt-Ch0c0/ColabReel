@@ -118,7 +118,7 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
             "routable": routable,
             "groups": groups,
             "routable_providers": routable_providers,
-            "presets": [{"id": "colabreel", "order": 0}, {"id": "default", "order": 1}],
+            "presets": [{"id": "colabreel", "order": 20.1}, {"id": "default", "order": 1}],
             "plugins": [
                 {
                     "name": "colabreel-dsh-plugin",
