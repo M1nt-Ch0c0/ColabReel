@@ -136,6 +136,7 @@ export const api = {
   release: () => post('api/release'),
   unqueue: (id: string) => del(`api/queue/${enc(id)}`),
   retry: (id: string) => post<{ id: string }>(`api/queue/${enc(id)}/retry`),
+  deleteFailedJob: (id: string) => del(`api/queue/history/${enc(id)}`),
   clearQueue: () => post<{ ok: true; removed: number }>('api/queue/clear'),
   setIdle: (idle_minutes: number) => post<{ ok: true; idle_minutes: number }>('api/settings', { idle_minutes }),
 

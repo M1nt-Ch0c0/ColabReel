@@ -693,6 +693,38 @@ class WebTests(unittest.TestCase):
         self.req("POST", path, json={**body, "width": 0}, expected=400)
         self.assertEqual(self.s.store.list()["total"], 2)
 
+    def test_delete_retryable_job_removes_only_its_record_and_snapshots(self):
+        studio = self.s.studio
+        raw = png()
+        self.req("POST", "/api/reference", data=raw)
+        with patch.object(self.s.colab, "has_credentials", return_value=True), patch.object(studio, "_run_loop"):
+            jobs = self.req("POST", "/api/generate", json={"prompt": "two attempts", "count": 2, "has_image": True},
+                            expected=202).json()["jobs"]
+        drop, keep = (job["id"] for job in jobs)
+        path = f"/api/queue/history/{drop}"
+        self.req("DELETE", path, expected=404)  # Both jobs are still queued.
+        with patch.object(studio, "_acquire_session", side_effect=RuntimeError("fixture offline")):
+            studio._run_loop()
+
+        snapshot = studio._ref_snapshot_path(drop, "first")
+        with patch.object(studio, "_save_state_locked", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            studio.delete_failed_job(drop)
+        self.assertEqual([job["id"] for job in studio.snapshot()["history"]], [keep, drop])
+        self.assertEqual(snapshot.read_bytes(), raw)
+
+        self.assertTrue(self.req("DELETE", path).json()["ok"])
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(studio._ref_snapshot_path(keep, "first").read_bytes(), raw)
+        self.assertEqual(self.req("GET", "/api/reference").content, raw)
+        studio.recover()
+        self.assertEqual([job["id"] for job in self.req("GET", "/api/queue").json()["history"]], [keep])
+        self.req("DELETE", path, expected=404)
+        with patch.object(self.s.colab, "has_credentials", return_value=True), patch.object(studio, "_run_loop"):
+            self.req("POST", f"/api/queue/{drop}/retry", expected=400)
+            retried = self.req("POST", f"/api/queue/{keep}/retry", expected=202).json()["id"]
+            self.req("DELETE", f"/api/queue/history/{keep}", expected=409)
+            self.assertEqual(studio._ref_snapshot_path(retried, "first").read_bytes(), raw)
+
     def test_mask_and_retries_use_original_pixels_after_restart(self):
         route = "/api/rounds"
         src = png((321, 157), "navy")

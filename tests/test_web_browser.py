@@ -108,6 +108,49 @@ def connected_fake_dsh(rt, extra=None):
 
 
 class BrowserTest(unittest.TestCase):
+    def test_failed_job_text_wraps_and_delete_survives_reload(self):
+        for route in ("/", "/legacy"):
+            with self.subTest(route=route), signed_in_browser() as (rt, driver, url):
+                prompt = "场景一 " + "W" * 150
+                error = "CUDA out of memory.\n" + "long_allocation_name_" * 17
+                with patch.object(rt.studio, "_acquire_session", side_effect=RuntimeError(error)):
+                    job = rt.studio.enqueue(normalize_job({"prompt": prompt}))[0]
+                    self.assertEqual(rt.studio.wait_for_job(job["id"], timeout=10)["status"], "error")
+                rt.studio.set_phase("idle")
+                driver.get(url + route)
+                wait = WebDriverWait(driver, 10)
+                row = (By.CSS_SELECTOR, ".failed-job")
+                delete = (By.CSS_SELECTOR, ".failed-job button.danger")
+                wait.until(EC.visibility_of_element_located(row))
+                for width in (1440, 375):
+                    driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                        "width": width, "height": 850, "deviceScaleFactor": 1, "mobile": width < 500})
+                    self.assertTrue(driver.execute_script("""
+                        const row = document.querySelector('.failed-job'), stage = row.closest('.stage');
+                        row.scrollIntoView({block: 'center', behavior: 'instant'});
+                        const box = row.getBoundingClientRect();
+                        const launcher = document.querySelector('.agent-launch[data-composer]');
+                        const error = row.querySelector('small').getBoundingClientRect();
+                        return (!launcher || innerWidth > 760 || error.bottom <= launcher.getBoundingClientRect().top)
+                            && stage.scrollWidth <= stage.clientWidth + 1 && box.right <= innerWidth + 1
+                            && [...row.querySelectorAll('span, small, button')].every(element => {
+                                const range = document.createRange();
+                                range.selectNodeContents(element);
+                                return [...range.getClientRects()].every(r => r.left >= box.left - 1 && r.right <= box.right + 1);
+                            });
+                    """), (route, width))
+                wait.until(EC.element_to_be_clickable(delete)).click()
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal .mf button:first-child"))).click()
+                self.assertTrue(rt.studio.find_job(job["id"])["retryable"])
+                wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".modal")))
+                wait.until(EC.element_to_be_clickable(delete)).click()
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal .solid-danger"))).click()
+                wait.until(EC.invisibility_of_element_located(row))
+                self.assertIsNone(rt.studio.find_job(job["id"]))
+                driver.refresh()
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".stage")))
+                self.assertFalse(driver.find_elements(*row))
+
     def test_short_desktop_leaves_composer_actions_clickable(self):
         with signed_in_browser() as (_, driver, url):
             driver.set_window_size(1280, 800)

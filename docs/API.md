@@ -252,6 +252,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | GET | `/api/queue` | `{"current":…, "queue":[…], "history":[…]}` |
 | DELETE | `/api/queue/<job_id>` | 把排队中的任务移出队列（也可以用 `POST /api/queue/<job_id>/cancel`）。已经在跑的任务返回 `404`，要用 `/api/stop` |
 | POST | `/api/queue/<job_id>/retry` | 以该次提交的种子、参数和素材重试一条 `retryable=true` 的失败任务。返回 202 和 `{"id":"新任务编号"}`。重复调用返回同一编号。工作流按步骤重试 |
+| DELETE | `/api/queue/history/<job_id>` | 删除一条仍可重试的失败任务及其素材快照，返回 `{"ok":true}`。找不到历史记录时返回 404，记录已重试或不可重试时返回 409 |
 | POST | `/api/queue/clear` | 清空队列，返回 `{"ok":true,"removed":N}` |
 | POST | `/api/stop` | 取消当前任务。body `{"clear_queue": true}` 会同时清空队列 |
 | POST | `/api/release` | 马上释放所有 Colab 运行时（停止消耗 CU），同时清空队列。异步执行，看 `phase` 变化 |

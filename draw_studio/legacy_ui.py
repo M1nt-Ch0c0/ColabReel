@@ -412,6 +412,8 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 .qrow{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--line);margin-top:8px;font-size:12.5px}
 .qrow .p{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .qrow .n{font-weight:700;color:var(--text);width:22px;text-align:center}
+.failed-job{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;overflow-wrap:anywhere}
+.failed-job small{color:var(--muted);white-space:pre-wrap}
 
 /* ── gallery ── */
 .gallery{padding:14px 16px 16px}
@@ -1924,7 +1926,9 @@ function renderQueue(st){
   $('#queueList').innerHTML = q.map((j, i) => `<div class="qrow"><span class="n">${i+1}</span>${I(j.mode==='video'?'video':'image')}
     <span class="p">${esc(j.prompt)}</span><span class="dim">${j.width}×${j.height} · seed ${j.seed}</span>
     <button class="iconbtn" data-unq="${j.id}" title="移出队列">${I('x')}</button></div>`).join('')
-    + failed.map(j => `<div class="qrow"><span class="p">${esc(j.prompt)}</span><span class="dim">${esc(j.error)}</span><button class="btn sm" data-retry="${esc(j.id)}">重试</button></div>`).join('');
+    + failed.map(j => `<div class="qrow failed-job"><span>${esc(j.prompt)}</span><small>${esc(j.error)}</small>
+      <div class="row wrap"><button class="btn sm" data-retry="${esc(j.id)}">重试</button>
+      <button class="btn sm danger" data-delete-failed="${esc(j.id)}">${I('trash')}删除</button></div></div>`).join('');
 }
 
 /* ── logs ── */
@@ -3739,9 +3743,12 @@ function bind(){
   $('#galleryHead').onclick = () => setGalleryOpen(!S.galleryOpen);
   $('#emptyOpenGallery').onclick = () => { setGalleryOpen(true); $('#galleryCard').scrollIntoView({behavior:'smooth', block:'start'}); };
   $('#queueList').onclick = async e => {
-    const b = e.target.closest('[data-unq],[data-retry]'); if (!b) return; b.disabled = true;
+    const b = e.target.closest('[data-unq],[data-retry],[data-delete-failed]'); if (!b) return;
+    if (b.dataset.deleteFailed && !(await confirmBox({title:'删除这条失败任务？', body:'任务记录和重试用的素材快照会一起删除。', ok:'删除', danger:true}))) return;
+    b.disabled = true;
     try {
-      if (b.dataset.retry) await post('api/queue/' + b.dataset.retry + '/retry');
+      if (b.dataset.deleteFailed) await api('api/queue/history/' + encodeURIComponent(b.dataset.deleteFailed), {method:'DELETE'});
+      else if (b.dataset.retry) await post('api/queue/' + b.dataset.retry + '/retry');
       else await api('api/queue/' + b.dataset.unq, {method:'DELETE'});
       await refresh();
     } catch(err){ b.disabled = false; toast(err.message, 'err'); }
