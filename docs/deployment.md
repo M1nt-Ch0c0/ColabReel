@@ -4,23 +4,55 @@ ColabReel 面向个人自托管工作台，推荐在本机直接运行（见[快
 
 ## 本机运行（推荐）
 
-安装 Python 3.13、Node.js 22.12+ 和 FFmpeg（含 `ffprobe`，视频相关功能需要）。在项目目录运行：
+安装 uv、Node.js 22.12+ 和 FFmpeg（含 `ffprobe`，视频相关功能需要）。首次安装时，在项目目录创建 Python 3.13 虚拟环境并构建前端。
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+uv venv --python 3.13
+uv pip install --python .venv -r requirements.txt
 npm --prefix web ci
 npm --prefix web run build
-cp -n secret.env.example secret.env
-chmod 600 secret.env
-# 将 secret.env 中的 password 和 token 改为独立的强随机值
-python3 app.py
 ```
 
-Windows PowerShell 的虚拟环境激活命令是 `.venv\Scripts\Activate.ps1`。启动后从本机浏览器访问 [http://127.0.0.1:8787](http://127.0.0.1:8787)。
+如果项目目录里还没有 `secret.env`，将 `secret.env.example` 复制为 `secret.env`（PowerShell 可用 `Copy-Item secret.env.example secret.env`）。macOS 和 Linux 下用 `chmod 600 secret.env` 限制读取权限。将其中的 `password` 和 `token` 改为各自独立的强随机值。
 
-ColabReel 不再内嵌捆绑 `deepseek-harness-sdk` 子进程，而是通过反向 WebSocket 桥接（`/api/workflows/agent/dsh/bridge`）接入宿主机上的 DeepSeek Harness 实例（Desktop 客户端或 `dsh web`）。在宿主机助手端安装 [colabreel-dsh-plugin](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin) 后，将「设置 → 助手端连接与模型」显示的后端地址与配对码（保存在 `$QP_ROOT/private/dsh-bridge.json`，`0600` 权限）填入插件设置即可自动握手并接入 `colabreel` 模式、Studio 工具集与内置技能，复用宿主机现有的模型凭据、第三方插件、Skills 与 MCP 服务。如需彻底关闭桥接功能，可设置 `QP_DSH_ENABLED=0`。
+在项目目录运行以下命令，uv 会使用项目的 `.venv`。启动后从本机浏览器访问 [http://127.0.0.1:8787](http://127.0.0.1:8787)。
+
+```bash
+uv run --python .venv app.py
+```
+
+## 连接 DeepSeek Harness
+
+在运行 DeepSeek Harness（DSH）的机器上，给平时使用的客户端安装桥接插件。插件让 ColabReel 使用该客户端配置的模型、插件、Skills 和 MCP 服务。[GitHub 插件仓库](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)
+
+### 桌面版（desktop）
+
+在 DeepSeek Harness Desktop 的「插件（Plugins）」页从 GitHub 安装 `github:M1nt-Ch0c0/colabreel-dsh-plugin`，也可以在终端运行以下命令。
+
+```bash
+dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin
+```
+
+安装后打开桌面应用。
+
+### 网页版（web）
+
+在终端安装插件并启动网页版。
+
+```bash
+dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin
+dsh web
+```
+
+### 配对并验证
+
+1. 登录 ColabReel，打开「设置 → 助手端连接与模型」，复制「后端地址」和「配对码」。
+2. 打开 DSH 的「设置 → ColabReel」，填入后端地址和配对码，点「保存并连接」。同机部署的默认地址是 `http://127.0.0.1:8787`。分开部署时，填写从 DSH 所在机器能访问的工作台地址。
+3. 回到 ColabReel，点「刷新状态」。看到「已连接 · 桌面端」或「已连接 · 网页端」即表示配对成功，可以在「默认模型」中选择 DSH 已配置的模型。
+
+如果在 DSH 运行期间安装插件，设置面板可能先于后端接口加载。点「保存并连接」或「测试连接」时若看到 HTTP 404 或 `Unexpected end of JSON input`，桌面版可完全退出应用后重新打开，网页版可在原终端按 Ctrl+C 后重新运行 `dsh web`。随后再打开插件设置并配对。
+
+插件根据后端地址自动连接 WebSocket 接口 `/api/workflows/agent/dsh/bridge`。ColabReel 默认将配对码保存在 `$QP_ROOT/private/dsh-bridge.json`，文件权限为 `0600`。设置 `QP_DSH_ENABLED=0` 可关闭桥接。
 
 ## Docker（可选）
 
