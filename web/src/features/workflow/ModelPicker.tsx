@@ -118,7 +118,7 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
     setSwitchingKey(key)
     try {
       const next = await api.wf.selectDshModel(opt.provider, opt.model)
-      useStore.setState({ dsh: next, modelSource: 'dsh' })
+      useStore.getState().setDshStatus(next, 'dsh')
       toast(C.agent.model.switched(opt.label), 'ok')
       onOpenChange(false)
     } catch (err) {

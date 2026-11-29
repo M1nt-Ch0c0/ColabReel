@@ -236,7 +236,7 @@ function DshBox() {
     if (!provider || !model) return
     setSaving(true)
     try {
-      useStore.setState({ dsh: await api.wf.selectDshModel(provider, model), modelSource: 'dsh' })
+      useStore.getState().setDshStatus(await api.wf.selectDshModel(provider, model), 'dsh')
       toast(`已切换到 ${model}`, 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : '切换模型失败', 'err')
@@ -255,7 +255,7 @@ function DshBox() {
     setRotating(true)
     try {
       const next = await api.wf.rotateDshToken()
-      useStore.setState({ dsh: next })
+      useStore.getState().setDshStatus(next)
       toast('已生成新的配对码', 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : '重置配对码失败', 'err')

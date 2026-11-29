@@ -82,6 +82,7 @@ interface Store {
   libraryOpen: boolean
   loadLlm: () => Promise<void>
   loadDsh: () => Promise<void>
+  setDshStatus: (next: DshStatus, modelSource?: 'dsh' | 'legacy') => void
   loadHardening: () => Promise<void>
   setLibraryOpen: (v: boolean) => void
   grabPool: string[]; pollRounds: number; pollAllProxies: boolean
@@ -165,11 +166,15 @@ export const useStore = create<Store>((set, get) => ({
         || prev.default_model?.provider !== next.default_model?.provider
         || prev.default_model?.model !== next.default_model?.model
       )
-      set({ dsh: next, dshStatusError: '', modelSource: changed ? 'dsh' : get().modelSource })
+      get().setDshStatus(next, changed ? 'dsh' : undefined)
     } catch (e) {
       if (request !== dshRequest) return
       set({ dshStatusError: e instanceof ApiError ? `读取失败（HTTP ${e.status}）` : '读取失败，请重试' })
     }
+  },
+  setDshStatus: (next, modelSource) => {
+    ++dshRequest
+    set({ dsh: next, dshStatusError: '', modelSource: modelSource ?? get().modelSource })
   },
   loadHardening: async () => { try { set({ hardening: await api.hardening.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载破甲状态失败', 'err') } },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
