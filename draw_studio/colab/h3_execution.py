@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 from functools import wraps
 import json
+import math
 from pathlib import Path
 import shutil
 import struct
@@ -131,6 +132,86 @@ def activation_policy(pipe, denoiser, plan, trace):
             for block in denoiser.transformer_blocks:
                 stack.enter_context(replace_forward(block.ff, chunk_forward(block.ff.forward, chunk)))
         yield
+
+
+_H3_LINEAR_WEIGHTS = {
+    "text_encoder": {"self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+                     "self_attn.o_proj.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"},
+    "denoiser": {"attn.to_q.weight", "attn.to_k.weight", "attn.to_v.weight", "attn.to_out.0.weight",
+                 "ff.net.0.proj.weight", "ff.net.2.weight"},
+}
+_CHECKPOINT_ITEMSIZE = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8, "I64": 8, "I32": 4}
+
+
+def _checkpoint_storage(folder, role, last_encoder_layer):
+    """Count indexed BF16 tensors and the exact storage of the portable INT8 recipe, without reading weights."""
+    from safetensors import safe_open
+    index = next(folder.glob("*.safetensors.index.json"), None)
+    if index is None:
+        return None
+    names = json.loads(index.read_text())["weight_map"]
+    if not isinstance(names, dict):
+        return None
+    shards = {}
+    for name, file in names.items():
+        if not isinstance(name, str) or not isinstance(file, str) or not file or Path(file).name != file:
+            return None
+        shards.setdefault(file, []).append(name)
+    prefix = "model.language_model.layers." if role == "text_encoder" else "transformer_blocks."
+    base = quant = 0
+    blocks = {}
+    for file, keys in shards.items():
+        with safe_open(str(folder / file), framework="pt", device="cpu") as weights:
+            for name in keys:
+                block, _, suffix = name[len(prefix):].partition(".") if name.startswith(prefix) else ("", "", "")
+                if role == "text_encoder" and last_encoder_layer is not None:
+                    if name.startswith("lm_head.") or (block.isdigit() and int(block) > last_encoder_layer):
+                        continue
+                view = weights.get_slice(name)
+                # Keep floating-point exceptions at their source width when the loader may retain them.
+                dtype = view.get_dtype()
+                itemsize = _CHECKPOINT_ITEMSIZE.get(dtype)
+                if itemsize is None:
+                    return None
+                shape = view.get_shape()
+                elements = math.prod(shape)
+                size = elements * itemsize
+                reduced = size
+                if (block.isdigit() and len(shape) == 2 and suffix in _H3_LINEAR_WEIGHTS[role]
+                        and dtype.startswith(("F", "BF"))):
+                    reduced = elements + 4 * shape[0]
+                base += size
+                quant += reduced
+                if block.isdigit():
+                    prior = blocks.get(block, (0, 0))
+                    blocks[block] = (prior[0] + size, prior[1] + reduced)
+    if not blocks:
+        return None
+    return (base, max(v[0] for v in blocks.values())), (quant, max(v[1] for v in blocks.values()))
+
+
+def checkpoint_profiles(root, workflow, backend, last_encoder_layer=None):
+    """Return storage estimates by precision. Native quant formats keep a BF16 upper estimate until loaded."""
+    try:
+        from safetensors import SafetensorError
+    except ImportError:
+        return {}
+    den = "transformer_ref" if workflow == "ref2va" else "transformer"
+    result = {q: {} for q in ("bf16", "int8_encoder", "int8_denoiser", "int8_both")}
+    for folder, role in (("text_encoder", "text_encoder"), (den, "denoiser")):
+        try:
+            sizes = _checkpoint_storage(root / folder, role, last_encoder_layer)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, SafetensorError):
+            sizes = None
+        if sizes is None:
+            continue
+        for precision, values in result.items():
+            selected = precision in (("int8_encoder", "int8_both") if role == "text_encoder" else ("int8_denoiser", "int8_both"))
+            size, block = sizes[int(selected and backend == "pytorch_int8")]
+            values[role] = size / 1024 ** 3
+            if role == "denoiser":
+                values["block"] = block / 1024 ** 3
+    return {q: values for q, values in result.items() if values}
 
 
 def quantize_linear_weights(module, role, torch):

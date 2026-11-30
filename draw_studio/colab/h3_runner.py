@@ -291,12 +291,23 @@ class Attempt:
             step_samples = h3_telemetry.step_calibration(records, self.step_bucket, old)
             lora_key = tuple((x.get("repo_id"), x.get("weight_name")) for x in loras)
             sizes = cache.setdefault("h3_sizes", {}).setdefault((shape.workflow, v.get("checkpoint_revision"), backend, lora_key), {})
+            headers = {}
+            if checkpoint == "ready" and disk_file is not None and not loras:
+                profile_key = (map_family, v.get("diffusers_revision"), backend)
+                profiles = cache.setdefault("h3_checkpoint_sizes", {})
+                if profile_key not in profiles:
+                    # This released H3 pair selects hidden_states[50]; keep the full encoder for unknown revisions.
+                    known_prefix = (v.get("checkpoint_revision") == "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+                                    and v.get("diffusers_revision") == "08d5de30ed6ccde08f27ef2884e9c4c971cc3bbb")
+                    profiles[profile_key] = h3_execution.checkpoint_profiles(
+                        disk_file.parent.parent, shape.workflow, backend, 50 if known_prefix else None)
+                headers = profiles[profile_key]
             self.trace.emit("device", **v, h2d_gib_s=round(hw.h2d, 2), checkpoint=checkpoint,
                             disk_probe=cache["h3_disk"][1], bucket=self.bucket)
             failures = cache.setdefault("h3_failed", {}).setdefault(self.bucket, set()) | past_failures
             def select():
                 return memory_planner.choose_plan(shape, hw, mode=mode, precision=quality, cached=old,
-                    measured=sizes, has_lora=bool(loras), retry=self.index, rejected=failures | self.rejected,
+                    measured=headers | sizes, has_lora=bool(loras), retry=self.index, rejected=failures | self.rejected,
                     feedback=history, allow_partial=cache["h3_partial_ok"], resolved=self.resolved,
                     step_samples=step_samples, stage_limits={k: v for k, v in self.stage_limits.items() if k != "ram"})
             try:
@@ -305,8 +316,15 @@ class Attempt:
                 self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc))
                 raise
             plan = self.plan
+            quality_key = plan["precision"]
+            component_sizes = headers.get(quality_key, {})
+            source = "checkpoint_headers" if component_sizes else "prior"
+            if quality_key in sizes:
+                component_sizes, source = sizes[quality_key], "loaded"
             # A kernel can disappear while weights are being loaded or converted.
             self.trace.emit("admission", bucket=self.bucket, step_bucket=self.step_bucket, signature=plan["signature"],
+                            weight_source=source, component_gib=component_sizes,
+                            checkpoint_profiles_gib=headers if quality == "auto_int8" else None,
                             stage_gib=plan["stage_gib"], stage_upper_gib=plan["stage_upper_gib"],
                             ram_gib=round(plan["ram"], 3), disk_gib=round(plan["disk"], 3),
                             predicted_s=round(plan["seconds"], 3))

@@ -184,6 +184,50 @@ def test_portable_int8_bounds_storage_and_weight_error():
         assert (base.float() - block.ff(x).float()).norm() / base.float().norm() < .03
 
 
+def test_checkpoint_headers_predict_the_portable_runtime_layout(tmp_path):
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    from torch import nn
+    from draw_studio.colab.h3_execution import checkpoint_profiles, parameter_bytes, quantize_linear_weights
+
+    encoder = nn.Module()
+    encoder.model = nn.Module()
+    encoder.model.language_model = nn.Module()
+    encoder.model.language_model.layers = nn.ModuleList([nn.Module() for _ in range(3)])
+    for layer in encoder.model.language_model.layers:
+        layer.self_attn = nn.Module()
+        layer.self_attn.q_proj = nn.Linear(16, 12)
+    encoder.lm_head = nn.Linear(16, 32, bias=False)
+    denoiser = nn.Module()
+    denoiser.transformer_blocks = nn.ModuleList([nn.Module() for _ in range(2)])
+    for block in denoiser.transformer_blocks:
+        block.attn = nn.Module()
+        block.attn.to_q = nn.Linear(16, 12)
+        block.modulation = nn.Linear(16, 48)
+    for folder_name, model in [("text_encoder", encoder), ("transformer_ref", denoiser)]:
+        folder = tmp_path / folder_name
+        folder.mkdir()
+        tensors = model.to(torch.bfloat16).state_dict()
+        safetensors.save_file(tensors, str(folder / "weights.safetensors"))
+        (folder / "weights.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": dict.fromkeys(tensors, "weights.safetensors")}))
+
+    gib = 1024 ** 3
+    predicted = checkpoint_profiles(tmp_path, "ref2va", "pytorch_int8", last_encoder_layer=1)
+    conservative = checkpoint_profiles(tmp_path, "ref2va", "torchao", last_encoder_layer=1)
+    del encoder.model.language_model.layers[2:]
+    encoder.lm_head = nn.Identity()
+    assert predicted["bf16"]["text_encoder"] * gib == parameter_bytes(encoder)
+    assert predicted["bf16"]["denoiser"] * gib == parameter_bytes(denoiser)
+    assert conservative["int8_both"] == predicted["bf16"]
+    quantize_linear_weights(encoder, "text_encoder", torch)
+    quantize_linear_weights(denoiser, "transformer_ref", torch)
+    assert predicted["int8_encoder"]["text_encoder"] * gib == parameter_bytes(encoder)
+    assert predicted["int8_denoiser"]["denoiser"] * gib == parameter_bytes(denoiser)
+    assert predicted["int8_both"]["block"] * gib == parameter_bytes(denoiser.transformer_blocks[0])
+    assert checkpoint_profiles(tmp_path / "missing", "ref2va", "pytorch_int8") == {}
+
+
 def test_stage_tracking_wraps_executed_graph_and_restores_on_error():
     from contextlib import contextmanager
     from copy import deepcopy

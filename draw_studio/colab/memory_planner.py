@@ -185,7 +185,8 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
             continue
         sizes = measured.get(quality, {})
         ew = sizes.get("text_encoder", 35.7 if qe else 62.1)
-        dw = sizes.get("denoiser", 33.5 if qd else 61.7)
+        # The portable INT8 recipe retains H3's BF16 modulation matrices.
+        dw = sizes.get("denoiser", 44.0 if qd else 61.7)
         vae = sizes.get("vae", 5.8)
         block = sizes.get("block", dw * .975 / block_count)
         fixed = max(0., dw - block * block_count)
