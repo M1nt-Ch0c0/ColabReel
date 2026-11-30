@@ -357,8 +357,8 @@ def calibration(directory, limit=48):
                         ev = json.loads(line)
                         row = attempts.setdefault(ev["attempt"], {"stages": {}})
                         kind = ev["event"]
-                        if kind == "plan":
-                            row.update(bucket=ev["bucket"], signature=ev["signature"], cache=ev["cache"],
+                        if kind in ("admission", "plan"):
+                            row.update(bucket=ev["bucket"], signature=ev["signature"], cache=ev.get("cache", "pending"),
                                        predicted=ev["stage_gib"], step_bucket=ev.get("step_bucket"))
                         elif kind == "stage_end" and ev.get("ok"):
                             row["stages"][ev["stage"]] = (ev["seconds"], ev.get("allocated", 0.))
@@ -469,7 +469,8 @@ def summarize(path):
                 kind = ev["event"]
             except (ValueError, KeyError, TypeError):
                 continue
-            if kind in ("device", "plan", "shadow_plan", "steps", "copy", "component_copy", "oom", "host_terminal", "replan"):
+            if kind in ("device", "admission", "infeasible", "plan", "shadow_plan", "steps", "copy",
+                        "component_copy", "oom", "host_terminal", "host_pressure", "replan"):
                 row[kind] = {k: v for k, v in ev.items() if k not in ("v", "attempt", "seq", "event")}
             if kind == "setup_cost":
                 row.setdefault("setup_costs", {})[ev["operation"]] = ev["seconds"]

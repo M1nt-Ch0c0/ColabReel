@@ -235,6 +235,35 @@ def test_feedback_separates_failures_and_cold_setup(tmp_path):
     assert [r["status"] for r in summarize(path)] == ["ok", "error"]
 
 
+def test_failure_during_load_retains_the_admitted_signature(tmp_path):
+    from draw_studio.colab.h3_telemetry import calibration, calibration_for, summarize
+    path = tmp_path / "j102.jsonl"
+    for i, event in enumerate([
+        dict(event="admission", bucket="same-device", signature="candidate", stage_gib={"encode": 40}),
+        dict(event="stage_start", stage="load"),
+        dict(event="oom", stage="load", signature="candidate"),
+        dict(event="finish", status="error"),
+    ]):
+        append_event(path, dict(v=2, attempt="first", seq=i, **event))
+    feedback, failures = calibration_for(calibration(tmp_path), "same-device", {})
+    assert not feedback and failures == {"candidate"}
+    assert summarize(path)[0]["admission"]["signature"] == "candidate"
+
+
+def test_actual_shape_keeps_the_stage_error_margin(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from draw_studio.colab.h3_runner import Attempt, ShapeReplan
+    gib = 1024 ** 3
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (94 * gib, 95 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    attempt = Attempt(None, {}, None, 0, set(), {}, {})
+    attempt.external_used = 0.
+    attempt.plan = dict(features={"enc": 1000, "den": 4000}, placement={"chunk": 0}, capture=True,
+                        stage_upper_gib={"encode": 94.5}, resources={"gpu": 95.})
+    with pytest.raises(ShapeReplan):
+        attempt.check_shape("text_encoder", 1001)
+
+
 def test_checkpoint_mmap_full_value_check_and_shared_shard(tmp_path):
     torch = pytest.importorskip("torch")
     safetensors = pytest.importorskip("safetensors.torch")

@@ -221,7 +221,7 @@ class Attempt:
         prev = memory_planner.h3_activation(counts["enc"], counts["den"], p["placement"]["chunk"], p["capture"])
         next_ = memory_planner.h3_activation(new["enc"], new["den"], p["placement"]["chunk"], p["capture"])
         role, idx = ("encode", 0) if axis == "enc" else ("denoise", 1)
-        if p["stage_gib"][role] + next_[idx] - prev[idx] + p["reserve"] > p["resources"]["gpu"] - lost:
+        if p["stage_upper_gib"][role] + next_[idx] - prev[idx] > p["resources"]["gpu"] - lost:
             raise ShapeReplan(f"{role} 的真实序列长度 {rows} 超出原计划余量")
 
     def prepare(self, refs, video, last, hf_token, loras):
@@ -299,8 +299,17 @@ class Attempt:
                     measured=sizes, has_lora=bool(loras), retry=self.index, rejected=failures | self.rejected,
                     feedback=history, allow_partial=cache["h3_partial_ok"], resolved=self.resolved,
                     step_samples=step_samples, stage_limits={k: v for k, v in self.stage_limits.items() if k != "ram"})
-            self.plan = select()
+            try:
+                self.plan = select()
+            except ValueError as exc:
+                self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc))
+                raise
             plan = self.plan
+            # A kernel can disappear while weights are being loaded or converted.
+            self.trace.emit("admission", bucket=self.bucket, step_bucket=self.step_bucket, signature=plan["signature"],
+                            stage_gib=plan["stage_gib"], stage_upper_gib=plan["stage_upper_gib"],
+                            ram_gib=round(plan["ram"], 3), disk_gib=round(plan["disk"], 3),
+                            predicted_s=round(plan["seconds"], 3))
         with self.trace.stage("load"):
             identity = cache_key(shape.workflow, plan["precision"], v.get("checkpoint_revision"))
             disk_layout = "disk" in (old.get("placement", {}).get("encoder"), old.get("placement", {}).get("denoiser"))
