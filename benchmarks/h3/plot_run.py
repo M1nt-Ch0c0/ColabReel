@@ -48,17 +48,21 @@ def main():
         ax.grid(axis="x", color="#e1e6ea", linewidth=.7)
         ax.set_axisbelow(True)
     mem, time = axes
-    for offset, values, color, legend in (
-        (-.19, predicted, "#8fa6b8", "启动估算" if chinese else "Estimate"),
-        (.19, peak, "#137867", "分配峰值" if chinese else "Measured peak"),
-    ):
-        series = mem.barh([i + offset for i in range(len(roles))], [values[k] for k in roles],
-                          height=.31, color=color, label=legend)
+    estimates = [(predicted, "#7099b5", "载入后估算" if chinese else "After loading"),
+                 (peak, "#137867", "分配峰值" if chinese else "Measured peak")]
+    admission = row.get("admission", {}).get("stage_gib", {})
+    if all(k in admission for k in roles):
+        estimates.insert(0, (admission, "#acb9c1", "加载前估算" if chinese else "Before loading"))
+    group_height = .78 / len(estimates)
+    for i, (values, color, legend) in enumerate(estimates):
+        offset = (i - (len(estimates) - 1) / 2) * group_height
+        series = mem.barh([phase + offset for phase in range(len(roles))], [values[k] for k in roles],
+                          height=group_height * .85, color=color, label=legend)
         mem.bar_label(series, fmt="%.1f", fontsize=9, padding=3)
     mem.set(yticks=range(3), yticklabels=labels, xlabel="GPU · GiB")
     mem.invert_yaxis()
     mem.margins(x=.15)
-    mem.legend(frameon=False, loc="lower right", ncol=2)
+    mem.legend(frameon=False, loc="lower right", ncol=len(estimates), fontsize=9)
     median = statistics.median(times[1:])
     time.grid(axis="x", visible=False)
     time.grid(axis="y", color="#e1e6ea", linewidth=.7)

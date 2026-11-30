@@ -48,6 +48,9 @@ def audit(paths):
                        predicted_s=plan.get("predicted_s"), stage_allocated_gib=gpu,
                        allocated_minus_predicted_gib=residual,
                        predicted_upper_gib=plan.get("stage_upper_gib"), observed_host_free_min_gib=attempt.get("host_free"))
+            if "admission" in attempt:
+                row["admission_predicted_s"] = attempt["admission"].get("predicted_s")
+                row["admission_stage_gib"] = attempt["admission"].get("stage_gib")
             delivery = attempt.get("host_terminal", {})
             if "duration_s" in delivery:
                 row["start_to_delivery_s"] = delivery["duration_s"]
