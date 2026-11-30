@@ -264,6 +264,32 @@ def test_actual_shape_keeps_the_stage_error_margin(monkeypatch):
         attempt.check_shape("text_encoder", 1001)
 
 
+def test_runner_completes_an_alternative_after_denoise_oom():
+    torch = pytest.importorskip("torch")
+    from draw_studio.colab.h3_runner import run
+    shape = H3Shape(1280, 768, 345, 30, video=(1280, 768, 345, 24))
+    cache = dict(h3_failed={"case": set()}, h3_observations=[], h3_layout=SimpleNamespace(swap=None))
+    executions, releases = [], []
+
+    def invoke(job, token, *, attempt):
+        attempt.bucket, attempt.step_bucket, attempt.cache_state = "case", "steps", "checkpoint"
+        plan = choose_plan(shape, G4, retry=attempt.index, rejected=attempt.rejected, stage_limits=attempt.stage_limits)
+        attempt.plan = plan
+        executions.append((job["seed"], plan))
+        with attempt.trace.stage("denoise.denoise"):
+            if attempt.index == 0:
+                raise torch.OutOfMemoryError("injected at denoiser boundary")
+
+    worker = SimpleNamespace(_run_video_job=invoke, _CACHE=cache, _clear_cache=lambda: releases.append(True))
+    run(worker, {"offload_mode": "auto", "seed": 731}, None)
+    assert len(executions) == 2 and releases == [True]
+    (seed1, first), (seed2, second) = executions
+    assert seed1 == seed2 == 731 and first["signature"] != second["signature"]
+    assert second["stage_gib"]["denoise"] < first["stage_gib"]["denoise"]
+    assert cache["h3_failed"]["case"] == {first["signature"]}
+    assert [item["signature"] for item in cache["h3_observations"]] == [second["signature"]]
+
+
 def test_checkpoint_mmap_full_value_check_and_shared_shard(tmp_path):
     torch = pytest.importorskip("torch")
     safetensors = pytest.importorskip("safetensors.torch")
