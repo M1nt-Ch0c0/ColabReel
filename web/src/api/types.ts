@@ -13,6 +13,11 @@ export type VideoWorkflow = 't2va' | 'fl2va' | 'ref2va'
 export type VideoTask = 'edit' | 'continue' | 'motion'
 export interface BrushStroke { size: number; points: [number, number][] }
 export interface EditMask { source_id: string; strokes: BrushStroke[] }
+export const h3PrecisionOptions = [
+  ['bf16', 'BF16 · 原精度'], ['int8_encoder', '仅编码器 INT8'], ['int8_denoiser', '仅去噪器 INT8'],
+  ['int8_both', '编码器与去噪器 INT8'], ['auto_int8', '自动 · 允许 INT8'],
+] as const
+export type H3Precision = typeof h3PrecisionOptions[number][0]
 export type OffloadMode = 'auto' | 'component' | 'group' | 'none'
 export type Phase = 'idle' | 'starting' | 'ready' | 'generating' | 'stopping' | 'error'
 export type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'canceled'
@@ -41,7 +46,7 @@ export interface StudioPreset {
   id: string; name: string; builtin?: boolean; mode: Mode; gpu?: string
   width: number; height: number; steps: number; cfg: number; loras?: Lora[]
   video_task?: VideoTask
-  engine?: Engine; comfy?: GeneratePayload['comfy']; model?: string; workflow?: VideoWorkflow; num_frames?: number; offload_mode?: OffloadMode; auto_offload?: boolean
+  engine?: Engine; comfy?: GeneratePayload['comfy']; model?: string; workflow?: VideoWorkflow; num_frames?: number; offload_mode?: OffloadMode; h3_precision?: H3Precision; auto_offload?: boolean
 }
 
 export interface Limits {
@@ -123,7 +128,7 @@ export interface Round {
   has_image?: boolean; chain?: boolean; duration_s?: number; job_id?: string; idea?: string
   video_task?: VideoTask; video_reference_source?: string
   media_duration_s?: number; media_operation?: string; edit_source_id?: string; source_rounds?: string[]
-  engine?: Engine; comfy?: Partial<ComfyConfig<SavedModelLink>> | null; offload_mode?: OffloadMode
+  engine?: Engine; comfy?: Partial<ComfyConfig<SavedModelLink>> | null; offload_mode?: OffloadMode; h3_precision?: H3Precision
   deleted_at?: number; purge_at?: number
 }
 export interface RoundsStats { count: number; images: number; videos: number; starred: number; bytes: number }
@@ -147,7 +152,7 @@ export interface GeneratePayload {
   engine?: Engine; model?: string; chain?: boolean
   comfy?: ComfyConfig
   custom_transformer_repo?: string; custom_transformer_file?: string
-  workflow?: VideoWorkflow; num_frames?: number; offload_mode?: OffloadMode; auto_offload?: boolean; has_last_image?: boolean
+  workflow?: VideoWorkflow; num_frames?: number; offload_mode?: OffloadMode; h3_precision?: H3Precision; auto_offload?: boolean; has_last_image?: boolean
   video_reference_id?: string; video_task?: VideoTask
   edit_mask?: EditMask; reference_round_ids?: string[]; last_frame_round_id?: string; video_round_id?: string
 }

@@ -122,6 +122,14 @@ def retry_job(job_id: str, s: State):
     return {"id": s.studio.retry_job(job_id)}
 
 
+@router.get("/queue/{job_id}/memory")
+def job_memory(job_id: str, s: State):
+    attempts = s.studio.memory_attempts(job_id)
+    if attempts is None:
+        raise HTTPException(404, "该任务没有 H3 内存遥测")
+    return {"job_id": job_id, "attempts": attempts}
+
+
 @router.delete("/queue/history/{job_id}")
 def delete_failed_job(job_id: str, s: State):
     if not s.studio.delete_failed_job(job_id):

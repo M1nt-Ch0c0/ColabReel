@@ -1,0 +1,297 @@
+"""Pure single-device planning. Sizes and bandwidths use binary GiB."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from itertools import product
+import math
+
+
+GIB = 1024 ** 3
+PRECISIONS = ("bf16", "int8_encoder", "int8_denoiser", "int8_both", "auto_int8")
+
+
+@dataclass(frozen=True)
+class Resources:
+    gpu: float
+    ram: float
+    disk: float
+    h2d: float = 16.0
+    disk_read: float = 1.2
+    overlap: float = 0.0
+    gemm_tflops: float = 300.
+    attention_tflops: float = 250.
+    mapped_origins: tuple[str, ...] = ()
+    pageable_h2d: float = 9.
+    host_copy: float = 12.
+
+
+@dataclass(frozen=True)
+class H3Shape:
+    width: int
+    height: int
+    frames: int
+    steps: int
+    images: tuple[tuple[int, int], ...] = ()
+    video: tuple[int, int, int, float] | None = None  # original width, height, frames, fps
+    text: int = 128
+    workflow: str = "ref2va"
+
+    def __post_init__(self):
+        if min(self.width, self.height, self.frames) <= 0 or self.width % 32 or self.height % 32:
+            raise ValueError("H3 画幅必须是 32 的正整数倍，帧数必须为正")
+        if any(w < 1 or h < 1 for w, h in self.images):
+            raise ValueError("参考图的尺寸无效")
+        if self.video and (min(self.video) <= 0 or not math.isfinite(self.video[3])):
+            raise ValueError("参考视频几何或帧率无效")
+
+    def features(self) -> dict:
+        aligned = self.frames + (5 - self.frames) % 17
+        rows = (self.width // 32) * (self.height // 32)
+        latent_frames = (aligned - 5) // 17 * 5 + 2
+        visual = reference = 0
+        media = 0.0
+        for w, h in self.images:
+            scale = 2048 / min(w, h) if self.workflow == "ref2va" else min(self.width / w, self.height / h)
+            grid = max(1, round(w * scale / 32)) * max(1, round(h * scale / 32))
+            visual += grid
+            reference += grid if self.workflow == "ref2va" else rows
+            media += max(w * h, grid * 1024) * 6 / GIB
+        if self.video:
+            w, h, count, fps = self.video
+            effective = min(aligned, max(1, round(count * 24 / fps)))
+            # Released H3 caps the conditioning canvas area independently per video.
+            scale = min(768 / min(w, h), math.sqrt((768 * 1344) / (w * h)))
+            ref_rows = max(1, round(w * scale / 32)) * max(1, round(h * scale / 32))
+            visual += math.ceil(effective / 24) * ref_rows
+            reference += (max(0, math.ceil((effective - 5) / 17)) * 5 + 2) * ref_rows
+            media += (count * w * h * 6 + effective * ref_rows * 1024 * 6) / GIB
+        enc = max(1, self.text + visual)
+        audio_rows = math.ceil(aligned / 24 * 80) * (2 if self.video else 1)
+        return dict(frames=aligned, evaluations=max(1, self.steps - 1), enc=enc, den=latent_frames * rows + reference + enc + audio_rows,
+                    media_gib=round(media, 3))
+
+
+@dataclass(frozen=True)
+class Placement:
+    precision: str
+    encoder: str
+    denoiser: str
+    keep: int
+    chunk: int
+
+    @property
+    def signature(self):
+        return "/".join(map(str, (self.precision, self.encoder, self.denoiser, self.keep, self.chunk)))
+
+
+@dataclass(frozen=True)
+class Candidate:
+    placement: Placement
+    gpu: float
+    ram: float
+    disk: float
+    seconds: float
+    transfer_gib: float
+    disk_read_gib: float
+    stage_gib: dict
+    time_s: dict
+
+
+def fastest_feasible(candidates, resources, *, reserve, previous=None, excluded=(), observations=None,
+                     measured_time=()):
+    """Common decision rule for adapter-produced plans. Stage names and model geometry are opaque."""
+    observations = observations or {}
+    feasible = []
+    for candidate in candidates:
+        signature = candidate.placement.signature
+        error = observations.get(signature, {}).get("excess", 0.)
+        if (signature not in excluded and candidate.gpu + error + reserve <= resources.gpu
+                and candidate.ram <= resources.ram and candidate.disk * 1.06 <= resources.disk):
+            feasible.append(candidate)
+    if not feasible:
+        return None, []
+    feasible.sort(key=lambda c: (c.seconds, c.gpu))
+    best = feasible[0]
+    incumbent = next((c for c in feasible if c.placement.signature == previous), None)
+    if incumbent:
+        known = set(measured_time) | set(observations)
+        optimistic_alternative = (previous in known and best.placement.signature not in known
+                                  and best.transfer_gib >= incumbent.transfer_gib
+                                  and best.disk_read_gib >= incumbent.disk_read_gib)
+        if optimistic_alternative or incumbent.seconds <= 1.015 * best.seconds:
+            best = incumbent
+    return best, feasible
+
+
+def h3_activation(enc: int, den: int, chunk: int, capture: bool) -> tuple[float, float]:
+    # Full hidden-state recording and a single requested layer have different lifetimes.
+    mlp_e = 4 * (min(enc, chunk) if chunk else enc) * 25600 + (enc * 5120 if chunk else 0)
+    e = 2.0 + 1.15 * (mlp_e + (8 if capture else 71) * enc * 5120) * 2 / GIB
+    ffn = 4 * den * 14336 if not chunk else 4 * min(den, chunk) * 14336 + den * 5376
+    qkv = 3.5 * den * 7168
+    d = 2.5 + 1.15 * (max(ffn, qkv) + 6 * den * 5376) * 2 / GIB
+    return e, d
+
+
+def placement_options(encoders, denoisers, usable, activation, fixed, block, count, has_lora):
+    for encoder, denoiser in product(encoders, denoisers):
+        if (encoder == "resident") != (denoiser == "resident") or (denoiser == "disk" and has_lora):
+            continue
+        if denoiser == "partial":
+            maximum = min(count - 1, math.floor((usable - activation - fixed - 2 * block) / block))
+            for keep in range(maximum, max(2, count // 7) - 1, -1):
+                yield encoder, denoiser, keep
+        else:
+            yield encoder, denoiser, count if denoiser in ("resident", "full") else 0
+
+
+def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16", cached=None,
+                measured=None, capture=True, allow_partial=True, has_lora=False, retry=0,
+                rejected=(), feedback=None, block_count=50, safety_gib=0.0, resolved=None, step_samples=None,
+                stage_limits=None) -> dict:
+    """Return the fastest admissible candidate and the inputs needed to audit it."""
+    if shape.steps < 2:
+        raise ValueError("H3 至少需要两个 sigma 网格点")
+    inputs = (hw.gpu, hw.ram, hw.h2d, hw.disk_read, hw.pageable_h2d, hw.host_copy, hw.gemm_tflops, hw.attention_tflops)
+    if not all(math.isfinite(v) and v > 0 for v in inputs) or not math.isfinite(hw.disk) or hw.disk < 0:
+        raise ValueError("缺少可用 GPU、主存或磁盘预算")
+    if precision not in PRECISIONS or mode not in ("auto", "none", "component", "group"):
+        raise ValueError("未知的精度或卸载模式")
+    features = shape.features()
+    for dim in ("enc", "den"):
+        if resolved and resolved.get(dim):
+            features[dim] = resolved[dim]
+    rows, enc, evaluations = features["den"], features["enc"], features["evaluations"]
+    reserve = max(3.5, hw.gpu * .08) + max(0, safety_gib)
+    usable = hw.gpu - reserve
+    room = max(4., hw.ram * .055) + features["media_gib"]
+    measured = measured or {}
+    feedback = feedback or {}
+    step_samples = step_samples or {}
+    prior = (cached or {}).get("precision")
+    old = (cached or {}).get("signature")
+    hits = []
+    failures = set()
+    precisions = PRECISIONS[:-1] if precision == "auto_int8" else (precision,)
+    for quality in precisions:
+        qe = quality in ("int8_encoder", "int8_both")
+        qd = quality in ("int8_denoiser", "int8_both")
+        if qd and has_lora:
+            failures.add("去噪器 INT8 与当前 LoRA 组合未经验证")
+            continue
+        sizes = measured.get(quality, {})
+        ew = sizes.get("text_encoder", 35.7 if qe else 62.1)
+        dw = sizes.get("denoiser", 33.5 if qd else 61.7)
+        vae = sizes.get("vae", 5.8)
+        block = sizes.get("block", dw * .975 / block_count)
+        fixed = max(0., dw - block * block_count)
+        encs = ("full", "cpu") if qe else ("full", "cpu", "disk")
+        dens = ("full", "cpu") if qd else ("full", "cpu", "disk")
+        if allow_partial and not qd and not has_lora:
+            dens += ("partial",)
+        if mode == "none":
+            encs = dens = ("resident",)
+        elif mode == "component":
+            encs = dens = ("full",)
+        elif mode == "group":
+            encs = tuple(x for x in encs if x in ("cpu", "disk"))
+            dens = tuple(x for x in dens if x in ("cpu", "disk"))
+        elif mode == "auto":
+            encs += ("resident",)
+            dens += ("resident",)
+        for chunk in (0, 16384, 8192, 4096):
+            if (chunk and max(rows, enc) <= chunk) or (retry and not chunk and max(rows, enc) > 4096):
+                continue
+            ae, ad = h3_activation(enc, rows, chunk, capture)
+            ae += .55 if qe else 0.  # workspace for a dequantized matrix on fallback kernels
+            ad += .55 if qd else 0.
+            # VAE bound is a prior for the released temporal/spatial tiling path.
+            av = 4 + (shape.width * shape.height / (1280 * 768)) * 4.5 + features["media_gib"] * .6
+            for em, dm, keep in placement_options(encs, dens, usable, ad, fixed, block, block_count, has_lora):
+                resident = em == "resident"
+                gpu_e = ew if em in ("resident", "full") else max(3.6, ew * .09)
+                gpu_d = dw if dm in ("resident", "full") else fixed + (keep + 2) * block
+                steady = ew + dw + vae if resident else 0.
+                stage = dict(encode=ae + (steady if resident else gpu_e),
+                             denoise=ad + (steady if resident else gpu_d),
+                             vae=av + (steady if resident else vae))
+                gpu = max(stage.values())
+                if stage_limits and any(stage[name] >= ceiling for name, ceiling in stage_limits.items()):
+                    failures.add("未降低已失败阶段的预计峰值")
+                    continue
+                if gpu > usable:
+                    failures.add("GPU 阶段峰值超预算")
+                    continue
+                e_disk = ew if em == "disk" else 0.
+                d_disk = dw if dm == "disk" else 0.
+                disk = ((0. if "encoder" in hw.mapped_origins else e_disk) +
+                        (0. if "denoiser" in hw.mapped_origins else d_disk))
+                cpu_weights = ew + dw + vae - e_disk - d_disk
+                pin = 0 if em in ("full", "resident") and dm in ("full", "resident") else max(2 * block, 2.)
+                # Load disk-bound components first. A single component must fit while initially constructing it.
+                cold_load = max(ew if em == "disk" else 0., dw if dm == "disk" else 0., cpu_weights)
+                converting = prior != quality
+                convert_peak = max(ew + 62.1 if qe else 0.,
+                                   dw + 61.7 + (ew if qe else 0.) if qd else 0.) if converting else 0.
+                ram = max(room + cpu_weights + pin, 3. + cold_load, room + convert_peak)
+                if ram > hw.ram or disk * 1.06 > hw.disk:
+                    failures.add("主存或落盘空间不足")
+                    continue
+                pl = Placement(quality, em, dm, keep, chunk)
+                observation = feedback.get(pl.signature, {})
+                full_hit = resident and old == pl.signature
+                cold = prior != quality or ("group_files" in (cached or {}).get("disk_backing", {}).values() and old != pl.signature)
+                first_den = 0. if full_hit else dw
+                tail = (block_count - keep) * block if dm == "partial" else (
+                    dw if dm in ("disk", "cpu") else 0.)
+                h2d = (0. if full_hit else ew + vae) + first_den + max(0, evaluations - 1) * tail
+                disk_read = (ew if em == "disk" else 0.) + (evaluations * dw if dm == "disk" else 0.)
+                # Calibrated coefficients use same device, shape bucket and signature only.
+                # Dense projections plus SwiGLU; full non-causal attention reads the packed sequence.
+                projection_flops = 2 * rows * (4 * 5376 * 7168 + 3 * 5376 * 14336)
+                attention_flops = 4 * rows * rows * 7168
+                base_step = .45 + block_count * (projection_flops / (hw.gemm_tflops * 1e12)
+                                                + attention_flops / (hw.attention_tflops * 1e12))
+                step_compute = base_step * (1 + (.035 * (16384 / chunk) ** .45 if chunk else 0))
+                transfer_step = tail / hw.h2d + tail / hw.host_copy
+                hidden_step = min(tail / hw.h2d, step_compute) * max(0., min(observation.get("overlap", hw.overlap), .95))
+                setup = (ew + dw + vae) / 2.0 + convert_peak * .35 if cold else 0.
+                if old != pl.signature:
+                    setup += 1. + disk / hw.disk_read
+                swapped_first = min(first_den, tail)
+                first = (step_compute + (first_den - swapped_first) / hw.pageable_h2d
+                         + swapped_first / hw.h2d + swapped_first / hw.host_copy
+                         + d_disk / hw.disk_read + (block_count - keep) * .005)
+                steady = step_compute + transfer_step - hidden_step + d_disk / hw.disk_read + (block_count - keep) * .005
+                timed = step_samples.get(pl.signature, {})
+                # CUDA event envelopes include transfers and stream waits. Replace rather than add them.
+                first = timed.get("first", first)
+                steady = timed.get("steady", steady)
+                enc_cost = ew / hw.pageable_h2d if em in ("resident", "full") else ew / hw.h2d + ew / hw.host_copy
+                other_copy = (0. if full_hit else enc_cost + vae / hw.pageable_h2d) + e_disk / hw.disk_read
+                est = dict(load=setup, encode=timed.get("encode", 2. + (enc / 1000) ** 1.3 + other_copy),
+                           first_denoise=first, remaining_denoise=(evaluations - 1) * steady,
+                           output=timed.get("output", 1. + features["frames"] / 24))
+                seconds = sum(est.values())
+                if observation:
+                    strength = min(.85, observation["count"] / (observation["count"] + 2))
+                    seconds += strength * (observation["seconds"] - seconds)
+                hits.append(Candidate(pl, gpu, ram, disk, seconds, h2d, disk_read, stage, est))
+    best, feasible = fastest_feasible(hits, hw, reserve=reserve, previous=old,
+                                      excluded=rejected, observations=feedback,
+                                      measured_time=[k for k, terms in step_samples.items() if terms.get("steady") or terms.get("first")])
+    if best is None:
+        raise ValueError("H3 无可行计划：" + "、".join(sorted(failures) or ["已用尽允许的候选"]))
+    result = asdict(best)
+    result.update(signature=best.placement.signature, precision=best.placement.precision, features=features,
+                  reserve=round(reserve, 3), candidate_count=len(feasible), capture=capture,
+                  resources=asdict(hw), mode=mode, estimate="calibrated" if best.placement.signature in feedback else "prior",
+                  measured_step_terms=sorted(step_samples.get(best.placement.signature, {})))
+    obs = feedback.get(best.placement.signature, {})
+    result["stage_upper_gib"] = {k: round(peak + reserve + obs.get("excess", 0.), 3) for k, peak in best.stage_gib.items()}
+    result["observed_time_range_s"] = obs.get("range_s")
+    result["alternatives"] = [dict(signature=c.placement.signature, seconds=round(c.seconds, 1),
+                                  gpu_gib=round(c.gpu, 2), ram_gib=round(c.ram, 2))
+                              for c in feasible[:3]]
+    result["rejection_reasons"] = sorted(failures)
+    return result

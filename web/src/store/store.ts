@@ -3,7 +3,7 @@ import { create } from 'zustand'
 import { api, ApiError } from '../api/client'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
-  LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
+  H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
 } from '../api/types'
 import { LS_KEYS, lsGet, lsSet, migrateLocalStorage, now, parseHfLink, requestId, setClockSkew } from '../lib/util'
 
@@ -17,6 +17,7 @@ export interface Draft {
   comfyTemplate: string; comfyDiff: string; comfyTe: string; comfyVae: string; comfySampler: string; comfyScheduler: string
   comfyClipType?: string; comfyDenoise?: number
   workflow: 't2va' | 'fl2va' | 'ref2va'; frames: number; offload: 'auto' | 'component' | 'group' | 'none'
+  precision: H3Precision
   videoTask: VideoTask | 'images'
   videoUseImages: boolean
   useFirstFrame: boolean
@@ -32,7 +33,7 @@ export interface Draft {
 const EMPTY_DRAFT: Draft = {
   engine: 'diffusers', model: 'qwen-2.1-bf16', ggufRepo: '', ggufFile: '',
   comfyTemplate: 'qwen-image-2.1', comfyDiff: '', comfyTe: '', comfyVae: '', comfySampler: 'euler', comfyScheduler: 'simple',
-  workflow: 't2va', frames: 124, offload: 'auto', videoTask: 'images', videoUseImages: false, useFirstFrame: true,
+  workflow: 't2va', frames: 124, offload: 'auto', precision: 'bf16', videoTask: 'images', videoUseImages: false, useFirstFrame: true,
   idea: '', prompt: '', negative: 'blurry, lowres, jpeg artifacts, deformed, bad anatomy, watermark, text, logo, signature',
   width: 768, height: 1152, steps: 35, cfg: 5, seed: '-1',
   count: 1, useRef: false, chain: false, editMask: null, maskId: null, loras: [], gpu: 'A100',
@@ -291,7 +292,7 @@ export const useStore = create<Store>((set, get) => ({
       loras: draft.loras.filter(l => l.repo_id.trim()), has_image: false,
     }
     if (v) {
-      p.workflow = draft.workflow; p.num_frames = draft.frames; p.offload_mode = draft.offload; p.auto_offload = draft.offload !== 'none'
+      p.workflow = draft.workflow; p.num_frames = draft.frames; p.offload_mode = draft.offload; p.h3_precision = draft.precision || 'bf16'; p.auto_offload = draft.offload !== 'none'
       p.has_image = draft.workflow === 'fl2va' ? firstFrame
         : draft.workflow === 'ref2va' && !!refs?.first.set && (!videoTask || videoTask === 'motion' || draft.videoUseImages)
       p.has_last_image = draft.workflow === 'fl2va' && !!refs?.last.set
@@ -314,7 +315,7 @@ export const useStore = create<Store>((set, get) => ({
   applyPreset: p => {
     const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu }
     if (p.loras) d.loras = p.loras
-    if (p.mode === 'video') { d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = p.offload_mode || 'auto'; set({ workspace: 'video' }) }
+    if (p.mode === 'video') { d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = p.offload_mode || 'auto'; d.precision = p.h3_precision || 'bf16'; set({ workspace: 'video' }) }
     else {
       d.engine = p.engine || 'diffusers'
       d.model = p.model || get().draft.model
@@ -429,7 +430,7 @@ export function assistantComposerContext(): ComposerContext {
     return {
       ...common, mode: 'video', workflow: d.workflow,
       num_frames: clampInt(d.frames, 1, 400, EMPTY_DRAFT.frames),
-      offload_mode: d.offload, video_task: task, video_reference_id: videoRefId,
+      offload_mode: d.offload, h3_precision: d.precision, video_task: task, video_reference_id: videoRefId,
       has_image: d.workflow === 'fl2va' ? d.useFirstFrame && !!refs?.first.set
         : d.workflow === 'ref2va' && !!refs?.first.set && (task === 'images' || task === 'motion' || d.videoUseImages),
       has_last_image: d.workflow === 'fl2va' && !!refs?.last.set,
@@ -494,6 +495,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
     if (changes.workflow) patch.workflow = changes.workflow
     if (changes.num_frames) patch.frames = changes.num_frames
     if (changes.offload_mode) patch.offload = changes.offload_mode
+    if (changes.h3_precision) patch.precision = changes.h3_precision
     if (changes.video_task) patch.videoTask = changes.video_task
     if (changes.has_image != null) {
       if ((changes.workflow ?? draft.workflow) === 'fl2va') patch.useFirstFrame = changes.has_image

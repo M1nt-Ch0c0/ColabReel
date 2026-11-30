@@ -253,9 +253,9 @@ VIDEO_WORKFLOWS = [
     {"id": "ref2va", "label": "图片 / 视频参考", "needs": ["image_or_video"]},
 ]
 VIDEO_OFFLOAD_MODES = [
-    {"id": "auto", "label": "自动", "hint": "按显存自动选择组件级或逐层卸载"},
-    {"id": "component", "label": "组件级", "hint": "适合 H100 / G4"},
-    {"id": "group", "label": "逐层", "hint": "无损 BF16，适配 A100 / L4"},
+    {"id": "auto", "label": "自动", "hint": "按素材、内存与预计耗时选择"},
+    {"id": "component", "label": "组件级", "hint": "每个阶段载入整个组件"},
+    {"id": "group", "label": "逐层", "hint": "按组从主内存或磁盘载入"},
     {"id": "none", "label": "关闭", "hint": "全常驻显存"},
 ]
 

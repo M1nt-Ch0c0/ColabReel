@@ -1,3 +1,4 @@
+import { h3PrecisionOptions } from "../../api/types"
 // 创作台左侧：参数全部在这里，生成按钮钉在底部。
 import { useMemo, useRef, useState } from 'react'
 import { ChevronDown, Dices, Film, ImagePlus, Link2, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
@@ -101,7 +102,7 @@ export function Composer() {
       const r = await api.presets.save({
         name, mode: video ? 'video' : 'image', gpu: draft.gpu, width: draft.width, height: draft.height,
         steps: draft.steps, cfg: draft.cfg, loras: draft.loras.filter(l => l.repo_id),
-        ...(video ? { workflow: draft.workflow, video_task: videoTask, num_frames: draft.frames, offload_mode: draft.offload } : draft.engine === 'comfyui' ? {
+        ...(video ? { workflow: draft.workflow, video_task: videoTask, num_frames: draft.frames, offload_mode: draft.offload, h3_precision: draft.precision } : draft.engine === 'comfyui' ? {
           engine: draft.engine, comfy: comfyPayload(draft),
         } : { engine: draft.engine, model: draft.model }),
       })
@@ -197,9 +198,16 @@ export function Composer() {
             </div>
           </Field>
           {video && (
-            <Field label="显存卸载" hint="40G 及以下显存建议逐层">
+            <Field label="显存卸载" hint="自动按输入和可用内存规划">
               <select value={draft.offload} onChange={e => patch({ offload: e.target.value as Draft['offload'] })}>
                 {(cfg?.video_offload_modes || []).map(o => <option key={o.id} value={o.id}>{o.label} · {o.hint}</option>)}
+              </select>
+            </Field>
+          )}
+          {video && (
+            <Field label="权重精度" hint="INT8 可减少权重占用，画面和动作可能变化">
+              <select value={draft.precision || 'bf16'} onChange={e => patch({ precision: e.target.value as Draft['precision'] })}>
+                {h3PrecisionOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
               </select>
             </Field>
           )}

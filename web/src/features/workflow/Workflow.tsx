@@ -1,3 +1,4 @@
+import { h3PrecisionOptions } from "../../api/types"
 // 工作流工作区：左侧模板与运行记录，中间是纵向步骤轨道，每步可展开配置与产出。
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ArrowDown, ArrowUp, ChevronDown, Copy, Pause, Play, Plus, RotateCcw, Save, Square, Trash2, Upload, WandSparkles, X } from 'lucide-react'
@@ -712,6 +713,10 @@ function StepConfig({ run, steps, step, idx, disabled, onChange, local, onAct }:
         })}</div></div>
     }
     if (k === 'workflow') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}>{cfg?.video_workflows.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}</select></label>
+    if (k === 'h3_precision') return <label className="field" key={k}><span className="fl">权重精度</span>
+      <select value={String(v || 'bf16')} disabled={disabled} onChange={e => onChange({ ...step, config: { ...step.config, h3_precision: e.target.value } })}>
+        {h3PrecisionOptions.map(([id, name]) => <option value={id} key={id}>{name}</option>)}
+      </select></label>
     if (k === 'offload_mode') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => onChange({ ...step, config: { ...step.config, offload_mode: e.target.value, auto_offload: e.target.value !== 'none' } })}>{cfg?.video_offload_modes.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}</select></label>
     if (k === 'output_format') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="storyboard">结构化分镜</option><option value="text">纯文本</option></select></label>
     if (k === 'transition') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="fade">淡入淡出</option><option value="cut">硬切</option></select></label>

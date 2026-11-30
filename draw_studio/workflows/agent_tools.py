@@ -11,6 +11,7 @@ import uuid
 
 from pydantic import ValidationError
 
+from ..colab.memory_planner import PRECISIONS
 from ..gallery import Store
 from ..generation.catalog import (
     COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES, DEFAULTS, GPUS, IMAGE_MODELS,
@@ -154,6 +155,7 @@ SOURCE_TYPES = {"scenes_from": {"llm_script"}, "keyframe_from": {"image_gen"},
                 **dict.fromkeys(REF_LISTS, REF_TYPES)}
 GPU_IDS = {gpu["id"] for gpu in GPUS}
 CONFIG_OPTIONS = {
+    "h3_precision": set(PRECISIONS),
     "workflow": {item["id"] for item in VIDEO_WORKFLOWS},
     "video_task": VIDEO_TASKS,
     "offload_mode": {item["id"] for item in VIDEO_OFFLOAD_MODES},

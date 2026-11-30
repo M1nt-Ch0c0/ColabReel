@@ -58,6 +58,7 @@ class GenerationSpec(StrictInput):
     video_task: VideoTask | None = None
     num_frames: Annotated[StrictInt, Field(ge=1, le=400)] | None = None
     offload_mode: Offload | None = None
+    h3_precision: Literal["bf16", "int8_encoder", "int8_denoiser", "int8_both", "auto_int8"] | None = None
     width: Annotated[StrictInt, Field(ge=1, le=4096)] | None = None
     height: Annotated[StrictInt, Field(ge=1, le=4096)] | None = None
     steps: Annotated[StrictInt, Field(ge=1, le=200)] | None = None
@@ -75,7 +76,7 @@ class GenerationSpec(StrictInput):
 
 
 IMAGE_FIELDS = {"engine", "model", "comfy", "custom_transformer_repo", "custom_transformer_file", "chain", "mask_id"}
-VIDEO_FIELDS = {"workflow", "video_task", "num_frames", "offload_mode", "has_last_image",
+VIDEO_FIELDS = {"workflow", "video_task", "num_frames", "offload_mode", "h3_precision", "has_last_image",
                 "last_frame_round_id", "video_round_id", "video_reference_id"}
 REFERENCE_FIELDS = {"reference_round_ids", "last_frame_round_id", "video_round_id", "video_reference_id", "has_last_image"}
 
@@ -281,7 +282,7 @@ def presets(runtime, args):
     if op == "save" and extra == {"preset"}:
         p = PresetInput.model_validate(args["preset"]).model_dump(exclude_none=True)
         allowed = {"id", "name", "mode", "width", "height", "steps", "cfg", "loras", "negative", "engine",
-                   "model", "comfy", "workflow", "video_task", "num_frames", "offload_mode"}
+                   "model", "comfy", "workflow", "video_task", "num_frames", "offload_mode", "h3_precision"}
         if p.keys() - allowed:
             raise HarnessError("invalid_argument")
         if "id" in p and not any(item["id"] == p["id"] for item in read()):

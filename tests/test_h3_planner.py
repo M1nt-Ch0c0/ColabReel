@@ -1,0 +1,221 @@
+from types import SimpleNamespace
+import json
+
+import pytest
+
+from draw_studio.colab.memory_planner import Candidate, H3Shape, Resources, choose_plan, fastest_feasible
+from draw_studio.colab.h3_telemetry import append_event
+
+
+G4 = Resources(94.3, 164, 320)
+
+
+def test_real_shapes_and_quality_constraints():
+    light = H3Shape(1280, 768, 243, 30, ((2048, 1170),))
+    long = H3Shape(1280, 768, 345, 30, video=(1280, 768, 345, 24))
+    assert light.features()["frames"] == 243
+    assert long.features()["den"] > 195_840
+    assert long.features()["evaluations"] == 29
+    assert H3Shape(768, 512, 124, 2).features()["evaluations"] == 1
+    p = choose_plan(light, G4)
+    assert p["placement"]["denoiser"] == "full" and p["precision"] == "bf16"
+    heavy = choose_plan(long, G4, cached=p)
+    assert heavy["signature"] != p["signature"]
+    for plan in (p, heavy):
+        assert plan["gpu"] + plan["reserve"] <= G4.gpu
+        assert plan["ram"] <= G4.ram
+    small_host = Resources(39.5, 83.5 * .8 - 12, 300)
+    with pytest.raises(ValueError, match="可行"):
+        choose_plan(long, small_host)
+    with pytest.raises(ValueError):
+        choose_plan(long, G4, precision="int8_denoiser", has_lora=True)
+    fresh = choose_plan(long, G4, rejected={heavy["signature"]}, retry=1)
+    assert fresh["signature"] != heavy["signature"] and fresh["placement"]["chunk"] > 0
+    both = choose_plan(light, G4, precision="int8_both")
+    assert both["precision"] == "int8_both" and "disk" not in both["placement"].values()
+
+
+def test_event_sink_survives_duplicates_and_concurrent_files(tmp_path):
+    path = tmp_path / "a.jsonl"
+    for seq in (1, 1, 2, 1):
+        append_event(path, {"attempt": "first", "seq": seq})
+    append_event(path, {"attempt": "second", "seq": 1})
+    assert [json.loads(line)["seq"] for line in path.read_text().splitlines()] == [1, 2, 1]
+
+
+def test_generic_selection_accepts_another_models_plans():
+    def candidate(name, gpu, ram, disk, seconds):
+        return Candidate(SimpleNamespace(signature=name), gpu, ram, disk, seconds, 0, 0, {"image_decode": gpu}, {})
+    plans = [candidate("local-all", 24, 16, 0, 1), candidate("local-cpu", 15, 64, 0, 4),
+             candidate("local-fast", 17, 9, 0, 5), candidate("local-disk", 7, 8, 12, 20)]
+    best, admitted = fastest_feasible(plans, Resources(20, 32, 50), reserve=2)
+    assert best.placement.signature == "local-fast" and len(admitted) == 2
+    best, _ = fastest_feasible(plans, Resources(20, 32, 50), reserve=2,
+                               observations={"local-fast": {"excess": 3}})
+    assert best.placement.signature == "local-disk"
+
+
+def test_first_forward_never_sets_steady_cost_for_one_evaluation():
+    from draw_studio.colab.h3_telemetry import step_statistics, step_calibration
+    assert step_statistics([204349]) == {"first": 204.349}
+    row = dict(attempt="one", step_bucket="local-g4", cache="checkpoint", signature="bf16/full/full/50/0",
+               step_times=step_statistics([204349]))
+    measured = step_calibration([row, row], "local-g4", {})
+    assert measured[row["signature"]] == {"first": 204.349}
+    assert step_statistics([200000, 1000, 3000])["steady"] == 2.
+
+
+def test_h3_selected_state_survives_visual_injection_and_trimming():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers.models.qwen3_vl.modeling_qwen3_vl")
+    from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration
+    from draw_studio.colab.h3_execution import capture_hidden, trim_conditioner
+
+    torch.manual_seed(11)
+    config = Qwen3VLConfig(
+        text_config=dict(vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+                         num_attention_heads=4, num_key_value_heads=2, head_dim=8, bos_token_id=1,
+                         eos_token_id=2, pad_token_id=0,
+                         rope_parameters=dict(rope_type="default", mrope_section=[1, 1, 2])),
+        vision_config=dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=4,
+                           out_hidden_size=32, deepstack_visual_indexes=[0], num_position_embeddings=64,
+                           patch_size=4, spatial_merge_size=2, temporal_patch_size=2),
+        image_token_id=125, video_token_id=124, vision_start_token_id=123, vision_end_token_id=122)
+    model = Qwen3VLForConditionalGeneration(config).eval()
+    inputs = dict(input_ids=torch.tensor([[1, 123, 125, 125, 125, 125, 122, 4, 2]]),
+                  mm_token_type_ids=torch.tensor([[0, 0, 1, 1, 1, 1, 0, 0, 0]]),
+                  pixel_values=torch.randn(16, 96), image_grid_thw=torch.tensor([[1, 4, 4]]),
+                  use_cache=False, output_hidden_states=True)
+    with torch.inference_mode():
+        reference = model.model(**inputs).hidden_states[2]
+        assert trim_conditioner(SimpleNamespace(text_encoder=model, text_encoder_layer=2))
+        with capture_hidden(model, 2):
+            actual = model.model(**inputs).hidden_states[2]
+        assert torch.equal(actual, reference)
+        assert "forward" not in vars(model.model)
+
+
+def test_ffn_non_divisible_sequence_and_storage_identity():
+    torch = pytest.importorskip("torch")
+    from draw_studio.colab.h3_execution import chunk_forward, parameter_bytes
+    net = torch.nn.Sequential(torch.nn.Linear(8, 14), torch.nn.SiLU(), torch.nn.Linear(14, 8)).eval()
+    x = torch.randn(2, 29, 8)
+    with torch.inference_mode():
+        torch.testing.assert_close(chunk_forward(net.forward, 8)(x), net(x))
+    assert parameter_bytes(net) == sum(t.numel() * t.element_size() for t in net.parameters())
+
+
+def test_encoder_disk_group_owns_direct_embedding_call(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    hooks = pytest.importorskip("diffusers.hooks")
+    from draw_studio.colab.h3_execution import install_group, remove_group
+    from torch import nn
+    root = nn.Module()
+    root.model = nn.Module()
+    root.model.language_model = nn.Module()
+    root.model.language_model.layers = nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8)])
+    embedding = nn.Embedding(16, 8)
+    root.model.language_model.embed_tokens = embedding
+    original_weight = embedding.weight.detach().clone()
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    apply = hooks.apply_group_offloading
+
+    def apply_without_cuda(module, **kw):
+        assert "language_model.embed_tokens.weight" not in dict(module.named_parameters())
+        return apply(module, **dict(kw, onload_device=device, use_stream=False))
+
+    monkeypatch.setattr(hooks, "apply_group_offloading", apply_without_cuda)
+    install_group(root, "text_encoder", "disk", tmp_path)
+    ids = torch.tensor([2, 7, 3], device=device)
+    try:
+        assert torch.equal(embedding(ids).cpu(), original_weight[ids.cpu()])
+    finally:
+        remove_group(root.model, discard=True)
+    assert "forward" not in vars(embedding)
+
+
+def test_portable_int8_bounds_storage_and_weight_error():
+    torch = pytest.importorskip("torch")
+    from torch import nn
+    from draw_studio.colab.h3_execution import quantize_linear_weights, parameter_bytes
+    torch.manual_seed(7)
+    block = nn.Module()
+    block.ff = nn.Sequential(nn.Linear(32, 64, bias=False), nn.SiLU(), nn.Linear(64, 32, bias=False))
+    m = nn.Module()
+    m.transformer_blocks = nn.ModuleList([block])
+    m.to(dtype=torch.bfloat16).requires_grad_(False)
+    x = torch.randn(3, 9, 32, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        base, size = block.ff(x), parameter_bytes(m)
+        assert quantize_linear_weights(m, "transformer_ref", torch) == 2
+        assert parameter_bytes(m) < size * .6
+        assert (base.float() - block.ff(x).float()).norm() / base.float().norm() < .03
+
+
+def test_stage_tracking_wraps_executed_graph_and_restores_on_error():
+    from contextlib import contextmanager
+    from copy import deepcopy
+    from draw_studio.colab.h3_telemetry import trace_pipeline
+    class Pipe:
+        def __init__(self):
+            self._blocks = SimpleNamespace(sub_blocks={"encode": lambda p, s: (p, s)})
+        @property
+        def blocks(self):
+            return deepcopy(self._blocks)
+    seen = []
+    @contextmanager
+    def stage(name):
+        seen.append(name)
+        yield
+    trace = SimpleNamespace(stage=stage, torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    pipe = Pipe()
+    original = pipe._blocks.sub_blocks["encode"]
+    with pytest.raises(ValueError):
+        with trace_pipeline(pipe, trace, None):
+            assert pipe._blocks.sub_blocks["encode"](pipe, 4) == (pipe, 4)
+            assert pipe.blocks.sub_blocks["encode"] == original
+            raise ValueError
+    assert seen == ["encode"]
+    assert pipe._blocks.sub_blocks["encode"] is original
+
+
+def test_feedback_separates_failures_and_cold_setup(tmp_path):
+    from draw_studio.colab.h3_telemetry import calibration, calibration_for, summarize
+    path = tmp_path / "j101.jsonl"
+    sig = "bf16/full/full/50/0"
+    for i, ev in enumerate([
+        dict(event="plan", signature=sig, bucket="a", cache="checkpoint", stage_gib={"encode": 50}),
+        dict(event="stage_end", stage="text_encoder", seconds=20, allocated=53, ok=True),
+        dict(event="finish", status="ok", gpu_peak=53),
+    ]):
+        append_event(path, {"v": 2, "attempt": "ok", "seq": i, **ev})
+    for i, ev in enumerate([
+        dict(event="plan", signature="bad", bucket="a", cache="checkpoint", stage_gib={"encode": 50}),
+        dict(event="oom", stage="text_encoder", signature="bad"),
+        dict(event="finish", status="error", gpu_peak=70),
+    ]):
+        append_event(path, {"v": 2, "attempt": "err", "seq": i, **ev})
+    history = calibration(tmp_path)
+    cold, failures = calibration_for(history, "a", {})
+    warm, _ = calibration_for(history, "a", {"precision": "bf16"})
+    assert cold[sig]["seconds"] == 20 and cold[sig]["excess"] == 3
+    assert not warm and failures == {"bad"}
+    assert [r["status"] for r in summarize(path)] == ["ok", "error"]
+
+
+def test_checkpoint_mmap_full_value_check_and_shared_shard(tmp_path):
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    from draw_studio.colab.h3_execution import bind_checkpoint_pages, parameter_bytes
+    model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 8)).eval()
+    initial = {k: v.clone() for k, v in model.state_dict().items()}
+    safetensors.save_file(initial, str(tmp_path / "part.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": dict.fromkeys(initial, "part.safetensors")}))
+    assert bind_checkpoint_pages(model, tmp_path)
+    assert parameter_bytes(model) == sum(t.numel() * t.element_size() for t in initial.values())
+    assert all(torch.equal(v, initial[k]) for k, v in model.state_dict().items())
+    with torch.no_grad():
+        model[0].weight.add_(1)
+        assert not bind_checkpoint_pages(model, tmp_path)
+        assert torch.equal(model[0].weight, initial["0.weight"] + 1)

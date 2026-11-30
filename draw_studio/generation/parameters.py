@@ -11,6 +11,7 @@ from .catalog import (
     COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
     DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, VIDEO_WORKFLOWS,
 )
+from ..colab.memory_planner import PRECISIONS
 from .video_reference import VIDEO_TASKS
 from .masked_edit import normalize_mask
 
@@ -375,6 +376,13 @@ def as_bool(value: Any, field: str) -> bool:
     return result
 
 
+def normalize_h3_precision(value: str | None) -> str:
+    precision = value or "bf16"
+    if precision not in PRECISIONS:
+        raise ValueError("未知的 H3 权重精度")
+    return precision
+
+
 def normalize_video_offload_mode(raw: Any, auto_offload: Any = True) -> str:
     m = str(raw or "").strip().lower()
     if m in {"auto", "component", "group", "none"}:
@@ -496,6 +504,7 @@ def normalize_job(body: dict) -> dict:
         job["num_frames"] = int(clamp(frames, LIMITS["frames_min"], LIMITS["frames_max"]))
         offload_mode = normalize_video_offload_mode(body.get("offload_mode"), body.get("auto_offload", True))
         job["offload_mode"] = offload_mode
+        job["h3_precision"] = normalize_h3_precision(body.get("h3_precision"))
         job["auto_offload"] = offload_mode != "none"
         job["has_last_image"] = bool(job.get("last_frame_round_id")) or (as_bool(body.get("has_last_image", False), "has_last_image") and job["workflow"] == "fl2va")
         if job["workflow"] == "fl2va":

@@ -33,7 +33,7 @@ TRASH_DAYS = int(os.environ.get("QP_TRASH_DAYS", "7"))
 META_KEEP = (
     "prompt", "prompt_template", "negative", "engine", "model", "comfy", "workflow", "gpu", "width", "height", "steps",
     "cfg", "seed", "num_frames", "loras", "has_image", "has_last_image", "chain",
-    "offload_mode", "duration_s", "boot_s", "infer_s", "job_id", "idea", "chain_from",
+    "offload_mode", "h3_precision", "h3_attempt", "h3_plan", "h3_peak_gib", "duration_s", "boot_s", "infer_s", "job_id", "idea", "chain_from",
     "workflow_run_id", "workflow_step_id", "source_rounds", "transition", "video_task", "video_reference_source",
     "media_duration_s", "media_operation", "source_range_s", "source_time_s", "muted", "edit_source_id",
 )

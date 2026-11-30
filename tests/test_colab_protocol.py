@@ -13,13 +13,14 @@ from PIL import Image
 from draw_studio.application import create_app
 from draw_studio.colab import client
 from draw_studio.generation.studio import SESSION_NAME
-from tests.http_fixture import png, serving
+from tests.http_fixture import mp4, png, serving
 
 
-@pytest.mark.parametrize("kernel_error", [False, True], ids=["save-and-release", "kernel-error-and-release"])
-def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error):
+@pytest.mark.parametrize(("kernel_error", "video"), [(False, False), (True, False), (False, True), (True, True)],
+                         ids=["save-and-release", "kernel-error-and-release", "h3-journal", "h3-interruption"])
+def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error, video):
     uploaded = {}
-    returned = png()
+    returned = mp4(tmp_path / "clip.mp4", audio=True).read_bytes() if video else png()
     contents = FastAPI()
 
     @contents.get("/api/kernels")
@@ -37,7 +38,7 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error):
     @contents.get("/api/contents/{path:path}")
     def download(path: str, request: Request):
         assert request.query_params["colab-runtime-proxy-token"] == "fixture"
-        if path != "content/generated.png":
+        if path != ("content/generated.mp4" if video else "content/generated.png"):
             raise HTTPException(404)
         return {"type": "file", "format": "base64", "content": base64.b64encode(returned).decode()}
 
@@ -47,6 +48,16 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error):
         assert "colab_worker.run_job('/content/job.json')" in code
         assert json.loads(uploaded["content/job.json"])["prompt"] == "A harbour at dawn"
         assert b"def run_job(" in uploaded["content/colab_worker.py"]
+        if video:
+            assert json.loads(uploaded["content/job.json"])["h3_precision"] == "int8_encoder"
+            assert b"class Layout:" in uploaded["content/h3_execution.py"]
+            payload = dict(v=2, attempt="test-h3", seq=1, event="plan", bucket="b", signature="chosen",
+                           cache="checkpoint", stage_gib={"encode": 8}, alternatives=[{"model": "x" * 750}])
+            record = "H3METRIC " + json.dumps(payload)
+            for fragment in [record[:350], record[350:] + "\n", record + "\n"]:
+                output_hook({"output_type": "stream", "text": fragment})
+            if not kernel_error:
+                output_hook({"output_type": "stream", "text": 'H3METRIC {"v":2,"attempt":"test-h3","seq":2,"event":"finish","status":"ok","gpu_peak":8.1}\n'})
         for fragment in [" 50%|#####     | 1/2 [00:01<00:01", ", 1.00it/s]\r", "kernel completed\n"]:
             output_hook({"output_type": "stream", "text": fragment})
         if kernel_error:
@@ -71,8 +82,10 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error):
         with patch.object(rt.colab, "_client", return_value=cloud), patch.object(rt.colab, "has_credentials", return_value=True), \
              patch.object(rt.colab, "_assign_with_retries", return_value=assignment), patch.object(client, "ColabRuntime", autospec=True) as runtime:
             runtime.return_value.execute_code.side_effect = execute
-            response = http.post(origin + "/api/generate", json={"prompt": "A harbour at dawn", "gpu": "T4",
-                                 "auto_fallback": False, "idle_minutes": 0}, timeout=5)
+            payload = {"prompt": "A harbour at dawn", "gpu": "T4", "auto_fallback": False, "idle_minutes": 0}
+            if video:
+                payload.update(mode="video", workflow="t2va", h3_precision="int8_encoder")
+            response = http.post(origin + "/api/generate", json=payload, timeout=5)
             assert response.status_code == 202, response.text
             job = rt.studio.wait_for_job(response.json()["jobs"][0]["id"], timeout=15)
             assert job["status"] == ("error" if kernel_error else "done"), job
@@ -83,9 +96,17 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error):
                 record = rt.store.latest()
                 assert record["id"] == job["round_id"]
                 media = rt.store.media_path(record["id"])[1]
-                with Image.open(media) as image:
-                    assert image.size == (900, 600)
+                if not video:
+                    with Image.open(media) as image:
+                        assert image.size == (900, 600)
                 assert media.read_bytes() == returned
+            if video:
+                summary = http.get(origin + "/api/queue/" + job["id"] + "/memory", timeout=5).json()
+                attempt, = summary["attempts"]
+                assert attempt["status"] == ("error" if kernel_error else "ok")
+                assert len(attempt["plan"]["alternatives"][0]["model"]) == 750
+                journal = tmp_path / "out" / "telemetry" / "h3" / (job["id"] + ".jsonl")
+                assert sum(json.loads(line)["event"] == "plan" for line in journal.read_text().splitlines()) == 1
             rt.colab.release_all(SESSION_NAME)
             cloud.unassign.assert_called_once_with("fixture-endpoint")
             assert rt.colab._store.get(SESSION_NAME) is None

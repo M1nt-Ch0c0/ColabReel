@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib
 import inspect
 import json
 import os
@@ -30,6 +31,7 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +157,15 @@ def _clear_last_exception() -> None:
 
 def _clear_cache() -> None:
     _clear_last_exception()
+    layout = _CACHE.pop("h3_layout", None)
+    discard_v2 = layout is not None
+    if layout is not None:
+        try:
+            layout.close(discard=True)
+        except (RuntimeError, AttributeError) as exc:
+            print(f"H3 执行环境释放异常（{type(exc).__name__}），清除整条管线", flush=True)
+        del layout
+    _CACHE.pop("h3_cpu_credit", None)
     try:
         import torch
     except ImportError:
@@ -198,10 +209,11 @@ def _clear_cache() -> None:
                         remove_hook_from_module(mod, recurse=True)
                     except Exception:
                         pass
-                try:
-                    mod.to("cpu")
-                except Exception:
-                    pass
+                if not discard_v2:
+                    try:
+                        mod.to("cpu")
+                    except Exception:
+                        pass
             comps = getattr(pipe, "components", None)
             if isinstance(comps, dict):
                 try:
@@ -1250,9 +1262,6 @@ def _missing_minimax_components(pipe: Any, workflow: str) -> list[str]:
 
 
 def _load_minimax_h3(workflow: str, offload_mode: str, hf_token: str | None) -> tuple[Any, dict[str, Any]]:
-    import torch
-    from diffusers import ComponentsManager, ModularPipeline
-
     if hf_token:
         os.environ["HF_TOKEN"] = hf_token
 
@@ -1275,24 +1284,57 @@ def _load_minimax_h3(workflow: str, offload_mode: str, hf_token: str | None) -> 
     _clear_cache()
     t0 = time.time()
     print(f"加载 MiniMaxAI/MiniMax-H3（workflow={workflow}，offload={req_mode}）…", flush=True)
+    pipe, manager = _read_h3_components(workflow, hf_token)
+    plan = _apply_universal_offload(pipe, requested_mode=req_mode, components_manager=manager)
+    _CACHE["key"] = cache_id
+    _CACHE["pipe"] = pipe
+    _CACHE["manager"] = manager if plan["mode"] == "component" else None
+    _CACHE["plan"] = plan
+    print(f"MiniMax-H3 加载完成，耗时 {time.time() - t0:.1f}s", flush=True)
+    return pipe, plan
+
+
+def _h3_module(name: str):
+    return importlib.import_module("." + name, __package__) if __package__ else importlib.import_module(name)
+
+
+def _read_h3_components(workflow, hf_token, precision="bf16", early_disk=(), spool=None, trim=False, quant_backend="torchao",
+                        trace=None):
+    import torch
+    from diffusers import ComponentsManager, ModularPipeline
 
     # Register components with ComponentsManager during CPU load (offload activated only if planner picks 'component')
     manager = ComponentsManager()
+    repo = "MiniMaxAI/MiniMax-H3"
+    common = dict(token=hf_token or None, components_manager=manager)
     try:
-        pipe = ModularPipeline.from_pretrained(
-            "MiniMaxAI/MiniMax-H3",
-            workflow=workflow,
-            token=hf_token or None,
-            components_manager=manager,
-        )
-        pipe.load_components(dtype=torch.bfloat16)
-    except TypeError:
-        pipe = ModularPipeline.from_pretrained(
-            "MiniMaxAI/MiniMax-H3",
-            token=hf_token or None,
-            components_manager=manager,
-        )
-        pipe.load_components(workflow=workflow, dtype=torch.bfloat16)
+        pipe = ModularPipeline.from_pretrained(repo, workflow=workflow, **common)
+        load_args = {}
+    except TypeError as exc:
+        if "workflow" not in str(exc):
+            raise
+        pipe = ModularPipeline.from_pretrained(repo, **common)
+        load_args = {"workflow": workflow}
+    if precision != "bf16":
+        with trace.cost("load_and_quantize") if trace else nullcontext():
+            _h3_module("h3_execution").quantized_components(pipe, workflow, precision, repo, torch.bfloat16,
+                                                           hf_token or None, quant_backend)
+    for name in early_disk:
+        pipe.load_components(names=[name], dtype=torch.bfloat16)
+        module = getattr(pipe, name, None)
+        if module is None:
+            raise RuntimeError(f"H3 未能加载需落盘的组件 {name}")
+        if name == "text_encoder" and trim:
+            _h3_module("h3_execution").trim_conditioner(pipe)
+        with trace.cost("prepare_backing_" + name) if trace else nullcontext():
+            _h3_module("h3_execution").install_group(module, name, "disk", spool)
+    if trim and "text_encoder" not in early_disk:
+        if getattr(pipe, "text_encoder", None) is None:
+            pipe.load_components(names=["text_encoder"], dtype=torch.bfloat16)
+        if getattr(pipe, "text_encoder", None) is not None:
+            _h3_module("h3_execution").trim_conditioner(pipe)
+    with trace.cost("remaining_checkpoint") if trace else nullcontext():
+        pipe.load_components(dtype=torch.bfloat16, **load_args)
 
     missing = _missing_minimax_components(pipe, workflow)
     if missing:
@@ -1323,13 +1365,9 @@ def _load_minimax_h3(workflow: str, offload_mode: str, hf_token: str | None) -> 
             "通常是 Hugging Face 对 Colab 共享 IP 限流 (429) 导致，请稍等 1 分钟后重试"
         )
 
-    plan = _apply_universal_offload(pipe, requested_mode=req_mode, components_manager=manager)
-    _CACHE["key"] = cache_id
-    _CACHE["pipe"] = pipe
-    _CACHE["manager"] = manager if plan["mode"] == "component" else None
-    _CACHE["plan"] = plan
-    print(f"MiniMax-H3 加载完成，耗时 {time.time() - t0:.1f}s", flush=True)
-    return pipe, plan
+    if trim and "text_encoder" not in early_disk:
+        _h3_module("h3_execution").trim_conditioner(pipe)
+    return pipe, manager
 
 
 def _save_video_with_audio(
@@ -1460,7 +1498,7 @@ def _h3_reference_inputs(
     return {"image": images[0]}
 
 
-def _run_video_job(job: dict, hf_token: str | None) -> None:
+def _run_video_job(job: dict, hf_token: str | None, *, attempt=None, baseline_trace=None) -> None:
     import torch
     from PIL import Image
 
@@ -1486,25 +1524,30 @@ def _run_video_job(job: dict, hf_token: str | None) -> None:
 
     auto_offload = bool(job.get("auto_offload", True))
     req_offload_mode = str(job.get("offload_mode") or ("auto" if auto_offload else "none")).strip().lower()
-    pipe, plan = _load_minimax_h3(workflow, req_offload_mode, hf_token)
-    eff_offload_mode = plan.get("mode", "component")
-
     loras = _normalize_loras(job.get("loras"))
-    lora_sig_before = _CACHE.get("loras") or []
-    lora_will_change = loras != lora_sig_before
-    denoiser_name = "transformer_ref" if workflow == "ref2va" and getattr(pipe, "transformer_ref", None) is not None else "transformer"
-    denoiser = getattr(pipe, denoiser_name, None)
-    if eff_offload_mode == "group" and lora_will_change and denoiser is not None:
-        try:
-            from diffusers.hooks import remove_group_offloading
+    denoiser_name = "transformer_ref" if workflow == "ref2va" else "transformer"
+    if attempt is not None:
+        pipe, plan = attempt.prepare(ref_paths, video_path, last_path, hf_token, loras)
+        denoiser = getattr(pipe, denoiser_name)
+    else:
+        with baseline_trace.stage("load") if baseline_trace else nullcontext():
+            pipe, plan = _load_minimax_h3(workflow, req_offload_mode, hf_token)
+            eff_offload_mode = plan.get("mode", "component")
 
-            remove_group_offloading(denoiser, recursive=True)
-        except Exception:
-            pass
-    _apply_loras(pipe, loras, hf_token)
-    if eff_offload_mode == "group" and lora_will_change and denoiser is not None:
-        tr_place = (plan.get("placements") or {}).get(denoiser_name, "group_cpu")
-        _apply_module_group_offload(denoiser_name, denoiser, tr_place)
+            lora_sig_before = _CACHE.get("loras") or []
+            lora_will_change = loras != lora_sig_before
+            denoiser = getattr(pipe, denoiser_name, None)
+            if eff_offload_mode == "group" and lora_will_change and denoiser is not None:
+                try:
+                    from diffusers.hooks import remove_group_offloading
+
+                    remove_group_offloading(denoiser, recursive=True)
+                except Exception:
+                    pass
+            _apply_loras(pipe, loras, hf_token)
+            if eff_offload_mode == "group" and lora_will_change and denoiser is not None:
+                tr_place = (plan.get("placements") or {}).get(denoiser_name, "group_cpu")
+                _apply_module_group_offload(denoiser_name, denoiser, tr_place)
 
     width = int(job.get("width") or 768)
     height = int(job.get("height") or 1280)
@@ -1545,22 +1588,25 @@ def _run_video_job(job: dict, hf_token: str | None) -> None:
     if negative and (not input_names or "negative_prompt" in input_names):
         kwargs["negative_prompt"] = negative
 
-    if workflow == "ref2va":
-        ref_imgs = [Image.open(p).convert("RGB") for p in ref_paths]
-        continuation_frames = num_frames if job.get("video_task") == "continue" else 0
-        kwargs.update(_h3_reference_inputs(
-            ref_imgs, video_path, input_names, continuation_frames, getattr(pipe, "audio_sampling_rate", 32000)
-        ))
-        print(f"已加载 {len(ref_imgs)} 张参考图、{int(video_path is not None)} 段参考视频", flush=True)
-    elif workflow == "fl2va":
-        if has_first:
-            kwargs["image"] = Image.open(ref_paths[0]).convert("RGB")
-        if has_last:
-            last_img = Image.open(last_path).convert("RGB")
-            print(f"加载尾帧图：{last_img.size}", flush=True)
-            if input_names and "last_image" not in input_names:
-                raise RuntimeError("当前 MiniMax-H3 管线缺少尾帧输入")
-            kwargs["last_image"] = last_img
+    trace = attempt.trace if attempt else baseline_trace
+    media_context = trace.stage("media") if trace else nullcontext()
+    with media_context:
+        if workflow == "ref2va":
+            ref_imgs = [Image.open(p).convert("RGB") for p in ref_paths]
+            continuation_frames = num_frames if job.get("video_task") == "continue" else 0
+            kwargs.update(_h3_reference_inputs(
+                ref_imgs, video_path, input_names, continuation_frames, getattr(pipe, "audio_sampling_rate", 32000)
+            ))
+            print(f"已加载 {len(ref_imgs)} 张参考图、{int(video_path is not None)} 段参考视频", flush=True)
+        elif workflow == "fl2va":
+            if has_first:
+                kwargs["image"] = Image.open(ref_paths[0]).convert("RGB")
+            if has_last:
+                last_img = Image.open(last_path).convert("RGB")
+                print(f"加载尾帧图：{last_img.size}", flush=True)
+                if input_names and "last_image" not in input_names:
+                    raise RuntimeError("当前 MiniMax-H3 管线缺少尾帧输入")
+                kwargs["last_image"] = last_img
 
     gc.collect()
     if torch.cuda.is_available():
@@ -1571,18 +1617,36 @@ def _run_video_job(job: dict, hf_token: str | None) -> None:
         flush=True,
     )
 
-    try:
+    def invoke():
         try:
-            results = pipe(**kwargs, output=["videos", "audio", "sampling_rate"])
-        except TypeError:
-            # Fallback if output=[...] kwarg isn't supported
-            results = pipe(**kwargs)
-    except (torch.OutOfMemoryError, KeyboardInterrupt):
-        _clear_cache()
-        raise
-    except Exception:
-        _release_transient_vram(pipe, plan)
-        raise
+            return pipe(**kwargs, output=["videos", "audio", "sampling_rate"])
+        except TypeError as exc:
+            if "unexpected keyword" not in str(exc) or "output" not in str(exc):
+                raise
+            return pipe(**kwargs)
+
+    if attempt is not None:
+        with _h3_module("h3_execution").activation_policy(pipe, denoiser, plan, attempt.trace):
+            with _h3_module("h3_telemetry").trace_pipeline(pipe, attempt.trace, denoiser):
+                results = invoke()
+        layout = _CACHE["h3_layout"]
+        layout.release()
+        attempt.trace.emit("component_copy", h2d_bytes=layout.h2d, d2h_bytes=layout.d2h,
+                           native_group_bytes="unmeasured" if layout.grouped else None)
+        layout.h2d = layout.d2h = 0
+        if layout.swap is not None:
+            attempt.trace.emit("copy", role="denoiser", h2d_bytes=layout.swap.last_transfer, **(layout.swap.timing or {}))
+            layout.swap.last_transfer = 0
+    else:
+        try:
+            with _h3_module("h3_telemetry").trace_pipeline(pipe, trace, denoiser) if trace else nullcontext():
+                results = invoke()
+        except (torch.OutOfMemoryError, KeyboardInterrupt):
+            _clear_cache()
+            raise
+        except Exception:
+            _release_transient_vram(pipe, plan)
+            raise
 
     # Extract frames + audio across ModularPipeline return variants
     frames = None
@@ -1616,13 +1680,16 @@ def _run_video_job(job: dict, hf_token: str | None) -> None:
         raise RuntimeError(f"MiniMax-H3 未返回视频帧（返回类型：{type(results).__name__}）")
 
     out_path = Path("/content/generated.mp4")
-    _save_video_with_audio(frames, audio, int(sample_rate), out_path, fps=24)
+    with trace.stage("export") if trace else nullcontext():
+        _save_video_with_audio(frames, audio, int(sample_rate), out_path, fps=24)
     try:
         _save_thumb(frames[0])
     except Exception as exc:
         print(f"视频缩略图跳过：{exc}", flush=True)
     size_kb = out_path.stat().st_size // 1024
     peak = round(torch.cuda.max_memory_allocated() / 1024**3, 2)
+    if trace:
+        peak = round(max(peak, trace.inference_peak), 2)
     print(f"saved_video {size_kb}KB peak_mem_gb={peak}", flush=True)
     results = None
     frames = None
@@ -2443,7 +2510,17 @@ def run_job(job_path: str = "/content/job.json") -> None:
     print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM)", flush=True)
 
     if mode == "video":
-        _run_video_job(job, hf_token)
+        version = job.get("h3_planner", "v2")
+        if version == "v1":
+            _run_video_job(job, hf_token)
+        elif version == "shadow":
+            _h3_module("h3_runner").shadow(sys.modules[__name__], job, hf_token)
+        else:
+            try:
+                _h3_module("h3_runner").run(sys.modules[__name__], job, hf_token)
+            except (Exception, KeyboardInterrupt):
+                _clear_cache()
+                raise
     else:
         _run_image_job(job, hf_token)
 
