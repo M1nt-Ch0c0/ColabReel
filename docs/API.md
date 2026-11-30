@@ -164,7 +164,7 @@ H="Authorization: Bearer $QP_TOKEN"
 ```json
 {"text": "雨夜霓虹街头，回头微笑", "mode": "image", "editing": false}
 ```
-- 浏览器传 `composer_scope` 和可选的 `conversation_key`，改写进入该工作区选中的助手会话。请求和最终回复可从会话历史读取，执行中的记录为 `working`。
+- 浏览器传 `composer_scope` 和可选的 `conversation_key`，改写进入该工作区选中的助手会话。通过 `GET /api/workflows/agent/conversations/{key}/timeline` 可读取请求及最终回复，进行中的记录为 `working`。
 - `mode`：`image` 或 `video`
 - `editing`：`true` 表示这是改已有图片的指令
 - 尾帧单独改写时传 `workflow=fl2va, has_image=false, has_last_image=true`，首帧槽中已有的图片仍可供其他任务使用。
@@ -396,7 +396,8 @@ H="Authorization: Bearer $QP_TOKEN"
 |---|---|---|
 | POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
-| GET | `/agent/conversations/{key}` | 读取对话、提案状态及关联操作。 |
+| GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
+| GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 |
 | DELETE | `/agent/conversations/{key}` | 清空/删除对话（回复进行中返回 409 `session_busy`）；删除活动会话时返回新建的 `next_active`。 |
 | GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
 | POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |

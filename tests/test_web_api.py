@@ -144,8 +144,9 @@ class WebTests(unittest.TestCase):
             self.req("POST", sessions, json={"scope": scope, "workspace": workspace})
             return self.req("POST", sessions, json={"scope": scope, "workspace": workspace}).json()["key"]
 
-        def history(key):
-            return self.req("GET", f"{agent}/conversations/{key}").json()["exchanges"]
+        def history(key, *, timeline=True):
+            path = f"{agent}/conversations/{key}"
+            return self.req("GET", path + ("/timeline" if timeline else "")).json()["exchanges"]
 
         key = choose(scope, "image")
         body = {"composer_scope": scope, "conversation_key": key, "text": "HOLD_ACTIVE_TURN"}
@@ -155,6 +156,7 @@ class WebTests(unittest.TestCase):
                 self.assertTrue(host.held.wait(3))
                 row, = history(key)
                 self.assertEqual(row["state"], "working")
+                self.assertEqual(history(key, timeline=False), [])
                 self.assertIn("HOLD_ACTIVE_TURN", row["user"])
                 self.assertEqual(history(scope), [])
                 self.assertIn(row["instructions"], host.requests[-1][-1]["content"])
@@ -162,6 +164,11 @@ class WebTests(unittest.TestCase):
                 host.release.set()
             self.assertEqual(waiting.result().json()["prompt"], "late")
             self.assertEqual(history(key)[0]["answer"], "late")
+            self.assertEqual(history(key, timeline=False)[0]["state"], "done")
+
+            self.req("POST", "/api/prompt", json={**body, "text": "MODEL_FAIL"}, expected=502)
+            self.assertEqual([row["state"] for row in history(key)], ["done", "error"])
+            self.assertEqual([row["state"] for row in history(key, timeline=False)], ["done"])
 
             run = self.s.workflows.create_run({"topic": "空舞台", "workflow": {"steps": [
                 {"id": "stage", "type": "llm_script", "config": {"scene_count": 1}},

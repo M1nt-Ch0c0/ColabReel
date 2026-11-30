@@ -200,7 +200,7 @@ export type MaskEditorHint = { source_id: string; mask_id?: string | null }
 export interface AgentTool {
   name: string; op?: unknown; ok: boolean | null; call_id?: string; code?: AgentErrorCode
 }
-export type SavedAgentExchange = Omit<Wire['AgentExchange'], 'tools'> & { tools: AgentTool[] }
+export type SavedAgentExchange = Omit<Wire['TimelineExchange'], 'tools'> & { tools: AgentTool[] }
 export type AgentEvent =
   | { type: 'started'; model: string }
   | { type: 'session'; state?: 'new' | 'reused' | 'resumed'; process_id?: number; key?: string; title?: string }

@@ -970,12 +970,18 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
   }
   if (section === 'conversations') {
     if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
-    if (method === 'GET' && !action) return ok({ exchanges: (conversations.get(id) ?? []).map(exchange => ({ ...exchange,
-      proposals: exchange.proposals?.flatMap(item => {
-        const proposal = proposals.get(item.proposal_id)
-        return proposal ? [proposalView(proposal)] : []
-      }),
-    })) })
+    if (method === 'GET' && (!action || action === 'timeline')) {
+      const rows = conversations.get(id) ?? []
+      const exchanges = (action === 'timeline' ? rows : rows.filter(row => row.state === 'done')).map(row => ({
+        id: row.id, user: row.user, answer: row.answer, tools: row.tools, state: row.state, operation_id: row.operation_id,
+        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images } : {}),
+        proposals: row.proposals?.flatMap(item => {
+          const proposal = proposals.get(item.proposal_id)
+          return proposal ? [proposalView(proposal)] : []
+        }),
+      }))
+      return ok({ exchanges })
+    }
     if (method === 'DELETE' && !action) {
       const deletedRow = mockSessions.get(id)
       mockSessions.delete(id)

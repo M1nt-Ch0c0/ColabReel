@@ -1702,7 +1702,7 @@ function legacyComposerScope(){
   return S.composerScope;
 }
 async function loadPromptChat(key){
-  const {exchanges} = await api('api/workflows/agent/conversations/' + encodeURIComponent(key));
+  const {exchanges} = await api('api/workflows/agent/conversations/' + encodeURIComponent(key) + '/timeline');
   const log = $('#promptChatLog');
   log.replaceChildren(...exchanges.map(row => {
     const message = document.createElement('p');

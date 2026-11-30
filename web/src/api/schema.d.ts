@@ -44,19 +44,15 @@ export interface components {
             tools: {
                 [key: string]: unknown;
             }[];
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "working" | "done" | "error" | "stopped";
-            /** Instructions */
-            instructions?: string | null;
-            /** Images */
-            images?: string[];
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
             operation_id?: string | null;
+            /**
+             * State
+             * @constant
+             */
+            state: "done";
         };
         /** AgentInventory */
         AgentInventory: {
@@ -340,6 +336,11 @@ export interface components {
             /** Prompt */
             prompt: string;
             proposal: components["schemas"]["Proposal"];
+        };
+        /** ConversationTimeline */
+        ConversationTimeline: {
+            /** Exchanges */
+            exchanges: components["schemas"]["TimelineExchange"][];
         };
         /** CreativeComfy */
         CreativeComfy: {
@@ -1283,6 +1284,32 @@ export interface components {
         TestInput: {
             /** Profile */
             profile?: string | null;
+        };
+        /** TimelineExchange */
+        TimelineExchange: {
+            /** Id */
+            id: string;
+            /** User */
+            user: string;
+            /** Answer */
+            answer: string;
+            /** Tools */
+            tools: {
+                [key: string]: unknown;
+            }[];
+            /** Proposals */
+            proposals?: components["schemas"]["Proposal"][];
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "working" | "done" | "error" | "stopped";
+            /** Instructions */
+            instructions?: string | null;
+            /** Images */
+            images?: string[];
         };
         /** ToolStats */
         ToolStats: {

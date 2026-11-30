@@ -213,7 +213,7 @@ export const api = {
 
   wf: {
     agentTurn,
-    conversation: (key: string) => get<{ exchanges: SavedAgentExchange[] }>(`api/workflows/agent/conversations/${enc(key)}`),
+    conversation: (key: string) => get<{ exchanges: SavedAgentExchange[] }>(`api/workflows/agent/conversations/${enc(key)}/timeline`),
     deleteConversation: (key: string) => del<{ deleted: boolean; next_active: AgentSession | null }>(`api/workflows/agent/conversations/${enc(key)}`),
     stopTurn: (key: string, turn_id: string) => post<{ stopped: boolean }>(`api/workflows/agent/conversations/${enc(key)}/stop`, { turn_id }),
     sessions: (q?: { scope?: string; limit?: number }) => {
