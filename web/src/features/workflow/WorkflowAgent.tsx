@@ -74,12 +74,15 @@ const version = ({ workflow, topic }: EditorSnapshot) =>
   JSON.stringify([topic, workflow.name, workflow.description, workflow.default_topic, workflow.variables ?? {}, workflow.steps])
 
 function savedProposals(saved: Proposal[] | undefined, local: Proposal[] | undefined) {
-  if (!local) return saved
-  return local.map(proposal => {
-    const match = saved?.find(item => item.proposal_id === proposal.proposal_id)
-    if (!match || proposal.status === 'undone' || (match.status === 'pending' && proposal.status !== 'pending')) return proposal
-    return match
-  })
+  if (!saved || !local) return local ?? saved
+  const merged = new Map(local.map(proposal => [proposal.proposal_id, proposal]))
+  for (const proposal of saved) {
+    const current = merged.get(proposal.proposal_id)
+    if (current?.status === 'undone') continue
+    if (current && current.status !== 'pending' && proposal.status === 'pending') continue
+    merged.set(proposal.proposal_id, proposal)
+  }
+  return [...merged.values()]
 }
 
 function turnHistory(rows: readonly Exchange[]) {
