@@ -55,6 +55,38 @@ def test_generic_selection_accepts_another_models_plans():
     assert best.placement.signature == "local-disk"
 
 
+def test_residuals_follow_the_stage_that_raised_the_peak():
+    from draw_studio.colab.h3_telemetry import positive_residuals
+    estimated = {"encode": 52., "denoise": 86., "vae": 12.}
+    measured = {"text_encoder": 50., "denoise.denoise": 85.,
+                "decode.video": 22., "decode.audio": 16.}
+    residuals = positive_residuals(measured, estimated)
+    assert residuals == {"encode": 0., "denoise": 0., "vae": 10.}
+    plan = Candidate(SimpleNamespace(signature="test"), 86., 24., 0., 50., 0., 0., estimated, {})
+    history = {"test": {"excess": 10., "excess_by_stage": residuals}}
+    selected, _ = fastest_feasible([plan], Resources(95., 32., 0.), reserve=6., observations=history)
+    assert selected is plan
+    measured["denoise.denoise"] = 90.
+    history["test"]["excess_by_stage"] = positive_residuals(measured, estimated)
+    selected, _ = fastest_feasible([plan], Resources(95., 32., 0.), reserve=6., observations=history)
+    assert selected is None
+
+
+def test_completed_component_is_released_before_next_stage_preprocessing():
+    from contextlib import nullcontext
+    from draw_studio.colab.h3_telemetry import trace_pipeline
+    calls = []
+    names = ["text_encoder", "denoise.denoise", "decode.video", "decode.audio"]
+    blocks = {n: (lambda p, s, n=n: calls.append(n)) for n in names}
+    pipe = SimpleNamespace(_blocks=SimpleNamespace(sub_blocks=blocks))
+    trace = SimpleNamespace(stage=lambda n: nullcontext(), torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    layout = SimpleNamespace(release=lambda: calls.append("release"))
+    with trace_pipeline(pipe, trace, None, layout):
+        for block in blocks.values():
+            block(pipe, None)
+    assert calls == [s for n in names for s in (n, "release")]
+
+
 def test_first_forward_never_sets_steady_cost_for_one_evaluation():
     from draw_studio.colab.h3_telemetry import step_statistics, step_calibration
     assert step_statistics([204349]) == {"first": 204.349}

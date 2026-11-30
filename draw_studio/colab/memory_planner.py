@@ -104,8 +104,12 @@ def fastest_feasible(candidates, resources, *, reserve, previous=None, excluded=
     feasible = []
     for candidate in candidates:
         signature = candidate.placement.signature
-        error = observations.get(signature, {}).get("excess", 0.)
-        if (signature not in excluded and candidate.gpu + error + reserve <= resources.gpu
+        history = observations.get(signature, {})
+        by_stage = history.get("excess_by_stage", {})
+        corrected = max([candidate.gpu, *(v + by_stage.get(k, 0.) for k, v in candidate.stage_gib.items())])
+        if not by_stage:
+            corrected += history.get("excess", 0.)
+        if (signature not in excluded and corrected + reserve <= resources.gpu
                 and candidate.ram <= resources.ram and candidate.disk * 1.06 <= resources.disk):
             feasible.append(candidate)
     if not feasible:
@@ -288,7 +292,9 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                   resources=asdict(hw), mode=mode, estimate="calibrated" if best.placement.signature in feedback else "prior",
                   measured_step_terms=sorted(step_samples.get(best.placement.signature, {})))
     obs = feedback.get(best.placement.signature, {})
-    result["stage_upper_gib"] = {k: round(peak + reserve + obs.get("excess", 0.), 3) for k, peak in best.stage_gib.items()}
+    by_stage = obs.get("excess_by_stage", {})
+    result["stage_upper_gib"] = {k: round(peak + reserve + (by_stage.get(k, 0.) if by_stage else obs.get("excess", 0.)), 3)
+                                 for k, peak in best.stage_gib.items()}
     result["observed_time_range_s"] = obs.get("range_s")
     result["alternatives"] = [dict(signature=c.placement.signature, seconds=round(c.seconds, 1),
                                   gpu_gib=round(c.gpu, 2), ram_gib=round(c.ram, 2))

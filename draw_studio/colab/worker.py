@@ -1627,7 +1627,7 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt=None, baseline_tr
 
     if attempt is not None:
         with _h3_module("h3_execution").activation_policy(pipe, denoiser, plan, attempt.trace):
-            with _h3_module("h3_telemetry").trace_pipeline(pipe, attempt.trace, denoiser):
+            with _h3_module("h3_telemetry").trace_pipeline(pipe, attempt.trace, denoiser, _CACHE["h3_layout"]):
                 results = invoke()
         layout = _CACHE["h3_layout"]
         layout.release()

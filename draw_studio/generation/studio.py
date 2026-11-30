@@ -24,7 +24,7 @@ from urllib.parse import quote
 
 from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
-from ..colab.h3_telemetry import append_event, calibration, summarize
+from ..colab.h3_telemetry import append_event, calibration, stage_role, summarize
 from ..errors import StateConflict
 from ..gallery import Store
 from ..llm import Providers, chat
@@ -1956,7 +1956,7 @@ class Studio:
                     if event["event"] == "plan":
                         job["h3_plan"] = event["signature"]
                         job["h3_evaluations"] = event.get("workload", {}).get("evaluations", 0)
-                    if event["event"] == "heartbeat" and event.get("stage") == "denoise" and job.get("h3_evaluations"):
+                    if event["event"] == "heartbeat" and stage_role(event.get("stage")) == "denoise" and job.get("h3_evaluations"):
                         total = job["h3_evaluations"]
                         done = min(total, event.get("forwards_finished", 0))
                         job["progress"] = dict(label="H3 去噪", pct=round(100 * done / total),

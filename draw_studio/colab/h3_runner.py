@@ -425,11 +425,10 @@ def run(worker, job, token):
                 swap = worker._CACHE["h3_layout"].swap
                 overlap = (swap.timing or {}).get("overlap", 0.) if swap else 0.
                 estimates = attempt.plan["stage_gib"]
-                excess = max([0., *(trace.done[k]["allocated"] - estimates[role] for k, role in (
-                    ("text_encoder", "encode"), ("denoise", "denoise"), ("decode", "vae"), ("vae_encoder", "vae"))
-                    if k in trace.done)])
+                bias = h3_telemetry.positive_residuals({k: v["allocated"] for k, v in trace.done.items()}, estimates)
                 history.append(dict(attempt=trace.attempt, bucket=attempt.bucket, signature=attempt.plan["signature"],
-                                    cache=attempt.cache_state, seconds=seconds, excess=excess, overlap=overlap,
+                                    cache=attempt.cache_state, seconds=seconds, excess=max(bias.values(), default=0.),
+                                    excess_by_stage=bias, overlap=overlap,
                                     step_bucket=attempt.step_bucket, step_times=trace.step_times,
                                     stage_seconds={k: v["seconds"] for k, v in trace.done.items()}))
                 del history[:-48]
@@ -445,7 +444,7 @@ def run(worker, job, token):
             stage_limits["ram"] = max(0., attempt.plan["ram"] - 2.)
         if is_oom:
             worker._CACHE["h3_failed"][attempt.bucket].add(attempt.plan["signature"])
-            role = {"text_encoder": "encode", "denoise": "denoise", "vae_encoder": "vae", "decode": "vae"}.get(trace.last_failure)
+            role = h3_telemetry.stage_role(trace.last_failure)
             if role:
                 stage_limits[role] = attempt.plan["stage_gib"][role] - max(1., .025 * attempt.plan["resources"]["gpu"])
         worker._clear_cache()

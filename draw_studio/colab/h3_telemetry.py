@@ -20,6 +20,21 @@ class HostPressure(RuntimeError):
     """Raised on the inference thread at a boundary where retry can restore state."""
 
 
+def stage_role(name):
+    # Workflow pruning flattens nested blocks, e.g. denoise.denoise and decode.video.
+    root = (name or "").split(".", 1)[0]
+    return {"text_encoder": "encode", "denoise": "denoise", "vae_encoder": "vae", "decode": "vae"}.get(root)
+
+
+def positive_residuals(stages, estimated):
+    result = {}
+    for name, peak in stages.items():
+        role = stage_role(name)
+        if role in estimated:
+            result[role] = max(result.get(role, 0.), peak - estimated[role])
+    return result
+
+
 def linux_kib(path, names):
     result = {}
     try:
@@ -236,8 +251,8 @@ class Trace:
 
 
 class _TimedBlock:
-    def __init__(self, block, name, trace):
-        self.block, self.name, self.trace = block, name, trace
+    def __init__(self, block, name, trace, on_exit=None):
+        self.block, self.name, self.trace, self.on_exit = block, name, trace, on_exit
 
     def __getattr__(self, key):
         return getattr(self.block, key)
@@ -248,17 +263,23 @@ class _TimedBlock:
 
     def __call__(self, pipe, state):
         with self.trace.stage(self.name):
-            return self.block(pipe, state)
+            output = self.block(pipe, state)
+            if self.on_exit is not None:
+                self.on_exit()
+            return output
 
 
 @contextmanager
-def trace_pipeline(pipe, trace, denoiser):
+def trace_pipeline(pipe, trace, denoiser, layout=None):
     """Keep block instance types intact after inference; record device timings without per-step sync."""
     # ModularPipeline.blocks returns a deepcopy; __call__ executes the owned _blocks graph.
     stages = pipe._blocks.sub_blocks
     old = dict(stages)
-    for key, block in old.items():
-        stages[key] = _TimedBlock(block, key, trace)
+    names = list(old)
+    for i, key in enumerate(names):
+        next_stage = names[i + 1] if i + 1 < len(names) else None
+        boundary = stage_role(key) != stage_role(next_stage) or (key == "decode.video" and next_stage == "decode.audio")
+        stages[key] = _TimedBlock(old[key], key, trace, layout.release if layout is not None and boundary else None)
     pairs = []
     handles = []
     torch = trace.torch
@@ -362,13 +383,9 @@ def calibration(directory, limit=48):
             if row.get("oom"):
                 summaries.append(dict(base, oom=True))
             elif row.get("status") == "ok":
-                residual = []
-                for name, (_, peak) in row["stages"].items():
-                    role = {"text_encoder": "encode", "denoise": "denoise", "decode": "vae", "vae_encoder": "vae"}.get(name)
-                    if role and role in row["predicted"]:
-                        residual.append(peak - row["predicted"][role])
+                residual = positive_residuals({k: v[1] for k, v in row["stages"].items()}, row["predicted"])
                 summaries.append(dict(base, seconds=round(sum(s for k, (s, _) in row["stages"].items() if k != "probe"), 3),
-                                      excess=max([0., *residual]), overlap=row.get("overlap", 0.),
+                                      excess=max(residual.values(), default=0.), excess_by_stage=residual, overlap=row.get("overlap", 0.),
                                       step_times=row.get("step_times", {}),
                                       stage_seconds={k: val[0] for k, val in row["stages"].items()}))
     return summaries[:limit]
@@ -395,10 +412,11 @@ def step_calibration(records, bucket, old):
         sig = row["signature"]
         terms = grouped.setdefault(sig, {})
         stages = row.get("stage_seconds", {})
-        if "text_encoder" in stages:
-            terms.setdefault("encode", []).append(stages["text_encoder"])
-        if "decode" in stages and "export" in stages:
-            remaining = sum(stages.get(k, 0.) for k in ("media", "before_encode", "vae_encoder", "decode", "export"))
+        if any(stage_role(k) == "encode" for k in stages):
+            terms.setdefault("encode", []).append(sum(v for k, v in stages.items() if stage_role(k) == "encode"))
+        if any(k.split(".")[0] == "decode" for k in stages) and "export" in stages:
+            remaining = sum(v for k, v in stages.items() if k.split(".")[0] in ("media", "before_encode", "vae_encoder", "decode", "export")
+                            or k.startswith("denoise.") and k != "denoise.denoise")
             terms.setdefault("output", []).append(remaining)
         for term, seconds in row.get("step_times", {}).items():
             warm = old.get("precision") == sig.split("/")[0]
@@ -426,8 +444,13 @@ def calibration_for(records, bucket, old):
     stats = {}
     for signature, samples in grouped.items():
         residuals = sorted(s["excess"] for s in samples)
+        by_role = {}
+        for s in samples:
+            for role, value in s.get("excess_by_stage", {}).items():
+                by_role.setdefault(role, []).append(value)
         stats[signature] = dict(seconds=statistics.median(s["seconds"] for s in samples),
                                 excess=residuals[min(len(residuals) - 1, int(len(residuals) * .95))],
+                                excess_by_stage={k: sorted(v)[min(len(v) - 1, int(.95 * len(v)))] for k, v in by_role.items()},
                                 overlap=statistics.median(s.get("overlap", 0.) for s in samples),
                                 range_s=[min(s["seconds"] for s in samples), max(s["seconds"] for s in samples)]
                                 if len(samples) >= 3 else None,
