@@ -51,6 +51,11 @@ def audit(paths):
             if "admission" in attempt:
                 row["admission_predicted_s"] = attempt["admission"].get("predicted_s")
                 row["admission_stage_gib"] = attempt["admission"].get("stage_gib")
+                before = attempt["admission"].get("component_gib", {})
+                after = attempt.get("plan", {}).get("component_gib", {})
+                row["admission_weight_source"] = attempt["admission"].get("weight_source")
+                row["component_measured_minus_estimated_gib"] = {
+                    name: round(after[name] - size, 9) for name, size in before.items() if name in after}
             delivery = attempt.get("host_terminal", {})
             if "duration_s" in delivery:
                 row["start_to_delivery_s"] = delivery["duration_s"]

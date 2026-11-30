@@ -50,3 +50,15 @@ python benchmarks/h3/compare_outputs.py baseline.mp4 candidate.mp4 --baseline-ru
 ```
 
 脚本核对帧数、时间戳、分辨率、音频采样，并统计成对帧/相邻帧差和对齐音频的差异。运行清单只有在实际输入、环境、计时和采样定义可比时才允许计算性能百分比。两条视频的 PSNR 或音频余弦不能单独代表参考身份、动作连贯性、对话质量或人类偏好。
+
+每份运行清单的 `artifact_sha256` 绑定实际 MP4。`condition` 保存 `workflow`、`width`、`height`、`effective_frames`、`fps`、`seed`、`steps`、`sampler`、`scheduler`、`guidance`、`model_revision` 和正负提示词的 `prompt_sha256` / `negative_prompt_sha256`。按输入顺序放入 `references`，每项含 `kind` 和 `sha256`，适配器列表放入 `loras`。`performance` 中的 `gpu_class`、`cache_state`、`timer_scope` 和 `timer_definition` 定义对照环境。缺失字段会在报告中直接列出。
+
+## 在 CPU 上复算报告的图
+
+本目录附两份精简的实机事件文件，只保留画幅、模型技术版本、阶段分配、时序与传输等字段，并替换尝试标识。它们来自两项已完成的作业。整个实验的失败及其他对照见[验证报告](../../docs/h3-v2-validation.md)。
+
+```bash
+python -m benchmarks.h3.audit_plans benchmarks/h3/g4-*.sample.jsonl
+python -m benchmarks.h3.plot_run benchmarks/h3/g4-edit345.sample.jsonl edit.png --title "G4 · 345 帧参考视频编辑 · BF16"
+python -m benchmarks.h3.plot_run benchmarks/h3/g4-four-bf16.sample.jsonl four.png --title "G4 · 四张参考图生成 124 帧 · BF16"
+```
