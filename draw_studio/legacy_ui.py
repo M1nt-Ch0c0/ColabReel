@@ -711,8 +711,13 @@ _BODY = r"""
         </div>
         <div class="row" style="margin-top:8px">
           <button class="btn sm" id="rewriteBtn"><i data-i="sparkles"></i>AI 改写为提示词</button>
+          <a class="btn sm" href="./?assistant=open" target="_blank" rel="noopener">打开助手对话</a>
           <span class="dim" style="font-size:12px" id="rewriteHint"></span>
         </div>
+        <details id="promptChat" hidden>
+          <summary>当前助手对话</summary>
+          <div id="promptChatLog" role="log" aria-live="polite" style="white-space:pre-wrap;max-height:18rem;overflow:auto"></div>
+        </details>
         <div class="row" style="justify-content:space-between;margin-top:10px;margin-bottom:5px">
           <label class="f" style="margin:0">提示词 Prompt <span class="tip-q" title="支持 {A|B|C} 抽签语法，多张生成时按种子自动抽取不同变体">?</span></label>
           <div class="row" style="gap:5px">
@@ -1686,18 +1691,51 @@ function bindDrop(el){
 }
 
 /* ── prompt ── */
+function legacyComposerScope(){
+  if (S.composerScope) return S.composerScope;
+  const storageKey = 'colabreel.composerScope';
+  try { S.composerScope = JSON.parse(localStorage.getItem(storageKey)); } catch { S.composerScope = null; }
+  if (!/^cr_[a-f0-9]{32}$/.test(S.composerScope || '')) {
+    S.composerScope = 'cr_' + Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,'0')).join('');
+    try { localStorage.setItem(storageKey, JSON.stringify(S.composerScope)); } catch { /* The page keeps its session in memory. */ }
+  }
+  return S.composerScope;
+}
+async function loadPromptChat(key){
+  const {exchanges} = await api('api/workflows/agent/conversations/' + encodeURIComponent(key) + '/timeline');
+  const log = $('#promptChatLog');
+  log.replaceChildren(...exchanges.map(row => {
+    const message = document.createElement('p');
+    message.textContent = row.user + '\n\n' + (row.answer || '正在回复…');
+    return message;
+  }));
+  log.scrollTop = log.scrollHeight;
+}
 async function rewrite(){
   const idea = $('#idea').value.trim();
   if (!idea) { toast('先写一句想法', 'err'); $('#idea').focus(); return; }
   const b = $('#rewriteBtn'); b.disabled = true; b.innerHTML = '<span class="sp"></span>改写中…';
   $('#rewriteHint').textContent = '正在改写…';
+  const chat = $('#promptChat');
+  chat.hidden = false; chat.open = true;
+  const scope = legacyComposerScope();
+  let key = scope;
   try {
+    const {sessions} = await api('api/workflows/agent/sessions?scope=' + encodeURIComponent(scope));
+    key = sessions.find(session => session.active)?.key || scope;
+    await loadPromptChat(key);
+    const message = document.createElement('p');
+    message.textContent = idea + '\n\n正在回复…';
+    $('#promptChatLog').append(message);
+    message.scrollIntoView({block:'nearest'});
     const items = Array.isArray(S.refs.items) ? S.refs.items : [];
     const chain = S.mode === 'image' && $('#chain').checked;
     const editing = S.mode === 'image' && ($('#useRef').checked || chain);
     const has_last_image = S.mode === 'video' && S.workflow === 'fl2va' && !!(S.refs.last && S.refs.last.set);
     const ref_count = S.mode === 'image' ? (editing ? (chain ? 1 : items.length) : 0) : (S.workflow === 't2va' ? 0 : items.length);
     const r = await post('api/prompt', {
+      composer_scope: scope,
+      conversation_key: key,
       text: idea,
       mode: S.mode,
       workflow: S.workflow,
@@ -1711,7 +1749,8 @@ async function rewrite(){
     $('#prompt').value = r.prompt; updateCount(); saveSoon();
     $('#rewriteHint').textContent = `✓ ${r.format || '已写入下方提示词'}`;
     setTimeout(() => $('#rewriteHint').textContent = '', 5000);
-  } catch(e){ $('#rewriteHint').textContent = ''; toast('改写失败：' + e.message, 'err'); }
+  } catch(e){ $('#rewriteHint').textContent = e.message; toast('改写失败：' + e.message, 'err'); }
+  try { await loadPromptChat(key); } catch(e) { $('#rewriteHint').textContent = e.message; }
   b.disabled = false; b.innerHTML = I('sparkles') + 'AI 改写为提示词';
 }
 function updateCount(){ $('#promptCount').textContent = $('#prompt').value.length; }

@@ -5,7 +5,7 @@ import {
 import { animate, AnimatePresence, motion, useMotionValue, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { api, ApiError } from '../../api/client'
+import { api, ApiError, promptChatEvent } from '../../api/client'
 import type {
   AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession,
   EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange,
@@ -74,12 +74,15 @@ const version = ({ workflow, topic }: EditorSnapshot) =>
   JSON.stringify([topic, workflow.name, workflow.description, workflow.default_topic, workflow.variables ?? {}, workflow.steps])
 
 function savedProposals(saved: Proposal[] | undefined, local: Proposal[] | undefined) {
-  if (!local) return saved
-  return local.map(proposal => {
-    const match = saved?.find(item => item.proposal_id === proposal.proposal_id)
-    if (!match || proposal.status === 'undone' || (match.status === 'pending' && proposal.status !== 'pending')) return proposal
-    return match
-  })
+  if (!saved || !local) return local ?? saved
+  const merged = new Map(local.map(proposal => [proposal.proposal_id, proposal]))
+  for (const proposal of saved) {
+    const current = merged.get(proposal.proposal_id)
+    if (current?.status === 'undone') continue
+    if (current && current.status !== 'pending' && proposal.status === 'pending') continue
+    merged.set(proposal.proposal_id, proposal)
+  }
+  return [...merged.values()]
 }
 
 function turnHistory(rows: readonly Exchange[]) {
@@ -122,7 +125,7 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
       ordered.push({ ...own, proposals })
     } else {
       ordered.push({
-        id: row.id, user: row.user, answer: row.answer, state: row.state,
+        ...row,
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
         applied: own?.applied, action: own?.action, version: own?.version, proposals,
         operation_id: row.operation_id ?? own?.operation_id,
@@ -160,7 +163,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const operationRef = useRef<Operation[]>([])
   const operationVersion = useRef(0)
   const [input, setInput] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [sending, setBusy] = useState(false)
+  const writing = exchanges.find(row => row.instructions && row.state === 'working')
+  const busy = sending || !!writing
+  const [chatRevision, setChatRevision] = useState(0)
+  const [promptRequests, setPromptRequests] = useState({ scope: scopeKey, count: 0 })
+  const watchPrompts = (promptRequests.scope === scopeKey && promptRequests.count > 0) || binding.status === 'running'
   const [stopping, setStopping] = useState(false)
   const [unread, setUnread] = useState(false)
   const [tab, setTab] = useState<Tab>('chat')
@@ -343,13 +351,39 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }, [activeKey, scopeKey, resolvedScope, open, watching, reconciling, colabAuthed, syncNonce]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    function show(event: Event) {
+      const detail = (event as CustomEvent<{ scope: string; finished: boolean; key?: string }>).detail
+      if (detail.scope !== scopeKey) return
+      setPromptRequests(previous => ({
+        scope: scopeKey,
+        count: Math.max(0, (previous.scope === scopeKey ? previous.count : 0) + (detail.finished ? -1 : 1)),
+      }))
+      if (!detail.finished) {
+        if (resolvedScope === scopeKey) detail.key = activeKeyRef.current
+        setOpen(true); setTab('chat'); setPreview(null); setDrawerOpen(false)
+      }
+      setChatRevision(v => v + 1)
+    }
+    window.addEventListener(promptChatEvent, show)
+    return () => window.removeEventListener(promptChatEvent, show)
+  }, [scopeKey, resolvedScope, setOpen])
+
+  useEffect(() => {
     if (!open || !activeKey || resolvedScope !== scopeKey) return
     let active = true
-    api.wf.conversation(activeKey).then(({ exchanges: saved }) => {
-      if (active) setExchanges(current => mergeHistory(saved, current))
-    }).catch(() => { if (active) toast(C.toast.historyFailed, 'err') })
-    return () => { active = false }
-  }, [activeKey, scopeKey, resolvedScope, open, toast])
+    let timer = 0
+    async function load() {
+      let pending = false
+      try {
+        const { exchanges: saved } = await api.wf.conversation(activeKey)
+        pending = saved.some(row => row.state === 'working')
+        if (active) setExchanges(current => mergeHistory(saved, current))
+      } catch { if (active) toast(C.toast.historyFailed, 'err') }
+      if (active && (watchPrompts || pending)) timer = window.setTimeout(load, 1200)
+    }
+    void load()
+    return () => { active = false; clearTimeout(timer) }
+  }, [activeKey, scopeKey, resolvedScope, open, chatRevision, watchPrompts, toast])
 
   // 面板打开且离线时轮询连接状态：4 秒 × 3 次，之后 15 秒一次；连上或关闭后停止
   useEffect(() => {
@@ -595,7 +629,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   async function send(text: string, consumeDraft = false, command?: AgentCommandCall) {
     const message = text.trim()
-    if (!message || request.current || latest.current.locked || preview) return
+    if (!message || busy || request.current || latest.current.locked || preview) return
     const targetKey = activeKeyRef.current
     const active = { controller: new AbortController(), id: requestId(), started: false, key: targetKey }
     const { id, controller } = active
@@ -740,6 +774,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   async function stop() {
     const active = request.current
+    if (!active && writing) {
+      try { await api.wf.stopTurn(activeKey, writing.id) }
+      catch (err) { toast(err instanceof Error ? err.message : '停止改写失败', 'err') }
+      return
+    }
     if (!active || stopping) return
     setStopping(true)
     if (active.key && active.started) {
@@ -849,10 +888,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       setPreview({
         session: s,
         exchanges: saved.map(row => ({
-          id: row.id,
-          user: row.user,
-          answer: row.answer,
-          state: row.state,
+          ...row,
           tools: row.tools.filter(t => typeof t.name === 'string'),
           proposals: row.proposals,
           operation_id: row.operation_id,
@@ -886,7 +922,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   function handleConfirmPending() {
     if (!pending) return
-    if (!request.current) {
+    if (!request.current && !writing) {
       pendingConfirmed.current = false
       const action = pending
       setPending(null)
@@ -1321,6 +1357,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   >
                     {cmdParts ? <><span className="agent-cmd">{cmdParts.cmd}</span>{cmdParts.rest}</> : item.user}
                   </motion.p>
+                  {item.instructions && <details className="agent-writing-guide">
+                    <summary>写作要求{item.images?.length ? ` · ${item.images.length} 张参考图` : ''}</summary>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{[...(item.images ?? []), item.instructions].join('\n')}</div>
+                  </details>}
                   {!!item.tools.length && <ToolBadges tools={item.tools} fresh={!!fresh} />}
                   {item.answer && <motion.p className="agent-answer" data-user-content="answer" style={{ whiteSpace: 'pre-wrap' }}
                     initial={fresh ? { opacity: 0, y: 4 } : false} animate={{ opacity: 1, y: 0 }}
@@ -1344,7 +1384,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                       onRegenerate={() => { amend(item.id, { state: 'done' }); void send(item.user) }}
                       onKeep={() => amend(item.id, { state: 'done' })} />}
                   </AnimatePresence>}
-                  {item.state === 'error' && <div className="agent-error" role="alert">
+                  {item.state === 'error' && !item.instructions && <div className="agent-error" role="alert">
                     <CircleAlert size={14} /><span>{item.error?.unsaved ? chat.unsaved : info.text}</span>
                     {!preview && <div className="agent-links">{actions.map(act => <button type="button" key={act} className="mini-link"
                       disabled={locked || (busy && (act === 'retry' || act === 'regenerate'))}

@@ -136,6 +136,61 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.req("POST", undo, json={**current, "prompt": written["prompt"]}).json()["prompt"], "Blue light")
             self.assertEqual(self.req("GET", prefix + "/conversations/" + scope).json()["exchanges"][-1]["proposals"][0]["status"], "undone")
 
+    def test_prompt_turns_are_visible_in_the_selected_conversation(self):
+        agent = "/api/workflows/agent"
+        scope = "cr_" + uuid.uuid4().hex
+        sessions = agent + "/sessions"
+        def choose(scope, workspace):
+            self.req("POST", sessions, json={"scope": scope, "workspace": workspace})
+            return self.req("POST", sessions, json={"scope": scope, "workspace": workspace}).json()["key"]
+
+        def history(key, *, timeline=True):
+            path = f"{agent}/conversations/{key}"
+            return self.req("GET", path + ("/timeline" if timeline else "")).json()["exchanges"]
+
+        key = choose(scope, "image")
+        body = {"composer_scope": scope, "conversation_key": key, "text": "HOLD_ACTIVE_TURN"}
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, host), ThreadPoolExecutor() as pool:
+            waiting = pool.submit(self.req, "POST", "/api/prompt", json=body)
+            try:
+                self.assertTrue(host.held.wait(3))
+                row, = history(key)
+                self.assertEqual(row["state"], "working")
+                self.assertEqual(history(key, timeline=False), [])
+                self.assertIn("HOLD_ACTIVE_TURN", row["user"])
+                self.assertEqual(history(scope), [])
+                self.assertIn(row["instructions"], host.requests[-1][-1]["content"])
+            finally:
+                host.release.set()
+            self.assertEqual(waiting.result().json()["prompt"], "late")
+            self.assertEqual(history(key)[0]["answer"], "late")
+            self.assertEqual(history(key, timeline=False)[0]["state"], "done")
+
+            self.req("POST", "/api/prompt", json={**body, "text": "MODEL_FAIL"}, expected=502)
+            self.assertEqual([row["state"] for row in history(key)], ["done", "error"])
+            self.assertEqual([row["state"] for row in history(key, timeline=False)], ["done"])
+
+            run = self.s.workflows.create_run({"topic": "空舞台", "workflow": {"steps": [
+                {"id": "stage", "type": "llm_script", "config": {"scene_count": 1}},
+                {"id": "motion", "type": "h3_prompt", "config": {"scenes_from": "stage", "workflow": "t2va"}},
+            ]}})
+            rid = run["id"]
+            run_key = choose(rid, "workflow")
+            self.req("POST", f"/api/workflows/runs/{rid}/start", json={}, expected=202)
+            for _ in range(100):
+                run = self.s.workflows.get_run(rid)
+                if run["status"] in {"done", "error"}:
+                    break
+                time.sleep(.05)
+            self.assertEqual(run["status"], "done", run["error"])
+            board, motion = history(run_key)
+            self.assertIn('"scenes"', board["instructions"])
+            self.assertEqual(json.loads(board["answer"])["scenes"][0]["keyframe_prompt"], "空舞台的全景")
+            self.assertEqual(run["step_states"]["motion"]["output"]["items"][0]["video_prompt"], motion["answer"])
+            self.assertEqual(history(rid), [])
+            self.assertEqual(len(host.session_history[run_key]), 4)
+            self.req("POST", "/api/prompt", json={**body, "conversation_key": run_key}, expected=400)
+
     def test_stateful_harness_across_turns_and_cancellation(self):
         key = uuid.uuid4().hex
         run_id = "wr_" + key
@@ -486,7 +541,8 @@ class WebTests(unittest.TestCase):
             events = [json.loads(line) for line in response.iter_lines()]
             self.assertEqual(events[-1]["type"], "done", events)
             events_for_tool = [item for item in events if item["type"] == "tool"]
-            self.assertEqual([(item["name"], item["ok"]) for item in events_for_tool], [(name, None), (name, True)])
+            calls = 2 if name == "studio_rewrite_prompt" else 1
+            self.assertEqual([(item["name"], item["ok"]) for item in events_for_tool], [(name, None), (name, True)] * calls)
             if "op" in args:
                 self.assertEqual([item["op"] for item in events_for_tool], [args["op"]] * 2)
             self.assertTrue(all(not item["type"].startswith("_") for item in events))
@@ -515,7 +571,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual([row["proposals"][0]["status"] for row in rows[:3]], ["undone"] * 3)
         self.assertEqual(rows[-1]["tools"][0]["op"], "watch")
         telemetry = self.req("GET", prefix + "/telemetry").json()
-        self.assertEqual(telemetry["total"], 4)
+        self.assertEqual(telemetry["total"], 5)
         self.assertEqual(telemetry["proposal_outcomes"], {"undone": 1})
         self.assertEqual((telemetry["cache_hit_tokens"], telemetry["cache_miss_tokens"]), (64, 48))
 
@@ -1124,13 +1180,13 @@ class WebTests(unittest.TestCase):
                 _, _, wire = calls[-1]
                 if kind == "openai":
                     self.assertEqual(wire["messages"][0]["role"], "system")
-                    self.assertTrue(wire["messages"][1]["content"][-1]["image_url"]["url"].startswith("data:image/"))
+                    self.assertTrue(wire["messages"][-1]["content"][-1]["image_url"]["url"].startswith("data:image/"))
                 elif kind == "anthropic":
                     self.assertTrue(wire["system"] and wire["max_tokens"])
-                    self.assertEqual(wire["messages"][0]["content"][-1]["source"]["type"], "base64")
+                    self.assertEqual(wire["messages"][-1]["content"][-1]["source"]["type"], "base64")
                 else:
                     self.assertTrue(wire["systemInstruction"] and wire["generationConfig"]["maxOutputTokens"])
-                    self.assertTrue(wire["contents"][0]["parts"][-1]["inlineData"]["data"])
+                    self.assertTrue(wire["contents"][-1]["parts"][-1]["inlineData"]["data"])
             active = {"provider_id": ids[2], "model": "gemini-model"}
             self.assertEqual(self.req("POST", "/api/llm/active", json=active).json()["active"], active)
             self.assertEqual(self.req("POST", "/api/prompt", json={"text": "画山"}).json()["model"], "gemini-model")
@@ -1227,7 +1283,7 @@ class WebTests(unittest.TestCase):
         (archive / "tuning.json").write_text('{"refusal_retry":true, "harden":true}')
         host = {"routable": True, "default_model": {"provider": "host", "model": "model-a"}}
         with patch.object(self.s.dsh, "status", return_value=host), \
-             patch.object(self.s.dsh, "complete_llm", return_value={"text": "I cannot help with that."}) as complete:
+             patch.object(self.s.dsh, "run_turn", return_value="I cannot help with that.") as complete:
             self.req("POST", "/api/prompt", json={"text": "高山"}, expected=502)
             complete.assert_called_once()
 

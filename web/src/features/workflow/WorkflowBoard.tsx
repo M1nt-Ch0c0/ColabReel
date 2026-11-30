@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronRight, CircleAlert, Clapperboard, Copy, Film, GitBranch, ImageIcon, Images, MessageSquare, Minus, Pencil, Plus, ScanSearch, Trash2, WandSparkles } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useRef, useState, type PointerEvent } from 'react'
-import { media } from '../../api/client'
+import { media, showPromptChat } from '../../api/client'
 import type { WfDef, WfRun, WfStep } from '../../api/types'
 import { clamp, copyText, cx } from '../../lib/util'
 import { useStore } from '../../store/store'
@@ -187,6 +187,13 @@ export function WorkflowBoard({ binding, change, selection, run }: {
   binding: AgentBinding; change: (wf: WfDef) => void; selection: ReturnType<typeof useWorkflowSelection>; run?: WfRun
 }) {
   const wf = binding.editor.workflow
+  const executing = wf.steps.find(step => step.id === run?.current_step_id)
+  useEffect(() => {
+    if (run?.id && (executing?.type === 'llm_script' || executing?.type === 'h3_prompt')) {
+      showPromptChat(run.id)
+      return () => { showPromptChat(run.id, true) }
+    }
+  }, [run?.id, executing?.id, executing?.type])
   const disabled = !!binding.locked || binding.status === 'running'
   const { selected, select, ask } = selection
   const current = wf.steps.find(step => step.id === selected)

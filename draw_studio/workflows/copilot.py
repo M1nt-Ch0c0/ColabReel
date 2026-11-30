@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from . import agent_plugins
+from .agent_tools import EditorTools
 from .dsh_daemon import SYSTEM
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
@@ -30,7 +31,7 @@ def recent_exchanges(root, key):
         if not isinstance(rows, list):
             raise ValueError("expected a list of exchanges")
         return [{**row, "tools": [tool for tool in row["tools"] if isinstance(tool, dict)]}
-                for row in rows[-24:] if isinstance(row, dict) and row.get("state") == "done"
+                for row in rows[-24:] if isinstance(row, dict) and row.get("state") in {"done", "error", "stopped"}
                 and all(isinstance(row.get(key), str) for key in ("id", "user", "answer"))
                 and isinstance(row.get("tools"), list)]
     except FileNotFoundError:
@@ -50,6 +51,20 @@ def _remember(root, key, exchange):
     )
 
 
+def _history(rows):
+    return [msg for row in rows if row["state"] == "done"
+            for msg in ({"role": "user", "text": row["user"][:3000]},
+                        {"role": "assistant", "text": row["answer"][:3000]}) if msg["text"].strip()][-12:]
+
+
+def _direct_history(rows):
+    # Native DSH already owns past native turns. Only forward subsequent Studio-provider exchanges.
+    start = len(rows)
+    while start and (rows[start - 1].get("direct") or rows[start - 1]["state"] != "done"):
+        start -= 1
+    return _history(rows[start:])
+
+
 def _context_note(editor) -> str:
     parts = [f"工作区={editor.workspace}"]
     if editor.run_id:
@@ -67,16 +82,24 @@ class HarnessSessions:
     def __init__(self):
         self.lock = threading.Lock()
         self.active_turns: dict[str, tuple[str, threading.Event]] = {}
+        self.prompt_exchanges: dict[str, dict] = {}
 
-    def register_turn(self, key: str, turn_id: str | None, cancel: threading.Event):
+    def register_turn(self, key: str, turn_id: str | None, cancel: threading.Event, exchange=None):
         with self.lock:
             if key in self.active_turns:
                 raise HarnessError("busy")
             self.active_turns[key] = (turn_id or "", cancel)
+            if exchange is not None:
+                self.prompt_exchanges[key] = exchange
+
+    def pending_prompt(self, key: str):
+        with self.lock:
+            return self.prompt_exchanges.get(key)
 
     def clear_turn(self, key: str):
         with self.lock:
             self.active_turns.pop(key, None)
+            self.prompt_exchanges.pop(key, None)
 
     def interrupt(self, key: str, turn_id: str) -> bool:
         with self.lock:
@@ -149,6 +172,62 @@ def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple
     raise HarnessError("model_unconfigured")
 
 
+def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeout, direct=None, native_provider=None):
+    """Submit a writing request to the selected conversation and keep its answer for the caller."""
+    store = runtime.harness_store
+    key = conversation.key or store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
+    conversation.key = key
+    turn_id = secrets.token_hex(16)
+    cancel = threading.Event() if conversation.cancel is None else conversation.cancel
+    text = f"{conversation.title}\n\n{user}"
+    row = {"id": turn_id, "user": text, "instructions": guide, "images": [label for label, _ in images],
+           "answer": "", "tools": [], "state": "working"}
+    if conversation.proposal_id:
+        row["proposal_ids"] = [conversation.proposal_id]
+    if direct:
+        row["direct"] = True
+    runtime.harness_sessions.register_turn(key, turn_id, cancel, row)
+    try:
+        rows = recent_exchanges(runtime.root, key)
+        prior = _history(rows)
+        if cancel.is_set():
+            raise HarnessError("turn_stopped", status=409)
+        if direct:
+            answer = direct(prior)
+        else:
+            snapshot = {"topic": "", "workflow": {"name": conversation.title, "steps": []}}
+            editor = EditorTools(runtime, snapshot, selected=conversation.step_id, run_id=conversation.run_id,
+                                 scope=key, workspace=conversation.workspace)
+            editor.writing_only = True
+            def on_event(event):
+                nonlocal model
+                if event["type"] == "session" and event.get("model"):
+                    model = event["model"]
+            answer = runtime.dsh.run_turn(editor, key, turn_id, text + "\n\n写作要求\n" + guide,
+                                          prior, on_event, cancel, images=images, timeout_seconds=timeout,
+                                          local_history=_direct_history(rows), provider=native_provider,
+                                          model=model if native_provider else None)
+        if cancel.is_set():
+            raise HarnessError("turn_stopped", status=409)
+        if not isinstance(answer, str) or not answer.strip():
+            raise HarnessError("model_error", message="助手没有返回提示词")
+        finished = {**row, "answer": answer, "state": "done"}
+        return answer, model
+    except Exception as exc:
+        stopped = cancel.is_set() or isinstance(exc, HarnessError) and exc.code == "turn_stopped"
+        finished = {**row, "state": "stopped" if stopped else "error", "answer": str(exc)}
+        if isinstance(exc, HarnessError) and exc.code == "turn_stopped":
+            raise HarnessError("turn_stopped", status=409) from exc
+        raise
+    finally:
+        try:
+            _remember(runtime.root, key, finished)
+            store.touch_session(key, scope=conversation.scope, workspace=conversation.workspace, run_id=conversation.run_id,
+                                title=conversation.title, preview=finished["answer"], increment_count=True, activate=False)
+        finally:
+            runtime.harness_sessions.clear_turn(key)
+
+
 async def turn_events(
     editor,
     prompt,
@@ -181,6 +260,7 @@ async def turn_events(
         registered = False
         try:
             dsh_provider, dsh_model, display_model, secrets_tuple = _resolve_model_for_turn(runtime)
+            editor.model = display_model
             metrics = TurnTelemetry(runtime, exchange_id, editor.scope, display_model, secrets=secrets_tuple)
             emit({"type": "started", "model": display_model})
 
@@ -194,6 +274,8 @@ async def turn_events(
             registered = True
 
             def publish(event):
+                if event["type"] == "session" and event.get("model"):
+                    editor.model = event["model"]
                 if event["type"] in ("tool", "_usage"):
                     metrics.observe(event)
                     if event["type"] == "_usage":
@@ -202,16 +284,8 @@ async def turn_events(
                         tools_used.append({k: event[k] for k in ("name", "op", "ok") if k in event})
                 emit({key: value for key, value in event.items() if key != "_proposal_id"})
 
-            prior = list(history)
-            if not prior and conversation_key:
-                prior = [
-                    msg for row in recent_exchanges(runtime.root, conversation_key)[-6:]
-                    for msg in (
-                        ({"role": "user", "text": row["user"][:3000]} if row["user"].strip() else None),
-                        ({"role": "assistant", "text": row["answer"][:3000]} if row["answer"].strip() else None),
-                    )
-                    if msg
-                ][-12:]
+            rows = recent_exchanges(runtime.root, conversation_key) if conversation_key else []
+            prior = list(history) or _history(rows)
 
             answer = runtime.dsh.run_turn(
                 editor,
@@ -222,6 +296,7 @@ async def turn_events(
                 publish,
                 cancel,
                 context_note=_context_note(editor),
+                local_history=_direct_history(rows),
                 command=command,
                 provider=dsh_provider,
                 model=dsh_model,

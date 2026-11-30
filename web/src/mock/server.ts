@@ -515,6 +515,9 @@ function driveRun(r: WfRun, fromId?: string, single = false) {
       if (r.status === 'canceled') return
       try {
         ss.output = stampOutput(r, st, execStep(r, st)); ss.status = 'done'; ss.finished_at = sec(); ss.progress = ''
+        if (st.type === 'llm_script' || st.type === 'h3_prompt') {
+          rememberWriting(r.id, 'workflow', st.name, JSON.stringify(ss.output, null, 2))
+        }
         wfLog(r, `步骤「${st.name}」完成`)
       } catch (e) {
         ss.status = 'error'; ss.error = String(e); r.status = 'error'; r.error = String(e); return
@@ -609,6 +612,20 @@ const mockDshStatus: DshStatus = {
 }
 const conversations = new Map<string, SavedAgentExchange[]>()
 const mockSessions = new Map<string, AgentSession>()
+
+function writingKey(scope: string, requested?: string | null) {
+  if (requested) return requested === scope || mockSessions.get(requested)?.scope === scope ? requested : null
+  return [...mockSessions.values()].find(s => s.scope === scope && s.active)?.key ?? scope
+}
+
+function rememberWriting(scope: string, workspace: AgentSession['workspace'], user: string, answer: string, cards: Proposal[] = [], key = writingKey(scope)!) {
+  const previous = mockSessions.get(key)
+  mockSessions.set(key, { key, scope, title: previous?.title || user.slice(0, 48), workspace, active: previous?.active ?? true, running: false,
+    updated_at: new Date().toISOString(), preview: answer.slice(0, 80), message_count: (previous?.message_count ?? 0) + 1,
+    run_id: workspace === 'workflow' ? scope : null, active_operations: 0 })
+  conversations.set(key, [...(conversations.get(key) ?? []).slice(-23), { id: mockId('', 32), user, answer,
+    state: 'done', tools: [], proposals: cards, instructions: '根据当前创作要求给出完整成稿。' }])
+}
 const proposals = new Map<string, Proposal>()
 const adoptedProposals = new Map<string, ShotWriteResult>()
 const mockOperations = new Map<string, Operation>()
@@ -953,12 +970,18 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
   }
   if (section === 'conversations') {
     if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
-    if (method === 'GET' && !action) return ok({ exchanges: (conversations.get(id) ?? []).map(exchange => ({ ...exchange,
-      proposals: exchange.proposals?.flatMap(item => {
-        const proposal = proposals.get(item.proposal_id)
-        return proposal ? [proposalView(proposal)] : []
-      }),
-    })) })
+    if (method === 'GET' && (!action || action === 'timeline')) {
+      const rows = conversations.get(id) ?? []
+      const exchanges = (action === 'timeline' ? rows : rows.filter(row => row.state === 'done')).map(row => ({
+        id: row.id, user: row.user, answer: row.answer, tools: row.tools, state: row.state, operation_id: row.operation_id,
+        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images } : {}),
+        proposals: row.proposals?.flatMap(item => {
+          const proposal = proposals.get(item.proposal_id)
+          return proposal ? [proposalView(proposal)] : []
+        }),
+      }))
+      return ok({ exchanges })
+    }
     if (method === 'DELETE' && !action) {
       const deletedRow = mockSessions.get(id)
       mockSessions.delete(id)
@@ -1122,7 +1145,12 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
     log(`改写提示词 · ${prov.name} / ${b.model || S.llm.active?.model}`)
     const wf = b.mode === 'video' ? `（${b.workflow} · ${b.num_frames} 帧）` : ''
     const edit = b.editing ? '保持参考图中的人物身份与构图关系，' : ''
-    return ok({ prompt: `${edit}${b.text.trim()}，电影感光线，细腻质感，主体清晰，背景层次分明${wf ? '，镜头运动自然，环境音真实' : ''}`, model: b.model || S.llm.active?.model, images_used: b.ref_count || 0, format: b.mode === 'video' ? 'h3-3section' : 'image' })
+    const prompt = `${edit}${b.text.trim()}，电影感光线，细腻质感，主体清晰，背景层次分明${wf ? '，镜头运动自然，环境音真实' : ''}`
+    const scope = b.composer_scope || 'cr_' + '0'.repeat(32)
+    const key = writingKey(scope, b.conversation_key)
+    if (!key) return agentError(400, 'invalid_argument')
+    rememberWriting(scope, b.mode || 'image', b.text, prompt, [], key)
+    return ok({ prompt, model: b.model || S.llm.active?.model, images_used: b.ref_count || 0, format: b.mode === 'video' ? 'h3-3section' : 'image' })
   }
   if (head === 'stop' && method === 'POST') {
     const b = body<{ clear_queue?: boolean }>(raw)
@@ -1537,13 +1565,19 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         const step = run.workflow.steps.find(item => item.id === seg[4])
         if (!step) return agentError(404, 'not_found')
         const started = performance.now()
-        const result = mockRewrite(run, step, body<RewriteInput>(raw))
+        const input = body<RewriteInput>(raw)
+        const key = writingKey(run.id, input.conversation_key)
+        if (!key) return agentError(400, 'invalid_argument')
+        const result = mockRewrite(run, step, input)
         await new Promise(resolve => setTimeout(resolve, 450))
         if (typeof result === 'string') {
           recordMockUse('studio_rewrite_prompt', started, result)
           return agentError(result === 'not_found' ? 404 : result === 'running_locked' ? 409 : 400, result)
         }
         recordMockUse('studio_rewrite_prompt', started, undefined, result.proposal_id)
+        result.scope_key = key
+        proposals.set(result.proposal_id, result)
+        rememberWriting(run.id, 'workflow', result.target.instruction, result.after.map(row => row.text).join('\n'), [result], key)
         return ok(result)
       }
       if (action === 'steps' && seg[5] === 'output' && method === 'POST') {

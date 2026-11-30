@@ -44,15 +44,15 @@ export interface components {
             tools: {
                 [key: string]: unknown;
             }[];
+            /** Proposals */
+            proposals?: components["schemas"]["Proposal"][];
+            /** Operation Id */
+            operation_id?: string | null;
             /**
              * State
              * @constant
              */
             state: "done";
-            /** Proposals */
-            proposals?: components["schemas"]["Proposal"][];
-            /** Operation Id */
-            operation_id?: string | null;
         };
         /** AgentInventory */
         AgentInventory: {
@@ -337,6 +337,11 @@ export interface components {
             prompt: string;
             proposal: components["schemas"]["Proposal"];
         };
+        /** ConversationTimeline */
+        ConversationTimeline: {
+            /** Exchanges */
+            exchanges: components["schemas"]["TimelineExchange"][];
+        };
         /** CreativeComfy */
         CreativeComfy: {
             /** Template */
@@ -568,6 +573,19 @@ export interface components {
              * @default 0
              */
             time_s?: number;
+        };
+        /** InlineRewrite */
+        InlineRewrite: {
+            /** Shot Ids */
+            shot_ids?: string[];
+            /** Field */
+            field?: ("keyframe_prompt" | "video_prompt" | "prompt") | null;
+            /** Instruction */
+            instruction: string;
+            /** Reference Round Ids */
+            reference_round_ids?: string[];
+            /** Conversation Key */
+            conversation_key?: string | null;
         };
         /** InterruptTurn */
         InterruptTurn: {
@@ -1027,6 +1045,10 @@ export interface components {
         };
         /** Rewrite */
         Rewrite: {
+            /** Composer Scope */
+            composer_scope?: string | null;
+            /** Conversation Key */
+            conversation_key?: string | null;
             /** Text */
             text: string;
             /**
@@ -1079,17 +1101,6 @@ export interface components {
             provider_id?: string | null;
             /** Model */
             model?: string | null;
-        };
-        /** RewriteInput */
-        RewriteInput: {
-            /** Shot Ids */
-            shot_ids?: string[];
-            /** Field */
-            field?: ("keyframe_prompt" | "video_prompt" | "prompt") | null;
-            /** Instruction */
-            instruction: string;
-            /** Reference Round Ids */
-            reference_round_ids?: string[];
         };
         /** RewriteResult */
         RewriteResult: {
@@ -1273,6 +1284,32 @@ export interface components {
         TestInput: {
             /** Profile */
             profile?: string | null;
+        };
+        /** TimelineExchange */
+        TimelineExchange: {
+            /** Id */
+            id: string;
+            /** User */
+            user: string;
+            /** Answer */
+            answer: string;
+            /** Tools */
+            tools: {
+                [key: string]: unknown;
+            }[];
+            /** Proposals */
+            proposals?: components["schemas"]["Proposal"][];
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "working" | "done" | "error" | "stopped";
+            /** Instructions */
+            instructions?: string | null;
+            /** Images */
+            images?: string[];
         };
         /** ToolStats */
         ToolStats: {

@@ -1082,18 +1082,19 @@ class OperationTests(unittest.TestCase):
         uploaded_last = png((32, 24), "gold")
         self.studio.set_ref("first", uploaded_first, "upload")
         self.studio.set_ref("last", uploaded_last, "upload")
-        provider = SimpleNamespace(id="fixture", key="secret")
+        def materials(editor, instruction, refs):
+            from draw_studio.workflows.dsh_daemon import _prepare_bridge_images
+            plan = editor.call("studio_rewrite_prompt", {"instruction": instruction})
+            self.assertEqual(plan["images"], _prepare_bridge_images([("稿件 1 · " + label, blob) for label, blob in refs]))
+            self.assertIn(instruction, plan["tasks"][0]["request"])
+            return plan
 
         # 1. Uploaded image ref with has_image=True.
         tools = EditorTools(self.runtime, {"topic": "", "workflow": {"steps": [], "name": "生图"}},
                             scope=self.scope, workspace="image",
                             composer={"mode": "image", "prompt": "Portrait", "has_image": True, "revision": "a" * 32})
-        with patch.object(self.studio.llm, "resolve", return_value=(provider, "demo")), \
-             patch.object(self.studio, "write_prompt_rich", return_value={"prompt": "Refined"}) as writer:
-            prop = tools.call("studio_rewrite_prompt", {"instruction": "Match lighting"})
-        kwargs = writer.call_args.kwargs
-        self.assertTrue(kwargs["editing"])
-        self.assertEqual(kwargs["override_images"], [("图1", uploaded_first)])
+        plan = materials(tools, "Match lighting", [("图1", uploaded_first)])
+        prop = tools.call("studio_rewrite_prompt", {"plan_id": plan["plan_id"], "texts": ["Refined"]})
         self.assertEqual(len(prop["references_used"]), 1)
 
         # 2. Mask source image.
@@ -1102,49 +1103,28 @@ class OperationTests(unittest.TestCase):
         mask_tools = EditorTools(self.runtime, {"topic": "", "workflow": {"steps": [], "name": "生图"}},
                                  scope=self.scope, workspace="image",
                                  composer={"mode": "image", "prompt": "Swap coat", "has_image": True, "mask_id": mask["mask_id"]})
-        with patch.object(self.studio.llm, "resolve", return_value=(provider, "demo")), \
-             patch.object(self.studio, "write_prompt_rich", return_value={"prompt": "Masked"}) as writer:
-            mask_tools.call("studio_rewrite_prompt", {"instruction": "Red wool coat"})
-        self.assertEqual(writer.call_args.kwargs["override_images"], [("局部改图原图", mask_bytes)])
-        self.assertTrue(writer.call_args.kwargs["editing"])
+        materials(mask_tools, "Red wool coat", [("局部改图原图", mask_bytes)])
 
         # 3. Chain latest image.
         chain_tools = EditorTools(self.runtime, {"topic": "", "workflow": {"steps": [], "name": "生图"}},
                                   scope=self.scope, workspace="image",
                                   composer={"mode": "image", "prompt": "Next frame", "chain": True})
-        with patch.object(self.studio.llm, "resolve", return_value=(provider, "demo")), \
-             patch.object(self.studio, "write_prompt_rich", return_value={"prompt": "Chained"}) as writer:
-            chain_tools.call("studio_rewrite_prompt", {"instruction": "Pan left"})
-        self.assertEqual(writer.call_args.kwargs["override_images"], [("图1（最新生成作品）", mask_bytes)])
-        self.assertTrue(writer.call_args.kwargs["chain"])
+        materials(chain_tools, "Pan left", [("图1（最新生成作品）", mask_bytes)])
 
         # 4. FL2VA first + last frame roles, and L2VA tail-only role.
         fl_tools = EditorTools(self.runtime, {"topic": "", "workflow": {"steps": [], "name": "视频"}},
                                scope=self.scope, workspace="video",
                                composer={"mode": "video", "workflow": "fl2va", "prompt": "Dawn to dusk",
                                          "has_image": True, "has_last_image": True})
-        with patch.object(self.studio.llm, "resolve", return_value=(provider, "demo")), \
-             patch.object(self.studio, "write_prompt_rich", return_value={"prompt": "FL2VA"}) as writer:
-            fl_tools.call("studio_rewrite_prompt", {"instruction": "Smooth pan"})
-        self.assertEqual(writer.call_args.kwargs["override_images"], [
-            ("<Picture 1> (First Frame at 0.00s)", uploaded_first),
-            ("<Picture 2> (Last Frame at end)", uploaded_last),
-        ])
-        self.assertTrue(writer.call_args.kwargs["has_last_image"])
-        self.assertTrue(writer.call_args.kwargs["has_image"])
+        materials(fl_tools, "Smooth pan", [("<Picture 1> (First Frame at 0.00s)", uploaded_first),
+                                            ("<Picture 2> (Last Frame at end)", uploaded_last)])
 
         tail_tools = EditorTools(self.runtime, {"topic": "", "workflow": {"steps": [], "name": "视频"}},
                                  scope=self.scope, workspace="video",
                                  composer={"mode": "video", "workflow": "fl2va", "prompt": "Arrive at dusk",
                                            "has_image": False, "has_last_image": True})
-        with patch.object(self.studio.llm, "resolve", return_value=(provider, "demo")), \
-             patch.object(self.studio, "write_prompt_rich", return_value={"prompt": "L2VA"}) as writer:
-            tail_tools.call("studio_rewrite_prompt", {"instruction": "Slow reveal"})
-        self.assertEqual(writer.call_args.kwargs["override_images"], [
-            ("<Picture 1> (Last Frame at end)", uploaded_last),
-        ])
-        self.assertTrue(writer.call_args.kwargs["has_last_image"])
-        self.assertFalse(writer.call_args.kwargs["has_image"])
+        tail = materials(tail_tools, "Slow reveal", [("<Picture 1> (Last Frame at end)", uploaded_last)])
+        self.assertIn("L2VA", tail["tasks"][0]["request"])
 
     def test_edit_composer_chain_or_no_image_clears_inherited_mask_in_same_turn(self):
         from draw_studio.workflows.creative_service import ComposerContext

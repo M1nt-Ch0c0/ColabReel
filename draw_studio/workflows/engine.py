@@ -26,6 +26,7 @@ from ..generation.video_reference import VIDEO_TASKS, probe_reference_video
 from . import video, web_assets
 from .definitions import BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, render_template, upgrade_stored_workflow
 from .harness_errors import HarnessError
+from .prompt_rules import PromptConversation
 from .harness_store import SHOT_LISTS, HarnessStore, stamp_shots
 
 
@@ -924,6 +925,8 @@ class WorkflowEngine:
         out_fmt = "text" if cfg.get("output_format") == "text" else "storyboard"
         ctx = self._template_ctx(run, {"scene_count": scene_count})
         instruction = render_template(cfg.get("instruction") or "请围绕 {{topic}} 编写分镜。", ctx)
+        conversation = PromptConversation(run["id"], "workflow", step.get("name") or "分镜脚本",
+                                          run["id"], step["id"], self._cancel_event)
         self._set_step_progress(run["id"], step["id"], "正在调用 AI 导演撰写分镜脚本…")
 
         if out_fmt == "text":
@@ -934,6 +937,7 @@ class WorkflowEngine:
                 ],
                 temperature=0.5,
                 max_tokens=4096,
+                conversation=conversation,
             )
             return {"format": "text", "model": model, "text": raw.strip(), "scenes": []}
 
@@ -964,10 +968,11 @@ class WorkflowEngine:
             ],
             temperature=0.45,
             max_tokens=8192,
+            conversation=conversation,
         )
         parsed = _extract_json_object(raw)
         if not parsed or not isinstance(parsed.get("scenes"), list) or not parsed["scenes"]:
-            raise RuntimeError("AI 未返回合法的分镜 JSON，请重试或调整指令")
+            raise RuntimeError("助手回复中缺少含非空 scenes 数组的分镜 JSON，可在当前助手对话查看原文")
         scenes: list[dict[str, Any]] = []
         for idx, sc in enumerate(parsed["scenes"][:8], start=1):
             if not isinstance(sc, dict):
@@ -1266,6 +1271,7 @@ class WorkflowEngine:
         scenes = self._get_scenes(run, scenes_from) or kf_items or list(upstream.values())
         total = max(len(scenes), len(kf_items), 1)
         items: list[dict[str, Any]] = []
+        conversation = PromptConversation(run["id"], "workflow", "", run["id"], step["id"], self._cancel_event)
 
         for idx in range(total):
             if self._cancel_event.is_set():
@@ -1301,6 +1307,7 @@ class WorkflowEngine:
                 brief_parts.append(f"Director guidance: {extra_inst}")
             brief = "\n".join(brief_parts)
 
+            conversation.title = f"{step.get('name') or 'H3 视频提示词'} · 第 {sc_idx} 镜"
             res = self.studio.write_prompt_rich(
                 brief,
                 mode="video",
@@ -1308,6 +1315,7 @@ class WorkflowEngine:
                 num_frames=num_frames,
                 ref_count=len(override_images),
                 override_images=override_images,
+                conversation=conversation,
                 **({"video_task": task} if task else {}),
                 **({"has_last_image": True} if tail else {}),
             )

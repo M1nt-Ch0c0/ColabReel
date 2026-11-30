@@ -357,12 +357,12 @@ class HarnessToolTests(unittest.TestCase):
             composer = {"prompt": "A street flooded with cool light", "model": "image-model", "num_frames": 129}
             tools = EditorTools(runtime, snapshot, workspace="video", composer=composer)
             self.assertEqual(tools.call("studio_read_context", {})["composer"], composer)
-            provider = SimpleNamespace(id="fixture", key="secret")
-            with patch.object(runtime.studio.llm, "resolve", return_value=(provider, "test")), \
-                 patch.object(runtime.studio, "write_prompt_rich", return_value={"prompt": "New shot"}) as writer:
-                proposal = tools.call("studio_rewrite_prompt", {"instruction": "Warmer light"})
+            with patch.object(runtime.studio, "write_prompt_rich") as hidden_writer:
+                plan = tools.call("studio_rewrite_prompt", {"instruction": "Warmer light"})
+                self.assertIn("MiniMax", plan["tasks"][0]["guide"])
+                proposal = tools.call("studio_rewrite_prompt", {"plan_id": plan["plan_id"], "texts": ["New shot"]})
+                hidden_writer.assert_not_called()
             self.assertEqual((proposal["kind"], proposal["before"][0]["n"], proposal["after"][0]["text"]), ("composer", 0, "New shot"))
-            self.assertEqual(writer.call_args.kwargs["mode"], "video")
             self.assertEqual(runtime.harness_store.get_proposal(proposal["proposal_id"]), proposal)
             self.assert_code("approval_required", tools.call, "studio_apply_shot_edits", {"proposal_id": proposal["proposal_id"]})
             other = EditorTools(runtime, snapshot)

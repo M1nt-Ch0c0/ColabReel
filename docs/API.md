@@ -164,6 +164,7 @@ H="Authorization: Bearer $QP_TOKEN"
 ```json
 {"text": "雨夜霓虹街头，回头微笑", "mode": "image", "editing": false}
 ```
+- 浏览器传 `composer_scope` 和可选的 `conversation_key`，改写进入该工作区选中的助手会话。通过 `GET /api/workflows/agent/conversations/{key}/timeline` 可读取请求及最终回复，进行中的记录为 `working`。
 - `mode`：`image` 或 `video`
 - `editing`：`true` 表示这是改已有图片的指令
 - 尾帧单独改写时传 `workflow=fl2va, has_image=false, has_last_image=true`，首帧槽中已有的图片仍可供其他任务使用。
@@ -171,7 +172,7 @@ H="Authorization: Bearer $QP_TOKEN"
 - `workflow=ref2va` 时，`video_task` 可指定 `edit`、`continue` 或 `motion`。改写器根据用途、文字描述和选用的参考图写提示词，原视频由生成模型读取。
 - 可选的 `provider_id` 和 `model` 成对指定，省略时使用当前选择。返回 `{prompt, model, format, images_used}`。未配置模型返回 400，上游失败返回 502。
 
-工作台每次改写只提交一次模型请求。旧版 `/api/purge` 系列接口已弃用。读取返回 `enabled: false`，尝试更改固定设置返回 410，分类返回 `verdict: "disabled"`，探针返回 `ok: false` 和 `attempts: 0`。旧审计文件保留在 `$QP_ROOT/purge/audit.jsonl`。文件存在时清理接口返回 410。
+工作台每次改写向选中的对话提交一轮写作请求。旧版 `/api/purge` 系列接口已弃用。读取返回 `enabled: false`，尝试更改固定设置返回 410，分类返回 `verdict: "disabled"`，探针返回 `ok: false` 和 `attempts: 0`。旧审计文件保留在 `$QP_ROOT/purge/audit.jsonl`。文件存在时清理接口返回 410。
 
 ### `POST /api/generate`：提交任务（进持久化队列，异步执行）
 
@@ -395,7 +396,8 @@ H="Authorization: Bearer $QP_TOKEN"
 |---|---|---|
 | POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
-| GET | `/agent/conversations/{key}` | 读取对话、提案状态及关联操作。 |
+| GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
+| GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 |
 | DELETE | `/agent/conversations/{key}` | 清空/删除对话（回复进行中返回 409 `session_busy`）；删除活动会话时返回新建的 `next_active`。 |
 | GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
 | POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |
@@ -406,7 +408,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/agent/dsh/token/rotate` | 轮换配对码、原子落盘并断开现有连接（4001），返回最新 `DshStatus`。 |
 | GET | `/agent/plugins` | 读取工作台会话的内置能力及已连接宿主的插件、技能摘要。`preset` 为宿主报告的默认模式，未报告时为空字符串。 |
 | GET | `/runs/{run_id}/shots` | 按可选的 `step_id` 读取分镜、字段版本及关联作品。 |
-| POST | `/runs/{run_id}/steps/{step_id}/shots/rewrite` | 用 `instruction`、可选 `shot_ids`、`field`、`reference_round_ids` 创建候选。空镜头列表选择该步全部镜头，最多 8 镜。 |
+| POST | `/runs/{run_id}/steps/{step_id}/shots/rewrite` | 在运行的当前助手对话中创建候选。可传 `conversation_key` 指定该运行的已有对话，以及 `instruction`、`shot_ids`、`field`、`reference_round_ids`。空镜头列表选择该步全部镜头，最多 8 镜。 |
 | POST | `/agent/proposals/{proposal_id}/apply` | 分镜采用。默认 `atomicity=all`，`per_shot` 返回已写入项与冲突项。结果含 `undo_id`、`step_output` 和 `run_updated`。 |
 | POST | `/agent/proposals/{proposal_id}/reject` | 放弃待采用候选，返回提案。 |
 | POST | `/agent/undo/{undo_id}` | 校验分镜当前字段版本并撤销。凭据消费一次。 |

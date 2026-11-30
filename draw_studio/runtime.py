@@ -8,6 +8,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from .colab.client import ColabBackend
@@ -15,7 +16,7 @@ from .gallery import Store
 from .generation.studio import Studio
 from .logs import LogBuffer
 from .workflows.agent_plugins import prune_profiles
-from .workflows.copilot import HarnessSessions
+from .workflows.copilot import HarnessSessions, run_prompt_turn
 from .workflows.dsh_daemon import DshWebDaemon
 from .workflows.engine import WorkflowEngine
 from .workflows.harness_errors import HarnessError
@@ -44,6 +45,7 @@ class Runtime:
         self.studio.on_job_finished = self.operations.record_terminal
         self.dsh = DshWebDaemon(self)
         self.studio.dsh = self.dsh
+        self.studio.prompt_turn = partial(run_prompt_turn, self)
 
     @classmethod
     def open(cls, root: Path) -> Runtime:

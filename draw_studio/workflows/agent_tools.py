@@ -22,7 +22,7 @@ from ..logs import redact_secrets
 from . import creative_service as creative
 from .definitions import STEP_CATALOG, STEP_ID_RE, STEPS_MAX, VAR_RE, normalize_workflow_def, step_position, workflow_variables
 from .harness_errors import HarnessError
-from .shot_service import RewriteInput, ShotEdit, apply_shot_edits, read_shots, rewrite_prompt, undo_change
+from .shot_service import RewriteInput, ShotEdit, apply_shot_edits, finish_rewrite, prepare_rewrite, read_shots, rewrite_materials, undo_change
 from .engine import RUN_ID_RE
 
 
@@ -92,10 +92,10 @@ TOOLS = {
         "round_ids": array(TEXT, 32, minimum=1), "filename": TEXT}, ["op"])),
     "studio_read_shots": ("读取分镜或视频提示词步骤的镜头、字段版本、关联画面和片段。", obj({
         "run_id": TEXT, "step_id": TEXT})),
-    "studio_rewrite_prompt": ("为选定镜头或当前创作台生成待采用的提示词，保留已有内容。", obj({
+    "studio_rewrite_prompt": ("先传 instruction 读取当前素材和写作要求。在本轮写好各稿，再传 plan_id 和 texts 生成候选卡。", obj({
         "target": enum("shots", "composer"), "run_id": TEXT, "step_id": TEXT,
         "shot_ids": array(TEXT, 8), "field": enum("keyframe_prompt", "video_prompt", "prompt"), "instruction": TEXT,
-        "reference_round_ids": array(TEXT, LIMITS["refs_max"])}, ["instruction"])),
+        "reference_round_ids": array(TEXT, LIMITS["refs_max"]), "plan_id": TEXT, "texts": array(TEXT, 8, minimum=1)})),
     "studio_apply_shot_edits": ("用户明确要求写回时，按提案或镜头字段版本采用修改。", obj({
         "proposal_id": TEXT, "run_id": TEXT, "step_id": TEXT, "atomicity": enum("all", "per_shot"),
         "edits": array(obj({"shot_id": TEXT, "field": enum("keyframe_prompt", "video_prompt", "prompt", "audio_notes", "search_query"),
@@ -406,6 +406,8 @@ class EditorTools:
         self.refresh_run = False
         self.refresh_library = False
         self.cancel = None
+        self.writing_only = False
+        self.model = ""
         self.lock = threading.RLock()
 
     def _run(self):
@@ -451,6 +453,8 @@ class EditorTools:
 
     def _call(self, name: str, args: dict):
         with self.lock:
+            if self.writing_only:
+                raise HarnessError("invalid_argument", message="请直接在本轮回复中写成稿。")
             if name not in TOOLS:
                 raise ValueError("未知工具")
             if len(self.calls) >= 32:
@@ -799,6 +803,15 @@ class EditorTools:
         self.refresh_run = True
 
     def _rewrite(self, args):
+        if "plan_id" in args or "texts" in args:
+            if set(args) != {"plan_id", "texts"} or not isinstance(args["plan_id"], str):
+                raise HarnessError("invalid_argument")
+            plan = self.runtime.harness_store.get_proposal(args["plan_id"])
+            if not plan or plan["scope_key"] != self.scope or plan["status"] != "writing":
+                raise HarnessError("not_found")
+            result = finish_rewrite(self.runtime, plan, args["texts"], self.model or plan["model"])
+            self.proposal_ids.append(result["proposal_id"])
+            return result
         target = args.get("target", "shots" if self.workspace == "workflow" else "composer")
         data = {key: value for key, value in args.items() if key not in ("target", "run_id", "step_id")}
         if target == "composer":
@@ -815,9 +828,12 @@ class EditorTools:
                 data["shot_ids"] = [self.selected_shot]
         else:
             raise HarnessError("invalid_argument")
-        result = rewrite_prompt(self.runtime, RewriteInput.model_validate(data), scope=self.scope, cancel=self.cancel, **kwargs)
-        self.proposal_ids.append(result["proposal_id"])
-        return result
+        plan, jobs = prepare_rewrite(self.runtime, RewriteInput.model_validate(data), scope=self.scope, cancel=self.cancel, **kwargs)
+        materials = rewrite_materials(jobs)
+        plan.update(status="writing", after=[], writeset=[], model=self.model)
+        self.runtime.harness_store.save_proposal(plan)
+        return {"plan_id": plan["proposal_id"], **materials,
+                "next": "在当前对话中按 tasks 顺序撰写候选稿，再以 plan_id 和 texts 提交。"}
 
     def _apply_shots(self, args):
         atomicity = args.get("atomicity", "all")

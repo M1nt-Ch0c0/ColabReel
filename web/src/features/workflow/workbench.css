@@ -525,3 +525,6 @@
 .op-card .warnbox { margin-top: 8px; padding: 8px; flex-wrap: wrap; align-items: center; color: var(--fg); border-radius: var(--r-sm); }
 .op-card .warnbox svg { color: var(--warn); flex: none; }
 .op-f { justify-content: flex-end; flex-wrap: wrap; }
+.agent-writing-guide { margin: .25rem 0 .5rem; font-size: .82rem; }
+.agent-writing-guide summary { cursor: pointer; }
+.agent-writing-guide div { max-height: 16rem; overflow: auto; padding: .5rem; overflow-wrap: anywhere; }

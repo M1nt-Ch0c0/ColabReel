@@ -19,9 +19,8 @@ const REF_TASKS: [Draft['videoTask'], string][] = [
   ['images', '参考图'], ['edit', '翻修原片'], ['continue', '续拍下一段'], ['motion', '白模 + 人设'],
 ]
 
-function ComposerAssistant({ workspace }: { workspace: 'image' | 'video' }) {
-  const [open, setOpen] = useState(false)
-  const [scope] = useState(assistantComposerScope)
+function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video'; scope: string }) {
+  const [open, setOpen] = useState(() => new URLSearchParams(location.search).get('assistant') === 'open')
   const locked = useStore(s => !!s.sheet)
   const label = C.agent.workspace[workspace]
   return <WorkflowAgent binding={{
@@ -38,6 +37,7 @@ function ComposerAssistant({ workspace }: { workspace: 'image' | 'video' }) {
 }
 
 export function Composer() {
+  const [scope] = useState(assistantComposerScope)
   const ws = useStore(s => s.workspace)
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
@@ -78,6 +78,7 @@ export function Composer() {
       const useLegacy = (state.modelSource === 'legacy' || !dshReady) && !!state.llm?.active
       const active = useLegacy ? state.llm?.active : undefined
       const r = await api.rewrite({
+        composer_scope: scope,
         provider_id: active?.provider_id, model: active?.model,
         text: draft.idea.trim(), mode: video ? 'video' : 'image', workflow: draft.workflow, num_frames: draft.frames,
         video_task: videoTask,
@@ -87,7 +88,10 @@ export function Composer() {
         ref_count: keyframes ? Number(hasFirst) + Number(!!refs?.last.set)
           : video ? (draft.workflow === 't2va' || !useImages ? 0 : (refs?.items.length || 0)) : (editing ? (draft.chain || mask ? 1 : (refs?.items.length || 0)) : 0),
       })
-      patch({ prompt: r.prompt }); toast('已写入提示词', 'ok')
+      const current = useStore.getState()
+      if (current.workspace === ws && current.draft.prompt === draft.prompt && current.draft.idea === draft.idea) {
+        patch({ prompt: r.prompt }); toast('已写入提示词', 'ok')
+      } else toast('改写已保存在助手对话中', 'ok')
     } catch (e) { toast(e instanceof Error ? e.message : '改写失败', 'err') }
     setRewriting(false)
   }
@@ -218,7 +222,7 @@ export function Composer() {
         <button className="btn primary go" onClick={gen} disabled={grabbing}><Sparkles size={16} />{busy ? '加入队列' : '开始生成'}</button>
       </div>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
-      <ComposerAssistant workspace={video ? 'video' : 'image'} />
+      <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
     </aside>
   )
 }

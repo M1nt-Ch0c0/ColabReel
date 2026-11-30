@@ -109,6 +109,44 @@ def connected_fake_dsh(rt, extra=None):
 
 
 class BrowserTest(unittest.TestCase):
+    def test_rewrite_opens_current_chat_and_keeps_the_reply_on_reload(self):
+        with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_, host):
+            driver.get(url)
+            wait = WebDriverWait(driver, 12)
+            idea = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".composer textarea[rows='2']")))
+            idea.send_keys("HOLD_ACTIVE_TURN")
+            driver.find_element(By.CSS_SELECTOR, "button.rewrite").click()
+            try:
+                self.assertTrue(host.held.wait(4))
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "HOLD_ACTIVE_TURN"))
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+                driver.find_element(By.CSS_SELECTOR, ".agent-writing-guide summary").click()
+                self.assertIn("图像生成", driver.find_element(By.CSS_SELECTOR, ".agent-writing-guide").text)
+            finally:
+                host.release.set()
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "late"))
+            self.assertEqual(driver.find_element(By.CSS_SELECTOR, ".composer textarea[rows='4']").get_attribute("value"), "late")
+            driver.get(url + "/?assistant=open")
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "late"))
+            self.assertEqual(len(driver.find_elements(By.CSS_SELECTOR, ".agent-exchange")), 1)
+
+    def test_shot_rewrite_adds_candidate_to_open_chat(self):
+        with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_, host):
+            run = rt.workflows.create_run({"workflow": {"name": "Shot rewrite", "steps": [{"id": "script", "type": "llm_script"}]}})
+            rt.workflows.update_step_output(run["id"], "script", {"scenes": [{"title": "Arrival", "keyframe_prompt": "Dusk"}]})
+            driver.get(f"{url}/?workflow={run['id']}")
+            wait = WebDriverWait(driver, 12)
+            wait.until(EC.element_to_be_clickable((By.ID, "workflow-step-script"))).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".scene-h button"))).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".shot-ai input"))).send_keys("HOLD_ACTIVE_TURN", Keys.ENTER)
+            try:
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-log .agent-working")))
+            finally:
+                host.release.set()
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "late"))
+            card = (By.CSS_SELECTOR, ".agent-log .proposal[data-state='pending']")
+            wait.until(EC.text_to_be_present_in_element(card, "late"))
+
     def test_failed_job_text_wraps_and_delete_survives_reload(self):
         for route in ("/", "/legacy"):
             with self.subTest(route=route), signed_in_browser() as (rt, driver, url):
