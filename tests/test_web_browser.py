@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -109,6 +110,31 @@ def connected_fake_dsh(rt, extra=None):
 
 
 class BrowserTest(unittest.TestCase):
+    def test_proposal_actions_sync_between_the_chat_and_the_shot(self):
+        with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+            run = rt.workflows.create_run({"workflow": {"steps": [{"id": "script", "name": "测试分镜", "type": "llm_script"}]}})
+            rid = run["id"]
+            rt.workflows.update_step_output(rid, "script", {"scenes": [{"title": "第一镜", "keyframe_prompt": "Wide stage"}]})
+            driver.get(f"{url}/?workflow={rid}")
+            wait = WebDriverWait(driver, 8)
+            wait.until(EC.element_to_be_clickable((By.ID, "workflow-step-script"))).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".scene-h button"))).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".shot-ai input"))).send_keys("Warmer stage light", Keys.ENTER)
+
+            def card(variant, status):
+                return f'.proposal[data-variant="{variant}"][data-state="{status}"]'
+
+            for variant in ("panel", "inline"):
+                wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, card(variant, "pending"))))
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, card("panel", "pending") + " footer .primary"))).click()
+            for variant in ("panel", "inline"):
+                wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, card(variant, "applied"))),
+                           f"{variant} did not show the applied proposal")
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, card("inline", "applied") + " footer[data-controls='applied'] .ghost"))).click()
+            for variant in ("inline", "panel"):
+                wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, card(variant, "undone"))),
+                           f"{variant} did not show the undone proposal")
+
     def test_rewrite_opens_current_chat_and_keeps_the_reply_on_reload(self):
         with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_, host):
             driver.get(url)
@@ -129,6 +155,101 @@ class BrowserTest(unittest.TestCase):
             driver.get(url + "/?assistant=open")
             wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "late"))
             self.assertEqual(len(driver.find_elements(By.CSS_SELECTOR, ".agent-exchange")), 1)
+
+    def test_regenerated_candidate_belongs_to_its_new_exchange(self):
+        with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+            run = rt.workflows.create_run({"workflow": {"steps": [{"id": "script", "type": "llm_script"}]}})
+            rid = run["id"]
+            rt.workflows.update_step_output(rid, "script", {"scenes": [{"title": "Arrival", "keyframe_prompt": "Dusk"}]})
+            original = workflow_api.rewrite_shots(rid, "script", workflow_api.InlineRewrite(instruction="Warm light"), rt)
+            with rt.harness_store.transaction() as db:
+                db.execute("UPDATE proposals SET expires_at=? WHERE proposal_id=?",
+                           (original["created_at"] - 1, original["proposal_id"]))
+            driver.get(f"{url}/?workflow={rid}&assistant=open")
+            wait = WebDriverWait(driver, 8)
+            expired = ".agent-log .proposal[data-state='expired']"
+            new_card = ".agent-exchange:last-child .proposal[data-state='pending']"
+            wait.until(EC.element_to_be_clickable((By.XPATH, "//article[@data-state='expired']//button[.='重新生成']"))).click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, new_card)))
+            states = [[p.get_attribute("data-state") for p in row.find_elements(By.CSS_SELECTOR, ".proposal")]
+                      for row in driver.find_elements(By.CSS_SELECTOR, ".agent-log .agent-exchange")]
+            self.assertEqual(states, [["expired"], ["pending"]])
+            wait.until(EC.element_to_be_clickable((By.XPATH, "//article[@data-state='expired']//button[.='保留现稿']"))).click()
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, expired)))
+            driver.find_element(By.CSS_SELECTOR, ".agent-head > button:last-child").click()
+            workflow_api.rewrite_shots(rid, "script", workflow_api.InlineRewrite(instruction="Another light cue"), rt)
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "Another light cue"))
+            self.assertFalse(driver.find_elements(By.CSS_SELECTOR, expired))
+
+    def test_observer_receives_late_proposal_after_one_failed_poll(self):
+        with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url), ThreadPoolExecutor() as pool:
+            run = rt.workflows.create_run({"workflow": {"steps": [{"id": "script", "type": "llm_script"}]}})
+            rid = run["id"]
+            rt.workflows.update_step_output(rid, "script", {"scenes": [{"keyframe_prompt": "Dusk"}]})
+            saving, release = threading.Event(), threading.Event()
+            save, read = rt.harness_store.save_proposal, workflow_api._conversation_rows
+            reads = 0
+
+            def delayed_save(proposal):
+                saving.set()
+                if not release.wait(10):
+                    raise TimeoutError("observer did not follow up")
+                save(proposal)
+
+            def timeline(key, state, *, timeline):
+                nonlocal reads
+                if timeline and key == rid:
+                    reads += 1
+                    if reads == 2:
+                        release.set()
+                        raise HarnessError("internal_error", status=503)
+                return read(key, state, timeline=timeline)
+
+            with patch.object(rt.harness_store, "save_proposal", side_effect=delayed_save), \
+                 patch.object(workflow_api, "_conversation_rows", side_effect=timeline):
+                request = pool.submit(workflow_api.rewrite_shots, rid, "script", workflow_api.InlineRewrite(instruction="Warmer light"), rt)
+                try:
+                    self.assertTrue(saving.wait(4))
+                    driver.get(f"{url}/?workflow={rid}&assistant=open")
+                    wait = WebDriverWait(driver, 8)
+                    wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "camera tracks"))
+                    wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-log .proposal[data-state='pending']")))
+                    self.assertGreaterEqual(reads, 3)
+                finally:
+                    release.set()
+                self.assertEqual(request.result(timeout=3)["status"], "pending")
+
+    def test_inflight_operation_list_keeps_prior_and_new_approval_cards(self):
+        with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+            scope = "cr_" + "c" * 32
+            driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
+            rt.operations.create(scope, "first-approval", normalize_job({"mode": "image", "prompt": "First stage"}))
+            started, release = threading.Event(), threading.Event()
+            list_operations = rt.operations.list
+
+            def delayed_list(key=None, limit=24):
+                snapshot = list_operations(key, limit)
+                if key == scope and limit == 24 and not started.is_set():
+                    started.set()
+                    if not release.wait(10):
+                        raise TimeoutError("test operation list was not released")
+                return snapshot
+
+            with patch.object(rt.operations, "list", side_effect=delayed_list):
+                driver.get(url + "/?assistant=open")
+                wait = WebDriverWait(driver, 8)
+                card = ".agent-log .op-card[data-state='awaiting_approval']"
+                try:
+                    self.assertTrue(started.wait(4))
+                    spec = {"op": "submit_image", "idempotency_key": "second-approval", "spec": {"prompt": "Second stage"}}
+                    box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+                    box.send_keys("USE_CREATIVE_TOOL " + json.dumps(["studio_generation", spec]), Keys.ENTER)
+                    wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, card)))
+                finally:
+                    release.set()
+                wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, card)) == 2,
+                           "the pending list lost the older operation after the new card arrived")
 
     def test_shot_rewrite_adds_candidate_to_open_chat(self):
         with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_, host):

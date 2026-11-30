@@ -611,6 +611,7 @@ const mockDshStatus: DshStatus = {
   error: '',
 }
 const conversations = new Map<string, SavedAgentExchange[]>()
+const activeRewrites = new Map<string, string>()
 const mockSessions = new Map<string, AgentSession>()
 
 function writingKey(scope: string, requested?: string | null) {
@@ -980,7 +981,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
           return proposal ? [proposalView(proposal)] : []
         }),
       }))
-      return ok({ exchanges })
+      return ok(action === 'timeline' ? { exchanges, writing: [...activeRewrites.values()].includes(id) } : { exchanges })
     }
     if (method === 'DELETE' && !action) {
       const deletedRow = mockSessions.get(id)
@@ -1569,16 +1570,19 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         const key = writingKey(run.id, input.conversation_key)
         if (!key) return agentError(400, 'invalid_argument')
         const result = mockRewrite(run, step, input)
-        await new Promise(resolve => setTimeout(resolve, 450))
         if (typeof result === 'string') {
           recordMockUse('studio_rewrite_prompt', started, result)
           return agentError(result === 'not_found' ? 404 : result === 'running_locked' ? 409 : 400, result)
         }
-        recordMockUse('studio_rewrite_prompt', started, undefined, result.proposal_id)
-        result.scope_key = key
-        proposals.set(result.proposal_id, result)
-        rememberWriting(run.id, 'workflow', result.target.instruction, result.after.map(row => row.text).join('\n'), [result], key)
-        return ok(result)
+        activeRewrites.set(result.proposal_id, key)
+        try {
+          await new Promise(resolve => setTimeout(resolve, 450))
+          recordMockUse('studio_rewrite_prompt', started, undefined, result.proposal_id)
+          result.scope_key = key
+          proposals.set(result.proposal_id, result)
+          rememberWriting(run.id, 'workflow', result.target.instruction, result.after.map(row => row.text).join('\n'), [result], key)
+          return ok(result)
+        } finally { activeRewrites.delete(result.proposal_id) }
       }
       if (action === 'steps' && seg[5] === 'output' && method === 'POST') {
         const { shot_edits: edits } = body<{ shot_edits?: ShotEdit[] }>(raw)

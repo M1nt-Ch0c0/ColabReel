@@ -796,8 +796,9 @@ function ShotOutputs({ runId, stepId, shots, field, styleBible, disabled, editor
     if (target !== undefined && !disabled) input.current?.focus({ preventScroll: true })
   }, [target, disabled])
 
-  function saveProposal(id: string, proposal?: Proposal) {
+  function saveProposal(id: string, proposal?: Proposal, previousId?: string) {
     setProposals(current => {
+      if (previousId && current[id]?.proposal_id !== previousId) return current
       if (proposal && id === batch) return { [batch]: proposal }
       const next = { ...current }
       if (proposal) {
@@ -864,7 +865,8 @@ function ShotOutputs({ runId, stepId, shots, field, styleBible, disabled, editor
     return <AnimatePresence initial={false}>
       {proposal && <WorkflowProposal key={proposal.proposal_id} variant="inline" proposal={proposal}
         disabled={disabled || waiting !== undefined} changed={changed} beforeWrite={editor.flush}
-        onChange={next => saveProposal(id, next)} onUpdate={editor.receive} onDismiss={() => saveProposal(id)} />}
+        onChange={next => saveProposal(id, next, proposal.proposal_id)} onUpdate={editor.receive}
+        onDismiss={() => saveProposal(id, undefined, proposal.proposal_id)} />}
     </AnimatePresence>
   }
 
