@@ -139,8 +139,19 @@ jobs:
           DOKPLOY_APP_ID: ${{ secrets.DOKPLOY_APP_ID }}
           CF_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-          FULL_IMAGE: ${{ env.IMAGE_REPO }}@${{ steps.publish.outputs.digest }}
+          FULL_IMAGE: ${{ steps.meta.outputs.full_image }}
+          EXPECTED_DIGEST: ${{ steps.publish.outputs.digest }}
         run: |
+          # Dokploy Registry Swarm retags the image and requires a tag, not a digest reference.
+          if ! live_digest=$(docker buildx imagetools inspect "$FULL_IMAGE" --format '{{.Manifest.Digest}}'); then
+            echo "::error::Could not verify the deployment image tag."
+            exit 1
+          fi
+          if [[ -z "$EXPECTED_DIGEST" || "$live_digest" != "$EXPECTED_DIGEST" ]]; then
+            echo "::error::The deployment image tag does not match the verified build digest."
+            exit 1
+          fi
+
           HDRS=(-H "Content-Type: application/json" -H "x-api-key: ${DOKPLOY_API_KEY}")
           if [ -n "${CF_ID}" ] && [ -n "${CF_SECRET}" ]; then
             HDRS+=(-H "CF-Access-Client-Id: ${CF_ID}" -H "CF-Access-Client-Secret: ${CF_SECRET}")
