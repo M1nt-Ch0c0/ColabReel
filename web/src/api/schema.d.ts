@@ -46,9 +46,13 @@ export interface components {
             }[];
             /**
              * State
-             * @constant
+             * @enum {string}
              */
-            state: "done";
+            state: "working" | "done" | "error" | "stopped";
+            /** Instructions */
+            instructions?: string | null;
+            /** Images */
+            images?: string[];
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
@@ -569,6 +573,19 @@ export interface components {
              */
             time_s?: number;
         };
+        /** InlineRewrite */
+        InlineRewrite: {
+            /** Shot Ids */
+            shot_ids?: string[];
+            /** Field */
+            field?: ("keyframe_prompt" | "video_prompt" | "prompt") | null;
+            /** Instruction */
+            instruction: string;
+            /** Reference Round Ids */
+            reference_round_ids?: string[];
+            /** Conversation Key */
+            conversation_key?: string | null;
+        };
         /** InterruptTurn */
         InterruptTurn: {
             /** Turn Id */
@@ -1027,6 +1044,10 @@ export interface components {
         };
         /** Rewrite */
         Rewrite: {
+            /** Composer Scope */
+            composer_scope?: string | null;
+            /** Conversation Key */
+            conversation_key?: string | null;
             /** Text */
             text: string;
             /**
@@ -1079,17 +1100,6 @@ export interface components {
             provider_id?: string | null;
             /** Model */
             model?: string | null;
-        };
-        /** RewriteInput */
-        RewriteInput: {
-            /** Shot Ids */
-            shot_ids?: string[];
-            /** Field */
-            field?: ("keyframe_prompt" | "video_prompt" | "prompt") | null;
-            /** Instruction */
-            instruction: string;
-            /** Reference Round Ids */
-            reference_round_ids?: string[];
         };
         /** RewriteResult */
         RewriteResult: {

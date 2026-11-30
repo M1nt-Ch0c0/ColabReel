@@ -232,6 +232,11 @@ class DshBridge:
         if not isinstance(req_id, str) or not req_id:
             return
         try:
+            if path == "/tool" and isinstance(body, dict) and body.get("name") == "studio_rewrite_prompt":
+                with self._lock:
+                    supports_chat = self._host_status.get("prompt_chat")
+                if not supports_chat:
+                    raise HarnessError("plugin_unavailable", message="请更新助手端 ColabReel 插件以在当前对话内改写")
             result = await asyncio.to_thread(self._bridge.handle, path, body if isinstance(body, dict) else {})
             reply = {"type": "rpc_from_studio", "req_id": req_id, "ok": True, "result": result}
         except HarnessError as exc:
@@ -585,6 +590,8 @@ class DshBridge:
         provider: str | None = None,
         model: str | None = None,
         timeout_seconds: float = 180.0,
+        images=(),
+        local_history=(),
     ) -> str:
         bridge = self.ensure_started()
         if cancel.is_set():
@@ -595,12 +602,19 @@ class DshBridge:
             "turn_id": turn_id,
             "message": message,
             "history": history,
+            **({"local_history": local_history} if local_history else {}),
             "timeout_seconds": deadline_seconds,
             **({"context_note": context_note} if context_note else {}),
             **({"command": command} if command else {}),
             **({"provider": provider} if provider else {}),
             **({"model": model} if model else {}),
         }
+        if images:
+            with self._lock:
+                supports_images = self._host_status.get("prompt_chat")
+            if not supports_images:
+                raise HarnessError("plugin_unavailable", message="请更新助手端 ColabReel 插件以发送聊天参考图")
+            payload["images"] = _prepare_bridge_images(images)
 
         ev_queue: queue.Queue = queue.Queue()
         with self._lock:
@@ -679,7 +693,8 @@ class DshBridge:
 
                     kind = ev.get("type")
                     if kind == "session":
-                        emit({"type": "session", "state": ev.get("state", "new"), "process_id": ev.get("process_id", 0)})
+                        emit({"type": "session", "state": ev.get("state", "new"), "process_id": ev.get("process_id", 0),
+                              "model": ev.get("model", "")})
                     elif kind == "usage":
                         emit({"type": "_usage", "hit": int(ev.get("hit") or 0), "miss": int(ev.get("miss") or 0)})
                     elif kind == "tool_call":
@@ -697,7 +712,8 @@ class DshBridge:
                             emit(event)
                     elif kind == "done":
                         answer = str(ev.get("message") or "")
-                        return answer
+                        # The RPC reply follows host cleanup. A subsequent shot can then reuse this session.
+                        continue
                     elif kind == "error":
                         code = str(ev.get("code") or "model_error")
                         if code == "host_disconnected":

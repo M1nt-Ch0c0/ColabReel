@@ -372,6 +372,24 @@ class HarnessStore:
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row) if row else None
 
+    def prompt_session(self, scope: str, workspace: str, run_id: str | None, selected: str | None = None) -> str:
+        with self.transaction() as db:
+            if selected:
+                row = db.execute("SELECT scope FROM agent_sessions WHERE key=?", (selected,)).fetchone()
+                if row and row["scope"] == scope:
+                    return selected
+                if selected != scope or row:
+                    raise ValueError("当前对话不属于这个工作区")
+            active = db.execute("SELECT key FROM agent_sessions WHERE scope=? AND active=1", (scope,)).fetchone()
+            if active:
+                return active["key"]
+            now = self._iso_now()
+            db.execute("""INSERT INTO agent_sessions
+                       (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
+                       VALUES(?,?,'',?,?,0,'',1,?,?) ON CONFLICT(key) DO UPDATE SET active=1""",
+                       (scope, scope, workspace, run_id, now, now))
+            return scope
+
     def create_session(
         self,
         *,

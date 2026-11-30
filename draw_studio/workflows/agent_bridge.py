@@ -185,7 +185,7 @@ class ToolBridge:
                         config_update["if_revision"] = snapshot_revision
                     self.runtime.workflows.update_run_config(editor.run_id, config_update)
                 if name == "studio_rewrite_prompt":
-                    proposal_id = value["proposal_id"]
+                    proposal_id = value.get("proposal_id")
                 if name in ("studio_generation", "studio_jobs") and args.get("op") in ("submit_image", "submit_video", "retry"):
                     if "operation" in value:
                         updates["operations"] = [value["operation"]]

@@ -16,6 +16,7 @@ from ..generation.catalog import LIMITS, VIDEO_WORKFLOWS
 from ..generation.video_reference import VIDEO_TASKS
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_store import PROPOSAL_TTL, SHOT_FIELDS, SHOT_LISTS, UNDO_TTL, dump, shot_seq
+from .prompt_rules import PromptConversation, build_rewrite_prompt
 
 ShotId = Annotated[str, Field(pattern=r"^sh_[a-f0-9]{12}$")]
 RoundId = Annotated[str, Field(pattern=r"^[0-9]{3,7}$")]
@@ -366,7 +367,7 @@ def _composer_images(runtime, options, mode, explicit):
     return attached, used_refs, {"editing": False, "chain": False, "has_image": bool(attached), "has_last_image": False}
 
 
-def _writer(runtime, text, mode, *, options, image_data, provider, model):
+def _writer_options(mode, options, image_data):
     frames = options.get("num_frames", 124)
     safe_frames = frames if type(frames) is int else 124
     video_mode = options.get("workflow", "t2va")
@@ -377,28 +378,14 @@ def _writer(runtime, text, mode, *, options, image_data, provider, model):
         item if isinstance(item, tuple) else (f"图{number}" if mode == "image" else f"<Picture {number}>", item)
         for number, item in enumerate(image_data, 1)
     ]
-    try:
-        kwargs = {"provider_id": provider.id, "model": model} if provider is not None else {}
-        result = runtime.studio.write_prompt_rich(
-            text, mode=mode, editing=bool(options.get("editing", mode == "image" and bool(override))),
-            workflow=video_mode, num_frames=safe_frames, ref_count=len(override),
-            chain=bool(options.get("chain")),
-            has_image=bool(options.get("has_image", bool(override))),
-            override_images=override,
-            video_task=video_task if isinstance(video_task, str) and video_task in VIDEO_TASKS else None,
-            has_last_image=bool(options.get("has_last_image")),
-            **kwargs,
-        )
-    except (LlmError, ValueError, RuntimeError, OSError) as exc:
-        raise HarnessError("model_error") from exc
-    prompt = result.get("prompt") if isinstance(result, dict) else None
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise HarnessError("model_error")
-    return prompt[:LIMITS["prompt_max"]]
+    return dict(mode=mode, editing=bool(options.get("editing", mode == "image" and bool(override))),
+                workflow=video_mode, num_frames=safe_frames, ref_count=len(override), override_images=override,
+                chain=bool(options.get("chain")), has_image=bool(options.get("has_image", bool(override))),
+                video_task=video_task if isinstance(video_task, str) and video_task in VIDEO_TASKS else None,
+                has_last_image=bool(options.get("has_last_image")))
 
 
-def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_id=None, composer=None, cancel=None,
-                   record_model=None):
+def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_id=None, composer=None, cancel=None):
     instruction = request.instruction.strip()
     if not instruction or len(set(request.shot_ids)) != len(request.shot_ids):
         raise HarnessError("invalid_argument")
@@ -429,35 +416,7 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
                 key: rows[sid][1][key] for key in ("video_round_id", "video_task", "last_frame_round_id") if key in rows[sid][1]
             }}) for sid in ids]
 
-    provider, model = None, ""
-    dsh = getattr(runtime, "dsh", None)
-
-    def _dsh_default_target() -> tuple[Any | None, str]:
-        if dsh is None:
-            return None, ""
-        st = dsh.status(wait=False)
-        dm = st.get("default_model") or {}
-        if not (st.get("routable") and dm.get("provider") and dm.get("model")):
-            return None, ""
-        dm_provider, dm_model = str(dm["provider"]), str(dm["model"])
-        if dm_provider.startswith("studio-"):
-            try:
-                return runtime.studio.llm.resolve(dm_provider[len("studio-"):], dm_model)
-            except (LlmError, ValueError):
-                return None, dm_model
-        return None, dm_model
-
-    provider, model = _dsh_default_target()
-    if not model:
-        try:
-            provider, model = runtime.studio.llm.resolve()
-        except (LlmError, ValueError) as exc:
-            if dsh is not None and dsh.enabled and not dsh.connected:
-                raise host_disconnected_error() from exc
-            raise HarnessError("model_unconfigured") from exc
-    if record_model:
-        record_model(model, provider.key if provider else "")
-    before, after, reads, writes = [], [], [], []
+    before, reads, jobs = [], [], []
     refs = {}
     for shot, options in targets:
         if cancel and cancel.is_set():
@@ -497,15 +456,12 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
         brief = f"修改要求：{instruction}\n现有提示词：\n{original}"
         if title := shot.get("title"):
             brief = f"镜头：{title}\n{brief}"
-        value = _writer(runtime, brief, mode, options=writer_options,
-                        image_data=references, provider=provider, model=model)
+        runtime.studio.validate_rewrite_request(brief)
+        jobs.append((brief, _writer_options(mode, writer_options, references)))
         before.append({"shot_id": sid, "n": n, "text": original})
-        after.append({"shot_id": sid, "n": n, "text": value})
         if sid:
-            version = {"shot_id": sid, "field": field, "generation": shot["generation"],
-                       "expected_version": shot["field_versions"][field]}
-            reads.append(version)
-            writes.append({**version, "value": value})
+            reads.append({"shot_id": sid, "field": field, "generation": shot["generation"],
+                          "expected_version": shot["field_versions"][field]})
     if cancel and cancel.is_set():
         raise HarnessError("turn_stopped")
     now = int(time.time())
@@ -514,11 +470,83 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
                 "target": {"shot_ids": [item["shot_id"] for item in reads], "field": field, "instruction": instruction,
                            **({"workspace": composer["mode"]} if composer is not None else {}),
                            "reference_round_ids": list(explicit), "conflicts": []},
-                "readset": reads, "writeset": writes, "before": before, "after": after,
-                "references_used": list(refs.values()), "model": model, "status": "pending", "undo_id": None,
+                "readset": reads, "before": before,
+                "references_used": list(refs.values()), "status": "pending", "undo_id": None,
                 "created_at": now, "expires_at": now + PROPOSAL_TTL}
-    runtime.harness_store.save_proposal(proposal)
+    return proposal, jobs
+
+
+def finish_rewrite(runtime, proposal, texts, model):
+    if not isinstance(texts, list) or len(texts) != len(proposal["before"]) or not all(isinstance(t, str) for t in texts):
+        raise HarnessError("invalid_argument", message="请按镜头顺序提供每一条候选提示词")
+    try:
+        values = [runtime.studio.clean_rewrite(text) for text in texts]
+    except RuntimeError as exc:
+        raise HarnessError("model_error", message=str(exc)) from exc
+    proposal = {**proposal, "model": model,
+                "after": [{**old, "text": text} for old, text in zip(proposal["before"], values)],
+                "writeset": [{**version, "value": text} for version, text in zip(proposal["readset"], values)]}
+    if proposal["status"] == "writing":
+        with runtime.harness_store.transaction() as db:
+            updated = db.execute("""UPDATE proposals SET status='pending', model=?, after_json=?, writeset_json=?
+                                 WHERE proposal_id=? AND status='writing' AND expires_at>?""",
+                                 (model, dump(proposal["after"]), dump(proposal["writeset"]),
+                                  proposal["proposal_id"], int(time.time())))
+            if not updated.rowcount:
+                raise HarnessError("revision_conflict")
+        proposal["status"] = "pending"
+    else:
+        runtime.harness_store.save_proposal(proposal)
     return proposal
+
+
+def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_id=None, composer=None, cancel=None,
+                   record_model=None):
+    proposal, jobs = prepare_rewrite(runtime, request, scope=scope, run_id=run_id, step_id=step_id,
+                                     composer=composer, cancel=cancel)
+    try:
+        provider, model, _ = runtime.studio._resolve_llm_target()
+    except (LlmError, ValueError) as exc:
+        if runtime.dsh.enabled and not runtime.dsh.connected:
+            raise host_disconnected_error() from exc
+        raise HarnessError("model_unconfigured") from exc
+    if record_model:
+        record_model(model, provider.key if provider else "")
+    options = {"provider_id": provider.id, "model": model} if provider is not None else {}
+    conversation = PromptConversation(run_id or scope, "workflow" if run_id else composer["mode"], "",
+                                      run_id, step_id or "", cancel, key=scope)
+    texts = []
+    for index, (brief, params) in enumerate(jobs):
+        if cancel and cancel.is_set():
+            raise HarnessError("turn_stopped")
+        n = proposal["before"][index]["n"]
+        conversation.title = f"改写第 {n} 镜提示词" if run_id else "改写创作台提示词"
+        if index == len(jobs) - 1:
+            conversation.proposal_id = proposal["proposal_id"]
+        try:
+            result = runtime.studio.write_prompt_rich(brief, conversation=conversation, **params, **options)
+        except (LlmError, ValueError, RuntimeError, OSError) as exc:
+            raise HarnessError("model_error", message=str(exc)) from exc
+        texts.append(result.get("prompt"))
+        model = result.get("model") or model
+    if cancel and cancel.is_set():
+        raise HarnessError("turn_stopped")
+    return finish_rewrite(runtime, proposal, texts, model)
+
+
+def rewrite_materials(jobs):
+    """Describe the writing task to the assistant already handling the user's turn."""
+    from .dsh_daemon import _prepare_bridge_images
+
+    tasks, images = [], []
+    for index, (brief, params) in enumerate(jobs, 1):
+        refs = params["override_images"]
+        guide, request, _ = build_rewrite_prompt(brief, mode=params["mode"], workflow=params["workflow"],
+            editing=params["editing"], num_frames=params["num_frames"], attached=refs, eff_refs=len(refs),
+            video_task=params["video_task"], has_last_image=params["has_last_image"])
+        tasks.append({"request": request, "guide": guide})
+        images.extend((f"稿件 {index} · {label}", blob) for label, blob in refs)
+    return {"tasks": tasks, "images": _prepare_bridge_images(images)}
 
 
 def _diff(patches, rows, numbers=()):

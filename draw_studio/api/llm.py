@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, SecretStr
 
 from ..generation.catalog import DEFAULTS
 from ..generation.masked_edit import source_image
+from ..workflows.prompt_rules import PromptConversation
 from .core import State, readable
 
 router = APIRouter(prefix="/api", tags=["改写模型"])
@@ -56,6 +57,8 @@ class ProbeResult(BaseModel):
 
 
 class Rewrite(BaseModel):
+    composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
+    conversation_key: str | None = Field(default=None, pattern=r"^(?:as|cr)_[a-f0-9]{32}$")
     text: str = Field(min_length=1, max_length=3000)
     mode: Literal["image", "video"] = "image"
     editing: bool = False
@@ -128,7 +131,10 @@ def rewrite(body: Rewrite, s: State):
     if not text:
         raise HTTPException(400, "请描述想生成的内容（不超过 3000 字）")
     try:
-        options = body.model_dump(exclude={"text", "edit_source_id"})
+        options = body.model_dump(exclude={"text", "edit_source_id", "composer_scope", "conversation_key"})
+        conversation = PromptConversation.composer(body.mode, body.composer_scope)
+        conversation.key = s.harness_store.prompt_session(conversation.scope, body.mode, None, body.conversation_key)
+        options["conversation"] = conversation
         if body.edit_source_id and body.mode == "image":
             options.update(editing=True, override_images=[("局部改图原图", source_image(s.store, body.edit_source_id))])
         return s.studio.write_prompt_rich(text, **options)

@@ -108,6 +108,7 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
             "connected": True,
             "ready": True,
             "pid": os.getpid(),
+            "prompt_chat": True,
             "host_profile": "web",
             "host_version": "0.1.0-fixture",
             "plugin_version": "1.0.0",
@@ -241,8 +242,17 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
                             "name": tool_name,
                             "args": arguments,
                         })
+                        if tool_name == "studio_rewrite_prompt" and "plan_id" in rpc_res:
+                            rpc_res = await rpc_to_studio(sock, "/tool", {
+                                "session_id": session_id, "name": tool_name,
+                                "args": {"plan_id": rpc_res["plan_id"],
+                                         "texts": ["The camera tracks low through warm evening light." for task in rpc_res["tasks"]]},
+                            })
                         answer = json.dumps(rpc_res, ensure_ascii=False)
                         await emit({"type": "usage", "hit": 8, "miss": 6})
+                    elif "\n\n写作要求\n" in message:
+                        answer = ('{"scenes":[{"keyframe_prompt":"空舞台的全景","audio_notes":"风声"}]}'
+                                  if '"scenes"' in message else "The camera tracks low through warm evening light.")
                     elif "USE_TIMING" in message:
                         call_id = "call_" + uuid.uuid4().hex
                         await emit({"type": "tool_call", "name": "studio_shot_timing", "call_id": call_id, "args": {}})

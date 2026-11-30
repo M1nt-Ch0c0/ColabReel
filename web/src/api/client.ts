@@ -14,6 +14,19 @@ export class ApiError extends Error {
 }
 
 type Body = unknown
+export const promptChatEvent = 'colabreel:prompt-chat'
+
+export function showPromptChat(scope: string, finished = false) {
+  const detail: { scope: string; finished: boolean; key?: string } = { scope, finished }
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(promptChatEvent, { detail }))
+  return detail.key
+}
+
+async function inPromptChat<T>(scope: string | null | undefined, submit: (key?: string) => Promise<T>): Promise<T> {
+  const key = scope ? showPromptChat(scope) : undefined
+  try { return await submit(key) }
+  finally { if (scope) showPromptChat(scope, true) }
+}
 type Handler = (method: string, path: string, body: Body, query: URLSearchParams) => Promise<{ status: number; json?: unknown; text?: string }>
 let mockHandler: Handler | null = null
 export const installMock = (h: Handler) => { mockHandler = h }
@@ -131,7 +144,7 @@ export const api = {
   storage: () => get<Storage>('api/storage'),
 
   generate: (p: GeneratePayload) => post<{ ok: true; jobs: { id: string; status: string }[] }>('api/generate', p),
-  rewrite: (b: RewriteBody) => post<RewriteResult>('api/prompt', b),
+  rewrite: (b: RewriteBody) => inPromptChat(b.composer_scope, key => post<RewriteResult>('api/prompt', { ...b, conversation_key: key ?? b.conversation_key })),
   stop: (clear_queue = false) => post('api/stop', { clear_queue }),
   release: () => post('api/release'),
   unqueue: (id: string) => del(`api/queue/${enc(id)}`),
@@ -218,7 +231,7 @@ export const api = {
     rotateDshToken: () => post<DshStatus>('api/workflows/agent/dsh/token/rotate'),
     shots: (id: string, step?: string) => get<{ shots: Shot[] }>(`api/workflows/runs/${enc(id)}/shots${step ? '?step_id=' + enc(step) : ''}`),
     rewriteShots: (id: string, step: string, body: RewriteInput) =>
-      post<Proposal>(`api/workflows/runs/${enc(id)}/steps/${enc(step)}/shots/rewrite`, body),
+      inPromptChat(id, key => post<Proposal>(`api/workflows/runs/${enc(id)}/steps/${enc(step)}/shots/rewrite`, { ...body, conversation_key: key })),
     applyProposal: (id: string, body: ProposalAction) => post<ShotWriteResult>(`api/workflows/agent/proposals/${enc(id)}/apply`, body),
     rejectProposal: (id: string) => post<Proposal>(`api/workflows/agent/proposals/${enc(id)}/reject`),
     undoShots: (id: string) => post<ShotWriteResult>(`api/workflows/agent/undo/${enc(id)}`),

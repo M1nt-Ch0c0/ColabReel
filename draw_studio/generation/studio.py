@@ -29,7 +29,7 @@ from ..gallery import Store
 from ..llm import Providers, chat
 from ..logs import LogBuffer
 from ..proxy import ProxyProfiles
-from ..workflows.prompt_rules import build_rewrite_prompt, load_h3_guide
+from ..workflows.prompt_rules import PromptConversation, build_rewrite_prompt, load_h3_guide
 from .catalog import (
     COMFY_PRESETS_MAX, DEFAULTS, GPUS, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX,
     VIDEO_WORKFLOWS,
@@ -135,6 +135,7 @@ class Studio:
         self._comfy_presets: list[dict] = []
         self._studio_presets: list[dict] = []
         self.dsh = None
+        self.prompt_turn = None
         self.proxies = ProxyProfiles(root, secret, self.queue_state_path, on_change=self._proxy_changed, log=log)
 
     def _proxy_changed(self) -> None:
@@ -1056,14 +1057,56 @@ class Studio:
                     return self._resolve_dsh_selection(res_sel)
             raise
 
+    def _write_in_chat(self, conversation, guide, user, images, provider, model, use_dsh,
+                       *, temperature, max_tokens, timeout):
+        def direct(history):
+            content = user
+            if images:
+                content = [{"type": "text", "text": user}]
+                for label, blob in images:
+                    content.extend([{"type": "text", "text": f"{label}:"},
+                                    {"type": "image_url", "image_url": {"url": self._encode_vision_image(blob)}}])
+            messages = [{"role": "system", "content": guide},
+                        *({"role": m["role"], "content": m["text"]} for m in history),
+                        {"role": "user", "content": content}]
+            return chat(provider, model, messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+
+        if self.prompt_turn is None:
+            # Standalone Studio instances have no assistant or conversation store.
+            return direct([]), model
+        native_provider = None
+        if provider is not None and self.dsh.connected:
+            status = self.dsh.status(wait=False)
+            route = f"studio-{provider.id}"
+            if route in status.get("routable_providers", ()):
+                native_provider = route
+        return self.prompt_turn(conversation, guide, user, images, model, timeout=timeout,
+                                direct=None if use_dsh or native_provider else direct, native_provider=native_provider)
+
     def call_llm(self, messages: list[dict], *, temperature: float = 0.4,
-                 max_tokens: int = 8192, timeout: int = 180) -> tuple[str, str]:
+                 max_tokens: int = 8192, timeout: int = 180, conversation: PromptConversation | None = None) -> tuple[str, str]:
         provider, model, use_dsh = self._resolve_llm_target(ensure_dsh_on_fallback=False)
+        if conversation is not None:
+            return self._write_in_chat(conversation, messages[0]["content"], messages[1]["content"], [],
+                                       provider, model, use_dsh, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
         if use_dsh:
             res = self.dsh.complete_llm(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
             return res["text"], res["model"]
         return chat(provider, model, messages, temperature=temperature,
                     max_tokens=max_tokens, timeout=timeout), model
+
+    @staticmethod
+    def validate_rewrite_request(text: str):
+        if _minor_sexual_request(text):
+            raise RuntimeError("不能改写涉及未成年人的性内容")
+
+    def clean_rewrite(self, raw: str) -> str:
+        content = self._clean_prompt_output(raw)
+        if content.startswith("REFUSED_MINOR"):
+            raise RuntimeError("不能改写涉及未成年人的性内容")
+        if not content or self._rewrite_refused(content):
+            raise RuntimeError("模型没有返回可用的提示词")
+        return content[: LIMITS["prompt_max"]]
 
     def write_prompt_rich(
         self,
@@ -1081,9 +1124,9 @@ class Studio:
         model: str | None = None,
         video_task: str | None = None,
         has_image: bool = True,
+        conversation: PromptConversation | None = None,
     ) -> dict[str, Any]:
-        if _minor_sexual_request(text):
-            raise RuntimeError("不能改写涉及未成年人的性内容")
+        self.validate_rewrite_request(text)
         provider, model, use_dsh = self._resolve_llm_target(provider_id, model, ensure_dsh_on_fallback=True)
 
         wf = workflow if workflow in {"t2va", "fl2va", "ref2va"} else "t2va"
@@ -1108,25 +1151,9 @@ class Studio:
             enhanced_rewrite=bool(provider and provider.enhanced_rewrite),
         )
 
-        user_content: Any = user_text
-        if attached and not use_dsh:
-            user_content = [{"type": "text", "text": user_text}]
-            for label, blob in attached:
-                user_content.append({"type": "text", "text": f"{label}:"})
-                user_content.append({"type": "image_url", "image_url": {"url": self._encode_vision_image(blob)}})
-        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}]
-        if use_dsh:
-            result = self.dsh.complete_llm(messages, images=attached, temperature=0.4, max_tokens=8192, timeout=180)
-            raw = result["text"]
-            model = result.get("model") or model
-        else:
-            raw = chat(provider, model, messages, temperature=0.4, max_tokens=8192, timeout=180)
-        content = self._clean_prompt_output(raw)
-        if content.startswith("REFUSED_MINOR"):
-            raise RuntimeError("不能改写涉及未成年人的性内容")
-        if not content or self._rewrite_refused(content):
-            raise RuntimeError("模型没有返回可用的提示词")
-        content = content[: LIMITS["prompt_max"]]
+        raw, model = self._write_in_chat(conversation or PromptConversation.composer(mode), system_prompt, user_text,
+                                         attached, provider, model, use_dsh, temperature=0.4, max_tokens=8192, timeout=180)
+        content = self.clean_rewrite(raw)
         self.log(f"已通过 {model} 改写提示词（{fmt_label}，{len(content)} 字）")
         return {
             "prompt": content,

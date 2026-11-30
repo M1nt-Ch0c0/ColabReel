@@ -83,7 +83,9 @@ class AgentExchange(BaseModel):
     user: str
     answer: str
     tools: list[dict]
-    state: Literal["done"]
+    state: Literal["working", "done", "error", "stopped"]
+    instructions: str | None = None
+    images: list[str] = Field(default_factory=list)
     proposals: list[Proposal] = Field(default_factory=list)
     operation_id: str | None = None
 
@@ -382,6 +384,9 @@ def agent_conversation(key: str, s: State):
         raise HarnessError("invalid_argument")
     store = s.harness_store
     exchanges = recent_exchanges(s.root, key)
+    pending = s.harness_sessions.pending_prompt(key)
+    if pending and all(row["id"] != pending["id"] for row in exchanges):
+        exchanges.append(dict(pending))
     for row in exchanges:
         ids = row.get("proposal_ids")
         row["proposals"] = [store.public_proposal(proposal) for pid in ids[-2:] if isinstance(pid, str)
@@ -553,14 +558,21 @@ def run_shots(run_id: str, s: State, step_id: Annotated[str | None, Query(max_le
     return {"shots": read_shots(s, run_id, step_id)}
 
 
+class InlineRewrite(RewriteInput):
+    conversation_key: str | None = Field(default=None, pattern=r"^(?:as_[a-f0-9]{32}|wr_[A-Za-z0-9_-]{4,48})$")
+
+
 @router.post("/runs/{run_id}/steps/{step_id}/shots/rewrite", response_model=Proposal)
-def rewrite_shots(run_id: str, step_id: str, body: RewriteInput, s: State):
+def rewrite_shots(run_id: str, step_id: str, body: InlineRewrite, s: State):
     call = {"type": "tool", "call_id": "rewrite", "name": "studio_rewrite_prompt"}
     metrics = TurnTelemetry(s, uuid.uuid4().hex, run_id if RUN_ID_RE.fullmatch(run_id) else "", "")
     metrics.observe({**call, "ok": None})
     code = "internal_error"
     try:
-        proposal = rewrite_prompt(s, body, scope=run_id, run_id=run_id, step_id=step_id, record_model=metrics.record_model)
+        if not RUN_ID_RE.fullmatch(run_id) or not s.workflows.get_run(run_id):
+            raise HarnessError("not_found")
+        key = s.harness_store.prompt_session(run_id, "workflow", run_id, body.conversation_key)
+        proposal = rewrite_prompt(s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model)
         metrics.observe({**call, "ok": True, "_proposal_id": proposal["proposal_id"]})
         return proposal
     except HarnessError as exc:

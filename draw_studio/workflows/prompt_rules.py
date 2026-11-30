@@ -1,13 +1,32 @@
 """Prompt-rewriting rules and skill reference loaders shared between dsh skills and Studio."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
 from ..generation.parameters import clamp
 from ..generation.video_reference import VIDEO_TASKS
 
 H3_SKILL_DIR = Path(__file__).resolve().parent / "prompts" / "h3"
+
+
+@dataclass
+class PromptConversation:
+    scope: str
+    workspace: str
+    title: str
+    run_id: str | None = None
+    step_id: str = ""
+    cancel: Event | None = None
+    key: str | None = None
+    proposal_id: str | None = None
+
+    @classmethod
+    def composer(cls, mode: str, scope: str | None = None):
+        # API clients without a browser scope share a discoverable Studio conversation.
+        return cls(scope or "cr_" + "0" * 32, mode, "改写视频提示词" if mode == "video" else "改写图片提示词")
 
 
 def load_h3_guide(kind: str) -> str:
