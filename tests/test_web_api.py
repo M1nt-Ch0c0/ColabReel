@@ -26,6 +26,7 @@ from PIL import Image
 ROOT = Path(sys.argv[1]).resolve() if __name__ == "__main__" and len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app import create_app
+from draw_studio.api import workflows as workflow_api
 from draw_studio.llm import Providers
 from draw_studio.proxy import ProxyProfiles, install_websocket_socks_support
 from draw_studio.workflows.engine import WorkflowEngine
@@ -160,6 +161,17 @@ class WebTests(unittest.TestCase):
                 self.assertIn("HOLD_ACTIVE_TURN", row["user"])
                 self.assertEqual(history(scope), [])
                 self.assertIn(row["instructions"], host.requests[-1][-1]["content"])
+                read_history = workflow_api.recent_exchanges
+
+                def complete_during_read(root, conversation):
+                    rows = read_history(root, conversation)
+                    host.release.set()
+                    waiting.result(timeout=3)
+                    return rows
+
+                with patch.object(workflow_api, "recent_exchanges", side_effect=complete_during_read):
+                    crossing, = history(key)
+                    self.assertEqual(crossing["id"], row["id"])
             finally:
                 host.release.set()
             self.assertEqual(waiting.result().json()["prompt"], "late")
@@ -190,6 +202,41 @@ class WebTests(unittest.TestCase):
             self.assertEqual(history(rid), [])
             self.assertEqual(len(host.session_history[run_key]), 4)
             self.req("POST", "/api/prompt", json={**body, "conversation_key": run_key}, expected=400)
+
+    def test_timeline_keeps_polling_until_the_shot_proposal_is_saved(self):
+        run = self.s.workflows.create_run({"workflow": {"steps": [{"id": "script", "type": "llm_script"}]}})
+        rid = run["id"]
+        self.s.workflows.update_step_output(rid, "script", {"scenes": [
+            {"keyframe_prompt": "Wide stage"}, {"keyframe_prompt": "Close-up"},
+        ]})
+        path = f"/api/workflows/agent/conversations/{rid}/timeline"
+        rewrite = f"/api/workflows/runs/{rid}/steps/script/shots/rewrite"
+        saving, release = threading.Event(), threading.Event()
+        save = self.s.harness_store.save_proposal
+
+        def delayed_save(proposal):
+            saving.set()
+            if not release.wait(4):
+                raise TimeoutError("test did not release proposal save")
+            save(proposal)
+
+        with stateful_model(self.root, runtime=self.s, url=self.url), ThreadPoolExecutor() as pool, \
+             patch.object(self.s.harness_store, "save_proposal", side_effect=delayed_save):
+            future = pool.submit(self.req, "POST", rewrite, json={"instruction": "Warmer light"})
+            try:
+                self.assertTrue(saving.wait(3))
+                timeline = self.req("GET", path).json()
+                self.assertEqual([row["state"] for row in timeline["exchanges"]], ["done", "done"])
+                self.assertEqual(timeline["exchanges"][-1]["proposals"], [])
+                self.assertTrue(timeline.get("writing", False), "A reader would stop polling before the card exists")
+                self.assertEqual(self.req("DELETE", path.removesuffix("/timeline"), expected=409).json()["code"], "session_busy")
+            finally:
+                release.set()
+            proposal = future.result().json()
+        timeline = self.req("GET", path).json()
+        self.assertFalse(timeline["writing"])
+        self.assertEqual([p["proposal_id"] for p in timeline["exchanges"][-1]["proposals"]],
+                         [proposal["proposal_id"]])
 
     def test_stateful_harness_across_turns_and_cancellation(self):
         key = uuid.uuid4().hex

@@ -1,6 +1,6 @@
 import { Check, X } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from '../../api/client'
 import type { Proposal, RunShotUpdate, ShotConflict } from '../../api/types'
 import { applyAssistantComposerPrompt, assistantComposerPrompt, useStore } from '../../store/store'
@@ -8,6 +8,14 @@ import { expand, fade, instant, quick, spring } from '../../ui/motion'
 import { AGENT_COPY as C, errorCopy, shotLabel, type ProposalField, type ProposalState } from './agentCopy'
 import { ConflictBar, type ConflictKind } from './ConflictBar'
 import { proposalDiff } from './proposalDiff'
+
+const proposalUpdates = new EventTarget()
+
+export function publishProposalStatus(proposal: Proposal) {
+  if (proposal.status !== 'pending') {
+    proposalUpdates.dispatchEvent(new CustomEvent(proposal.proposal_id, { detail: proposal }))
+  }
+}
 
 type ShotText = { n: number; before: string; after: string }
 interface ProposalCardProps {
@@ -167,6 +175,16 @@ export function WorkflowProposal({ proposal, variant, changed, disabled, animate
   const [busy, setBusy] = useState<'applying' | 'undoing' | 'other'>()
   const [status, setStatus] = useState<ConflictKind>()
   const [hideConflict, setHideConflict] = useState(false)
+  useEffect(() => {
+    function receive(event: Event) {
+      const next = (event as CustomEvent<Proposal>).detail
+      if (proposal.status === next.status || proposal.status === 'undone') return
+      onChange(next)
+      setStatus(undefined)
+    }
+    proposalUpdates.addEventListener(proposal.proposal_id, receive)
+    return () => proposalUpdates.removeEventListener(proposal.proposal_id, receive)
+  }, [proposal.proposal_id, proposal.status, onChange])
   const locked = disabled || !!busy
   const conflicts = proposal.target.conflicts ?? []
   const nums = conflictNumbers(proposal, conflicts)
@@ -204,7 +222,7 @@ export function WorkflowProposal({ proposal, variant, changed, disabled, animate
         if (!applyAssistantComposerPrompt(current, before)) { toast(C.toast.undoBlocked, 'err'); return }
         try {
           const result = await api.wf.undoComposer(id, current)
-          onChange(result.proposal)
+          publishProposalStatus(result.proposal)
           setStatus(undefined)
         } catch (err) {
           applyAssistantComposerPrompt({ workspace: current.workspace, prompt: before }, after)
@@ -213,7 +231,7 @@ export function WorkflowProposal({ proposal, variant, changed, disabled, animate
         return
       }
       const result = await api.wf.undoShots(id)
-      onChange(result.proposal ?? { ...proposal, status: 'undone' })
+      publishProposalStatus(result.proposal ?? { ...proposal, status: 'undone' })
       setStatus(undefined)
       onUpdate(result.run_updated, result.step_output)
     } catch (err) {
@@ -238,7 +256,7 @@ export function WorkflowProposal({ proposal, variant, changed, disabled, animate
         const wrote = current.prompt === before && applyAssistantComposerPrompt(current, after)
         try {
           const result = await api.wf.applyComposer(proposal.proposal_id, current)
-          onChange(result.proposal)
+          publishProposalStatus(result.proposal)
           setStatus(undefined)
           const id = result.proposal.undo_id
           toast(C.toast.applied, 'ok', id ? { label: C.toast.undo, fn: () => void undo(id) } : undefined)
@@ -251,7 +269,7 @@ export function WorkflowProposal({ proposal, variant, changed, disabled, animate
       const result = await api.wf.applyProposal(proposal.proposal_id, {
         atomicity: proposal.before.length > 1 ? 'per_shot' : 'all',
       })
-      if (result.proposal) onChange(result.proposal)
+      if (result.proposal) publishProposalStatus(result.proposal)
       setStatus(undefined)
       onUpdate(result.run_updated, result.step_output)
       if (variant === 'panel' && result.applied.length) {
@@ -271,7 +289,7 @@ export function WorkflowProposal({ proposal, variant, changed, disabled, animate
   async function reject() {
     setBusy('other')
     try {
-      onChange(await api.wf.rejectProposal(proposal.proposal_id))
+      publishProposalStatus(await api.wf.rejectProposal(proposal.proposal_id))
       setStatus(undefined)
       if (variant === 'inline') onDismiss()
     } catch (err) {
@@ -297,8 +315,8 @@ export function WorkflowProposal({ proposal, variant, changed, disabled, animate
       const replacement = await api.wf.rewriteShots(runId, stepId, {
         shot_ids: ids, field: target.field, instruction: target.instruction, reference_round_ids: target.reference_round_ids,
       })
-      onChange(replacement)
-      setStatus(undefined)
+      // The chat renders the replacement on the new writing exchange. The shot has one inline slot.
+      if (variant === 'inline') onChange(replacement)
     } catch (err) { report(err) }
     finally { setBusy(undefined) }
   }

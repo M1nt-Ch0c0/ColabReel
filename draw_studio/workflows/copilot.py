@@ -9,6 +9,8 @@ import secrets
 import shutil
 import threading
 import time
+from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import agent_plugins
@@ -83,6 +85,7 @@ class HarnessSessions:
         self.lock = threading.Lock()
         self.active_turns: dict[str, tuple[str, threading.Event]] = {}
         self.prompt_exchanges: dict[str, dict] = {}
+        self.shot_rewrites: Counter[str] = Counter()
 
     def register_turn(self, key: str, turn_id: str | None, cancel: threading.Event, exchange=None):
         with self.lock:
@@ -92,9 +95,21 @@ class HarnessSessions:
             if exchange is not None:
                 self.prompt_exchanges[key] = exchange
 
-    def pending_prompt(self, key: str):
+    @contextmanager
+    def track_shot_rewrite(self, key: str):
         with self.lock:
-            return self.prompt_exchanges.get(key)
+            self.shot_rewrites[key] += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.shot_rewrites[key] -= 1
+                if not self.shot_rewrites[key]:
+                    del self.shot_rewrites[key]
+
+    def timeline_activity(self, key: str):
+        with self.lock:
+            return self.prompt_exchanges.get(key), key in self.active_turns or key in self.shot_rewrites
 
     def clear_turn(self, key: str):
         with self.lock:
@@ -111,11 +126,11 @@ class HarnessSessions:
 
     def is_turn_active(self, key: str) -> bool:
         with self.lock:
-            return key in self.active_turns
+            return key in self.active_turns or key in self.shot_rewrites
 
     def active_keys(self) -> set[str]:
         with self.lock:
-            return set(self.active_turns)
+            return self.active_turns.keys() | self.shot_rewrites.keys()
 
     def forget(self, root, key, *, expired=None, saved=None, on_forget=None):
         folder = agent_plugins.profile_home(root) / "conversations" / key

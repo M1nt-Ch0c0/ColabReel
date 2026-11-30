@@ -25,7 +25,7 @@ import {
 import { ConflictBar } from './ConflictBar'
 import { ModelPicker } from './ModelPicker'
 import { OperationCard, operationActive, operationReconciling } from './OperationCard'
-import { WorkflowProposal } from './ProposalCard'
+import { publishProposalStatus, WorkflowProposal } from './ProposalCard'
 import { SessionHistoryDrawer, type PendingAction } from './SessionHistoryDrawer'
 import { buildCommands, matchModel, type SlashCommand } from './slashCommands'
 import { ToolBadges } from './ToolBadges'
@@ -50,6 +50,7 @@ export interface AgentBinding {
 interface Exchange extends Omit<SavedAgentExchange, 'state'> {
   state: 'working' | 'done' | 'error' | 'stopped' | 'stale'
   fresh?: boolean
+  dismissedProposalIds?: string[]
   applied?: string
   action?: AgentRunRequest | null
   version?: string
@@ -128,6 +129,7 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
         ...row,
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
         applied: own?.applied, action: own?.action, version: own?.version, proposals,
+        dismissedProposalIds: own?.dismissedProposalIds,
         operation_id: row.operation_id ?? own?.operation_id,
       })
     }
@@ -331,7 +333,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const ver = operationVersion.current
       try {
         const result = await api.wf.operations(activeKey)
-        if (active && ver === operationVersion.current) rememberOperations(result.operations, true)
+        if (!active) return
+        if (ver !== operationVersion.current) {
+          // A streamed or local update won the race. Fetch a fresh list even if every card is idle.
+          timer = window.setTimeout(poll, 0)
+          return
+        }
+        rememberOperations(result.operations, true)
       } catch { /* The next poll will reload the ledger. */ }
       if (!active) return
       if (operationRef.current.some(op => operationActive(op.state))) {
@@ -372,13 +380,18 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (!open || !activeKey || resolvedScope !== scopeKey) return
     let active = true
     let timer = 0
+    let pending = exchangeRef.current.some(row => row.state === 'working')
+    let failed = false
     async function load() {
-      let pending = false
       try {
-        const { exchanges: saved } = await api.wf.conversation(activeKey)
-        pending = saved.some(row => row.state === 'working')
+        const { exchanges: saved, writing } = await api.wf.conversation(activeKey)
+        pending = !!writing || saved.some(row => row.state === 'working')
+        failed = false
         if (active) setExchanges(current => mergeHistory(saved, current))
-      } catch { if (active) toast(C.toast.historyFailed, 'err') }
+      } catch {
+        if (active && !failed) toast(C.toast.historyFailed, 'err')
+        failed = true
+      }
       if (active && (watchPrompts || pending)) timer = window.setTimeout(load, 1200)
     }
     void load()
@@ -614,11 +627,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     setExchanges(rows => rows.map(row => row.id === id ? { ...row, ...patch } : row))
   }
 
-  function updateProposal(exchangeId: string, previousId: string, proposal?: Proposal) {
+  function updateProposal(proposal: Proposal) {
     setExchanges(rows => rows.map(row => {
-      if (!row.proposals || (row.id !== exchangeId && proposal?.proposal_id !== previousId)) return row
-      return { ...row, proposals: row.proposals.flatMap(item => item.proposal_id !== previousId ? [item] : proposal ? [proposal] : []) }
+      if (!row.proposals?.some(item => item.proposal_id === proposal.proposal_id)) return row
+      return { ...row, proposals: savedProposals([proposal], row.proposals) }
     }))
+  }
+
+  function dismissProposal(exchangeId: string, proposalId: string) {
+    setExchanges(rows => rows.map(row => row.id === exchangeId
+      ? { ...row, dismissedProposalIds: [...(row.dismissedProposalIds ?? []), proposalId] } : row))
   }
 
   function fill(text: string, opts?: { force?: boolean }) {
@@ -690,10 +708,14 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       })
       controller.signal.throwIfAborted()
       const proposals = done.proposals ?? []
-      for (const proposal of proposals) updateProposal(id, proposal.proposal_id, proposal)
+      for (const proposal of proposals) {
+        updateProposal(proposal)
+        publishProposalStatus(proposal)
+      }
       const updates = done.run_updated ?? []
       for (const update of updates) latest.current.onShotUpdate?.(update)
-      amend(id, { answer: done.message, proposals })
+      setExchanges(rows => rows.map(row => row.id === id
+        ? { ...row, answer: done.message, proposals: savedProposals(proposals, row.proposals) } : row))
       if (done.operations?.length) {
         rememberOperations(done.operations)
         amend(id, { operation_id: done.operations.at(-1)?.operation_id })
@@ -1369,13 +1391,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     animate={{ opacity: 1, scale: 1 }} transition={reduce ? instant : { ...springSmall, delay: .05 }}>
                     <Check size={12} />{item.applied}
                   </motion.span>}
-                  {item.proposals?.slice(-2).map(proposal => <WorkflowProposal key={proposal.proposal_id} proposal={proposal}
+                  {item.proposals?.filter(p => !item.dismissedProposalIds?.includes(p.proposal_id)).slice(-2).map(proposal => <WorkflowProposal key={proposal.proposal_id} proposal={proposal}
                     variant="panel" animateEntry={!!item.fresh && !preview} disabled={!!preview || locked || !connected || busy || binding.status === 'running'}
                     beforeWrite={() => latest.current.beforeSend?.() ?? Promise.resolve(true)}
                     onUpdate={(update, output) => latest.current.onShotUpdate?.(update, output)}
-                    onChange={next => updateProposal(item.id, proposal.proposal_id, next)}
+                    onChange={updateProposal}
                     onRegenerateComposer={() => void send(proposal.target.instruction)}
-                    onDismiss={() => updateProposal(item.id, proposal.proposal_id)} />)}
+                    onDismiss={() => dismissProposal(item.id, proposal.proposal_id)} />)}
                   {operation && <OperationCard key={operation.operation_id} operation={operation}
                     update={next => rememberOperations([next])} animateEntry={!!item.fresh && !preview} disabled={!!preview || locked || !connected}
                     reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />}

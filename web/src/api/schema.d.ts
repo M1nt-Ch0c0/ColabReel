@@ -341,6 +341,11 @@ export interface components {
         ConversationTimeline: {
             /** Exchanges */
             exchanges: components["schemas"]["TimelineExchange"][];
+            /**
+             * Writing
+             * @default false
+             */
+            writing?: boolean;
         };
         /** CreativeComfy */
         CreativeComfy: {
