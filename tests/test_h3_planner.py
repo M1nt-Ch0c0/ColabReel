@@ -97,6 +97,28 @@ def test_first_forward_never_sets_steady_cost_for_one_evaluation():
     assert step_statistics([200000, 1000, 3000])["steady"] == 2.
 
 
+def test_calibration_matches_load_transition_and_avoids_counting_device_wait_twice(tmp_path):
+    from draw_studio.colab.h3_telemetry import calibration, step_calibration
+    path = tmp_path / "j103.jsonl"
+    sig = "bf16/cpu/full/50/0"
+    events = [dict(event="device", checkpoint="ready"),
+              dict(event="plan", bucket="b-3", step_bucket="b", cache="checkpoint",
+                   signature=sig, previous_signature=None, stage_gib={})]
+    stages = {"probe": 1, "load": 5, "text_encoder": 10, "denoise.denoise": 60,
+              "denoise.after_denoise": 12, "decode.video": 4, "export": 1}
+    for name, duration in stages.items():
+        events.append(dict(event="stage_end", stage=name, ok=True, seconds=duration))
+    events.extend([dict(event="steps", device_ms=[50000, 20000]), dict(event="finish", status="ok")])
+    for seq, event in enumerate(events):
+        append_event(path, dict(v=2, attempt="prior", seq=seq, **event))
+    records = calibration(tmp_path)
+    assert records[0]["step_total_s"] == 70
+    terms = step_calibration(records, "b", {}, "ready")[sig]
+    assert terms == {"load": 5, "encode": 10, "output": 7, "first": 50}
+    assert "load" not in step_calibration(records, "b", {}, "missing")[sig]
+    assert "load" not in step_calibration(records, "b", {"signature": "other"}, "ready")[sig]
+
+
 def test_h3_selected_state_survives_visual_injection_and_trimming():
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers.models.qwen3_vl.modeling_qwen3_vl")

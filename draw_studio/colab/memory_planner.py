@@ -274,7 +274,7 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                 steady = timed.get("steady", steady)
                 enc_cost = ew / hw.pageable_h2d if em in ("resident", "full") else ew / hw.h2d + ew / hw.host_copy
                 other_copy = (0. if full_hit else enc_cost + vae / hw.pageable_h2d) + e_disk / hw.disk_read
-                est = dict(load=setup, encode=timed.get("encode", 2. + (enc / 1000) ** 1.3 + other_copy),
+                est = dict(load=timed.get("load", setup), encode=timed.get("encode", 2. + (enc / 1000) ** 1.3 + other_copy),
                            first_denoise=first, remaining_denoise=(evaluations - 1) * steady,
                            output=timed.get("output", 1. + features["frames"] / 24))
                 seconds = sum(est.values())

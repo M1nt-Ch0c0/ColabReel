@@ -145,6 +145,7 @@ class Trace:
         self.host_floor = 0.
         self.low_samples = 0
         self.step_times = {}
+        self.step_total_s = None
         self.forwards_submitted = 0
         self.completed_events = []
         self.done = {}
@@ -158,6 +159,7 @@ class Trace:
             print(PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False), flush=True)
             if event == "steps":
                 self.step_times = step_statistics(fields["device_ms"])
+                self.step_total_s = sum(fields["device_ms"]) / 1000
             if event == "shape" and self.shape_check and fields.get("rows"):
                 self.shape_check(fields["stage"], fields["rows"])
 
@@ -360,12 +362,17 @@ def calibration(directory, limit=48):
                         if kind in ("admission", "plan"):
                             row.update(bucket=ev["bucket"], signature=ev["signature"], cache=ev.get("cache", "pending"),
                                        predicted=ev["stage_gib"], step_bucket=ev.get("step_bucket"))
+                            if "previous_signature" in ev:
+                                row["previous_signature"] = ev["previous_signature"]
+                        elif kind == "device":
+                            row["checkpoint"] = ev.get("checkpoint")
                         elif kind == "stage_end" and ev.get("ok"):
                             row["stages"][ev["stage"]] = (ev["seconds"], ev.get("allocated", 0.))
                         elif kind == "copy":
                             row["overlap"] = ev.get("overlap", 0.)
                         elif kind == "steps":
                             row["step_times"] = step_statistics(ev["device_ms"])
+                            row["step_total_s"] = sum(ev["device_ms"]) / 1000
                         elif kind == "oom":
                             row["oom"] = True
                         elif kind == "finish":
@@ -380,13 +387,14 @@ def calibration(directory, limit=48):
             base = {k: row[k] for k in ("bucket", "signature", "cache")}
             base["attempt"] = attempt_id
             base["step_bucket"] = row.get("step_bucket")
+            base.update({k: row[k] for k in ("previous_signature", "checkpoint") if k in row})
             if row.get("oom"):
                 summaries.append(dict(base, oom=True))
             elif row.get("status") == "ok":
                 residual = positive_residuals({k: v[1] for k, v in row["stages"].items()}, row["predicted"])
                 summaries.append(dict(base, seconds=round(sum(s for k, (s, _) in row["stages"].items() if k != "probe"), 3),
                                       excess=max(residual.values(), default=0.), excess_by_stage=residual, overlap=row.get("overlap", 0.),
-                                      step_times=row.get("step_times", {}),
+                                      step_times=row.get("step_times", {}), step_total_s=row.get("step_total_s"),
                                       stage_seconds={k: val[0] for k, val in row["stages"].items()}))
     return summaries[:limit]
 
@@ -400,7 +408,7 @@ def step_statistics(milliseconds):
     return result
 
 
-def step_calibration(records, bucket, old):
+def step_calibration(records, bucket, old, checkpoint=None):
     grouped = {}
     seen = set()
     for row in records:
@@ -412,15 +420,25 @@ def step_calibration(records, bucket, old):
         sig = row["signature"]
         terms = grouped.setdefault(sig, {})
         stages = row.get("stage_seconds", {})
+        warm = old.get("precision") == sig.split("/")[0]
+        cache_match = row["cache"] == ("weights" if warm else "checkpoint")
+        if (cache_match and checkpoint == row.get("checkpoint") == "ready" and "previous_signature" in row
+                and row["previous_signature"] == old.get("signature") and "load" in stages):
+            terms.setdefault("load", []).append(stages["load"])
+        encode = sum(v for k, v in stages.items() if stage_role(k) == "encode")
         if any(stage_role(k) == "encode" for k in stages):
-            terms.setdefault("encode", []).append(sum(v for k, v in stages.items() if stage_role(k) == "encode"))
+            terms.setdefault("encode", []).append(encode)
         if any(k.split(".")[0] == "decode" for k in stages) and "export" in stages:
-            remaining = sum(v for k, v in stages.items() if k.split(".")[0] in ("media", "before_encode", "vae_encoder", "decode", "export")
-                            or k.startswith("denoise.") and k != "denoise.denoise")
+            if row.get("step_total_s") is not None and "load" in stages and encode:
+                # A CPU wait after the last forward may already be in the CUDA event envelope.
+                elapsed = sum(v for k, v in stages.items() if k != "probe")
+                remaining = max(0., elapsed - stages["load"] - encode - row["step_total_s"])
+            else:
+                remaining = sum(v for k, v in stages.items() if k.split(".")[0] in ("media", "before_encode", "vae_encoder", "decode", "export")
+                                or k.startswith("denoise.") and k != "denoise.denoise")
             terms.setdefault("output", []).append(remaining)
         for term, seconds in row.get("step_times", {}).items():
-            warm = old.get("precision") == sig.split("/")[0]
-            if term == "steady" or row["cache"] == ("weights" if warm else "checkpoint"):
+            if term == "steady" or cache_match:
                 terms.setdefault(term, []).append(seconds)
     return {sig: {k: statistics.median(v) for k, v in terms.items()} for sig, terms in grouped.items()}
 

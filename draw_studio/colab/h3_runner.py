@@ -205,6 +205,7 @@ class Attempt:
         self.stage_limits = stage_limits
         self.plan = None
         self.bucket = None
+        self.checkpoint = self.previous_signature = None
 
     def check_shape(self, stage, rows):
         import torch
@@ -268,6 +269,7 @@ class Attempt:
             snap = h3_telemetry.sample(torch)
             self.external_used = max(0., snap["gpu_total"] - snap["gpu_free"] - snap["reserved"])
             old = cache.get("plan") or {}
+            self.checkpoint, self.previous_signature = checkpoint, old.get("signature")
             resident = old.get("placement", {}).get("encoder") == "resident"
             gpu_credit = min(old.get("resident_weights", 0.), snap["allocated"]) if resident else 0.
             gpu = min(snap["gpu_total"], snap["gpu_free"] + max(0., snap["reserved"] - snap["allocated"]) + gpu_credit)
@@ -288,7 +290,7 @@ class Attempt:
             local = cache.setdefault("h3_observations", [])
             records = [*self.job.get("_h3_history", []), *local]
             history, past_failures = h3_telemetry.calibration_for(records, self.bucket, old)
-            step_samples = h3_telemetry.step_calibration(records, self.step_bucket, old)
+            step_samples = h3_telemetry.step_calibration(records, self.step_bucket, old, checkpoint)
             lora_key = tuple((x.get("repo_id"), x.get("weight_name")) for x in loras)
             sizes = cache.setdefault("h3_sizes", {}).setdefault((shape.workflow, v.get("checkpoint_revision"), backend, lora_key), {})
             headers = {}
@@ -391,6 +393,7 @@ class Attempt:
             self.cache_state = "checkpoint" if reload else "weights"
             self.trace.shape_check = self.check_shape
             self.trace.emit("plan", bucket=self.bucket, step_bucket=self.step_bucket, cache="checkpoint" if reload else "weights",
+                            previous_signature=self.previous_signature,
                             signature=plan["signature"], candidates=plan["candidate_count"],
                             workload=plan["features"], stage_gib=plan["stage_gib"],
                             component_gib=sizes.get(plan["precision"], {}), disk_backing=plan["disk_backing"],
@@ -456,7 +459,8 @@ def run(worker, job, token):
                 history.append(dict(attempt=trace.attempt, bucket=attempt.bucket, signature=attempt.plan["signature"],
                                     cache=attempt.cache_state, seconds=seconds, excess=max(bias.values(), default=0.),
                                     excess_by_stage=bias, overlap=overlap,
-                                    step_bucket=attempt.step_bucket, step_times=trace.step_times,
+                                    step_bucket=attempt.step_bucket, step_times=trace.step_times, step_total_s=trace.step_total_s,
+                                    previous_signature=attempt.previous_signature, checkpoint=attempt.checkpoint,
                                     stage_seconds={k: v["seconds"] for k, v in trace.done.items()}))
                 del history[:-48]
                 return
