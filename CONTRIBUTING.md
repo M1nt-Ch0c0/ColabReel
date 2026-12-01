@@ -36,7 +36,7 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 `main` 的必过检查为 `PR policy` 和 `PR CI`，合并前须解决逐行评审对话。[main 合并规则](.github/rulesets/main-pr-policy.json)
 
-如果另一条 PR 先合入，使用 GitHub 的 Update branch 或把最新 `origin/main` 合入候选分支，等待新 SHA 的产品检查和评审完成。每周或手动运行 **Product CI timing** 可查看实际合入前耗时，最近 20 个样本的 P95 超过 8 分钟时会给出提醒。
+如果另一条 PR 先合入，使用 GitHub 的 Update branch 或把最新 `origin/main` 合入候选分支，等待新 SHA 的产品检查和评审完成。每周或手动运行 **Product CI timing** 可查看合入前各 PR 的运行数、尝试数、失败、取消和实际等待时间。重叠运行只计时一次。最近 20 个样本最后一次成功检查的 P95 超过 8 分钟时会给出提醒。
 
 在仓库中也可用已登录的 GitHub CLI 只读复核某个 PR。命令会列出检查结果和对应的评审报告链接。
 
@@ -63,7 +63,7 @@ npm --prefix web run dev:mock
 
 ## 在本地复核 PR CI
 
-Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件，经由真实的提交接口、队列、文件传输和作品库验收成功、远端错误及释放流程。`Upstream compatibility` 在 worker、模型目录或探针变化时另行运行，也支持手动运行及每周巡检。它匿名核对 HF 文件清单，在 CPU 上加载固定版本及上游最新版本的 Diffusers、ComfyUI 与 GGUF 节点，核对工作流节点和端口。两条路径都无需 Colab 凭据、模型权重或 GPU。上游故障显示在独立检查中，详细 SHA 见 Actions 摘要。
+Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件，经由真实的提交接口、队列、文件传输和作品库验收成功、远端错误及释放流程。`Upstream compatibility` 在 worker、模型目录或探针变化时另行运行，也支持手动运行及每周巡检。它匿名核对 HF 文件清单，在 CPU 上加载固定版本及上游最新版本的 Diffusers、ComfyUI 与 GGUF 节点，核对工作流节点、端口和连线两端的类型，包括展开的多参考图输入。两条路径都无需 Colab 凭据、模型权重或 GPU。上游故障显示在独立检查中，详细 SHA 见 Actions 摘要。
 
 使用 Python 3.13、Node 22、pnpm 10.32.1、ffmpeg/ffprobe 和支持 H.264/AAC 的 Chrome，ChromeDriver 需与浏览器匹配。激活 Python 虚拟环境后在仓库根目录运行以下命令。
 
@@ -77,9 +77,11 @@ python .github/scripts/run_tests.py core
 python .github/scripts/run_tests.py browser
 ```
 
+只验证前端构建、客户端契约和浏览器时，可以把安装命令中的依赖文件换成 `requirements-ci-light.txt`。核心测试使用完整的 `requirements-ci.txt`。
+
 H3 执行器测试使用小尺寸模型在 CPU 上验证分块、选择性 INT8、磁盘映射与故障恢复。Linux x86-64 的 Python 3.13 测试环境会通过测试依赖清单安装固定版本的 CPU wheel。Windows 和 macOS 可用 `python -m pytest -q tests/test_h3_planner.py::test_event_sink_survives_duplicates_and_concurrent_writers` 单独核对主机的多进程文件锁。
 
-`core` 自动收集产品和 PR 策略测试。`browser` 收集 `tests/test_web_browser*.py`，用生产构建连接本地 FastAPI，并检查可离线打开的 mock 页面。两组使用临时数据和本地服务，无需外部凭据。可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，Actions 的 evidence 附件保留七天，浏览器断言失败时附截图和控制台日志。意外跳过、失败和取消都会阻止汇总检查通过。标签与手动发布复用同一个测试工作流。
+`core` 自动收集产品和 PR 策略测试。`browser` 收集 `tests/test_web_browser*.py`，用生产构建连接本地 FastAPI，并检查可离线打开的 mock 页面。两组使用临时数据和本地服务，无需外部凭据。可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，Actions 的 evidence 附件保留七天，浏览器断言失败时附截图和控制台日志。意外跳过、失败和取消都会阻止汇总检查通过。仅修改根目录 README.md、CONTRIBUTING.md 或 docs/ 下 Markdown 的 PR 会检查差异，并上报同一个 `PR CI` 状态。混合变更、主干推送、标签和手动发布均执行完整检查。
 
 修改接口时，运行 `python .github/scripts/verify_contracts.py`。它让同一份前端客户端分别连接真实 FastAPI 和 Vite mock，验证登录、作品库、幂等建草稿、版本冲突、流式工具事件、停止和重试错误。Actions 另外在各自的 Python 依赖环境中导出基线和候选版本的 OpenAPI，使用 oasdiff 1.41.0 拦截删除路由或破坏兼容的模型变更。需要迁移客户端时先新增兼容入口。
 

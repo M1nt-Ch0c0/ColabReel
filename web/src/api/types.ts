@@ -2,6 +2,7 @@ import type { components } from './schema'
 
 type Wire = components['schemas']
 export type AssetUpload = Wire['AssetUpload']
+export type GenerationResult = Wire['GenerationResult']
 export type CropBox = Wire['CropRequest']
 
 // 与 docs/API.md 及 draw_studio 的生成、工作流、作品库接口 的返回结构一一对应。
@@ -123,9 +124,7 @@ export interface Status {
   workflow_active: WorkflowActive | null; proxy: ProxyState; colab: ColabStatus; server_time: number
 }
 
-export interface Round {
-  id: string; kind: Mode; prompt: string; model: string; created_at: number; bytes: number
-  starred: boolean; has_thumb: boolean; mtime: number
+export type Round = Wire['MediaItem'] & {
   negative?: string; workflow?: string | null; gpu?: string; width?: number; height?: number
   steps?: number; cfg?: number; seed?: number; num_frames?: number | null; loras?: Lora[]
   has_image?: boolean; chain?: boolean; duration_s?: number; job_id?: string; idea?: string
@@ -134,13 +133,10 @@ export interface Round {
   engine?: Engine; comfy?: Partial<ComfyConfig<SavedModelLink>> | null; offload_mode?: OffloadMode; auto_offload?: boolean; h3_precision?: H3Precision
   deleted_at?: number; purge_at?: number
 }
-export interface RoundsStats { count: number; images: number; videos: number; starred: number; bytes: number }
-export interface RoundsResponse { rounds: Round[]; total: number; rev: number; stats: RoundsStats }
-export interface Storage {
-  rounds: RoundsStats; trash: { count: number; bytes: number; retention_days: number }
-  total_bytes: number; disk_free_bytes: number; disk_total_bytes: number
-}
-export interface TrashResponse { items: Round[]; count: number; bytes: number; retention_days: number; now: number }
+export type RoundsStats = Wire['MediaStats']
+export type RoundsResponse = Omit<Wire['GalleryPage'], 'rounds'> & { rounds: Round[] }
+export type Storage = Wire['Storage']
+export type TrashResponse = Omit<Wire['TrashPage'], 'items'> & { items: Round[] }
 export interface CleanupBody {
   older_than_days?: number | null; keep_latest?: number | null; max_mb?: number | null
   kind?: '' | Mode; include_starred?: boolean; dry_run?: boolean; permanent?: boolean; expected_ids?: string[]

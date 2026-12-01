@@ -866,7 +866,8 @@ class BrowserTest(unittest.TestCase):
             driver.execute_script("localStorage.setItem('colabreel.libopen', 'true')")
             status = rt.colab.status_report()
             with patch.object(rt.colab, "status_report", return_value=status), patch.object(rt.colab, "has_credentials", return_value=True), \
-                 patch.object(rt.studio, "enqueue", return_value=[{"id": "fixture"}]) as enqueue:
+                 patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)), \
+                 patch.object(rt.studio, "enqueue", wraps=rt.studio.enqueue) as enqueue:
                 driver.get(url)
                 wait = WebDriverWait(driver, 10)
                 def button(label):
@@ -929,7 +930,8 @@ class BrowserTest(unittest.TestCase):
             # Accept the generation request locally and inspect exactly what the queue receives.
             status = rt.colab.status_report()
             with patch.object(rt.colab, "status_report", return_value=status), patch.object(rt.colab, "has_credentials", return_value=True), \
-                 patch.object(rt.studio, "enqueue", return_value=[{"id": "fixture"}]) as enqueue:
+                 patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)), \
+                 patch.object(rt.studio, "enqueue", wraps=rt.studio.enqueue) as enqueue:
                 driver.get(url)
                 wait = WebDriverWait(driver, 10)
 

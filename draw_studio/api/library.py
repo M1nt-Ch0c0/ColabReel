@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from ..generation.catalog import LIMITS
 from ..media import image_crop, import_media, video_clip, video_frame
+from . import responses
 from .core import IMAGE_BODY, IMMUTABLE, Raw, State, flag, image_type, media_file, media_route, readable
 
 router = APIRouter(prefix="/api", tags=["作品库与参考图"])
@@ -20,13 +21,13 @@ def ids(body: dict) -> list[str]:
 
 
 @readable(router, "/storage")
-def storage(s: State):
+def storage(s: State) -> responses.Storage:
     return s.store.storage_stats()
 
 
 @readable(router, "/rounds")
 def rounds(s: State, kind: str = "", starred: bool | None = None, q: str = "", order: str = "desc",
-           offset: int = 0, limit: int = 0):
+           offset: int = 0, limit: int = 0) -> responses.GalleryPage:
     return s.store.list(kind=kind, starred=starred, q=q.strip(), order=order,
                         offset=max(0, offset), limit=max(0, min(1000, limit)))
 
@@ -52,7 +53,7 @@ class CropRequest(BaseModel):
 @router.post("/rounds/import", openapi_extra={"requestBody": {"required": True, "content": {
     mime: {"schema": {"type": "string", "format": "binary"}} for mime in ("image/png", "image/jpeg", "image/webp", "video/mp4")
 }}})
-def import_round(raw: Raw, s: State, kind: Literal["image", "video"], name: str = ""):
+def import_round(raw: Raw, s: State, kind: Literal["image", "video"], name: str = "") -> responses.ItemId:
     limit = LIMITS["video_upload_max_mb" if kind == "video" else "upload_max_mb"]
     if not raw or len(raw) > limit * 1048576:
         raise HTTPException(413, f"素材为空或超过 {limit} MB")
@@ -69,33 +70,33 @@ def source_media(s, rid: str, kind: Literal["image", "video"]) -> Path:
 
 
 @router.post("/rounds/{rid}/crop")
-def crop_round(rid: str, body: CropRequest, s: State):
+def crop_round(rid: str, body: CropRequest, s: State) -> responses.ItemId:
     return {"id": image_crop(s.store, rid, source_media(s, rid, "image"), **body.model_dump())}
 
 
 @router.post("/rounds/{rid}/frame")
-def extract_frame(rid: str, body: FrameRequest, s: State):
+def extract_frame(rid: str, body: FrameRequest, s: State) -> responses.ItemId:
     return {"id": video_frame(s.store, rid, source_media(s, rid, "video"), body.position, body.time_s)}
 
 
 @router.post("/rounds/{rid}/clip")
-def extract_clip(rid: str, body: ClipRequest, s: State):
+def extract_clip(rid: str, body: ClipRequest, s: State) -> responses.ItemId:
     return {"id": video_clip(s.store, rid, source_media(s, rid, "video"), body.start_s, body.end_s, body.mute)}
 
 
 @router.post("/rounds/delete")
-def delete_rounds(body: dict, s: State):
+def delete_rounds(body: dict, s: State) -> responses.DeletedMedia:
     return s.store.delete(ids(body), permanent=flag(body.get("permanent")))
 
 
 @router.post("/rounds/star")
-def star_rounds(body: dict, s: State):
+def star_rounds(body: dict, s: State) -> responses.StarredItems:
     starred = flag(body.get("starred", True))
     return {"ok": True, "updated": [i for i in ids(body) if s.store.set_star(i, starred)], "starred": starred}
 
 
 @router.post("/rounds/cleanup")
-def cleanup(body: dict, s: State):
+def cleanup(body: dict, s: State) -> responses.Cleanup:
     try:
         days, keep, mb = [cast(body[k]) if body.get(k) not in (None, "") else None for k, cast in
                           (("older_than_days", float), ("keep_latest", int), ("max_mb", float))]
@@ -143,7 +144,7 @@ def round_thumb(rid: str, request: Request, s: State):
 
 
 @readable(router, "/rounds/{rid}/meta")
-def round_meta(rid: str, s: State):
+def round_meta(rid: str, s: State) -> responses.MediaDetails:
     item = s.store.get(rid)
     if not item:
         raise HTTPException(404, "作品不存在")
@@ -153,7 +154,7 @@ def round_meta(rid: str, s: State):
 @router.delete("/rounds/{rid}")
 @router.post("/rounds/{rid}/delete")
 def delete_round(rid: str, request: Request, s: State, permanent: bool | None = None,
-                 body: dict = Body(default_factory=dict)):
+                 body: dict = Body(default_factory=dict)) -> responses.DeletedMedia:
     purge = permanent if request.method == "DELETE" and permanent is not None else flag(body.get("permanent"))
     result = s.store.delete([rid], permanent=purge)
     if not result["deleted"]:
@@ -163,7 +164,7 @@ def delete_round(rid: str, request: Request, s: State, permanent: bool | None = 
 
 @router.post("/rounds/{rid}/star")
 @router.patch("/rounds/{rid}/star")
-def star_round(rid: str, s: State, body: dict = Body(default_factory=dict)):
+def star_round(rid: str, s: State, body: dict = Body(default_factory=dict)) -> responses.StarredMedia:
     starred = flag(body.get("starred", True))
     if not s.store.set_star(rid, starred):
         raise HTTPException(404, "作品不存在")
@@ -171,7 +172,7 @@ def star_round(rid: str, s: State, body: dict = Body(default_factory=dict)):
 
 
 @router.post("/rounds/{rid}/use")
-def use_round(rid: str, s: State, slot: str = "first", body: dict = Body(default_factory=dict)):
+def use_round(rid: str, s: State, slot: str = "first", body: dict = Body(default_factory=dict)) -> responses.SelectedReference:
     target = body.get("slot") or slot
     if target not in ("first", "last", "video"):
         raise ValueError("未知的参考素材位置")
@@ -183,17 +184,17 @@ def use_round(rid: str, s: State, slot: str = "first", body: dict = Body(default
 
 
 @readable(router, "/trash")
-def trash(s: State):
+def trash(s: State) -> responses.TrashPage:
     return s.store.trash_list()
 
 
 @router.post("/trash/restore")
-def restore(body: dict, s: State):
+def restore(body: dict, s: State) -> responses.RestoredMedia:
     return s.store.restore(ids(body))
 
 
 @router.post("/trash/purge")
-def purge(body: dict, s: State):
+def purge(body: dict, s: State) -> responses.PurgedMedia:
     return s.store.purge(None if flag(body.get("all")) else ids(body))
 
 
@@ -219,13 +220,13 @@ def video_reference(id: str, request: Request, s: State):
 @router.post("/video-reference", openapi_extra={"requestBody": {"required": True, "content": {
     "video/mp4": {"schema": {"type": "string", "format": "binary"}},
 }}})
-def set_video_reference(raw: Raw, s: State):
+def set_video_reference(raw: Raw, s: State) -> responses.UpdatedReferences:
     s.studio.set_video_ref(raw, "upload")
     return {"ok": True, "references": s.studio.refs_report()}
 
 
 @router.delete("/video-reference")
-def clear_video_reference(id: str, s: State):
+def clear_video_reference(id: str, s: State) -> responses.UpdatedReferences:
     s.studio.clear_video_ref(id)
     return {"ok": True, "references": s.studio.refs_report()}
 
@@ -242,7 +243,7 @@ def reference(request: Request, s: State, slot: str = "first", id: str = ""):
 
 @router.delete("/reference")
 @router.delete("/last-frame")
-def clear_reference(request: Request, s: State, slot: str = "first", id: str = ""):
+def clear_reference(request: Request, s: State, slot: str = "first", id: str = "") -> responses.UpdatedReferences:
     target = target_slot(request, slot)
     if id and target == "first":
         if not s.studio.remove_ref(id):
@@ -254,7 +255,7 @@ def clear_reference(request: Request, s: State, slot: str = "first", id: str = "
 
 @router.post("/reference", openapi_extra=IMAGE_BODY)
 @router.post("/last-frame", openapi_extra=IMAGE_BODY)
-def set_reference(request: Request, raw: Raw, s: State, slot: str = "first", id: str = "", append: bool = False):
+def set_reference(request: Request, raw: Raw, s: State, slot: str = "first", id: str = "", append: bool = False) -> responses.UploadedReference:
     target = target_slot(request, slot)
     if not 32 <= len(raw) <= LIMITS["upload_max_mb"] * 1048576:
         raise ValueError(f"图片为空或超过 {LIMITS['upload_max_mb']}MB")
@@ -274,7 +275,7 @@ def set_reference(request: Request, raw: Raw, s: State, slot: str = "first", id:
 
 
 @router.post("/use-latest-image")
-def use_latest(s: State):
+def use_latest(s: State) -> responses.OkId:
     latest = s.store.latest("image")
     if not latest:
         raise ValueError("还没有生成过图片")
