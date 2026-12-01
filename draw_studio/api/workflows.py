@@ -24,6 +24,7 @@ from ..workflows.shot_service import (
     apply_composer, apply_shot_edits, read_shots, reject_proposal, rewrite_prompt, undo_change, undo_composer,
 )
 
+from . import responses
 from .core import IMAGE_BODY, Raw, State, flag, image_type, media_file, media_route, readable
 
 router = APIRouter(prefix="/api/workflows", tags=["工作流"])
@@ -34,6 +35,10 @@ class AssetInfo(BaseModel):
     model_config = ConfigDict(extra="allow")
     filename: str
     bytes: int
+
+
+class UpdatedAssets(responses.Ok):
+    assets: list[AssetInfo]
 
 
 class AssetUpload(BaseModel):
@@ -426,7 +431,7 @@ class ComposerSync(BaseModel):
 
 
 @router.post("/agent/conversations/{key}/composer")
-def sync_agent_composer(key: str, body: ComposerSync, s: State):
+def sync_agent_composer(key: str, body: ComposerSync, s: State) -> responses.ComposerSyncResult:
     if not (COMPOSER_KEY.fullmatch(key) or AGENT_SESSION_KEY.fullmatch(key)):
         raise HarnessError("invalid_argument", details={"fields": ["key"], "reason": "需要创作台会话编号"})
     if AGENT_SESSION_KEY.fullmatch(key):
@@ -657,30 +662,30 @@ def agent_telemetry(s: State):
 
 
 @readable(router, "")
-def workflows(s: State):
+def workflows(s: State) -> responses.WorkflowCatalog:
     return s.workflows.list_workflows()
 
 
 @router.post("")
-def save_template(body: dict, s: State):
+def save_template(body: dict, s: State) -> responses.SavedWorkflow:
     workflow, custom = s.workflows.save_workflow(body)
     return {"ok": True, "workflow": workflow, "custom": custom}
 
 
 @readable(router, "/runs")
-def list_runs(s: State):
+def list_runs(s: State) -> responses.WorkflowRuns:
     return {"runs": s.workflows.list_runs()}
 
 
 @router.post("/runs", status_code=201)
-def create_run(body: dict, s: State):
+def create_run(body: dict, s: State) -> responses.UpdatedRun:
     run = s.workflows.create_run(body)
     s.harness_store.bind_scope_run_id(run["id"])
     return {"ok": True, "run": run}
 
 
 @readable(router, "/runs/{run_id}")
-def get_run(run_id: str, s: State):
+def get_run(run_id: str, s: State) -> responses.RunResult:
     run = s.workflows.get_run(run_id)
     if not run:
         raise HTTPException(404, "工作流运行记录不存在")
@@ -688,12 +693,12 @@ def get_run(run_id: str, s: State):
 
 
 @router.patch("/runs/{run_id}")
-def update_run(run_id: str, body: dict, s: State):
+def update_run(run_id: str, body: dict, s: State) -> responses.UpdatedRun:
     return {"ok": True, "run": s.workflows.update_run_config(run_id, body)}
 
 
 @router.delete("/runs/{run_id}")
-def delete_run(run_id: str, s: State):
+def delete_run(run_id: str, s: State) -> responses.Ok:
     if not s.workflows.delete_run(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
     for extra_key in s.harness_store.delete_scope_sessions(run_id):
@@ -706,14 +711,14 @@ def delete_run(run_id: str, s: State):
 
 @router.post("/runs/{run_id}/start", status_code=202)
 @router.post("/runs/{run_id}/resume", status_code=202)
-def start(run_id: str, s: State, body: dict = Body(default_factory=dict)):
+def start(run_id: str, s: State, body: dict = Body(default_factory=dict)) -> responses.UpdatedRun:
     run = s.workflows.start_run(run_id, from_step_id=body.get("from_step_id") or None,
                                 single_step=flag(body.get("single_step")), draft_only=flag(body.get("draft_only")))
     return {"ok": True, "run": run}
 
 
 @router.post("/runs/{run_id}/cancel")
-def cancel(run_id: str, s: State):
+def cancel(run_id: str, s: State) -> responses.UpdatedRun:
     try:
         return {"ok": True, "run": s.workflows.cancel_run(run_id)}
     except ValueError as exc:
@@ -721,14 +726,14 @@ def cancel(run_id: str, s: State):
 
 
 @router.post("/runs/{run_id}/steps/{step_id}/retry", status_code=202)
-def retry(run_id: str, step_id: str, s: State, body: dict = Body(default_factory=dict)):
+def retry(run_id: str, step_id: str, s: State, body: dict = Body(default_factory=dict)) -> responses.UpdatedRun:
     run = s.workflows.start_run(run_id, from_step_id=step_id, single_step=flag(body.get("single_step")))
     return {"ok": True, "run": run}
 
 
 @router.post("/runs/{run_id}/steps/{step_id}/output")
 @router.patch("/runs/{run_id}/steps/{step_id}/output")
-def save_output(run_id: str, step_id: str, body: dict, s: State):
+def save_output(run_id: str, step_id: str, body: dict, s: State) -> responses.UpdatedRun | ShotWriteResult:
     if "shot_edits" in body:
         if body.keys() != {"shot_edits"} or not isinstance(body["shot_edits"], list) or not 1 <= len(body["shot_edits"]) <= 32:
             raise HarnessError("invalid_argument")
@@ -758,7 +763,7 @@ def asset(run_id: str, filename: str, request: Request, s: State, thumb: bool = 
 
 
 @router.delete("/runs/{run_id}/assets/{filename}")
-def delete_asset(run_id: str, filename: str, s: State):
+def delete_asset(run_id: str, filename: str, s: State) -> UpdatedAssets:
     try:
         return {"ok": True, "assets": s.workflows.delete_asset(run_id, filename)}
     except ValueError as exc:
@@ -766,7 +771,7 @@ def delete_asset(run_id: str, filename: str, s: State):
 
 
 @router.delete("/{workflow_id}")
-def delete_template(workflow_id: str, s: State):
+def delete_template(workflow_id: str, s: State) -> responses.ChangedWorkflows:
     removed, custom = s.workflows.delete_workflow(workflow_id)
     if not removed:
         raise HTTPException(404, "未找到该工作流模板")
