@@ -48,6 +48,9 @@ class HarnessToolTests(unittest.TestCase):
         return caught.exception
 
     def test_add_step_starts_disconnected_until_explicitly_wired(self):
+        with self.assertRaises(HarnessError) as missing_id:
+            self.edit(editor(), operation("add_step", step_type="llm_script"))
+        self.assertEqual(missing_id.exception.details["fields"], ["step_id"])
         tools = editor()
         self.edit(tools, operation("add_step", step_type="image_gen", step_id="first"))
         self.assertEqual(self.config(tools, "first")["ref_sources"], [])
@@ -312,6 +315,9 @@ class HarnessToolTests(unittest.TestCase):
             self.assertEqual((context["workspace"], context["run_id"], context["selected_step"], context["selected_shot"]),
                              ("workflow", run["id"], "script", "sh_abcdef123456"))
             self.assertEqual(context["revision"], editor_revision(run))
+            self.assertEqual(context["selected_node"], {
+                key: run["workflow"]["steps"][1][key] for key in ("id", "name", "type")
+            })
             self.assertEqual(context["references"], {"image_count": 0, "first": False, "last": False, "video": False})
             preflight = tools.call("studio_validate_workflow", {})
             self.assertFalse(preflight["valid"])
@@ -393,7 +399,14 @@ class HarnessToolTests(unittest.TestCase):
             with patch.object(runtime.studio, "write_prompt_rich") as hidden_writer:
                 plan = tools.call("studio_rewrite_prompt", {"instruction": "Warmer light"})
                 self.assertIn("MiniMax", plan["tasks"][0]["guide"])
-                proposal = tools.call("studio_rewrite_prompt", {"plan_id": plan["plan_id"], "texts": ["New shot"]})
+                self.assertEqual(plan["required_text_count"], 1)
+                finish = {"plan_id": plan["plan_id"], "texts": ["New shot"]}
+                self.assert_code("invalid_argument", tools.call, "studio_rewrite_prompt", {**finish, "target": "shots"})
+                self.assert_code("invalid_argument", tools.call, "studio_rewrite_prompt", {**finish, "instruction": "Again"})
+                with self.assertRaises(HarnessError) as wrong_count:
+                    tools.call("studio_rewrite_prompt", {**finish, "texts": ["One", "Two"]})
+                self.assertEqual(wrong_count.exception.details, {"fields": ["texts"], "required_text_count": 1})
+                proposal = tools.call("studio_rewrite_prompt", {**finish, "target": "composer"})
                 hidden_writer.assert_not_called()
             self.assertEqual((proposal["kind"], proposal["before"][0]["n"], proposal["after"][0]["text"]), ("composer", 0, "New shot"))
             self.assertEqual(runtime.harness_store.get_proposal(proposal["proposal_id"]), proposal)
@@ -481,6 +494,8 @@ class HarnessToolTests(unittest.TestCase):
             self.assertEqual(patch_result["composer_patch"]["changes"]["width"], 1024)
             self.assertEqual(patch_result["composer_patch"]["base_revision"], "a" * 32)
             prepared = tools.call("studio_generation", {"op": "prepare"})
+            self.assertEqual((prepared["state"], prepared["confirmation_op"]), ("validated", "submit_image"))
+            self.assertEqual(tools.operation_ids, [])
             self.assertEqual(prepared["references"], {"images": 1, "last": False, "video": False, "mask": True})
             self.assert_code("invalid_argument", tools.call, "studio_generation", {"op": "edit_composer",
                              "spec": {"workflow": "ref2va"}})

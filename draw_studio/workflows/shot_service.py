@@ -477,8 +477,10 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
 
 
 def finish_rewrite(runtime, proposal, texts, model):
-    if not isinstance(texts, list) or len(texts) != len(proposal["before"]) or not all(isinstance(t, str) for t in texts):
-        raise HarnessError("invalid_argument", message="请按镜头顺序提供每一条候选提示词")
+    expected = len(proposal["before"])
+    if not isinstance(texts, list) or len(texts) != expected or not all(isinstance(t, str) for t in texts):
+        raise HarnessError("invalid_argument", message=f"texts 需要正好 {expected} 段提示词，每个任务依次对应一段",
+                           details={"fields": ["texts"], "required_text_count": expected})
     try:
         values = [runtime.studio.clean_rewrite(text) for text in texts]
     except RuntimeError as exc:

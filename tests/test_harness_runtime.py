@@ -63,6 +63,44 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertIn("&access_token=***", masked)
         self.assertIn("&api_key=***", masked)
 
+    def test_workbench_turns_send_the_active_skill_to_the_host(self):
+        async def chat(ed, key):
+            events = [e async for e in copilot.turn_events(ed, "看一下当前页面", None, key)]
+            self.assertEqual(events[-1]["type"], "done", events[-1])
+
+        folder = Path(copilot.__file__).with_name("skills") / "colabreel-workbench"
+        common = (folder / "SKILL.md").read_text(encoding="utf-8")
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime) as (_, host):
+            snapshot = {"workflow": {"name": "Cut", "steps": []}, "topic": "Moon"}
+            for workspace, key in (("workflow", KEY), ("image", "cr_" + "b" * 32),
+                                   ("video", "cr_" + "c" * 32), ("workflow", KEY)):
+                ed = EditorTools(runtime, snapshot, workspace=workspace, scope=key)
+                asyncio.run(chat(ed, key))
+                name = "workflow.md" if workspace == "workflow" else "composer.md"
+                note = host.turn_notes[-1]
+                self.assertIn(f"工作区={workspace}", note)
+                self.assertIn(common, note)
+                self.assertIn((folder / name).read_text(encoding="utf-8"), note)
+                self.assertEqual(note.count('<skill_content name="colabreel-workbench">'), 1)
+                self.assertEqual(copilot.recent_exchanges(self.root, key)[-1]["user"], "看一下当前页面")
+            self.assertEqual(host.turn_notes[0], host.turn_notes[3])
+            conversation = prompt_rules.PromptConversation.composer("image")
+            copilot.run_prompt_turn(runtime, conversation, "直接写稿", "画一盏灯", [], "test", timeout=10)
+            self.assertNotIn("<skill_content", host.turn_notes[-1])
+            self.assertIn("直接回复成稿", host.turn_notes[-1])
+
+    def test_empty_model_reply_after_rewrite_materials_explains_the_missing_card(self):
+        async def request(ed):
+            return [e async for e in copilot.turn_events(ed, "EMPTY_AFTER_REWRITE_MATERIALS", None, ed.scope)]
+
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime):
+            ed = EditorTools(runtime, {"workflow": {"name": "", "steps": []}, "topic": ""},
+                             workspace="image", composer={"prompt": "灯塔"}, scope="cr_" + "d" * 32)
+            last = asyncio.run(request(ed))[-1]
+            self.assertEqual(last["type"], "done")
+            self.assertEqual(last["proposals"], [])
+            self.assertIn("候选稿还没生成", last["message"])
+
     def test_plugin_events_keep_all_names_and_ops_without_duplicate_builtins(self):
         from fastapi import FastAPI, WebSocket
         import websockets

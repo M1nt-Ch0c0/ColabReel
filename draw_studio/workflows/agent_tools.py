@@ -68,7 +68,9 @@ OPERATIONS = {
 }
 OP_SCHEMA = obj({
     "op": {"type": "string", "enum": list(OPERATIONS)},
-    "step_id": TEXT, "step_type": {"type": "string", "enum": list(STEP_TYPES)},
+    "step_id": {"type": "string", "pattern": f"^{STEP_ID_RE.pattern}$",
+                "description": "节点操作必填。新增时取未占用的 ID，修改时用当前工作流中的 ID。"},
+    "step_type": {"type": "string", "enum": list(STEP_TYPES), "description": "add_step 必填，从 studio_list_nodes 选择。"},
     "after": {"type": "string", "description": "Display position only. Empty means first, omit on add to append. Wire inputs through config."},
     "name": TEXT, "text": TEXT, "enabled": {"type": "boolean"}, "pause_after": {"type": "boolean"},
     "config": {"type": "object", "description": "Changed config fields. An input takes a source node ID (or an ordered list for multiple). Use an empty string or list to disconnect."},
@@ -87,7 +89,7 @@ TOOLS = {
         "template_id": TEXT, "definition": {"type": "object"}, "topic": TEXT, "request_id": TEXT})),
     "studio_read_workflow": ("读取当前工作流的主题、变量、步骤、选择和运行状态。", obj()),
     "studio_list_nodes": ("列出可编排的节点。指定 step_type 可取得参数和默认值。", obj({"step_type": TEXT})),
-    "studio_edit_workflow": ("编辑当前草稿的主题、名称、变量、步骤和连线。改步骤参数用 update_step 的 step_id 和 config。", obj({
+    "studio_edit_workflow": ("用 operations 编辑草稿。add_step 需 step_id、step_type，update_step 需已有 step_id。连线修改消费节点 config 的输入字段。", obj({
         "operations": array(OP_SCHEMA, 32, minimum=1)}, ["operations"])),
     "studio_validate_workflow": ("检查当前草稿的连线、素材和变量引用。", obj()),
     "studio_manage_run_assets": ("查看运行素材、绑定作品库图片或移除该运行的素材和引用。", obj({
@@ -135,8 +137,10 @@ TOOLS = {
         "op": enum("list", "save", "delete", "parse_comfy_link"), "kind": enum("studio", "comfy"),
         "preset_id": TEXT, "url": TEXT, "preset": {"type": "object", "description": "名称和创作参数（name、mode、model、comfy、width、height、steps、cfg 等）。"},
     }, ["op"])),
-    "studio_generation": ("调整创作台、预检参数、或冻结素材并准备待确认的图片或视频。submit_image 和 submit_video 必须提供 idempotency_key。", obj({
-        "op": enum("edit_composer", "prepare", "submit_image", "submit_video"), "idempotency_key": TEXT,
+    "studio_generation": ("edit_composer 修改草稿。prepare 只预检。创建待用户确认的卡片用 submit_image 或 submit_video，返回 operation_id。", obj({
+        "op": enum("edit_composer", "prepare", "submit_image", "submit_video"),
+        "idempotency_key": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,96}$",
+                            "description": "submit_image/submit_video 必填，同一请求重试沿用原键。"},
         "spec": {"type": "object", "description": "创作参数：prompt、mode、model、engine、comfy、loras、width、height、steps、cfg、seed、count、workflow、video_task、num_frames、offload_mode、reference_round_ids、last_frame_round_id、video_round_id、mask_id、has_image、has_last_image、chain。"},
     }, ["op"])),
     "studio_jobs": ("查看任务或操作状态，按任务 ID 停止，或打开失败操作供用户重试。", obj({
@@ -254,6 +258,9 @@ def _apply(editor, op):
     if kind == "rename_workflow":
         wf["name"] = _text(op.get("name"), "模板名称", 80)
         return
+    if not op.get("step_id"):
+        raise invalid_argument(f"{kind} 需要 step_id", "step_id",
+                               hint="新增节点请给一个未占用的 ID，修改已有节点请从 studio_read_workflow 取 ID")
     sid = _text(op.get("step_id"), "步骤 ID", 48)
     if not STEP_ID_RE.fullmatch(sid):
         raise ValueError("步骤 ID 仅支持字母、数字、短横线和下划线")
@@ -508,9 +515,11 @@ class EditorTools:
                 compute["held_gpus"] = [{"endpoint": s["endpoint"], "gpu": s["gpu"]} for s in sessions
                                         if s.get("endpoint") and s.get("gpu") in GPU_IDS]
             view = self._view(run)
+            selected = next((step for step in view["workflow"]["steps"] if step["id"] == self.selected), None)
             return {**compute, "workspace": self.workspace, "run_id": self.run_id,
                     "draft_id": self.scope.removeprefix("wr_") if not self.run_id and RUN_ID_RE.fullmatch(self.scope) else None,
                     "selected_step": self.selected or None, "selected_shot": self.selected_shot,
+                    "selected_node": {k: selected.get(k) for k in ("id", "name", "type")} if selected else None,
                     "revision": editor_revision(run or self.editor),
                     "workflow": {"name": view["workflow"]["name"], "topic": view["topic"],
                                  "status": run["status"] if run else "draft"},
@@ -782,11 +791,16 @@ class EditorTools:
 
     def _rewrite(self, args):
         if "plan_id" in args or "texts" in args:
-            if set(args) != {"plan_id", "texts"} or not isinstance(args["plan_id"], str):
+            extra = args.keys() - {"plan_id", "texts", "target"}
+            if extra:
+                raise invalid_argument("计划已包含创作要求，提交候选稿时请省略这些字段", *sorted(extra))
+            if not isinstance(args.get("plan_id"), str) or "texts" not in args:
                 raise invalid_argument("提交候选稿需要 plan_id 和 texts", "plan_id", "texts")
             plan = self.runtime.harness_store.get_proposal(args["plan_id"])
             if not plan or plan["scope_key"] != self.scope or plan["status"] != "writing":
                 raise HarnessError("not_found")
+            if args.get("target", plan["kind"]) != plan["kind"]:
+                raise invalid_argument("目标与原改写计划不符", "target", hint="沿用本次 plan_id 和 texts，省略 target")
             result = finish_rewrite(self.runtime, plan, args["texts"], self.model or plan["model"])
             self.proposal_ids.append(result["proposal_id"])
             return result
@@ -810,8 +824,8 @@ class EditorTools:
         materials = rewrite_materials(jobs)
         plan.update(status="writing", after=[], writeset=[], model=self.model)
         self.runtime.harness_store.save_proposal(plan)
-        return {"plan_id": plan["proposal_id"], **materials,
-                "next": "在当前对话中按 tasks 顺序撰写候选稿，再以 plan_id 和 texts 提交。"}
+        return {"plan_id": plan["proposal_id"], **materials, "required_text_count": len(jobs),
+                "next": f"按 tasks 顺序每项写一段完整候选稿，以本 plan_id 和恰好 {len(jobs)} 项的 texts 提交。"}
 
     def _apply_shots(self, args):
         atomicity = args.get("atomicity", "all")

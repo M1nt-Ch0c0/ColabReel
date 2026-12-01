@@ -11,12 +11,12 @@ import threading
 import time
 from collections import Counter
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 from . import agent_plugins
 from .agent_tools import EditorTools
 from .chat_images import prune_images, save_images
-from .dsh_daemon import SYSTEM
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
 
@@ -69,6 +69,14 @@ def _direct_history(rows):
     return _history(rows[start:])
 
 
+@cache
+def _workbench_skill(workflow: bool) -> str:
+    folder = Path(__file__).with_name("skills") / "colabreel-workbench"
+    skill = (folder / "SKILL.md").read_text(encoding="utf-8")
+    section = (folder / ("workflow.md" if workflow else "composer.md")).read_text(encoding="utf-8")
+    return f'<skill_content name="colabreel-workbench">\n{skill}\n{section}</skill_content>'
+
+
 def _context_note(editor) -> str:
     parts = [f"工作区={editor.workspace}"]
     if editor.run_id:
@@ -77,7 +85,8 @@ def _context_note(editor) -> str:
         parts.append(f"选中节点={editor.selected}")
     if editor.selected_shot:
         parts.append(f"选中镜头={editor.selected_shot}")
-    return "，".join(parts)
+    # The plugin prepends this to the new DSH message, including on session reuse.
+    return "，".join(parts) + "\n\n" + _workbench_skill(editor.workspace == "workflow")
 
 
 class HarnessSessions:
@@ -235,6 +244,7 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
                     model = event["model"]
             answer = runtime.dsh.run_turn(editor, key, turn_id, text + "\n\n写作要求\n" + guide,
                                           prior, on_event, cancel, images=images, timeout_seconds=timeout,
+                                          context_note="当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。",
                                           local_history=_direct_history(rows), provider=native_provider,
                                           model=model if native_provider else None)
         if cancel.is_set():
@@ -346,8 +356,12 @@ async def turn_events(
             if cancel.is_set():
                 raise HarnessError("turn_stopped")
             # Older hosts can acknowledge a blocked turn with an empty success.
-            if not answer.strip() and not tools_used:
-                raise HarnessError("model_error")
+            if not answer.strip():
+                if not tools_used:
+                    raise HarnessError("model_error")
+                # A model can exhaust its output after seeing the writing materials.
+                if not editor.proposal_ids and any(t["ok"] and t["name"] == "studio_rewrite_prompt" for t in tools_used):
+                    answer = "已读取改写素材，候选稿还没生成。请发一条消息继续改写。"
             proposal_ids = list(dict.fromkeys(editor.proposal_ids))[-2:]
             store = getattr(runtime, "harness_store", None)
             proposals = [store.public_proposal(p) for pid in proposal_ids if store and (p := store.get_proposal(pid))]

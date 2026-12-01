@@ -191,7 +191,8 @@ def references(runtime, data: ReferencesAction):
             raise invalid_argument("读取参考图只需 op", *sorted(data.model_fields_set - {"op"}))
         return studio.refs_report()
     if not slot:
-        raise invalid_argument("修改参考素材需要指定槽位", "slot")
+        raise invalid_argument("修改参考素材需要指定槽位", "slot",
+                               hint="首帧或有序参考图用 first，尾帧用 last，视频用 video。追加图片用 slot=first, append=true")
     with studio._lock:
         try:
             if op == "use_round" and data.round_id:
@@ -409,7 +410,9 @@ def generation(editor, args):
         if "idempotency_key" in args:
             raise invalid_argument("预检无需幂等键", "idempotency_key")
         p, refs, last, video = service.prepare(normalized, mask_id)
-        return {**({"lora_checks": editor.runtime.studio.check_loras(p)} if p.get("loras") else {}),
+        return {"state": "validated", "confirmation_op": f"submit_{mode}",
+                **({"lora_checks": editor.runtime.studio.check_loras(p)} if p.get("loras") else {}),
+                "hint": "仅完成预检。用户需要确认卡时，沿用 spec 并添加本次提交的 idempotency_key，收到 operation_id 后展示卡片。",
                 "parameters": {k: v for k, v in p.items() if k not in {"gpu", "gpu_pool", "auto_fallback", "poll_rounds", "poll_all_proxies", "edit_mask"}},
                 "references": {"images": len(refs), "last": bool(last), "video": bool(video), "mask": bool(mask_id)}}
     operation = service.create(editor.scope, args.get("idempotency_key"), normalized, mask_id)
