@@ -117,10 +117,10 @@ export function Composer() {
       <div className="composer-scroll">
         <PresetBar video={video} onSave={() => setSavingPreset(true)} />
 
-        <section className="block">
-          <h2>{video ? '视频工作流' : '引擎与模型'}</h2>
-          {video ? <VideoMode /> : <ImageEngine />}
-        </section>
+        {video ? <VideoMode /> : <section className="block">
+          <h2>引擎与模型</h2>
+          <ImageEngine />
+        </section>}
 
         {videoTask && <VideoRefBoard />}
         {(!video || draft.workflow !== 't2va') && <section className="block">
@@ -449,21 +449,46 @@ function VideoMode() {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
+  const isCustomDuration = !FRAMES.some(([frames]) => frames === draft.frames)
   return (
-    <>
-      <div className="chips">{(cfg?.video_workflows || []).map(w => <button key={w.id} className={cx('chip', draft.workflow === w.id && 'on')} onClick={() => patch({ workflow: w.id })}>{w.label}</button>)}</div>
-      {draft.workflow === 'ref2va' && <div className="chips" role="group" aria-label="参考用途">
-        {REF_TASKS.map(([key, label]) => <button key={key} aria-pressed={draft.videoTask === key}
-          className={cx('chip', draft.videoTask === key && 'on')} onClick={() => patch({ videoTask: key })}>{label}</button>)}
-      </div>}
-      <Field label="时长">
-        <div className="chips">{FRAMES.map(([n, l]) => <button key={n} className={cx('chip', draft.frames === n && 'on')} onClick={() => patch({ frames: n })}>{l}<span className="dim">{n}f</span></button>)}</div>
-        {!FRAMES.some(([n]) => n === draft.frames) && <span className="dim">当前 {draft.frames} 帧 · 约 {(draft.frames / 24).toFixed(1)} 秒</span>}
-      </Field>
-      <p className="help">{draft.workflow === 'ref2va' && draft.videoTask === 'continue'
-        ? '时长指新生成的下一段。原片和续拍片段会分别保存在作品库。'
-        : 'MiniMax-H3，24 fps，帧数自动对齐到 17 × n + 5。'}</p>
-    </>
+    <section className="block video-mode" aria-labelledby="video-mode-title">
+      <header className="block-h">
+        <h2 id="video-mode-title">视频工作流</h2>
+        <small>MiniMax-H3 · 24 fps</small>
+      </header>
+      <Seg ariaLabel="视频工作流" value={draft.workflow} options={cfg?.video_workflows ?? []}
+        onChange={workflow => patch({ workflow })} />
+
+      {draft.workflow === 'ref2va' && <fieldset className="video-options">
+        <legend>参考用途</legend>
+        <div className="video-ref-options">
+          {REF_TASKS.map(([key, label]) => (
+            <button key={key} type="button" aria-pressed={draft.videoTask === key} onClick={() => patch({ videoTask: key })}>
+              <span className={cx('radio', draft.videoTask === key && 'on')} aria-hidden="true" />{label}
+            </button>
+          ))}
+        </div>
+      </fieldset>}
+
+      <fieldset className="video-options">
+        <legend>
+          <span className="block-h">
+            时长
+            {isCustomDuration && <small>当前 {draft.frames} 帧 · 约 {(draft.frames / 24).toFixed(1)} 秒</small>}
+          </span>
+        </legend>
+        <div className="video-duration-options">
+          {FRAMES.map(([frames, label]) => (
+            <button key={frames} type="button" aria-pressed={draft.frames === frames} onClick={() => patch({ frames })}>
+              <span>{label}</span><small>{frames} 帧</small>
+            </button>
+          ))}
+        </div>
+        <p className="help">{draft.workflow === 'ref2va' && draft.videoTask === 'continue'
+          ? '时长指新生成的下一段。原片和续拍片段会分别保存在作品库。'
+          : '帧数自动对齐到 17 × n + 5。'}</p>
+      </fieldset>
+    </section>
   )
 }
 

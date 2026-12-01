@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -833,6 +834,38 @@ class BrowserTest(unittest.TestCase):
                 wait.until(lambda _: bool(rt.store.trash_list()["count"]))
                 self.assertIsNone(rt.store.media_path(rid))
                 self.assertEqual(rt.store.trash_list()["items"][0]["id"], rid)
+
+    def test_video_workflow_choices_fit_the_sidebar(self):
+        with signed_in_browser() as (rt, driver, url):
+            preset, _ = rt.studio.save_studio_preset({
+                "name": "180 帧参考视频", "mode": "video", "workflow": "ref2va", "num_frames": 180,
+            })
+            driver.get(url)
+            wait = WebDriverWait(driver, 10)
+            wait.until(EC.element_to_be_clickable((By.XPATH, "//header//button[normalize-space(.)='视频']"))).click()
+            Select(driver.find_element(By.CSS_SELECTOR, ".preset-bar select")).select_by_value(preset["id"])
+            panel = driver.find_element(By.CSS_SELECTOR, ".video-mode")
+            self.assertIn("当前 180 帧 · 约 7.5 秒", panel.text)
+            self.assertFalse(panel.find_elements(By.CSS_SELECTOR, ".video-duration-options [aria-pressed=true]"))
+
+            for width in (1440, 900, 320):
+                driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": 850, "deviceScaleFactor": 1, "mobile": width == 320,
+                })
+                for selector, expected in (
+                    ("[role=tab]", [3]),
+                    (".video-ref-options button", [2, 2]),
+                    (".video-duration-options button", [4]),
+                ):
+                    buttons = panel.find_elements(By.CSS_SELECTOR, selector)
+                    rows = Counter(round(button.rect["y"]) for button in buttons)
+                    self.assertEqual(list(rows.values()), expected, (width, selector))
+                self.assertLessEqual(panel.rect["x"] + panel.rect["width"], width)
+
+            longest = panel.find_element(By.XPATH, ".//button[contains(., '14 秒')]")
+            longest.click()
+            self.assertEqual(longest.get_attribute("aria-pressed"), "true")
+            self.assertNotIn("当前 180 帧", panel.text)
 
     def test_video_edit_continuation_and_motion_reference(self):
         with signed_in_browser() as (rt, driver, url):
