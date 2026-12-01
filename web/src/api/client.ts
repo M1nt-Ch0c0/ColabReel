@@ -3,7 +3,7 @@
 import type {
   AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest, ResourceReport,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
-  LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
+  Lora, LoraCheck, LoraTarget, LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
   AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
   Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult, ComposerPatch, ComposerSync,
@@ -192,7 +192,9 @@ export const api = {
     save: (p: Partial<StudioPreset>) => post<{ preset: StudioPreset; custom: StudioPreset[] }>('api/presets', p),
     delete: (id: string) => del<{ custom: StudioPreset[] }>(`api/presets/${enc(id)}`),
   },
-  listLoras: (repo_id: string) => post<{ files: string[] }>('api/hf/list-loras', { repo_id }),
+  listLoras: (repo_id: string, revision?: string) => post<{ files: string[] }>('api/hf/list-loras', { repo_id, revision }),
+  checkLoras: (target: LoraTarget, loras: Lora[]) => post<{ checks: LoraCheck[] }>('api/loras/check', { ...target, loras }),
+  saveLora: (row: Lora) => post<{ recent_loras: Lora[] }>('api/loras/recent', row),
 
   llm: {
     get: () => get<LlmState>('api/llm'),

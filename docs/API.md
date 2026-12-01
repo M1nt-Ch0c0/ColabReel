@@ -388,7 +388,9 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/colab/auth/complete` | `{"code":"4/0A…"}`，成功后返回 Colab 状态并自动唤醒待跑队列 |
 | POST | `/api/colab/auth/logout` | 删掉服务器上保存的 Colab 凭据 |
 | POST | `/api/colab/hf-token` | `{"token":"hf_…"}` 保存，空字符串表示清除。格式不对返回 400 |
-| POST | `/api/hf/list-loras` | `{"repo_id":"owner/repo"}` → `{"files":["a.safetensors",…]}` |
+| POST | `/api/hf/list-loras` | `{"repo_id":"owner/repo","revision":"main"}` → `{"files":["a.safetensors",…]}`，省略分支使用 main |
+| POST | `/api/loras/check` | 提交 `mode`、`engine`、`model`、`comfy` 与 `loras`。`checks` 按挂载顺序返回 `repo_id`、`weight_name`、`revision`、`status` 和 `reason`。状态为 `compatible`、`mismatch` 或 `unknown` |
+| GET / POST | `/api/loras/recent` | 读取记录或保存一个 `{repo_id,weight_name,scale,revision?}` 挂载。返回 `recent_loras`，同一仓库、分支与文件更新强度并移到最前 |
 
 ### `GET /api/colab/resources?endpoint=<endpoint>`
 

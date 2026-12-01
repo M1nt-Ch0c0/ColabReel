@@ -47,7 +47,7 @@ def test_video_planner_quality_preference_and_algorithm_link_in_each_studio():
         for page in (url, demo.as_uri(), url + "/legacy"):
             driver.get(page)
             if page.endswith("/legacy"):
-                wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#offloadWrap button")))
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "#offloadWrap .offload-field")))
                 driver.find_element(By.ID, "wsVideo").click()
             else:
                 wait.until(EC.element_to_be_clickable((By.XPATH, "//header//button[normalize-space(.)='视频']"))).click()

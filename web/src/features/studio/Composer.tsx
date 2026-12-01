@@ -1,14 +1,15 @@
 // 创作台左侧：参数全部在这里，生成按钮钉在底部。
 import { useMemo, useRef, useState } from 'react'
-import { ChevronDown, Dices, Film, ImagePlus, Link2, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
+import { Dices, Film, ImagePlus, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
 import { api, media } from '../../api/client'
-import type { ComfyPreset, LlmKind, Lora, StudioPreset } from '../../api/types'
+import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
 import { cx, mp, parseHfLink, ratio, rid } from '../../lib/util'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { HeldSession } from '../../ui/HeldSession'
 import { NamePrompt } from '../../ui/NamePrompt'
-import { VideoOffloadField } from '../../ui/VideoOffloadField'
+import { OffloadField } from '../../ui/OffloadField'
+import { LoraField } from '../../ui/LoraField'
 import type { Draft } from '../../store/store'
 import { WorkflowAgent } from '../workflow/WorkflowAgent'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
@@ -57,6 +58,7 @@ export function Composer() {
   const [rewriting, setRewriting] = useState(false)
   const [savingPreset, setSavingPreset] = useState(false)
   const [histOpen, setHistOpen] = useState(false)
+  const [loraBlocked, setLoraBlocked] = useState(false)
   const hist = useStore(s => s.promptHist)
 
   const busy = !!status?.current
@@ -197,11 +199,12 @@ export function Composer() {
               <button className="iconbtn" title="恢复为随机" onClick={() => patch({ seed: '-1' })}><RefreshCw size={15} /></button>
             </div>
           </Field>
-          {video && <VideoOffloadField mode={draft.offload} precision={draft.precision || 'bf16'}
-            onChange={precision => patch({ offload: 'auto', precision })} />}
+          {video ? <OffloadField kind="video" mode={draft.offload} precision={draft.precision || 'bf16'}
+            onChange={precision => patch({ offload: 'auto', precision })} /> : <OffloadField kind="image" engine={draft.engine} />}
         </section>
 
-        <LoraBlock />
+        <LoraField target={{ mode: video ? 'video' : 'image', model: draft.model, engine: draft.engine, comfy: comfyPayload(draft) }}
+          value={draft.loras} onChange={loras => patch({ loras })} onBlockedChange={setLoraBlocked} />
 
         <section className="block">
           <div className="block-h"><h2>算力</h2><button className="btn sm ghost" onClick={() => open('settings')}>抢卡</button></div>
@@ -215,7 +218,7 @@ export function Composer() {
           <span>{draft.count}</span>
           <button onClick={() => patch({ count: Math.min(lim?.count_max ?? 4, draft.count + 1) })} disabled={draft.count >= (lim?.count_max ?? 4)}><Plus size={14} /></button>
         </div>
-        <button className="btn primary go" onClick={gen} disabled={grabbing}><Sparkles size={16} />{busy ? '加入队列' : '开始生成'}</button>
+        <button className="btn primary go" onClick={gen} disabled={grabbing || loraBlocked}><Sparkles size={16} />{busy ? '加入队列' : '开始生成'}</button>
       </div>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
       <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
@@ -359,7 +362,7 @@ function ImageEngine() {
             </div>
           </Field>
           <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
-          <p className="help">{cfg.image_models.find(m => m.id === draft.model)?.hint || '可填写 Hugging Face 的 Diffusers 模型仓库，Auto Offload V2 会读取模型组件并规划显存'}</p>
+          <p className="help">{cfg.image_models.find(m => m.id === draft.model)?.hint || '支持 Hugging Face Diffusers 模型仓库'}</p>
           {(status?.recent_models || []).length > 0 && (
             <div className="chips">{status!.recent_models.map(m => (
               <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" onClick={() => removeModel(m)} aria-label="移除"><X size={11} /></button></span>
@@ -634,47 +637,6 @@ function RefBoard({ video }: { video: boolean }) {
       <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={e => { if (e.target.files) upload(e.target.files, 'first', refs.items.length > 0); e.target.value = '' }} />
       {needs && !refs.first.set && <p className="help warn-text">{video && draft.videoTask === 'motion' ? '请添加一张人设图' : '当前设置需要参考图'}</p>}
     </div>
-  )
-}
-
-function LoraBlock() {
-  const draft = useStore(s => s.draft)
-  const patch = useStore(s => s.patchDraft)
-  const toast = useStore(s => s.toast)
-  const rows = draft.loras.length ? draft.loras : [{ repo_id: '', weight_name: '', scale: 1 }]
-  const set = (i: number, p: Partial<Lora>) => patch({ loras: rows.map((r, j) => j === i ? { ...r, ...p } : r) })
-  // 删到只剩一行时清空它，而不是让区块消失
-  const remove = (i: number) => patch({ loras: rows.length > 1 ? rows.filter((_, j) => j !== i) : [] })
-  const scan = async (i: number) => {
-    const repo = rows[i].repo_id.trim()
-    const m = repo.match(/huggingface\.co\/([^/]+\/[^/]+)/)
-    const id = m ? m[1] : repo
-    try {
-      const r = await api.listLoras(id)
-      if (r.files.length) set(i, { repo_id: id, weight_name: r.files[0] })
-      toast(`找到 ${r.files.length} 个权重`, 'ok')
-    } catch (e) { toast(e instanceof Error ? e.message : '扫描失败', 'err') }
-  }
-  const used = rows.filter(r => r.repo_id.trim()).length
-  return (
-    <details className="block fold-block">
-      <summary><Link2 size={14} />LoRA 挂载<span className="dim">{used ? `已挂 ${used} 个` : '未启用'}</span><ChevronDown size={14} className="chev" /></summary>
-      {rows.slice(0, 4).map((r, i) => (
-        <div className="lora" key={i}>
-          <div className="row">
-            <input type="text" value={r.repo_id} placeholder={`LoRA ${i + 1} · owner/repo 或文件链接`} onChange={e => set(i, { repo_id: e.target.value })} />
-            <button className="btn sm" onClick={() => scan(i)}>扫描</button>
-            <button className="iconbtn sm" onClick={() => remove(i)} title={rows.length > 1 ? '移除这个 LoRA' : '清空'} aria-label="移除 LoRA" disabled={rows.length === 1 && !r.repo_id && !r.weight_name}><Trash2 size={14} /></button>
-          </div>
-          <div className="row">
-            <input type="text" value={r.weight_name} placeholder="权重文件 .safetensors" onChange={e => set(i, { weight_name: e.target.value })} />
-            <Slider min={0} max={2.5} step={0.05} value={r.scale} onChange={v => set(i, { scale: v })} />
-          </div>
-        </div>
-      ))}
-      {rows.length < 4 && <button className="btn sm ghost" onClick={() => patch({ loras: [...rows, { repo_id: '', weight_name: '', scale: 1 }] })}><Plus size={13} />再加一个</button>}
-      <p className="help">填 Hugging Face 仓库 ID 或直接粘贴 .safetensors 链接。MiniMax-H3 会自动转换 ComfyUI 格式的 LoRA。</p>
-    </details>
   )
 }
 

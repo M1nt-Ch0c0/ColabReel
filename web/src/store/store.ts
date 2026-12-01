@@ -1,6 +1,7 @@
 // 全局状态。服务端数据以轮询为准，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError } from '../api/client'
+import { checkLoras, loraCheckKey } from '../lib/loraCheck'
 import { videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
@@ -110,6 +111,7 @@ interface Store {
 
 let toastSeq = 1
 let saveTimer = 0
+const pendingLoraSubmissions = new Set<string>()
 let booting: Promise<void> | null = null
 let statusRequest = 0
 let dshRequest = 0
@@ -276,7 +278,7 @@ export const useStore = create<Store>((set, get) => ({
     finally { set({ videoRefBusy: false }) }
   },
   generate: async () => {
-    const { draft, status, cfg, toast, promptHist } = get()
+    const { draft, draftRevision, workspace, status, cfg, toast, promptHist } = get()
     const v = get().workspace === 'video'
     const refs = status?.references
     if (status?.phase === 'starting' && !status.current) { toast('正在抢卡，等算力就绪后再生成', 'err'); return }
@@ -318,7 +320,19 @@ export const useStore = create<Store>((set, get) => ({
       if (draft.engine === 'comfyui') p.comfy = comfyPayload(draft)
       else { p.model = draft.model.trim(); p.custom_transformer_repo = draft.ggufRepo.trim(); p.custom_transformer_file = draft.ggufFile.trim() }
     }
+    const submission = p.loras.length ? `${workspace}/${draftRevision}` : ''
+    if (submission && pendingLoraSubmissions.has(submission)) return
+    if (submission) pendingLoraSubmissions.add(submission)
     try {
+      if (submission) {
+        const checks = await checkLoras(loraCheckKey(p, p.loras))
+        if (get().draftRevision !== draftRevision || get().workspace !== workspace) {
+          toast('生成参数已更改，请重新提交')
+          return
+        }
+        const mismatch = checks.find(c => c.status === 'mismatch')
+        if (mismatch) { toast(`LoRA 不匹配：${mismatch.reason}`, 'err'); return }
+      }
       const r = await api.generate(p)
       const hist = [p.prompt, ...promptHist.filter(h => h !== p.prompt)].slice(0, 15)
       lsSet(LS_KEYS.phist, hist); set({ promptHist: hist, viewing: null })
@@ -326,6 +340,7 @@ export const useStore = create<Store>((set, get) => ({
       if (cfg) { /* 触达 */ }
       get().refresh()
     } catch (e) { toast(e instanceof Error ? e.message : '提交失败', 'err') }
+    finally { pendingLoraSubmissions.delete(submission) }
   },
   applyPreset: p => {
     const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu, runtimeEndpoint: undefined }
@@ -386,10 +401,12 @@ function sanitizeContextLora(row: Lora, maxScale: number): Lora | null {
   if (!rawRepo) return null
   let repo = rawRepo.replace(/^\/+|\/+$/g, '')
   let weight = row.weight_name.trim()
-  const hf = rawRepo.match(/^(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf-mirror\.com|hf\.co)\/(?:models\/)?([^/]+\/[^/]+)\/(?:blob|resolve|raw)\/[^/]+\/(.+?)(?:[?#].*)?$/i)
+  let revision = row.revision
+  const hf = rawRepo.match(/^(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf-mirror\.com|hf\.co)\/(?:models\/)?([^/]+\/[^/]+)\/(?:blob|resolve|raw)\/([^/]+)\/(.+?)(?:[?#].*)?$/i)
   if (hf) {
     repo = hf[1]
-    weight = weight || safeDecode(hf[2]).trim()
+    revision = safeDecode(hf[2])
+    weight = weight || safeDecode(hf[3]).trim()
   } else {
     const parsed = parseHfLink(rawRepo)
     if (parsed && parsed.repo !== '直链') {
@@ -412,7 +429,7 @@ function sanitizeContextLora(row: Lora, maxScale: number): Lora | null {
     }
   }
   if (!HF_REPO_RE.test(repo) || repo.length > 160) return null
-  return { repo_id: repo, weight_name: weight.slice(0, 360), scale: clampFloat(row.scale, 0, maxScale, 1) }
+  return { repo_id: repo, weight_name: weight.slice(0, 360), ...(revision && revision !== 'main' ? { revision } : {}), scale: clampFloat(row.scale, 0, maxScale, 1) }
 }
 
 export function assistantComposerContext(): ComposerContext {
@@ -492,7 +509,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
     if (typeof changes[field] === 'number') patch[field] = changes[field]
   }
   if (changes.seed != null) patch.seed = String(changes.seed)
-  if (changes.loras) patch.loras = changes.loras.map(row => ({ ...row, scale: row.scale ?? 1 }))
+  if (changes.loras) patch.loras = changes.loras.map(row => ({ ...row, revision: row.revision ?? undefined, scale: row.scale ?? 1 }))
   if (workspace === 'image') {
     if (changes.engine) patch.engine = changes.engine
     if (changes.comfy) Object.assign(patch, comfyDraftFields({ ...comfyPayload(draft), ...Object.fromEntries(

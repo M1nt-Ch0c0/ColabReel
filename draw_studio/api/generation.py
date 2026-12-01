@@ -14,7 +14,6 @@ from ..generation.catalog import (
     DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
 )
 from ..generation.parameters import normalize_grab, normalize_job, parse_model_link
-from ..logs import redact_secrets
 from ..workflows.definitions import STEP_CATALOG
 from ..workflows.video import ffmpeg_available
 from . import responses
@@ -41,7 +40,7 @@ def status(s: State, log_since: int = 0) -> responses.StudioStatus:
     logs, seq = s.log.since(log_since)
     return {**s.studio.snapshot(), "logs": logs, "log_seq": seq,
             "gallery_rev": s.store.rev, "latest": s.store.latest(), "references": s.studio.refs_report(),
-            "recent_models": s.studio.recent_models(), "comfy_presets": s.studio.comfy_presets(),
+            "recent_models": s.studio.recent_models(), "recent_loras": s.studio.recent_loras(), "comfy_presets": s.studio.comfy_presets(),
             "studio_presets": s.studio.studio_presets(), "workflow_active": s.workflows.active_summary(),
             "proxy": s.studio.proxies.state(), "colab": s.colab.status_report(blocking=False), "server_time": int(time.time())}
 
@@ -202,12 +201,24 @@ def delete_comfy(preset_id: str, s: State) -> responses.ChangedComfyPresets:
     return {"ok": True, "presets": items}
 
 
+@router.post("/loras/check")
+def check_loras(body: dict, s: State) -> responses.LoraChecks:
+    return {"checks": s.studio.check_loras(body)}
+
+
+@readable(router, "/loras/recent")
+def recent_loras(s: State) -> responses.RecentLoras:
+    return {"recent_loras": s.studio.recent_loras()}
+
+
+@router.post("/loras/recent")
+def save_recent_lora(body: dict, s: State) -> responses.RecentLoras:
+    return {"recent_loras": s.studio.save_recent_lora(body)}
+
+
 @router.post("/hf/list-loras")
 def list_loras(body: dict, s: State) -> responses.ModelFiles:
-    try:
-        return {"files": s.studio.list_hf_safetensors(str(body.get("repo_id") or ""))}
-    except RuntimeError as exc:
-        raise HTTPException(400, redact_secrets(str(exc))) from exc
+    return {"files": s.studio.list_hf_safetensors(str(body.get("repo_id") or ""), body.get("revision") or "main")}
 
 
 @readable(router, "/colab/status")

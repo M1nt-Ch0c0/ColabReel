@@ -776,8 +776,10 @@ _BODY = r"""
 
       <details class="block" id="loraBlock">
         <summary class="bh"><i data-i="link"></i>LoRA 挂载<span class="hint" id="loraHint">未启用</span><i data-i="right" class="chev"></i></summary>
+        <select id="recentLoraSel" class="hide" aria-label="重用最近 LoRA"></select>
         <div id="loraRows"></div>
-        <div class="help">填 Hugging Face 仓库 ID（owner/repo）或直接粘贴 .safetensors 文件链接；MiniMax-H3 支持自动无损转换 ComfyUI 格式 LoRA。</div>
+        <div id="loraResult" class="help" aria-live="polite"></div>
+
       </details>
 
       <section class="block" id="gpuBlock">
@@ -1208,7 +1210,14 @@ function videoOffloadField(mode, precision, attrs){
 function setStudioOffload(mode, precision){
   S.offloadMode = mode;
   S.h3Precision = precision;
-  $('#offloadWrap').innerHTML = videoOffloadField(mode, precision, '');
+  renderStudioOffload();
+}
+function renderStudioOffload(){
+  const box = $('#offloadWrap');
+  const video = S.mode === 'video';
+  box.classList.toggle('hide', !video && S.engine === 'comfyui');
+  box.innerHTML = video ? videoOffloadField(S.offloadMode, S.h3Precision, '') : S.engine === 'comfyui' ? '' :
+    '<div class="offload-field" role="group" aria-label="Auto Offload V2"><div class="offload-heading"><strong>Auto Offload V2</strong> 显存卸载引擎</div><p class="help">引擎根据模型组件、画幅、参考图和可用内存，自动规划各阶段的显存卸载。</p></div>';
 }
 
 function renderStaticOptions(){
@@ -1262,6 +1271,7 @@ function parseComfyLinkClient(raw){
   return {ok:false, msg:'请粘贴具体模型文件页链接（含 /blob/main/... 或 owner/repo :: 文件路径）'};
 }
 function updateComfyLinkPreviews(){
+  scheduleLoraCheck();
   for (const [inId, metaId] of [['comfyDiff','comfyDiffMeta'],['comfyTe','comfyTeMeta'],['comfyVae','comfyVaeMeta']]){
     const el = $('#'+metaId), val = ($('#'+inId).value || '').trim();
     const p = parseComfyLinkClient(val);
@@ -1305,6 +1315,7 @@ function applyComfyPreset(p){
 }
 function setEngine(eng){
   S.engine = eng === 'comfyui' ? 'comfyui' : 'diffusers';
+  renderStudioOffload();
   $('#engDiffusers').classList.toggle('on', S.engine === 'diffusers');
   $('#engComfy').classList.toggle('on', S.engine === 'comfyui');
   $('#diffusersBox').classList.toggle('hide', S.engine !== 'diffusers');
@@ -1331,6 +1342,7 @@ function modelShortLabel(id){
 }
 function renderModelOptions(){
   if (!S.cfg) return;
+  scheduleLoraCheck();
   const cur = ($('#imageModel').value || '').trim();
   const presets = S.cfg.image_models || [];
   const recents = S.recentModels || [];
@@ -1512,23 +1524,61 @@ function renderSizeChips(){
   }).join('');
 }
 function renderLoraRows(saved){
-  const rows = saved && saved.length ? saved : [{},{}];
+  const rows = [...(saved || [])];
   while (rows.length < 2) rows.push({});
-  $('#loraRows').innerHTML = rows.slice(0,2).map((r,i) => `
-    <div class="lora" data-i="${i}">
+  $('#loraRows').innerHTML = rows.slice(0,4).map((r,i) => `
+    <div class="lora" data-i="${i}" data-revision="${esc(r.revision || '')}">
       <input type="text" class="lr" placeholder="LoRA ${i+1} · owner/repo 或粘贴 HF 文件链接" value="${esc(r.repo_id||'')}">
       <button class="btn sm ls">扫描</button>
-      <input type="text" class="lf full" list="ll${i}" placeholder="权重文件 .safetensors（粘贴链接会自动填充）" value="${esc(r.weight_name||'')}">
+      <input type="text" class="lf full" list="ll${i}" placeholder="权重文件 .safetensors（留空使用链接或仓库默认权重）" value="${esc(r.weight_name||'')}">
       <datalist id="ll${i}"></datalist>
+      <button type="button" class="btn sm store-lora">存到最近</button>
       <div class="slider full"><input type="range" class="lsr" min="0" max="2.5" step="0.05" value="${r.scale ?? 1}"><input type="number" class="lsc" min="0" max="2.5" step="0.05" value="${r.scale ?? 1}"></div>
     </div>`).join('');
   updateLoraHint();
 }
 function collectLoras(includeEmpty=false){
-  return $$('#loraRows .lora').map(el => ({repo_id: $('.lr',el).value.trim(), weight_name: $('.lf',el).value.trim(), scale: +$('.lsc',el).value || 1}))
+  return $$('#loraRows .lora').map(el => ({repo_id: $('.lr',el).value.trim(), weight_name: $('.lf',el).value.trim(), scale: $('.lsc',el).value === '' ? 1 : +$('.lsc',el).value, ...(el.dataset.revision ? {revision:el.dataset.revision} : {})}))
     .filter(l => includeEmpty || l.repo_id);
 }
-function updateLoraHint(){ const n = collectLoras().length; $('#loraHint').textContent = n ? `已启用 ${n} 个` : '未启用'; }
+function updateLoraHint(){
+  const n = collectLoras().length;
+  $('#loraHint').textContent = n ? `已启用 ${n} 个` : '未启用';
+  scheduleLoraCheck();
+}
+function renderRecentLoras(rows){
+  S.recentLoras = rows;
+  const sel = $('#recentLoraSel');
+  sel.classList.toggle('hide', !rows.length);
+  sel.innerHTML = '<option value="">重用最近 LoRA</option>' + rows.map((r,i) =>
+    `<option value="${i}">${esc(r.repo_id)}${r.revision ? '@'+esc(r.revision) : ''} / ${esc(r.weight_name)} ×${Number(r.scale)}</option>`).join('');
+}
+let loraCheckTimer, loraVersion = 0, loraKey = null, loraBlocked = false, submitting = false;
+function scheduleLoraCheck(){
+  const rows = collectLoras();
+  const target = { mode:S.mode, engine:S.engine, model:$('#imageModel').value,
+    comfy:{template:$('#comfyTemplate').value, diffusion:$('#comfyDiff').value}, loras:rows };
+  const key = JSON.stringify(target);
+  if (loraKey === key) return;
+  loraKey = key;
+  const version = ++loraVersion;
+  clearTimeout(loraCheckTimer);
+  loraBlocked = !!rows.length;
+  $('#goBtn').disabled = loraBlocked || submitting;
+  $('#loraResult').textContent = rows.length ? '正在核对基础模型…' : '';
+  if (!rows.length) return;
+  loraCheckTimer = setTimeout(async () => {
+    try {
+      const {checks} = await post('api/loras/check', target);
+      if (version !== loraVersion) return;
+      loraBlocked = checks.some(c => c.status === 'mismatch');
+      const labels = {compatible:'基础模型匹配', mismatch:'不匹配', unknown:'无法判定'};
+      $('#loraResult').textContent = checks.map(c => `${c.repo_id} · ${labels[c.status]} · ${c.reason}`).join(' / ');
+      $('#loraHint').textContent = loraBlocked ? '不匹配' : `已启用 ${rows.length} 个`;
+    } catch(e){ if (version === loraVersion) { $('#loraResult').textContent = e.message; loraKey = null; } }
+    if (version === loraVersion) $('#goBtn').disabled = loraBlocked || submitting;
+  }, 350);
+}
 
 /* ── mode & 3-tab workspace ── */
 function setWorkspace(tab, {keep=false}={}){
@@ -1594,7 +1644,8 @@ function updateModeUI(){
   $('#imageModelWrap').classList.toggle('hide', v);
   $('#workflowWrap').classList.toggle('hide', !v);
   $('#framesWrap').classList.toggle('hide', !v);
-  $('#offloadWrap').classList.toggle('hide', !v);
+  renderStudioOffload();
+  scheduleLoraCheck();
   $('#imgRefOpts').classList.toggle('hide', v);
   $('#negWrap').classList.toggle('hide', v);
   const wf = S.workflow;
@@ -1853,7 +1904,9 @@ async function generate(){
     if (!p.comfy.vae){ toast('请填写 VAE 链接', 'err'); $('#comfyVae').focus(); return; }
   }
   if (p.has_image && !(S.refs.first && S.refs.first.set)){ toast('当前设置需要参考图 / 首帧，请先上传或从作品库选择', 'err'); return; }
-  const b = $('#goBtn'); b.disabled = true;
+  scheduleLoraCheck();
+  if (submitting || loraBlocked) return;
+  submitting = true; $('#goBtn').disabled = true;
   try {
     const r = await post('api/generate', p);
     pushPromptHistory(p.prompt);
@@ -1861,7 +1914,7 @@ async function generate(){
     toast(r.jobs.length > 1 ? `已加入队列：${r.jobs.length} 个任务` : '任务已提交', 'ok');
     saveForm();
   } catch(e){ toast(e.message, 'err'); }
-  b.disabled = false; refresh();
+  submitting = false; $('#goBtn').disabled = loraBlocked; refresh();
 }
 function updateGoState(){
   const st = S.status; const authed = st && st.colab && st.colab.authed;
@@ -1943,6 +1996,7 @@ function renderStatus(st){
   renderColabChip(st.colab);
   renderGpuChips();
   renderRefs(st.references);
+  if (Array.isArray(st.recent_loras) && JSON.stringify(st.recent_loras) !== JSON.stringify(S.recentLoras)) renderRecentLoras(st.recent_loras);
   if (Array.isArray(st.recent_models) && JSON.stringify(st.recent_models) !== JSON.stringify(S.recentModels || [])){
     S.recentModels = st.recent_models.slice();
     renderModelOptions();
@@ -3751,33 +3805,49 @@ function bind(){
   $('#loraRows').addEventListener('input', e => {
     const row = e.target.closest('.lora'); if (!row) return;
     if (e.target.classList.contains('lr')){
-      const val = e.target.value.trim();
-      if (/^https?:\/\//i.test(val) || val.includes('::')){
-        const parsed = parseComfyLinkClient(val);
-        if (parsed && parsed.ok && parsed.repo && parsed.repo !== '直链'){
-          e.target.value = parsed.repo;
-          $('.lf', row).value = parsed.file;
-          toast('已自动拆分 LoRA 仓库与文件名', 'ok');
-        }
-      }
+      delete row.dataset.revision;
+      $('.lf', row).value = '';
+      $('datalist', row).replaceChildren();
     }
     if (e.target.classList.contains('lsr')) $('.lsc', row).value = e.target.value;
     if (e.target.classList.contains('lsc')) $('.lsr', row).value = e.target.value;
     updateLoraHint();
+    saveSoon();
   });
+  $('#recentLoraSel').onchange = e => {
+    if (!e.target.value) return;
+    const row = S.recentLoras[+e.target.value];
+    const rows = collectLoras();
+    const i = rows.findIndex(r => r.repo_id === row.repo_id && r.weight_name === row.weight_name && r.revision === row.revision);
+    if (i >= 0) rows[i] = row;
+    else if (rows.length < 4) rows.push(row);
+    else { toast('最多挂载 4 个 LoRA', 'err'); e.target.value = ''; return; }
+    renderLoraRows(rows); e.target.value = ''; saveSoon();
+  };
   $('#loraRows').addEventListener('click', async e => {
+    const save = e.target.closest('.store-lora');
+    if (save){
+      try {
+        const row = collectLoras(true)[+save.closest('.lora').dataset.i];
+        renderRecentLoras((await post('api/loras/recent', row)).recent_loras);
+        toast('已存到最近 LoRA', 'ok');
+      } catch(err){ toast(err.message, 'err'); }
+      return;
+    }
     const b = e.target.closest('.ls'); if (!b) return;
     const row = b.closest('.lora'); const repo = $('.lr', row).value.trim();
     if (!repo) return toast('先填写仓库 ID（owner/repo）', 'err');
     b.disabled = true; b.innerHTML = '<span class="sp"></span>';
     try {
-      const r = await post('api/hf/list-loras', {repo_id: repo});
+      const r = await post('api/hf/list-loras', {repo_id: repo, revision:row.dataset.revision});
+      if (!row.isConnected || $('.lr', row).value.trim() !== repo) return;
       $('datalist', row).innerHTML = r.files.map(f => `<option value="${esc(f)}">`).join('');
-      if (r.files.length && !$('.lf', row).value) $('.lf', row).value = r.files[0];
+      if (r.files.length === 1 && !$('.lf', row).value) $('.lf', row).value = r.files[0];
+      updateLoraHint();
       toast(`${repo}：找到 ${r.files.length} 个 .safetensors`, r.files.length ? 'ok' : '');
       saveSoon();
     } catch(err){ toast('扫描失败：' + err.message, 'err'); }
-    b.disabled = false; b.textContent = '扫描';
+    finally { b.disabled = false; b.textContent = '扫描'; }
   });
   bindDrop($('#dropFirst')); bindDrop($('#dropLast'));
   $('#refGrid').addEventListener('click', async e => {

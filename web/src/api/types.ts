@@ -36,7 +36,12 @@ export interface ComfyTemplate {
   id: string; label: string; clip_type: string
   defaults: { diffusion: string; text_encoder: string; vae: string; sampler: string; scheduler: string; steps: number; cfg: number; width: number; height: number }
 }
-export interface Lora { repo_id: string; weight_name: string; scale: number }
+export type Lora = Wire['Lora']
+export type LoraCheck = Wire['LoraCheck']
+export interface LoraTarget {
+  mode: Mode; engine?: Engine; model?: string
+  comfy?: { template?: string; diffusion?: SavedModelLink }
+}
 export interface ComfyConfig<Link = string> {
   template: string; diffusion: Link; text_encoder: Link; vae: Link; sampler: string; scheduler: string
   clip_type?: string; denoise?: number
@@ -122,7 +127,7 @@ export interface Status {
   phase: Phase; error: string; error_id?: string | null; active_gpu: string; idle_minutes: number; idle_deadline: number | null
   current: Job | null; running: Job[]; queue: Job[]; history: Job[]; releasing_endpoints: string[]
   logs: string[]; log_seq: number; gallery_rev: number; latest: Round | null
-  references: References; recent_models: string[]; comfy_presets: ComfyPreset[]; studio_presets: StudioPreset[]
+  references: References; recent_models: string[]; recent_loras: Lora[]; comfy_presets: ComfyPreset[]; studio_presets: StudioPreset[]
   workflow_active: WorkflowActive | null; proxy: ProxyState; colab: ColabStatus; server_time: number
 }
 

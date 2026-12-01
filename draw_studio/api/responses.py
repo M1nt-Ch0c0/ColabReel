@@ -265,6 +265,29 @@ class SavedComfyPreset(ChangedComfyPresets):
     preset: dict[str, Any]
 
 
+class Lora(TypedDict):
+    repo_id: str
+    weight_name: str
+    revision: NotRequired[str]
+    scale: float
+
+
+class LoraCheck(TypedDict):
+    repo_id: str
+    weight_name: str
+    revision: str
+    status: Literal["compatible", "mismatch", "unknown"]
+    reason: str
+
+
+class LoraChecks(TypedDict):
+    checks: list[LoraCheck]
+
+
+class RecentLoras(TypedDict):
+    recent_loras: list[Lora]
+
+
 class ModelFiles(TypedDict):
     files: list[str]
 
@@ -346,6 +369,7 @@ class StudioStatus(Queue):
     gallery_rev: int
     latest: MediaItem | None
     references: References
+    recent_loras: list[Lora]
     recent_models: list[str]
     comfy_presets: list[dict[str, Any]]
     studio_presets: list[dict[str, Any]]

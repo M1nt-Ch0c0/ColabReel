@@ -27,6 +27,7 @@ class StrictInput(BaseModel):
 
 
 class CreativeLora(StrictInput):
+    revision: Annotated[str, Field(max_length=80)] | None = None
     repo_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", max_length=160)]
     weight_name: Annotated[str, Field(max_length=360)]
     scale: Annotated[StrictFloat, Field(ge=0, le=LIMITS["lora_scale_max"], allow_inf_nan=False)] = 1.0
@@ -119,6 +120,7 @@ class ComposerContext(GenerationSpec):
                     cleaned.append({
                         "repo_id": rows[0]["repo_id"],
                         "weight_name": rows[0]["weight_name"][:360],
+                        **({"revision": rows[0]["revision"]} if rows[0].get("revision") else {}),
                         "scale": float(rows[0]["scale"]),
                     })
             out["loras"] = cleaned
@@ -407,7 +409,8 @@ def generation(editor, args):
         if "idempotency_key" in args:
             raise invalid_argument("预检无需幂等键", "idempotency_key")
         p, refs, last, video = service.prepare(normalized, mask_id)
-        return {"parameters": {k: v for k, v in p.items() if k not in {"gpu", "gpu_pool", "auto_fallback", "poll_rounds", "poll_all_proxies", "edit_mask"}},
+        return {**({"lora_checks": editor.runtime.studio.check_loras(p)} if p.get("loras") else {}),
+                "parameters": {k: v for k, v in p.items() if k not in {"gpu", "gpu_pool", "auto_fallback", "poll_rounds", "poll_all_proxies", "edit_mask"}},
                 "references": {"images": len(refs), "last": bool(last), "video": bool(video), "mask": bool(mask_id)}}
     operation = service.create(editor.scope, args.get("idempotency_key"), normalized, mask_id)
     editor.operation_ids.append(operation["operation_id"])

@@ -1,5 +1,6 @@
 // 假后端：实现 docs/API.md 的全部行为，让前端在没有 Python 服务的情况下完整可验收。
 // 生成任务按真实阶段推进（排队 → 拉起实例 → 上传 → 生成 → 回传），工作流逐步执行并产出示例图。
+import { lsGet, lsSet } from '../lib/util'
 import { makeArt } from './art'
 import { openChatHistory, readChatImages, saveChatHistory } from './chatHistory'
 import { checkChatImage, MAX_CHAT_BYTES, MAX_CHAT_IMAGES } from '../lib/chatImages'
@@ -129,7 +130,7 @@ interface State {
   running: Job[]; queue: Job[]; history: Job[]
   rounds: Round[]; trash: Round[]; rev: number; nextId: number
   refs: RefRec[]; last: RefRec | null; video: References['video']
-  recentModels: string[]; comfyPresets: ComfyPreset[]; studioPresets: StudioPreset[]
+  recentModels: string[]; recentLoras: Lora[]; comfyPresets: ComfyPreset[]; studioPresets: StudioPreset[]
   colab: ColabStatus; proxy: ProxyState
   wfCustom: WfDef[]; runs: WfRun[]
   llm: LlmState
@@ -141,7 +142,7 @@ const S: State = {
   running: [], queue: [], history: [],
   rounds: [], trash: [], rev: 1, nextId: 19,
   refs: [], last: null, video: null,
-  recentModels: ['qwen-2.1-bf16', 'flux2-dev'], comfyPresets: [], studioPresets: [],
+  recentModels: ['qwen-2.1-bf16', 'flux2-dev'], recentLoras: typeof window === 'undefined' ? [] : lsGet<Lora[]>('colabreel.mock.recentLoras', []), comfyPresets: [], studioPresets: [],
   colab: {
     authed: true, ok: true, email: 'studio@example.com', balance: 128.4, rate_per_hour: 3.2,
     sessions: ['a100', 'a100-2'].map(id => ({
@@ -226,7 +227,7 @@ function status(since: number): Status {
     queue: S.queue.map(publicJob), history: S.history.slice(0, 10).map(publicJob),
     logs: S.logs.filter(l => l.seq > since).map(l => l.line), log_seq: S.seq,
     gallery_rev: S.rev, latest: S.rounds[0] || null,
-    references: refsReport(), recent_models: S.recentModels, comfy_presets: S.comfyPresets, studio_presets: S.studioPresets,
+    references: refsReport(), recent_models: S.recentModels, recent_loras: S.recentLoras, comfy_presets: S.comfyPresets, studio_presets: S.studioPresets,
     workflow_active: active ? runSummary(active) : null,
     proxy: S.proxy, colab: S.colab, server_time: sec(),
   }
@@ -296,6 +297,10 @@ function addRound(partial: Partial<Round> & { prompt: string; kind: 'image' | 'v
 
 /* ── 生成队列 ── */
 const STAGES: Job['stage'][] = ['provisioning', 'uploading', 'generating', 'downloading', 'done']
+function rememberMockLora(row: Lora) {
+  S.recentLoras = [row, ...S.recentLoras.filter(r => r.repo_id !== row.repo_id || r.revision !== row.revision || r.weight_name !== row.weight_name)].slice(0, 16)
+  if (typeof window !== 'undefined') lsSet('colabreel.mock.recentLoras', S.recentLoras)
+}
 let jobSequence = 0
 let grabSequence = 0
 function enqueue(p: GeneratePayload) {
@@ -324,6 +329,7 @@ function enqueue(p: GeneratePayload) {
   log(`已入队 ${n} 个${p.mode === 'video' ? '视频' : '生图'}任务 · ${p.width}×${p.height} · ${p.gpu}`)
   if (p.model && !S.recentModels.includes(p.model)) { S.recentModels.unshift(p.model); S.recentModels = S.recentModels.slice(0, 16) }
   else if (p.model) S.recentModels = [p.model, ...S.recentModels.filter(m => m !== p.model)]
+  for (const row of p.loras || []) rememberMockLora(row)
   pump()
   return ok({ ok: true, jobs }, 202)
 }
@@ -1530,6 +1536,16 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         return ok({ ok: p.key_set, ms: 300 + Math.floor(Math.random() * 500), model: m, error: p.key_set ? '' : '没有 API Key' })
       }
     }
+  }
+  if (head === 'loras' && seg[1] === 'recent') {
+    if (method === 'POST') rememberMockLora(body<Lora>(raw))
+    return ok({ recent_loras: S.recentLoras })
+  }
+  if (head === 'loras' && seg[1] === 'check') {
+    return ok({ checks: (body<{ loras: Lora[] }>(raw).loras || []).map(row => ({
+      repo_id: row.repo_id, weight_name: row.weight_name, revision: row.revision || 'main',
+      status: 'unknown', reason: '演示模式无法读取远端权重头',
+    })) })
   }
   if (head === 'hf' && seg[1] === 'list-loras') {
     const repo = body<{ repo_id: string }>(raw).repo_id || ''

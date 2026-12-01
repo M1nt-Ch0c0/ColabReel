@@ -16,6 +16,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import StateConflict
+from ..generation.lora_compat import LoraMismatch
 from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS
 from ..generation.video_reference import probe_reference_video
 from ..media import image_thumbnail
@@ -270,7 +271,7 @@ class Operations:
         tool = OPERATION_TOOLS[mode]
         spec = dict(payload, mask_id=mask_id)
         fingerprint = hashlib.sha256(json.dumps(spec, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        with self.studio._lock, self.gallery._lock:
+        def existing_operation():
             with self.store.transaction() as db:
                 existing = db.execute("SELECT operation_id,spec_hash FROM operations WHERE scope_key=? AND tool=? AND idempotency_key=?",
                                       (scope, tool, key)).fetchone()
@@ -278,8 +279,23 @@ class Operations:
                 if existing["spec_hash"] != fingerprint:
                     raise HarnessError("invalid_argument")
                 return self.get(existing["operation_id"])
+            return None
+
+        resolved_loras = None
+        if payload.get("loras"):
+            if existing := existing_operation():
+                return existing
+            try:
+                resolved_loras = self.studio.resolve_loras(payload)
+            except LoraMismatch as exc:
+                raise HarnessError("invalid_argument", message=str(exc), details={"fields": ["loras"]}) from exc
+        with self.studio._lock, self.gallery._lock:
+            if existing := existing_operation():
+                return existing
             operation_id = "op_" + secrets.token_hex(12)
             p, refs, last, video = self._sources(payload, mask_id)
+            if resolved_loras is not None:
+                p["loras"] = resolved_loras
             try:
                 frozen = self._freeze(operation_id, refs, last, video)
                 count = p.pop("count")
@@ -436,6 +452,13 @@ class Operations:
 
     def _submit(self, operation_id, *, retry=False, item_keys=None):
         studio = self.studio
+        # An approval can race a cancel, retry or another approval. Only the
+        # frozen inputs are read optimistically; reconcile the states again below.
+        with self.store.transaction() as db:
+            _, frozen_items = self._rows(db, operation_id)
+        preflight_states = {"failed", "queued", "running", "unknown"} if retry else {"awaiting_approval"}
+        checks = studio.prefetch_lora_checks(json.loads(i["frozen_input_json"]) for i in frozen_items
+                                            if i["state"] in preflight_states and (item_keys is None or i["item_key"] in item_keys))
         with studio._lock:
             with self.store.transaction() as db:
                 op, items = self._reconcile(db, operation_id)
@@ -478,7 +501,7 @@ class Operations:
                                   WHERE operation_id=? AND item_key=?""", (job_id, _now(), operation_id, item["item_key"]))
                 self._aggregate(db, *self._rows(db, operation_id))
             try:
-                studio.enqueue_frozen(jobs, refs, last, video)
+                studio.enqueue_frozen(jobs, refs, last, video, lora_checks=checks)
             except (StateConflict, ValueError, OSError) as exc:
                 # The batch writer rolls back on an unsuccessful durable enqueue.
                 with self.store.transaction() as db:
@@ -488,6 +511,8 @@ class Operations:
                             item["job_id"], item["state"], item["error"], _now(), operation_id, item["item_key"],
                         ))
                     self._aggregate(db, *self._rows(db, operation_id))
+                if isinstance(exc, LoraMismatch):
+                    raise HarnessError("invalid_argument", message=str(exc), details={"fields": ["loras"]}) from exc
                 code = "busy" if isinstance(exc, StateConflict) else "media_invalid" if isinstance(exc, ValueError) else "internal_error"
                 raise HarnessError(code) from exc
             return self.get(operation_id)

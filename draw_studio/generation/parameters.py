@@ -97,7 +97,7 @@ def _detect_weight_format(path_text: str) -> str:
     return "WEIGHT"
 
 
-def _validate_rel_filename(filename: str, label: str) -> tuple[str, str]:
+def _validate_rel_filename(filename: str, label: str, *, check_extension: bool = True) -> tuple[str, str]:
     clean = unquote(filename).strip().lstrip("/")
     if not clean or len(clean) > 360:
         raise ValueError(f"{label}缺少具体文件路径")
@@ -106,7 +106,7 @@ def _validate_rel_filename(filename: str, label: str) -> tuple[str, str]:
         raise ValueError(f"{label}路径非法：{clean}")
     clean = "/".join(parts)
     ext = Path(clean).suffix.lower()
-    if ext not in ALLOWED_MODEL_EXTS:
+    if check_extension and ext not in ALLOWED_MODEL_EXTS:
         raise ValueError(
             f"{label}需指向具体的模型权重文件（如 .safetensors / .gguf），当前：{parts[-1]}"
         )
@@ -257,37 +257,39 @@ def parse_model_link(raw: Any, label: str = "模型链接") -> dict[str, Any]:
 
 def normalize_loras(raw_list: Any) -> list[dict]:
     loras = []
+    if raw_list is not None and not isinstance(raw_list, list):
+        raise ValueError("LoRA 挂载需要列表")
     for item in (raw_list or [])[: LIMITS["loras_max"]]:
         if isinstance(item, str) and item.strip():
-            spec = parse_model_link(item, "LoRA 链接")
-            if spec["source"] != "hf":
-                raise ValueError("LoRA 链接目前仅支持 Hugging Face 仓库文件")
-            loras.append({"repo_id": spec["repo_id"], "weight_name": spec["filename"], "scale": 1.0})
-            continue
+            item = {"url": item}
         if not isinstance(item, dict):
             continue
-        url_val = str(item.get("url") or "").strip()
-        repo = str(item.get("repo_id") or "").strip()
+        repo = str(item.get("repo_id") or "").strip().strip("/")
         weight = str(item.get("weight_name") or "").strip()
-        if url_val or repo.startswith(("http://", "https://")) or "::" in repo:
-            spec = parse_model_link(url_val or repo, "LoRA 链接")
+        revision = str(item.get("revision") or "main").strip()
+        link = item.get("url") or (repo if repo.startswith(("http://", "https://")) or "::" in repo else "")
+        if link:
+            spec = parse_model_link(link, "LoRA 链接")
             if spec["source"] != "hf":
                 raise ValueError("LoRA 链接目前仅支持 Hugging Face 仓库文件")
-            repo = spec["repo_id"]
+            repo, revision = spec["repo_id"], spec["revision"]
             weight = weight or spec["filename"]
-        else:
-            repo = repo.strip("/")
-            if not repo:
-                continue
-            if not REPO_RE.fullmatch(repo):
-                raise ValueError(f"LoRA 仓库格式无效：{repo}")
+        if not repo:
+            continue
+        if len(repo) > 160 or not REPO_RE.fullmatch(repo) or any(p in {".", ".."} for p in repo.split("/")):
+            raise ValueError(f"LoRA 仓库格式无效：{repo}")
+        if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", revision) or any(p in {"", ".", ".."} for p in revision.split("/")):
+            raise ValueError("LoRA 分支名无效")
+        if weight:
+            weight, _ = _validate_rel_filename(weight, "LoRA 权重", check_extension=False)
         try:
             scale = as_float(item.get("scale"), 1.0)
         except (TypeError, ValueError):
             scale = 1.0
         loras.append({
             "repo_id": repo,
-            "weight_name": weight[:300],
+            "weight_name": weight,
+            **({"revision": revision} if revision != "main" else {}),
             "scale": round(clamp(scale, 0.0, LIMITS["lora_scale_max"]), 3),
         })
     return loras
@@ -388,6 +390,13 @@ def normalize_video_offload_mode(raw: Any, auto_offload: Any = True) -> str:
     if m in {"auto", "component", "group", "none"}:
         return m
     return "auto" if as_bool(auto_offload, "auto_offload") else "none"
+
+
+def image_engine(body: dict) -> str:
+    engine = str(body.get("engine") or "").strip().lower()
+    if not engine and isinstance(body.get("comfy"), dict) and body["comfy"].get("diffusion"):
+        return "comfyui"
+    return "comfyui" if engine == "comfyui" else "diffusers"
 
 
 def normalize_job(body: dict) -> dict:
@@ -521,10 +530,7 @@ def normalize_job(body: dict) -> dict:
         elif job["workflow"] == "ref2va" and (not job.get("video_task") or job["video_task"] == "motion"):
             job["has_image"] = True
     else:
-        raw_engine = str(body.get("engine") or "").strip().lower()
-        if not raw_engine and isinstance(body.get("comfy"), dict) and body["comfy"].get("diffusion"):
-            raw_engine = "comfyui"
-        engine = "comfyui" if raw_engine == "comfyui" else "diffusers"
+        engine = image_engine(body)
         job["engine"] = engine
         job["chain"] = as_bool(body.get("chain", False), "chain")
         if job["chain"]:

@@ -15,12 +15,9 @@ import tempfile
 import threading
 import time
 import traceback
-import urllib.error
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
-from urllib.parse import quote
 
 from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
@@ -35,8 +32,9 @@ from .catalog import (
     COMFY_PRESETS_MAX, DEFAULTS, GPUS, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX,
     VIDEO_WORKFLOWS,
 )
+from .lora_compat import LoraMismatch, inspect_loras, list_files
 from .parameters import (
-    REPO_RE, as_float, as_int, clamp, comfy_template_by_id, expand_prompt_wildcards, normalize_comfy_config,
+    as_float, as_int, clamp, comfy_template_by_id, expand_prompt_wildcards, normalize_comfy_config,
     normalize_h3_precision, normalize_idle_minutes, normalize_loras, normalize_video_offload_mode, snap_size, validate_image_model,
 )
 from .video_reference import VIDEO_TASKS, probe_reference_video, reference_prompt
@@ -147,6 +145,7 @@ class Studio:
         self._job_seq = 0
         self.on_job_finished: Callable[[dict], None] | None = None
         self._recent_models: list[str] = []
+        self._recent_loras: list[dict] = []
         self._comfy_presets: list[dict] = []
         self._studio_presets: list[dict] = []
         self.dsh = None
@@ -162,6 +161,70 @@ class Studio:
             self.dsh.notify_providers_changed()
 
     # ── recent models & ComfyUI presets ───────────────────────────────
+
+    def check_loras(self, payload: dict) -> list[dict]:
+        if not payload.get("loras"):
+            return []
+        token = self.colab.get_hf_token(self.secret.get("hf_token") or "")
+        return inspect_loras(payload, token)
+
+    @staticmethod
+    def _lora_key(payload: dict) -> str:
+        return json.dumps([payload.get(k) for k in ("mode", "model", "engine", "comfy", "loras")], sort_keys=True)
+
+    def prefetch_lora_checks(self, payloads) -> dict:
+        """Read remote evidence outside the queue/approval lock for immutable job recipes."""
+        checks = {}
+        for payload in payloads:
+            if payload.get("loras"):
+                key = self._lora_key(payload)
+                if key not in checks:
+                    checks[key] = self.check_loras(payload)
+        return checks
+
+    def resolve_loras(self, payload: dict, prefetched=None) -> list[dict]:
+        rows = normalize_loras(payload.get("loras"))
+        checks = prefetched.get(self._lora_key(payload)) if prefetched else None
+        if checks is None:
+            checks = self.check_loras(payload)
+        for row, result in zip(rows, checks, strict=True):
+            if result["status"] == "mismatch":
+                raise LoraMismatch(f"LoRA {row['repo_id']} / {result['weight_name']} 不匹配：{result['reason']}")
+            row["weight_name"] = result["weight_name"]
+            if result["revision"] != "main":
+                row["revision"] = result["revision"]
+        return rows
+
+    def _remember_loras_locked(self, rows: list[dict]) -> None:
+        def identity(row):
+            return row["repo_id"], row.get("revision", "main"), row["weight_name"]
+
+        seen = set()
+        recent = []
+        for row in [*rows, *self._recent_loras]:
+            key = identity(row)
+            if key not in seen:
+                seen.add(key)
+                recent.append(row)
+        self._recent_loras = recent[:RECENT_MODELS_MAX]
+
+    def recent_loras(self) -> list[dict]:
+        with self._lock:
+            return list(self._recent_loras)
+
+    def save_recent_lora(self, raw) -> list[dict]:
+        rows = normalize_loras([raw])
+        if not rows:
+            raise ValueError("请先填写 LoRA 仓库")
+        with self._lock:
+            previous = self._recent_loras
+            self._remember_loras_locked(rows)
+            try:
+                self._save_state_locked(strict=True)
+            except Exception:
+                self._recent_loras = previous
+                raise
+            return list(self._recent_loras)
 
     def recent_models(self) -> list[str]:
         with self._lock:
@@ -437,6 +500,7 @@ class Studio:
                 ),
                 "job_seq": self._job_seq,
                 "recent_models": list(self._recent_models),
+                "recent_loras": self._recent_loras,
                 "comfy_presets": list(self._comfy_presets),
                 "studio_presets": list(self._studio_presets),
                 "current": running[0] if running else None,
@@ -476,6 +540,15 @@ class Studio:
             if isinstance(saved_seq, int) and saved_seq > self._job_seq:
                 self._job_seq = saved_seq
 
+            saved_loras = data.get("recent_loras")
+            if isinstance(saved_loras, list):
+                restored = []
+                for row in saved_loras[:RECENT_MODELS_MAX]:
+                    try:
+                        restored.extend(normalize_loras([row]))
+                    except ValueError:
+                        continue
+                self._remember_loras_locked(restored)
             saved_recent = data.get("recent_models")
             if isinstance(saved_recent, list):
                 cleaned: list[str] = []
@@ -584,6 +657,7 @@ class Studio:
                     self._cleanup_job_refs(jid)
                     self._remember_job(job)
                     continue
+                job["recovered"] = True
                 self._queue.append(job)
                 active_ids.add(jid)
                 recovered_queued += 1
@@ -1234,30 +1308,11 @@ class Studio:
             has_last_image=has_last_image,
         )["prompt"]
 
-    def list_hf_safetensors(self, repo_id: str) -> list[str]:
-        repo_id = repo_id.strip().strip("/")
-        if not REPO_RE.fullmatch(repo_id):
-            raise RuntimeError("仓库 ID 格式应为 owner/repo")
-        url = f"https://huggingface.co/api/models/{quote(repo_id, safe='/')}/tree/main?recursive=1"
-        headers = {"User-Agent": "colab-studio"}
-        tok = self.colab.get_hf_token(self.secret.get("hf_token") or "")
-        if tok:
-            headers["Authorization"] = f"Bearer {tok}"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
-                items = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:200]
-            raise RuntimeError(f"Hugging Face 返回 {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            raise RuntimeError(f"连接 Hugging Face 失败：{exc}") from exc
-        if not isinstance(items, list):
-            return []
-        return sorted(
-            str(it.get("path"))
-            for it in items
-            if isinstance(it, dict) and it.get("type") == "file" and str(it.get("path") or "").endswith(".safetensors")
-        )
+    def list_hf_safetensors(self, repo_id: str, revision="main") -> list[str]:
+        rows = normalize_loras([{"repo_id": repo_id, "revision": revision}])
+        if not rows:
+            raise ValueError("仓库 ID 格式应为 owner/repo")
+        return list_files(rows[0], self.colab.get_hf_token(self.secret.get("hf_token") or ""))
 
     # ── state helpers ─────────────────────────────────────────────────
 
@@ -1438,7 +1493,25 @@ class Studio:
         video_snapshot: Path | None = None,
         retrying: dict | None = None,
         frozen_jobs: list[tuple[str, dict]] | None = None,
+        lora_checks=None,
     ) -> list[dict]:
+        # Resolve each frozen input before writing any refs or queue entries.
+        # The worker uses the same file and revision that supplied the evidence.
+        originals = [p for _, p in frozen_jobs] if frozen_jobs is not None else [payload]
+        checked = []
+        recent = []
+        for original in originals:
+            prepared = dict(original)
+            if original.get("loras"):
+                mounted = self.resolve_loras(original, lora_checks)
+                prepared["loras"] = mounted
+                # Keep the selected file and user's branch in history. Execution uses the inspected commit.
+                for row, resolved in zip(normalize_loras(original["loras"]), mounted, strict=True):
+                    recent.append(dict(row, weight_name=resolved["weight_name"]))
+            checked.append(prepared)
+        payload = checked[0]
+        if frozen_jobs is not None:
+            frozen_jobs = [(jid, p) for (jid, _), p in zip(frozen_jobs, checked, strict=True)]
         count = len(frozen_jobs) if frozen_jobs is not None else payload.pop("count", 1)
         base_seed = payload["seed"]
         if base_seed is None or base_seed < 0:
@@ -1506,10 +1579,14 @@ class Studio:
                     self._cleanup_job_refs(job["id"])
                 raise
             self._queue.extend(pending)
+            previous_loras = self._recent_loras
+            if recent:
+                self._remember_loras_locked(recent)
             if frozen_jobs is not None:
                 try:
                     self._save_state_locked(strict=True)
                 except Exception:
+                    self._recent_loras = previous_loras
                     for job in pending:
                         self._queue.pop()
                         self._cleanup_job_refs(job["id"])
@@ -1536,11 +1613,15 @@ class Studio:
         return created
 
     def enqueue_frozen(self, jobs: list[tuple[str, dict]], refs: list[bytes], last: bytes | None,
-                       video: Path | None) -> list[dict]:
+                       video: Path | None, *, lora_checks=None) -> list[dict]:
         """Commit a validated batch with ledger-reserved IDs before the runner can see it."""
-        return self._enqueue_internal(jobs[0][1], ref_blobs=refs, last_ref=last, video_snapshot=video, frozen_jobs=jobs)
+        return self._enqueue_internal(jobs[0][1], ref_blobs=refs, last_ref=last, video_snapshot=video,
+                                      frozen_jobs=jobs, lora_checks=lora_checks)
 
     def retry_job(self, job_id: str) -> str:
+        with self._lock:
+            candidates = [j["payload"] for j in self._history if j["id"] == job_id and _can_retry(j)]
+        checks = self.prefetch_lora_checks(candidates)
         with self._lock:
             job = next((j for j in self._history if j["id"] == job_id), None)
             if not job:
@@ -1557,7 +1638,7 @@ class Studio:
                 last = self._ref_snapshot_path(job_id, "last").read_bytes() if p.get("has_last_image") else None
                 if clip and not clip.is_file():
                     raise FileNotFoundError
-                created = self._enqueue_internal(p, ref_blobs=refs, last_ref=last, video_snapshot=clip, retrying=job)
+                created = self._enqueue_internal(p, ref_blobs=refs, last_ref=last, video_snapshot=clip, retrying=job, lora_checks=checks)
             except FileNotFoundError as exc:
                 raise StateConflict("这次任务的素材快照已丢失，请重新选择素材") from exc
             self._cleanup_job_refs(job_id)
@@ -1982,6 +2063,8 @@ class Studio:
         try:
             tmpdir = Path(tempfile.mkdtemp(prefix="qp-job-"))
             self.cancel_idle()
+            if job.get("recovered") and p.get("loras"):
+                p["loras"] = self.resolve_loras(p)
             if p.get("chain") and not p.get("chain_resolved"):
                 latest = self.store.latest("image")
                 refs = [source_image(self.store, latest["id"])] if latest else []

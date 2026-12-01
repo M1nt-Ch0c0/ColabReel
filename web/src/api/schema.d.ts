@@ -524,6 +524,8 @@ export interface components {
         };
         /** CreativeLora */
         CreativeLora: {
+            /** Revision */
+            revision?: string | null;
             /** Repo Id */
             repo_id: string;
             /** Weight Name */
@@ -852,6 +854,38 @@ export interface components {
             /** Providers */
             providers: components["schemas"]["ProviderInfo"][];
             active: components["schemas"]["Selection"] | null;
+        };
+        /** Lora */
+        Lora: {
+            /** Repo Id */
+            repo_id: string;
+            /** Weight Name */
+            weight_name: string;
+            /** Revision */
+            revision?: string;
+            /** Scale */
+            scale: number;
+        };
+        /** LoraCheck */
+        LoraCheck: {
+            /** Repo Id */
+            repo_id: string;
+            /** Weight Name */
+            weight_name: string;
+            /** Revision */
+            revision: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "compatible" | "mismatch" | "unknown";
+            /** Reason */
+            reason: string;
+        };
+        /** LoraChecks */
+        LoraChecks: {
+            /** Checks */
+            checks: components["schemas"]["LoraCheck"][];
         };
         /** MaskInput */
         MaskInput: {
@@ -1489,6 +1523,11 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** RecentLoras */
+        RecentLoras: {
+            /** Recent Loras */
+            recent_loras: components["schemas"]["Lora"][];
+        };
         /** RecentModels */
         RecentModels: {
             /** Recent Models */
@@ -1991,6 +2030,8 @@ export interface components {
             gallery_rev: number;
             latest: components["schemas"]["MediaItem"] | null;
             references: components["schemas"]["References"];
+            /** Recent Loras */
+            recent_loras: components["schemas"]["Lora"][];
             /** Recent Models */
             recent_models: string[];
             /** Comfy Presets */

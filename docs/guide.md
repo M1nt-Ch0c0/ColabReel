@@ -23,9 +23,17 @@
 
 具体资源可用性由 Colab 账号、显存和模型决定。部分 Hugging Face 模型需要先在其页面接受条款，再在设置中配置有读取权限的 Token。
 
-Diffusers 生图卡片会显示 Auto Offload V2。它会根据画幅、参考图和运行时可用内存规划显存卸载。ComfyUI 的显存管理由 ComfyUI 执行。
+### 显存卸载与 LoRA
 
-在「LoRA 挂载」选好仓库、权重文件和强度后，可点「存到最近」供下次复用。换模型或权重文件后会重新核对。显示「不匹配」时需更换模型或移除该 LoRA 才能生成。「无法判定」表示现有元数据和张量信息不足以在加载前确认。
+Diffusers 的 Qwen-Image 2.1 BF16、Q5 GGUF、FLUX.2 和自定义图片管线都使用 Auto Offload V2。图片引擎根据组件大小、画幅、参考图和可用内存决定卸载方式。视频工作台的 MiniMax-H3 另有按需降低精度选项。ComfyUI 使用自己的模型加载和显存管理。
+
+在「LoRA 挂载」填入 Hugging Face 仓库或权重链接。「扫描」可列出该分支的文件。点「存到最近」可保存仓库、文件、分支和强度。入队成功的挂载也会进入最近记录，最多保留 16 个，重用时会针对当前模型重新检查。
+
+- **基础模型匹配** 表示基础模型声明或可识别的层结构与当前架构相符。最终加载还取决于适配器格式、挂载层和运行时版本。
+- **不匹配** 会阻止入队。例如，Qwen-Image 2.1 的这组查询层需要 4096 维输入，MiniMax-H3 对应层需要 5376 维。ComfyUI 的模型 LoRA 节点也无法挂载只含文本编码器层的文件。[Qwen 配置](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/transformer/config.json) · [H3 配置](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/transformer/config.json)
+- **无法判定** 时仍可生成。常见原因包括仓库受限、服务器无法分段读取、文件缺少架构信息，或通用 ComfyUI 模板的扩散模型尚未识别。
+
+服务端检查所选文件的 safetensors 头、同目录 PEFT 适配器配置或单一权重仓库的模型卡。单独的文件名、通用注意力层名称或相同的隐藏维度都不足以确认匹配。[safetensors 文件格式](https://github.com/huggingface/safetensors#format) · [Hugging Face 模型卡元数据](https://huggingface.co/docs/hub/model-cards)
 
 ## 用已有视频继续创作
 
