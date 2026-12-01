@@ -1106,7 +1106,7 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
     prompt = str(job["prompt"])
     negative = str(job.get("negative") or " ")
 
-    def call_once(pipe, w: int, h: int, kv_cache: bool, qwen_adapter: bool):
+    def call_once(pipe, w: int, h: int, variant: str, adapter):
         sig = inspect.signature(pipe.__call__)
         params = set(sig.parameters.keys())
         has_var_kw = any(
@@ -1119,29 +1119,7 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             "num_inference_steps": steps,
             "generator": torch.Generator(device="cuda").manual_seed(seed),
         }
-        ref_mode = "RGBA" if qwen_adapter else "RGB"
-        inputs = [im if im.mode == ref_mode else im.convert(ref_mode) for im in refs]
-        if qwen_adapter:
-            kwargs["negative_prompt"] = negative
-            kwargs["true_cfg_scale"] = cfg
-            if "use_kv_cache" in params or has_var_kw:
-                kwargs["use_kv_cache"] = kv_cache
-            if refs:
-                kwargs["image"] = inputs
-                if "output_resolution" in params or has_var_kw:
-                    kwargs["output_resolution"] = max(w, h)
-        else:
-            if "true_cfg_scale" in params:
-                kwargs["true_cfg_scale"] = cfg
-            elif "guidance_scale" in params or has_var_kw:
-                kwargs["guidance_scale"] = cfg
-            if negative.strip() and ("negative_prompt" in params):
-                kwargs["negative_prompt"] = negative
-            if refs and "image" not in params and not has_var_kw:
-                raise RuntimeError("所选 Diffusers 管线没有 image 输入，请选择支持改图的模型")
-            if refs:
-                kwargs["image"] = inputs if len(inputs) > 1 else inputs[0]
-
+        kwargs.update(adapter.inputs(params, has_var_kw, refs, w, h, cfg, negative, variant))
         return pipe(**kwargs).images[0]
 
     torch.cuda.reset_peak_memory_stats()

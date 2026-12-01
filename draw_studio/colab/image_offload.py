@@ -1,7 +1,6 @@
 """Per-job Auto Offload V2 planning and recovery for Diffusers image pipelines."""
 from __future__ import annotations
 
-import inspect
 import math
 import shutil
 import traceback
@@ -9,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
+from typing import Protocol
 
 if __package__:
     from . import h3_telemetry, qwen_image
@@ -41,12 +41,13 @@ class Component:
     hidden: int = 0
     layers: int = 0
     disk_safe: bool = False
+    sequential_safe: bool = True
 
 
-def _storages(module, *, recurse=True):
+def _storages(module, *, recurse=True, device=None):
     sizes = {}
     for tensor in chain(module.parameters(recurse=recurse), module.buffers(recurse=recurse)):
-        if tensor.is_meta:
+        if tensor.is_meta or (device is not None and tensor.device.type != device):
             continue
         try:
             storage = tensor.untyped_storage()
@@ -93,9 +94,19 @@ def describe_component(name, module):
     largest = max((sum(b for k, b in part.items() if k not in fixed) for part in partitions), default=0)
     working = (sum(sizes[k] for k in fixed) + largest) / GIB
     ordinary = all(type(t) in (torch.Tensor, nn.Parameter) for t in chain(module.parameters(), module.buffers()))
-    disk_safe = bool(groups and role == "encode" and ordinary and not getattr(module, "is_quantized", False))
+    sequential_safe = ordinary and not (getattr(module, "is_quantized", False) or getattr(module, "quantization_method", None))
+    disk_safe = bool(groups and role == "encode" and sequential_safe)
     return Component(name, size, role, kind if groups else "", working,
-                     hidden if isinstance(hidden, int) else 0, layers if isinstance(layers, int) else 0, disk_safe)
+                     hidden if isinstance(hidden, int) else 0, layers if isinstance(layers, int) else 0,
+                     disk_safe, sequential_safe)
+
+
+class ImageAdapter(Protocol):
+    def matches(self, pipe, model, components) -> bool: ...
+    def variants(self, pipe) -> tuple[str, ...]: ...
+    def stages(self, shape, profile, variant) -> list[Stage]: ...
+    def targets(self, component, module): ...
+    def inputs(self, params, var_kw, refs, width, height, cfg, negative, variant) -> dict: ...
 
 
 @dataclass
@@ -104,8 +115,8 @@ class Profile:
     sequence: tuple[str, ...]
     resident: frozenset[str]
     scale: int
-    qwen: bool
-    can_toggle_kv: bool
+    adapter: ImageAdapter
+    variants: tuple[str, ...]
     sequential: bool
     sequential_resident: frozenset[str] = frozenset()
 
@@ -121,24 +132,29 @@ class Profile:
             sequence = ()
         excluded = frozenset(getattr(pipe, "_exclude_from_cpu_offload", ()) or ())
         resident = set(components).difference(sequence) | excluded
-        qwen = qwen_image.matches(pipe, model) and {"text_encoder", "transformer", "vae"} <= components.keys()
-        kv = qwen and "use_kv_cache" in inspect.signature(pipe.__call__).parameters
-        quantized = any(getattr(m, "is_quantized", False) for m in modules.values()) or model.lower() == "qwen-2.1-q5"
-        sequential = callable(getattr(pipe, "enable_sequential_cpu_offload", None)) and not quantized
+        adapter = next((a for a in IMAGE_ADAPTERS if a.matches(pipe, model, components)), DEFAULT_ADAPTER)
+        sequential = (callable(getattr(pipe, "enable_sequential_cpu_offload", None))
+                      and all(c.sequential_safe for c in components.values()))
         scale = getattr(pipe, "vae_scale_factor", 8)
         return cls(components, sequence, frozenset(resident), scale if isinstance(scale, int) and scale > 0 else 8,
-                   qwen, kv, sequential, excluded)
+                   adapter, adapter.variants(pipe), sequential, excluded)
 
-    def stages(self, shape, kv):
-        if self.qwen:
-            return qwen_image.stages(shape, self.components, kv)
+
+class DefaultImageAdapter:
+    def matches(self, pipe, model, components):
+        return True
+
+    def variants(self, pipe):
+        return ("default",)
+
+    def stages(self, shape, profile, variant):
         # Unprofiled pipelines get a conservative first estimate from their actual
         # components and geometry. Observed stage peaks correct the next decision.
         pixels = shape.width * shape.height
         refs = sum(max(w * h, pixels) for w, h in shape.refs)
-        rows = math.ceil((pixels + refs) / self.scale ** 2)
+        rows = math.ceil((pixels + refs) / profile.scale ** 2)
         stages = []
-        for c in self.components.values():
+        for c in profile.components.values():
             hidden = c.hidden or 1024
             if c.role == "vae":
                 workspace = 1.5 + max([pixels, *(w * h for w, h in shape.refs)]) * 4096 / GIB
@@ -148,19 +164,46 @@ class Profile:
                 workspace = 2. + (shape.text + rows) * hidden * 2 * 16 * (1 + shape.guidance) / GIB
             # Model offload hooks follow the published sequence. On an unknown
             # reference-edit path components can be revisited out of sequence.
-            overlap = tuple(x.name for x in self.components.values() if x.role == "vae" and shape.refs)
+            overlap = tuple(x.name for x in profile.components.values() if x.role == "vae" and shape.refs)
             stages.append(Stage(c.name, c.name, workspace, overlap))
         return stages
+
+    def targets(self, component, module):
+        yield component.name, module
+        if component.role == "vae":
+            for attr in ("encoder", "decoder"):
+                part = getattr(module, attr, None)
+                if callable(getattr(part, "register_forward_pre_hook", None)):
+                    yield component.name, part
+
+    def inputs(self, params, var_kw, refs, width, height, cfg, negative, variant):
+        kwargs = {}
+        if "true_cfg_scale" in params:
+            kwargs["true_cfg_scale"] = cfg
+        elif "guidance_scale" in params or var_kw:
+            kwargs["guidance_scale"] = cfg
+        if negative.strip() and "negative_prompt" in params:
+            kwargs["negative_prompt"] = negative
+        if refs:
+            if "image" not in params and not var_kw:
+                raise RuntimeError("所选 Diffusers 管线没有 image 输入，请选择支持改图的模型")
+            images = [im if im.mode == "RGB" else im.convert("RGB") for im in refs]
+            kwargs["image"] = images if len(images) > 1 else images[0]
+        return kwargs
+
+
+DEFAULT_ADAPTER = DefaultImageAdapter()
+IMAGE_ADAPTERS: tuple[ImageAdapter, ...] = (qwen_image,)
 
 
 @dataclass(frozen=True)
 class ImagePlacement:
     mode: str
-    kv_cache: bool
+    variant: str
 
     @property
     def signature(self):
-        return f"{self.mode}/kv-{int(self.kv_cache)}"
+        return self.mode if self.variant == "default" else f"{self.mode}/{self.variant}"
 
 
 class NoImagePlan(ValueError):
@@ -188,11 +231,12 @@ def choose(shape, hw, profile, *, excluded=(), limits=None, observations=None, a
     if profile.sequential:
         modes.append(("sequential", total, 0., max(traffic, total * passes) * 1.5))
     reserve = max(2.5, hw.gpu * .08)
-    for kv in ((True, False) if profile.can_toggle_kv else (True,)):
+    for variant in profile.variants:
         candidates = []
+        workload = profile.adapter.stages(shape, profile, variant)
         for mode, host, spool, transfer in modes:
             stages = {}
-            for s in profile.stages(shape, kv):
+            for s in workload:
                 component = comps[s.component]
                 if mode == "resident":
                     weights = total
@@ -212,10 +256,8 @@ def choose(shape, hw, profile, *, excluded=(), limits=None, observations=None, a
                 continue
             seconds = transfer / hw.h2d + spool * (2 + shape.guidance) / hw.disk_read
             host_room = 2. + sum(w * h for w, h in shape.refs) * 4 / GIB
-            candidates.append(Candidate(ImagePlacement(mode, kv), peak, host + host_room, spool, seconds,
+            candidates.append(Candidate(ImagePlacement(mode, variant), peak, host + host_room, spool, seconds,
                                         transfer, spool, stages, {}))
-        # Recomputing Qwen's cache can change BF16 rounding. Preserve its default
-        # whenever any placement fits, then compare transfer costs within that choice.
         best, _ = fastest_feasible(candidates, hw, reserve=reserve, excluded=excluded, observations=observations)
         if best is not None:
             return best
@@ -227,16 +269,17 @@ def _anonymous_gib():
     return h3_telemetry.linux_kib("/proc/self/status", {"RssAnon": "anon"}).get("anon", 0.)
 
 
-def _resources(state):
+def _resources(state, pipe):
     import torch
     comps = state["profile"].components.values()
     total = sum(c.size for c in comps)
     mode = state.get("mode")
-    gpu_weights = 0.
-    if mode == "resident":
-        gpu_weights = total
-    elif mode in ("group_cpu", "group_disk"):
-        gpu_weights = sum(c.size for c in comps if not c.group)
+    # Native hooks may leave excluded components on CUDA even in component or
+    # sequential mode. Count what this pipeline owns now, including shared views.
+    on_gpu = {}
+    for c in comps:
+        on_gpu.update(_storages(getattr(pipe, c.name), device="cuda"))
+    gpu_weights = min(total, sum(on_gpu.values()) / GIB)
     spool = sum(c.size for c in comps if c.disk_safe) if mode == "group_disk" else 0.
     owned = min(max(0., _anonymous_gib() - state["anon_before"]), max(0., total - gpu_weights - spool))
     gpu, ram = available_memory(h3_telemetry.sample(torch), gpu_weights=gpu_weights, host_weights=owned)
@@ -286,17 +329,7 @@ class StagePeaks:
 
     def hooks(self, pipe, profile, handles):
         for name, c in profile.components.items():
-            mod = getattr(pipe, name)
-            entries = [(name, mod)]
-            if profile.qwen:
-                stages = {"text_encoder": "encode", "transformer": "denoise", "vae": "decode"}
-                entries = [(stages.get(name, name), mod)]
-            if c.role == "vae":
-                for attr, stage in (("encoder", "vae_encode"), ("decoder", "decode")):
-                    part = getattr(mod, attr, None)
-                    if callable(getattr(part, "register_forward_pre_hook", None)):
-                        entries.append((stage if profile.qwen else name, part))
-            for stage, part in entries:
+            for stage, part in profile.adapter.targets(c, getattr(pipe, name)):
                 handles.append(part.register_forward_pre_hook(lambda _m, _x, name=stage: self.enter(name)))
 
 
@@ -314,7 +347,7 @@ def _attempt(worker, shape, model, job, token, generate, attempt, excluded, limi
             state["profile"] = Profile.inspect(worker, cache["pipe"], model)
         state = cache["plan"]
         profile = state["profile"]
-        hw = _resources(state)
+        hw = _resources(state, cache["pipe"])
         bucket = (key, tuple((x["repo_id"], x["weight_name"], x["scale"]) for x in loras), shape, round(hw.gpu))
         history = cache.setdefault("image_history", {})
         if bucket not in history and len(history) >= 32:
@@ -325,7 +358,7 @@ def _attempt(worker, shape, model, job, token, generate, attempt, excluded, limi
         if state.get("mode") in (None, best.placement.mode):
             break
         worker._clear_cache()  # Never stack two incompatible families of placement hooks.
-    attempt.update(candidate=best, record=record)
+    attempt.update(candidate=best, record=record, variants=profile.variants)
     pipe = cache["pipe"]
     print(f"Auto Offload V2 · {model} {shape.width}×{shape.height}，{len(shape.refs)} 张参考图，"
           f"计划 {best.placement.signature}，预计峰值 {best.gpu:.1f} / 可用 {hw.gpu:.1f} GiB", flush=True)
@@ -346,7 +379,7 @@ def _attempt(worker, shape, model, job, token, generate, attempt, excluded, limi
     handles = []
     try:
         trace.hooks(pipe, profile, handles)
-        image = generate(pipe, shape.width, shape.height, best.placement.kv_cache, profile.qwen)
+        image = generate(pipe, shape.width, shape.height, best.placement.variant, profile.adapter)
         trace.finish()
         state["peak_gib"] = max(trace.peaks.values())
         state["signature"] = best.placement.signature
@@ -378,7 +411,7 @@ def run(worker, model, job, token, shape, generate):
             mode = attempt["candidate"].placement.mode
             traceback.clear_frames(exc.__traceback__)
             worker._clear_cache()
-            failed = {ImagePlacement(mode, kv).signature for kv in (True, False)}
+            failed = {ImagePlacement(mode, variant).signature for variant in attempt["variants"]}
             attempt["record"]["failed"].update(failed)
             excluded.update(failed)
             print(f"{model} 不支持 {mode}：{exc}，重新选择显存方案", flush=True)

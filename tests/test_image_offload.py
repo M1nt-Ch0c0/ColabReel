@@ -15,7 +15,7 @@ PROFILE = planner.Profile({
     "text_encoder": planner.Component("text_encoder", 16.3, "encode", "leaf_level", 1.4, 4096, 36, True),
     "transformer": planner.Component("transformer", 13.3, "denoise", "block_level", .8, 4096, 32),
     "vae": planner.Component("vae", .6, "vae", "", .6),
-}, ("text_encoder", "transformer", "vae"), frozenset(), 16, True, True, False)
+}, ("text_encoder", "transformer", "vae"), frozenset(), 16, planner.qwen_image, ("kv-1", "kv-0"), False)
 
 
 def test_qwen_task_budgets_ref_cache_and_decoder():
@@ -26,7 +26,7 @@ def test_qwen_task_budgets_ref_cache_and_decoder():
     planned = planner.choose(edit, hw, PROFILE)
     assert planned.placement.mode == "component"
     assert planned.gpu + max(2.5, hw.gpu * .08) <= hw.gpu
-    assert PROFILE.stages(edit, True)[-1].activation > PROFILE.stages(edit, False)[-1].activation
+    assert PROFILE.adapter.stages(edit, PROFILE, "kv-1")[-1].activation > PROFILE.adapter.stages(edit, PROFILE, "kv-0")[-1].activation
     assert planner.choose(edit, Resources(80, 150, 100), PROFILE).placement.mode == "resident"
     disk = planner.choose(edit, Resources(18, 25, 100), PROFILE)
     assert disk.placement.mode == "group_disk" and disk.disk == SIZES["text_encoder"]
@@ -59,16 +59,22 @@ def test_group_spool_round_trip_preserves_output(tmp_path, monkeypatch):
             torch.testing.assert_close(pipe.transformer(pipe.text_encoder(x)), expected)
 
 
-def test_resources_credit_only_owned_weights(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode", ["component", "sequential"])
+def test_resources_credit_only_owned_weights(monkeypatch, tmp_path, mode):
     snap = dict(gpu_total=40., gpu_free=6., allocated=34., reserved=34., host_free=20., host_total=84.)
     monkeypatch.setattr(planner.h3_telemetry, "sample", lambda torch: snap)
     monkeypatch.setattr(planner, "_anonymous_gib", lambda: 12.)
     monkeypatch.setattr(planner, "SPOOL", tmp_path)
-    state = dict(profile=PROFILE, mode="component", anon_before=10.)
-    hw = planner._resources(state)
+    state = dict(profile=PROFILE, mode=mode, anon_before=10.)
+    pipe = SimpleNamespace(**{name: name for name in SIZES})
+    gpu_storage = {}
+    monkeypatch.setattr(planner, "_storages", lambda module, *, device: gpu_storage.get(module, {}))
+    hw = planner._resources(state, pipe)
     assert hw.gpu == 6. and hw.ram == 22.
-    hw = planner._resources(dict(state, mode="resident"))
-    assert hw.gpu == pytest.approx(6. + sum(SIZES.values())) and hw.ram == 20.
+    # The hooks keep a 5 GiB excluded weight on CUDA, visible from two components.
+    gpu_storage.update(text_encoder={"shared": 5 * 1024**3}, transformer={"shared": 5 * 1024**3})
+    snap.update(gpu_free=17., gpu_total=22., allocated=5., reserved=5.)
+    assert planner._resources(state, pipe).gpu == 22.
 
 
 @pytest.mark.parametrize("model", ["qwen-2.1-bf16", "qwen-2.1-q5", "Qwen/Qwen-Image-2.1"])
@@ -178,7 +184,7 @@ def test_unregistered_pipeline_discovers_blocks_and_replans_from_observed_peaks(
     monkeypatch.setattr(worker, "_CACHE", dict(key=None, pipe=None, plan=None, manager=None, loras=[]))
     monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: UnregisteredPipeline())
     hw = Resources(20., 60., 80.)
-    monkeypatch.setattr(planner, "_resources", lambda state: hw)
+    monkeypatch.setattr(planner, "_resources", lambda *args: hw)
     installed = []
     monkeypatch.setattr(planner, "_apply", lambda pipe, profile, mode: installed.append(mode))
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
@@ -186,13 +192,13 @@ def test_unregistered_pipeline_discovers_blocks_and_replans_from_observed_peaks(
     shape = planner.ImageShape(512, 512, (), 64, 2, False)
     pipe = UnregisteredPipeline()
     profile = planner.Profile.inspect(worker, pipe, "example/unregistered")
-    assert not profile.qwen and not profile.can_toggle_kv
+    assert profile.adapter is planner.DEFAULT_ADAPTER and profile.variants == ("default",)
     assert profile.components["paint"].layers == 4
     assert profile.components["paint"].working == pytest.approx(profile.components["paint"].size / 4)
-    assert {stage.name for stage in profile.stages(shape, True)} == set(pipe.components)
+    assert {s.name for s in profile.adapter.stages(shape, profile, "default")} == set(pipe.components)
 
-    def generate(pipe, width, height, cache, qwen_adapter):
-        assert (width, height) == (512, 512) and not qwen_adapter
+    def generate(pipe, width, height, variant, adapter):
+        assert (width, height) == (512, 512) and adapter is planner.DEFAULT_ADAPTER
         return pipe(torch.ones(1, 4))
 
     for _ in range(2):
@@ -225,6 +231,26 @@ def test_tied_storage_is_counted_once_and_kept_in_the_group_budget():
     assert component.working == component.size
 
 
+def test_registering_workload_knowledge_does_not_change_the_planner(monkeypatch):
+    class CustomAdapter(planner.DefaultImageAdapter):
+        def matches(self, pipe, model, components):
+            return "mixer" in components
+
+        def variants(self, pipe):
+            return ("cached", "recompute")
+
+        def stages(self, shape, profile, variant):
+            return [planner.Stage("mix", "mixer", 20. if variant == "cached" else 3.)]
+
+    pipe = SimpleNamespace(components={"mixer": torch.nn.Linear(4, 4)})
+    adapter = CustomAdapter()
+    monkeypatch.setattr(planner, "IMAGE_ADAPTERS", (adapter,))
+    profile = planner.Profile.inspect(worker, pipe, "another/unregistered-checkpoint")
+    shape = planner.ImageShape(512, 512, (), 64, 4, False)
+    assert planner.choose(shape, Resources(32, 32, 20), profile).placement.variant == "cached"
+    assert planner.choose(shape, Resources(12, 32, 20), profile).placement.variant == "recompute"
+
+
 def test_real_diffusers_pipeline_without_a_model_adapter(monkeypatch):
     from diffusers import AutoencoderKL, DDIMScheduler, StableDiffusionPipeline, UNet2DConditionModel
     from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer
@@ -241,14 +267,14 @@ def test_real_diffusers_pipeline_without_a_model_adapter(monkeypatch):
                                   None, None, requires_safety_checker=False)
     monkeypatch.setattr(worker, "_CACHE", dict(key=None, pipe=None, plan=None, manager=None, loras=[]))
     monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: pipe)
-    monkeypatch.setattr(planner, "_resources", lambda state: Resources(32, 32, 32))
+    monkeypatch.setattr(planner, "_resources", lambda *args: Resources(32, 32, 32))
     apply = planner._apply
     monkeypatch.setattr(planner, "_apply", lambda pipe, profile, mode: apply(pipe, profile, mode, device="cpu"))
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
     shape = planner.ImageShape(32, 32, (), 72, 2, False)
-    def generate(pipe, w, h, kv, qwen_adapter):
-        assert not qwen_adapter
+    def generate(pipe, w, h, variant, adapter):
+        assert adapter is planner.DEFAULT_ADAPTER
         return pipe(prompt="tiles", width=w, height=h, num_inference_steps=2,
                     guidance_scale=1., generator=torch.Generator().manual_seed(57)).images[0]
 
