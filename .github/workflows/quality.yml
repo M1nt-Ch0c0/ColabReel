@@ -143,9 +143,10 @@ jobs:
       - name: Build and exercise the local image
         env:
           BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          RELEASE_VERSION: v0.0.0-ci
         run: |
-          docker build --build-arg BUILD_ID="$BUILD_ID" -t colabreel:ci .
-          python3 .github/scripts/image_smoke.py colabreel:ci "$BUILD_ID"
+          docker build --build-arg BUILD_ID --build-arg RELEASE_VERSION -t colabreel:ci .
+          python3 .github/scripts/image_smoke.py colabreel:ci "$BUILD_ID" "$RELEASE_VERSION"
 
   gate:
     name: PR CI

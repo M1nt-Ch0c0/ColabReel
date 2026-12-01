@@ -8,6 +8,18 @@ from selenium.webdriver.support.ui import Select, WebDriverWait
 from test_web_browser import chrome, signed_in_browser
 
 
+def test_workbench_shows_the_release_tag(monkeypatch):
+    tag = "v1.2.3-rc.1"
+    monkeypatch.setenv("QP_RELEASE_VERSION", tag)
+    with signed_in_browser() as (_, driver, url):
+        for path in ("/", "/legacy"):
+            driver.get(url + path)
+            badge = WebDriverWait(driver, 10).until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, "header .brand small")))
+            WebDriverWait(driver, 10).until(lambda _: badge.text == tag)
+            assert badge.get_attribute("title") == tag
+
+
 def test_mp4_codec_and_single_file_demo():
     page = Path(__file__).resolve().parents[1] / "web/dist-mock/index.html"
     assert page.is_file(), "Build the mock frontend with npm run build:mock"

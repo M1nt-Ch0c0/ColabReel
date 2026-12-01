@@ -4,7 +4,7 @@ import time
 
 from fastapi import APIRouter, Body, HTTPException
 
-from .. import __version__
+from .. import release_version
 from ..colab.client import ColabOAuthError
 from ..gallery import TRASH_DAYS
 from ..generation.catalog import (
@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api", tags=["工作台与算力"])
 @readable(router, "/config")
 def config(s: State):
     return {
-        "version": __version__, "gpus": GPUS, "image_models": IMAGE_MODELS, "recent_models": s.studio.recent_models(),
+        "version": release_version(), "gpus": GPUS, "image_models": IMAGE_MODELS, "recent_models": s.studio.recent_models(),
         "video_workflows": VIDEO_WORKFLOWS, "video_offload_modes": VIDEO_OFFLOAD_MODES,
         "comfy": {"templates": COMFY_TEMPLATES, "samplers": COMFY_SAMPLERS, "schedulers": COMFY_SCHEDULERS,
                   "clip_types": COMFY_CLIP_TYPES, "builtin_presets": COMFY_BUILTIN_PRESETS, "presets": s.studio.comfy_presets()},

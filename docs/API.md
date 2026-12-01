@@ -29,7 +29,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/healthz` | `{"ok":true,"backend":"colab","version":"3.1","build_id":"12345-2","busy":false,"queue_len":0,"workflow_running":false}`。Actions 镜像的 `build_id` 由运行 ID 和尝试次数组成，本地构建默认返回 `null` |
+| GET | `/healthz` | `{"ok":true,"backend":"colab","version":"v1.2.3","build_id":"12345-2","busy":false,"queue_len":0,"workflow_running":false}`。`version` 与工作台显示的版本一致。Actions 镜像的 `build_id` 由运行 ID 和尝试次数组成，本地构建默认返回 `null` |
 | GET | `/login` | 登录页 |
 | POST | `/login` | 表单 `password=...`。成功返回 `302`，并下发 `qp_auth` Cookie（30 天）。同一 IP 10 分钟内失败 8 次后返回 `429` |
 | GET | `/logout` | 清掉 Cookie，跳回登录页 |
@@ -48,7 +48,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 ```json
 {
-  "version": "3.1",
+  "version": "v1.2.3",
   "gpus": [{"id":"A100","label":"A100 · High-RAM","vram":40,"hint":"推荐，性价比最高"}],
   "image_models": [{"id":"qwen-2.1-bf16"},{"id":"qwen-2.1-q5"},{"id":"flux2-dev"}],
   "recent_models": ["black-forest-labs/FLUX.1-dev", "qwen-2.1-bf16"],
