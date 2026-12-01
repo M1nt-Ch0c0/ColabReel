@@ -1,4 +1,3 @@
-import { h3PrecisionOptions } from "../../api/types"
 // 创作台左侧：参数全部在这里，生成按钮钉在底部。
 import { useMemo, useRef, useState } from 'react'
 import { ChevronDown, Dices, Film, ImagePlus, Link2, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
@@ -198,14 +197,8 @@ export function Composer() {
               <button className="iconbtn" title="恢复为随机" onClick={() => patch({ seed: '-1' })}><RefreshCw size={15} /></button>
             </div>
           </Field>
-          {video && <VideoOffloadField value={draft.offload} onChange={offload => patch({ offload })} />}
-          {video && (
-            <Field label="权重精度" hint="INT8 可减少权重占用，画面和动作可能变化">
-              <select value={draft.precision || 'bf16'} onChange={e => patch({ precision: e.target.value as Draft['precision'] })}>
-                {h3PrecisionOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
-              </select>
-            </Field>
-          )}
+          {video && <VideoOffloadField mode={draft.offload} precision={draft.precision || 'bf16'}
+            onChange={precision => patch({ offload: 'auto', precision })} />}
         </section>
 
         <LoraBlock />

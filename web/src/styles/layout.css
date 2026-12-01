@@ -81,6 +81,7 @@ input.inl { width: 72px; display: inline-block; padding: 4px 8px; margin: 0 4px;
 .offload-heading strong { font-size: 14px; color: var(--fg); }
 .offload-heading a { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; color: var(--fg-soft); text-underline-offset: 2px; }
 .offload-field .help { color: var(--fg-soft); }
+.offload-field .btn { align-self: flex-start; }
 .kbd-hint { font-size: 11px; font-family: var(--mono); }
 .mp-badge { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .preset-bar { display: flex; gap: 6px; align-items: center; }

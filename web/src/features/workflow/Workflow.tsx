@@ -1,4 +1,4 @@
-import { h3PrecisionOptions } from "../../api/types"
+import { videoOffloadMode } from '../../api/types'
 // 工作流工作区：左侧模板与运行记录，中间是纵向步骤轨道，每步可展开配置与产出。
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ArrowDown, ArrowUp, ChevronDown, Copy, Pause, Play, Plus, RotateCcw, Save, Square, Trash2, Upload, WandSparkles, X } from 'lucide-react'
@@ -714,16 +714,10 @@ function StepConfig({ run, steps, step, idx, disabled, onChange, local, onAct }:
         })}</div></div>
     }
     if (k === 'workflow') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}>{cfg?.video_workflows.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}</select></label>
-    if (k === 'h3_precision') return <label className="field" key={k}><span className="fl">权重精度</span>
-      <select value={String(v || 'bf16')} disabled={disabled} onChange={e => onChange({ ...step, config: { ...step.config, h3_precision: e.target.value } })}>
-        {h3PrecisionOptions.map(([id, name]) => <option value={id} key={id}>{name}</option>)}
-      </select></label>
-    if (k === 'offload_mode') return <VideoOffloadField key={k} value={String(v)} disabled={disabled}
-      onChange={mode => onChange({ ...step, config: { ...step.config, offload_mode: mode, auto_offload: mode !== 'none' } })} />
+    if (step.type === 'video_gen' && ['h3_precision', 'offload_mode', 'auto_offload'].includes(k)) return null
     if (k === 'output_format') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="storyboard">结构化分镜</option><option value="text">纯文本</option></select></label>
     if (k === 'transition') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="fade">淡入淡出</option><option value="cut">硬切</option></select></label>
     if (k === 'role') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="character">角色人设</option><option value="style">风格参考</option><option value="scene">场景参考</option></select></label>
-    if (k === 'auto_offload' && step.config.offload_mode) return null
     if (typeof v === 'boolean' || typeof defaults?.[k] === 'boolean') return <div className="field" key={k}>
       <Toggle on={v === true} disabled={disabled} onChange={on => set(k, on)}>{label}</Toggle></div>
     if (Array.isArray(v)) return <ListField key={k} label={label} values={v} disabled={disabled} onChange={values => set(k, values)} />
@@ -753,6 +747,8 @@ function StepConfig({ run, steps, step, idx, disabled, onChange, local, onAct }:
         </div>
       )}
       {Object.entries(fields).filter(([k]) => !HIDDEN.has(k)).map(([k, v]) => field(k, v))}
+      {step.type === 'video_gen' && <VideoOffloadField mode={videoOffloadMode(step.config)} precision={fields.h3_precision || 'bf16'} disabled={disabled}
+        onChange={precision => onChange({ ...step, config: { ...step.config, offload_mode: 'auto', auto_offload: true, h3_precision: precision } })} />}
     </div>
   )
 }

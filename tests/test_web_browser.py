@@ -696,7 +696,8 @@ class BrowserTest(unittest.TestCase):
                     {"id": "gate", "type": "asset_input", "pause_after": True},
                     {"id": "image", "name": "测试生图", "type": "image_gen"},
                     {"id": "video", "name": "测试视频", "type": "video_gen"},
-                    {"id": "next", "name": "后续镜头", "type": "video_gen", "config": {"offload_mode": "component"}},
+                    {"id": "next", "name": "后续镜头", "type": "video_gen",
+                     "config": {"auto_offload": False, "h3_precision": "int8_encoder"}},
                     {"id": "join", "name": "测试拼接", "type": "video_stitch"},
                 ]})
                 driver.get(url + "/healthz")
@@ -743,14 +744,13 @@ class BrowserTest(unittest.TestCase):
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.trash-tile[title="white model"]'))).click()
                 wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, '[role="dialog"]')))
                 dropdown(clip, "参考视频用途").select_by_value("motion")
-                dropdown(clip, "权重精度").select_by_value("int8_encoder")
+                toggle(clip, "允许按需降低精度").click()
                 dropdown(clip, "首选 GPU").select_by_value("T4")
                 toggle(clip, "每轮使用全部代理").click()
-                toggle(clip, "自动显存卸载").click()
                 follow = open_step("后续镜头")
-                offload = Select(follow.find_element(By.CSS_SELECTOR, ".offload-field select"))
-                self.assertEqual(offload.first_selected_option.get_property("value"), "component")
-                offload.select_by_value("none")
+                saved_plan = follow.find_element(By.CSS_SELECTOR, ".offload-field")
+                self.assertIn("关闭卸载", saved_plan.text)
+                self.assertIn("仅编码器 INT8", saved_plan.text)
                 dropdown(follow, "视频模式").select_by_value("ref2va")
                 dropdown(follow, "上游参考视频").select_by_value("video")
                 dropdown(follow, "参考视频用途").select_by_value("continue")
@@ -775,12 +775,12 @@ class BrowserTest(unittest.TestCase):
                 self.assertIs(configs["image"]["poll_all_proxies"], False)
                 self.assertEqual((configs["video"]["gpu"], configs["video"]["gpu_pool"]), ("T4", ["T4"]))
                 self.assertIs(configs["video"]["poll_all_proxies"], True)
-                self.assertIs(configs["video"]["auto_offload"], False)
-                self.assertEqual(configs["video"]["h3_precision"], "int8_encoder")
+                self.assertIs(configs["video"]["auto_offload"], True)
+                self.assertEqual((configs["video"]["offload_mode"], configs["video"]["h3_precision"]), ("auto", "auto_int8"))
                 self.assertEqual((configs["video"]["video_round_id"], configs["video"]["video_task"]), (source, "motion"))
                 self.assertEqual((configs["next"]["video_from"], configs["next"]["video_task"]), ("video", "continue"))
-                self.assertEqual(configs["next"]["offload_mode"], "none")
                 self.assertIs(configs["next"]["auto_offload"], False)
+                self.assertEqual(configs["next"]["h3_precision"], "int8_encoder")
                 self.assertEqual(configs["join"]["transition"], "cut")
                 self.assertEqual(configs["join"]["clip_round_ids"], ["001", "002", "003", "004"])
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-head .tag"), "待审核"))
@@ -792,6 +792,12 @@ class BrowserTest(unittest.TestCase):
                     wait.until(lambda _: update.called and update.call_args.args[1]["workflow"]["steps"][1]["config"]["poll_all_proxies"] is True)
                     config = update.call_args.args[1]["workflow"]["steps"][1]["config"]
                 self.assertEqual((config["gpu"], config["gpu_pool"]), ("G4", ["G4"]))
+                follow = open_step("后续镜头")
+                with patch.object(engine, "update_run_config", wraps=engine.update_run_config) as update:
+                    follow.find_element(By.CSS_SELECTOR, ".offload-field button").click()
+                    wait.until(lambda _: update.called and update.call_args.args[1]["workflow"]["steps"][3]["config"].get("offload_mode") == "auto")
+                    plan = update.call_args.args[1]["workflow"]["steps"][3]["config"]
+                self.assertEqual((plan["auto_offload"], plan["h3_precision"]), (True, "bf16"))
 
     def test_cleanup_refreshes_preview_in_both_clients(self):
         for legacy in (False, True):
@@ -856,14 +862,13 @@ class BrowserTest(unittest.TestCase):
                 edit = submit(1)
                 self.assertEqual((edit["video_task"], edit["has_image"]), ("edit", False))
                 self.assertEqual(edit["h3_precision"], "bf16")
+                self.assertEqual(edit["offload_mode"], "auto")
                 button("续拍下一段").click()
-                quality = Select(driver.find_element(By.XPATH, "//aside//select[option[@value='int8_encoder']]"))
-                quality.select_by_value("int8_encoder")
-                Select(driver.find_element(By.CSS_SELECTOR, ".composer .offload-field select")).select_by_value("group")
+                driver.find_element(By.CSS_SELECTOR, ".composer .offload-field [role=switch]").click()
                 continuation = submit(2)
                 self.assertEqual(continuation["video_reference_id"], edit["video_reference_id"])
-                self.assertEqual((continuation["video_task"], continuation["h3_precision"]), ("continue", "int8_encoder"))
-                self.assertEqual(continuation["offload_mode"], "group")
+                self.assertEqual((continuation["video_task"], continuation["h3_precision"]), ("continue", "auto_int8"))
+                self.assertEqual(continuation["offload_mode"], "auto")
                 button("白模 + 人设").click()
                 button("从作品库选人设图").click()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.trash-tile[title="角色正面"]'))).click()

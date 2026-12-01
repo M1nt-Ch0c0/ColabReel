@@ -255,6 +255,10 @@ label.f{display:block;color:var(--muted);font-size:12px;margin:10px 0 5px;font-w
 .offload-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted)}
 .offload-heading strong{font-size:14px;color:var(--text);margin-right:4px}
 .offload-field .help{margin:0;color:var(--muted)}
+.offload-field button{justify-self:start}
+.offload-field button.switch{border:0;background:transparent;padding:0;margin:0}
+.offload-field button[aria-checked=true] .tg{background:var(--a1)}
+.offload-field button[aria-checked=true] .tg::after{left:17px}
 label.f:first-child{margin-top:0}
 .row{display:flex;gap:8px;align-items:center;min-width:0}
 .row.wrap{flex-wrap:wrap}
@@ -1066,6 +1070,7 @@ const S = {
   selecting:false, selected:new Set(), lastClicked:null, refs:{}, lastLatestId:null, form:{}, unseenLogs:0,
   comfyPresets:[], studioPresets:[], promptHist:[], proxy:null, galleryOpen:false, galleryLoaded:false,
   grabPool:[], pollRounds:2, pollAllProxies:false,
+  offloadMode:'auto', h3Precision:'bf16',
   wfData:null, wfRun:null, wfAssetStep:'',
 };
 const LS_KEY = 'colabreel.v2';
@@ -1086,6 +1091,7 @@ function saveForm(){
   f.common.count = +$('#count').textContent; f.common.gpu = S.gpu; f.common.gpu_pool = S.grabPool; f.common.grab_pool = S.grabPool;
   f.common.pollRounds = S.pollRounds; f.common.pollAllProxies = !!S.pollAllProxies;
   f.common.workflow = S.workflow; f.common.frames = S.frames;
+  f.common.offloadMode = S.offloadMode; f.common.h3Precision = S.h3Precision;
   f.common.engine = S.engine;
   f.common.loras = collectLoras(true);
   f[S.mode] = {width:+$('#width').value, height:+$('#height').value, steps:+$('#steps').value, cfg:+$('#cfg').value, seed:$('#seed').value};
@@ -1152,8 +1158,7 @@ function applyStudioPreset(pid){
     $('#videoTask').value = p.video_task || '';
     if (p.workflow){ S.workflow = p.workflow; renderWorkflowChips(); }
     if (p.num_frames){ S.frames = p.num_frames; renderFrameChips(); }
-    const om = p.offload_mode || (p.auto_offload === false ? 'none' : 'auto');
-    if ($('#offloadMode')) $('#offloadMode').value = om;
+    setStudioOffload(savedOffloadMode(p), p.h3_precision || 'bf16');
   } else {
     if (p.engine === 'comfyui' && p.comfy){
       setEngine('comfyui');
@@ -1180,23 +1185,34 @@ function applyStudioPreset(pid){
 }
 
 /* ── option rendering ── */
-function videoOffloadField(id, attrs, selected = 'auto'){
-  const options = S.cfg.video_offload_modes.map(o =>
-    `<option value="${esc(o.id)}" ${selected===o.id?'selected':''}>${esc(o.label)} · ${esc(o.hint)}</option>`
-  ).join('');
-  return `<div class="offload-field">
+function savedOffloadMode(config){
+  return config.offload_mode || (config.auto_offload === false ? 'none' : 'auto');
+}
+function videoOffloadField(mode, precision, attrs){
+  const automatic = mode === 'auto' && (precision === 'bf16' || precision === 'auto_int8');
+  const allow = precision === 'auto_int8';
+  const modeLabel = S.cfg.video_offload_modes.find(o => o.id === mode)?.label || mode;
+  const precisionLabel = {bf16:'BF16 · 原精度', auto_int8:'自动 · 允许 INT8', int8_encoder:'仅编码器 INT8', int8_denoiser:'仅去噪器 INT8', int8_both:'编码器与去噪器 INT8'}[precision] || precision;
+  return `<div class="offload-field" role="group" aria-label="Auto Offload V2">
     <div class="offload-heading">
-      <label for="${id}"><strong>Auto Offload V2</strong> 显存卸载引擎</label>
+      <span><strong>Auto Offload V2</strong> 显存卸载引擎</span>
       <a href="https://colabreel-architecture-atlas.xyjjm1ntch0c0.chatgpt.site/#/p/gen-h3-v2" target="_blank" rel="noopener noreferrer">算法图解 <span aria-hidden="true">↗</span></a>
     </div>
-    <p class="help" id="${id}-help">自动模式会结合素材、帧数和可用内存，比较不同方案的预计用时，决定每个阶段把哪些权重留在显存。</p>
-    <select id="${id}" aria-describedby="${id}-help" ${attrs}>${options}</select>
+    ${automatic ? `<p class="help">引擎根据素材、可用内存和预计耗时，决定哪些权重留在显存，哪些从主存或磁盘按需载入。</p>
+      <button type="button" class="switch" role="switch" aria-checked="${allow}" data-plan-precision="${allow?'bf16':'auto_int8'}" ${attrs}><span class="tg"></span>允许按需降低精度</button>
+      <p class="help">默认保留 BF16。开启后也可选用 INT8，画面细节和动作可能变化。</p>`
+      : `<p class="help">沿用已保存的设置 · ${esc(modeLabel)}卸载 · ${esc(precisionLabel)}</p>
+      <button type="button" class="btn sm" data-plan-precision="bf16" ${attrs}>改用自动规划（原精度）</button>`}
   </div>`;
+}
+function setStudioOffload(mode, precision){
+  S.offloadMode = mode;
+  S.h3Precision = precision;
+  $('#offloadWrap').innerHTML = videoOffloadField(mode, precision, '');
 }
 
 function renderStaticOptions(){
   const c = S.cfg;
-  $('#offloadWrap').innerHTML = videoOffloadField('offloadMode', 'data-p');
   $('#ver').textContent = 'v' + c.version;
   S.recentModels = Array.isArray(c.recent_models) ? c.recent_models.slice() : [];
   const cc = c.comfy || {};
@@ -1780,8 +1796,8 @@ function buildPayload(){
     seed: $('#seed').value === '' ? -1 : +$('#seed').value, count:+$('#count').textContent, loras:collectLoras(),
   };
   if (v){
-    const om = ($('#offloadMode') && $('#offloadMode').value) || 'auto';
-    p.workflow = S.workflow; p.num_frames = S.frames; p.offload_mode = om; p.auto_offload = om !== 'none';
+    p.workflow = S.workflow; p.num_frames = S.frames;
+    p.offload_mode = S.offloadMode; p.auto_offload = S.offloadMode !== 'none'; p.h3_precision = S.h3Precision;
     p.has_last_image = S.workflow === 'fl2va' && !!S.refs.last?.set;
     p.has_image = S.workflow !== 't2va' && (!p.has_last_image || !!S.refs.first?.set);
     if (currentVideoTask()){
@@ -2244,7 +2260,7 @@ function reuse(it){
     $('#videoUseImages').checked = !!m.has_image;
     if (m.workflow){ S.workflow = m.workflow; renderWorkflowChips(); }
     if (m.num_frames){ S.frames = m.num_frames; renderFrameChips(); }
-    if ($('#offloadMode')) $('#offloadMode').value = m.offload_mode || (m.auto_offload === false ? 'none' : 'auto');
+    setStudioOffload(savedOffloadMode(m), m.h3_precision || 'bf16');
   }
   if (m.width) setNum('width', m.width); if (m.height) setNum('height', m.height);
   if (m.steps) setNum('steps', m.steps); if (m.cfg) setNum('cfg', m.cfg);
@@ -2722,7 +2738,7 @@ function renderStepConfigHTML(step, idx, steps, run){
         <div><label class="f" style="margin-top:0">首选 GPU</label><select data-wfc="${sid}:gpu" ${dis}>${(S.cfg.gpus||[]).map(g=>`<option value="${g.id}" ${(cfg.gpu||'H100')===g.id?'selected':''}>${esc(g.label || g.id)}</option>`).join('')}</select></div>
       </div>
       ${videoInputs()}<div style="margin-top:6px">
-        ${videoOffloadField('wf-offload-'+sid, `data-wfc="${sid}:offload_mode" ${dis}`, cfg.offload_mode || 'auto')}
+        ${videoOffloadField(savedOffloadMode(cfg), cfg.h3_precision || 'bf16', `data-plan-step="${sid}" ${dis}`)}
       </div>`;
   }
   if (step.type === 'video_stitch'){
@@ -3129,6 +3145,13 @@ function openSettings(){
 
 /* ── wiring ── */
 function bind(){
+  $('#offloadWrap').onclick = e => {
+    const action = e.target.closest('[data-plan-precision]');
+    if (!action) return;
+    setStudioOffload('auto', action.dataset.planPrecision);
+    saveForm();
+    $('#offloadWrap button').focus({preventScroll:true});
+  };
   $('#videoTask').onchange = () => { updateModeUI(); saveSoon(); };
   $('#videoUseImages').onchange = () => { updateModeUI(); saveSoon(); };
   const changeVideo = async (request, task) => {
@@ -3408,6 +3431,14 @@ function bind(){
   $('#wfNodes').addEventListener('click', async e => {
     if (!S.wfRun) return;
     const steps = S.wfRun.workflow.steps;
+    const plan = e.target.closest('[data-plan-step]');
+    if (plan){
+      if (S.wfRun.status === 'running') return;
+      const step = steps.find(s => s.id === plan.dataset.planStep);
+      Object.assign(step.config, {offload_mode:'auto', auto_offload:true, h3_precision:plan.dataset.planPrecision});
+      saveWorkflowRunSoon(); renderWorkflowCanvas();
+      return;
+    }
     const viewR = e.target.closest('[data-wf-viewround]');
     if (viewR){
       const rid = viewR.dataset.wfViewround;
@@ -3863,6 +3894,7 @@ async function init(){
   try { S.cfg = await api('api/config'); } catch(e){ toast('加载配置失败：' + e.message, 'err'); return; }
   if (S.cfg && S.cfg.limits && S.cfg.limits.prompt_max) $('#promptMax').textContent = S.cfg.limits.prompt_max;
   const c = S.form.common || {};
+  setStudioOffload(c.offloadMode || 'auto', c.h3Precision || 'bf16');
   const validGpus = new Set((S.cfg.gpus || []).map(g => g.id));
   const savedGrab = Array.isArray(c.grab_pool) ? c.grab_pool : (Array.isArray(c.gpu_pool) ? c.gpu_pool : []);
   S.grabPool = savedGrab.map(x => String(x || '').toUpperCase()).filter(x => validGpus.has(x));
