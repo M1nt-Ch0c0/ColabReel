@@ -1643,6 +1643,8 @@ class BrowserTest(unittest.TestCase):
                 driver.switch_to.active_element.send_keys(Keys.ESCAPE)
                 wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions")))
                 driver.find_element(By.CSS_SELECTOR, 'button[aria-label="最近会话"]').click()
+                row = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-session")))
+                ActionChains(driver).move_to_element(row).perform()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-session-del"))).click()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-session-confirm .danger"))).click()
                 wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions-empty")))
