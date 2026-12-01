@@ -31,6 +31,8 @@ def tensor_pair(module, width, output, suffix=""):
 
 @pytest.fixture
 def hub(monkeypatch):
+    for key in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(key, "127.0.0.1,localhost,::1")
     app = FastAPI()
     docs = {}
     headers = {}

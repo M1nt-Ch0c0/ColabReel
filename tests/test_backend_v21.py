@@ -400,7 +400,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
     from draw_studio.generation.parameters import normalize_job
     from draw_studio.generation.studio import Studio
     from draw_studio.logs import LogBuffer
-    from draw_studio.proxy import is_local_or_private_host
+    from draw_studio.proxy import BYPASS_ENV, PROXY_ENV, is_local_or_private_host
     from draw_studio.gallery import Store
 
     assert is_local_or_private_host("127.0.0.1")
@@ -477,7 +477,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
-        old_env = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")}
+        old_env = {key: os.environ.get(key) for key in (*PROXY_ENV, *BYPASS_ENV)}
         try:
             log = LogBuffer()
             store = Store(tmp / "out", log)
