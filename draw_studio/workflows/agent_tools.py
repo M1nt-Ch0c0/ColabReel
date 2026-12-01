@@ -644,6 +644,12 @@ class EditorTools:
         if name == "studio_references":
             data = creative.ReferencesAction.model_validate(args)
             result = creative.references(runtime, data)
+            for entry in [*result["items"], result["first"], result["last"], result.get("video")]:
+                source = entry.get("source") if entry else None
+                if isinstance(source, str) and source.startswith("round:"):
+                    rid = source.removeprefix("round:")
+                    if Store.valid_id(rid):
+                        entry["round_id"] = rid
             self.refresh_library |= data.op != "read"
             return result
         if name == "studio_library_actions":
@@ -660,7 +666,8 @@ class EditorTools:
             return creative.jobs(self, creative.JobAction.model_validate(args))
         rid = args["round_id"]
         if not Store.valid_id(rid):
-            raise ValueError("作品编号无效")
+            raise invalid_argument("作品编号无效", "round_id",
+                                   hint="使用 studio_find_assets 返回的 id 或参考槽返回的 round_id，保留前导零")
         asset = runtime.store.get(rid)
         if not asset:
             raise HarnessError("not_found")

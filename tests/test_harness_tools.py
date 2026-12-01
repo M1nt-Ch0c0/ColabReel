@@ -464,6 +464,9 @@ class HarnessToolTests(unittest.TestCase):
             a, b = [item["id"] for item in after["items"]]
             replaced = bind(third, reference_id=a)
             self.assertEqual([(item["id"], item["source"]) for item in replaced["items"]], [(a, "round:" + third), (b, "round:" + second)])
+            self.assertEqual([item["round_id"] for item in replaced["items"]], [third, second])
+            self.assertEqual(tools.call(ref, {"op": "read"})["first"]["round_id"], third)
+            self.assertNotIn("round_id", replaced["last"])
             removed = tools.call(ref, {"op": "remove", "slot": "first", "reference_id": a})
             self.assertEqual(removed["items"][0]["id"], b)
             tools.call(ref, {"op": "use_round", "slot": "last", "round_id": first})
