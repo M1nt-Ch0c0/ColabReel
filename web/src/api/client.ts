@@ -1,9 +1,9 @@
 // 唯一的网络出口。组件只调用 api.xxx()，不直接 fetch。
 // mock 模式下请求交给 src/mock/server.ts，真实模式走同源 /api/*。
 import type {
-  AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest,
+  AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest, ResourceReport,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
-  LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
+  Lora, LoraCheck, LoraTarget, LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
   AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
   Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult, ComposerPatch, ComposerSync,
@@ -39,21 +39,24 @@ function apiError(status: number, data: unknown) {
   return new ApiError(status, body?.error || 'HTTP ' + status, body?.code, body?.details)
 }
 
-async function request<T>(method: string, path: string, body?: Body): Promise<T> {
+async function request<T>(method: string, path: string, body?: Body, signal?: AbortSignal): Promise<T> {
   if (__MOCK__ && mockHandler) {
     const [p, qs] = path.split('?')
     const r = await mockHandler(method, p, body, new URLSearchParams(qs || ''))
     if (r.status >= 400) throw apiError(r.status, r.json)
     return r.json as T
   }
-  const init: RequestInit = { method, credentials: 'same-origin', headers: {} }
+  const init: RequestInit = { method, credentials: 'same-origin', headers: {}, signal }
   if (body instanceof Blob) init.body = body
   else if (body !== undefined) {
     init.body = JSON.stringify(body)
     ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
   }
   const res = await fetch(BASE + path, init)
-  if (res.status === 401 && path !== 'api/login') location.hash = 'login'
+  if (res.status === 401 && path !== 'api/login' && !location.hash.startsWith('#login?')) {
+    const view = new URLSearchParams(location.hash.slice(1))
+    location.hash = view.has('monitor') ? 'login?' + view.toString() : 'login'
+  }
   const ct = res.headers.get('content-type') || ''
   if (!ct.includes('json')) throw new ApiError(res.status, `服务返回了非 JSON 响应（HTTP ${res.status}）`)
   const data = await res.json()
@@ -123,6 +126,7 @@ async function agentTurn(body: AgentTurnBody, signal: AbortSignal, receive: (eve
 
 /** 媒体地址。mock 模式由 mock 层生成 data/blob URL */
 export const media = {
+  chatImage: (key: string, id: string) => (__MOCK__ ? mockMedia.chatImage(key, id) : `api/workflows/agent/conversations/${enc(key)}/images/${enc(id)}`),
   round: (id: string, v?: number) => (__MOCK__ ? mockMedia.round(id) : `api/rounds/${id}${v ? `?v=${v}` : ''}`),
   thumb: (r: Round) => (__MOCK__ ? mockMedia.thumb(r.id) : r.has_thumb ? `api/rounds/${r.id}/thumb?v=${r.mtime}` : `api/rounds/${r.id}`),
   download: (id: string) => (__MOCK__ ? mockMedia.round(id) : `api/rounds/${id}?download=1`),
@@ -133,6 +137,7 @@ export const media = {
   assetThumb: (runId: string, f: string) => (__MOCK__ ? mockMedia.ref(f) : `api/workflows/runs/${enc(runId)}/assets/${enc(f)}?thumb=1`),
 }
 export const mockMedia = {
+  chatImage: (_key: string, _id: string) => '',
   round: (_id: string) => '', thumb: (_id: string) => '', ref: (_k: string) => '',
 }
 
@@ -147,6 +152,8 @@ export const api = {
   rewrite: (b: RewriteBody) => inPromptChat(b.composer_scope, key => post<RewriteResult>('api/prompt', { ...b, conversation_key: key ?? b.conversation_key })),
   stop: (clear_queue = false) => post('api/stop', { clear_queue }),
   release: () => post('api/release'),
+  releaseEndpoint: (endpoint: string) => post<{ ok: boolean; released: boolean }>('api/release', { endpoint: endpoint ?? '' }),
+  cancelJob: (id: string) => post(`api/queue/${enc(id)}/cancel`),
   unqueue: (id: string) => del(`api/queue/${enc(id)}`),
   retry: (id: string) => post<{ id: string }>(`api/queue/${enc(id)}/retry`),
   deleteFailedJob: (id: string) => del(`api/queue/history/${enc(id)}`),
@@ -185,7 +192,9 @@ export const api = {
     save: (p: Partial<StudioPreset>) => post<{ preset: StudioPreset; custom: StudioPreset[] }>('api/presets', p),
     delete: (id: string) => del<{ custom: StudioPreset[] }>(`api/presets/${enc(id)}`),
   },
-  listLoras: (repo_id: string) => post<{ files: string[] }>('api/hf/list-loras', { repo_id }),
+  listLoras: (repo_id: string, revision?: string) => post<{ files: string[] }>('api/hf/list-loras', { repo_id, revision }),
+  checkLoras: (target: LoraTarget, loras: Lora[]) => post<{ checks: LoraCheck[] }>('api/loras/check', { ...target, loras }),
+  saveLora: (row: Lora) => post<{ recent_loras: Lora[] }>('api/loras/recent', row),
 
   llm: {
     get: () => get<LlmState>('api/llm'),
@@ -198,6 +207,8 @@ export const api = {
 
   colab: {
     status: () => get<ColabStatus>('api/colab/status'),
+    resources: (endpoint: string | null, signal: AbortSignal) =>
+      request<ResourceReport>('GET', 'api/colab/resources' + (endpoint ? `?endpoint=${enc(endpoint)}` : ''), undefined, signal),
     authStart: () => post<{ auth_url: string }>('api/colab/auth/start'),
     authComplete: (code: string) => post<ColabStatus>('api/colab/auth/complete', { code }),
     logout: () => post('api/colab/auth/logout'),

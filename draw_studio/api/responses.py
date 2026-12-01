@@ -50,6 +50,8 @@ class QueueJob(OpenRecord):
     model: str
     workflow: str | None
     gpu: str
+    held_only: bool
+    runtime_endpoint: str
     width: int
     height: int
     steps: int
@@ -75,6 +77,7 @@ class GenerationResult(TypedDict):
 
 class Queue(TypedDict):
     current: QueueJob | None
+    running: list[QueueJob]
     queue: list[QueueJob]
     history: list[QueueJob]
 
@@ -262,6 +265,29 @@ class SavedComfyPreset(ChangedComfyPresets):
     preset: dict[str, Any]
 
 
+class Lora(TypedDict):
+    repo_id: str
+    weight_name: str
+    revision: NotRequired[str]
+    scale: float
+
+
+class LoraCheck(TypedDict):
+    repo_id: str
+    weight_name: str
+    revision: str
+    status: Literal["compatible", "mismatch", "unknown"]
+    reason: str
+
+
+class LoraChecks(TypedDict):
+    checks: list[LoraCheck]
+
+
+class RecentLoras(TypedDict):
+    recent_loras: list[Lora]
+
+
 class ModelFiles(TypedDict):
     files: list[str]
 
@@ -331,6 +357,7 @@ class RunSummary(OpenRecord):
 
 
 class StudioStatus(Queue):
+    releasing_endpoints: list[str]
     phase: str
     error: str
     error_id: str | None
@@ -342,6 +369,7 @@ class StudioStatus(Queue):
     gallery_rev: int
     latest: MediaItem | None
     references: References
+    recent_loras: list[Lora]
     recent_models: list[str]
     comfy_presets: list[dict[str, Any]]
     studio_presets: list[dict[str, Any]]
@@ -349,6 +377,12 @@ class StudioStatus(Queue):
     proxy: ProxyState
     colab: ColabStatus
     server_time: int
+
+
+class ReleaseResult(TypedDict):
+    ok: bool
+    endpoint: NotRequired[str]
+    released: NotRequired[bool]
 
 
 class ComposerSyncResult(TypedDict, total=False):

@@ -11,12 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from ..errors import LlmError
 from ..workflows import agent_plugins
 from ..workflows.agent_tools import EditorTools, editor_revision, editor_value
+from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
 from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
 from ..workflows.composer_sessions import sync_composer
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE
-from ..workflows.harness_errors import HarnessError, host_disconnected_error
+from ..workflows.harness_errors import AgentErrorCode, HarnessError, host_disconnected_error
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import MaskInput, MaskRecord, OPERATION_ID, Operation, OperationList, RetryItems, SCOPE_KEY
 from ..workflows.shot_service import (
@@ -60,7 +61,8 @@ class AgentCommandCall(BaseModel):
 
 
 class AgentTurn(BaseModel):
-    message: str = Field(min_length=1, max_length=4000)
+    message: str = Field(max_length=4000)
+    images: list[ChatImageUpload | ChatImageRef] = Field(default_factory=list, max_length=MAX_IMAGES)
     history: list[AgentMessage] = Field(default_factory=list, max_length=12)
     workflow: dict
     topic: str = Field(default="", max_length=2000)
@@ -92,6 +94,7 @@ class ExchangeContent(BaseModel):
     tools: list[dict]
     proposals: list[Proposal] = Field(default_factory=list)
     operation_id: str | None = None
+    attachments: list[ChatImageRef] = Field(default_factory=list)
 
 
 class AgentExchange(ExchangeContent):
@@ -106,6 +109,7 @@ class TimelineExchange(ExchangeContent):
     state: Literal["working", "done", "error", "stopped"]
     instructions: str | None = None
     images: list[str] = Field(default_factory=list)
+    error_code: AgentErrorCode | None = None
 
 
 class ConversationTimeline(BaseModel):
@@ -449,6 +453,16 @@ def conversation_timeline(key: str, s: State):
     return _conversation_rows(key, s, timeline=True)
 
 
+@media_route(router, "/agent/conversations/{key}/images/{image_id}", "image/png", "image/jpeg", "image/webp")
+def conversation_image(key: str, image_id: ImageId, request: Request, s: State):
+    if not _valid_conversation_key(key):
+        raise HarnessError("invalid_argument")
+    path = image_folder(s.root, key) / image_id
+    if not path.is_file():
+        raise HarnessError("not_found")
+    return media_file(request, path, image_type(path))
+
+
 @router.delete("/agent/conversations/{key}", response_model=AgentConversationDeleteResult)
 def delete_agent_conversation(key: str, s: State):
     if not _valid_conversation_key(key):
@@ -471,11 +485,12 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
 
 
 @router.post("/agent/turn", response_class=StreamingResponse, responses={200: {
-    "description": "逐行 JSON 事件（started、session、tool、heartbeat、done 或 error）",
+    "description": "逐行 JSON 事件（started、session、tool、text_delta、heartbeat、done 或 error）",
     "content": {"application/x-ndjson": {}},
 }})
 def agent_turn(body: AgentTurn, s: State):
-    if not body.message.strip() or len(json.dumps(body.workflow, ensure_ascii=False, allow_nan=False)) > 90000:
+    if ((not body.message.strip() and not body.images) or (body.command and body.images)
+            or len(json.dumps(body.workflow, ensure_ascii=False, allow_nan=False)) > 90000):
         raise HarnessError("invalid_argument")
     if body.run_id is not None and (not RUN_ID_RE.fullmatch(body.run_id) or body.draft_id is not None):
         raise HarnessError("invalid_argument")
@@ -495,7 +510,7 @@ def agent_turn(body: AgentTurn, s: State):
               "default_topic": str(raw.get("default_topic") or "")[:600],
               "variables": workflow_variables(raw.get("variables", {}))}
     else:
-        wf = normalize_workflow_def({**raw, "id": ""})
+        wf = normalize_workflow_def({**raw, "id": ""}, validate_graph=False)
     wf.update(id=str(raw.get("id") or "")[:80], builtin=bool(raw.get("builtin")))
     snapshot = {"workflow": wf, "topic": body.topic}
     revision = None
@@ -505,7 +520,7 @@ def agent_turn(body: AgentTurn, s: State):
             raise HarnessError("not_found")
         revision = editor_revision(saved)
         stored = saved["workflow"]
-        normalized = normalize_workflow_def({**stored, "id": ""})
+        normalized = normalize_workflow_def({**stored, "id": ""}, validate_graph=False)
         if editor_value({"topic": body.topic.strip(), "workflow": wf}) != editor_value({
             "topic": saved["topic"], "workflow": normalized,
         }):
@@ -535,17 +550,19 @@ def agent_turn(body: AgentTurn, s: State):
 
     editor.composer_client = body.composer_client
     cmd = body.command.model_dump() if body.command else None
+    images = resolve_images(s.root, key, body.images)
 
     async def stream():
         async for event in turn_events(
             editor,
-            body.message.strip(),
+            body.message.strip() or "请看一下这些图片。",
             revision,
             key,
             body.turn_id,
             [message.model_dump() for message in body.history],
             session_scope=scope_key or key,
             command=cmd,
+            images=images,
         ):
             yield json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n"
 

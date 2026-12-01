@@ -23,6 +23,7 @@ from ..logs import redact_secrets
 from . import creative_service as creative
 from .asset_download import download_path
 from .definitions import STEP_CATALOG, STEP_ID_RE, STEPS_MAX, VAR_RE, normalize_workflow_def, step_position, workflow_variables
+from .graph import SOURCE_TYPES, TEMPLATE_FIELDS, WorkflowGraph, disconnect_source
 from .harness_errors import HarnessError, invalid_argument, validation_error
 from .shot_service import RewriteInput, ShotEdit, apply_shot_edits, finish_rewrite, prepare_rewrite, read_shots, rewrite_materials, undo_change
 from .engine import RUN_ID_RE
@@ -67,15 +68,17 @@ OPERATIONS = {
 }
 OP_SCHEMA = obj({
     "op": {"type": "string", "enum": list(OPERATIONS)},
-    "step_id": TEXT, "step_type": {"type": "string", "enum": list(STEP_TYPES)},
-    "after": {"type": "string", "description": "Preceding step id. Empty means first. Omit on add to append."},
+    "step_id": {"type": "string", "pattern": f"^{STEP_ID_RE.pattern}$",
+                "description": "节点操作必填。新增时取未占用的 ID，修改时用当前工作流中的 ID。"},
+    "step_type": {"type": "string", "enum": list(STEP_TYPES), "description": "add_step 必填，从 studio_list_nodes 选择。"},
+    "after": {"type": "string", "description": "Display position only. Empty means first, omit on add to append. Wire inputs through config."},
     "name": TEXT, "text": TEXT, "enabled": {"type": "boolean"}, "pause_after": {"type": "boolean"},
-    "config": {"type": "object", "description": "Only the changed fields from this step's config."},
+    "config": {"type": "object", "description": "Changed config fields. An input takes a source node ID (or an ordered list for multiple). Use an empty string or list to disconnect."},
     "position": obj({"x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"]),
     "value": {"description": "Workflow variable value (text, number or boolean)."},
 }, ["op"])
 TOOLS = {
-    "studio_read_context": ("读取当前工作区、工作流、选择与参考槽。", obj()),
+    "studio_read_context": ("读取当前工作区、工作流、选择与参考槽。工作流的 held_gpus 提供可选的已持有 GPU endpoint。", obj()),
     "studio_get_catalog": ("查询创作参数和节点目录。", obj({
         "section": enum("image", "video", "comfy", "limits", "nodes")}, ["section"])),
     "studio_list_templates": ("列出工作流模板。", obj()),
@@ -86,7 +89,7 @@ TOOLS = {
         "template_id": TEXT, "definition": {"type": "object"}, "topic": TEXT, "request_id": TEXT})),
     "studio_read_workflow": ("读取当前工作流的主题、变量、步骤、选择和运行状态。", obj()),
     "studio_list_nodes": ("列出可编排的节点。指定 step_type 可取得参数和默认值。", obj({"step_type": TEXT})),
-    "studio_edit_workflow": ("编辑当前草稿的主题、名称、变量、步骤和连线。改步骤参数用 update_step 的 step_id 和 config。", obj({
+    "studio_edit_workflow": ("用 operations 编辑草稿。add_step 需 step_id、step_type，update_step 需已有 step_id。连线修改消费节点 config 的输入字段。", obj({
         "operations": array(OP_SCHEMA, 32, minimum=1)}, ["operations"])),
     "studio_validate_workflow": ("检查当前草稿的连线、素材和变量引用。", obj()),
     "studio_manage_run_assets": ("查看运行素材、绑定作品库图片或移除该运行的素材和引用。", obj({
@@ -134,8 +137,10 @@ TOOLS = {
         "op": enum("list", "save", "delete", "parse_comfy_link"), "kind": enum("studio", "comfy"),
         "preset_id": TEXT, "url": TEXT, "preset": {"type": "object", "description": "名称和创作参数（name、mode、model、comfy、width、height、steps、cfg 等）。"},
     }, ["op"])),
-    "studio_generation": ("调整创作台、预检参数、或冻结素材并准备待确认的图片或视频。submit_image 和 submit_video 必须提供 idempotency_key。", obj({
-        "op": enum("edit_composer", "prepare", "submit_image", "submit_video"), "idempotency_key": TEXT,
+    "studio_generation": ("edit_composer 修改草稿。prepare 只预检。创建待用户确认的卡片用 submit_image 或 submit_video，返回 operation_id。", obj({
+        "op": enum("edit_composer", "prepare", "submit_image", "submit_video"),
+        "idempotency_key": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,96}$",
+                            "description": "submit_image/submit_video 必填，同一请求重试沿用原键。"},
         "spec": {"type": "object", "description": "创作参数：prompt、mode、model、engine、comfy、loras、width、height、steps、cfg、seed、count、workflow、video_task、num_frames、offload_mode、reference_round_ids、last_frame_round_id、video_round_id、mask_id、has_image、has_last_image、chain。"},
     }, ["op"])),
     "studio_jobs": ("查看任务或操作状态，按任务 ID 停止，或打开失败操作供用户重试。", obj({
@@ -148,21 +153,16 @@ TOOL_LABELS = dict(zip(TOOLS, [
     "读取分镜", "改写提示词", "应用修改", "撤销修改", "准备运行", "查看进度", "查找作品", "查看作品信息",
     "编辑素材", "准备选区", "调整参考图", "整理作品", "管理预设", "准备生成", "查看任务",
 ], strict=True))
-REF_TYPES = {"asset_input", "web_asset_fetch", "image_gen"}
-REF_LISTS = ("ref_sources", "extra_ref_sources")
-SOURCE_TYPES = {"scenes_from": {"llm_script"}, "keyframe_from": {"image_gen"},
-                "prompts_from": {"h3_prompt"}, "clips_from": {"video_gen"},
-                "video_from": {"video_gen", "video_stitch"},
-                **dict.fromkeys(REF_LISTS, REF_TYPES)}
 GPU_IDS = {gpu["id"] for gpu in GPUS}
 CONFIG_OPTIONS = {
+    "engine": {"diffusers", "comfyui"},
     "h3_precision": set(PRECISIONS),
     "workflow": {item["id"] for item in VIDEO_WORKFLOWS},
     "video_task": VIDEO_TASKS,
     "offload_mode": {item["id"] for item in VIDEO_OFFLOAD_MODES},
 }
 BOUNDS = {
-    "scene_count": (1, 8), "max_scenes": (1, 8), "max_images": (1, LIMITS["refs_max"]),
+    "seed": (-1, 2**31 - 1), "scene_count": (1, 8), "max_scenes": (1, 8), "max_images": (1, LIMITS["refs_max"]),
     "fps": (12, 60), "target_width": (256, 4096), "target_height": (256, 4096), "fade_s": (0.1, 1.5),
     **{key: (LIMITS[f"{limit}_min"], LIMITS[f"{limit}_max"]) for key, limit in (
         ("width", "size"), ("height", "size"), ("steps", "steps"), ("cfg", "cfg"),
@@ -203,6 +203,9 @@ def _number(value, label, *, integer=False, bounds=None):
 
 
 def _config_value(key, value, default):
+    if key in SOURCE_TYPES:
+        # Validate active inputs against the final graph after the whole edit batch.
+        return value
     if type(default) in (int, float):
         return _number(value, key, integer=type(default) is int, bounds=BOUNDS.get(key))
     if default is not None and type(value) is not type(default):
@@ -213,14 +216,12 @@ def _config_value(key, value, default):
         raise ValueError(f"{key} 需要作品编号")
     if key in ("round_ids", "clip_round_ids") and not all(Store.valid_id(item) for item in value):
         raise ValueError(f"{key} 需要作品编号列表")
-    if key in REF_LISTS and not all(isinstance(item, str) and STEP_ID_RE.fullmatch(item) for item in value):
-        raise ValueError(f"{key} 需要上游步骤列表")
-    if key in SOURCE_TYPES and key not in REF_LISTS and value and not STEP_ID_RE.fullmatch(value):
-        raise ValueError(f"{key} 需要上游步骤")
     if key in ("gpu", "gpu_pool"):
         ids = [value] if key == "gpu" else value
         if not all(isinstance(item, str) and item.strip().upper() in GPU_IDS for item in ids):
             raise ValueError(f"{key} 含无效选项")
+    if key == "comfy":
+        return creative.CreativeComfy.model_validate(value).model_dump(exclude_none=True)
     if key == "loras":
         if len(value) > LIMITS["loras_max"]:
             raise ValueError("LoRA 数量超出上限")
@@ -257,6 +258,9 @@ def _apply(editor, op):
     if kind == "rename_workflow":
         wf["name"] = _text(op.get("name"), "模板名称", 80)
         return
+    if not op.get("step_id"):
+        raise invalid_argument(f"{kind} 需要 step_id", "step_id",
+                               hint="新增节点请给一个未占用的 ID，修改已有节点请从 studio_read_workflow 取 ID")
     sid = _text(op.get("step_id"), "步骤 ID", 48)
     if not STEP_ID_RE.fullmatch(sid):
         raise ValueError("步骤 ID 仅支持字母、数字、短横线和下划线")
@@ -273,6 +277,7 @@ def _apply(editor, op):
     if kind in ("move_step", "remove_step"):
         steps.remove(step)
     if kind == "remove_step":
+        disconnect_source(steps, sid)
         return
     if kind in ("add_step", "move_step"):
         if kind == "move_step" and "after" not in op:
@@ -285,19 +290,6 @@ def _apply(editor, op):
                 raise ValueError(f"找不到要插入的位置 {after}")
             index = 0 if after == "" else previous + 1
         steps.insert(index, step)
-        if kind == "add_step":
-            earlier = {s["id"]: s["type"] for s in steps[:index]}
-            explicit = op.get("config", {})
-            if not isinstance(explicit, dict):
-                raise ValueError("config 需要对象")
-            for key, types in SOURCE_TYPES.items():
-                if key not in step["config"] or key in explicit:
-                    continue
-                default = step["config"][key]
-                if key in REF_LISTS:
-                    step["config"][key] = [ref for ref in default if earlier.get(ref) in types]
-                elif default and earlier.get(default) not in types:
-                    step["config"][key] = next((s for s in reversed(earlier) if earlier[s] in types), "")
     if "name" in op:
         step["name"] = _text(op["name"], "步骤名称", 80)
     if "position" in op:
@@ -315,28 +307,8 @@ def _apply(editor, op):
                    if k not in INFRA_CONFIG_FIELDS}
         if not isinstance(cfg, dict) or cfg.keys() - allowed.keys() or "asset_files" in cfg:
             raise ValueError(f"{sid} 的 config 含不支持的参数，请先查看该类节点")
-        step["config"].update({key: _config_value(key, value, allowed[key]) for key, value in cfg.items()})
-
-
-def _bad_sources(steps):
-    errors, earlier = {}, {}
-    for step in steps:
-        for key, value in step["config"].items():
-            if key not in SOURCE_TYPES:
-                continue
-            for ref in value if isinstance(value, list) else [value]:
-                if not ref:
-                    continue
-                if not isinstance(ref, str) or earlier.get(ref) not in SOURCE_TYPES[key]:
-                    errors[step["id"], key, str(ref)] = f"{step['id']}.{key} 的上游 {ref} 缺失、类型错误或位于本步骤之后"
-        earlier[step["id"]] = step["type"]
-    return errors
-
-
-def _source_ids(step):
-    for key, value in step["config"].items():
-        if key in SOURCE_TYPES:
-            yield from (ref for ref in (value if isinstance(value, list) else [value]) if isinstance(ref, str) and ref)
+        changes = {key: _config_value(key, value, allowed[key]) for key, value in cfg.items()}
+        step["config"] = creative.merge_spec(step["config"], changes)
 
 
 def _template_definition(workflow):
@@ -359,20 +331,7 @@ def _new_definition(raw):
             raise ValueError("步骤定义无效")
         _apply(candidate, dict(op="add_step", step_id=step["id"], step_type=step["type"],
                                **{key: value for key, value in step.items() if key not in ("id", "type")}))
-    if errors := _bad_sources(definition["steps"]):
-        raise ValueError("。".join(sorted(errors.values())))
     return normalize_workflow_def(definition)
-
-
-def _strings(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _strings(item)
 
 
 CATALOG = {
@@ -438,8 +397,9 @@ class EditorTools:
                 "status": (run or {}).get("status", "draft"), "step_states": stages}
 
     def _valid_run_request(self, request):
-        return any(step["enabled"] and request["step_id"] in ("", step["id"])
-                   for step in self.editor["workflow"]["steps"])
+        steps = self.editor["workflow"]["steps"]
+        enabled = any(step["enabled"] and request["step_id"] in ("", step["id"]) for step in steps)
+        return enabled and not WorkflowGraph(steps).issues
 
     def final_run_request(self):
         with self.lock:
@@ -509,16 +469,16 @@ class EditorTools:
             wf = candidate["workflow"]
             if len(wf["steps"]) > STEPS_MAX or len(json.dumps(candidate, ensure_ascii=False, allow_nan=False)) > 90000:
                 raise ValueError("草稿超过工作流大小限制")
-            explicit = {(op["step_id"].strip(), key) for op in ops if "config" in op
-                        for key in op["config"] if key in SOURCE_TYPES}
-            old_errors = _bad_sources(self.editor["workflow"]["steps"])
-            new_errors = [error for (sid, key, ref), error in _bad_sources(wf["steps"]).items()
-                          if (sid, key, ref) not in old_errors or (sid, key) in explicit]
-            if new_errors:
-                raise ValueError("。".join(sorted(new_errors)))
             if wf["steps"]:
-                normalized = normalize_workflow_def({**wf, "id": ""})
+                normalized = normalize_workflow_def({**wf, "id": ""}, validate_graph=False)
                 wf["steps"] = normalized["steps"]
+                # An old draft can be repaired in stages. Never introduce a broken wire
+                # or explicitly write one back, even if it was already present.
+                old_issues = WorkflowGraph(self.editor["workflow"]["steps"]).issues
+                explicit = {(op["step_id"].strip(), field) for op in ops if "config" in op for field in op["config"]}
+                for issue in WorkflowGraph(wf["steps"]).issues:
+                    if issue not in old_issues or (issue["step_id"], issue["field"]) in explicit:
+                        raise ValueError(issue["message"])
             elif self.run_id:
                 raise ValueError("已保存的运行需要至少一个步骤")
             self.editor = candidate
@@ -549,10 +509,17 @@ class EditorTools:
         runtime, engine = self.runtime, self.runtime.workflows
         if name == "studio_read_context":
             refs = runtime.studio.refs_report()
+            compute = {}
+            if self.workspace == "workflow":
+                sessions = runtime.colab.status_report(blocking=False).get("sessions", [])
+                compute["held_gpus"] = [{"endpoint": s["endpoint"], "gpu": s["gpu"]} for s in sessions
+                                        if s.get("endpoint") and s.get("gpu") in GPU_IDS]
             view = self._view(run)
-            return {"workspace": self.workspace, "run_id": self.run_id,
+            selected = next((step for step in view["workflow"]["steps"] if step["id"] == self.selected), None)
+            return {**compute, "workspace": self.workspace, "run_id": self.run_id,
                     "draft_id": self.scope.removeprefix("wr_") if not self.run_id and RUN_ID_RE.fullmatch(self.scope) else None,
                     "selected_step": self.selected or None, "selected_shot": self.selected_shot,
+                    "selected_node": {k: selected.get(k) for k in ("id", "name", "type")} if selected else None,
                     "revision": editor_revision(run or self.editor),
                     "workflow": {"name": view["workflow"]["name"], "topic": view["topic"],
                                  "status": run["status"] if run else "draft"},
@@ -677,6 +644,12 @@ class EditorTools:
         if name == "studio_references":
             data = creative.ReferencesAction.model_validate(args)
             result = creative.references(runtime, data)
+            for entry in [*result["items"], result["first"], result["last"], result.get("video")]:
+                source = entry.get("source") if entry else None
+                if isinstance(source, str) and source.startswith("round:"):
+                    rid = source.removeprefix("round:")
+                    if Store.valid_id(rid):
+                        entry["round_id"] = rid
             self.refresh_library |= data.op != "read"
             return result
         if name == "studio_library_actions":
@@ -693,7 +666,8 @@ class EditorTools:
             return creative.jobs(self, creative.JobAction.model_validate(args))
         rid = args["round_id"]
         if not Store.valid_id(rid):
-            raise ValueError("作品编号无效")
+            raise invalid_argument("作品编号无效", "round_id",
+                                   hint="使用 studio_find_assets 返回的 id 或参考槽返回的 round_id，保留前导零")
         asset = runtime.store.get(rid)
         if not asset:
             raise HarnessError("not_found")
@@ -714,18 +688,25 @@ class EditorTools:
     def _validate(self, workflow):
         steps = workflow["steps"]
         variables = workflow.get("variables", {})
-        issues = [{"code": "upstream_invalid", "step_id": step_id, "field": field, "source": ref}
-                  for step_id, field, ref in _bad_sources(steps)]
+        graph = WorkflowGraph(steps)
+        issues = [{k: v for k, v in issue.items() if k != "message"} for issue in graph.issues]
+        disabled = {step["id"] for step in steps if not step["enabled"]}
         for step in steps:
             if not step["enabled"]:
                 continue
+            issues.extend({"code": "upstream_disabled", "step_id": step["id"], "source": source}
+                          for source in sorted(graph.parents[step["id"]] & disabled))
             config = step["config"]
-            referenced = {match.group(1).removeprefix("vars.") for text in _strings(config) for match in VAR_RE.finditer(text)
-                          if match.group(1).startswith("vars.")}
+            referenced = {match.group(1).removeprefix("vars.") for field in TEMPLATE_FIELDS.get(step["type"], ())
+                          for match in VAR_RE.finditer(str(config.get(field) or ""))
+                          if "vars" not in graph.parents and match.group(1).startswith("vars.")}
             issues.extend({"code": "variable_missing", "step_id": step["id"], "variable": key}
                           for key in sorted(referenced - variables.keys()))
             for field, kind in (("round_ids", "image"), ("last_frame_round_id", "image"),
                                 ("video_round_id", "video"), ("clip_round_ids", "video")):
+                if (field == "video_round_id" and config.get("workflow") != "ref2va"
+                        or field == "last_frame_round_id" and config.get("workflow") != "fl2va"):
+                    continue
                 values = config.get(field)
                 if not values:
                     continue
@@ -738,10 +719,7 @@ class EditorTools:
                     issues.append({"code": "media_invalid", "step_id": step["id"], "field": "asset_files"})
         if not any(step["enabled"] for step in steps):
             issues.append({"code": "no_enabled_steps"})
-        affected = {issue["step_id"] for issue in issues if "step_id" in issue}
-        for step in steps:
-            if step["enabled"] and any(source in affected for source in _source_ids(step)):
-                affected.add(step["id"])
+        affected = graph.descendants({issue["step_id"] for issue in issues if "step_id" in issue})
         return {"valid": not issues, "issues": issues,
                 "affected_steps": [step["id"] for step in steps if step["id"] in affected]}
 
@@ -820,11 +798,16 @@ class EditorTools:
 
     def _rewrite(self, args):
         if "plan_id" in args or "texts" in args:
-            if set(args) != {"plan_id", "texts"} or not isinstance(args["plan_id"], str):
+            extra = args.keys() - {"plan_id", "texts", "target"}
+            if extra:
+                raise invalid_argument("计划已包含创作要求，提交候选稿时请省略这些字段", *sorted(extra))
+            if not isinstance(args.get("plan_id"), str) or "texts" not in args:
                 raise invalid_argument("提交候选稿需要 plan_id 和 texts", "plan_id", "texts")
             plan = self.runtime.harness_store.get_proposal(args["plan_id"])
             if not plan or plan["scope_key"] != self.scope or plan["status"] != "writing":
                 raise HarnessError("not_found")
+            if args.get("target", plan["kind"]) != plan["kind"]:
+                raise invalid_argument("目标与原改写计划不符", "target", hint="沿用本次 plan_id 和 texts，省略 target")
             result = finish_rewrite(self.runtime, plan, args["texts"], self.model or plan["model"])
             self.proposal_ids.append(result["proposal_id"])
             return result
@@ -848,8 +831,8 @@ class EditorTools:
         materials = rewrite_materials(jobs)
         plan.update(status="writing", after=[], writeset=[], model=self.model)
         self.runtime.harness_store.save_proposal(plan)
-        return {"plan_id": plan["proposal_id"], **materials,
-                "next": "在当前对话中按 tasks 顺序撰写候选稿，再以 plan_id 和 texts 提交。"}
+        return {"plan_id": plan["proposal_id"], **materials, "required_text_count": len(jobs),
+                "next": f"按 tasks 顺序每项写一段完整候选稿，以本 plan_id 和恰好 {len(jobs)} 项的 texts 提交。"}
 
     def _apply_shots(self, args):
         atomicity = args.get("atomicity", "all")

@@ -776,8 +776,10 @@ _BODY = r"""
 
       <details class="block" id="loraBlock">
         <summary class="bh"><i data-i="link"></i>LoRA 挂载<span class="hint" id="loraHint">未启用</span><i data-i="right" class="chev"></i></summary>
+        <select id="recentLoraSel" class="hide" aria-label="重用最近 LoRA"></select>
         <div id="loraRows"></div>
-        <div class="help">填 Hugging Face 仓库 ID（owner/repo）或直接粘贴 .safetensors 文件链接；MiniMax-H3 支持自动无损转换 ComfyUI 格式 LoRA。</div>
+        <div id="loraResult" class="help" aria-live="polite"></div>
+
       </details>
 
       <section class="block" id="gpuBlock">
@@ -1175,7 +1177,7 @@ function applyStudioPreset(pid){
   if (p.cfg) setNum('cfg', p.cfg);
   if (p.gpu){
     S.grabPool = [p.gpu];
-    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === p.gpu)){ S.gpu = p.gpu; S.gpuPool = [p.gpu]; }
+    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === p.gpu)){ S.gpu = p.gpu; S.gpuPool = [p.gpu]; S.runtimeEndpoint = ''; }
     renderGpuChips();
   }
   if (p.negative !== undefined && p.negative !== '') $('#negative').value = p.negative;
@@ -1208,7 +1210,14 @@ function videoOffloadField(mode, precision, attrs){
 function setStudioOffload(mode, precision){
   S.offloadMode = mode;
   S.h3Precision = precision;
-  $('#offloadWrap').innerHTML = videoOffloadField(mode, precision, '');
+  renderStudioOffload();
+}
+function renderStudioOffload(){
+  const box = $('#offloadWrap');
+  const video = S.mode === 'video';
+  box.classList.toggle('hide', !video && S.engine === 'comfyui');
+  box.innerHTML = video ? videoOffloadField(S.offloadMode, S.h3Precision, '') : S.engine === 'comfyui' ? '' :
+    '<div class="offload-field" role="group" aria-label="Auto Offload V2"><div class="offload-heading"><strong>Auto Offload V2</strong> 显存卸载引擎</div><p class="help">引擎根据模型组件、画幅、参考图和可用内存，自动规划各阶段的显存卸载。</p></div>';
 }
 
 function renderStaticOptions(){
@@ -1262,6 +1271,7 @@ function parseComfyLinkClient(raw){
   return {ok:false, msg:'请粘贴具体模型文件页链接（含 /blob/main/... 或 owner/repo :: 文件路径）'};
 }
 function updateComfyLinkPreviews(){
+  scheduleLoraCheck();
   for (const [inId, metaId] of [['comfyDiff','comfyDiffMeta'],['comfyTe','comfyTeMeta'],['comfyVae','comfyVaeMeta']]){
     const el = $('#'+metaId), val = ($('#'+inId).value || '').trim();
     const p = parseComfyLinkClient(val);
@@ -1305,6 +1315,7 @@ function applyComfyPreset(p){
 }
 function setEngine(eng){
   S.engine = eng === 'comfyui' ? 'comfyui' : 'diffusers';
+  renderStudioOffload();
   $('#engDiffusers').classList.toggle('on', S.engine === 'diffusers');
   $('#engComfy').classList.toggle('on', S.engine === 'comfyui');
   $('#diffusersBox').classList.toggle('hide', S.engine !== 'diffusers');
@@ -1331,6 +1342,7 @@ function modelShortLabel(id){
 }
 function renderModelOptions(){
   if (!S.cfg) return;
+  scheduleLoraCheck();
   const cur = ($('#imageModel').value || '').trim();
   const presets = S.cfg.image_models || [];
   const recents = S.recentModels || [];
@@ -1382,19 +1394,26 @@ function renderGpuChips(){
   const ids = owned.map(s => String(s.gpu).toUpperCase());
   if (!ids.includes(S.gpu)) S.gpu = ids[0];
   S.gpuPool = [S.gpu];
+  const current = S.runtimeEndpoint || owned.find(card => String(card.gpu).toUpperCase() === S.gpu)?.endpoint;
   box.innerHTML = owned.map(s => {
     const id = String(s.gpu).toUpperCase();
     const meta = (S.cfg.gpus || []).find(g => g.id === id) || {label: id};
-    const on = id === S.gpu;
+    const on = s.endpoint === current;
     const sub = [s.shape, s.endpoint].filter(Boolean).join(' · ');
-    return `<button type="button" class="gpu-item ${on?'on':''}" data-gpu="${esc(id)}" title="使用这台已持有的卡">
+    const job = (S.status.running || []).find(j => j.runtime_endpoint === s.endpoint);
+    const queued = (S.status.queue || []).find(j => j.runtime_endpoint === s.endpoint);
+    const releasing = S.status.phase === 'stopping' || (S.status.releasing_endpoints || []).includes(s.endpoint);
+    const connecting = S.status.phase === 'starting' && (!S.status.current || S.status.running.some(j => !j.runtime_endpoint));
+    const state = releasing ? '释放中' : job ? '运行中 · ' + job.id : queued ? '已排队 · ' + queued.id : connecting ? '连接中' : '空闲';
+    return `<div class="row"><button type="button" class="gpu-item ${on?'on':''}" data-gpu="${esc(id)}" data-endpoint="${esc(s.endpoint)}" title="${esc(s.endpoint)}">
       <span class="g-radio">${on ? '✓' : ''}</span>
       <span class="g-main">
         <span class="g-top"><span>${esc(meta.label || id)}</span></span>
         <span class="g-sub">${esc(sub)}</span>
       </span>
-      <span class="gpu-badge run">持有中</span>
-    </button>`;
+      <span class="gpu-badge run">${esc(state)}</span>
+    </button><button type="button" class="btn sm danger" data-release-endpoint="${esc(s.endpoint)}" aria-label="释放 ${esc(s.endpoint)}"
+      ${job || queued || releasing || connecting || !s.endpoint ? 'disabled' : ''}>释放</button></div>`;
   }).join('');
   $('#gpuHint').textContent = `${owned.length} 台持有中`;
   $('#gpuHelp').textContent = owned.length > 1
@@ -1505,23 +1524,61 @@ function renderSizeChips(){
   }).join('');
 }
 function renderLoraRows(saved){
-  const rows = saved && saved.length ? saved : [{},{}];
+  const rows = [...(saved || [])];
   while (rows.length < 2) rows.push({});
-  $('#loraRows').innerHTML = rows.slice(0,2).map((r,i) => `
-    <div class="lora" data-i="${i}">
+  $('#loraRows').innerHTML = rows.slice(0,4).map((r,i) => `
+    <div class="lora" data-i="${i}" data-revision="${esc(r.revision || '')}">
       <input type="text" class="lr" placeholder="LoRA ${i+1} · owner/repo 或粘贴 HF 文件链接" value="${esc(r.repo_id||'')}">
       <button class="btn sm ls">扫描</button>
-      <input type="text" class="lf full" list="ll${i}" placeholder="权重文件 .safetensors（粘贴链接会自动填充）" value="${esc(r.weight_name||'')}">
+      <input type="text" class="lf full" list="ll${i}" placeholder="权重文件 .safetensors（留空使用链接或仓库默认权重）" value="${esc(r.weight_name||'')}">
       <datalist id="ll${i}"></datalist>
+      <button type="button" class="btn sm store-lora">存到最近</button>
       <div class="slider full"><input type="range" class="lsr" min="0" max="2.5" step="0.05" value="${r.scale ?? 1}"><input type="number" class="lsc" min="0" max="2.5" step="0.05" value="${r.scale ?? 1}"></div>
     </div>`).join('');
   updateLoraHint();
 }
 function collectLoras(includeEmpty=false){
-  return $$('#loraRows .lora').map(el => ({repo_id: $('.lr',el).value.trim(), weight_name: $('.lf',el).value.trim(), scale: +$('.lsc',el).value || 1}))
+  return $$('#loraRows .lora').map(el => ({repo_id: $('.lr',el).value.trim(), weight_name: $('.lf',el).value.trim(), scale: $('.lsc',el).value === '' ? 1 : +$('.lsc',el).value, ...(el.dataset.revision ? {revision:el.dataset.revision} : {})}))
     .filter(l => includeEmpty || l.repo_id);
 }
-function updateLoraHint(){ const n = collectLoras().length; $('#loraHint').textContent = n ? `已启用 ${n} 个` : '未启用'; }
+function updateLoraHint(){
+  const n = collectLoras().length;
+  $('#loraHint').textContent = n ? `已启用 ${n} 个` : '未启用';
+  scheduleLoraCheck();
+}
+function renderRecentLoras(rows){
+  S.recentLoras = rows;
+  const sel = $('#recentLoraSel');
+  sel.classList.toggle('hide', !rows.length);
+  sel.innerHTML = '<option value="">重用最近 LoRA</option>' + rows.map((r,i) =>
+    `<option value="${i}">${esc(r.repo_id)}${r.revision ? '@'+esc(r.revision) : ''} / ${esc(r.weight_name)} ×${Number(r.scale)}</option>`).join('');
+}
+let loraCheckTimer, loraVersion = 0, loraKey = null, loraBlocked = false, submitting = false;
+function scheduleLoraCheck(){
+  const rows = collectLoras();
+  const target = { mode:S.mode, engine:S.engine, model:$('#imageModel').value,
+    comfy:{template:$('#comfyTemplate').value, diffusion:$('#comfyDiff').value}, loras:rows };
+  const key = JSON.stringify(target);
+  if (loraKey === key) return;
+  loraKey = key;
+  const version = ++loraVersion;
+  clearTimeout(loraCheckTimer);
+  loraBlocked = !!rows.length;
+  $('#goBtn').disabled = loraBlocked || submitting;
+  $('#loraResult').textContent = rows.length ? '正在核对基础模型…' : '';
+  if (!rows.length) return;
+  loraCheckTimer = setTimeout(async () => {
+    try {
+      const {checks} = await post('api/loras/check', target);
+      if (version !== loraVersion) return;
+      loraBlocked = checks.some(c => c.status === 'mismatch');
+      const labels = {compatible:'基础模型匹配', mismatch:'不匹配', unknown:'无法判定'};
+      $('#loraResult').textContent = checks.map(c => `${c.repo_id} · ${labels[c.status]} · ${c.reason}`).join(' / ');
+      $('#loraHint').textContent = loraBlocked ? '不匹配' : `已启用 ${rows.length} 个`;
+    } catch(e){ if (version === loraVersion) { $('#loraResult').textContent = e.message; loraKey = null; } }
+    if (version === loraVersion) $('#goBtn').disabled = loraBlocked || submitting;
+  }, 350);
+}
 
 /* ── mode & 3-tab workspace ── */
 function setWorkspace(tab, {keep=false}={}){
@@ -1587,7 +1644,8 @@ function updateModeUI(){
   $('#imageModelWrap').classList.toggle('hide', v);
   $('#workflowWrap').classList.toggle('hide', !v);
   $('#framesWrap').classList.toggle('hide', !v);
-  $('#offloadWrap').classList.toggle('hide', !v);
+  renderStudioOffload();
+  scheduleLoraCheck();
   $('#imgRefOpts').classList.toggle('hide', v);
   $('#negWrap').classList.toggle('hide', v);
   const wf = S.workflow;
@@ -1790,6 +1848,8 @@ function buildPayload(){
   const gpu = held.some(s => String(s.gpu).toUpperCase() === S.gpu) ? S.gpu : (held[0] ? String(held[0].gpu).toUpperCase() : (S.gpu || 'A100'));
   const p = {
     mode:S.mode, gpu, gpu_pool:[gpu],
+    ...((S.runtimeEndpoint || held.filter(s => s.gpu === gpu).length > 1)
+      ? {held_only:true, runtime_endpoint:S.runtimeEndpoint || held.find(s => s.gpu === gpu).endpoint} : {}),
     poll_rounds: 1,
     poll_all_proxies: false,
     prompt:$('#prompt').value.trim(), negative:$('#negative').value, idea:$('#idea').value.trim(),
@@ -1844,7 +1904,9 @@ async function generate(){
     if (!p.comfy.vae){ toast('请填写 VAE 链接', 'err'); $('#comfyVae').focus(); return; }
   }
   if (p.has_image && !(S.refs.first && S.refs.first.set)){ toast('当前设置需要参考图 / 首帧，请先上传或从作品库选择', 'err'); return; }
-  const b = $('#goBtn'); b.disabled = true;
+  scheduleLoraCheck();
+  if (submitting || loraBlocked) return;
+  submitting = true; $('#goBtn').disabled = true;
   try {
     const r = await post('api/generate', p);
     pushPromptHistory(p.prompt);
@@ -1852,7 +1914,7 @@ async function generate(){
     toast(r.jobs.length > 1 ? `已加入队列：${r.jobs.length} 个任务` : '任务已提交', 'ok');
     saveForm();
   } catch(e){ toast(e.message, 'err'); }
-  b.disabled = false; refresh();
+  submitting = false; $('#goBtn').disabled = loraBlocked; refresh();
 }
 function updateGoState(){
   const st = S.status; const authed = st && st.colab && st.colab.authed;
@@ -1933,7 +1995,15 @@ function renderStatus(st){
   }
   renderColabChip(st.colab);
   renderGpuChips();
+  for (const select of document.querySelectorAll('#wfNodes select[data-wfc$=":runtime_endpoint"]')){
+    const options = workflowRuntimeOptions(select.value);
+    if (select !== document.activeElement && options !== select.dataset.options) {
+      select.innerHTML = options;
+      select.dataset.options = options;
+    }
+  }
   renderRefs(st.references);
+  if (Array.isArray(st.recent_loras) && JSON.stringify(st.recent_loras) !== JSON.stringify(S.recentLoras)) renderRecentLoras(st.recent_loras);
   if (Array.isArray(st.recent_models) && JSON.stringify(st.recent_models) !== JSON.stringify(S.recentModels || [])){
     S.recentModels = st.recent_models.slice();
     renderModelOptions();
@@ -2269,7 +2339,7 @@ function reuse(it){
   if (m.gpu){
     const gid = String(m.gpu).toUpperCase();
     S.grabPool = [gid];
-    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === gid)) S.gpu = gid;
+    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === gid)){ S.gpu = gid; S.runtimeEndpoint = ''; }
     renderGpuChips();
   }
   if (Array.isArray(m.loras)) renderLoraRows(m.loras);
@@ -2611,10 +2681,36 @@ function stepCatalogFor(type){
   return cat.find(x => x.type === type) || {label:type, icon:'⚙', hint:''};
 }
 function upstreamOptions(steps, curIdx, types, selectedVal){
-  const prev = steps.slice(0, curIdx).filter(s => !types || types.includes(s.type));
-  return '<option value="">（无 / 手动）</option>' + prev.map(s =>
+  const sources = steps.filter((s, i) => i !== curIdx && (!types || types.includes(s.type)));
+  return '<option value="">（无 / 手动）</option>' + sources.map(s =>
     `<option value="${esc(s.id)}" ${s.id === selectedVal ? 'selected' : ''}>${esc(s.name)} (${esc(s.id)})</option>`
   ).join('');
+}
+const workflowPorts = ['scenes_from','keyframe_from','prompts_from','clips_from','video_from','ref_sources','extra_ref_sources'];
+function disconnectWorkflowSource(steps, source){
+  const templates = {llm_script:['instruction'], web_asset_fetch:['url','search_query','instruction'],
+    image_gen:['prompt_template'], h3_prompt:['instruction']};
+  for (const step of steps){
+    const cfg = step.config, cat = stepCatalogFor(step.type);
+    for (const field of cat.input_ports ? Object.keys(cat.input_ports) : workflowPorts){
+      if (Array.isArray(cfg[field])) cfg[field] = cfg[field].filter(id => id !== source);
+      else if (cfg[field] === source) cfg[field] = '';
+    }
+    for (const field of cat.template_fields || templates[step.type] || []){
+      if (typeof cfg[field] !== 'string') continue;
+      cfg[field] = cfg[field].replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (token, path) => {
+        const root = path.split('.')[0];
+        if ((step.type === 'image_gen' && root === 'scene') || (step.type === 'llm_script' && root === 'scene_count')) return token;
+        return root === source ? '' : token;
+      });
+    }
+  }
+}
+function workflowRuntimeOptions(selected){
+  const held = (S.status?.colab?.sessions || []).filter(s => s.endpoint && S.cfg?.gpus.some(g => g.id === s.gpu.toUpperCase()));
+  return '<option value="">自动选择已持有 GPU</option>' +
+    (selected && !held.some(s => s.endpoint === selected) ? `<option selected value="${esc(selected)}">当前不可用 · ${esc(selected)}</option>` : '') +
+    held.map(s => `<option value="${esc(s.endpoint)}" ${s.endpoint === selected ? 'selected' : ''}>${esc(s.gpu)} · ${esc(s.name)} · ${esc(s.endpoint)}</option>`).join('');
 }
 function renderStepConfigHTML(step, idx, steps, run){
   const cfg = step.config || {};
@@ -2632,8 +2728,8 @@ function renderStepConfigHTML(step, idx, steps, run){
     if (cfg.workflow === 'fl2va') return gallerySelect('image', 'last_frame_round_id', '尾帧');
     if (cfg.workflow !== 'ref2va') return '';
     const refs = new Set(cfg.extra_ref_sources || []);
-    const sources = steps.slice(0, idx).filter(s => ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
-    const upstream = steps.slice(0, idx).some(s => ['video_gen', 'video_stitch'].includes(s.type)) || cfg.video_from;
+    const sources = steps.filter(s => s.id !== step.id && ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
+    const upstream = steps.some(s => s.id !== step.id && ['video_gen', 'video_stitch'].includes(s.type)) || cfg.video_from;
     return `<div class="g2">${upstream ? `<label class="f">上游参考视频<select data-wfc="${sid}:video_from" ${dis}>
       ${upstreamOptions(steps, idx, ['video_gen', 'video_stitch'], cfg.video_from)}</select></label>` : ''}
       ${cfg.video_from ? '' : gallerySelect('video', 'video_round_id', '参考视频')}
@@ -2686,7 +2782,7 @@ function renderStepConfigHTML(step, idx, steps, run){
       </div>`;
   }
   if (step.type === 'image_gen'){
-    const prevImgSteps = steps.slice(0, idx).filter(s => ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
+    const prevImgSteps = steps.filter(s => s.id !== step.id && ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
     const chosenRefs = new Set(cfg.ref_sources || []);
     const refChecks = prevImgSteps.length
       ? prevImgSteps.map(s => `<label class="pchip ${chosenRefs.has(s.id)?'on':''}" style="cursor:pointer"><input type="checkbox" style="display:none" data-wfref="${sid}:${esc(s.id)}" ${chosenRefs.has(s.id)?'checked':''} ${dis}>${chosenRefs.has(s.id)?'✓ ':''}${esc(s.name)}</label>`).join('')
@@ -2701,7 +2797,7 @@ function renderStepConfigHTML(step, idx, steps, run){
       <div class="g3" style="margin-top:6px">
         <div><label class="f" style="margin-top:0">宽 × 高</label><div class="row"><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:width:int" value="${cfg.width ?? 1280}" ${dis}><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:height:int" value="${cfg.height ?? 768}" ${dis}></div></div>
         <div><label class="f" style="margin-top:0">步数 / CFG</label><div class="row"><input type="number" min="2" max="60" data-wfc="${sid}:steps:int" value="${cfg.steps ?? 35}" ${dis}><input type="number" step="0.5" min="1" max="12" data-wfc="${sid}:cfg:float" value="${cfg.cfg ?? 5.0}" ${dis}></div></div>
-        <div><label class="f" style="margin-top:0">首选 GPU</label><select data-wfc="${sid}:gpu" ${dis}>${(S.cfg.gpus||[]).map(g=>`<option value="${g.id}" ${(cfg.gpu||'A100')===g.id?'selected':''}>${esc(g.label || g.id)}</option>`).join('')}</select></div>
+        <label class="f" style="margin-top:0">运行 GPU<select data-wfc="${sid}:runtime_endpoint" ${dis}>${workflowRuntimeOptions(cfg.runtime_endpoint || '')}</select></label>
       </div>
       <label class="f">提示词模板</label>
       <input type="text" data-wfc="${sid}:prompt_template" value="${esc(cfg.prompt_template || '{{scene.keyframe_prompt}}')}" ${dis}>`;
@@ -2726,7 +2822,7 @@ function renderStepConfigHTML(step, idx, steps, run){
     return `
       <div class="g3">
         <div><label class="f" style="margin-top:0">关键帧来源</label><select data-wfc="${sid}:keyframe_from" ${dis}>${upstreamOptions(steps, idx, ['image_gen'], cfg.keyframe_from || '')}</select></div>
-        <div><label class="f" style="margin-top:0">提示词来源</label><select data-wfc="${sid}:prompts_from" ${dis}>${upstreamOptions(steps, idx, ['h3_prompt','llm_script'], cfg.prompts_from || '')}</select></div>
+        <div><label class="f" style="margin-top:0">提示词来源</label><select data-wfc="${sid}:prompts_from" ${dis}>${upstreamOptions(steps, idx, ['h3_prompt'], cfg.prompts_from || '')}</select></div>
         <div><label class="f" style="margin-top:0">H3 模式</label><select data-wfc="${sid}:workflow" ${dis}>
           <option value="fl2va" ${cfg.workflow==='fl2va'?'selected':''}>fl2va · 首帧 / 尾帧</option>
           <option value="ref2va" ${cfg.workflow==='ref2va'?'selected':''}>ref2va · 图片 / 视频参考</option>
@@ -2736,7 +2832,7 @@ function renderStepConfigHTML(step, idx, steps, run){
       <div class="g3" style="margin-top:6px">
         <div><label class="f" style="margin-top:0">宽 × 高</label><div class="row"><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:width:int" value="${cfg.width ?? 1280}" ${dis}><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:height:int" value="${cfg.height ?? 768}" ${dis}></div></div>
         <div><label class="f" style="margin-top:0">帧数 / 步数</label><div class="row"><input type="number" min="120" max="${S.cfg?.limits?.frames_max || 345}" data-wfc="${sid}:num_frames:int" value="${cfg.num_frames ?? 124}" ${dis}><input type="number" min="2" max="60" data-wfc="${sid}:steps:int" value="${cfg.steps ?? 30}" ${dis}></div></div>
-        <div><label class="f" style="margin-top:0">首选 GPU</label><select data-wfc="${sid}:gpu" ${dis}>${(S.cfg.gpus||[]).map(g=>`<option value="${g.id}" ${(cfg.gpu||'H100')===g.id?'selected':''}>${esc(g.label || g.id)}</option>`).join('')}</select></div>
+        <label class="f" style="margin-top:0">运行 GPU<select data-wfc="${sid}:runtime_endpoint" ${dis}>${workflowRuntimeOptions(cfg.runtime_endpoint || '')}</select></label>
       </div>
       ${videoInputs()}<div style="margin-top:6px">
         ${videoOffloadField(savedOffloadMode(cfg), cfg.h3_precision || 'bf16', `data-plan-step="${sid}" ${dis}`)}
@@ -3361,13 +3457,21 @@ function bind(){
     const base = b.dataset.wfadd;
     let id = base, n = 2;
     while (steps.some(s => s.id === id)) id = `${base}_${n++}`;
+    const config = structuredClone(cat.default_config || {});
+    for (const field of (cat.input_ports ? Object.keys(cat.input_ports) : workflowPorts)) {
+      if (field in config) config[field] = Array.isArray(config[field]) ? [] : '';
+    }
+    if (['image_gen', 'video_gen'].includes(base)) {
+      config.runtime_endpoint = '';
+      for (const field of ['gpu','gpu_pool','poll_rounds','poll_all_proxies']) delete config[field];
+    }
     steps.push({
       id,
       type: b.dataset.wfadd,
       name: `${steps.length + 1}. ${cat.label}`,
       enabled: true,
       pause_after: false,
-      config: JSON.parse(JSON.stringify(cat.default_config || {})),
+      config,
     });
     await saveWorkflowRunNow();
     renderWorkflowCanvas();
@@ -3390,7 +3494,6 @@ function bind(){
       else if (kind === 'float') val = parseFloat(val) || 0;
       else if (kind === 'csv') val = val.split(',').map(x => x.trim()).filter(Boolean);
       st.config[key] = val;
-      if (key === 'gpu') st.config.gpu_pool = [val];
       saveWorkflowRunSoon();
     }
   });
@@ -3422,9 +3525,10 @@ function bind(){
         else if (kind === 'float') val = parseFloat(val) || 0;
         else if (kind === 'csv') val = val.split(',').map(x => x.trim()).filter(Boolean);
         st.config[key] = val;
-        if (key === 'gpu') st.config.gpu_pool = [val];
         saveWorkflowRunSoon();
-        if (key === 'video_from') st.config.video_round_id = '';
+        if (key === 'video_from' && val) st.config.video_round_id = '';
+        if (key === 'workflow' && val !== 'ref2va') { st.config.video_from = ''; st.config.extra_ref_sources = []; }
+        if (key === 'clip_round_ids' && val.length) st.config.clips_from = '';
         if (key === 'workflow' || key === 'video_round_id' || key === 'video_from') renderWorkflowCanvas();
       }
     }
@@ -3520,7 +3624,11 @@ function bind(){
     const delSt = e.target.closest('[data-wfst-del]');
     if (delSt && steps.length > 1){
       const i = steps.findIndex(s => s.id === delSt.dataset.wfstDel);
-      if (i >= 0){ steps.splice(i, 1); await saveWorkflowRunNow(); renderWorkflowCanvas(); }
+      if (i >= 0){
+        const [removed] = steps.splice(i, 1);
+        disconnectWorkflowSource(steps, removed.id);
+        await saveWorkflowRunNow(); renderWorkflowCanvas();
+      }
       return;
     }
     const retrySt = e.target.closest('[data-wfst-retry]');
@@ -3700,12 +3808,25 @@ function bind(){
     $('#'+id).value = v; $('#'+id+'R').value = v; renderSizeChips(); updateResInfo();
   }));
   $('#sizeChips').onclick = e => { const b = e.target.closest('[data-w]'); if (!b) return; setNum('width', +b.dataset.w); setNum('height', +b.dataset.h); saveSoon(); };
-  $('#gpuChips').onclick = e => {
+  $('#gpuChips').onclick = async e => {
     if (e.target.closest('[data-open-settings]')){ openSettings(); return; }
+    const release = e.target.closest('[data-release-endpoint]');
+    if (release){
+      const endpoint = release.dataset.releaseEndpoint;
+      if (!await confirmBox({title:'释放 ' + endpoint + '？', body:'此实例将关闭，已加载的模型会从显存中移除。', ok:'释放此卡', danger:true})) return;
+      release.disabled = true;
+      try {
+        await post('api/release', {endpoint});
+        if (S.runtimeEndpoint === endpoint) S.runtimeEndpoint = '';
+        toast('此卡已释放', 'ok');
+      } catch(err){ toast(err.message, 'err'); }
+      await refresh(); return;
+    }
     const b = e.target.closest('[data-gpu]'); if (!b) return;
     const id = b.dataset.gpu;
     if (!ownedSessions().some(s => String(s.gpu).toUpperCase() === id)) return;
     S.gpu = id;
+    S.runtimeEndpoint = b.dataset.endpoint;
     S.gpuPool = [id];
     renderGpuChips();
     saveSoon();
@@ -3729,33 +3850,49 @@ function bind(){
   $('#loraRows').addEventListener('input', e => {
     const row = e.target.closest('.lora'); if (!row) return;
     if (e.target.classList.contains('lr')){
-      const val = e.target.value.trim();
-      if (/^https?:\/\//i.test(val) || val.includes('::')){
-        const parsed = parseComfyLinkClient(val);
-        if (parsed && parsed.ok && parsed.repo && parsed.repo !== '直链'){
-          e.target.value = parsed.repo;
-          $('.lf', row).value = parsed.file;
-          toast('已自动拆分 LoRA 仓库与文件名', 'ok');
-        }
-      }
+      delete row.dataset.revision;
+      $('.lf', row).value = '';
+      $('datalist', row).replaceChildren();
     }
     if (e.target.classList.contains('lsr')) $('.lsc', row).value = e.target.value;
     if (e.target.classList.contains('lsc')) $('.lsr', row).value = e.target.value;
     updateLoraHint();
+    saveSoon();
   });
+  $('#recentLoraSel').onchange = e => {
+    if (!e.target.value) return;
+    const row = S.recentLoras[+e.target.value];
+    const rows = collectLoras();
+    const i = rows.findIndex(r => r.repo_id === row.repo_id && r.weight_name === row.weight_name && r.revision === row.revision);
+    if (i >= 0) rows[i] = row;
+    else if (rows.length < 4) rows.push(row);
+    else { toast('最多挂载 4 个 LoRA', 'err'); e.target.value = ''; return; }
+    renderLoraRows(rows); e.target.value = ''; saveSoon();
+  };
   $('#loraRows').addEventListener('click', async e => {
+    const save = e.target.closest('.store-lora');
+    if (save){
+      try {
+        const row = collectLoras(true)[+save.closest('.lora').dataset.i];
+        renderRecentLoras((await post('api/loras/recent', row)).recent_loras);
+        toast('已存到最近 LoRA', 'ok');
+      } catch(err){ toast(err.message, 'err'); }
+      return;
+    }
     const b = e.target.closest('.ls'); if (!b) return;
     const row = b.closest('.lora'); const repo = $('.lr', row).value.trim();
     if (!repo) return toast('先填写仓库 ID（owner/repo）', 'err');
     b.disabled = true; b.innerHTML = '<span class="sp"></span>';
     try {
-      const r = await post('api/hf/list-loras', {repo_id: repo});
+      const r = await post('api/hf/list-loras', {repo_id: repo, revision:row.dataset.revision});
+      if (!row.isConnected || $('.lr', row).value.trim() !== repo) return;
       $('datalist', row).innerHTML = r.files.map(f => `<option value="${esc(f)}">`).join('');
-      if (r.files.length && !$('.lf', row).value) $('.lf', row).value = r.files[0];
+      if (r.files.length === 1 && !$('.lf', row).value) $('.lf', row).value = r.files[0];
+      updateLoraHint();
       toast(`${repo}：找到 ${r.files.length} 个 .safetensors`, r.files.length ? 'ok' : '');
       saveSoon();
     } catch(err){ toast('扫描失败：' + err.message, 'err'); }
-    b.disabled = false; b.textContent = '扫描';
+    finally { b.disabled = false; b.textContent = '扫描'; }
   });
   bindDrop($('#dropFirst')); bindDrop($('#dropLast'));
   $('#refGrid').addEventListener('click', async e => {

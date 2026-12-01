@@ -52,7 +52,7 @@ def _ws_bridge_url(http_url: str) -> str:
 
 
 @contextmanager
-def stateful_model(directory, *, runtime=None, url: str | None = None):
+def stateful_model(directory, *, runtime=None, url: str | None = None, turn_reply=None):
     """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""
     del directory
     state = SimpleNamespace(
@@ -60,6 +60,7 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
         release=threading.Event(),
         connected=threading.Event(),
         requests=[],
+        turn_notes=[],
         tools=[],
         models=[],
         commands=[],
@@ -184,6 +185,7 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
             async def handle_turn(sock, req_id: str, payload: dict) -> None:
                 session_id = str(payload.get("session_id") or "")
                 message = str(payload.get("message") or "")
+                state.turn_notes.append(payload.get("context_note", ""))
                 model = str(payload.get("model") or (state.default_model or {}).get("model") or "test")
                 command = payload.get("command")
                 if command:
@@ -245,7 +247,14 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
                         return
 
                     await emit({"type": "usage", "hit": 8, "miss": 6})
-                    if "USE_CREATIVE_TOOL " in message:
+                    if turn_reply is not None:
+                        answer = await turn_reply(payload, emit)
+                    elif message == "EMPTY_AFTER_REWRITE_MATERIALS":
+                        await rpc_to_studio(sock, "/tool", {
+                            "session_id": session_id, "name": "studio_rewrite_prompt", "args": {"instruction": "暖光"},
+                        })
+                        answer = ""
+                    elif "USE_CREATIVE_TOOL " in message:
                         encoded = message.split("USE_CREATIVE_TOOL ", 1)[1]
                         (tool_name, arguments), _ = json.JSONDecoder().raw_decode(encoded)
                         rpc_res = await rpc_to_studio(sock, "/tool", {

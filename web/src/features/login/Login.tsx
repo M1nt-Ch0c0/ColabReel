@@ -13,7 +13,9 @@ export function Login() {
     setBusy(true); setErr('')
     try {
       await api.login(pw)
-      history.replaceState(null, '', location.pathname + location.search)
+      const view = new URLSearchParams(location.hash.slice('#login?'.length))
+      const target = view.has('monitor') ? '#' + new URLSearchParams({ monitor: view.get('monitor')! }) : ''
+      history.replaceState(null, '', location.pathname + location.search + target)
       location.reload()
     } catch (error) {
       setErr(error instanceof Error ? error.message : '连不上服务')

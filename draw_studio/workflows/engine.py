@@ -11,8 +11,8 @@ import shutil
 import tempfile
 import threading
 import time
-import traceback
 import uuid
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
@@ -25,6 +25,7 @@ from ..generation.masked_edit import source_image
 from ..generation.video_reference import VIDEO_TASKS, probe_reference_video
 from . import video, web_assets
 from .definitions import BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, render_template, upgrade_stored_workflow
+from .graph import WorkflowGraph, input_values
 from .harness_errors import HarnessError
 from .prompt_rules import PromptConversation
 from .harness_store import SHOT_LISTS, HarnessStore, stamp_shots
@@ -179,7 +180,11 @@ class WorkflowEngine:
         if not isinstance(data, dict):
             return None
         if isinstance(data.get("workflow"), dict):
-            upgrade_stored_workflow(data["workflow"])
+            workflow = upgrade_stored_workflow(data["workflow"])
+            states = data.setdefault("step_states", {})
+            for step in workflow.get("steps", ()):
+                if step["id"] not in states:
+                    states[step["id"]] = _pending_step()
             if sync_shots:
                 self._sync_shots_locked(data)
         return data
@@ -244,9 +249,9 @@ class WorkflowEngine:
                     run["status"] = "paused"
                     run["current_step_id"] = None
                     run["pause_reason"] = "服务重启，工作流已暂停，可点击「继续」恢复执行"
-                    for st in run.get("step_states", {}).values():
-                        if st.get("status") == "running":
-                            st["status"] = "pending"
+                    for sid, state in run.get("step_states", {}).items():
+                        if state.get("status") == "running":
+                            run["step_states"][sid] = _pending_step(state)
                     self._write_run_locked(run)
                 elif run.get("status") == "paused":
                     self._paused[run["id"]] = (self._run_file(run["id"]).stat().st_mtime_ns, self._run_summary(run))
@@ -256,12 +261,11 @@ class WorkflowEngine:
         steps = run.get("workflow", {}).get("steps") or []
         states = run.get("step_states") or {}
         done_n = sum(1 for s in steps if (states.get(s["id"]) or {}).get("status") in {"done", "skipped"})
-        final_rid = None
-        for s in reversed(steps):
-            out = (states.get(s["id"]) or {}).get("output") or {}
-            if out.get("final_round_id"):
-                final_rid = out["final_round_id"]
-                break
+        # Gallery round IDs increase at publication. A downstream cut can precede its
+        # source on the canvas and both can finish in the same clock second.
+        cuts = [(st.get("finished_at") or 0, int(rid), rid) for st in states.values()
+                if st.get("status") == "done" and Store.valid_id(rid := (st.get("output") or {}).get("final_round_id"))]
+        final_rid = max(cuts)[2] if cuts else None
         return {
             "id": run["id"],
             "workflow_id": run.get("workflow", {}).get("id", ""),
@@ -308,19 +312,17 @@ class WorkflowEngine:
             return run
 
     def create_run(self, body: dict[str, Any]) -> dict[str, Any]:
-        wf_obj: dict[str, Any] | None = None
-        if isinstance(body.get("workflow"), dict) and body["workflow"].get("steps"):
+        if isinstance(body.get("workflow"), dict) and "steps" in body["workflow"]:
             raw_wf = dict(body["workflow"])
             raw_wf.setdefault("name", "自定义工作流")
-            norm = normalize_workflow_def({**raw_wf, "id": ""})
-            norm["id"] = str(raw_wf.get("id") or norm["id"])
-            norm["builtin"] = any(w["id"] == norm["id"] for w in BUILTIN_WORKFLOWS)
-            wf_obj = norm
         else:
             wf_id = str(body.get("workflow_id") or "builtin:agent-long-video").strip()
-            wf_obj = self.get_workflow(wf_id)
-            if not wf_obj:
+            raw_wf = self.get_workflow(wf_id)
+            if not raw_wf:
                 raise ValueError(f"未找到工作流：{wf_id}")
+        wf_obj = normalize_workflow_def({**raw_wf, "id": ""})
+        wf_obj["id"] = str(raw_wf.get("id") or wf_obj["id"])
+        wf_obj["builtin"] = any(w["id"] == wf_obj["id"] for w in BUILTIN_WORKFLOWS)
 
         topic = str(body.get("topic") if body.get("topic") is not None else wf_obj.get("default_topic") or "").strip()
         if len(topic) > 2000:
@@ -379,8 +381,8 @@ class WorkflowEngine:
                     raise ValueError("主题描述不超过 2000 字")
                 run["topic"] = topic
             removed = set()
-            if isinstance(body.get("workflow"), dict) and body["workflow"].get("steps"):
-                old_types = {step["id"]: step["type"] for step in run["workflow"]["steps"]}
+            if isinstance(body.get("workflow"), dict) and "steps" in body["workflow"]:
+                old_steps = {s["id"]: s for s in run["workflow"]["steps"]}
                 raw_wf = dict(body["workflow"])
                 raw_wf.setdefault("name", run["workflow"].get("name") or "工作流")
                 if "variables" not in raw_wf and run["workflow"].get("variables"):
@@ -391,15 +393,32 @@ class WorkflowEngine:
                 run["workflow"] = norm
                 old_states = run.get("step_states") or {}
                 new_states = {}
+                changed = set()
                 for st in norm["steps"]:
-                    sid = st["id"]
-                    if sid in old_types and old_types[sid] != st["type"]:
-                        new_states[sid] = _pending_step(old_states.get(sid))
-                        removed.add(sid)
-                    else:
-                        new_states[sid] = old_states.get(sid) or _pending_step()
+                    sid, kind = st["id"], st["type"]
+                    old = old_steps.get(sid)
+                    state = old_states.get(sid) or _pending_step()
+                    if old is None or old["type"] != kind:
+                        state = _pending_step(state)
+                        changed.add(sid)
+                        if old is not None:
+                            removed.add(sid)
+                    elif st["enabled"] != old.get("enabled", True) or input_values(st) != input_values(old):
+                        changed.add(sid)
+                    new_states[sid] = state
                 removed.update(old_states.keys() - new_states.keys())
+                affected = WorkflowGraph(norm["steps"]).descendants(changed)
+                for sid in affected:
+                    # Keep the last take available for inspection until the user starts the rerun.
+                    state = new_states[sid]
+                    new_states[sid] = {**_pending_step(state), "output": state.get("output", {})}
                 run["step_states"] = new_states
+                if affected or removed:
+                    run.pop("execution_scope", None)
+                    if run["status"] != "draft" and all(st["status"] in {"done", "skipped"} for st in new_states.values()):
+                        run.update(status="done", error="", pause_reason="")
+                    elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
+                        run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤")
             self._write_run_locked(run)
             if removed and self.harness_store:
                 self.harness_store.clear_shots(run_id, removed)
@@ -602,48 +621,51 @@ class WorkflowEngine:
                 raise ValueError("运行记录不存在")
             if draft_only and run["status"] != "draft":
                 raise StateConflict("这份草稿已经启动，请查看运行记录")
-            steps = run["workflow"]["steps"]
-            start_idx = 0
-            if from_step_id:
-                idx = next((i for i, s in enumerate(steps) if s["id"] == from_step_id), -1)
-                if idx < 0:
-                    raise ValueError(f"未找到步骤：{from_step_id}")
-                start_idx = idx
-                # Reset target step (and downstream steps if running full pipeline from here)
-                end_reset = idx + 1 if single_step else len(steps)
-                for j in range(idx, end_reset):
-                    sid = steps[j]["id"]
-                    run["step_states"][sid] = _pending_step(run["step_states"].get(sid))
-            else:
-                # Resume from first non-done step, or restart from 0 if already finished/canceled
-                first_pending = next(
-                    (
-                        i for i, s in enumerate(steps)
-                        if run["step_states"].get(s["id"], {}).get("status") not in {"done", "skipped"}
-                    ),
-                    -1,
-                )
-                if first_pending < 0:
-                    for s in steps:
-                        run["step_states"][s["id"]] = _pending_step(run["step_states"].get(s["id"]))
-                    start_idx = 0
-                else:
-                    start_idx = first_pending
-
-            run["status"] = "running"
-            run["error"] = ""
-            run["pause_reason"] = ""
-            self._append_log_locked(
-                run,
-                f"开始执行（从第 {start_idx + 1} 步「{steps[start_idx]['name']}」起"
-                + ("，仅单步重试）" if single_step else "）"),
-            )
+            steps = {s["id"]: s for s in run["workflow"]["steps"]}
+            graph = WorkflowGraph(list(steps.values()))
+            graph.validate()
+            states = run["step_states"]
+            finished = {sid for sid, step in steps.items()
+                        if states[sid]["status"] == ("done" if step["enabled"] else "skipped")}
+            if from_step_id is not None and not isinstance(from_step_id, str):
+                raise ValueError("步骤 ID 需要字符串")
+            saved_scope = run.get("execution_scope") or {}
+            target = from_step_id or saved_scope.get("from_step_id")
+            single = single_step if from_step_id else single_step or saved_scope.get("single_step", False)
+            if single and not target:
+                # Older clients can request one ready step without specifying its ID.
+                pending = steps.keys() - finished or set(steps)
+                target = next((sid for sid in steps if sid in pending and
+                               all(states[src]["status"] == "done" for src in graph.parents[sid])), None)
+                if target is None:
+                    raise StateConflict("需要先完成上游步骤才能单步执行")
+                from_step_id = target
+            if target and target not in steps:
+                raise ValueError(f"未找到步骤：{target}")
+            scope = set(steps)
+            if target:
+                scope = {target} if single else graph.descendants({target})
+            reset = scope if from_step_id or finished == steps.keys() else scope - finished
+            for sid in steps:
+                if sid in reset and steps[sid]["enabled"]:
+                    missing = {src for src in graph.parents[sid] - scope if src not in finished or not steps[src]["enabled"]}
+                    if missing:
+                        raise StateConflict(f"步骤 {sid} 需要先完成上游步骤：{'、'.join(sorted(missing))}")
+            for sid in reset:
+                states[sid] = _pending_step(states[sid])
+            if target:
+                run["execution_scope"] = {"from_step_id": target, "single_step": single}
+            run.update(status="running", current_step_id=None, error="", pause_reason="")
+            action = "执行工作流"
+            if target:
+                action = f"单步执行 {target}" if single else f"执行 {target} 及下游步骤"
+            self._append_log_locked(run, action)
             self._write_run_locked(run)
             self._active_run_id = run_id
             self._cancel_event.clear()
             t = threading.Thread(
                 target=self._execute_run_loop,
-                args=(run_id, start_idx, single_step),
+                args=(run_id, graph, scope),
                 daemon=True,
             )
             self._active_thread = t
@@ -680,129 +702,117 @@ class WorkflowEngine:
 
     def _set_step_progress(self, run_id: str, step_id: str, text: str) -> None:
         with self._lock:
-            run = self._read_run_locked(run_id)
+            run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
                 return
             ss = run["step_states"].setdefault(step_id, {})
             ss["progress"] = text
             self._write_run_locked(run)
 
-    def _execute_run_loop(self, run_id: str, start_idx: int, single_step: bool) -> None:
+    def _record_step_result(self, run: dict, step: dict, task: Future) -> None:
+        state = run["step_states"][step["id"]]
+        state["finished_at"] = int(time.time())
         try:
-            with self._lock:
-                run = self._read_run_locked(run_id)
-                if not run:
-                    return
-                steps = copy.deepcopy(run["workflow"]["steps"])
+            output = task.result()
+        except Exception as exc:
+            if self._cancel_event.is_set() or "终止" in str(exc) or "取消" in str(exc):
+                self._cancel_event.set()
+            else:
+                state.update(status="error", error=str(exc)[:500], progress="执行失败")
+                self._append_log_locked(run, f"步骤「{step['name']}」失败：{exc}")
+                return
+        if self._cancel_event.is_set():
+            state.update(status="canceled", progress="已终止", error="")
+            return
+        state.update(status="done", output=output, progress="已完成", error="")
+        if self.harness_store and step["type"] in SHOT_LISTS:
+            stamp_shots(state, step["type"], replace=True)
+        self._append_log_locked(run, f"完成步骤：{step['name']}")
+        if step.get("pause_after") and not run["pause_reason"]:
+            run["pause_reason"] = f"已在「{step['name']}」后暂停，请检查或编辑结果后继续"
 
-            end_idx = min(len(steps), start_idx + 1) if single_step else len(steps)
-            for idx in range(start_idx, end_idx):
-                if self._cancel_event.is_set():
+    def _finish_execution(self, run: dict, scope: set[str], graph: WorkflowGraph) -> None:
+        states = run["step_states"]
+        pending = [sid for sid, state in states.items() if sid in scope and state["status"] == "pending"]
+        failures = [f"步骤「{step['name']}」失败：{states[step['id']]['error']}"
+                    for step in run["workflow"]["steps"] if states[step["id"]]["status"] == "error"]
+        if not pending and all(states[sid]["status"] in {"done", "skipped"} for sid in scope):
+            run.pop("execution_scope", None)
+        if self._cancel_event.is_set():
+            status, message = "canceled", "工作流已终止"
+        elif failures:
+            status, message = "error", "。".join(failures)
+        elif pending and not run["pause_reason"]:
+            # The graph is acyclic. Here a required producer was skipped.
+            skipped = {sid for sid, state in states.items() if state["status"] == "skipped"}
+            blocked = [f"{sid} ← {'、'.join(sorted(sources))}" for sid in pending if (sources := graph.parents[sid] & skipped)]
+            status, message = "error", f"以下步骤依赖已禁用的上游：{'；'.join(blocked)}"
+        elif all(s["status"] in {"done", "skipped"} for s in states.values()):
+            status, message = "done", "工作流全部步骤执行完成！"
+        else:
+            status, message = "paused", run["pause_reason"] or "所选步骤已完成，可继续执行剩余步骤"
+        run.update(status=status, error=message if status == "error" else "",
+                   pause_reason=message if status == "paused" else "", current_step_id=None)
+        self._append_log_locked(run, message)
+
+    def _execute_run_loop(self, run_id: str, graph: WorkflowGraph, scope: set[str]) -> None:
+        # Only the dispatcher admits steps and commits their results. Workers read a
+        # snapshot containing committed inputs and may independently publish progress.
+        in_flight: dict[Future, dict] = {}
+        try:
+            with ThreadPoolExecutor(max_workers=len(scope), thread_name_prefix="workflow") as pool:
+                while True:
                     with self._lock:
-                        run = self._read_run_locked(run_id)
-                        if run:
-                            run["status"] = "canceled"
-                            run["current_step_id"] = None
-                            self._append_log_locked(run, "工作流已终止")
-                            self._write_run_locked(run)
-                    return
-
-                step = steps[idx]
-                sid = step["id"]
-                if not step.get("enabled", True):
-                    with self._lock:
-                        run = self._read_run_locked(run_id)
-                        if run:
-                            ss = run["step_states"].setdefault(sid, {})
-                            ss["status"] = "skipped"
-                            ss["progress"] = "已禁用跳过"
-                            self._write_run_locked(run)
-                    continue
-
-                with self._lock:
-                    run = self._read_run_locked(run_id)
-                    if not run:
-                        return
-                    run["current_step_id"] = sid
-                    ss = run["step_states"].setdefault(sid, {})
-                    ss["status"] = "running"
-                    ss["started_at"] = int(time.time())
-                    ss["finished_at"] = None
-                    ss["error"] = ""
-                    ss["progress"] = "准备中…"
-                    self._append_log_locked(run, f"执行步骤：{step['name']} ({step['type']})")
-                    self._write_run_locked(run)
-                    run_snap = copy.deepcopy(run)
-
-                try:
-                    output = self._run_step(run_snap, step)
-                except Exception as exc:
-                    canceled = self._cancel_event.is_set() or "终止" in str(exc) or "取消" in str(exc)
-                    with self._lock:
-                        run = self._read_run_locked(run_id)
-                        if run:
-                            ss = run["step_states"].setdefault(sid, {})
-                            ss["status"] = "canceled" if canceled else "error"
-                            ss["finished_at"] = int(time.time())
-                            ss["error"] = str(exc)[:500]
-                            run["status"] = "canceled" if canceled else "error"
-                            run["current_step_id"] = None
-                            run["error"] = "" if canceled else f"步骤「{step['name']}」失败：{exc}"
-                            self._append_log_locked(
-                                run,
-                                ("步骤已取消：" if canceled else f"步骤「{step['name']}」失败：") + str(exc),
-                            )
-                            if not canceled:
-                                self._append_log_locked(run, traceback.format_exc().splitlines()[-1])
-                            self._write_run_locked(run)
-                    return
-
-                with self._lock:
-                    run = self._read_run_locked(run_id)
-                    if not run:
-                        return
-                    ss = run["step_states"].setdefault(sid, {})
-                    ss["status"] = "done"
-                    ss["finished_at"] = int(time.time())
-                    ss["progress"] = "已完成"
-                    ss["output"] = output
-                    track_shots = self.harness_store is not None and step["type"] in SHOT_LISTS
-                    if track_shots:
-                        stamp_shots(ss, step["type"], replace=True)
-                    ss["error"] = ""
-                    self._append_log_locked(run, f"完成步骤：{step['name']}")
-                    has_more = (idx + 1 < end_idx) and any(steps[k].get("enabled", True) for k in range(idx + 1, end_idx))
-                    if step.get("pause_after") and has_more:
-                        run["status"] = "paused"
-                        run["current_step_id"] = None
-                        run["pause_reason"] = f"已在「{step['name']}」后暂停，请检查或编辑结果后点击「继续下一步」"
-                        self._append_log_locked(run, run["pause_reason"])
-                    self._write_run_locked(run)
-                    if track_shots:
+                        run = self._read_run_locked(run_id, sync_shots=False)
+                        if not run:
+                            return
+                        states = run["step_states"]
+                        for task in [f for f in in_flight if f.done()]:
+                            self._record_step_result(run, in_flight.pop(task), task)
+                        ready = []
+                        done = {sid for sid, state in states.items() if state["status"] == "done"}
+                        for step in run["workflow"]["steps"]:
+                            sid = step["id"]
+                            if sid not in scope or states[sid]["status"] != "pending":
+                                continue
+                            if not step.get("enabled", True):
+                                states[sid].update(status="skipped", progress="已禁用跳过")
+                                continue
+                            waiting = graph.parents[sid] - done
+                            if waiting:
+                                states[sid]["progress"] = "等待上游：" + "、".join(sorted(waiting))
+                            elif not run["pause_reason"] and not self._cancel_event.is_set():
+                                ready.append(step)
+                                states[sid].update(status="running", started_at=int(time.time()), progress="准备中…")
+                                self._append_log_locked(run, f"执行步骤：{step['name']} ({step['type']})")
+                        run["current_step_id"] = next((sid for sid, s in states.items() if s["status"] == "running"), None)
+                        if not ready and not in_flight:
+                            self._finish_execution(run, scope, graph)
+                        self._write_run_locked(run)
+                        # Stamp IDs/versions before consumers receive their snapshot.
                         self._sync_shots_locked(run)
-                    if step.get("pause_after") and has_more:
-                        return
-
+                        if not ready and not in_flight:
+                            self._active_run_id = self._active_thread = None
+                            return
+                        for step in ready:
+                            in_flight[pool.submit(self._run_step, copy.deepcopy(run), step)] = step
+                    wait(in_flight, return_when=FIRST_COMPLETED)
+        except Exception as exc:
+            # Persist dispatcher failures too, even if reconciling a shot record failed.
             with self._lock:
-                run = self._read_run_locked(run_id)
+                run = self._read_run_locked(run_id, sync_shots=False)
                 if run:
-                    all_done = all(
-                        (run["step_states"].get(s["id"]) or {}).get("status") in {"done", "skipped"}
-                        for s in steps
-                    )
-                    run["status"] = "done" if all_done else "paused"
-                    run["current_step_id"] = None
-                    if all_done:
-                        self._append_log_locked(run, "工作流全部步骤执行完成！")
-                    else:
-                        run["pause_reason"] = "单步重试已完成，可点击「继续」执行后续步骤"
-                        self._append_log_locked(run, run["pause_reason"])
+                    message = f"工作流调度失败：{exc}"
+                    run.update(status="error", error=message, current_step_id=None)
+                    for state in run["step_states"].values():
+                        if state["status"] == "running":
+                            state.update(status="error", error=message, finished_at=int(time.time()))
+                    self._append_log_locked(run, message)
                     self._write_run_locked(run)
         finally:
             with self._lock:
-                if self._active_run_id == run_id:
-                    self._active_run_id = None
-                    self._active_thread = None
+                if self._active_thread is threading.current_thread():
+                    self._active_run_id = self._active_thread = None
 
     # ── step resolvers & helpers ──────────────────────────────────────
 
@@ -926,7 +936,7 @@ class WorkflowEngine:
         ctx = self._template_ctx(run, {"scene_count": scene_count})
         instruction = render_template(cfg.get("instruction") or "请围绕 {{topic}} 编写分镜。", ctx)
         conversation = PromptConversation(run["id"], "workflow", step.get("name") or "分镜脚本",
-                                          run["id"], step["id"], self._cancel_event)
+                                          run["id"], step["id"], self._cancel_event, parallel_step=True)
         self._set_step_progress(run["id"], step["id"], "正在调用 AI 导演撰写分镜脚本…")
 
         if out_fmt == "text":
@@ -1185,11 +1195,13 @@ class WorkflowEngine:
             if cfg.get("comfy"):
                 raw_body["comfy"] = cfg["comfy"]
             payload = normalize_job(raw_body)
-            payload["workflow_run_id"] = run["id"]
-            payload["workflow_step_id"] = step["id"]
+            payload.update(workflow_run_id=run["id"], workflow_step_id=step["id"],
+                           held_only=True, runtime_endpoint=cfg.get("runtime_endpoint", ""))
             created = self.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs)
             job_id = created[0]["id"]
             done = self.studio.wait_for_job(job_id, cancel_check=self._cancel_event.is_set)
+            if done.get("status") == "canceled":
+                raise RuntimeError("生成任务已取消")
             if done.get("status") != "done" or not done.get("round_id"):
                 raise RuntimeError(f"第 {pos} 镜关键帧生成失败：{done.get('error') or done.get('status')}")
             rid = str(done["round_id"])
@@ -1226,8 +1238,6 @@ class WorkflowEngine:
         if cfg.get("workflow") != "ref2va" or not source:
             return {}
         for upstream in run["workflow"]["steps"]:
-            if upstream["id"] == step["id"]:
-                break
             if upstream["id"] != source:
                 continue
             state = run["step_states"].get(source) or {}
@@ -1271,7 +1281,7 @@ class WorkflowEngine:
         scenes = self._get_scenes(run, scenes_from) or kf_items or list(upstream.values())
         total = max(len(scenes), len(kf_items), 1)
         items: list[dict[str, Any]] = []
-        conversation = PromptConversation(run["id"], "workflow", "", run["id"], step["id"], self._cancel_event)
+        conversation = PromptConversation(run["id"], "workflow", "", run["id"], step["id"], self._cancel_event, parallel_step=True)
 
         for idx in range(total):
             if self._cancel_event.is_set():
@@ -1399,11 +1409,13 @@ class WorkflowEngine:
                 "idea": f"[工作流 {run['id']}] {title}",
             }
             payload = normalize_job(raw_body)
-            payload["workflow_run_id"] = run["id"]
-            payload["workflow_step_id"] = step["id"]
+            payload.update(workflow_run_id=run["id"], workflow_step_id=step["id"],
+                           held_only=True, runtime_endpoint=cfg.get("runtime_endpoint", ""))
             created = self.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs, last_ref=tail)
             job_id = created[0]["id"]
             done = self.studio.wait_for_job(job_id, cancel_check=self._cancel_event.is_set)
+            if done.get("status") == "canceled":
+                raise RuntimeError("生成任务已取消")
             if done.get("status") != "done" or not done.get("round_id"):
                 raise RuntimeError(f"第 {idx + 1} 镜视频生成失败：{done.get('error') or done.get('status')}")
             rid = str(done["round_id"])
@@ -1455,6 +1467,8 @@ class WorkflowEngine:
                 transition=cfg.get("transition", "fade"),
                 fade_s=float(cfg.get("fade_s") or 0.35),
             )
+            if self._cancel_event.is_set():
+                raise RuntimeError("已取消")
             meta = {
                 "prompt": f"[长视频工作流成片] {run.get('topic') or run['workflow'].get('name')}",
                 "model": "Workflow Studio · FFmpeg",

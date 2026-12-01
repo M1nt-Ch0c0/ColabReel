@@ -11,13 +11,11 @@ from typing import Any
 
 from ..generation.parameters import as_bool, boolean_input
 from ..generation.video_reference import VIDEO_TASKS
+from .graph import INPUT_FIELDS, REF_LISTS, SOURCE_TYPES, STEP_ID_RE, TEMPLATE_FIELDS, VAR_RE, WorkflowGraph
 from .video import TRANSITIONS, normalize_transition
 
 STEPS_MAX = 16
-
-
-STEP_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,48}")
-VAR_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
+GRAPH_VERSION = 1
 
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,47}")
 
@@ -91,12 +89,16 @@ STEP_CATALOG: list[dict[str, Any]] = [
         "category": "生图",
         "hint": "将白模参考图 + 角色人设图一起送入生图模型，按分镜批量生成高一致性关键帧",
         "default_config": {
-            "scenes_from": "script",
-            "ref_sources": ["web_refs", "character_assets"],
+            "scenes_from": "",
+            "ref_sources": [],
             "prompt_template": "{{scene.keyframe_prompt}}",
             "prompt_prefix": "",
             "engine": "diffusers",
             "model": "qwen-2.1-bf16",
+            "comfy": {},
+            "runtime_endpoint": "",
+            "negative": "",
+            "seed": -1,
             "gpu": "A100",
             "gpu_pool": ["A100", "H100"],
             "poll_rounds": 2,
@@ -116,8 +118,8 @@ STEP_CATALOG: list[dict[str, Any]] = [
         "category": "提示词",
         "hint": "看图 + 官方 MiniMax-H3 Skill 自动把每个关键帧改写为三段式/六段式音画同步视频提示词",
         "default_config": {
-            "scenes_from": "script",
-            "keyframe_from": "keyframes",
+            "scenes_from": "",
+            "keyframe_from": "",
             "extra_ref_sources": [],
             "workflow": "fl2va",
             "video_from": "",
@@ -135,15 +137,18 @@ STEP_CATALOG: list[dict[str, Any]] = [
         "category": "视频",
         "hint": "将每镜关键帧（及可选参考图）+ H3 提示词送入 MiniMax-H3 队列逐段生成音画视频",
         "default_config": {
-            "scenes_from": "script",
-            "keyframe_from": "keyframes",
-            "prompts_from": "h3_prompts",
+            "scenes_from": "",
+            "keyframe_from": "",
+            "prompts_from": "",
             "extra_ref_sources": [],
             "workflow": "fl2va",
             "video_from": "",
             "video_round_id": "",
             "video_task": "edit",
             "last_frame_round_id": "",
+            "runtime_endpoint": "",
+            "negative": "",
+            "seed": -1,
             "gpu": "H100",
             "gpu_pool": ["H100", "G4", "A100"],
             "poll_rounds": 2,
@@ -165,7 +170,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
         "category": "成片",
         "hint": "统一分辨率、帧率与立体声音轨，用硬切或交叉淡入淡出把全部视频片段合成为长视频并存入画廊",
         "default_config": {
-            "clips_from": "clips",
+            "clips_from": "",
             "clip_round_ids": [],
             "transition": "fade",
             "fade_s": 0.35,
@@ -175,6 +180,12 @@ STEP_CATALOG: list[dict[str, Any]] = [
         },
     },
 ]
+for _node in STEP_CATALOG:
+    _node["input_ports"] = {
+        field: {"source_types": list(SOURCE_TYPES[field]), "multiple": field in REF_LISTS}
+        for field in INPUT_FIELDS.get(_node["type"], ())
+    }
+    _node["template_fields"] = list(TEMPLATE_FIELDS.get(_node["type"], ()))
 _STEP_BY_TYPE = {s["type"]: s for s in STEP_CATALOG}
 
 
@@ -535,20 +546,49 @@ def _align_options(stype: str, cfg: dict, defaults: dict) -> None:
             cfg["auto_offload"] = cfg["offload_mode"] != "none"
 
 
+# Older catalogs prefilled canonical template IDs on every new node, including
+# standalone nodes in workflows where those IDs never existed.
+_LEGACY_SOURCES = {
+    "image_gen": {"scenes_from": "script", "ref_sources": ["web_refs", "character_assets"]},
+    "h3_prompt": {"scenes_from": "script", "keyframe_from": "keyframes"},
+    "video_gen": {"scenes_from": "script", "keyframe_from": "keyframes", "prompts_from": "h3_prompts"},
+    "video_stitch": {"clips_from": "clips"},
+}
+
+
 def upgrade_stored_workflow(workflow: dict) -> dict:
     """Repair old form values in memory, preserving run IDs, outputs and timestamps."""
     steps = workflow.get("steps")
     if not isinstance(steps, list):
         return workflow
+    legacy = "graph_version" not in workflow
+    types = {s["id"]: s.get("type") for s in steps if isinstance(s, dict) and isinstance(s.get("id"), str)}
     for step in steps:
         if not isinstance(step, dict) or not isinstance(step.get("type"), str):
             continue
         cat = _STEP_BY_TYPE.get(step["type"])
-        if cat and isinstance(step.get("config"), dict):
-            _align_options(step["type"], step["config"], cat["default_config"])
+        if cat and ("config" not in step or isinstance(step["config"], dict)):
+            cfg = step.setdefault("config", {})
+            step.setdefault("name", cat["label"])
+            step.setdefault("enabled", True)
+            step.setdefault("pause_after", False)
+            _align_options(step["type"], cfg, cat["default_config"])
+            for key in cat["default_config"].keys() - cfg.keys():
+                cfg[key] = copy.deepcopy(cat["default_config"][key])
+            if legacy:
+                # Older clients sometimes submitted another node type's extra ports.
+                for field in (SOURCE_TYPES.keys() & cfg.keys()) - set(INPUT_FIELDS.get(step["type"], ())):
+                    del cfg[field]
+                for field, default in _LEGACY_SOURCES.get(step["type"], {}).items():
+                    value = cfg[field]
+                    if isinstance(default, list) and isinstance(value, list):
+                        cfg[field] = [ref for ref in value if ref not in default or types.get(ref) in SOURCE_TYPES[field]]
+                    elif value == default and types.get(value) not in SOURCE_TYPES[field]:
+                        cfg[field] = ""
         for key in ("enabled", "pause_after"):
             if key in step:
                 step[key] = boolean_input(step[key])
+    workflow.setdefault("graph_version", GRAPH_VERSION)
     return workflow
 
 
@@ -561,7 +601,7 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
         raise ValueError(f"不支持的步骤类型：{stype}")
     sid = str(raw.get("id") or f"step_{idx + 1}").strip()
     if not STEP_ID_RE.fullmatch(sid):
-        sid = f"step_{idx + 1}"
+        raise ValueError(f"步骤 ID 无效：{sid}")
     name = str(raw.get("name") or cat["label"]).strip()[:80] or cat["label"]
     cfg = copy.deepcopy(cat["default_config"])
     if isinstance(raw.get("config"), dict):
@@ -571,9 +611,14 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
     for key, default in cat["default_config"].items():
         if isinstance(default, bool):
             cfg[key] = as_bool(cfg[key], key)
+    if stype in ("image_gen", "video_gen"):
+        if not isinstance(cfg["runtime_endpoint"], str):
+            raise ValueError("runtime_endpoint 需要已持有运行时的 endpoint 或空字符串")
+        cfg["runtime_endpoint"] = cfg["runtime_endpoint"].strip()
     if stype == "video_stitch":
         cfg["transition"] = normalize_transition(cfg["transition"])
-    if stype in ("video_gen", "h3_prompt") and (cfg.get("video_round_id") or cfg.get("video_from")):
+    if (stype in ("video_gen", "h3_prompt") and cfg["workflow"] == "ref2va"
+            and (cfg.get("video_round_id") or cfg.get("video_from"))):
         source, rid = cfg.get("video_from"), cfg.get("video_round_id")
         if source and (not isinstance(source, str) or not STEP_ID_RE.fullmatch(source) or rid):
             raise ValueError("参考视频请选择一个上游视频步骤，或一件作品库视频")
@@ -592,7 +637,7 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
     }
 
 
-def normalize_workflow_def(body: dict[str, Any]) -> dict[str, Any]:
+def normalize_workflow_def(body: dict[str, Any], *, validate_graph: bool = True) -> dict[str, Any]:
     name = str(body.get("name") or "").strip()
     if not name or len(name) > 80:
         raise ValueError("工作流名称不能为空且不超过 80 字")
@@ -605,17 +650,12 @@ def normalize_workflow_def(body: dict[str, Any]) -> dict[str, Any]:
     used_ids: set[str] = set()
     for idx, rs in enumerate(raw_steps):
         st = _normalize_step(rs, idx)
-        base_id = st["id"]
-        n = 2
-        while st["id"] in used_ids:
-            st["id"] = f"{base_id}_{n}"
-            n += 1
-        cfg = st["config"]
-        if st["type"] in ("h3_prompt", "video_gen") and cfg["workflow"] == "ref2va" and (source := cfg["video_from"]):
-            if not any(s["id"] == source and s["type"] in ("video_gen", "video_stitch") for s in steps):
-                raise ValueError(f"「{st['name']}」引用的上游视频步骤 {source} 不存在、类型不符或位于本步骤之后")
+        if st["id"] in used_ids:
+            raise ValueError(f"步骤 ID 重复：{st['id']}")
         used_ids.add(st["id"])
         steps.append(st)
+    if validate_graph:
+        WorkflowGraph(steps).validate()
     req_id = str(body.get("id") or "").strip()
     if req_id.startswith("builtin:"):
         req_id = ""
@@ -629,6 +669,7 @@ def normalize_workflow_def(body: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("使用工作流变量时，步骤 ID 不能为 vars")
     return {
         "id": wf_id,
+        "graph_version": GRAPH_VERSION,
         "builtin": False,
         "name": name,
         "description": str(body.get("description") or "").strip()[:400],

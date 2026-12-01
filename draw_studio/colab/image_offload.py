@@ -348,7 +348,7 @@ def _attempt(worker, shape, model, job, token, generate, attempt, excluded, limi
         state = cache["plan"]
         profile = state["profile"]
         hw = _resources(state, cache["pipe"])
-        bucket = (key, tuple((x["repo_id"], x["weight_name"], x["scale"]) for x in loras), shape, round(hw.gpu))
+        bucket = (key, tuple((x["repo_id"], x.get("revision"), x["weight_name"], x["scale"]) for x in loras), shape, round(hw.gpu))
         history = cache.setdefault("image_history", {})
         if bucket not in history and len(history) >= 32:
             del history[next(iter(history))]

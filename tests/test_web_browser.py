@@ -439,6 +439,72 @@ class BrowserTest(unittest.TestCase):
                     wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lightbox")))
             self.assertEqual(seen_dims, {(1024, 1536), (1024, 1024)})
 
+    def test_release_one_of_two_identical_cards_while_other_job_runs(self):
+        for route in ("/", "/legacy"):
+            with self.subTest(route=route), signed_in_browser() as (rt, driver, url):
+                entered, finish = threading.Event(), threading.Event()
+                sessions = [{"gpu": "A100", "name": "external", "shape": "HIGH_RAM", "endpoint": ep}
+                            for ep in ("card-a", "card-b")]
+                report = dict(rt.colab.status_report(), authed=True, any_running=True, sessions=sessions)
+                assigned = {s["endpoint"]: SimpleNamespace(endpoint=s["endpoint"], accelerator=s["gpu"],
+                                                            machine_shape=s["shape"]) for s in sessions}
+                attempts = []
+
+                def release(ep):
+                    attempts.append(ep)
+                    if len(attempts) == 1:
+                        raise RuntimeError("fixture unassign failure")
+                    sessions[:] = [s for s in sessions if s["endpoint"] != ep]
+                    return True, [s["gpu"] for s in sessions]
+
+                def execute(*args, **kwargs):
+                    entered.set()
+                    assert finish.wait(35)
+
+                with patch.object(rt.colab, "has_credentials", return_value=True), \
+                     patch.object(rt.colab, "status_report", return_value=report), \
+                     patch.object(rt.colab, "held_gpu_sessions", return_value=assigned), \
+                     patch.object(rt.colab, "release_endpoint", side_effect=release), \
+                     patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code", side_effect=execute), \
+                     patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+                    jobs = rt.studio.enqueue(normalize_job(dict(prompt="image", count=2, held_only=True, runtime_endpoint="card-b")))
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        driver.get(url + route)
+                        wait = WebDriverWait(driver, 8)
+                        if route == "/":
+                            # Both the creator and settings identify the same two targets by endpoint.
+                            wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".gpu-list .sess")) == 2)
+                            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
+                            root = ".drawer "
+                        else:
+                            root = "#gpuChips "
+                        idle = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-a"]')
+                        busy = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-b"]')
+                        self.assertFalse(wait.until(EC.presence_of_element_located(busy)).is_enabled())
+                        busy_row = driver.find_element(*busy).find_element(By.XPATH, "..")
+                        self.assertIn(jobs[0]["id"], busy_row.text)
+                        if route == "/":
+                            driver.set_window_size(390, 850)
+                            self.assertLessEqual(busy_row.rect["x"] + busy_row.rect["width"], 391)
+                        for attempt in range(2):
+                            wait.until(EC.element_to_be_clickable(idle)).click()
+                            dialog = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".modal")))
+                            self.assertIn("card-a", dialog.text)
+                            dialog.find_element(By.CSS_SELECTOR, "button.solid-danger").click()
+                            if attempt == 0:
+                                wait.until(lambda d: "fixture unassign failure" in d.find_element(By.TAG_NAME, "body").text)
+                                self.assertTrue(driver.find_elements(*idle))
+                        wait.until(lambda d: not d.find_elements(*idle))
+                        self.assertFalse(driver.find_element(*busy).is_enabled())
+                        self.assertEqual(attempts, ["card-a", "card-a"])
+                        self.assertEqual(rt.studio.find_job(jobs[0]["id"])["status"], "running")
+                        self.assertEqual(rt.studio.find_job(jobs[1]["id"])["status"], "queued")
+                    finally:
+                        finish.set()
+                        for job in jobs:
+                            rt.studio.wait_for_job(job["id"], timeout=10)
+
     def test_grab_failure_is_reported_once_per_attempt(self):
         with signed_in_browser() as (rt, driver, url):
             message = "A100 暂无空闲库存（HTTP 503），可换卡、换出口或稍后重试。"
@@ -599,7 +665,7 @@ class BrowserTest(unittest.TestCase):
                 engine = app.state.runtime.workflows
                 engine.save_workflow({"name": "浏览器素材审核", "steps": [
                     {"id": "first", "type": "asset_input", "pause_after": True},
-                    {"id": "second", "type": "asset_input"},
+                    {"id": "second", "type": "llm_script", "config": {"instruction": "{{first.count}}", "output_format": "text"}},
                 ]})
                 with chrome() as driver:
                     driver.get(url)
@@ -661,7 +727,7 @@ class BrowserTest(unittest.TestCase):
                     text_click("button", "工作流")
                     text_click("b", "浏览器素材审核")
                     click(".step-h")
-                    css('.step-cfg input[type=file]').send_keys(str(root/"good.png") + "\n" + str(root/"broken.png"))
+                    css('.step-card .node-fields input[type=file]').send_keys(str(root/"good.png") + "\n" + str(root/"broken.png"))
                     css('img[alt="good.png"]')
                     self.assertEqual(engine.list_runs(), [])
                     text_click("button", "运行")
@@ -710,15 +776,21 @@ class BrowserTest(unittest.TestCase):
             secret.write_text("password=fixture\ntoken=browser-test\n")
             app = create_app(root=root)
             with patch.dict(os.environ, {"QP_SECRET": str(secret)}), serving(app) as url, chrome() as driver:
+                report = app.state.runtime.colab.status_report()
+                report["sessions"] = [
+                    {"endpoint": ep, "name": "runtime", "gpu": "A100", "shape": "HIGH_RAM", "variant": "GPU"}
+                    for ep in ("held-front", "held-back")
+                ] + [{"endpoint": "cpu", "name": "cpu", "gpu": "CPU", "shape": "", "variant": "DEFAULT"}]
+                self.enterContext(patch.object(app.state.runtime.colab, "status_report", return_value=report))
                 engine = app.state.runtime.workflows
                 source = app.state.runtime.store.save(mp4(root / "blocking.mp4"), "video", {"prompt": "white model"})
                 engine.save_workflow({"name": "表单参数测试", "steps": [
                     {"id": "gate", "type": "asset_input", "pause_after": True},
-                    {"id": "image", "name": "测试生图", "type": "image_gen"},
-                    {"id": "video", "name": "测试视频", "type": "video_gen"},
+                    {"id": "image", "name": "测试生图", "type": "image_gen", "config": {"ref_sources": ["gate"]}},
+                    {"id": "video", "name": "测试视频", "type": "video_gen", "config": {"keyframe_from": "image"}},
                     {"id": "next", "name": "后续镜头", "type": "video_gen",
-                     "config": {"auto_offload": False, "h3_precision": "int8_encoder"}},
-                    {"id": "join", "name": "测试拼接", "type": "video_stitch"},
+                     "config": {"keyframe_from": "image", "auto_offload": False, "h3_precision": "int8_encoder"}},
+                    {"id": "join", "name": "测试拼接", "type": "video_stitch", "config": {"clips_from": "next"}},
                 ]})
                 driver.get(url + "/healthz")
                 driver.add_cookie({"name": "qp_auth", "value": "browser-test", "path": "/"})
@@ -751,31 +823,27 @@ class BrowserTest(unittest.TestCase):
                 click_text("button", "工作流")
                 click_text("b", "表单参数测试")
                 image = open_step("测试生图")
-                dropdown(image, "首选 GPU").select_by_value("L4")
-                backups = image.find_element(By.CSS_SELECTOR, "[role=group]")
-                self.assertFalse(backups.find_elements(By.CSS_SELECTOR, "[aria-pressed=true]"))
-                backups.find_element(By.CSS_SELECTOR, '[aria-label=H100]').click()
-                backups.find_element(By.CSS_SELECTOR, '[aria-label=A100]').click()
-                toggle(image, "每轮使用全部代理").click()
-                toggle(image, "每轮使用全部代理").click()
+                self.assertFalse(image.find_elements(By.XPATH, ".//*[contains(text(),'首选 GPU') or contains(text(),'轮询')]"))
+                choices = dropdown(image, "运行 GPU")
+                self.assertEqual([opt.get_property("value") for opt in choices.options], ["", "held-front", "held-back"])
+                choices.select_by_value("held-front")
                 clip = open_step("测试视频")
-                dropdown(clip, "视频模式").select_by_value("ref2va")
-                click_text("button", "从作品库选视频")
+                clip.find_element(By.XPATH, ".//*[@aria-label='视频工作流']/button[contains(.,'参考')]").click()
+                clip.find_element(By.XPATH, ".//button[normalize-space(.)='从作品库选视频']").click()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.trash-tile[title="white model"]'))).click()
                 wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, '[role="dialog"]')))
                 dropdown(clip, "参考视频用途").select_by_value("motion")
                 toggle(clip, "允许按需降低精度").click()
-                dropdown(clip, "首选 GPU").select_by_value("T4")
-                toggle(clip, "每轮使用全部代理").click()
+                dropdown(clip, "运行 GPU").select_by_value("held-back")
                 follow = open_step("后续镜头")
                 saved_plan = follow.find_element(By.CSS_SELECTOR, ".offload-field")
                 self.assertIn("关闭卸载", saved_plan.text)
                 self.assertIn("仅编码器 INT8", saved_plan.text)
-                dropdown(follow, "视频模式").select_by_value("ref2va")
-                dropdown(follow, "上游参考视频").select_by_value("video")
+                follow.find_element(By.XPATH, ".//*[@aria-label='视频工作流']/button[contains(.,'参考')]").click()
+                dropdown(follow, "参考视频来源").select_by_value("video")
                 dropdown(follow, "参考视频用途").select_by_value("continue")
                 join = open_step("测试拼接")
-                ids = join.find_element(By.XPATH, ".//label[span[normalize-space(.)='追加作品编号']]/input")
+                ids = join.find_element(By.XPATH, ".//label[span[normalize-space(.)='指定片段编号']]/input")
                 ids.send_keys("001,")
                 self.assertEqual(ids.get_property("value"), "001,")
                 ids.send_keys("002，003 004")
@@ -783,18 +851,16 @@ class BrowserTest(unittest.TestCase):
                 self.assertEqual(ids.get_property("value"), "")
                 ids.send_keys(SHORTCUT, "v", Keys.NULL)
                 wait.until(lambda _: ids.get_property("value") == "001,002，003 004")
-                transition = dropdown(join, "转场")
-                transition.select_by_visible_text("硬切")
-                self.assertEqual(transition.first_selected_option.get_property("value"), "cut")
+                transition = join.find_element(By.XPATH, ".//*[@aria-label='转场']/button[normalize-space(.)='硬切']")
+                transition.click()
+                self.assertEqual(transition.get_attribute("aria-pressed"), "true")
                 # Inspect the JSON body before server normalisation can conceal a form regression.
                 with patch.object(engine, "create_run", wraps=engine.create_run) as create:
-                    click_text("button", "运行")
+                    click_text("button", "保存草稿")
                     wait.until(lambda _: create.called)
                     configs = {step["id"]: step["config"] for step in create.call_args.args[0]["workflow"]["steps"]}
-                self.assertEqual((configs["image"]["gpu"], configs["image"]["gpu_pool"]), ("L4", ["L4", "H100", "A100"]))
-                self.assertIs(configs["image"]["poll_all_proxies"], False)
-                self.assertEqual((configs["video"]["gpu"], configs["video"]["gpu_pool"]), ("T4", ["T4"]))
-                self.assertIs(configs["video"]["poll_all_proxies"], True)
+                self.assertEqual(configs["image"]["runtime_endpoint"], "held-front")
+                self.assertEqual(configs["video"]["runtime_endpoint"], "held-back")
                 self.assertIs(configs["video"]["auto_offload"], True)
                 self.assertEqual((configs["video"]["offload_mode"], configs["video"]["h3_precision"]), ("auto", "auto_int8"))
                 self.assertEqual((configs["video"]["video_round_id"], configs["video"]["video_task"]), (source, "motion"))
@@ -803,15 +869,12 @@ class BrowserTest(unittest.TestCase):
                 self.assertEqual(configs["next"]["h3_precision"], "int8_encoder")
                 self.assertEqual(configs["join"]["transition"], "cut")
                 self.assertEqual(configs["join"]["clip_round_ids"], ["001", "002", "003", "004"])
-                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-head .tag"), "待审核"))
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-head .tag"), "草稿"))
                 # The persisted run uses the same controls and autosaves without re-stringifying them.
                 image = open_step("测试生图")
                 with patch.object(engine, "update_run_config", wraps=engine.update_run_config) as update:
-                    dropdown(image, "首选 GPU").select_by_value("G4")
-                    toggle(image, "每轮使用全部代理").click()
-                    wait.until(lambda _: update.called and update.call_args.args[1]["workflow"]["steps"][1]["config"]["poll_all_proxies"] is True)
-                    config = update.call_args.args[1]["workflow"]["steps"][1]["config"]
-                self.assertEqual((config["gpu"], config["gpu_pool"]), ("G4", ["G4"]))
+                    dropdown(image, "运行 GPU").select_by_value("")
+                    wait.until(lambda _: update.called and update.call_args.args[1]["workflow"]["steps"][1]["config"]["runtime_endpoint"] == "")
                 follow = open_step("后续镜头")
                 with patch.object(engine, "update_run_config", wraps=engine.update_run_config) as update:
                     follow.find_element(By.CSS_SELECTOR, ".offload-field button").click()
@@ -1102,7 +1165,7 @@ class BrowserTest(unittest.TestCase):
                 run = engine.create_run({"topic": "fixture", "workflow": {"name": "审核保存", "steps": [
                     {"id": "review", "name": "审核产出", "type": source, "pause_after": True},
                     {"id": "generate", "name": "使用审核结果", "type": downstream,
-                     "config": {"scenes_from": "review", "prompts_from": "review", "ref_sources": [], "workflow": "t2va"}},
+                     "config": {"prompts_from" if is_retry else "scenes_from": "review", "workflow": "t2va"}},
                 ]}})
                 rid = run["id"]
                 output = {group: [{"title": f"shot {n}", field: f"old {n}"} for n in (1, 2)]}
@@ -1643,6 +1706,8 @@ class BrowserTest(unittest.TestCase):
                 driver.switch_to.active_element.send_keys(Keys.ESCAPE)
                 wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions")))
                 driver.find_element(By.CSS_SELECTOR, 'button[aria-label="最近会话"]').click()
+                row = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-session-row")))
+                ActionChains(driver).move_to_element(row).perform()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-session-del"))).click()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-session-confirm .danger"))).click()
                 wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions-empty")))

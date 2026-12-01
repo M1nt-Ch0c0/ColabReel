@@ -20,6 +20,7 @@ import requests
 
 from draw_studio.logs import redact_secrets
 from draw_studio.workflows import agent_plugins as plugins, copilot, dsh_daemon, prompt_rules
+from draw_studio.workflows.chat_images import ChatImageRef, image_folder, save_images
 from draw_studio.workflows.agent_bridge import ToolBridge
 from draw_studio.workflows.agent_tools import TOOLS, EditorTools
 from draw_studio.workflows.harness_errors import HarnessError
@@ -61,6 +62,44 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertIn("?token=***", masked)
         self.assertIn("&access_token=***", masked)
         self.assertIn("&api_key=***", masked)
+
+    def test_workbench_turns_send_the_active_skill_to_the_host(self):
+        async def chat(ed, key):
+            events = [e async for e in copilot.turn_events(ed, "看一下当前页面", None, key)]
+            self.assertEqual(events[-1]["type"], "done", events[-1])
+
+        folder = Path(copilot.__file__).with_name("skills") / "colabreel-workbench"
+        common = (folder / "SKILL.md").read_text(encoding="utf-8")
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime) as (_, host):
+            snapshot = {"workflow": {"name": "Cut", "steps": []}, "topic": "Moon"}
+            for workspace, key in (("workflow", KEY), ("image", "cr_" + "b" * 32),
+                                   ("video", "cr_" + "c" * 32), ("workflow", KEY)):
+                ed = EditorTools(runtime, snapshot, workspace=workspace, scope=key)
+                asyncio.run(chat(ed, key))
+                name = "workflow.md" if workspace == "workflow" else "composer.md"
+                note = host.turn_notes[-1]
+                self.assertIn(f"工作区={workspace}", note)
+                self.assertIn(common, note)
+                self.assertIn((folder / name).read_text(encoding="utf-8"), note)
+                self.assertEqual(note.count('<skill_content name="colabreel-workbench">'), 1)
+                self.assertEqual(copilot.recent_exchanges(self.root, key)[-1]["user"], "看一下当前页面")
+            self.assertEqual(host.turn_notes[0], host.turn_notes[3])
+            conversation = prompt_rules.PromptConversation.composer("image")
+            copilot.run_prompt_turn(runtime, conversation, "直接写稿", "画一盏灯", [], "test", timeout=10)
+            self.assertNotIn("<skill_content", host.turn_notes[-1])
+            self.assertIn("直接回复成稿", host.turn_notes[-1])
+
+    def test_empty_model_reply_after_rewrite_materials_explains_the_missing_card(self):
+        async def request(ed):
+            return [e async for e in copilot.turn_events(ed, "EMPTY_AFTER_REWRITE_MATERIALS", None, ed.scope)]
+
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime):
+            ed = EditorTools(runtime, {"workflow": {"name": "", "steps": []}, "topic": ""},
+                             workspace="image", composer={"prompt": "灯塔"}, scope="cr_" + "d" * 32)
+            last = asyncio.run(request(ed))[-1]
+            self.assertEqual(last["type"], "done")
+            self.assertEqual(last["proposals"], [])
+            self.assertIn("候选稿还没生成", last["message"])
 
     def test_plugin_events_keep_all_names_and_ops_without_duplicate_builtins(self):
         from fastapi import FastAPI, WebSocket
@@ -296,6 +335,25 @@ class HarnessRuntimeTests(unittest.TestCase):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
         self.assertEqual(stat.S_IMODE(conv_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(plugins.profile_home(self.root).stat().st_mode), 0o700)
+
+    def test_chat_images_expire_with_the_last_retained_reference(self):
+        first = ChatImageRef(id="a" * 64, name="first.png", size=1)
+        other = ChatImageRef(id="b" * 64, name="other.png", size=1)
+        folder = image_folder(self.root, KEY)
+        save_images(self.root, KEY, [(first, b"a"), (other, b"b")])
+        self.assertEqual(stat.S_IMODE((folder / first.id).stat().st_mode), 0o600)
+
+        def remember(n, *images):
+            copilot._remember(self.root, KEY, {"id": str(n), "user": "hi", "answer": "ok", "state": "done",
+                                              "tools": [], "attachments": [image.model_dump() for image in images]})
+
+        remember(0, first, other)
+        remember(1, first)
+        for n in range(2, 25):
+            remember(n)
+        self.assertEqual({p.name for p in folder.iterdir()}, {first.id})
+        remember(25)
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_ephemeral_bridge_call_and_clean_daemon_shutdown(self):
         with local_runtime(self.root) as runtime:
@@ -862,11 +920,12 @@ class OperationTests(unittest.TestCase):
         running = self.ops.approve(pending)
         target, queued = (row["job_id"] for row in running["items"])
         with self.studio._lock:
-            self.studio._current = self.studio._queue.popleft()
-            self.studio._current["status"] = "running"
-        def interrupt():
-            self.assertTrue(self.studio._lock._is_owned())
-            self.assertEqual(self.studio._current["id"], target)
+            job = self.studio._queue.popleft()
+            job.update(status="running", runtime_endpoint="ep-a100")
+            self.studio._running[target] = job
+        def interrupt(endpoint):
+            self.assertEqual(endpoint, "ep-a100")
+            self.assertTrue(self.studio._running[target]["cancel_requested"])
         with patch.object(self.runtime.colab, "interrupt_active", side_effect=interrupt) as interrupted:
             self.assertFalse(self.studio.cancel_job("j00000000"))
             self.assertTrue(self.studio.cancel_job(queued))
@@ -889,7 +948,7 @@ class OperationTests(unittest.TestCase):
             self.studio._run_job(first_job)
         with self.studio._lock:
             self.studio._remember_job(first_job)
-            self.studio._current = second_job
+            self.studio._running[second_jid] = second_job
             self.studio._save_state_locked()
         self.assertFalse(self.studio.find_job(first_jid)["retryable"])
         with self.assertRaises(StateConflict):

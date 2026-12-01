@@ -182,6 +182,7 @@ def test_queue_persistence_and_recovery() -> None:
         (tmp / "reference.bin").write_bytes(png)
 
         class Sess:
+            endpoint = "ep-a100"
             accelerator = "A100"
             machine_shape = "HIGH_RAM"
 
@@ -247,6 +248,13 @@ def test_queue_persistence_and_recovery() -> None:
         tmp2 = Path(tempfile.mkdtemp(prefix="qp-test-jobs-recover-"))
         try:
             shutil.copytree(tmp / "out", tmp2 / "out")
+            # Exercise the previous single-current queue file format on restart.
+            legacy = dict(qjson, version=1)
+            del legacy["running"]
+            for row in [legacy["current"], *legacy["queue"]]:
+                row.pop("runtime_endpoint")
+                row.pop("runtime_gpu")
+            (tmp2 / "out" / "queue.json").write_text(json.dumps(legacy))
             # Add an orphan ref blob to verify pruning
             (tmp2 / "out" / "queue_refs" / "j99999999_first.bin").write_bytes(b"orphan")
 
@@ -392,7 +400,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
     from draw_studio.generation.parameters import normalize_job
     from draw_studio.generation.studio import Studio
     from draw_studio.logs import LogBuffer
-    from draw_studio.proxy import is_local_or_private_host
+    from draw_studio.proxy import BYPASS_ENV, PROXY_ENV, is_local_or_private_host
     from draw_studio.gallery import Store
 
     assert is_local_or_private_host("127.0.0.1")
@@ -421,6 +429,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
 
             def ensure_session(self, **kw):
                 class S:
+                    endpoint = "ep-a100"
                     accelerator = "A100"
                     machine_shape = "HIGH_RAM"
 
@@ -468,7 +477,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
-        old_env = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")}
+        old_env = {key: os.environ.get(key) for key in (*PROXY_ENV, *BYPASS_ENV)}
         try:
             log = LogBuffer()
             store = Store(tmp / "out", log)
@@ -652,6 +661,7 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
     from draw_studio.gallery import Store
 
     class Sess:
+        endpoint = "ep-late"
         accelerator = "H100"
         machine_shape = "HIGH_RAM"
 
@@ -666,9 +676,8 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
             assert self.cont.wait(2)
             return Sess()
 
-        def release_all(self, session_name=None):
-            self.released.append(session_name)
-            return [f"H100 ({session_name or 'all'})"]
+        def discard_acquired_session(self, session):
+            self.released.append(session.endpoint)
 
         def invalidate_status(self):
             pass
@@ -697,12 +706,12 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
         assert blocking.started.wait(2)
         assert st._idle_timer is None, "idle timer must be cancelled before the grab assigns a runtime"
         with st._lock:
-            st._cancel = True
+            st._grab_canceled = True
             st.phase = "idle"
         blocking.cont.set()
         assert _wait_until(lambda: not st._grabbing)
         assert st.phase != "ready"
-        assert blocking.released, "a runtime that arrives after release must be unassigned"
+        assert blocking.released == ["ep-late"], "a runtime that arrives after release must be unassigned"
         assert st._idle_timer is None
 
         failed = Studio(tmp, {}, FailColab(), Store(tmp / "out", LogBuffer()), LogBuffer(), 600)

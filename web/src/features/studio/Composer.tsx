@@ -1,21 +1,22 @@
 // 创作台左侧：参数全部在这里，生成按钮钉在底部。
 import { useMemo, useRef, useState } from 'react'
-import { ChevronDown, Dices, Film, ImagePlus, Link2, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
+import { Dices, Film, ImagePlus, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
 import { api, media } from '../../api/client'
-import type { ComfyPreset, LlmKind, Lora, StudioPreset } from '../../api/types'
-import { cx, mp, parseHfLink, ratio, rid } from '../../lib/util'
+import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
+import { cx, mp, ratio, rid } from '../../lib/util'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
+import { HeldSession } from '../../ui/HeldSession'
+import { ComfyFields } from '../../ui/ComfyFields'
+import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
 import { NamePrompt } from '../../ui/NamePrompt'
-import { VideoOffloadField } from '../../ui/VideoOffloadField'
+import { OffloadField } from '../../ui/OffloadField'
+import { LoraField } from '../../ui/LoraField'
 import type { Draft } from '../../store/store'
 import { WorkflowAgent } from '../workflow/WorkflowAgent'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
 import '../workflow/workbench.css'
 
-const IMAGE_SIZES: [string, number, number][] = [['1:1', 1024, 1024], ['2:3', 768, 1152], ['3:2', 1152, 768], ['3:4', 896, 1152], ['4:3', 1152, 896], ['9:16', 768, 1344], ['16:9', 1344, 768], ['2:3 高清', 1024, 1536], ['3:2 高清', 1536, 1024]]
-const VIDEO_SIZES: [string, number, number][] = [['16:9 横', 1280, 768], ['9:16 竖', 768, 1280], ['1:1', 768, 768], ['预览', 512, 768]]
-const FRAMES: [number, string][] = [[124, '5 秒'], [175, '7 秒'], [243, '10 秒'], [345, '14 秒']]
 const REF_TASKS: [Draft['videoTask'], string][] = [
   ['images', '参考图'], ['edit', '翻修原片'], ['continue', '续拍下一段'], ['motion', '白模 + 人设'],
 ]
@@ -56,9 +57,9 @@ export function Composer() {
   const [rewriting, setRewriting] = useState(false)
   const [savingPreset, setSavingPreset] = useState(false)
   const [histOpen, setHistOpen] = useState(false)
+  const [loraBlocked, setLoraBlocked] = useState(false)
   const hist = useStore(s => s.promptHist)
 
-  const held = (status?.colab.sessions || []).map(s => s.gpu.toUpperCase())
   const busy = !!status?.current
   const grabbing = status?.phase === 'starting' && !status.current
 
@@ -157,13 +158,7 @@ export function Composer() {
         <section className="block">
           <div className="block-h"><h2>{mask ? '采样' : '画幅与采样'}</h2>{!mask && <span className="mp-badge">{mp(draft.width, draft.height)} MP · {ratio(draft.width, draft.height)}</span>}</div>
           {!mask && <>
-          <div className="chips">
-            {(video ? VIDEO_SIZES : IMAGE_SIZES).map(([l, w, h]) => (
-              <button key={l} className={cx('chip', draft.width === w && draft.height === h && 'on')} onClick={() => patch({ width: w, height: h })}>
-                <i className="ar" style={{ width: Math.round(w / Math.max(w, h) * 13), height: Math.round(h / Math.max(w, h) * 13) }} />{l}
-              </button>
-            ))}
-          </div>
+          <SizePresets video={video} width={draft.width} height={draft.height} change={(width, height) => patch({ width, height })} />
           <div className="wh">
             <span>宽</span><Slider min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.width} onChange={v => patch({ width: v })} />
             <span>高</span><Slider min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.height} onChange={v => patch({ height: v })} />
@@ -183,12 +178,7 @@ export function Composer() {
             </span>
           </div>
           </>}
-          <Field label="采样步数" hint={video ? '视频推荐 30' : '常规 28–40，Turbo 可设 4–8'}>
-            <Slider min={lim?.steps_min ?? 2} max={lim?.steps_max ?? 60} value={draft.steps} onChange={v => patch({ steps: v })} />
-          </Field>
-          <Field label="CFG" hint="提示词遵循强度，Turbo 通常 1.0">
-            <Slider min={lim?.cfg_min ?? 1} max={lim?.cfg_max ?? 12} step={0.5} value={draft.cfg} onChange={v => patch({ cfg: v })} />
-          </Field>
+          <SamplingFields video={video} steps={draft.steps} cfg={draft.cfg} limits={lim} change={patch} />
           <Field label="种子">
             <div className="row">
               <input type="number" value={draft.seed} placeholder="-1 随机" onChange={e => patch({ seed: e.target.value })} />
@@ -197,15 +187,16 @@ export function Composer() {
               <button className="iconbtn" title="恢复为随机" onClick={() => patch({ seed: '-1' })}><RefreshCw size={15} /></button>
             </div>
           </Field>
-          {video && <VideoOffloadField mode={draft.offload} precision={draft.precision || 'bf16'}
-            onChange={precision => patch({ offload: 'auto', precision })} />}
+          {video ? <OffloadField kind="video" mode={draft.offload} precision={draft.precision || 'bf16'}
+            onChange={precision => patch({ offload: 'auto', precision })} /> : <OffloadField kind="image" engine={draft.engine} />}
         </section>
 
-        <LoraBlock />
+        <LoraField target={{ mode: video ? 'video' : 'image', model: draft.model, engine: draft.engine, comfy: comfyPayload(draft) }}
+          value={draft.loras} onChange={loras => patch({ loras })} onBlockedChange={setLoraBlocked} />
 
         <section className="block">
           <div className="block-h"><h2>算力</h2><button className="btn sm ghost" onClick={() => open('settings')}>抢卡</button></div>
-          <GpuPicker held={held} />
+          <GpuPicker />
         </section>
       </div>
 
@@ -215,7 +206,7 @@ export function Composer() {
           <span>{draft.count}</span>
           <button onClick={() => patch({ count: Math.min(lim?.count_max ?? 4, draft.count + 1) })} disabled={draft.count >= (lim?.count_max ?? 4)}><Plus size={14} /></button>
         </div>
-        <button className="btn primary go" onClick={gen} disabled={grabbing}><Sparkles size={16} />{busy ? '加入队列' : '开始生成'}</button>
+        <button className="btn primary go" onClick={gen} disabled={grabbing || loraBlocked}><Sparkles size={16} />{busy ? '加入队列' : '开始生成'}</button>
       </div>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
       <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
@@ -359,7 +350,7 @@ function ImageEngine() {
             </div>
           </Field>
           <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
-          <p className="help">{cfg.image_models.find(m => m.id === draft.model)?.hint || '可填写 Hugging Face 的 Diffusers 模型仓库，Auto Offload V2 会读取模型组件并规划显存'}</p>
+          <p className="help">{cfg.image_models.find(m => m.id === draft.model)?.hint || '支持 Hugging Face Diffusers 模型仓库'}</p>
           {(status?.recent_models || []).length > 0 && (
             <div className="chips">{status!.recent_models.map(m => (
               <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" onClick={() => removeModel(m)} aria-label="移除"><X size={11} /></button></span>
@@ -390,10 +381,6 @@ function ComfyBox() {
   const toast = useStore(s => s.toast)
   const [saving, setSaving] = useState(false)
   const apply = (p: ComfyPreset) => patch({ ...comfyDraftFields(p), steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, loras: p.loras || [] })
-  const onTemplate = (id: string) => {
-    const t = cfg.comfy.templates.find(x => x.id === id); if (!t) return
-    patch({ comfyTemplate: id, comfySampler: t.defaults.sampler, comfyScheduler: t.defaults.scheduler, comfyClipType: undefined, comfyDenoise: undefined })
-  }
   const save = async (name: string) => {
     try {
       const r = await api.comfy.savePreset({ name, ...comfyPayload(draft), steps: draft.steps, cfg: draft.cfg, width: draft.width, height: draft.height, loras: draft.loras })
@@ -406,19 +393,6 @@ function ComfyBox() {
     const r = await api.comfy.deletePreset(id)
     if (status) useStore.setState({ status: { ...status, comfy_presets: r.presets } })
   }
-  const link = (key: 'comfyDiff' | 'comfyTe' | 'comfyVae', label: string, ph: string) => {
-    const v = draft[key]
-    const spec = parseHfLink(v)
-    return (
-      <Field label={label}>
-        <div className="row">
-          <input type="text" value={v} placeholder={ph} onChange={e => patch({ [key]: e.target.value })} />
-          {v && <button className="iconbtn" onClick={() => patch({ [key]: '' })} aria-label="清空"><X size={14} /></button>}
-        </div>
-        {spec && <span className="link-meta">{spec.repo} · {spec.file.split('/').pop()} · {spec.fmt}</span>}
-      </Field>
-    )
-  }
   return (
     <>
       <div className="row between"><span className="dim">常用组合方案</span><button className="btn sm" onClick={() => setSaving(true)}>保存当前组合</button></div>
@@ -428,18 +402,7 @@ function ComfyBox() {
       <details className="fold" open><summary>内置推荐组合</summary>
         <div className="chips">{cfg.comfy.builtin_presets.map(p => <button key={p.id} className="chip" onClick={() => apply(p)}>{p.name}</button>)}</div>
       </details>
-      <Field label="架构模板"><select value={draft.comfyTemplate} onChange={e => onTemplate(e.target.value)}>{cfg.comfy.templates.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
-      {link('comfyDiff', '扩散模型（Diffusion / UNET）', '粘贴 HF 文件链接，支持 safetensors / NVFP4 / FP8 / GGUF')}
-      {link('comfyTe', '文本编码器（Text Encoder / CLIP）', '粘贴 HF 文件链接')}
-      {link('comfyVae', 'VAE', '粘贴 HF 文件链接')}
-      <div className="g2">
-        <Field label="采样器"><select value={draft.comfySampler} onChange={e => patch({ comfySampler: e.target.value })}>{cfg.comfy.samplers.map(s => <option key={s}>{s}</option>)}</select></Field>
-        <Field label="调度器"><select value={draft.comfyScheduler} onChange={e => patch({ comfyScheduler: e.target.value })}>{cfg.comfy.schedulers.map(s => <option key={s}>{s}</option>)}</select></Field>
-      </div>
-      <div className="chips">
-        <button className="chip" onClick={() => patch({ steps: 35, cfg: 5, comfySampler: 'euler', comfyScheduler: 'simple' })}>35 步精细 · CFG 5</button>
-        <button className="chip" onClick={() => patch({ steps: 8, cfg: 1, comfySampler: 'euler', comfyScheduler: 'simple' })}>8 步 Turbo · CFG 1</button>
-      </div>
+      <ComfyFields draft={draft} patch={patch} />
       {saving && <NamePrompt title="保存 ComfyUI 组合方案" placeholder="例如：Omni BF16 + Turbo 8步" onClose={() => setSaving(false)} onSubmit={save} />}
     </>
   )
@@ -449,15 +412,13 @@ function VideoMode() {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
-  const isCustomDuration = !FRAMES.some(([frames]) => frames === draft.frames)
   return (
     <section className="block video-mode" aria-labelledby="video-mode-title">
       <header className="block-h">
         <h2 id="video-mode-title">视频工作流</h2>
         <small>MiniMax-H3 · 24 fps</small>
       </header>
-      <Seg ariaLabel="视频工作流" value={draft.workflow} options={cfg?.video_workflows ?? []}
-        onChange={workflow => patch({ workflow })} />
+      <VideoModes options={cfg?.video_workflows ?? []} value={draft.workflow} change={workflow => patch({ workflow })} />
 
       {draft.workflow === 'ref2va' && <fieldset className="video-options">
         <legend>参考用途</legend>
@@ -470,24 +431,9 @@ function VideoMode() {
         </div>
       </fieldset>}
 
-      <fieldset className="video-options">
-        <legend>
-          <span className="block-h">
-            时长
-            {isCustomDuration && <small>当前 {draft.frames} 帧 · 约 {(draft.frames / 24).toFixed(1)} 秒</small>}
-          </span>
-        </legend>
-        <div className="video-duration-options">
-          {FRAMES.map(([frames, label]) => (
-            <button key={frames} type="button" aria-pressed={draft.frames === frames} onClick={() => patch({ frames })}>
-              <span>{label}</span><small>{frames} 帧</small>
-            </button>
-          ))}
-        </div>
-        <p className="help">{draft.workflow === 'ref2va' && draft.videoTask === 'continue'
-          ? '时长指新生成的下一段。原片和续拍片段会分别保存在作品库。'
-          : '帧数自动对齐到 17 × n + 5。'}</p>
-      </fieldset>
+      <FramePresets value={draft.frames} change={frames => patch({ frames })} hint={draft.workflow === 'ref2va' && draft.videoTask === 'continue'
+        ? '时长指新生成的下一段。原片和续拍片段会分别保存在作品库。'
+        : '帧数自动对齐到 17 × n + 5。'} />
     </section>
   )
 }
@@ -637,69 +583,20 @@ function RefBoard({ video }: { video: boolean }) {
   )
 }
 
-function LoraBlock() {
-  const draft = useStore(s => s.draft)
-  const patch = useStore(s => s.patchDraft)
-  const toast = useStore(s => s.toast)
-  const rows = draft.loras.length ? draft.loras : [{ repo_id: '', weight_name: '', scale: 1 }]
-  const set = (i: number, p: Partial<Lora>) => patch({ loras: rows.map((r, j) => j === i ? { ...r, ...p } : r) })
-  // 删到只剩一行时清空它，而不是让区块消失
-  const remove = (i: number) => patch({ loras: rows.length > 1 ? rows.filter((_, j) => j !== i) : [] })
-  const scan = async (i: number) => {
-    const repo = rows[i].repo_id.trim()
-    const m = repo.match(/huggingface\.co\/([^/]+\/[^/]+)/)
-    const id = m ? m[1] : repo
-    try {
-      const r = await api.listLoras(id)
-      if (r.files.length) set(i, { repo_id: id, weight_name: r.files[0] })
-      toast(`找到 ${r.files.length} 个权重`, 'ok')
-    } catch (e) { toast(e instanceof Error ? e.message : '扫描失败', 'err') }
-  }
-  const used = rows.filter(r => r.repo_id.trim()).length
-  return (
-    <details className="block fold-block">
-      <summary><Link2 size={14} />LoRA 挂载<span className="dim">{used ? `已挂 ${used} 个` : '未启用'}</span><ChevronDown size={14} className="chev" /></summary>
-      {rows.slice(0, 4).map((r, i) => (
-        <div className="lora" key={i}>
-          <div className="row">
-            <input type="text" value={r.repo_id} placeholder={`LoRA ${i + 1} · owner/repo 或文件链接`} onChange={e => set(i, { repo_id: e.target.value })} />
-            <button className="btn sm" onClick={() => scan(i)}>扫描</button>
-            <button className="iconbtn sm" onClick={() => remove(i)} title={rows.length > 1 ? '移除这个 LoRA' : '清空'} aria-label="移除 LoRA" disabled={rows.length === 1 && !r.repo_id && !r.weight_name}><Trash2 size={14} /></button>
-          </div>
-          <div className="row">
-            <input type="text" value={r.weight_name} placeholder="权重文件 .safetensors" onChange={e => set(i, { weight_name: e.target.value })} />
-            <Slider min={0} max={2.5} step={0.05} value={r.scale} onChange={v => set(i, { scale: v })} />
-          </div>
-        </div>
-      ))}
-      {rows.length < 4 && <button className="btn sm ghost" onClick={() => patch({ loras: [...rows, { repo_id: '', weight_name: '', scale: 1 }] })}><Plus size={13} />再加一个</button>}
-      <p className="help">填 Hugging Face 仓库 ID 或直接粘贴 .safetensors 链接。MiniMax-H3 会自动转换 ComfyUI 格式的 LoRA。</p>
-    </details>
-  )
-}
-
-function GpuPicker({ held }: { held: string[] }) {
+function GpuPicker() {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
   const status = useStore(s => s.status)
   const open = useStore(s => s.openSheet)
   if (!status?.colab.authed) return <p className="help">还没连接 Google Colab。<button className="mini-link" onClick={() => open('settings')}>去设置连接</button></p>
+  const held = status.colab.sessions.filter(s => cfg?.gpus.some(g => g.id === s.gpu))
   if (!held.length) return <p className="help">还没有持有的算力。<button className="mini-link" onClick={() => open('settings')}>去设置抢卡</button></p>
-  const current = held.includes(draft.gpu) ? draft.gpu : held[0]
+  const current = draft.runtimeEndpoint || (held.find(s => s.gpu === draft.gpu) || held[0]).endpoint
   return (
     <div className="gpu-list">
-      {held.map(id => {
-        const meta = cfg?.gpus.find(g => g.id === id)
-        const sess = status.colab.sessions.find(s => s.gpu.toUpperCase() === id)
-        return (
-          <button key={id} className={cx('gpu-item', current === id && 'on')} onClick={() => patch({ gpu: id })}>
-            <span className={cx('radio', current === id && 'on')} />
-            <span className="gpu-main"><b>{meta?.label || id}</b><small>{[sess?.shape, sess?.endpoint].filter(Boolean).join(' · ')}</small></span>
-            <span className="tag run">持有中</span>
-          </button>
-        )
-      })}
+      {held.map(s => <HeldSession key={s.endpoint} session={s} selected={s.endpoint === current}
+        onSelect={() => patch({ gpu: s.gpu, runtimeEndpoint: s.endpoint })} />)}
       <p className="help">{held.length > 1 ? '点选这次生成用哪张卡。要申请新卡，去设置里抢卡。' : '生成会直接复用这张卡。'}</p>
     </div>
   )

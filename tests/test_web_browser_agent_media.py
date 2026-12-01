@@ -1,0 +1,138 @@
+"""Clipboard turns through the production browser, ASGI API and reverse WebSocket."""
+import asyncio
+import base64
+import io
+import threading
+from pathlib import Path
+
+from PIL import Image
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+from test_web_browser import chrome, signed_in_browser
+from tests.harness_fixture import stateful_model
+from tests.http_fixture import png
+
+
+def paste(driver, files, text=""):
+    driver.execute_script("""
+        const data = new DataTransfer();
+        for (const [name, type, b64] of arguments[0]) {
+            const bytes = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0));
+            data.items.add(new File([bytes], name, {type}));
+        }
+        if (arguments[1]) data.setData('text/plain', arguments[1]);
+        const input = document.querySelector('.agent-compose textarea');
+        input.focus();
+        input.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+    """, [(name, mime, base64.b64encode(raw).decode()) for name, mime, raw in files], text)
+
+
+def test_clipboard_retry_stream_and_saved_chat():
+    calls = []
+    release = threading.Event()
+    answer = ("## 镜头\n\n- **近景**\n- [资料](https://example.org/guide)\n\n"
+              "[不可点击](javascript:void%280%29) ![外部图片](https://example.invalid/out.png)\n\n"
+              '<span id="raw-html">原始标记</span>\n\n~~~text\n' + "W" * 500 + "\n~~~")
+
+    async def reply(payload, emit):
+        calls.append(payload)
+        if len(calls) <= 2:
+            raise RuntimeError("retry fixture")
+        await emit({"type": "tool_call", "name": "studio_shot_timing", "call_id": "timing", "args": {}})
+        await emit({"type": "tool_result", "name": "studio_shot_timing", "call_id": "timing", "ok": True})
+        for chunk in (answer[:14], answer[14:]):
+            await emit({"type": "text_delta", "text": chunk})
+        await asyncio.to_thread(release.wait, 20)
+        return answer
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply):
+        wait = WebDriverWait(driver, 12)
+        driver.set_window_size(600, 850)
+        driver.get(url + "/?assistant=open")
+        def clickable(css):
+            return wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, css)))
+
+        clickable(".agent-compose textarea")
+        before = rt.studio.refs_report()
+        paste(driver, [("red.png", "image/png", png((7, 3), "red")),
+                       ("remove.png", "image/png", png((2, 4), "white")),
+                       ("blue.png", "image/png", png((3, 7), "blue"))], "请比较画面")
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".agent-compose .agent-image-open img")) == 3)
+        clickable('.agent-compose button[aria-label="预览 red.png"]').click()
+        assert driver.find_element(By.CSS_SELECTOR, "dialog[open] img").get_attribute("alt") == "red.png"
+        driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+        clickable('.agent-compose button[aria-label="移除 remove.png"]').click()
+        paste(driver, [("broken.png", "image/png", b"broken")])
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.agent-image [role="alert"]')))
+        assert not driver.find_element(By.CSS_SELECTOR, ".agent-send").is_enabled()
+        clickable('.agent-compose button[aria-label="移除 broken.png"]').click()
+        clickable(".agent-send").click()
+        retry = ".agent-exchange:last-child .agent-links button:first-child"
+        clickable(retry).click()
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".agent-exchange .agent-error")) == 2)
+        assert rt.studio.refs_report() == before
+        driver.refresh()
+        clickable(retry).click()
+        rendered = ".agent-exchange:last-child .agent-answer .agent-markdown"
+        try:
+            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, rendered + " pre code")))
+            assert driver.find_elements(By.CSS_SELECTOR, ".agent-exchange:last-child .agent-working")
+            assert driver.find_elements(By.CSS_SELECTOR, ".agent-exchange:last-child .agent-tools")
+            assert driver.find_element(By.CSS_SELECTOR, rendered + " li strong").text == "近景"
+            links = driver.find_elements(By.CSS_SELECTOR, rendered + " a")
+            assert [link.get_attribute("href") for link in links] == ["https://example.org/guide"]
+            assert "noopener" in links[0].get_attribute("rel")
+            assert not driver.find_elements(By.CSS_SELECTOR, rendered + " img, #raw-html")
+            assert driver.execute_script("""
+                const log = document.querySelector('.agent-log'), code = log.querySelector('pre');
+                return log.scrollWidth <= log.clientWidth + 1 && code.scrollWidth > code.clientWidth;
+            """)
+            live = driver.find_element(By.CSS_SELECTOR, rendered).get_attribute("innerHTML")
+        finally:
+            release.set()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        assert len(calls) == 3
+        for payload in calls:
+            assert payload["message"] == "请比较画面"
+            assert [im["label"] for im in payload["images"]] == ["red.png", "blue.png"]
+            for img, size, channel in zip(payload["images"], [(7, 3), (3, 7)], [0, 2], strict=True):
+                with Image.open(io.BytesIO(base64.b64decode(img["data_b64"]))) as decoded:
+                    assert decoded.size == size and decoded.getpixel((0, 0))[channel] >= 250
+        assert len({call["turn_id"] for call in calls}) == 3
+        assert calls[0]["images"] == calls[1]["images"] == calls[2]["images"]
+
+        clickable('button[aria-label="新对话"]').click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-exchange")))
+        clickable('button[aria-label="最近会话"]').click()
+        wait.until(EC.element_to_be_clickable((By.XPATH, '//*[contains(@class,"agent-session-main")][contains(.,"请比较画面")]'))).click()
+        for reload in (False, True):
+            if reload:
+                driver.refresh()
+            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, rendered + " pre code")))
+            assert driver.find_element(By.CSS_SELECTOR, rendered).get_attribute("innerHTML") == live
+            thumbs = ".agent-exchange:last-child .agent-user .agent-image-open img"
+            wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, thumbs)) == 2 and
+                       all(image.get_property("naturalWidth") for image in d.find_elements(By.CSS_SELECTOR, thumbs)))
+            assert driver.find_elements(By.CSS_SELECTOR, ".agent-exchange:last-child .agent-tools")
+        assert rt.studio.refs_report() == before
+
+
+def test_offline_mock_image_only_turn_reloads():
+    page = Path(__file__).resolve().parents[1] / "web/dist-mock/index.html"
+    with chrome() as driver:
+        driver.get(page.as_uri() + "?assistant=open")
+        wait = WebDriverWait(driver, 12)
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        paste(driver, [(f"still-{i}.png", "image/png", png((11, 5))) for i in range(5)])
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".agent-compose .agent-image-open img")) == 4)
+        for i in (1, 2, 3):
+            driver.find_element(By.CSS_SELECTOR, f'.agent-compose [aria-label="移除 still-{i}.png"]').click()
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-send"))).click()
+        for reload in (False, True):
+            if reload:
+                driver.refresh()
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer strong"), "1 张图片"))
+            wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".agent-user img").get_property("naturalWidth") == 11)

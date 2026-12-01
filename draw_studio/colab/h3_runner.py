@@ -284,14 +284,14 @@ class Attempt:
             fingerprint = (v, shape.workflow, shape.width, shape.height, features["frames"],
                            round(gpu / 4), round(ram / 16),
                            round(features["enc"] / 256), round(features["den"] / 512),
-                           [(x.get("repo_id"), x.get("weight_name"), x.get("scale")) for x in loras])
+                           [(x.get("repo_id"), x.get("revision"), x.get("weight_name"), x.get("scale")) for x in loras])
             self.step_bucket = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:20]
             self.bucket = self.step_bucket + "-" + str(shape.steps)
             local = cache.setdefault("h3_observations", [])
             records = [*self.job.get("_h3_history", []), *local]
             history, past_failures = h3_telemetry.calibration_for(records, self.bucket, old)
             step_samples = h3_telemetry.step_calibration(records, self.step_bucket, old, checkpoint)
-            lora_key = tuple((x.get("repo_id"), x.get("weight_name")) for x in loras)
+            lora_key = tuple((x.get("repo_id"), x.get("revision"), x.get("weight_name")) for x in loras)
             sizes = cache.setdefault("h3_sizes", {}).setdefault((shape.workflow, v.get("checkpoint_revision"), backend, lora_key), {})
             headers = {}
             if checkpoint == "ready" and disk_file is not None and not loras:

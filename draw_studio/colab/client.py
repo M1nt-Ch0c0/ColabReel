@@ -31,6 +31,7 @@ from colab_cli.client import (
     Accelerator,
     Client,
     ColabRequestError,
+    ListedAssignment,
     Prod,
     Shape,
     TooManyAssignmentsError,
@@ -44,6 +45,7 @@ from colab_cli.state import SessionState, StateStore
 
 from ..logs import redact_secrets
 from ..proxy import install_websocket_socks_support
+from .resources import ResourceMonitor, ResourceReport
 
 TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 STATUS_TTL_SECONDS = 15.0
@@ -211,6 +213,7 @@ class ColabBackend:
         self.sessions_path = root / "colab_sessions.json"
         self.hf_token_path = root / "hf_token.txt"
         self._store = StateStore(str(self.sessions_path))
+        self._sessions_lock = threading.RLock()
         self._auth_lock = threading.Lock()
         self._pending_flow: Optional[InstalledAppFlow] = None
         self._pending_flow_at: float = 0.0
@@ -219,8 +222,10 @@ class ColabBackend:
         self._status_cache: Optional[dict] = None
         self._status_at: float = 0.0
         self._refresh_in_flight: bool = False
-        self._active_runtime: Optional[ColabRuntime] = None
-        self._active_session: Optional[SessionState] = None
+        self._status_generation = 0
+        self._runtime_lock = threading.Lock()
+        self._runtimes: dict[str, tuple[SessionState, ColabRuntime]] = {}
+        self._resource_monitor = ResourceMonitor()
         self._gpu_health_lock = threading.Lock()
         self._gpu_health: dict[str, dict[str, Any]] = {}
 
@@ -295,6 +300,7 @@ class ColabBackend:
                 raise ColabOAuthError(msg) from exc
             creds = flow.credentials
             _write_private(self.token_path, creds.to_json())
+            self._resource_monitor = ResourceMonitor()
             self._pending_flow = None
             self._email_cache = self._fetch_email(creds)
         self.invalidate_status()
@@ -304,6 +310,7 @@ class ColabBackend:
     def logout(self) -> None:
         with self._auth_lock:
             self.token_path.unlink(missing_ok=True)
+            self._resource_monitor = ResourceMonitor()
             self._pending_flow = None
             self._email_cache = ""
         with self._status_lock:
@@ -357,7 +364,33 @@ class ColabBackend:
 
     def invalidate_status(self) -> None:
         with self._status_lock:
+            self._status_generation += 1
             self._status_at = 0.0
+            self._resource_monitor = ResourceMonitor()
+
+    def resource_report(self, endpoint: str | None) -> ResourceReport:
+        for _ in range(2):
+            monitor = self._resource_monitor
+            if not self.has_credentials():
+                return ResourceReport(state="not_connected", instances=[])
+            report = monitor.read(endpoint, self._client)
+            if monitor is self._resource_monitor:
+                return report
+        return ResourceReport(state="inventory_unavailable", instances=[], endpoint=endpoint)
+
+    def _local_sessions(self) -> dict[str, SessionState]:
+        with self._sessions_lock:
+            return self._store.list()
+
+    def _save_session(self, session: SessionState) -> None:
+        with self._sessions_lock:
+            self._store.add(session)
+
+    def _forget_endpoint(self, endpoint: str) -> None:
+        with self._sessions_lock:
+            for name, session in self._store.list().items():
+                if session.endpoint == endpoint:
+                    self._store.remove(name)
 
     def clear_gpu_health(self) -> None:
         with self._gpu_health_lock:
@@ -414,18 +447,18 @@ class ColabBackend:
                 self._status_at = time.time()
             return dict(report)
 
+        with self._status_lock:
+            generation = self._status_generation
         client = None
         try:
             client = self._client()
             usage = client.get_consumption_user_info()
             eligible_gpus, eligible_tpus = self._fetch_eligible_accelerators(client)
+            local = self._local_sessions()
             assignments = client.list_assignments()
-            local = self._store.list()
+            for ep in {s.endpoint for s in local.values()} - {a.endpoint for a in assignments}:
+                self._forget_endpoint(ep)
             name_by_ep = {s.endpoint: s.name for s in local.values()}
-            live_eps = {a.endpoint for a in assignments}
-            for lname, s in list(local.items()):
-                if s.endpoint not in live_eps:
-                    self._store.remove(lname)
             rows = []
             for a in assignments:
                 rows.append(
@@ -473,8 +506,9 @@ class ColabBackend:
         finally:
             _close_client(client)
         with self._status_lock:
-            self._status_cache = report
-            self._status_at = time.time() - (0.0 if report["ok"] else 10.0)
+            if generation == self._status_generation:
+                self._status_cache = report
+                self._status_at = time.time() - (0.0 if report["ok"] else 10.0)
         return dict(report)
 
     def _trigger_bg_refresh(self) -> None:
@@ -676,6 +710,30 @@ class ColabBackend:
                 if not hasattr(assignment, "token"):
                     return assignment
 
+    @staticmethod
+    def _held_session(live: ListedAssignment, local: SessionState | None, name: str) -> SessionState:
+        return SessionState(
+            name=name, endpoint=live.endpoint, variant=live.variant.name,
+            accelerator=live.accelerator.value, machine_shape=live.machine_shape.name,
+            token=live.runtime_proxy_info.token, url=live.runtime_proxy_info.url,
+            token_expires_at=live.runtime_proxy_info.expires_at(),
+            kernel_id=local.kernel_id if local else None, session_id=local.session_id if local else None,
+        )
+
+    def held_gpu_sessions(self) -> dict[str, SessionState]:
+        """Resolve only live GPU assignments. This path has no provisioning or replacement step."""
+        client = self._client()
+        try:
+            assignments = self._retry_transient("查询已持有 GPU", client.list_assignments)
+        finally:
+            _close_client(client)
+        local = {s.endpoint: s for s in self._local_sessions().values()}
+        return {
+            a.endpoint: self._held_session(a, local.get(a.endpoint),
+                                           local[a.endpoint].name if a.endpoint in local else f"held-{a.endpoint}")
+            for a in assignments if a.endpoint and a.variant.name == "GPU" and a.accelerator.value in GPU_MAP
+        }
+
     def ensure_session(
         self,
         gpu: str = "A100",
@@ -706,7 +764,8 @@ class ColabBackend:
                 cancel_check=cancel_check,
             )
             by_ep = {a.endpoint: a for a in assignments}
-            existing = self._store.get(session_name)
+            local = self._local_sessions()
+            existing = local.get(session_name)
 
             if existing and existing.endpoint in by_ep:
                 live = by_ep[existing.endpoint]
@@ -714,7 +773,7 @@ class ColabBackend:
                     existing.token = live.runtime_proxy_info.token
                     existing.url = live.runtime_proxy_info.url
                     existing.token_expires_at = live.runtime_proxy_info.expires_at()
-                    self._store.add(existing)
+                    self._save_session(existing)
                     self._record_gpu_health(live.accelerator.value, "ok", 200, "运行中")
                     self.log(
                         f"复用运行中的 Colab {live.accelerator.value}（{shape_display_label(live.machine_shape)}），"
@@ -725,23 +784,18 @@ class ColabBackend:
                 self.log(
                     f"切换 GPU：{existing.accelerator} → {'/'.join(candidates)}，先释放旧运行时 {existing.endpoint}"
                 )
-                self._unassign_endpoint(client, existing.endpoint, existing)
-                self._store.remove(session_name)
+                self._unassign_endpoint(client, existing.endpoint)
+                self._forget_endpoint(existing.endpoint)
 
             # Also check if there's an existing assignment with matching GPU we can adopt
             for a in assignments:
                 if a.accelerator == accelerator or (len(candidates) > 1 and a.accelerator.value in candidates):
-                    s = SessionState(
-                        name=session_name,
-                        token=a.runtime_proxy_info.token,
-                        url=a.runtime_proxy_info.url,
-                        endpoint=a.endpoint,
-                        token_expires_at=a.runtime_proxy_info.expires_at(),
-                        variant=Variant.GPU.value,
-                        accelerator=a.accelerator.value,
-                        machine_shape=a.machine_shape.name,
-                    )
-                    self._store.add(s)
+                    previous = next((s for s in local.values() if s.endpoint == a.endpoint), None)
+                    s = self._held_session(a, previous, session_name)
+                    with self._sessions_lock:
+                        if previous and previous.name != session_name:
+                            self._forget_endpoint(a.endpoint)
+                        self._save_session(s)
                     self._record_gpu_health(a.accelerator.value, "ok", 200, "运行中")
                     self.log(f"接管已有 Colab {a.accelerator.value} 实例 {a.endpoint}")
                     self.invalidate_status()
@@ -889,7 +943,7 @@ class ColabBackend:
                                 else Shape.STANDARD.name
                             ),
                         )
-                        self._store.add(s)
+                        self._save_session(s)
                         self.invalidate_status()
                         self.log(f"Colab {cand_key} 已就绪（{p_label + ' · ' if p_label else ''}{s.endpoint}）")
                         return s
@@ -926,13 +980,13 @@ class ColabBackend:
             for a in self._retry_transient("刷新 Colab 会话", _fetch_assignments)
         }
         if session.endpoint not in by_ep:
-            self._store.remove(session.name)
+            self._forget_endpoint(session.endpoint)
             raise RuntimeError("Colab 运行时已断开或被回收，请重新点击生成")
         live = by_ep[session.endpoint]
         session.token = live.runtime_proxy_info.token
         session.url = live.runtime_proxy_info.url
         session.token_expires_at = live.runtime_proxy_info.expires_at()
-        self._store.add(session)
+        self._save_session(session)
         return session
 
     def upload_file(self, session: SessionState, local: Path, remote: str) -> None:
@@ -1025,7 +1079,7 @@ class ColabBackend:
                     by_id.pop(session.kernel_id, None)
                 session.kernel_id = None
                 session.session_id = None
-                self._store.add(session)
+                self._save_session(session)
 
         if not session.kernel_id and by_id:
             alive = [k for k in by_id.values() if str(k.get("execution_state") or "") != "dead"]
@@ -1033,7 +1087,7 @@ class ColabBackend:
                 chosen = next((k for k in alive if str(k.get("execution_state") or "") == "idle"), alive[0])
                 session.kernel_id = str(chosen["id"])
                 session.session_id = None
-                self._store.add(session)
+                self._save_session(session)
                 self.log(f"复用 Colab 已有 Kernel {session.kernel_id[:8]}，避免重复启动占用显存")
 
         for other_id in list(by_id.keys()):
@@ -1094,11 +1148,11 @@ class ColabBackend:
 
         def on_kernel(kid: str) -> None:
             session.kernel_id = kid
-            self._store.add(session)
+            self._save_session(session)
 
         def on_sess(sid: str) -> None:
             session.session_id = sid
-            self._store.add(session)
+            self._save_session(session)
 
         runtime: Optional[ColabRuntime] = None
         for attempt in range(1, 5):
@@ -1113,8 +1167,8 @@ class ColabBackend:
                 on_kernel_started=on_kernel,
                 on_session_started=on_sess,
             )
-            self._active_runtime = candidate
-            self._active_session = session
+            with self._runtime_lock:
+                self._runtimes[session.endpoint] = (session, candidate)
             try:
                 candidate.execute_code(
                     "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
@@ -1123,8 +1177,8 @@ class ColabBackend:
                 runtime = candidate
                 break
             except Exception as exc:
-                self._active_runtime = None
-                self._active_session = None
+                with self._runtime_lock:
+                    self._runtimes.pop(session.endpoint, None)
                 try:
                     candidate.stop(shutdown_kernel=False)
                 except Exception:
@@ -1220,6 +1274,8 @@ class ColabBackend:
                             self.log("  " + redact_secrets(sub.strip())[-350:])
 
         try:
+            if cancel_check and cancel_check():
+                raise RuntimeError("任务已取消")
             outputs = runtime.execute_code(
                 code,
                 output_hook=hook,
@@ -1228,8 +1284,8 @@ class ColabBackend:
             if stream_buf["line"].strip():
                 handle_line(stream_buf["line"])
         finally:
-            self._active_runtime = None
-            self._active_session = None
+            with self._runtime_lock:
+                self._runtimes.pop(session.endpoint, None)
             runtime.stop(shutdown_kernel=False)
 
         for out in outputs:
@@ -1241,64 +1297,95 @@ class ColabBackend:
             raise RuntimeError(f"Colab 执行报错：{errors[-1]}")
         return outputs
 
-    def interrupt_active(self) -> None:
-        sess = self._active_session
-        rt = self._active_runtime
-        if sess is not None:
+    def interrupt_active(self, endpoint: str | None = None) -> None:
+        with self._runtime_lock:
+            targets = [pair for ep, pair in self._runtimes.items() if endpoint is None or ep == endpoint]
+        for sess, rt in targets:
             try:
                 self._interrupt_kernel(sess)
             except Exception:
                 pass
-        if rt is not None:
             try:
                 rt.stop(shutdown_kernel=False)
             except Exception:
                 pass
 
-    def _unassign_endpoint(
-        self, client: Client, endpoint: str, s: Optional[SessionState] = None
-    ) -> None:
-        if s is not None:
-            try:
-                rt = ColabRuntime(s.url, s.token, kernel_id=s.kernel_id)
-                rt.stop(shutdown_kernel=True)
-            except Exception:
-                pass
-        client.unassign(endpoint)
+    @staticmethod
+    def _unassign_endpoint(client: Client, endpoint: str) -> bool:
+        try:
+            client.unassign(endpoint)
+            return True
+        except ColabRequestError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return False
+            raise
+
+    def _released_endpoint(self, endpoint: str) -> None:
+        self._forget_endpoint(endpoint)
+        with self._status_lock:
+            self._status_generation += 1
+            self._status_at = 0.0
+            if self._status_cache:
+                rows = [s for s in self._status_cache["sessions"] if s["endpoint"] != endpoint]
+                self._status_cache = dict(self._status_cache, sessions=rows, assignments_count=len(rows),
+                                          any_running=bool(rows))
+
+    def discard_acquired_session(self, session: SessionState) -> None:
+        """An assignment response can arrive after release-all's list snapshot."""
+        client = self._client()
+        try:
+            self._unassign_endpoint(client, session.endpoint)
+            self._released_endpoint(session.endpoint)
+        finally:
+            _close_client(client)
+
+    def release_endpoint(self, endpoint: str) -> tuple[bool, list[str]]:
+        """Unassign exactly the given live endpoint. A repeat after release is a success."""
+        client = self._client()
+        try:
+            assignments = self._retry_transient("查询 Colab 运行时列表", client.list_assignments)
+            released = any(a.endpoint == endpoint for a in assignments) and self._unassign_endpoint(client, endpoint)
+            self._released_endpoint(endpoint)
+            remaining = ["CPU" if a.accelerator.value == "NONE" else a.accelerator.value
+                         for a in assignments if a.endpoint != endpoint]
+            return released, remaining
+        finally:
+            _close_client(client)
 
     def release_all(self, session_name: Optional[str] = None) -> list[str]:
         """Unassign active Colab runtime(s) so compute units stop burning immediately."""
         self.invalidate_status()
         if not self.has_credentials():
-            return []
+            raise RuntimeError("请先在设置中授权 Google Colab，再释放实例")
         client = self._client()
         try:
-            local = self._store.list()
+            local = self._local_sessions()
             assignments = self._retry_transient("查询 Colab 运行时列表", client.list_assignments)
             released: list[str] = []
 
             if session_name:
                 target = local.get(session_name)
                 if target:
-                    try:
-                        self._unassign_endpoint(client, target.endpoint, target)
+                    if self._unassign_endpoint(client, target.endpoint):
                         released.append(f"{target.accelerator} ({target.endpoint})")
-                    except Exception as exc:
-                        self.log(f"释放 {target.endpoint} 提示：{exc}")
-                    self._store.remove(session_name)
+                    self._released_endpoint(target.endpoint)
                 self.invalidate_status()
                 return released
 
-            local_by_ep = {s.endpoint: s for s in local.values()}
+            failed = []
             for a in assignments:
                 try:
-                    self._unassign_endpoint(client, a.endpoint, local_by_ep.get(a.endpoint))
-                    released.append(f"{a.accelerator.value} ({a.endpoint})")
+                    if self._unassign_endpoint(client, a.endpoint):
+                        released.append(f"{a.accelerator.value} ({a.endpoint})")
+                    self._released_endpoint(a.endpoint)
                 except Exception as exc:
+                    failed.append(a.endpoint)
                     self.log(f"释放 {a.endpoint} 失败：{exc}")
-            for lname in list(local.keys()):
-                self._store.remove(lname)
+            for ep in {s.endpoint for s in local.values()} - {a.endpoint for a in assignments}:
+                self._released_endpoint(ep)
             self.invalidate_status()
+            if failed:
+                raise RuntimeError("未能释放 Colab 实例：" + "、".join(failed))
             return released
         finally:
             _close_client(client)

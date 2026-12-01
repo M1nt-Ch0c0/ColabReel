@@ -1,0 +1,214 @@
+"""On-demand reads from Colab's Jupyter server, independent of the inference kernel."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections.abc import Callable
+from contextlib import closing
+from typing import Literal
+
+import requests
+from colab_cli.client import (
+    TUN_ENDPOINT, XSSI_PREFIX, Client, ListedAssignment, ListedAssignments, RuntimeProxyInfo, shape_display_label,
+)
+from google.auth.exceptions import GoogleAuthError
+from pydantic import BaseModel
+
+TTL_SECONDS = 5
+TIMEOUT = (3, 5)
+KernelState = Literal["not_started", "idle", "busy", "starting", "unknown"]
+
+
+class HeldInstance(BaseModel):
+    endpoint: str
+    gpu: str
+    shape: str
+
+
+class DeviceUsage(BaseModel):
+    name: str | None
+    utilization_percent: float | None
+    used_bytes: int | None
+    total_bytes: int | None
+
+
+class ResourceReading(BaseModel):
+    status: Literal["online", "metrics_unavailable", "access_denied", "unreachable"]
+    kernel: KernelState
+    sampled_at: int | None
+    gpus: list[DeviceUsage]
+    ram_used_bytes: int | None
+    ram_total_bytes: int | None
+
+
+class ResourceReport(BaseModel):
+    state: Literal["held", "empty", "released", "not_connected", "inventory_unavailable"]
+    instances: list[HeldInstance]
+    endpoint: str | None = None
+    reading: ResourceReading | None = None
+    job_stage: str | None = None
+
+
+def _read_json(proxy: RuntimeProxyInfo, path: str):
+    # Only the account's assignment response supplies the URL and token. Custom
+    # authentication headers must never follow a redirect to another origin.
+    status = None
+    try:
+        with requests.get(
+            proxy.url.rstrip("/") + path,
+            headers={"X-Colab-Runtime-Proxy-Token": proxy.token, "X-Colab-Client-Agent": "cli"},
+            timeout=TIMEOUT, allow_redirects=False,
+        ) as response:
+            status = response.status_code
+            if status == 200:
+                return status, json.loads(response.text.removeprefix(XSSI_PREFIX))
+    except (requests.RequestException, ValueError):
+        pass
+    return status, None
+
+
+def _byte_count(value) -> int | None:
+    # Some Google JSON representations encode int64 as a decimal string.
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 19:
+        value = int(value)
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _device(row: dict) -> DeviceUsage:
+    utilization = row.get("gpuUtilization")
+    used = _byte_count(row.get("memoryUsedBytes"))
+    total = _byte_count(row.get("memoryTotalBytes")) or None
+    name = row.get("name")
+    return DeviceUsage(
+        name=name if isinstance(name, str) and name else None,
+        utilization_percent=round(utilization * 100, 2) if type(utilization) in (float, int) and 0 <= utilization <= 1 else None,
+        used_bytes=used if total is None or used is None or used <= total else None, total_bytes=total,
+    )
+
+
+def _kernel_state(kernels) -> KernelState:
+    if not isinstance(kernels, list):
+        return "unknown"
+    if not kernels:
+        return "not_started"
+    states = [k.get("execution_state") if isinstance(k, dict) else None for k in kernels]
+    if "busy" in states:
+        return "busy"
+    if all(state == "idle" for state in states):
+        return "idle"
+    if any(state in ("starting", "restarting", "autorestarting") for state in states):
+        return "starting"
+    return "unknown"
+
+
+class _Sampler:
+    """Coalesce readers of one runtime without blocking sampling on another."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.expires = 0.0
+        self.last: ResourceReading | None = None
+
+    def read(self, proxy: RuntimeProxyInfo) -> ResourceReading:
+        with self.lock:
+            if self.last is not None and time.monotonic() < self.expires:
+                return self.last
+            code, resources = _read_json(proxy, "/api/colab/resources")
+            resources = resources if isinstance(resources, dict) else {}
+            memory = resources.get("memory")
+            devices = resources.get("gpus")
+            received = isinstance(memory, dict) or isinstance(devices, list)
+            memory = memory if isinstance(memory, dict) else {}
+            total = _byte_count(memory.get("totalBytes")) or None
+            free = _byte_count(memory.get("freeBytes"))
+            gpus = [_device(g) for g in devices if isinstance(g, dict)] if isinstance(devices, list) else []
+            measured = total is not None or any(
+                g.utilization_percent is not None or g.used_bytes is not None or g.total_bytes is not None for g in gpus
+            )
+            sampled_at = int(time.time()) if measured else (self.last.sampled_at if self.last else None)
+            _, kernels = _read_json(proxy, "/api/kernels")
+            if measured:
+                status = "online"
+            elif code in (401, 403):
+                status = "access_denied"
+            elif received or isinstance(kernels, list):
+                status = "metrics_unavailable"
+            else:
+                status = "unreachable"
+            self.last = ResourceReading(
+                status=status, kernel=_kernel_state(kernels), sampled_at=sampled_at, gpus=gpus, ram_total_bytes=total,
+                ram_used_bytes=total - free if total is not None and free is not None and free <= total else None,
+            )
+            self.expires = time.monotonic() + TTL_SECONDS
+            return self.last
+
+
+class ResourceMonitor:
+    """One account's held endpoints. No polling threads and no session-store writes."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._expires = 0.0
+        self._available = False
+        self._targets: dict[str, tuple[ListedAssignment, _Sampler]] = {}
+
+    def _refresh(self, client_factory: Callable[[], Client]):
+        try:
+            client = client_factory()
+            with closing(client.session):
+                # Use the CLI's assignments wire model with a bounded GET. The
+                # response contains private runtime proxy credentials.
+                response = client.session.get(
+                    f"{client.colab_domain.rstrip('/')}{TUN_ENDPOINT}/assignments",
+                    params={"authuser": "0"}, headers={"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"},
+                    timeout=TIMEOUT, allow_redirects=False,
+                )
+                if response.status_code != 200:
+                    raise RuntimeError("Colab assignment list unavailable")
+                listed = ListedAssignments.model_validate_json(response.text.removeprefix(XSSI_PREFIX))
+            targets = {}
+            for assignment in listed.assignments:
+                previous = self._targets.get(assignment.endpoint)
+                same_runtime = previous and previous[0].runtime_proxy_info.url == assignment.runtime_proxy_info.url
+                sampler = previous[1] if same_runtime else _Sampler()
+                targets[assignment.endpoint] = (assignment, sampler)
+            self._targets = targets
+            self._available = True
+        except (OSError, ValueError, RuntimeError, GoogleAuthError):
+            # A failed account lookup cannot establish that a card was released.
+            self._targets = {}
+            self._available = False
+        self._expires = time.monotonic() + TTL_SECONDS
+
+    def _selection(self, selected: str | None) -> ResourceReport:
+        if not self._available:
+            return ResourceReport(state="inventory_unavailable", instances=[], endpoint=selected)
+        instances = [
+            HeldInstance(endpoint=a.endpoint, gpu="CPU" if a.accelerator.value == "NONE" else a.accelerator.value,
+                         shape=shape_display_label(a.machine_shape))
+            for a, _ in self._targets.values()
+        ]
+        if selected is None:
+            return ResourceReport(state="empty", instances=[])
+        return ResourceReport(state="held" if selected in self._targets else "released", instances=instances, endpoint=selected)
+
+    def read(self, endpoint: str | None, client_factory: Callable[[], Client]) -> ResourceReport:
+        with self._lock:
+            if time.monotonic() >= self._expires:
+                self._refresh(client_factory)
+            selected = endpoint or next(iter(self._targets), None)
+            if selected is None or selected not in self._targets:
+                return self._selection(selected)
+            assignment, sampler = self._targets[selected]
+        reading = sampler.read(assignment.runtime_proxy_info)
+        with self._lock:
+            # A concurrent lookup may have observed a release, proxy replacement or
+            # account lookup failure during a slow resource GET.
+            report = self._selection(selected)
+            target = self._targets.get(selected)
+            if target and target[1] is sampler:
+                report.reading = reading
+            return report

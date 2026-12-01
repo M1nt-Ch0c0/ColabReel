@@ -1,5 +1,6 @@
 """HTTP contract tests for the React client. All media, credentials and upstreams are local fixtures."""
 import asyncio
+import base64
 import io
 import json
 import os
@@ -61,6 +62,57 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, expected, (method, path, response.status_code, response.text[:160]))
         return response
 
+    def test_release_invalidates_an_inflight_held_assignment_list(self):
+        lookup, resume = threading.Event(), threading.Event()
+        releasing, unassign = threading.Event(), threading.Event()
+        assignments = {ep: SimpleNamespace(endpoint=ep, accelerator="A100", machine_shape="HIGH_RAM")
+                       for ep in ("first", "second")}
+        used = []
+
+        def sessions():
+            snapshot = dict(assignments)
+            lookup.set()
+            assert resume.wait(5)
+            return snapshot
+
+        def release(ep):
+            releasing.set()
+            assert unassign.wait(5)
+            del assignments[ep]
+            return True, ["A100"]
+
+        with patch.object(self.s.colab, "has_credentials", return_value=True), \
+             patch.object(self.s.colab, "held_gpu_sessions", side_effect=sessions), \
+             patch.object(self.s.colab, "release_endpoint", side_effect=release), \
+             patch.object(self.s.colab, "upload_file"), \
+             patch.object(self.s.colab, "execute_code", side_effect=lambda session, *a, **k: used.append(session.endpoint)), \
+             patch.object(self.s.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+            payload = {"prompt": "held", "held_only": True}
+            job = self.req("POST", "/api/generate", json=payload, expected=202).json()["jobs"][0]
+            try:
+                self.assertTrue(lookup.wait(3))
+                pinned = self.req("POST", "/api/generate", json=dict(payload, runtime_endpoint="second"),
+                                  expected=202).json()["jobs"][0]
+                conflict = self.req("POST", "/api/release", json={"endpoint": "second"}, expected=409)
+                self.assertIn(pinned["id"], conflict.json()["error"])
+                self.req("DELETE", "/api/queue/" + pinned["id"])
+                with ThreadPoolExecutor(1) as pool:
+                    future = pool.submit(self.req, "POST", "/api/release", json={"endpoint": "first"})
+                    try:
+                        self.assertTrue(releasing.wait(3))
+                        self.assertEqual(self.s.studio.snapshot()["releasing_endpoints"], ["first"])
+                        self.req("POST", "/api/generate", json=dict(payload, runtime_endpoint="first"), expected=409)
+                    finally:
+                        unassign.set()
+                    self.assertTrue(future.result().json()["released"])
+            finally:
+                unassign.set()
+                resume.set()
+            result = self.s.studio.wait_for_job(job["id"], timeout=8)
+            self.assertEqual((result["status"], result["runtime_endpoint"], used), ("done", "second", ["second"]))
+            self.req("POST", "/api/release", json={"endpoint": ""}, expected=400)
+            self.req("POST", "/api/release", json={"name": "external"}, expected=400)
+
     def test_json_success_responses_publish_their_shape(self):
         spec = self.app.openapi()
         missing = []
@@ -75,6 +127,42 @@ class WebTests(unittest.TestCase):
         for name, fields in {"GenerationResult": {"jobs", "ok"}, "Queue": {"current", "history", "queue"},
                              "GalleryPage": {"rounds", "rev", "stats", "total"}}.items():
             self.assertTrue(fields <= set(models[name]["required"]))
+
+    def test_chat_images_stay_scoped_and_generation_requires_approval(self):
+        prefix = "/api/workflows/agent"
+        scope = "cr_" + "b" * 32
+        chat = prefix + "/conversations/" + scope
+        raw = png((9, 8))
+
+        def upload(data, mime="image/png"):
+            return {"name": "frame", "data_url": f"data:{mime};base64," + base64.b64encode(data).decode()}
+
+        def turn(images, message="look", expected=200):
+            return self.req("POST", prefix + "/turn", expected=expected, json={
+                "workspace": "image", "composer_scope": scope, "message": message, "images": images,
+            })
+
+        with stateful_model(self.root, runtime=self.s, url=self.url):
+            before = self.s.studio.refs_report()
+            for images in ([upload(raw, "image/jpeg")], [upload(b"broken")], [upload(raw, "image/svg+xml")],
+                           [upload(png((4001, 4200)))], [upload(raw.ljust(3 * 1024 * 1024, b"x"))] * 3):
+                self.assertEqual(turn(images, expected=400).json()["code"], "media_invalid")
+            self.assertEqual(self.req("GET", chat + "/timeline").json()["exchanges"], [])
+            message = "USE_CREATIVE_TOOL " + json.dumps(["studio_generation", {
+                "op": "submit_image", "idempotency_key": "chat-frame", "spec": {"prompt": "Evening light"},
+            }])
+            result = json.loads(turn([upload(raw)], message).content.splitlines()[-1])
+            self.assertEqual(result["operations"][0]["state"], "awaiting_approval")
+            self.assertIsNone(result["operations"][0]["items"][0]["job_id"])
+            self.assertEqual(self.s.studio.refs_report(), before)
+            ref, = result["attachments"]
+            self.assertEqual(self.req("GET", chat).json()["exchanges"][-1]["attachments"], [ref])
+            path = chat + "/images/" + ref["id"]
+            self.assertEqual(self.req("GET", path).content, raw)
+            self.req("GET", path, auth=False, expected=401)
+            self.req("GET", path.replace(scope, "as_" + "c" * 32), expected=404)
+            self.req("DELETE", chat)
+            self.req("GET", path, expected=404)
 
     def test_harness_operation_and_composer_live_contract(self):
         prefix = "/api/workflows/agent"
@@ -978,7 +1066,7 @@ class WebTests(unittest.TestCase):
         with patch.object(self.s.colab, "has_credentials", return_value=False):
             self.assertEqual(studio.recover()["queued"], 1)
         uploads = {}
-        session = SimpleNamespace(accelerator="A100", machine_shape="test")
+        session = SimpleNamespace(endpoint="ep-a100", accelerator="A100", machine_shape="test")
         with patch.object(studio, "_acquire_session", return_value=session), \
              patch.object(self.s.colab, "upload_file", side_effect=lambda s, p, dest: uploads.update({dest: p.read_bytes()})), \
              patch.object(self.s.colab, "execute_code"), \
@@ -1081,7 +1169,7 @@ class WebTests(unittest.TestCase):
                 configs.append(json.loads(path.read_text()))
             elif remote == "content/reference_video.mp4":
                 uploads.append(path.read_bytes())
-        session = SimpleNamespace(accelerator="A100", machine_shape="HIGH_RAM")
+        session = SimpleNamespace(endpoint="ep-a100", accelerator="A100", machine_shape="HIGH_RAM")
         with patch.object(studio, "_acquire_session", return_value=session), \
              patch.object(self.s.colab, "upload_file", side_effect=capture), patch.object(self.s.colab, "execute_code"), \
              patch.object(self.s.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(source.read_bytes()) if r.endswith(".mp4") else None):
@@ -1401,7 +1489,8 @@ class WebTests(unittest.TestCase):
             r = self.req("POST", "/api/workflows/runs", expected=201, json={"topic": "mountains", "workflow": {
                 "name": "模型审核", "steps": [
                     {"id": "script", "type": "llm_script", "pause_after": True, "config": {"output_format": "text"}},
-                    {"id": "refs", "type": "web_asset_fetch", "config": {"url": "https://images.example/gallery", "max_images": 1}},
+                    {"id": "refs", "type": "web_asset_fetch", "config": {"url": "https://images.example/gallery", "max_images": 1,
+                     "instruction": "{{script.text}}"}},
                     {"id": "prompt", "type": "h3_prompt", "config": {"workflow": "ref2va", "extra_ref_sources": ["refs"]}},
                 ]}}).json()["run"]
             path = "/api/workflows/runs/"+r["id"]
@@ -1510,7 +1599,8 @@ class WebTests(unittest.TestCase):
     def test_running_summary_and_multiple_paused_runs(self):
         engine = self.s.workflows
         body = {"workflow": {"name": "审核", "steps": [
-            {"id": "one", "type": "asset_input", "pause_after": True}, {"id": "two", "type": "asset_input"}]}}
+            {"id": "one", "type": "asset_input", "pause_after": True},
+            {"id": "two", "type": "llm_script", "config": {"instruction": "{{one.count}}"}}]}}
         def wait_paused(rid):
             thread = engine._active_thread
             if thread:
@@ -1561,7 +1651,8 @@ class WebTests(unittest.TestCase):
 
     def test_draft_upload_thumbnail_pause_resume(self):
         create = {"request_id": "b"*32, "workflow": {"name": "审核素材", "steps": [
-            {"id": "first", "type": "asset_input", "pause_after": True}, {"id": "second", "type": "asset_input"}]}}
+            {"id": "first", "type": "asset_input", "pause_after": True},
+            {"id": "second", "type": "llm_script", "config": {"instruction": "{{first.count}}", "output_format": "text"}}]}}
         run = self.req("POST", "/api/workflows/runs", json=create, expected=201).json()["run"]
         rid = run["id"]
         self.assertEqual(self.req("POST", "/api/workflows/runs", json=create, expected=201).json()["run"]["id"], rid)
@@ -1605,8 +1696,9 @@ class WebTests(unittest.TestCase):
         recovered = WorkflowEngine(self.root, self.s.studio, self.s.store, self.s.log)
         self.assertEqual(recovered.active_summary(), summary)
         self.req("POST", base+"/start", json={"draft_only": True}, expected=409)
-        self.req("POST", base+"/resume", json={}, expected=202)
-        wait("done")
+        with patch.object(self.s.studio, "call_llm", return_value=("OK", "test")):
+            self.req("POST", base+"/resume", json={}, expected=202)
+            wait("done")
         self.assertIsNone(self.req("GET", "/api/status").json()["workflow_active"])
         self.req("DELETE", url)
         self.req("GET", url+"?thumb=1", expected=404)

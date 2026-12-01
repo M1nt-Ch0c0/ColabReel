@@ -717,6 +717,8 @@ class DshBridge:
                             if not ev.get("ok"):
                                 event["code"] = "internal_error"
                             emit(event)
+                    elif kind == "text_delta" and isinstance(ev.get("text"), str):
+                        emit({"type": "text_delta", "text": ev["text"]})
                     elif kind == "done":
                         answer = str(ev.get("message") or "")
                         # The RPC reply follows host cleanup. A subsequent shot can then reuse this session.

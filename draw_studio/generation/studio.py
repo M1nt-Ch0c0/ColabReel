@@ -15,12 +15,9 @@ import tempfile
 import threading
 import time
 import traceback
-import urllib.error
-import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import quote
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
@@ -35,13 +32,18 @@ from .catalog import (
     COMFY_PRESETS_MAX, DEFAULTS, GPUS, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX,
     VIDEO_WORKFLOWS,
 )
+from .lora_compat import LoraMismatch, inspect_loras, list_files
 from .parameters import (
-    REPO_RE, as_float, as_int, clamp, comfy_template_by_id, expand_prompt_wildcards, normalize_comfy_config,
+    as_float, as_int, clamp, comfy_template_by_id, expand_prompt_wildcards, normalize_comfy_config,
     normalize_h3_precision, normalize_idle_minutes, normalize_loras, normalize_video_offload_mode, snap_size, validate_image_model,
 )
 from .video_reference import VIDEO_TASKS, probe_reference_video, reference_prompt
 from .masked_edit import MaskedEdit, source_image
 from ..media import image_thumbnail
+
+
+if TYPE_CHECKING:
+    from colab_cli.state import SessionState
 
 
 _MINOR_MARKERS = (
@@ -101,6 +103,10 @@ def _can_retry(job: dict) -> bool:
     return job.get("status") == "error" and bool(job.get("retryable")) and not job.get("retried_as")
 
 
+def _held_only(payload: dict) -> bool:
+    return bool(payload.get("held_only") or payload.get("workflow_run_id") or payload.get("runtime_endpoint"))
+
+
 class Studio:
     """Owns the job queue (persisted to disk) and the Colab runtime lifecycle."""
 
@@ -117,6 +123,12 @@ class Studio:
         self.queue_state_path = store.out / "queue.json"
         self.queue_refs_dir = store.out / "queue_refs"
         self._lock = threading.RLock()
+        self._work = threading.Condition(self._lock)
+        self._schedule_revision = 0
+        self._release_lock = threading.Lock()
+        self._releasing: set[str] = set()
+        self._releasing_all = False
+        self._closing = False
         self.phase = "idle"  # idle | starting | ready | generating | stopping | error
         self.error = ""
         self._error_id: str | None = None
@@ -125,14 +137,15 @@ class Studio:
         self.idle_deadline = 0.0
         self._idle_timer: threading.Timer | None = None
         self._queue: collections.deque[dict] = collections.deque()
-        self._current: dict | None = None
+        self._running: dict[str, dict] = {}
         self._history: collections.deque[dict] = collections.deque(maxlen=30)
         self._runner: threading.Thread | None = None
-        self._cancel = False
+        self._grab_canceled = False
         self._grabbing = False
         self._job_seq = 0
         self.on_job_finished: Callable[[dict], None] | None = None
         self._recent_models: list[str] = []
+        self._recent_loras: list[dict] = []
         self._comfy_presets: list[dict] = []
         self._studio_presets: list[dict] = []
         self.dsh = None
@@ -148,6 +161,70 @@ class Studio:
             self.dsh.notify_providers_changed()
 
     # ── recent models & ComfyUI presets ───────────────────────────────
+
+    def check_loras(self, payload: dict) -> list[dict]:
+        if not payload.get("loras"):
+            return []
+        token = self.colab.get_hf_token(self.secret.get("hf_token") or "")
+        return inspect_loras(payload, token)
+
+    @staticmethod
+    def _lora_key(payload: dict) -> str:
+        return json.dumps([payload.get(k) for k in ("mode", "model", "engine", "comfy", "loras")], sort_keys=True)
+
+    def prefetch_lora_checks(self, payloads) -> dict:
+        """Read remote evidence outside the queue/approval lock for immutable job recipes."""
+        checks = {}
+        for payload in payloads:
+            if payload.get("loras"):
+                key = self._lora_key(payload)
+                if key not in checks:
+                    checks[key] = self.check_loras(payload)
+        return checks
+
+    def resolve_loras(self, payload: dict, prefetched=None) -> list[dict]:
+        rows = normalize_loras(payload.get("loras"))
+        checks = prefetched.get(self._lora_key(payload)) if prefetched else None
+        if checks is None:
+            checks = self.check_loras(payload)
+        for row, result in zip(rows, checks, strict=True):
+            if result["status"] == "mismatch":
+                raise LoraMismatch(f"LoRA {row['repo_id']} / {result['weight_name']} 不匹配：{result['reason']}")
+            row["weight_name"] = result["weight_name"]
+            if result["revision"] != "main":
+                row["revision"] = result["revision"]
+        return rows
+
+    def _remember_loras_locked(self, rows: list[dict]) -> None:
+        def identity(row):
+            return row["repo_id"], row.get("revision", "main"), row["weight_name"]
+
+        seen = set()
+        recent = []
+        for row in [*rows, *self._recent_loras]:
+            key = identity(row)
+            if key not in seen:
+                seen.add(key)
+                recent.append(row)
+        self._recent_loras = recent[:RECENT_MODELS_MAX]
+
+    def recent_loras(self) -> list[dict]:
+        with self._lock:
+            return list(self._recent_loras)
+
+    def save_recent_lora(self, raw) -> list[dict]:
+        rows = normalize_loras([raw])
+        if not rows:
+            raise ValueError("请先填写 LoRA 仓库")
+        with self._lock:
+            previous = self._recent_loras
+            self._remember_loras_locked(rows)
+            try:
+                self._save_state_locked(strict=True)
+            except Exception:
+                self._recent_loras = previous
+                raise
+            return list(self._recent_loras)
 
     def recent_models(self) -> list[str]:
         with self._lock:
@@ -385,6 +462,8 @@ class Studio:
         out = {
             "id": job["id"],
             "payload": job["payload"],
+            "runtime_endpoint": job.get("runtime_endpoint", ""),
+            "runtime_gpu": job.get("runtime_gpu", ""),
             "status": job["status"],
             "stage": job.get("stage"),
             "created_at": job["created_at"],
@@ -413,16 +492,19 @@ class Studio:
     def _save_state_locked(self, *, strict=False) -> None:
         try:
             self.queue_state_path.parent.mkdir(parents=True, exist_ok=True)
+            running = [self._serialize_job(j) for j in self._running.values()]
             data = {
-                "version": 1,
+                "version": 2,
                 "idle_minutes": 0 if self.idle_seconds <= 0 else int(
                     clamp(self.idle_seconds // 60, LIMITS["idle_minutes_min"], LIMITS["idle_minutes_max"])
                 ),
                 "job_seq": self._job_seq,
                 "recent_models": list(self._recent_models),
+                "recent_loras": self._recent_loras,
                 "comfy_presets": list(self._comfy_presets),
                 "studio_presets": list(self._studio_presets),
-                "current": self._serialize_job(self._current) if self._current else None,
+                "current": running[0] if running else None,
+                "running": running,
                 "queue": [self._serialize_job(j) for j in self._queue],
                 "history": [self._serialize_job(j) for j in self._history],
             }
@@ -458,6 +540,15 @@ class Studio:
             if isinstance(saved_seq, int) and saved_seq > self._job_seq:
                 self._job_seq = saved_seq
 
+            saved_loras = data.get("recent_loras")
+            if isinstance(saved_loras, list):
+                restored = []
+                for row in saved_loras[:RECENT_MODELS_MAX]:
+                    try:
+                        restored.extend(normalize_loras([row]))
+                    except ValueError:
+                        continue
+                self._remember_loras_locked(restored)
             saved_recent = data.get("recent_models")
             if isinstance(saved_recent, list):
                 cleaned: list[str] = []
@@ -494,8 +585,12 @@ class Studio:
                     self._history.appendleft(item)
 
             # Mark any previously running job as interrupted
-            prev_cur = data.get("current")
-            if isinstance(prev_cur, dict) and isinstance(prev_cur.get("payload"), dict) and prev_cur.get("id"):
+            running = data.get("running")
+            if not isinstance(running, list):
+                running = [data.get("current")]
+            for prev_cur in running:
+                if not (isinstance(prev_cur, dict) and isinstance(prev_cur.get("payload"), dict) and prev_cur.get("id")):
+                    continue
                 prev_cur["status"] = "error"
                 prev_cur["error"] = "服务重启，任务已中断"
                 prev_cur["finished_at"] = int(time.time())
@@ -510,7 +605,8 @@ class Studio:
                 prev_cur["retryable"] = (not payload.get("workflow_run_id") and not payload.get("operation_id")
                                          and (not payload.get("chain") or payload.get("chain_resolved", False)))
                 self._remember_job(prev_cur)
-                interrupted_id = prev_cur["id"]
+                interrupted_id = interrupted_id or prev_cur["id"]
+                self.log(f"上次服务重启中断了任务 {prev_cur['id']}，已记入历史")
 
             # Restore queued jobs and their reference snapshots
             self._queue.clear()
@@ -561,6 +657,7 @@ class Studio:
                     self._cleanup_job_refs(jid)
                     self._remember_job(job)
                     continue
+                job["recovered"] = True
                 self._queue.append(job)
                 active_ids.add(jid)
                 recovered_queued += 1
@@ -581,8 +678,6 @@ class Studio:
             self.cancel_idle()
         elif self.active_gpu and not recovered_queued:
             self.arm_idle()
-        if interrupted_id:
-            self.log(f"上次服务重启中断了任务 {interrupted_id}，已记入历史")
         if recovered_queued:
             if self.colab.has_credentials():
                 self.log(f"已从磁盘恢复 {recovered_queued} 个排队任务，自动继续执行")
@@ -596,18 +691,39 @@ class Studio:
         with self._lock:
             if not self._queue or not self.colab.has_credentials():
                 return False
-            if self._runner is None or not self._runner.is_alive():
-                self._runner = threading.Thread(target=self._run_loop, daemon=True)
-                self._runner.start()
-                return True
-        return False
+            return self._start_runner_locked()
+
+    def _wake_runner_locked(self) -> None:
+        self._schedule_revision += 1
+        self._work.notify_all()
+
+    def _start_runner_locked(self) -> bool:
+        self._wake_runner_locked()
+        if self._runner is not None and self._runner.is_alive():
+            return False
+        self._runner = threading.Thread(target=self._run_loop, name="colab-queue", daemon=True)
+        self._runner.start()
+        return True
 
     def shutdown(self) -> None:
         """Flush state cleanly before process exit."""
-        self.proxies.close()
-        self.cancel_idle()
-        with self._lock:
+        with self._work:
+            self._closing = True
+            self._grab_canceled = True
+            for job in self._running.values():
+                job["cancel_requested"] = True
+            runner = self._runner
+            interrupt = bool(self._running)
+            self.cancel_idle()
             self._save_state_locked()
+            self._wake_runner_locked()
+        if isinstance(runner, threading.Thread) and runner.is_alive():
+            if interrupt:
+                self.colab.interrupt_active()
+            runner.join()
+        with self._work:
+            self._work.wait_for(lambda: not (self._grabbing or self._releasing_all or self._releasing))
+        self.proxies.close()
 
     # ── references (multi-image list + dedicated last-frame slot) ─────
 
@@ -1192,30 +1308,11 @@ class Studio:
             has_last_image=has_last_image,
         )["prompt"]
 
-    def list_hf_safetensors(self, repo_id: str) -> list[str]:
-        repo_id = repo_id.strip().strip("/")
-        if not REPO_RE.fullmatch(repo_id):
-            raise RuntimeError("仓库 ID 格式应为 owner/repo")
-        url = f"https://huggingface.co/api/models/{quote(repo_id, safe='/')}/tree/main?recursive=1"
-        headers = {"User-Agent": "colab-studio"}
-        tok = self.colab.get_hf_token(self.secret.get("hf_token") or "")
-        if tok:
-            headers["Authorization"] = f"Bearer {tok}"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
-                items = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:200]
-            raise RuntimeError(f"Hugging Face 返回 {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            raise RuntimeError(f"连接 Hugging Face 失败：{exc}") from exc
-        if not isinstance(items, list):
-            return []
-        return sorted(
-            str(it.get("path"))
-            for it in items
-            if isinstance(it, dict) and it.get("type") == "file" and str(it.get("path") or "").endswith(".safetensors")
-        )
+    def list_hf_safetensors(self, repo_id: str, revision="main") -> list[str]:
+        rows = normalize_loras([{"repo_id": repo_id, "revision": revision}])
+        if not rows:
+            raise ValueError("仓库 ID 格式应为 owner/repo")
+        return list_files(rows[0], self.colab.get_hf_token(self.secret.get("hf_token") or ""))
 
     # ── state helpers ─────────────────────────────────────────────────
 
@@ -1241,14 +1338,9 @@ class Studio:
             sec = max(120, self.idle_seconds)
 
             def fire() -> None:
-                with self._lock:
-                    busy = self._current is not None or bool(self._queue) or self._grabbing
-                if busy:
-                    return
-                self.log(f"空闲 {sec // 60} 分钟，自动释放 Google Colab 运行时以停止消耗 Compute Units")
-                self.release_all()
+                self.release_all(idle_timer=timer)
 
-            self._idle_timer = threading.Timer(sec, fire)
+            self._idle_timer = timer = threading.Timer(sec, fire)
             self._idle_timer.daemon = True
             self._idle_timer.start()
             self.idle_deadline = time.time() + sec
@@ -1259,7 +1351,7 @@ class Studio:
             self.idle_seconds = minutes * 60
             rearm = self._idle_timer is not None or (
                 bool(self.active_gpu)
-                and self._current is None
+                and not self._running
                 and not self._queue
                 and self.phase not in {"stopping", "generating", "starting"}
             )
@@ -1316,7 +1408,9 @@ class Studio:
             "model": p.get("model") or "MiniMaxAI/MiniMax-H3",
             "comfy": p.get("comfy"),
             "workflow": p.get("workflow"),
-            "gpu": p["gpu"],
+            "gpu": job.get("runtime_gpu") or p["gpu"],
+            "runtime_endpoint": job.get("runtime_endpoint") or p.get("runtime_endpoint") or "",
+            "held_only": _held_only(p),
             "width": p["width"],
             "height": p["height"],
             "steps": p["steps"],
@@ -1399,7 +1493,25 @@ class Studio:
         video_snapshot: Path | None = None,
         retrying: dict | None = None,
         frozen_jobs: list[tuple[str, dict]] | None = None,
+        lora_checks=None,
     ) -> list[dict]:
+        # Resolve each frozen input before writing any refs or queue entries.
+        # The worker uses the same file and revision that supplied the evidence.
+        originals = [p for _, p in frozen_jobs] if frozen_jobs is not None else [payload]
+        checked = []
+        recent = []
+        for original in originals:
+            prepared = dict(original)
+            if original.get("loras"):
+                mounted = self.resolve_loras(original, lora_checks)
+                prepared["loras"] = mounted
+                # Keep the selected file and user's branch in history. Execution uses the inspected commit.
+                for row, resolved in zip(normalize_loras(original["loras"]), mounted, strict=True):
+                    recent.append(dict(row, weight_name=resolved["weight_name"]))
+            checked.append(prepared)
+        payload = checked[0]
+        if frozen_jobs is not None:
+            frozen_jobs = [(jid, p) for (jid, _), p in zip(frozen_jobs, checked, strict=True)]
         count = len(frozen_jobs) if frozen_jobs is not None else payload.pop("count", 1)
         base_seed = payload["seed"]
         if base_seed is None or base_seed < 0:
@@ -1411,6 +1523,8 @@ class Studio:
             raise ValueError("这个 ComfyUI 模板只接收一张改图底图，多图参考可选择 Qwen-Image 2.1")
         pending = []
         with self._lock:
+            if self._releasing_all or self._closing:
+                raise StateConflict("算力正在释放或服务正在关闭，请稍后再提交")
             if self._grabbing:
                 raise StateConflict("正在抢卡，请等算力就绪后再提交任务")
             if len(self._queue) + count > QUEUE_MAX:
@@ -1438,6 +1552,8 @@ class Studio:
                 else:
                     jid, original = frozen_jobs[i]
                     p = dict(original)
+                if p.get("runtime_endpoint") in self._releasing:
+                    raise StateConflict("指定的算力正在释放，请重新选择")
                 orig_prompt = str(p.get("prompt") or "")
                 expanded_prompt = orig_prompt if retrying else expand_prompt_wildcards(orig_prompt, p["seed"])
                 if expanded_prompt != orig_prompt:
@@ -1463,10 +1579,14 @@ class Studio:
                     self._cleanup_job_refs(job["id"])
                 raise
             self._queue.extend(pending)
+            previous_loras = self._recent_loras
+            if recent:
+                self._remember_loras_locked(recent)
             if frozen_jobs is not None:
                 try:
                     self._save_state_locked(strict=True)
                 except Exception:
+                    self._recent_loras = previous_loras
                     for job in pending:
                         self._queue.pop()
                         self._cleanup_job_refs(job["id"])
@@ -1481,28 +1601,27 @@ class Studio:
                 del self._recent_models[RECENT_MODELS_MAX:]
             if frozen_jobs is None:
                 self._save_state_locked()
-            if self._runner is None or not self._runner.is_alive():
-                self._runner = threading.Thread(target=self._run_loop, daemon=True)
-                self._runner.start()
-        pool_txt = "/".join(payload.get("gpu_pool") or [payload["gpu"]])
-        poll_info = []
-        if (payload.get("poll_rounds") or 1) > 1:
-            poll_info.append(f"{payload['poll_rounds']}轮")
-        if payload.get("poll_all_proxies"):
-            poll_info.append("全部代理")
-        poll_suffix = f"（{' · '.join(poll_info)}）" if poll_info else ""
+            self._start_runner_locked()
+        if _held_only(payload):
+            target = payload.get("runtime_endpoint") or "空闲的已持有 GPU"
+        else:
+            target = "/".join(payload.get("gpu_pool") or [payload["gpu"]])
         self.log(
             f"已加入队列：{'视频 (MiniMax-H3)' if payload['mode'] == 'video' else '生图 ' + payload.get('model', '')}"
-            f" × {count}，GPU={pool_txt}{poll_suffix}，{payload['width']}x{payload['height']}，steps={payload['steps']}"
+            f" × {count}，算力={target}，{payload['width']}x{payload['height']}，steps={payload['steps']}"
         )
         return created
 
     def enqueue_frozen(self, jobs: list[tuple[str, dict]], refs: list[bytes], last: bytes | None,
-                       video: Path | None) -> list[dict]:
+                       video: Path | None, *, lora_checks=None) -> list[dict]:
         """Commit a validated batch with ledger-reserved IDs before the runner can see it."""
-        return self._enqueue_internal(jobs[0][1], ref_blobs=refs, last_ref=last, video_snapshot=video, frozen_jobs=jobs)
+        return self._enqueue_internal(jobs[0][1], ref_blobs=refs, last_ref=last, video_snapshot=video,
+                                      frozen_jobs=jobs, lora_checks=lora_checks)
 
     def retry_job(self, job_id: str) -> str:
+        with self._lock:
+            candidates = [j["payload"] for j in self._history if j["id"] == job_id and _can_retry(j)]
+        checks = self.prefetch_lora_checks(candidates)
         with self._lock:
             job = next((j for j in self._history if j["id"] == job_id), None)
             if not job:
@@ -1519,7 +1638,7 @@ class Studio:
                 last = self._ref_snapshot_path(job_id, "last").read_bytes() if p.get("has_last_image") else None
                 if clip and not clip.is_file():
                     raise FileNotFoundError
-                created = self._enqueue_internal(p, ref_blobs=refs, last_ref=last, video_snapshot=clip, retrying=job)
+                created = self._enqueue_internal(p, ref_blobs=refs, last_ref=last, video_snapshot=clip, retrying=job, lora_checks=checks)
             except FileNotFoundError as exc:
                 raise StateConflict("这次任务的素材快照已丢失，请重新选择素材") from exc
             self._cleanup_job_refs(job_id)
@@ -1548,8 +1667,8 @@ class Studio:
 
     def find_job(self, job_id: str) -> dict | None:
         with self._lock:
-            if self._current and self._current["id"] == job_id:
-                return self._job_public(self._current)
+            if job_id in self._running:
+                return self._job_public(self._running[job_id])
             for j in self._queue:
                 if j["id"] == job_id:
                     return self._job_public(j)
@@ -1567,17 +1686,14 @@ class Studio:
         """Wait until job_id finishes; cancels the job if cancel_check returns True."""
         deadline = time.time() + max(5.0, float(timeout))
         while time.time() < deadline:
-            info = self.find_job(job_id)
-            if info is None:
-                return {"id": job_id, "status": "error", "error": "任务已不存在"}
-            if info["status"] in {"done", "error", "canceled"}:
-                return info
+            with self._lock:
+                info = self.find_job(job_id)
+                if info is None:
+                    return {"id": job_id, "status": "error", "error": "任务已不存在"}
+                if job_id not in self._running and info["status"] in {"done", "error", "canceled"}:
+                    return info
             if cancel_check and cancel_check():
-                if not self.remove_queued(job_id):
-                    with self._lock:
-                        is_cur = self._current is not None and self._current["id"] == job_id
-                    if is_cur:
-                        self.cancel_current(clear_queue=False)
+                self.cancel_job(job_id)
                 time.sleep(0.25)
                 continue
             time.sleep(0.25)
@@ -1596,20 +1712,32 @@ class Studio:
                     self._cleanup_job_refs(job_id)
                     self._remember_job(job)
                     self._save_state_locked()
+                    self._wake_runner_locked()
                     self.log(f"已从队列移除任务 {job_id}")
                     return True
         return False
 
     def cancel_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._work:
             if self.remove_queued(job_id):
                 return True
-            if not self._current or self._current["id"] != job_id or self._current["status"] not in {"queued", "running"}:
+            job = self._running.get(job_id)
+            if not job or job["status"] not in {"queued", "running"}:
                 return False
-            self._cancel = True
-            self.colab.interrupt_active()
-            self.log("已发送取消信号给当前任务")
-            return True
+            if job.get("cancel_requested"):
+                return True
+            job["cancel_requested"] = True
+            endpoint = job.get("runtime_endpoint")
+            job["interrupting"] = bool(endpoint)
+        if endpoint:
+            try:
+                self.colab.interrupt_active(endpoint)
+            finally:
+                with self._work:
+                    job["interrupting"] = False
+                    self._work.notify_all()
+        self.log(f"已发送取消信号给任务 {job_id}")
+        return True
 
     def clear_queue(self) -> int:
         with self._lock:
@@ -1625,63 +1753,183 @@ class Studio:
                 self._remember_job(job)
             if n:
                 self._save_state_locked()
+                self._wake_runner_locked()
         if n:
             self.log(f"已清空队列（{n} 个任务）")
         return n
 
     def cancel_current(self, clear_queue: bool = False) -> None:
-        if clear_queue:
-            self.clear_queue()
         with self._lock:
-            running = self._current is not None
-            self._cancel = True
-        if running:
-            self.colab.interrupt_active()
-            self.log("已发送取消信号给当前任务")
+            if clear_queue:
+                self.clear_queue()
+            current = next(iter(self._running), None)
+            if self._grabbing:
+                self._grab_canceled = True
+        if current:
+            self.cancel_job(current)
 
-    def release_all(self) -> None:
-        self.clear_queue()
-        with self._lock:
-            self._cancel = True
-        self.cancel_idle()
-        self.set_phase("stopping")
-        self.colab.interrupt_active()
+    def release_endpoint(self, endpoint: str) -> bool:
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise ValueError("请指定要释放的算力端点")
+        with self._release_lock:
+            with self._work:
+                if self._grabbing or self._releasing_all or self._closing:
+                    raise StateConflict("正在申请或释放算力，请稍后重试")
+                for job in self._running.values():
+                    if not job.get("runtime_endpoint") or job["runtime_endpoint"] == endpoint:
+                        raise StateConflict(f"任务 {job['id']} 正在使用或连接算力，请等任务结束后释放")
+                for job in self._queue:
+                    if job["payload"].get("runtime_endpoint") == endpoint:
+                        raise StateConflict(f"排队任务 {job['id']} 已指定此卡，请等任务结束或移出队列后释放")
+                self._releasing.add(endpoint)
+                self._wake_runner_locked()
+            try:
+                released, remaining = self.colab.release_endpoint(endpoint)
+                with self._work:
+                    self.active_gpu = ", ".join(remaining)
+                    if not self._running and not self._releasing_all:
+                        self.set_phase("ready" if remaining else "idle")
+                        if not remaining:
+                            self.cancel_idle()
+                self.log(f"已释放算力 {endpoint}" if released else f"算力 {endpoint} 已不在持有列表")
+                return released
+            finally:
+                with self._work:
+                    self._releasing.discard(endpoint)
+                    if (self.active_gpu and not self._running and not self._queue and not self._closing
+                            and not self._releasing_all and self.idle_deadline <= time.time()):
+                        self.arm_idle()
+                    self._wake_runner_locked()
+
+    def release_all(self, *, idle_timer: threading.Timer | None = None) -> None:
+        with self._work:
+            if self._releasing_all or self._closing:
+                return
+            if idle_timer and (idle_timer is not self._idle_timer or self._running or self._queue or self._grabbing
+                               or self._releasing):
+                return
+            if idle_timer:
+                self.log("空闲倒计时结束，正在释放 Colab 运行时")
+            self._releasing_all = True
+            self._grab_canceled = True
+            for job in self._running.values():
+                job["cancel_requested"] = True
+                job["release_all"] = True
+            self.clear_queue()
+            self.cancel_idle()
+            self.set_phase("stopping")
+            self._wake_runner_locked()
         try:
-            released = self.colab.release_all()
-            self.active_gpu = ""
+            self.colab.interrupt_active()
+            with self._release_lock:
+                released = self.colab.release_all()
+            with self._lock:
+                self.active_gpu = ""
+                self.set_phase("idle")
             if released:
                 self.log("已释放 Colab 运行时：" + "、".join(released) + "。算力已停止计费。")
             else:
                 self.log("当前没有运行中的 Colab 实例。")
-            self.set_phase("idle")
         except Exception as exc:
             self.log(f"释放算力失败：{exc}")
             self.set_phase("error", str(exc))
+        finally:
+            with self._work:
+                self._releasing_all = False
+                self._wake_runner_locked()
 
     # ── runner ────────────────────────────────────────────────────────
 
     def _run_loop(self) -> None:
         while True:
-            with self._lock:
-                if not self._queue:
-                    self._current = None
+            with self._work:
+                if not self._running and (not self._queue or self._closing):
                     self._runner = None
-                    self._save_state_locked()
-                    if self.active_gpu and self.phase not in {"stopping", "idle"}:
+                    if self.active_gpu and not self._closing and self.phase not in {"stopping", "idle"}:
                         self.arm_idle()
                     return
-                job = self._queue.popleft()
-                self._current = job
-                self._cancel = False
-                self._save_state_locked()
-            self._run_job(job)
-            with self._lock:
+                if (not self._queue or self._closing or self._releasing_all
+                        or any(not j.get("runtime_endpoint") for j in self._running.values())):
+                    self._work.wait()
+                    continue
+                first = self._queue[0]
+                if not _held_only(first["payload"]) and not self._running and not self._releasing:
+                    self._start_job_locked(first)
+                    continue
+                occupied = self._releasing | {j["runtime_endpoint"] for j in self._running.values()}
+                jobs = [j for j in self._queue if _held_only(j["payload"])
+                        and j["payload"].get("runtime_endpoint") not in occupied]
+                if not jobs:
+                    self._work.wait()
+                    continue
+                revision = self._schedule_revision
+            # Never hold the queue lock across an assignment-list request.
+            try:
+                sessions = self.colab.held_gpu_sessions()
+                error = ""
+            except Exception as exc:
+                sessions = {}
+                error = f"查询已持有 GPU 失败：{exc}"
+            with self._work:
+                if revision != self._schedule_revision:
+                    continue
+                available = {ep: session for ep, session in sessions.items() if ep not in occupied}
+                pinned = {j["payload"].get("runtime_endpoint") for j in jobs}
+                started = False
+                for job in jobs:
+                    endpoint = job["payload"].get("runtime_endpoint")
+                    if not endpoint:
+                        endpoint = next((ep for ep in available if ep not in pinned), next(iter(available), None))
+                    session = available.pop(endpoint, None)
+                    if not session and sessions and (not endpoint or endpoint in sessions):
+                        continue  # A matching card exists and is reserved by another job.
+                    reason = error or (f"指定端点 {endpoint} 不是已持有的 GPU" if endpoint else "当前没有已持有的 GPU")
+                    self._start_job_locked(job, session, "" if session else reason)
+                    started = True
+                if not started:
+                    # Woken immediately on enqueue/completion. Also notice new external assignments.
+                    self._work.wait(timeout=15)
+
+    def _start_job_locked(self, job: dict, session: SessionState | None = None, error: str = "") -> None:
+        self._queue.remove(job)
+        if session:
+            job.update(runtime_endpoint=session.endpoint, runtime_gpu=session.accelerator)
+        job.update(status="running", stage="provisioning", started_at=int(time.time()))
+        self._running[job["id"]] = job
+        self.cancel_idle()
+        self._update_running_phase_locked()
+        self._save_state_locked()
+        threading.Thread(target=self._job_worker, args=(job, session, error), daemon=True, name=job["id"]).start()
+
+    def _job_worker(self, job: dict, session: SessionState | None, error: str) -> None:
+        try:
+            self._run_job(job, session, error)
+        finally:
+            with self._work:
+                # Keep the endpoint reserved until a concurrent /cancel has finished interrupting it.
+                self._work.wait_for(lambda: not job.get("interrupting"))
+                self._running.pop(job["id"])
                 self._remember_job(job)
-                self._current = None
+                if not self._releasing_all and not job.get("release_all"):
+                    if self._running:
+                        self._update_running_phase_locked()
+                    elif job["status"] == "error":
+                        self.set_phase("error", job["error"])
+                    else:
+                        self.set_phase("ready" if self.active_gpu else "idle")
                 self._save_state_locked()
+                self._wake_runner_locked()
+
+    def _update_running_phase_locked(self) -> None:
+        if self._running and not self._releasing_all and not all(j.get("release_all") for j in self._running.values()):
+            generating = any(j["stage"] in {"generating", "downloading", "done"} for j in self._running.values())
+            self.set_phase("generating" if generating else "starting")
+
     def _stage(self, job: dict, stage: str) -> None:
-        job["stage"] = stage
-        job["progress"] = None
+        with self._lock:
+            job["stage"] = stage
+            job["progress"] = None
+            self._update_running_phase_locked()
 
     def _proxy_hooks(self, candidates: list[str], poll_rounds: int, poll_all_proxies: bool):
         configured_px = self.proxies.polling_routes(all_routes=poll_all_proxies)
@@ -1694,34 +1942,21 @@ class Studio:
             return [(configured_px[0][1], None)]
         return None
 
-    def _acquire_session(self, candidates: list[str], poll_rounds: int, poll_all_proxies: bool):
-        proxy_hooks = self._proxy_hooks(candidates, poll_rounds, poll_all_proxies)
-        try:
-            return self.colab.ensure_session(
-                gpu=candidates[0],
-                high_mem=True,
-                session_name=SESSION_NAME,
-                cancel_check=lambda: self._cancel,
-                fallback_gpus=candidates[1:] or None,
-                poll_rounds=poll_rounds,
-                proxy_hooks=proxy_hooks,
-            )
-        except TypeError:
-            return self.colab.ensure_session(
-                gpu=candidates[0],
-                high_mem=True,
-                session_name=SESSION_NAME,
-                cancel_check=lambda: self._cancel,
-                fallback_gpus=candidates[1:] or None,
-            )
+    def _acquire_session(self, candidates: list[str], poll_rounds: int, poll_all_proxies: bool, cancel_check=None):
+        return self.colab.ensure_session(
+            gpu=candidates[0], high_mem=True, session_name=SESSION_NAME,
+            cancel_check=cancel_check or (lambda: self._grab_canceled),
+            fallback_gpus=candidates[1:] or None, poll_rounds=poll_rounds,
+            proxy_hooks=self._proxy_hooks(candidates, poll_rounds, poll_all_proxies),
+        )
 
     def grab_card(self, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
         """Assign a Colab runtime from Settings and hold it. Does not run a job."""
         with self._lock:
-            if self._grabbing or self._current is not None or self._queue or self.phase in {"starting", "generating", "stopping"}:
+            if self._grabbing or self._running or self._releasing or self._releasing_all or self._closing or self._queue or self.phase in {"starting", "generating", "stopping"}:
                 raise StateConflict("当前有任务或正在申请算力，请稍后再抢卡")
             self._grabbing = True
-            self._cancel = False
+            self._grab_canceled = False
             self.phase = "starting"
             self.error = ""
             # A grab is not a queued job, so an armed idle timer would release the
@@ -1739,9 +1974,9 @@ class Studio:
         with self._lock:
             hold = (
                 bool(self.active_gpu)
-                and not self._cancel
+                and not self._grab_canceled
                 and self.phase not in {"stopping", "idle"}
-                and self._current is None
+                and not self._running
                 and not self._queue
             )
             minutes = self.idle_seconds // 60
@@ -1753,50 +1988,26 @@ class Studio:
         self.arm_idle()
         self.log(f"抢卡未成功，原运行时仍按空闲 {minutes} 分钟后释放")
 
-    def _release_late_session(self) -> None:
-        """Unassign a runtime that landed after the user had already released compute."""
-        release = getattr(self.colab, "release_all", None)
-        if not callable(release):
-            self.log("抢卡已取消，但无法释放晚到的运行时")
-            return
+    def _release_late_session(self, session: SessionState) -> None:
         try:
-            released = release(SESSION_NAME) or []
-            if not released:
-                released = release() or []
-        except TypeError:
-            try:
-                released = release() or []
-            except Exception as exc:
-                self.log(f"取消抢卡后释放新实例失败：{exc}")
-                return
+            with self._release_lock:
+                self.colab.discard_acquired_session(session)
+            self.log(f"已释放晚到的算力 {session.endpoint}")
         except Exception as exc:
-            self.log(f"取消抢卡后释放新实例失败：{exc}")
-            return
-        if released:
-            self.log("抢卡已取消，已释放晚到的 Colab 运行时：" + "、".join(released))
-        else:
-            self.log("抢卡已取消")
+            self.log(f"释放晚到的算力 {session.endpoint} 失败：{exc}")
+            self.set_phase("error", str(exc))
 
     def _grab_worker(self, pool: list[str], rounds: int, all_proxies: bool) -> None:
         try:
             self.log(f"开始抢卡：{'/'.join(pool)}，{rounds} 轮" + ("，全部代理" if all_proxies else ""))
             session = self._acquire_session(pool, rounds, all_proxies)
             with self._lock:
-                aborted = self._cancel or self.phase in {"stopping", "idle"}
-            if aborted:
-                self._release_late_session()
-                return
-            with self._lock:
-                if self._cancel or self.phase in {"stopping", "idle"}:
-                    aborted = True
-                else:
+                aborted = self._grab_canceled or self.phase in {"stopping", "idle"}
+                if not aborted:
                     self.active_gpu = f"{session.accelerator} ({session.machine_shape})"
-                    self.phase = "ready"
-                    self.error = ""
-                    self._grabbing = False
-                    aborted = False
+                    self.set_phase("ready")
             if aborted:
-                self._release_late_session()
+                self._release_late_session(session)
                 return
             self.colab.invalidate_status()
             if self.idle_seconds <= 0:
@@ -1807,26 +2018,53 @@ class Studio:
                 self.log(f"已持有 {session.accelerator}，空闲 {self.idle_seconds // 60} 分钟后自动释放。")
         except Exception as exc:
             with self._lock:
-                aborted = self.phase in {"stopping", "idle"} or self._cancel
+                aborted = self.phase in {"stopping", "idle"} or self._grab_canceled
             if aborted:
                 self.log("抢卡已取消：" + str(exc))
-                self._release_late_session()
             else:
                 self.log("抢卡失败：" + str(exc))
                 self.set_phase("error", str(exc)[:400])
                 self._rearm_idle_if_holding()
         finally:
-            with self._lock:
+            with self._work:
                 self._grabbing = False
+                self._wake_runner_locked()
 
-    def _run_job(self, job: dict) -> None:
+    def _legacy_job_session(self, p: dict, cancel_check: Callable[[], bool]):
+        candidates = list(p.get("gpu_pool") or [p["gpu"]])
+        if p.get("auto_fallback") and len(candidates) == 1:
+            order = (
+                ["H100", "G4", "A100", "L4", "T4"]
+                if (p["mode"] == "video" or p.get("model") in {"flux2-dev", "black-forest-labs/FLUX.2-dev"})
+                else ["A100", "H100", "G4", "L4", "T4"]
+            )
+            try:
+                rep = self.colab.status_report(blocking=False)
+            except TypeError:
+                rep = self.colab.status_report()
+            elig = [str(x).upper() for x in (rep.get("eligible_gpus") or [])]
+            for g in order:
+                if (not elig or g in elig) and g not in candidates:
+                    candidates.append(g)
+
+        poll_rounds = int(p.get("poll_rounds") or 1)
+        return self._acquire_session(candidates, poll_rounds, bool(p.get("poll_all_proxies")), cancel_check)
+
+    def _run_job(self, job: dict, session: SessionState | None = None, routing_error: str = "") -> None:
         p = job["payload"]
+
+        def canceled() -> bool:
+            return bool(job.get("cancel_requested"))
+
         job["status"] = "running"
         job["started_at"] = int(time.time())
         t0 = time.time()
-        tmpdir = Path(tempfile.mkdtemp(prefix="qp-job-"))
+        tmpdir = None
         try:
+            tmpdir = Path(tempfile.mkdtemp(prefix="qp-job-"))
             self.cancel_idle()
+            if job.get("recovered") and p.get("loras"):
+                p["loras"] = self.resolve_loras(p)
             if p.get("chain") and not p.get("chain_resolved"):
                 latest = self.store.latest("image")
                 refs = [source_image(self.store, latest["id"])] if latest else []
@@ -1837,44 +2075,41 @@ class Studio:
                              has_image=bool(refs), ref_count=len(refs))
                     self._save_state_locked()
                 self.log(f"接着改：以第 {int(latest['id'])} 号作品为参考图" if latest else "接着改：暂无历史图片，改为文生图")
-            if "idle_minutes" in p:
+            if "idle_minutes" in p and not _held_only(p):
                 with self._lock:
                     self.idle_seconds = max(0, int(p["idle_minutes"])) * 60
                     self._save_state_locked()
-            self.set_phase("starting")
             self._stage(job, "provisioning")
-            candidates = list(p.get("gpu_pool") or [p["gpu"]])
-            if p.get("auto_fallback") and len(candidates) == 1:
-                order = (
-                    ["H100", "G4", "A100", "L4", "T4"]
-                    if (p["mode"] == "video" or p.get("model") in {"flux2-dev", "black-forest-labs/FLUX.2-dev"})
-                    else ["A100", "H100", "G4", "L4", "T4"]
-                )
-                try:
-                    rep = self.colab.status_report(blocking=False)
-                except TypeError:
-                    rep = self.colab.status_report()
-                elig = [str(x).upper() for x in (rep.get("eligible_gpus") or [])]
-                for g in order:
-                    if (not elig or g in elig) and g not in candidates:
-                        candidates.append(g)
-
-            poll_rounds = int(p.get("poll_rounds") or 1)
-            session = self._acquire_session(candidates, poll_rounds, bool(p.get("poll_all_proxies")))
-            with self._lock:
-                self._save_state_locked()
-            self.active_gpu = f"{session.accelerator} ({session.machine_shape})"
-            if self._cancel:
+            if _held_only(p):
+                if not session:
+                    raise RuntimeError(routing_error or "当前没有已持有的 GPU")
+            else:
+                session = self._legacy_job_session(p, canceled)
+            with self._work:
+                if not job.get("runtime_endpoint"):
+                    job.update(runtime_endpoint=session.endpoint, runtime_gpu=session.accelerator)
+                    self._save_state_locked()
+                    self._wake_runner_locked()
+                if not job.get("release_all"):
+                    self.active_gpu = f"{session.accelerator} ({session.machine_shape})"
+            if canceled():
+                if job.get("release_all") and not _held_only(p):
+                    self._release_late_session(session)
                 raise RuntimeError("任务已取消")
 
             self._stage(job, "uploading")
-            self.log("上传远端执行脚本与任务配置到 Colab…")
-            self.colab.upload_file(session, self.worker_path, "content/colab_worker.py")
+            def upload(local: Path, remote_path: str) -> None:
+                if canceled():
+                    raise RuntimeError("任务已取消")
+                self.colab.upload_file(session, local, remote_path)
+
+            self.log(f"上传执行脚本与任务 {job['id']} 到 {session.endpoint}…")
+            upload(self.worker_path, "content/colab_worker.py")
             if p.get("engine") != "comfyui":
                 for module_path in self._worker_modules(p["mode"]):
-                    self.colab.upload_file(session, module_path, "content/" + module_path.name)
+                    upload(module_path, "content/" + module_path.name)
 
-            remote = dict(p)
+            remote = dict(p, gpu=session.accelerator, runtime_endpoint=session.endpoint)
             if p["mode"] == "video":
                 try:
                     remote["_h3_history"] = calibration(self.root / "out" / "telemetry" / "h3")
@@ -1902,11 +2137,11 @@ class Studio:
                     self.log(f"上传 {len(refs_to_upload)} 张参考图（合计 {total_kb} KB）…")
                 f0 = tmpdir / "reference.bin"
                 f0.write_bytes(refs_to_upload[0])
-                self.colab.upload_file(session, f0, "content/reference.bin")
+                upload(f0, "content/reference.bin")
                 for idx, blob in enumerate(refs_to_upload):
                     fi = tmpdir / f"reference_{idx}.bin"
                     fi.write_bytes(blob)
-                    self.colab.upload_file(session, fi, f"content/reference_{idx}.bin")
+                    upload(fi, f"content/reference_{idx}.bin")
                 remote["ref_count"] = len(refs_to_upload)
             else:
                 remote["has_image"] = False
@@ -1916,19 +2151,18 @@ class Studio:
                 f = tmpdir / "last_frame.bin"
                 f.write_bytes(last)
                 self.log(f"上传尾帧图（{len(last) // 1024} KB）…")
-                self.colab.upload_file(session, f, "content/last_frame.bin")
+                upload(f, "content/last_frame.bin")
             else:
                 remote["has_last_image"] = False
             if p.get("video_task"):
                 clip = self._ref_snapshot_path(job["id"], "video")
                 self.log(f"上传参考视频（{clip.stat().st_size // 1024} KB）…")
-                self.colab.upload_file(session, clip, "content/reference_video.mp4")
+                upload(clip, "content/reference_video.mp4")
                 remote["prompt"] = reference_prompt(remote["prompt"], p["video_task"], remote["ref_count"])
             job_file = tmpdir / "job.json"
             job_file.write_text(json.dumps(remote, ensure_ascii=False), encoding="utf-8")
-            self.colab.upload_file(session, job_file, "content/job.json")
+            upload(job_file, "content/job.json")
 
-            self.set_phase("generating")
             self._stage(job, "generating")
             t_infer_start = time.time()
             job["boot_s"] = round(t_infer_start - t0, 1)
@@ -1971,8 +2205,10 @@ class Studio:
                 job["progress"] = info
 
             self.colab.execute_code(
-                session, runner_code, cancel_check=lambda: self._cancel, idle_timeout=0.0, progress_cb=on_progress
+                session, runner_code, cancel_check=canceled, idle_timeout=0.0, progress_cb=on_progress
             )
+            if canceled():
+                raise RuntimeError("任务已取消")
             t_infer_end = time.time()
             job["infer_s"] = round(t_infer_end - t_infer_start, 1)
 
@@ -2005,7 +2241,7 @@ class Studio:
             if any(sources):
                 meta["source_rounds"] = list(dict.fromkeys(rid for rid in sources if rid))
             meta["ref_count"] = remote.get("ref_count", 1 if remote.get("has_image") else 0)
-            meta["job_id"] = job["id"]
+            meta.update(job_id=job["id"], gpu=session.accelerator, runtime_endpoint=session.endpoint)
             meta["boot_s"] = job.get("boot_s")
             meta["infer_s"] = job.get("infer_s")
             if job.get("h3_attempt"):
@@ -2024,17 +2260,18 @@ class Studio:
                 meta.update(width=result.width, height=result.height, edit_source_id=source_id, source_rounds=[source_id],
                             media_operation="masked_edit", edit_mask=p["edit_mask"],
                             sampling_width=p["width"], sampling_height=p["height"])
-            rid = self.store.save(out, "video" if video else "image", meta, thumb)
-            job["round_id"] = rid
+            with self._lock:
+                if canceled():
+                    raise RuntimeError("任务已取消")
+                rid = self.store.save(out, "video" if video else "image", meta, thumb)
+                job.update(round_id=rid, status="done")
             if job.get("h3_attempt"):
                 self._record_memory(job, dict(v=2, attempt=job["h3_attempt"], seq=-1, event="host_terminal",
                                               status="ok", round_id=rid, duration_s=meta["duration_s"],
                                               boot_s=meta["boot_s"], infer_s=meta["infer_s"],
                                               queue_wait_s=max(0, job["started_at"] - job.get("created_at", job["started_at"]))))
-            job["status"] = "done"
             self._stage(job, "done")
             self.colab.invalidate_status()
-            self.set_phase("ready")
             hold = (
                 "已设为保持持有，不会自动释放。"
                 if self.idle_seconds <= 0
@@ -2045,19 +2282,20 @@ class Studio:
                 f"模型常驻 Kernel，{hold}"
             )
         except Exception as exc:
-            canceled = self._cancel or "取消" in str(exc)
+            was_canceled = canceled() or "取消" in str(exc)
+            if self._closing:
+                exc = RuntimeError("服务重启，任务已中断")
+                was_canceled = False
             if p.get("mode") == "video":
                 self._record_memory(job, {"v": 2, "attempt": job.get("h3_attempt", "host"), "seq": -1,
-                                          "event": "host_terminal", "status": "canceled" if canceled else "error",
+                                          "event": "host_terminal", "status": "canceled" if was_canceled else "error",
                                           "kernel_restart": "kernel restarting" in str(exc).lower()})
-            job["status"] = "canceled" if canceled else "error"
+            job["status"] = "canceled" if was_canceled else "error"
             job["error"] = str(exc)[:400]
-            self.log(("已取消：" if canceled else "失败：") + str(exc))
-            if not canceled:
+            self.log(f"任务 {job['id']} " + ("已取消：" if was_canceled else "失败：") + str(exc))
+            if not was_canceled:
                 self.log(traceback.format_exc().splitlines()[-1])
             self.colab.invalidate_status()
-            if self.phase != "stopping":
-                self.set_phase("ready" if canceled and self.active_gpu else ("idle" if canceled else "error"), "" if canceled else str(exc))
         finally:
             job["finished_at"] = int(time.time())
             job["retryable"] = (job["status"] == "error" and not p.get("workflow_run_id") and not p.get("operation_id")
@@ -2067,12 +2305,21 @@ class Studio:
             job.pop("last_ref", None)
             if not job["retryable"]:
                 self._cleanup_job_refs(job["id"])
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
 
     # ── snapshot ──────────────────────────────────────────────────────
 
+    def job_stage_on(self, endpoint: str) -> str | None:
+        snapshot = self.snapshot()
+        for job in snapshot.get("running", [snapshot.get("current")]):
+            if job and job.get("runtime_endpoint") == endpoint and job["status"] == "running":
+                return job["stage"]
+        return None
+
     def snapshot(self) -> dict:
         with self._lock:
+            running = [self._job_public(j) for j in self._running.values()]
             return {
                 "phase": self.phase,
                 "error": self.error,
@@ -2080,11 +2327,13 @@ class Studio:
                 "active_gpu": self.active_gpu,
                 "idle_minutes": 0 if self.idle_seconds <= 0 else self.idle_seconds // 60,
                 "idle_deadline": int(self.idle_deadline) if self.idle_deadline else None,
-                "current": self._job_public(self._current),
+                "current": running[0] if running else None,
+                "running": running,
+                "releasing_endpoints": sorted(self._releasing),
                 "queue": [self._job_public(j) for j in self._queue],
                 "history": [self._job_public(j) for j in list(self._history)[:10]],
             }
 
     def busy(self) -> bool:
         with self._lock:
-            return self._current is not None or bool(self._queue)
+            return bool(self._running or self._queue)

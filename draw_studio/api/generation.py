@@ -6,6 +6,8 @@ from fastapi import APIRouter, Body, HTTPException
 
 from .. import release_version
 from ..colab.client import ColabOAuthError
+from ..colab.resources import ResourceReport
+from ..errors import StateConflict
 from ..gallery import TRASH_DAYS
 from ..generation.catalog import (
     COMFY_BUILTIN_PRESETS, COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
@@ -39,7 +41,7 @@ def status(s: State, log_since: int = 0) -> responses.StudioStatus:
     logs, seq = s.log.since(log_since)
     return {**s.studio.snapshot(), "logs": logs, "log_seq": seq,
             "gallery_rev": s.store.rev, "latest": s.store.latest(), "references": s.studio.refs_report(),
-            "recent_models": s.studio.recent_models(), "comfy_presets": s.studio.comfy_presets(),
+            "recent_models": s.studio.recent_models(), "recent_loras": s.studio.recent_loras(), "comfy_presets": s.studio.comfy_presets(),
             "studio_presets": s.studio.studio_presets(), "workflow_active": s.workflows.active_summary(),
             "proxy": s.studio.proxies.state(), "colab": s.colab.status_report(blocking=False), "server_time": int(time.time())}
 
@@ -108,7 +110,7 @@ def generate(body: dict, s: State) -> responses.GenerationResult:
 @readable(router, "/queue")
 def queue(s: State) -> responses.Queue:
     snap = s.studio.snapshot()
-    return {k: snap[k] for k in ("current", "queue", "history")}
+    return {k: snap[k] for k in ("current", "running", "queue", "history")}
 
 
 @router.post("/queue/clear")
@@ -139,10 +141,16 @@ def delete_failed_job(job_id: str, s: State) -> responses.Ok:
 
 
 @router.delete("/queue/{job_id}")
-@router.post("/queue/{job_id}/cancel")
 def unqueue(job_id: str, s: State) -> responses.Ok:
     if not s.studio.remove_queued(job_id):
         raise HTTPException(404, "队列里没有这个任务（可能已开始运行，请用 /api/stop）")
+    return {"ok": True}
+
+
+@router.post("/queue/{job_id}/cancel")
+def cancel_job(job_id: str, s: State) -> responses.Ok:
+    if not s.studio.cancel_job(job_id):
+        raise HTTPException(404, "没有这个待处理任务")
     return {"ok": True}
 
 
@@ -153,7 +161,19 @@ def stop(s: State, body: dict = Body(default_factory=dict)) -> responses.Ok:
 
 
 @router.post("/release")
-def release(s: State) -> responses.Ok:
+def release(s: State, body: dict = Body(default_factory=dict)) -> responses.ReleaseResult:
+    if body:
+        if set(body) != {"endpoint"}:
+            raise ValueError("请指定要释放的算力端点")
+        if not s.colab.has_credentials():
+            raise ValueError("请先在设置中授权 Google Colab")
+        try:
+            released = s.studio.release_endpoint(body["endpoint"])
+        except (ValueError, StateConflict):
+            raise
+        except Exception as exc:
+            raise HTTPException(502, "释放算力失败：" + redact_secrets(str(exc))[:260]) from exc
+        return {"ok": True, "endpoint": body["endpoint"], "released": released}
     threading.Thread(target=s.studio.release_all, daemon=True).start()
     return {"ok": True}
 
@@ -182,17 +202,37 @@ def delete_comfy(preset_id: str, s: State) -> responses.ChangedComfyPresets:
     return {"ok": True, "presets": items}
 
 
+@router.post("/loras/check")
+def check_loras(body: dict, s: State) -> responses.LoraChecks:
+    return {"checks": s.studio.check_loras(body)}
+
+
+@readable(router, "/loras/recent")
+def recent_loras(s: State) -> responses.RecentLoras:
+    return {"recent_loras": s.studio.recent_loras()}
+
+
+@router.post("/loras/recent")
+def save_recent_lora(body: dict, s: State) -> responses.RecentLoras:
+    return {"recent_loras": s.studio.save_recent_lora(body)}
+
+
 @router.post("/hf/list-loras")
 def list_loras(body: dict, s: State) -> responses.ModelFiles:
-    try:
-        return {"files": s.studio.list_hf_safetensors(str(body.get("repo_id") or ""))}
-    except RuntimeError as exc:
-        raise HTTPException(400, redact_secrets(str(exc))) from exc
+    return {"files": s.studio.list_hf_safetensors(str(body.get("repo_id") or ""), body.get("revision") or "main")}
 
 
 @readable(router, "/colab/status")
 def colab_status(s: State) -> responses.ColabStatus:
     return s.colab.status_report(force=True, blocking=True)
+
+
+@router.get("/colab/resources")
+def colab_resources(s: State, endpoint: str | None = None) -> ResourceReport:
+    report = s.colab.resource_report(endpoint)
+    if report.state == "held" and report.endpoint:
+        report.job_stage = s.studio.job_stage_on(report.endpoint)
+    return report
 
 
 @router.post("/colab/auth/start")

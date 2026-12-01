@@ -10,6 +10,7 @@ import { Library } from './features/library/Library'
 import { MediaEditor } from './features/library/MediaEditor'
 import { CleanupSheet, CompareSheet, LibrarySheet, Lightbox, PickerSheet, TrashSheet } from './features/library/Sheets'
 import { SettingsSheet } from './features/settings/Settings'
+import { CardMonitor } from './features/settings/CardMonitor'
 import { LogsSheet } from './features/console/Logs'
 import { WorkflowWorkspace } from './features/workflow/Workflow'
 import { Login } from './features/login/Login'
@@ -19,7 +20,9 @@ import { cx } from './lib/util'
 export function App() {
   const [hash, setHash] = useState(location.hash)
   useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f) }, [])
-  if (hash === '#login') return <Login />
+  if (hash === '#login' || hash.startsWith('#login?')) return <Login />
+  const view = new URLSearchParams(hash.slice(1))
+  if (view.has('monitor')) return <CardMonitor key={hash} endpoint={view.get('monitor') || null} />
   return <Studio />
 }
 
@@ -178,7 +181,8 @@ function usePasteUpload() {
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       const s = useStore.getState()
-      if (s.workspace === 'workflow' || s.sheet) return
+      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('.workflow-agent')) ||
+          s.workspace === 'workflow' || s.sheet) return
       const f = [...(e.clipboardData?.files || [])].find(x => /^image\/(png|jpeg|webp)$/.test(x.type))
       if (!f) return
       e.preventDefault()

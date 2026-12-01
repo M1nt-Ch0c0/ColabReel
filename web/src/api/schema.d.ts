@@ -48,6 +48,8 @@ export interface components {
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
             operation_id?: string | null;
+            /** Attachments */
+            attachments?: components["schemas"]["ChatImageRef"][];
             /**
              * State
              * @constant
@@ -183,6 +185,8 @@ export interface components {
         AgentTurn: {
             /** Message */
             message: string;
+            /** Images */
+            images?: (components["schemas"]["ChatImageUpload"] | components["schemas"]["ChatImageRef"])[];
             /** History */
             history?: components["schemas"]["AgentMessage"][];
             /** Workflow */
@@ -278,6 +282,22 @@ export interface components {
             ok: boolean;
             /** Custom */
             custom: components["schemas"]["WorkflowDefinition"][];
+        };
+        /** ChatImageRef */
+        ChatImageRef: {
+            /** Name */
+            name: string;
+            /** Id */
+            id: string;
+            /** Size */
+            size: number;
+        };
+        /** ChatImageUpload */
+        ChatImageUpload: {
+            /** Name */
+            name: string;
+            /** Data Url */
+            data_url: string;
         };
         /** Cleanup */
         Cleanup: {
@@ -504,6 +524,8 @@ export interface components {
         };
         /** CreativeLora */
         CreativeLora: {
+            /** Revision */
+            revision?: string | null;
             /** Repo Id */
             repo_id: string;
             /** Weight Name */
@@ -549,6 +571,17 @@ export interface components {
             matched_rule: number;
             /** Minor Gate */
             minor_gate: boolean;
+        };
+        /** DeviceUsage */
+        DeviceUsage: {
+            /** Name */
+            name: string | null;
+            /** Utilization Percent */
+            utilization_percent: number | null;
+            /** Used Bytes */
+            used_bytes: number | null;
+            /** Total Bytes */
+            total_bytes: number | null;
         };
         /** DshCommandItem */
         DshCommandItem: {
@@ -771,6 +804,15 @@ export interface components {
             /** Busy */
             busy: boolean;
         };
+        /** HeldInstance */
+        HeldInstance: {
+            /** Endpoint */
+            endpoint: string;
+            /** Gpu */
+            gpu: string;
+            /** Shape */
+            shape: string;
+        };
         /** InlineRewrite */
         InlineRewrite: {
             /** Shot Ids */
@@ -812,6 +854,38 @@ export interface components {
             /** Providers */
             providers: components["schemas"]["ProviderInfo"][];
             active: components["schemas"]["Selection"] | null;
+        };
+        /** Lora */
+        Lora: {
+            /** Repo Id */
+            repo_id: string;
+            /** Weight Name */
+            weight_name: string;
+            /** Revision */
+            revision?: string;
+            /** Scale */
+            scale: number;
+        };
+        /** LoraCheck */
+        LoraCheck: {
+            /** Repo Id */
+            repo_id: string;
+            /** Weight Name */
+            weight_name: string;
+            /** Revision */
+            revision: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "compatible" | "mismatch" | "unknown";
+            /** Reason */
+            reason: string;
+        };
+        /** LoraChecks */
+        LoraChecks: {
+            /** Checks */
+            checks: components["schemas"]["LoraCheck"][];
         };
         /** MaskInput */
         MaskInput: {
@@ -1384,6 +1458,8 @@ export interface components {
         /** Queue */
         Queue: {
             current: components["schemas"]["QueueJob"] | null;
+            /** Running */
+            running: components["schemas"]["QueueJob"][];
             /** Queue */
             queue: components["schemas"]["QueueJob"][];
             /** History */
@@ -1409,6 +1485,10 @@ export interface components {
             workflow: string | null;
             /** Gpu */
             gpu: string;
+            /** Held Only */
+            held_only: boolean;
+            /** Runtime Endpoint */
+            runtime_endpoint: string;
             /** Width */
             width: number;
             /** Height */
@@ -1442,6 +1522,11 @@ export interface components {
             retried_as: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** RecentLoras */
+        RecentLoras: {
+            /** Recent Loras */
+            recent_loras: components["schemas"]["Lora"][];
         };
         /** RecentModels */
         RecentModels: {
@@ -1484,6 +1569,51 @@ export interface components {
             video: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** ReleaseResult */
+        ReleaseResult: {
+            /** Ok */
+            ok: boolean;
+            /** Endpoint */
+            endpoint?: string;
+            /** Released */
+            released?: boolean;
+        };
+        /** ResourceReading */
+        ResourceReading: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "online" | "metrics_unavailable" | "access_denied" | "unreachable";
+            /**
+             * Kernel
+             * @enum {string}
+             */
+            kernel: "not_started" | "idle" | "busy" | "starting" | "unknown";
+            /** Sampled At */
+            sampled_at: number | null;
+            /** Gpus */
+            gpus: components["schemas"]["DeviceUsage"][];
+            /** Ram Used Bytes */
+            ram_used_bytes: number | null;
+            /** Ram Total Bytes */
+            ram_total_bytes: number | null;
+        };
+        /** ResourceReport */
+        ResourceReport: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "held" | "empty" | "released" | "not_connected" | "inventory_unavailable";
+            /** Instances */
+            instances: components["schemas"]["HeldInstance"][];
+            /** Endpoint */
+            endpoint?: string | null;
+            reading?: components["schemas"]["ResourceReading"] | null;
+            /** Job Stage */
+            job_stage?: string | null;
         };
         /** RestoredMedia */
         RestoredMedia: {
@@ -1872,10 +2002,14 @@ export interface components {
         /** StudioStatus */
         StudioStatus: {
             current: components["schemas"]["QueueJob"] | null;
+            /** Running */
+            running: components["schemas"]["QueueJob"][];
             /** Queue */
             queue: components["schemas"]["QueueJob"][];
             /** History */
             history: components["schemas"]["QueueJob"][];
+            /** Releasing Endpoints */
+            releasing_endpoints: string[];
             /** Phase */
             phase: string;
             /** Error */
@@ -1896,6 +2030,8 @@ export interface components {
             gallery_rev: number;
             latest: components["schemas"]["MediaItem"] | null;
             references: components["schemas"]["References"];
+            /** Recent Loras */
+            recent_loras: components["schemas"]["Lora"][];
             /** Recent Models */
             recent_models: string[];
             /** Comfy Presets */
@@ -1964,6 +2100,8 @@ export interface components {
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
             operation_id?: string | null;
+            /** Attachments */
+            attachments?: components["schemas"]["ChatImageRef"][];
             /**
              * State
              * @enum {string}
@@ -1973,6 +2111,8 @@ export interface components {
             instructions?: string | null;
             /** Images */
             images?: string[];
+            /** Error Code */
+            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
         };
         /** TokenState */
         TokenState: {

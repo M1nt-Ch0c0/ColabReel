@@ -1,6 +1,7 @@
 // 全局状态。服务端数据以轮询为准，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError } from '../api/client'
+import { checkLoras, loraCheckKey } from '../lib/loraCheck'
 import { videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
@@ -28,7 +29,7 @@ export interface Draft {
   editMask: EditMask | null
   maskId: string | null
   loras: Lora[]
-  gpu: string
+  gpu: string; runtimeEndpoint?: string
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -44,7 +45,9 @@ function modelLink(link: SavedModelLink | undefined): string {
   return typeof link === 'string' ? link.trim() : link?.raw?.trim() || link?.url?.trim() || ''
 }
 
-export function comfyDraftFields(comfy: Round['comfy']) {
+type ComfyDraft = Pick<Draft, 'comfyTemplate' | 'comfyDiff' | 'comfyTe' | 'comfyVae' | 'comfySampler' | 'comfyScheduler' | 'comfyClipType' | 'comfyDenoise'>
+
+export function comfyDraftFields(comfy: Round['comfy']): ComfyDraft {
   return {
     comfyTemplate: comfy?.template || EMPTY_DRAFT.comfyTemplate,
     comfyDiff: modelLink(comfy?.diffusion), comfyTe: modelLink(comfy?.text_encoder), comfyVae: modelLink(comfy?.vae),
@@ -53,7 +56,7 @@ export function comfyDraftFields(comfy: Round['comfy']) {
   }
 }
 
-export function comfyPayload(draft: Draft): ComfyConfig {
+export function comfyPayload(draft: ComfyDraft): ComfyConfig {
   return {
     template: draft.comfyTemplate, diffusion: draft.comfyDiff.trim(), text_encoder: draft.comfyTe.trim(), vae: draft.comfyVae.trim(),
     sampler: draft.comfySampler, scheduler: draft.comfyScheduler, clip_type: draft.comfyClipType, denoise: draft.comfyDenoise,
@@ -110,6 +113,7 @@ interface Store {
 
 let toastSeq = 1
 let saveTimer = 0
+const pendingLoraSubmissions = new Set<string>()
 let booting: Promise<void> | null = null
 let statusRequest = 0
 let dshRequest = 0
@@ -276,7 +280,7 @@ export const useStore = create<Store>((set, get) => ({
     finally { set({ videoRefBusy: false }) }
   },
   generate: async () => {
-    const { draft, status, cfg, toast, promptHist } = get()
+    const { draft, draftRevision, workspace, status, cfg, toast, promptHist } = get()
     const v = get().workspace === 'video'
     const refs = status?.references
     if (status?.phase === 'starting' && !status.current) { toast('正在抢卡，等算力就绪后再生成', 'err'); return }
@@ -290,10 +294,17 @@ export const useStore = create<Store>((set, get) => ({
     if (v && draft.workflow === 'fl2va' && !firstFrame && !refs?.last.set) { toast('请设置首帧或尾帧', 'err'); return }
     const needsImage = v ? draft.workflow === 'ref2va' && (!videoTask || videoTask === 'motion') : draft.useRef && !draft.chain && !draft.editMask
     if (needsImage && !refs?.first.set) { toast(videoTask === 'motion' ? '请添加一张人设图' : '请上传参考图，或从作品库选一张', 'err'); return }
-    const held = (status?.colab.sessions || []).map(s => s.gpu.toUpperCase())
-    const gpu = held.includes(draft.gpu) ? draft.gpu : held[0] || draft.gpu
+    const held = (status?.colab.sessions || []).filter(s => cfg?.gpus.some(g => g.id === s.gpu))
+    const selected = held.find(s => s.endpoint === draft.runtimeEndpoint)
+    if (draft.runtimeEndpoint && !selected) { toast('所选算力已释放，请重新选择', 'err'); return }
+    if (status?.colab.authed && !held.length) { toast('请先持有一张 GPU', 'err'); get().openSheet('settings'); return }
+    const gpu = (selected || held.find(s => s.gpu === draft.gpu) || held[0])?.gpu || draft.gpu
+    const sameModel = held.filter(s => s.gpu === gpu)
+    const endpoint = selected?.endpoint || (sameModel.length > 1 ? sameModel[0].endpoint : '')
+
     const p: GeneratePayload = {
       mode: v ? 'video' : 'image', prompt: draft.prompt.trim(), negative: draft.negative, idea: draft.idea.trim(),
+      ...(endpoint ? { runtime_endpoint: endpoint, held_only: true } : {}),
       gpu, gpu_pool: [gpu], poll_rounds: 1, poll_all_proxies: false,
       width: draft.width, height: draft.height, steps: draft.steps, cfg: draft.cfg,
       seed: draft.seed === '' ? -1 : +draft.seed, count: draft.count,
@@ -311,7 +322,19 @@ export const useStore = create<Store>((set, get) => ({
       if (draft.engine === 'comfyui') p.comfy = comfyPayload(draft)
       else { p.model = draft.model.trim(); p.custom_transformer_repo = draft.ggufRepo.trim(); p.custom_transformer_file = draft.ggufFile.trim() }
     }
+    const submission = p.loras.length ? `${workspace}/${draftRevision}` : ''
+    if (submission && pendingLoraSubmissions.has(submission)) return
+    if (submission) pendingLoraSubmissions.add(submission)
     try {
+      if (submission) {
+        const checks = await checkLoras(loraCheckKey(p, p.loras))
+        if (get().draftRevision !== draftRevision || get().workspace !== workspace) {
+          toast('生成参数已更改，请重新提交')
+          return
+        }
+        const mismatch = checks.find(c => c.status === 'mismatch')
+        if (mismatch) { toast(`LoRA 不匹配：${mismatch.reason}`, 'err'); return }
+      }
       const r = await api.generate(p)
       const hist = [p.prompt, ...promptHist.filter(h => h !== p.prompt)].slice(0, 15)
       lsSet(LS_KEYS.phist, hist); set({ promptHist: hist, viewing: null })
@@ -319,9 +342,10 @@ export const useStore = create<Store>((set, get) => ({
       if (cfg) { /* 触达 */ }
       get().refresh()
     } catch (e) { toast(e instanceof Error ? e.message : '提交失败', 'err') }
+    finally { pendingLoraSubmissions.delete(submission) }
   },
   applyPreset: p => {
-    const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu }
+    const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu, runtimeEndpoint: undefined }
     if (p.loras) d.loras = p.loras
     if (p.mode === 'video') { d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = videoOffloadMode(p); d.precision = p.h3_precision || 'bf16'; set({ workspace: 'video' }) }
     else {
@@ -379,10 +403,12 @@ function sanitizeContextLora(row: Lora, maxScale: number): Lora | null {
   if (!rawRepo) return null
   let repo = rawRepo.replace(/^\/+|\/+$/g, '')
   let weight = row.weight_name.trim()
-  const hf = rawRepo.match(/^(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf-mirror\.com|hf\.co)\/(?:models\/)?([^/]+\/[^/]+)\/(?:blob|resolve|raw)\/[^/]+\/(.+?)(?:[?#].*)?$/i)
+  let revision = row.revision
+  const hf = rawRepo.match(/^(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf-mirror\.com|hf\.co)\/(?:models\/)?([^/]+\/[^/]+)\/(?:blob|resolve|raw)\/([^/]+)\/(.+?)(?:[?#].*)?$/i)
   if (hf) {
     repo = hf[1]
-    weight = weight || safeDecode(hf[2]).trim()
+    revision = safeDecode(hf[2])
+    weight = weight || safeDecode(hf[3]).trim()
   } else {
     const parsed = parseHfLink(rawRepo)
     if (parsed && parsed.repo !== '直链') {
@@ -405,7 +431,7 @@ function sanitizeContextLora(row: Lora, maxScale: number): Lora | null {
     }
   }
   if (!HF_REPO_RE.test(repo) || repo.length > 160) return null
-  return { repo_id: repo, weight_name: weight.slice(0, 360), scale: clampFloat(row.scale, 0, maxScale, 1) }
+  return { repo_id: repo, weight_name: weight.slice(0, 360), ...(revision && revision !== 'main' ? { revision } : {}), scale: clampFloat(row.scale, 0, maxScale, 1) }
 }
 
 export function assistantComposerContext(): ComposerContext {
@@ -485,7 +511,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
     if (typeof changes[field] === 'number') patch[field] = changes[field]
   }
   if (changes.seed != null) patch.seed = String(changes.seed)
-  if (changes.loras) patch.loras = changes.loras.map(row => ({ ...row, scale: row.scale ?? 1 }))
+  if (changes.loras) patch.loras = changes.loras.map(row => ({ ...row, revision: row.revision ?? undefined, scale: row.scale ?? 1 }))
   if (workspace === 'image') {
     if (changes.engine) patch.engine = changes.engine
     if (changes.comfy) Object.assign(patch, comfyDraftFields({ ...comfyPayload(draft), ...Object.fromEntries(

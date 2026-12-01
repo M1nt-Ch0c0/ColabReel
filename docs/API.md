@@ -81,7 +81,9 @@ H="Authorization: Bearer $QP_TOKEN"
 | `error_id` | 本次失败的唯一标识，同一次失败在轮询中保持一致。其他状态为 null。 |
 | `active_gpu` | 当前占用的 Colab GPU，比如 `"A100 (HIGH_RAM)"` |
 | `idle_minutes`, `idle_deadline` | 空闲自动释放的分钟数（`0` 为永不超期），以及预计释放的时间点（没在倒计时或永不超期就是 `null`） |
-| `current` | 正在跑的任务（结构见 [任务对象](#任务对象)），没有就是 `null` |
+| `current` | 最早开始且仍在运行的任务，空闲时为 `null` |
+| `running` | 所有运行任务，分别报告 `runtime_endpoint`、阶段和进度 |
+| `releasing_endpoints` | 正在单独释放的端点列表 |
 | `queue` | 排队中的任务数组（持久化在 `out/queue.json`，服务重启后自动恢复） |
 | `history` | 最近 10 个已结束的任务（持久化在 `out/queue.json`） |
 | `logs`, `log_seq` | 新增日志行、最新日志序号 |
@@ -185,6 +187,8 @@ H="Authorization: Bearer $QP_TOKEN"
 | `negative` | string | `""` | 负面提示词，≤ 1200 字 |
 | `gpu` | string | `A100` | `A100` / `H100` / `G4` / `L4` / `T4` |
 | `gpu_pool` | array | `[gpu]` | 指定轮询的 GPU 列表（按顺序优先，如 `["G4","H100"]`） |
+| `held_only` | bool | false | 为 true 或带有 `workflow_run_id` 时，只使用已持有 GPU。所有卡忙时排队，未持有 GPU 时任务报错 |
+| `runtime_endpoint` | string | 空 | 可指定 `colab.sessions[].endpoint` 精确绑定一张卡。在已持有模式中留空会自动选择空闲 GPU |
 | `poll_rounds` | int | 1 | 轮询轮数（1–10） |
 | `poll_all_proxies` | bool | false | `true` 时每轮依次切换全部已配置的代理 |
 | `auto_fallback` | bool | false | 兼容旧版：`gpu_pool` 仅 1 张卡且为 `true` 时自动顺延尝试其余有权限的 GPU |
@@ -250,14 +254,15 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/queue` | `{"current":…, "queue":[…], "history":[…]}` |
+| GET | `/api/queue` | `{"current":…, "running":[…], "queue":[…], "history":[…]}` |
 | GET | `/api/queue/<job_id>/memory` | H3 v2 尝试记录，含计划、各阶段 GPU/主存、耗时、重试与终态；历史任务没有遥测时返回 404。 |
-| DELETE | `/api/queue/<job_id>` | 把排队中的任务移出队列（也可以用 `POST /api/queue/<job_id>/cancel`）。已经在跑的任务返回 `404`，要用 `/api/stop` |
+| DELETE | `/api/queue/<job_id>` | 移出排队中的任务，已开始运行时返回 404 |
+| POST | `/api/queue/<job_id>/cancel` | 取消该 ID 的排队或运行任务 |
 | POST | `/api/queue/<job_id>/retry` | 以该次提交的种子、参数和素材重试一条 `retryable=true` 的失败任务。返回 202 和 `{"id":"新任务编号"}`。重复调用返回同一编号。工作流按步骤重试 |
 | DELETE | `/api/queue/history/<job_id>` | 删除一条仍可重试的失败任务及其素材快照，返回 `{"ok":true}`。找不到历史记录时返回 404，记录已重试或不可重试时返回 409 |
 | POST | `/api/queue/clear` | 清空队列，返回 `{"ok":true,"removed":N}` |
 | POST | `/api/stop` | 取消当前任务。body `{"clear_queue": true}` 会同时清空队列 |
-| POST | `/api/release` | 马上释放所有 Colab 运行时（停止消耗 CU），同时清空队列。异步执行，看 `phase` 变化 |
+| POST | `/api/release` | 传 `{"endpoint":"…"}` 同步释放单卡，返回 `{ok, endpoint, released}`。已释放时 `released=false`，有任务占用或排队指定此卡时返回 409，上游失败返回 502。空请求体或 `{}` 异步停止所有任务、清空队列并释放全部实例，可轮询 `phase` |
 
 ---
 
@@ -383,11 +388,41 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/colab/auth/complete` | `{"code":"4/0A…"}`，成功后返回 Colab 状态并自动唤醒待跑队列 |
 | POST | `/api/colab/auth/logout` | 删掉服务器上保存的 Colab 凭据 |
 | POST | `/api/colab/hf-token` | `{"token":"hf_…"}` 保存，空字符串表示清除。格式不对返回 400 |
-| POST | `/api/hf/list-loras` | `{"repo_id":"owner/repo"}` → `{"files":["a.safetensors",…]}` |
+| POST | `/api/hf/list-loras` | `{"repo_id":"owner/repo","revision":"main"}` → `{"files":["a.safetensors",…]}`，省略分支使用 main |
+| POST | `/api/loras/check` | 提交 `mode`、`engine`、`model`、`comfy` 与 `loras`。`checks` 按挂载顺序返回 `repo_id`、`weight_name`、`revision`、`status` 和 `reason`。状态为 `compatible`、`mismatch` 或 `unknown` |
+| GET / POST | `/api/loras/recent` | 读取记录或保存一个 `{repo_id,weight_name,scale,revision?}` 挂载。返回 `recent_loras`，同一仓库、分支与文件更新强度并移到最前 |
 
-## 8. 工作流中的视频参考
+### `GET /api/colab/resources?endpoint=<endpoint>`
 
-`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时支持 `video_round_id`、`video_task`（`edit`、`continue`、`motion`）和 `extra_ref_sources`（上游图片步骤 ID 列表）。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。也可以用 `video_from` 替代 `video_round_id`，选择前面的 `video_gen` 或 `video_stitch` 步骤。保存或更新工作流时会校验这一引用，删除被引用的步骤或把它移到引用方之后会报错。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。工作流读取自己的配置与上游产出，创作台的参考槽可独立使用。
+读取当前 Colab 账号已分配的实例，遵循工作台的 Cookie / Bearer 认证。用 `sessions[].endpoint` 的原值进行 URL 编码，省略参数时选取列表中的第一台。响应的 `instances` 包含各台的 endpoint、GPU 型号和规格。状态 `held` 表示选中实例仍在列表中，`empty` 表示账号没有实例，`released` 表示指定 endpoint 已不在当前账号列表中。缺少 Colab 授权时返回 `not_connected`，查询列表失败时返回 `inventory_unavailable`。
+
+- `reading.gpus[]` 提供设备名、利用率百分数和显存已用 / 总字节数。远端主机内存的已用值由 `memory.totalBytes - memory.freeBytes` 算出。缺失数值为 `null`，真实零值为 `0`。
+- `reading.sampled_at` 是工作台收到最近一次有效指标的 Unix 秒数。缓存命中或读取失败时保留原时间。失败时当前指标清空，`reading.status` 区分指标缺失、访问受限和实例失联。
+- `reading.kernel` 来自所选实例的 Jupyter 内核列表。空列表为 `not_started`，全部空闲为 `idle`，任一忙碌为 `busy`。工作台确认当前任务使用同一 endpoint 时附上 `job_stage`，其他实例上的内核活动独立显示。
+
+工作台从经过 OAuth 认证的 `GET /tun/m/assignments` 获取运行时代理地址和凭据，随后对选中实例发送 `GET /api/colab/resources` 和 `GET /api/kernels`。Colab 扩展在服务器进程中读取 NVIDIA 和系统内存指标，返回带 XSSI 前缀的 JSON。实例列表和各卡采样分别缓存 5 秒，同一卡的并发请求共享采样。[Colab 扩展路由与资源处理器](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_handlers.py) · [指标字段及单位](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_resource_monitor.py)
+
+## 8. 工作流节点与执行
+
+`GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types` 和表示多输入的 `multiple`。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入填有序的 ID 数组，断开时写 `[]`。数组中的顺序决定参考图顺序。画布位置与步骤列表顺序均可自由调整。
+
+| 输入字段 | 接收节点 | 来源节点 |
+|---|---|---|
+| `scenes_from` | 网页找图、生图、H3 提示词、生视频 | `llm_script` |
+| `ref_sources` | 生图 | `asset_input`、`web_asset_fetch`、`image_gen` |
+| `keyframe_from` | H3 提示词、生视频 | `image_gen` |
+| `extra_ref_sources` | H3 提示词、生视频 | `asset_input`、`web_asset_fetch`、`image_gen` |
+| `prompts_from` | 生视频 | `h3_prompt` |
+| `video_from` | H3 提示词、生视频 | `video_gen`、`video_stitch` |
+| `clips_from` | 剪辑合成 | `video_gen` |
+
+脚本与 H3 的 `instruction`、网页找图的 `url` / `search_query` / `instruction` 和生图的 `prompt_template` 会展开模板。允许用 `{{节点ID}}` 引用整个输出，用 `{{节点ID.字段}}` 读取字段。工作流变量使用 `{{vars.变量名}}`，主题使用 `{{topic}}`。生图中的 `scene` 和脚本中的 `scene_count` 优先读取当前步骤的局部值。保存时校验节点 ID、输入类型、失联引用和环。独立节点的输入默认为空。载入旧记录会清理旧目录自动填入且已失效的默认来源，同时保留已有输出。
+
+生图和生视频支持 `config.runtime_endpoint`。具体值绑定一张已持有的 Colab GPU，空字符串表示自动选择已持有的 GPU。每个生成任务都携带 `held_only=true`、`workflow_run_id`、`workflow_step_id` 和 `runtime_endpoint`。Agent 可从 `studio_read_context.held_gpus` 读取 endpoint，用 `studio_edit_workflow` 更新节点的 `config`。
+
+就绪节点并行执行，消费者等待所有上游写入输出。各节点的实时状态在 `run.step_states`，多个节点同时运行时，兼容字段 `current_step_id` 返回其中一个节点。某个节点失败时，其下游保持等待，其他可执行分支可以完成。禁用的节点记为 `skipped`，仍依赖其输出的步骤需要先断开输入或重新启用来源。触发 `pause_after` 后，已开始的分支会先完成，再进入可编辑的暂停状态。继续会使用已提交的输出。重试指定节点会重跑该节点及其传递下游，`single_step=true` 只重跑指定节点。局部重跑要求所选范围以外的上游已完成。单独分支的执行遇到检查点或服务重启时，继续仍遵循原有范围。
+
+`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。
 
 ## 创作助手接口
 
@@ -395,10 +430,11 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `model_error`，消息说明本轮被 DSH 阻止。未连接宿主助手时返回 409 `plugin_unavailable`。 |
+| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `model_error`，消息说明本轮被 DSH 阻止。未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
 | GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 `writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |
+| GET | `/agent/conversations/{key}/images/{image_id}` | 登录后读取该会话的聊天图片原件。删除会话或最后一条引用该图的消息退出最近 24 轮历史后，图片随之清理。 |
 | DELETE | `/agent/conversations/{key}` | 删除对话。删除当前对话后，`next_active` 返回同一工作区最近更新的剩余对话，删到最后一条时返回 `null`。删除其他对话会保留当前选择。回复进行中返回 409 `session_busy`。 |
 | GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
 | POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |
@@ -426,6 +462,10 @@ H="Authorization: Bearer $QP_TOKEN"
 | GET | `/agent/masks/{mask_id}` | 读取蒙版笔迹，供画笔编辑器恢复。 |
 
 `tool` 事件保留 `op` 并可带操作或创作台补丁。`done` 可返回 `proposals`、`run_updated`、`operations`、`composer_patch` 和 `mask_editor`。创作台用发起时的修订号校验参数补丁。
+
+普通聊天的 `images` 按数组顺序传给宿主模型。新图使用 `{name, data_url}`，其中 `data_url` 是静态 PNG、JPEG 或 WebP 的 base64 数据 URL。每轮最多 4 张，单张最多 4 MiB、1600 万像素，原图合计最多 8 MiB。只发图片时可传空字符串 `message`。有会话编号时，成功事件和历史消息的 `attachments` 返回 `{id, name, size}`，其中 `size` 为原图字节数。同一会话重试可将这些引用原样放回 `images`。模型返回错误时，时间线上的 `error_code` 和附件可供重试。写作请求原有的 `images` 标签仍位于写作要求中。
+
+宿主提供增量文本时，客户端依次拼接 `{"type":"text_delta","text":"…"}`。终态 `done.message` 是完整 Markdown，单次返回全文的宿主也使用该字段。
 
 `studio_generation` 的提交操作按会话范围、工具动作和 `idempotency_key` 去重。同键同参数返回已有候选，同键异参返回工具错误 `invalid_argument`（进程内 ToolBridge 为 400，对外 `/agent/turn` 仍为 200 NDJSON 流中的失败 `tool` 事件）。批准前状态为 `awaiting_approval`。恢复时以预留任务编号向队列和作品核对，结果无法核实时显示 `unknown`，由账本保留记录。`studio_jobs` 的 `retry` 打开相应操作卡，用户可以确认重试单项或全部失败项。
 

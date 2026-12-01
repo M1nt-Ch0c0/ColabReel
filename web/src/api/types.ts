@@ -36,7 +36,12 @@ export interface ComfyTemplate {
   id: string; label: string; clip_type: string
   defaults: { diffusion: string; text_encoder: string; vae: string; sampler: string; scheduler: string; steps: number; cfg: number; width: number; height: number }
 }
-export interface Lora { repo_id: string; weight_name: string; scale: number }
+export type Lora = Wire['Lora']
+export type LoraCheck = Wire['LoraCheck']
+export interface LoraTarget {
+  mode: Mode; engine?: Engine; model?: string
+  comfy?: { template?: string; diffusion?: SavedModelLink }
+}
 export interface ComfyConfig<Link = string> {
   template: string; diffusion: Link; text_encoder: Link; vae: Link; sampler: string; scheduler: string
   clip_type?: string; denoise?: number
@@ -63,7 +68,11 @@ export interface Limits {
   prompt_max: number; negative_max: number; upload_max_mb: number; video_upload_max_mb: number; queue_max: number
 }
 
-export interface StepCatalogItem { type: StepType; label: string; icon: string; category: string; hint: string; default_config: Record<string, unknown> }
+export interface PortSpec { source_types: StepType[]; multiple: boolean }
+export interface StepCatalogItem {
+  type: StepType; label: string; icon: string; category: string; hint: string; default_config: Record<string, unknown>
+  input_ports?: Record<string, PortSpec>; template_fields?: string[]
+}
 
 export interface Config {
   version: string
@@ -87,6 +96,7 @@ export interface Config {
 export interface Progress { label: string; pct: number | null; detail: string; rate: string }
 export interface Job {
   id: string; status: JobStatus; mode: Mode; model: string; workflow: VideoWorkflow | null; gpu: string
+  runtime_endpoint: string; held_only: boolean
   width: number; height: number; steps: number; seed: number; prompt: string
   created_at: number; started_at: number | null; finished_at: number | null
   stage: JobStage; progress: Progress | null; round_id: string | null; error: string
@@ -94,6 +104,7 @@ export interface Job {
 }
 
 export interface ColabSession { name: string; gpu: string; shape: string; endpoint: string }
+export type ResourceReport = Wire['ResourceReport']
 export interface GpuHealth { status: 'ok' | 'unavailable' | 'error'; at: number; code?: number }
 export interface ColabStatus {
   authed: boolean; ok: boolean; email: string; balance: number | null; rate_per_hour: number | null
@@ -118,9 +129,9 @@ export interface WorkflowActive {
 
 export interface Status {
   phase: Phase; error: string; error_id?: string | null; active_gpu: string; idle_minutes: number; idle_deadline: number | null
-  current: Job | null; queue: Job[]; history: Job[]
+  current: Job | null; running: Job[]; queue: Job[]; history: Job[]; releasing_endpoints: string[]
   logs: string[]; log_seq: number; gallery_rev: number; latest: Round | null
-  references: References; recent_models: string[]; comfy_presets: ComfyPreset[]; studio_presets: StudioPreset[]
+  references: References; recent_models: string[]; recent_loras: Lora[]; comfy_presets: ComfyPreset[]; studio_presets: StudioPreset[]
   workflow_active: WorkflowActive | null; proxy: ProxyState; colab: ColabStatus; server_time: number
 }
 
@@ -146,6 +157,7 @@ export interface CleanupResult { matched: string[]; count: number; bytes: number
 export interface GeneratePayload {
   mode: Mode; prompt: string; negative: string; idea?: string
   gpu: string; gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean
+  runtime_endpoint?: string; held_only?: boolean; workflow_run_id?: string
   width: number; height: number; steps: number; cfg: number; seed: number; count: number; loras: Lora[]
   has_image: boolean
   engine?: Engine; model?: string; chain?: boolean
@@ -176,6 +188,8 @@ export interface WfDef { id: string; builtin?: boolean; name: string; descriptio
 export interface EditorSnapshot { workflow: WfDef; topic: string }
 export interface AgentRunRequest { step_id: string; single_step: boolean }
 export type AgentTurnBody = Omit<Wire['AgentTurn'], 'workflow'> & EditorSnapshot
+export type ChatImageRef = Wire['ChatImageRef']
+export type ChatImage = ChatImageRef | (Wire['ChatImageUpload'] & { size: number })
 export type AgentPlugins = Wire['AgentInventory']
 export type DshStatus = Wire['DshStatus']
 export type DshCommandItem = Wire['DshCommandItem']
@@ -212,11 +226,12 @@ export type AgentEvent =
   | ({ type: 'tool'; operations?: Operation[]; composer_patch?: ComposerPatch; run_updated?: RunShotUpdate[];
       refresh_run?: boolean; refresh_library?: boolean } & AgentTool)
   | { type: 'heartbeat' }
-  | { type: 'error'; code: AgentErrorCode; message: string; run_updated?: RunShotUpdate[];
+  | { type: 'text_delta'; text: string }
+  | { type: 'error'; code: AgentErrorCode; message: string; attachments?: ChatImageRef[]; run_updated?: RunShotUpdate[];
       refresh_run?: boolean; refresh_library?: boolean }
   | { type: 'done'; message: string; editor: EditorSnapshot | null; run_request: AgentRunRequest | null; base_revision: string | null;
       proposals?: Proposal[]; run_updated?: RunShotUpdate[]; refresh_run?: boolean; refresh_library?: boolean;
-      operations?: Operation[]; composer_patch?: ComposerPatch | null; mask_editor?: MaskEditorHint | null }
+      operations?: Operation[]; composer_patch?: ComposerPatch | null; mask_editor?: MaskEditorHint | null; attachments?: ChatImageRef[] }
 export interface StepState { status: StepStatus; started_at: number | null; finished_at: number | null; progress: string; output: Record<string, any>; error: string }
 export interface WfRun {
   id: string; topic: string; workflow: WfDef; status: RunStatus; current_step_id: string | null

@@ -1,11 +1,15 @@
 // 假后端：实现 docs/API.md 的全部行为，让前端在没有 Python 服务的情况下完整可验收。
 // 生成任务按真实阶段推进（排队 → 拉起实例 → 上传 → 生成 → 回传），工作流逐步执行并产出示例图。
+import { lsGet, lsSet } from '../lib/util'
 import { makeArt } from './art'
+import { openChatHistory, readChatImages, saveChatHistory } from './chatHistory'
+import { checkChatImage, MAX_CHAT_BYTES, MAX_CHAT_IMAGES } from '../lib/chatImages'
+import { requestId } from '../lib/util'
 import type {
   ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, Job, Lora, ProxyState, ProxyTest, References, RewriteBody,
-  Round, RoundsStats, Status, StepCatalogItem, StudioPreset, WfDef, WfRun, WfStep, WorkflowActive,
+  Round, RoundsStats, Status, StepCatalogItem, StudioPreset, WfDef, WfRun, WfStep, WorkflowActive, ResourceReport,
   LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, AgentSession, CreateSessionBody,
-  DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentTelemetry, Proposal, ProposalAction,
+  ChatImageRef, DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentTelemetry, Proposal, ProposalAction,
   RewriteInput, Shot, ShotConflict, ShotEdit, ShotField, ShotWriteResult,
   ComposerPatch, ComposerPrompt, EditMask, MaskRecord, Operation, OperationItem,
 } from '../api/types'
@@ -42,10 +46,10 @@ const STEP_CATALOG: StepCatalogItem[] = [
   { type: 'asset_input', label: '视觉资产输入', icon: '🎭', category: '输入', hint: '绑定人设图、风格参考图或画廊历史作品，供后续步骤按需引用', default_config: { role: 'character', asset_files: [], round_ids: [], note: '上传角色人设图或从画廊挑选参考图' } },
   { type: 'llm_script', label: 'AI 脚本与分镜', icon: '📝', category: '规划', hint: '调用大模型撰写结构化分镜脚本', default_config: { scene_count: 3, output_format: 'storyboard', instruction: '请根据主题「{{topic}}」拆解为 {{scene_count}} 个连贯镜头。' } },
   { type: 'web_asset_fetch', label: '网页 Agent 找图', icon: '🌐', category: '检索', hint: '访问目标网页或公开图库检索参考图并下载', default_config: { url: '', search_query: '{{topic}}', scenes_from: '', instruction: '优先选择轮廓清晰、构图干净的参考图', max_images: 2 } },
-  { type: 'image_gen', label: '关键帧融合生图', icon: '🎨', category: '生图', hint: '把参考图送入生图模型，按分镜批量生成关键帧', default_config: { scenes_from: 'script', ref_sources: [], prompt_template: '{{scene.keyframe_prompt}}', model: 'qwen-2.1-bf16', gpu: 'A100', gpu_pool: ['A100', 'H100'], poll_rounds: 2, poll_all_proxies: false, width: 1280, height: 768, steps: 35, cfg: 5.0, max_scenes: 6 } },
-  { type: 'h3_prompt', label: 'H3 多模态写视频词', icon: '✨', category: '提示词', hint: '看图把每个关键帧改写为音画同步视频提示词', default_config: { scenes_from: 'script', keyframe_from: 'keyframes', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', num_frames: 124, instruction: '保持画面风格与角色外观一致，加入自然镜头运动与环境音。' } },
-  { type: 'video_gen', label: '逐镜生成视频+音频', icon: '🎬', category: '视频', hint: '将每镜关键帧与提示词送入 MiniMax-H3 逐段生成', default_config: { scenes_from: 'script', keyframe_from: 'keyframes', prompts_from: 'h3_prompts', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', gpu: 'H100', gpu_pool: ['H100', 'G4', 'A100'], poll_rounds: 2, poll_all_proxies: false, width: 1280, height: 768, num_frames: 124, steps: 30, cfg: 5.0, auto_offload: true } },
-  { type: 'video_stitch', label: 'FFmpeg 剪辑合成', icon: '🎞️', category: '成片', hint: '统一分辨率与音轨，把全部片段合成为长视频', default_config: { clips_from: 'clips', clip_round_ids: [], transition: 'fade', fade_s: 0.35, target_width: 1280, target_height: 768, fps: 24 } },
+  { type: 'image_gen', label: '关键帧融合生图', icon: '🎨', category: '生图', hint: '把参考图送入生图模型，按分镜批量生成关键帧', default_config: { scenes_from: '', ref_sources: [], prompt_template: '{{scene.keyframe_prompt}}', model: 'qwen-2.1-bf16', engine: 'diffusers', runtime_endpoint: '', loras: [], width: 1280, height: 768, steps: 35, cfg: 5.0, max_scenes: 6 } },
+  { type: 'h3_prompt', label: 'H3 多模态写视频词', icon: '✨', category: '提示词', hint: '看图把每个关键帧改写为音画同步视频提示词', default_config: { scenes_from: '', keyframe_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', num_frames: 124, instruction: '保持画面风格与角色外观一致，加入自然镜头运动与环境音。' } },
+  { type: 'video_gen', label: '逐镜生成视频+音频', icon: '🎬', category: '视频', hint: '将每镜关键帧与提示词送入 MiniMax-H3 逐段生成', default_config: { scenes_from: '', keyframe_from: '', prompts_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', runtime_endpoint: '', loras: [], width: 1280, height: 768, num_frames: 124, steps: 30, cfg: 5.0, auto_offload: true } },
+  { type: 'video_stitch', label: 'FFmpeg 剪辑合成', icon: '🎞️', category: '成片', hint: '统一分辨率与音轨，把全部片段合成为长视频', default_config: { clips_from: '', clip_round_ids: [], transition: 'fade', fade_s: 0.35, target_width: 1280, target_height: 768, fps: 24 } },
 ]
 const defCfg = (t: string) => STEP_CATALOG.find(s => s.type === t)!.default_config
 
@@ -123,10 +127,10 @@ const SEED_ROUNDS: { id: string; kind: 'image' | 'video'; prompt: string; model:
 interface RefRec { id: string; bytes: number; source: string; updated_at: number; url: string }
 interface State {
   phase: Status['phase']; error: string; activeGpu: string; idleMinutes: number; idleDeadline: number | null
-  current: Job | null; queue: Job[]; history: Job[]
+  running: Job[]; queue: Job[]; history: Job[]
   rounds: Round[]; trash: Round[]; rev: number; nextId: number
   refs: RefRec[]; last: RefRec | null; video: References['video']
-  recentModels: string[]; comfyPresets: ComfyPreset[]; studioPresets: StudioPreset[]
+  recentModels: string[]; recentLoras: Lora[]; comfyPresets: ComfyPreset[]; studioPresets: StudioPreset[]
   colab: ColabStatus; proxy: ProxyState
   wfCustom: WfDef[]; runs: WfRun[]
   llm: LlmState
@@ -135,13 +139,15 @@ interface State {
 }
 const S: State = {
   phase: 'ready', error: '', activeGpu: 'A100 (HIGH_RAM)', idleMinutes: 10, idleDeadline: null,
-  current: null, queue: [], history: [],
+  running: [], queue: [], history: [],
   rounds: [], trash: [], rev: 1, nextId: 19,
   refs: [], last: null, video: null,
-  recentModels: ['qwen-2.1-bf16', 'flux2-dev'], comfyPresets: [], studioPresets: [],
+  recentModels: ['qwen-2.1-bf16', 'flux2-dev'], recentLoras: typeof window === 'undefined' ? [] : lsGet<Lora[]>('colabreel.mock.recentLoras', []), comfyPresets: [], studioPresets: [],
   colab: {
     authed: true, ok: true, email: 'studio@example.com', balance: 128.4, rate_per_hour: 3.2,
-    sessions: [{ name: 'colab-a100-7f', gpu: 'A100', shape: 'HIGH_RAM', endpoint: 'https://colab.example/a100' }],
+    sessions: ['a100', 'a100-2'].map(id => ({
+      name: 'colab-studio', gpu: 'A100', shape: 'HIGH_RAM', endpoint: `https://colab.example/${id}`,
+    })),
     any_running: true, eligible_gpus: ['A100', 'H100', 'G4', 'L4', 'T4'], eligible_tpus: [],
     gpu_health: { A100: { status: 'ok', at: sec() - 240 }, H100: { status: 'unavailable', at: sec() - 900, code: 503 } },
     hf_token_set: true, refreshing: false, error: '',
@@ -217,11 +223,11 @@ function status(since: number): Status {
   return {
     phase: S.phase, error: S.error, active_gpu: S.activeGpu, idle_minutes: S.idleMinutes,
     idle_deadline: S.idleDeadline,
-    current: S.current ? publicJob(S.current) : null,
+    current: S.running[0] ? publicJob(S.running[0]) : null, running: S.running.map(publicJob), releasing_endpoints: [],
     queue: S.queue.map(publicJob), history: S.history.slice(0, 10).map(publicJob),
     logs: S.logs.filter(l => l.seq > since).map(l => l.line), log_seq: S.seq,
     gallery_rev: S.rev, latest: S.rounds[0] || null,
-    references: refsReport(), recent_models: S.recentModels, comfy_presets: S.comfyPresets, studio_presets: S.studioPresets,
+    references: refsReport(), recent_models: S.recentModels, recent_loras: S.recentLoras, comfy_presets: S.comfyPresets, studio_presets: S.studioPresets,
     workflow_active: active ? runSummary(active) : null,
     proxy: S.proxy, colab: S.colab, server_time: sec(),
   }
@@ -268,7 +274,7 @@ function err(status: number, error: string) { return { status, json: { error } }
 function ok(json: unknown, status = 200) { return { status, json } }
 
 function armIdle() {
-  if (S.idleMinutes <= 0 || S.current || S.queue.length) { S.idleDeadline = null; return }
+  if (S.idleMinutes <= 0 || S.running.length || S.queue.length) { S.idleDeadline = null; return }
   if (S.colab.any_running) S.idleDeadline = sec() + S.idleMinutes * 60
 }
 function bumpRev() { S.rev++ }
@@ -291,53 +297,89 @@ function addRound(partial: Partial<Round> & { prompt: string; kind: 'image' | 'v
 
 /* ── 生成队列 ── */
 const STAGES: Job['stage'][] = ['provisioning', 'uploading', 'generating', 'downloading', 'done']
+function rememberMockLora(row: Lora) {
+  S.recentLoras = [row, ...S.recentLoras.filter(r => r.repo_id !== row.repo_id || r.revision !== row.revision || r.weight_name !== row.weight_name)].slice(0, 16)
+  if (typeof window !== 'undefined') lsSet('colabreel.mock.recentLoras', S.recentLoras)
+}
+let jobSequence = 0
+let grabSequence = 0
 function enqueue(p: GeneratePayload) {
   if (!S.colab.authed) return err(400, '还没有连接 Google Colab，请先在设置里完成授权')
+  if (S.phase === 'stopping' || (S.phase === 'starting' && !S.running.length)) return err(409, '算力正在申请或释放')
   if (!p.prompt?.trim()) return err(400, '提示词不能为空')
   if (p.prompt.length > 12000) return err(400, '提示词不超过 12000 字')
   if (p.video_task && (!S.video || S.video.id !== p.video_reference_id)) return err(409, '参考视频已移除或更换')
   if (p.video_task === 'motion' && !S.refs.length) return err(400, '请添加一张人设图')
-  if (S.queue.length + (S.current ? 1 : 0) + (p.count || 1) > 12) return err(409, '队列已满（最多 12 个），请等当前任务完成')
+  if (S.queue.length + (p.count || 1) > 12) return err(409, '队列已满（最多 12 个），请等当前任务完成')
   const n = Math.max(1, Math.min(4, p.count || 1))
   const base = p.seed === -1 || p.seed == null ? Math.floor(Math.random() * 9_000_000) + 100_000 : p.seed
-  const jobs: { id: string; status: string }[] = []
+  const jobs: Job[] = []
   for (let i = 0; i < n; i++) {
     const j: Job = {
-      id: 'j' + sec().toString().slice(-5) + String(i) + Math.floor(Math.random() * 90 + 10),
+      id: 'j' + sec().toString().slice(-5) + String(++jobSequence).padStart(3, '0'),
       status: 'queued', mode: p.mode, model: p.model || (p.mode === 'video' ? 'MiniMax-H3' : 'qwen-2.1-bf16'),
+      runtime_endpoint: p.runtime_endpoint || '', held_only: !!(p.held_only || p.workflow_run_id || p.runtime_endpoint),
       workflow: p.workflow || null, gpu: p.gpu, width: p.width, height: p.height, steps: p.steps, seed: base + i,
       prompt: p.prompt, created_at: sec(), started_at: null, finished_at: null, stage: 'queued', progress: null,
       round_id: null, error: '',
     }
     ;(j as Job & { _payload: GeneratePayload })._payload = { ...p, seed: base + i }
-    S.queue.push(j); jobs.push({ id: j.id, status: 'queued' })
+    S.queue.push(j); jobs.push(publicJob(j))
   }
   log(`已入队 ${n} 个${p.mode === 'video' ? '视频' : '生图'}任务 · ${p.width}×${p.height} · ${p.gpu}`)
   if (p.model && !S.recentModels.includes(p.model)) { S.recentModels.unshift(p.model); S.recentModels = S.recentModels.slice(0, 16) }
   else if (p.model) S.recentModels = [p.model, ...S.recentModels.filter(m => m !== p.model)]
+  for (const row of p.loras || []) rememberMockLora(row)
   pump()
   return ok({ ok: true, jobs }, 202)
 }
 
 function pump() {
-  if (S.current || !S.queue.length) return
-  const j = S.queue.shift()!
-  j.status = 'running'; j.started_at = sec(); j.stage = 'provisioning'
-  S.current = j; S.phase = S.colab.any_running ? 'generating' : 'starting'; S.idleDeadline = null
-  log(`开始任务 ${j.id} · ${j.gpu}`)
-  advance(j, 0)
+  if (S.phase === 'stopping') return
+  for (const j of [...S.queue]) {
+    if (!j.held_only && S.running.length) continue
+    const eligible = S.colab.sessions.filter(s => GPUS.some(g => g.id === s.gpu) &&
+      (j.held_only || j.gpu === s.gpu) && (!j.runtime_endpoint || s.endpoint === j.runtime_endpoint))
+    const free = eligible.filter(s => !S.running.some(r => r.runtime_endpoint === s.endpoint))
+    let card = free.find(s => !S.queue.some(q => q !== j && q.runtime_endpoint === s.endpoint)) || free[0]
+    if (!card && eligible.length) continue
+    S.queue.splice(S.queue.indexOf(j), 1)
+    if (j.held_only && !card) {
+      j.status = 'error'; j.error = '没有匹配的已持有 GPU'; j.finished_at = sec()
+      S.history.unshift(j); S.error = j.error
+      continue
+    }
+    if (!card) {
+      card = { name: 'colab-studio', gpu: j.gpu, shape: 'HIGH_RAM', endpoint: `https://colab.example/${j.gpu.toLowerCase()}-${j.id}` }
+      S.colab.sessions.push(card); S.colab.any_running = true
+    }
+    j.runtime_endpoint = card.endpoint; j.gpu = card.gpu
+    S.error = ''
+    j.status = 'running'; j.started_at = sec(); j.stage = 'provisioning'
+    S.running.push(j); S.idleDeadline = null
+    log(`开始任务 ${j.id} · ${j.gpu}`)
+    advance(j, 0)
+  }
+  S.phase = S.running.length ? 'generating' : S.error ? 'error' : S.colab.any_running ? 'ready' : 'idle'
+  if (!S.running.length) armIdle()
+}
+function cancelJob(j: Job) {
+  S.running = S.running.filter(r => r !== j)
+  S.queue = S.queue.filter(q => q !== j)
+  j.status = 'canceled'; j.error = '已取消'; j.finished_at = sec()
+  S.history.unshift(j); log(`已取消任务 ${j.id}`)
 }
 function advance(j: Job, i: number) {
-  if (S.current?.id !== j.id) return
+  if (!S.running.includes(j)) return
   const stage = STAGES[i]
   j.stage = stage
-  if (stage === 'provisioning') { S.phase = 'starting'; log(`正在申请 ${j.gpu} 实例…`); setTimeout(() => advance(j, 1), 1400); return }
+  if (stage === 'provisioning') { log(`正在连接 ${j.gpu} 实例…`); setTimeout(() => advance(j, 1), 1400); return }
   if (stage === 'uploading') { S.phase = 'generating'; S.activeGpu = `${j.gpu} (HIGH_RAM)`; log('实例就绪，上传任务参数'); setTimeout(() => advance(j, 2), 900); return }
   if (stage === 'generating') {
     const total = j.steps
     let stepN = 0
     const tick = () => {
-      if (S.current?.id !== j.id) return
+      if (!S.running.includes(j)) return
       stepN = Math.min(total, stepN + Math.max(1, Math.round(total / 8)))
       j.progress = { label: '采样', pct: Math.round(stepN / total * 100), detail: `${stepN}/${total}`, rate: '1.6it/s' }
       log(`\r采样 ${stepN}/${total}`)
@@ -359,10 +401,9 @@ function finish(j: Job) {
     duration_s: j.started_at ? sec() - j.started_at : undefined, media_duration_s: j.mode === 'video' ? Math.round(((p?.num_frames || 124) / 24) * 10) / 10 : undefined, job_id: j.id,
   })
   j.status = 'done'; j.stage = 'done'; j.round_id = r.id; j.finished_at = sec(); j.progress = { label: '完成', pct: 100, detail: '', rate: '' }
-  S.history.unshift(j); S.current = null
+  S.history.unshift(j); S.running = S.running.filter(r => r !== j)
   log(`任务完成 · 作品 #${+r.id}`)
-  if (S.queue.length) { S.phase = 'generating'; pump() }
-  else { S.phase = 'ready'; armIdle() }
+  pump()
 }
 
 /* ── 工作流执行 ── */
@@ -613,6 +654,29 @@ const mockDshStatus: DshStatus = {
 const conversations = new Map<string, SavedAgentExchange[]>()
 const activeRewrites = new Map<string, string>()
 const mockSessions = new Map<string, AgentSession>()
+const chatImages = new Map<string, Map<string, string>>()
+
+export const chatImageUrl = (key: string, id: string) => chatImages.get(key)?.get(id) ?? ''
+
+async function loadChatImages(key: string) {
+  if (!chatImages.has(key)) {
+    const saved = await readChatImages(key)
+    if (!chatImages.has(key)) chatImages.set(key, saved)
+  }
+}
+
+function persistChat(scope: string, key?: string, options: { deleted?: string; newImages?: boolean } = {}) {
+  const rows = key ? conversations.get(key) ?? [] : []
+  const images = key ? chatImages.get(key) : undefined
+  const retained = new Set(rows.flatMap(row => (row.attachments ?? []).map(image => image.id)))
+  let imagesChanged = options.newImages
+  if (images) for (const id of images.keys()) {
+    if (!retained.has(id)) { images.delete(id); imagesChanged = true }
+  }
+  const operations = [...mockOperations.values()].filter(op => op.scope_key === key)
+  return saveChatHistory([...mockSessions.values()].filter(s => s.scope === scope), key ? { key, rows, operations } : undefined,
+    imagesChanged ? images : undefined, options.deleted)
+}
 
 function writingKey(scope: string, requested?: string | null) {
   if (requested) return requested === scope || mockSessions.get(requested)?.scope === scope ? requested : null
@@ -626,6 +690,7 @@ function rememberWriting(scope: string, workspace: AgentSession['workspace'], us
     run_id: workspace === 'workflow' ? scope : null, active_operations: 0 })
   conversations.set(key, [...(conversations.get(key) ?? []).slice(-23), { id: mockId('', 32), user, answer,
     state: 'done', tools: [], proposals: cards, instructions: '根据当前创作要求给出完整成稿。' }])
+  void persistChat(scope, key)
 }
 const proposals = new Map<string, Proposal>()
 const adoptedProposals = new Map<string, ShotWriteResult>()
@@ -663,6 +728,8 @@ function updateMockOperation(op: Operation) {
       : states.has('done') ? 'partial' : states.has('unknown') ? 'unknown' : states.has('failed') ? 'failed' : 'canceled'
   op.done = op.items.filter(item => item.state === 'done').length
   op.updated_at = sec()
+  const session = mockSessions.get(op.scope_key)
+  if (session) void persistChat(session.scope, session.key)
 }
 
 function submitMockOperation(op: Operation, items: OperationItem[], retry: boolean) {
@@ -852,7 +919,7 @@ function mockTelemetry(): AgentTelemetry {
     proposal_outcomes: outcomes, proposal_adoption_rate: decided ? adopted / decided : 0 }
 }
 
-function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchParams) {
+async function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchParams) {
   const [section, id, action] = route
   if (section === 'operations') return mockOperationRoute(method, id, action, raw, q)
   if (section === 'masks') {
@@ -957,6 +1024,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
         active_operations: 0,
       }
       mockSessions.set(key, created)
+      await persistChat(b.scope)
       return ok(created)
     }
     if (method === 'POST' && id && action === 'activate') {
@@ -966,6 +1034,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
         if (s.scope === target.scope) s.active = s.key === id
       }
       target.updated_at = new Date().toISOString()
+      await persistChat(target.scope)
       return ok(target)
     }
   }
@@ -973,10 +1042,12 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     if (method === 'POST' && action === 'composer') return ok({})
     if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
     if (method === 'GET' && (!action || action === 'timeline')) {
+      await loadChatImages(id)
       const rows = conversations.get(id) ?? []
       const exchanges = (action === 'timeline' ? rows : rows.filter(row => row.state === 'done')).map(row => ({
         id: row.id, user: row.user, answer: row.answer, tools: row.tools, state: row.state, operation_id: row.operation_id,
-        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images } : {}),
+        attachments: row.attachments ?? [],
+        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images, error_code: row.error_code } : {}),
         proposals: row.proposals?.flatMap(item => {
           const proposal = proposals.get(item.proposal_id)
           return proposal ? [proposalView(proposal)] : []
@@ -988,11 +1059,13 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
       const deletedRow = mockSessions.get(id)
       mockSessions.delete(id)
       conversations.delete(id)
+      chatImages.delete(id)
       const peers = [...mockSessions.values()].reverse().filter(s => s.scope === deletedRow?.scope)
       const next_active = (deletedRow?.active
         ? peers.sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
         : peers.find(s => s.active)) ?? null
       if (next_active) next_active.active = true
+      await persistChat(deletedRow?.scope ?? id, undefined, { deleted: id })
       return ok({ deleted: true, next_active })
     }
     if (method === 'POST' && action === 'stop') {
@@ -1003,7 +1076,10 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
   if (section === 'turn' && method === 'POST') {
     const start = performance.now()
     const turn = body<AgentTurnBody>(raw)
-    if (!turn.message?.trim() || !Array.isArray(turn.workflow?.steps)) return agentError(400, 'invalid_argument')
+    const inputs = turn.images ?? []
+    if (typeof turn.message !== 'string' || (!turn.message.trim() && !inputs.length) || !Array.isArray(turn.workflow?.steps) ||
+        !Array.isArray(inputs) || inputs.length > MAX_CHAT_IMAGES || (inputs.length && turn.command)) return agentError(400, 'invalid_argument')
+    if (!turn.message.trim()) turn.message = C.agent.composer.imagePrompt
     if (!mockDshStatus.connected) return agentError(409, 'plugin_unavailable', { reason: 'host_disconnected' })
     if (!mockDshStatus.routable && !S.llm.active) return agentError(400, 'model_unconfigured')
     const scopeKey = turn.run_id || turn.composer_scope || (turn.draft_id && 'wr_' + turn.draft_id) || ''
@@ -1012,13 +1088,31 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     if (run && !turn.run_id) return agentError(409, 'draft_already_saved', { run_id: run.id })
     if (!run && turn.run_id) return agentError(404, 'not_found')
 
+    if (key) await loadChatImages(key)
+    const attachments: ChatImageRef[] = []
+    const files = new Map<string, string>()
+    let total = 0
+    for (const input of inputs) {
+      if (!input?.name?.trim() || input.name.length > 120) return agentError(400, 'invalid_argument')
+      const id = 'id' in input ? input.id : requestId() + requestId()
+      const data = 'id' in input ? chatImageUrl(key, id) : input.data_url
+      if (!data) return agentError(400, 'media_invalid')
+      try {
+        const size = await checkChatImage(data)
+        total += size
+        if (total > MAX_CHAT_BYTES || ('id' in input && size !== input.size)) return agentError(400, 'media_invalid')
+        attachments.push({ id, name: input.name, size })
+        files.set(id, data)
+      } catch { return agentError(400, 'media_invalid') }
+    }
+
     const { topic, workflow } = structuredClone(turn)
     const script = workflow.steps.find(item => item.type === 'llm_script' && item.id === turn.selected_step)
       ?? workflow.steps.find(item => item.type === 'llm_script')
     const targetCount = [3, 5].find(count => C.agent.suggestions.sceneCount(count).prompt === turn.message)
     const changed = targetCount !== undefined && script !== undefined && run?.status !== 'running'
     let name = changed ? 'studio_edit_workflow' : 'studio_read_workflow'
-    let answer: string = C.board.hint
+    let answer: string = attachments.length ? `收到了 **${attachments.length} 张图片**。` : C.board.hint
     let proposal: Proposal | undefined
     let code: AgentErrorCode | undefined
     let operation: Operation | undefined
@@ -1074,8 +1168,11 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     const cards = proposal ? [proposal] : []
     recordMockUse(name, start, code, proposal?.proposal_id)
     if (key) {
+      const savedFiles = chatImages.get(key) ?? new Map<string, string>()
+      for (const [id, data] of files) savedFiles.set(id, data)
+      chatImages.set(key, savedFiles)
       conversations.set(key, [...(conversations.get(key) ?? []).slice(-23),
-        { id: exchangeId, user: turn.message, answer, tools, state: 'done', proposals: cards, operation_id: operation?.operation_id }])
+        { id: exchangeId, user: turn.message, answer, attachments, tools, state: 'done', proposals: cards, operation_id: operation?.operation_id }])
       const effScope = scopeKey || key
       for (const s of mockSessions.values()) {
         if (s.scope === effScope) s.active = false
@@ -1094,6 +1191,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
         run_id: turn.run_id ?? null,
         active_operations: 0,
       })
+      await persistChat(effScope, key, { newImages: inputs.some(input => 'data_url' in input) })
     }
     return ok([
       { type: 'started', model: mockDshStatus.default_model?.model || 'mock' },
@@ -1101,7 +1199,9 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
       ...tools.map(row => ({ type: 'tool' as const, ...row,
         ...(operation ? { operations: [structuredClone(operation)] } : {}), ...(composerPatch ? { composer_patch: composerPatch } : {}) })),
       ...(key ? [{ type: 'session' as const, key, title: mockSessions.get(key)?.title || '' }] : []),
+      { type: 'text_delta', text: answer },
       { type: 'done', message: answer, editor: changed ? { topic, workflow } : null,
+        ...(key && attachments.length ? { attachments } : {}),
         run_request: changed && run && script ? { step_id: script.id, single_step: true } : null,
         base_revision: run ? mockRevision(run) : null, proposals: cards, operations: operation ? [structuredClone(operation)] : [], composer_patch: composerPatch },
     ] satisfies AgentEvent[])
@@ -1142,19 +1242,42 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
   }
   if (head === 'stop' && method === 'POST') {
     const b = body<{ clear_queue?: boolean }>(raw)
-    if (S.current) { S.current.status = 'canceled'; S.current.error = '已取消'; S.history.unshift(S.current); log(`已取消任务 ${S.current.id}`); S.current = null }
-    if (b.clear_queue) { const n = S.queue.length; S.queue = []; log(`已清空队列 ${n} 个任务`) }
-    S.phase = S.queue.length ? 'generating' : 'ready'; pump(); armIdle()
+    if (S.running[0]) cancelJob(S.running[0])
+    if (b.clear_queue) for (const j of [...S.queue]) cancelJob(j)
+    pump()
     return ok({ ok: true })
   }
   if (head === 'release' && method === 'POST') {
-    S.queue = []; if (S.current) { S.current.status = 'canceled'; S.current = null }
+    const request = body<{ endpoint?: string }>(raw) || {}
+    if (Object.keys(request).length) {
+      const { endpoint } = request
+      if (typeof endpoint !== 'string' || !endpoint.trim() || Object.keys(request).length !== 1) return err(400, '请指定要释放的算力端点')
+      if (!S.colab.authed) return err(400, '请先在设置中授权 Google Colab')
+      if (S.phase === 'stopping' || (S.phase === 'starting' && !S.running.length)) return err(409, '算力正在申请或释放')
+      const busy = [...S.running, ...S.queue].find(j => j.runtime_endpoint === endpoint)
+      if (busy) return err(409, `任务 ${busy.id} 正在使用此卡，请等任务结束后释放`)
+      const released = S.colab.sessions.some(s => s.endpoint === endpoint)
+      S.colab.sessions = S.colab.sessions.filter(s => s.endpoint !== endpoint)
+      S.colab.any_running = !!S.colab.sessions.length
+      S.activeGpu = S.colab.sessions.map(s => s.gpu).join(', ')
+      if (!S.colab.any_running) { S.phase = 'idle'; S.idleDeadline = null; S.colab.rate_per_hour = 0 }
+      return ok({ ok: true, endpoint, released })
+    }
+    if (S.phase === 'stopping') return ok({ ok: true })
+    grabSequence++
+    for (const j of [...S.running, ...S.queue]) cancelJob(j)
     S.phase = 'stopping'; S.colab.any_running = false; S.colab.sessions = []; S.colab.rate_per_hour = 0; S.activeGpu = ''
     log('正在释放全部 Colab 运行时…')
     setTimeout(() => { S.phase = 'idle'; S.idleDeadline = null; log('已释放，停止计费') }, 1200)
     return ok({ ok: true })
   }
   if (head === 'queue') {
+    if (seg[2] === 'cancel' && method === 'POST') {
+      const job = [...S.running, ...S.queue].find(j => j.id === seg[1])
+      if (!job) return err(404, '没有这个待处理任务')
+      cancelJob(job); pump(); return ok({ ok: true })
+    }
+    if (!seg[1] && method === 'GET') return ok({ current: S.running[0] || null, running: S.running, queue: S.queue, history: S.history.slice(0, 10) })
     if (seg[1] === 'history' && seg[2] && method === 'DELETE') {
       const index = S.history.findIndex(job => job.id === seg[2])
       if (index < 0) return err(404, '找不到这条任务记录')
@@ -1414,6 +1537,16 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       }
     }
   }
+  if (head === 'loras' && seg[1] === 'recent') {
+    if (method === 'POST') rememberMockLora(body<Lora>(raw))
+    return ok({ recent_loras: S.recentLoras })
+  }
+  if (head === 'loras' && seg[1] === 'check') {
+    return ok({ checks: (body<{ loras: Lora[] }>(raw).loras || []).map(row => ({
+      repo_id: row.repo_id, weight_name: row.weight_name, revision: row.revision || 'main',
+      status: 'unknown', reason: '演示模式无法读取远端权重头',
+    })) })
+  }
   if (head === 'hf' && seg[1] === 'list-loras') {
     const repo = body<{ repo_id: string }>(raw).repo_id || ''
     if (!repo.includes('/')) return err(400, '仓库 ID 应为 owner/repo')
@@ -1422,6 +1555,27 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
 
   if (head === 'colab') {
     if (seg[1] === 'status') return ok(S.colab)
+    if (seg[1] === 'resources' && method === 'GET') {
+      const instances = S.colab.authed ? S.colab.sessions : []
+      const endpoint = q.get('endpoint') || instances[0]?.endpoint || null
+      const card = instances.find(i => i.endpoint === endpoint)
+      const report: ResourceReport = {
+        state: !S.colab.authed ? 'not_connected' : card ? 'held' : endpoint ? 'released' : 'empty',
+        instances, endpoint,
+      }
+      if (card) {
+        const stage = S.running.find(j => j.runtime_endpoint === endpoint)?.stage ?? null
+        const busy = stage === 'generating'
+        const used = stage === 'downloading' || S.history.some(j => j.runtime_endpoint === endpoint)
+        report.job_stage = stage
+        report.reading = {
+          status: 'online', kernel: busy ? 'busy' : used ? 'idle' : 'not_started', sampled_at: sec(),
+          gpus: [{ name: card.gpu, utilization_percent: busy ? 82 : 0, used_bytes: (busy ? 28 : 0) * 2 ** 30, total_bytes: 40 * 2 ** 30 }],
+          ram_used_bytes: (busy ? 12 : 2) * 2 ** 30, ram_total_bytes: 80 * 2 ** 30,
+        }
+      }
+      return ok(report)
+    }
     if (seg[1] === 'auth' && seg[2] === 'start') return ok({ auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?mock=1' })
     if (seg[1] === 'auth' && seg[2] === 'complete') {
       const code = body<{ code: string }>(raw).code || ''
@@ -1432,14 +1586,16 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
     if (seg[1] === 'auth' && seg[2] === 'logout') { S.colab = { ...S.colab, authed: false, email: '', balance: null, sessions: [], any_running: false }; return ok({ ok: true }) }
     if (seg[1] === 'hf-token') { const t = body<{ token: string }>(raw).token; if (t && !/^hf_/.test(t)) return err(400, 'HF Token 应以 hf_ 开头'); S.colab.hf_token_set = !!t; return ok({ ok: true }) }
     if (seg[1] === 'grab' && method === 'POST') {
-      if (S.phase === 'starting' || S.current) return err(409, '正在抢卡或有任务在跑')
+      if (S.phase === 'starting' || S.phase === 'stopping' || S.running.length) return err(409, '算力或任务正在处理中')
       const b = body<{ gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean }>(raw)
       if (!b.gpu_pool?.length) return err(400, '请先勾选要抢的卡')
       S.phase = 'starting'; S.error = ''
       const order = b.gpu_pool.join(' → ')
       log(`开始抢卡：${order} · ${b.poll_rounds || 1} 轮${b.poll_all_proxies ? ' · 全部代理' : ''}`)
       const target = b.gpu_pool[0]
+      const attempt = ++grabSequence
       setTimeout(() => {
+        if (attempt !== grabSequence) return
         S.colab.sessions = [{ name: `colab-${target.toLowerCase()}-${uid('')}`, gpu: target, shape: 'HIGH_RAM', endpoint: `https://colab.example/${target.toLowerCase()}` }]
         S.colab.any_running = true; S.colab.rate_per_hour = target === 'H100' ? 6.4 : target === 'T4' ? 1.1 : 3.2
         S.colab.gpu_health[target] = { status: 'ok', at: sec() }
@@ -1526,7 +1682,12 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       if (seg.length === 3 && method === 'DELETE') {
         if (run.status === 'running') return err(409, '运行中不能删除')
         S.runs = S.runs.filter(item => item.id !== run.id)
-        conversations.delete(run.id)
+        for (const session of [...mockSessions.values()].filter(row => row.scope === run.id)) {
+          conversations.delete(session.key)
+          chatImages.delete(session.key)
+          mockSessions.delete(session.key)
+          await persistChat(run.id, undefined, { deleted: session.key })
+        }
         return ok({ ok: true })
       }
       const action = seg[3]
@@ -1636,7 +1797,14 @@ function setMockVideo(url: string, source: string, bytes: number, duration: numb
   return ok({ references: refsReport() })
 }
 
-export function boot() {
+export async function boot() {
+  const saved = await openChatHistory()
+  for (const session of saved.sessions) mockSessions.set(session.key, session)
+  for (const chat of saved.history) {
+    conversations.set(chat.key, chat.rows)
+    for (const op of chat.operations) mockOperations.set(op.operation_id, op)
+    for (const row of chat.rows) for (const p of row.proposals ?? []) proposals.set(p.proposal_id, p)
+  }
   for (const s of SEED_ROUNDS) {
     const url = makeArt({ w: s.w, h: s.h, seed: s.seed, label: s.kind === 'video' ? `${s.dur}s` : '', video: s.kind === 'video' })
     S.urls[s.id] = url
@@ -1654,7 +1822,7 @@ export function boot() {
   log('ColabReel mock 后端已就绪（示例数据，不会产生真实费用）')
   log('Colab 已授权（studio@example.com），余额 128.4 CU，当前运行实例 1 台')
   setInterval(() => {
-    if (S.idleDeadline && sec() > S.idleDeadline && !S.current && !S.queue.length && S.colab.any_running) {
+    if (S.idleDeadline && sec() > S.idleDeadline && !S.running.length && !S.queue.length && S.colab.any_running) {
       S.colab.any_running = false; S.colab.sessions = []; S.colab.rate_per_hour = 0; S.activeGpu = ''; S.phase = 'idle'; S.idleDeadline = null
       log('空闲到期，已自动释放 Colab 运行时')
     }

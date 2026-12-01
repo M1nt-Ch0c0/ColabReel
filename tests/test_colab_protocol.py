@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import requests
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from PIL import Image
 
 from draw_studio.application import create_app
@@ -259,3 +259,245 @@ def test_client_sessions_are_closed_after_status_and_ensure_session(tmp_path):
         sess = backend.ensure_session(gpu="G4", high_mem=True)
     assert sess.endpoint == "ep-1"
     ensure_session.close.assert_called_once()
+
+
+def _live_assignment(ep, url, gpu="A100", variant="GPU"):
+    return SimpleNamespace(endpoint=ep, accelerator=client.Accelerator[gpu],
+                           variant=SimpleNamespace(name=variant), machine_shape=client.Shape.HIGH_RAM,
+                           runtime_proxy_info=SimpleNamespace(url=url + "/" + ep, token="token-" + ep,
+                               expires_at=lambda: datetime.now(timezone.utc) + timedelta(hours=1)))
+
+
+@pytest.mark.parametrize("action", ["finish-both", "cancel-image", "release-all"])
+def test_two_held_endpoints_overlap_on_kernel_wire(tmp_path, monkeypatch, action):
+    """Both Jupyter servers must receive the worker execute_request before either can reply."""
+    import asyncio
+    import shutil
+    import threading
+    import time
+    from uuid import uuid4
+
+    from fastapi import WebSocketDisconnect
+    from draw_studio.runtime import Runtime
+
+    sockets = FastAPI()
+    files = {"left": {}, "right": {}}
+    progress = {"left": 23, "right": 67}
+    gates = {ep: threading.Event() for ep in files}
+    barrier = threading.Barrier(3)
+    remote_jobs = []
+    interrupted = []
+    image_bytes = png()
+    video_bytes = mp4(tmp_path / "video.mp4").read_bytes()
+
+    def kernel(ep):
+        return {"id": "kernel-" + ep, "name": "python3", "execution_state": "idle", "connections": 1,
+                "last_activity": "2026-01-01T00:00:00Z"}
+
+    @sockets.get("/{ep}/api/kernels")
+    def kernels(ep: str, request: Request):
+        assert request.headers["X-Colab-Runtime-Proxy-Token"] == "token-" + ep
+        return [kernel(ep)]
+
+    @sockets.get("/{ep}/api/kernels/{kid}")
+    def model(ep: str, kid: str):
+        assert kid == kernel(ep)["id"]
+        return kernel(ep)
+
+    @sockets.post("/{ep}/api/kernels/{kid}/interrupt")
+    def interrupt(ep: str, kid: str):
+        assert kid == kernel(ep)["id"]
+        interrupted.append(ep)
+        gates[ep].set()
+        return {}
+
+    @sockets.put("/{ep}/api/contents/{path:path}")
+    def upload(ep: str, path: str, body: dict, request: Request):
+        assert request.query_params["colab-runtime-proxy-token"] == "token-" + ep
+        files[ep][path] = base64.b64decode(body["content"], validate=True)
+        return {"path": path}
+
+    @sockets.get("/{ep}/api/contents/{path:path}")
+    def download(ep: str, path: str, request: Request):
+        assert request.query_params["colab-runtime-proxy-token"] == "token-" + ep
+        if path != ("content/generated.png" if ep == "left" else "content/generated.mp4"):
+            raise HTTPException(404)
+        media = image_bytes if ep == "left" else video_bytes
+        return {"type": "file", "format": "base64", "content": base64.b64encode(media).decode()}
+
+    @sockets.websocket("/{ep}/api/kernels/{kid}/channels")
+    async def channels(ws: WebSocket, ep: str, kid: str):
+        assert ep in gates and kid == kernel(ep)["id"]
+        assert ws.headers["X-Colab-Runtime-Proxy-Token"] == "token-" + ep
+        await ws.accept()
+        try:
+            while True:
+                request = await ws.receive_json()
+                parent = request["header"]
+
+                async def reply(channel, kind, content):
+                    mid = uuid4().hex
+                    await ws.send_json(dict(channel=channel, msg_type=kind, msg_id=mid,
+                                            header=dict(parent, msg_id=mid, msg_type=kind), parent_header=parent,
+                                            content=content, metadata={}, buffers=[]))
+
+                if parent["msg_type"] == "kernel_info_request":
+                    await reply("shell", "kernel_info_reply", {"status": "ok", "protocol_version": "5.3"})
+                else:
+                    assert parent["msg_type"] == "execute_request"
+                    if "colab_worker.run_job('/content/job.json')" in request["content"]["code"]:
+                        payload = json.loads(files[ep]["content/job.json"])
+                        remote_jobs.append((ep, payload["prompt"]))
+                        assert payload["runtime_endpoint"] == ep and payload["gpu"] == "A100"
+                        await reply("iopub", "stream", {"name": "stdout", "text": f"sample: {progress[ep]}%|###| 1/4 [1s]\n"})
+                        if payload["prompt"] != "follow-up":
+                            await asyncio.to_thread(barrier.wait, 12)
+                            assert await asyncio.to_thread(gates[ep].wait, 12)
+                    await reply("shell", "execute_reply", {"status": "ok", "execution_count": 1})
+                await reply("iopub", "status", {"execution_state": "idle"})
+        except WebSocketDisconnect:
+            pass
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=test\ntoken=fixture\n")
+    for key, value in {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0", "no_proxy": "127.0.0.1,localhost",
+                       "NO_PROXY": "127.0.0.1,localhost"}.items():
+        monkeypatch.setenv(key, value)
+    app = create_app(root=tmp_path)
+    with serving(sockets) as gateway, serving(app) as origin, requests.Session() as http:
+        rt = app.state.runtime
+        rt.studio.set_idle_minutes(0)
+        http.trust_env = False
+        http.headers["Authorization"] = "Bearer fixture"
+        live = [_live_assignment("cpu", gateway, "NONE", "DEFAULT"), _live_assignment("left", gateway),
+                _live_assignment("right", gateway), _live_assignment("tpu", gateway, "V5E1", "TPU")]
+        cloud = Mock(spec=client.Client)
+        cloud.list_assignments.side_effect = lambda: list(live)
+        cloud.unassign.side_effect = lambda ep: live.remove(next(a for a in live if a.endpoint == ep))
+
+        def post(path, body):
+            return http.post(origin + "/api/" + path, json=body, timeout=5)
+
+        def submit(**payload):
+            res = post("generate", payload)
+            assert res.status_code == 202, res.text
+            return res.json()["jobs"][0]["id"]
+
+        with patch.object(rt.colab, "has_credentials", return_value=True), patch.object(rt.colab, "_client", return_value=cloud), \
+             patch.object(rt.colab, "ensure_session", side_effect=AssertionError("held job attempted allocation")) as provision:
+            try:
+                rt.studio.set_ref("first", image_bytes, "test")
+                left = submit(prompt="first image", has_image=True, workflow_run_id="wr_test", runtime_endpoint="left")
+                after = submit(prompt="follow-up", has_image=True, held_only=True, runtime_endpoint="left")
+                right = submit(prompt="video", mode="video", held_only=True, auto_fallback=True, poll_rounds=9)
+                barrier.wait(12)
+                assert set(remote_jobs) == {("left", "first image"), ("right", "video")}
+                deadline = time.monotonic() + 4
+                while True:
+                    q = http.get(origin + "/api/queue", timeout=5).json()
+                    seen = {j["id"]: j["progress"]["pct"] for j in q["running"] if j["progress"]}
+                    if seen == {left: 23, right: 67} or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.02)
+                assert seen == {left: 23, right: 67}
+                assert q["current"]["id"] == left and [j["id"] for j in q["queue"]] == [after]
+                assert files["left"]["content/reference.bin"] == image_bytes
+                assert "content/reference.bin" not in files["right"]
+                assert "content/h3_execution.py" in files["right"] and "content/h3_execution.py" not in files["left"]
+
+                # A crash with two live jobs retains both interrupts and the exact waiting reference.
+                restart_root = tmp_path / "restart"
+                shutil.copytree(rt.store.out, restart_root / "out")
+                restarted = Runtime.open(restart_root)
+                try:
+                    restarted.studio.recover()
+                    assert {j["id"]: j["status"] for j in restarted.studio.snapshot()["history"]} == {
+                        left: "error", right: "error"}
+                    assert restarted.studio.find_job(after)["runtime_endpoint"] == "left"
+                    assert restarted.studio._ref_snapshot_path(after, "first").read_bytes() == image_bytes
+                finally:
+                    restarted.shutdown()
+
+                conflict = post("release", {"endpoint": "left"})
+                assert conflict.status_code == 409 and left in conflict.text
+                assert post("release", {"endpoint": "right"}).status_code == 409
+                if action == "release-all":
+                    assert post("release", {}).ok
+                    for jid in (left, after, right):
+                        assert rt.studio.wait_for_job(jid, timeout=8)["status"] == "canceled"
+                    with rt.studio._work:
+                        assert rt.studio._work.wait_for(lambda: not rt.studio._releasing_all, 5)
+                    assert rt.studio.snapshot()["phase"] == "idle"
+                    assert set(interrupted) == {"left", "right"}
+                    assert not live and not rt.studio.busy()
+                    provision.assert_not_called()
+                    return
+                cancel_image = action == "cancel-image"
+                if cancel_image:
+                    assert post(f"queue/{left}/cancel", {}).ok
+                else:
+                    gates["left"].set()
+                assert rt.studio.wait_for_job(left, timeout=8)["status"] == ("canceled" if cancel_image else "done")
+                assert rt.studio.wait_for_job(after, timeout=8)["status"] == "done"
+                assert rt.studio.find_job(right)["status"] == "running"
+                assert remote_jobs[-1] == ("left", "follow-up")
+                assert interrupted == (["left"] if cancel_image else [])
+
+                assert post("release", {"endpoint": "left"}).json()["released"] is True
+                assert post("release", {"endpoint": "left"}).json()["released"] is False
+                cloud.unassign.assert_called_once_with("left")
+                assert {s.endpoint for s in rt.colab._local_sessions().values()} == {"right"}
+                gates["right"].set()
+                assert rt.studio.wait_for_job(right, timeout=8)["status"] == "done"
+                assert rt.store.media_path(rt.studio.find_job(right)["round_id"])[1].read_bytes() == video_bytes
+                for ep in ("left", "cpu", "tpu", "colab-studio"):
+                    missing = submit(prompt="exact target only", workflow_run_id="wr_test", runtime_endpoint=ep)
+                    result = rt.studio.wait_for_job(missing, timeout=8)
+                    assert result["status"] == "error" and ep in result["error"]
+                live[:] = live[:1]
+                empty = submit(prompt="GPU required", workflow_run_id="wr_test", auto_fallback=True)
+                assert rt.studio.wait_for_job(empty, timeout=8)["status"] == "error"
+                provision.assert_not_called()
+                cloud.unassign.assert_called_once_with("left")
+            finally:
+                for gate in gates.values():
+                    gate.set()
+                barrier.abort()
+
+
+def test_release_failure_retains_only_the_affected_endpoint_for_retry(tmp_path):
+    backend = client.ColabBackend(tmp_path, lambda line: None)
+    live = [_live_assignment(ep, "http://fixture") for ep in ("left", "right")]
+    cloud = Mock(spec=client.Client)
+    cloud.list_assignments.side_effect = lambda: list(live)
+    for assignment in live:
+        backend._save_session(backend._held_session(assignment, None, "saved-" + assignment.endpoint))
+    backend._status_cache = {"sessions": [{"endpoint": a.endpoint} for a in live], "any_running": True}
+
+    def unassign(ep):
+        if ep == "left":
+            raise RuntimeError("provider refused")
+        live[:] = [a for a in live if a.endpoint != ep]
+
+    cloud.unassign.side_effect = unassign
+    with patch.object(backend, "_client", return_value=cloud), patch.object(backend, "has_credentials", return_value=True):
+        with pytest.raises(RuntimeError, match="provider refused"):
+            backend.release_endpoint("left")
+        assert len(backend._local_sessions()) == 2
+        assert len(backend._status_cache["sessions"]) == 2
+        with pytest.raises(RuntimeError, match="left"):
+            backend.release_all()
+        assert [s.endpoint for s in backend._local_sessions().values()] == ["left"]
+        assert backend._status_cache["sessions"] == [{"endpoint": "left"}]
+        # The assignment can expire between listing it and sending unassign.
+        response = requests.Response()
+        response.status_code = 404
+        cloud.unassign.side_effect = client.ColabRequestError("gone", None, response)
+        assert backend.release_endpoint("left") == (False, [])
+        assert not backend._local_sessions() and not backend._status_cache["any_running"]
+
+        # A just-completed assignment may not appear in list_assignments yet.
+        cloud.list_assignments.side_effect = AssertionError("late cleanup must use the assignment response")
+        cloud.unassign.side_effect = None
+        backend.discard_acquired_session(_make_session())
+        cloud.unassign.assert_called_with("gpu-ep")

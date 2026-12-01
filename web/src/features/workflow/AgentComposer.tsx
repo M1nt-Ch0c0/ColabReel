@@ -3,6 +3,8 @@ import { AnimatePresence } from 'motion/react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { useStore } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
+import { ChatImages } from './ChatImages'
+import type { useChatImages } from './useChatImages'
 import { SlashCommandMenu, type SlashMenuItem } from './SlashCommandMenu'
 import {
   disabledReason, parseSlash, rankCommands, readRecentCommands, recordRecentCommand,
@@ -12,6 +14,8 @@ import {
 export interface AgentComposerProps {
   textareaRef: RefObject<HTMLTextAreaElement | null>
   value: string
+  session: string
+  images: ReturnType<typeof useChatImages>
   onChange: (v: string) => void
   placeholder: string
   disabled: boolean
@@ -39,7 +43,7 @@ function nextEnabledIndex(items: readonly SlashMenuItem[], start: number, step: 
 }
 
 export function AgentComposer({
-  textareaRef, value, onChange, placeholder, disabled, busy, stopping,
+  textareaRef, value, session, images, onChange, placeholder, disabled, busy, stopping,
   commands, commandState, onSubmit, onCommand, onStop, status, banner,
   slashOpen, onSlashOpenChange, onBeforeSlashOpen,
 }: AgentComposerProps) {
@@ -50,6 +54,8 @@ export function AgentComposer({
   const [dismissed, setDismissed] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const [recentVersion, setRecentVersion] = useState(0)
+  const hasImages = images.entries.length > 0
+  const imagesReady = images.entries.every(entry => entry.image)
 
   const parsed = useMemo(() => parseSlash(value, caret), [value, caret])
   const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked && !commandState.previewing
@@ -146,6 +152,10 @@ export function AgentComposer({
   }
 
   function runCommand(cmd: SlashCommand, args: string) {
+    if (hasImages && cmd.source !== 'app') {
+      toast(C.agent.composer.imageCommand, 'err')
+      return
+    }
     recordRecentCommand(cmd.name)
     setRecentVersion(v => v + 1)
     onSlashOpenChange(false)
@@ -165,7 +175,7 @@ export function AgentComposer({
 
   function submitText(raw: string) {
     const trimmed = raw.trim()
-    if (!trimmed) return
+    if (!trimmed && !hasImages) return
     if (trimmed.startsWith('/')) {
       const wsIdx = trimmed.search(/\s/)
       const word = (wsIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, wsIdx)).toLowerCase()
@@ -183,7 +193,7 @@ export function AgentComposer({
         return
       }
     }
-    if (disabled) return
+    if (disabled || !imagesReady) return
     onSlashOpenChange(false)
     onSubmit(raw)
   }
@@ -288,6 +298,7 @@ export function AgentComposer({
       {banner}
 
       <div className="agent-compose-box">
+        {!commandState.previewing && <ChatImages session={session} entries={images.entries} remove={images.remove} />}
         <textarea
           ref={textareaRef}
           rows={2}
@@ -301,6 +312,28 @@ export function AgentComposer({
           aria-label={C.agent.composer.aria}
           disabled={disabled}
           placeholder={placeholder}
+          onPaste={event => {
+            const data = event.clipboardData
+            const files = [...data.files]
+            if (!files.length) {
+              for (const item of data.items) {
+                const file = item.kind === 'file' && item.getAsFile()
+                if (file) files.push(file)
+              }
+            }
+            if (!files.length) return
+            event.preventDefault()
+            event.stopPropagation()
+            images.paste(files)
+            const text = data.getData('text/plain')
+            if (text) {
+              const el = event.currentTarget
+              const start = el.selectionStart
+              const inserted = text.slice(0, el.maxLength - (value.length - el.selectionEnd + start))
+              onChange(value.slice(0, start) + inserted + value.slice(el.selectionEnd))
+              requestAnimationFrame(() => el.setSelectionRange(start + inserted.length, start + inserted.length))
+            }
+          }}
           onChange={e => {
             const nextVal = e.target.value
             setDismissed(false)
@@ -356,7 +389,7 @@ export function AgentComposer({
               type="submit"
               className="agent-send"
               aria-label={C.agent.composer.send}
-              disabled={disabled || !value.trim()}
+              disabled={disabled || !imagesReady || (!value.trim() && !hasImages)}
             >
               <ArrowUp size={17} />
             </button>

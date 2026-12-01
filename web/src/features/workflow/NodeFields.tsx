@@ -1,0 +1,229 @@
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import type { ComfyPreset, Lora, WfRun, WfStep } from '../../api/types'
+import { videoOffloadMode } from '../../api/types'
+import { cx, rid } from '../../lib/util'
+import { comfyDraftFields, comfyPayload, useStore } from '../../store/store'
+import { Field, Slider } from '../../ui/Overlay'
+import { ComfyFields } from '../../ui/ComfyFields'
+import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
+import { OffloadField } from '../../ui/OffloadField'
+import { LoraField } from '../../ui/LoraField'
+import { AssetInputs, GalleryItems, type DraftFiles, type RunAction } from './WorkflowAssets'
+import { accepts, activeFields, PORT_LABELS, setSource } from './workflowGraph'
+
+type Patch = (fields: WfStep['config']) => void
+type FieldProps = { config: WfStep['config']; patch: Patch }
+
+function Options({ label, value, choices, change }: {
+  label: string; value: string; choices: string[][]; change: (value: string) => void
+}) {
+  return <div className="chips" role="group" aria-label={label}>{choices.map(([id, name]) =>
+    <button type="button" key={id} className={cx('chip', value === id && 'on')} aria-pressed={value === id} onClick={() => change(id)}>{name}</button>)}</div>
+}
+
+function IdList({ label, ids, change }: { label: string; ids: string[]; change: (ids: string[]) => void }) {
+  const [editing, setEditing] = useState<string | null>(null)
+  return <Field label={label}><input type="text" value={editing ?? ids.join(', ')} placeholder="逗号分隔" onChange={e => {
+    setEditing(e.target.value)
+    change(e.target.value.split(/[,，\s]+/).filter(Boolean))
+  }} onBlur={() => setEditing(null)} /></Field>
+}
+
+function RuntimeField({ value, change }: { value: string; change: (endpoint: string) => void }) {
+  const sessions = useStore(s => s.status?.colab.sessions)
+  const gpus = useStore(s => s.cfg?.gpus)
+  const held = (sessions || []).filter(s => s.endpoint && gpus?.some(g => g.id === s.gpu.toUpperCase()))
+  return <Field label="运行 GPU"><select value={value} onChange={e => change(e.target.value)}>
+    <option value="">自动选择已持有 GPU</option>
+    {value && !held.some(s => s.endpoint === value) && <option value={value}>当前不可用 · {value}</option>}
+    {held.map(s => <option key={s.endpoint} value={s.endpoint}>{s.gpu} · {s.name} · {s.endpoint}</option>)}
+  </select>{sessions && !held.length && <small className="help">当前没有已持有的 GPU</small>}</Field>
+}
+
+function ImageModel({ config, patch }: FieldProps) {
+  const cfg = useStore(s => s.cfg), recent = useStore(s => s.status?.recent_models)
+  const saved = useStore(s => s.status?.comfy_presets)
+  const listId = useId()
+  const comfy = comfyDraftFields(config.comfy)
+  const applyPreset = (p: ComfyPreset) => patch({
+    comfy: comfyPayload(comfyDraftFields(p)), width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, loras: p.loras,
+  })
+  return <>
+    <Options label="生图引擎" value={config.engine || 'diffusers'} choices={[['diffusers', 'Diffusers'], ['comfyui', 'ComfyUI']]}
+      change={engine => patch({ engine })} />
+    {config.engine !== 'comfyui' ? <Field label="生图模型">
+      <input type="text" list={listId} value={config.model ?? ''} placeholder="内置模型或 owner/repo" onChange={e => patch({ model: e.target.value })} />
+      <datalist id={listId}>{cfg?.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+        {recent?.map(m => <option key={m} value={m} />)}</datalist>
+    </Field> : <>
+      <Field label="组合方案"><select value="" onChange={e => {
+        const p = [...(saved || []), ...(cfg?.comfy.builtin_presets || [])].find(item => item.id === e.target.value)
+        if (p) applyPreset(p)
+      }}><option value="">选择组合方案</option>
+        {[...(saved || []), ...(cfg?.comfy.builtin_presets || [])].map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+      </select></Field>
+      <details className="fold"><summary>ComfyUI 模型与采样器</summary>
+        <ComfyFields draft={comfy} patch={({ steps, cfg, ...changes }) => patch({
+          comfy: comfyPayload({ ...comfy, ...changes }), ...(steps !== undefined && { steps }), ...(cfg !== undefined && { cfg }),
+        })} />
+      </details>
+    </>}
+  </>
+}
+
+function VideoParameters({ config, patch }: FieldProps) {
+  const modes = useStore(s => s.cfg?.video_workflows || [])
+  const open = useStore(s => s.openSheet)
+  const ref = config.workflow === 'ref2va', tail = config.workflow === 'fl2va'
+  const field = tail ? 'last_frame_round_id' : 'video_round_id'
+  const id = config[field]
+  return <>
+    <VideoModes options={modes} value={config.workflow} change={workflow => patch(workflow === 'ref2va' ? { workflow } : { workflow, video_from: '', extra_ref_sources: [] })} />
+    <FramePresets value={config.num_frames} change={num_frames => patch({ num_frames })} />
+    {(tail || (ref && !config.video_from)) && <div className="row wrap">
+      <button type="button" className="btn sm" onClick={() => open('picker', { slot: tail ? 'image' : 'video',
+        onPick: (r: { id: string }) => patch({ [field]: r.id }) })}>
+        {id ? '更换' + (tail ? '尾帧' : '视频') + ' ' + rid(id) : tail ? '从作品库选尾帧' : '从作品库选视频'}
+      </button>
+      {id && <button type="button" className="btn sm ghost" onClick={() => patch({ [field]: '' })}>移除</button>}
+    </div>}
+    {ref && (config.video_from || config.video_round_id) && <Field label="参考视频用途"><select value={config.video_task || 'edit'} onChange={e => patch({ video_task: e.target.value })}>
+      <option value="edit">翻修原片</option><option value="continue">续拍下一段</option><option value="motion">白模 + 人设</option>
+    </select></Field>}
+  </>
+}
+
+function loraRows(raw: unknown): Lora[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap(row => {
+    // Saved workflows also accept bare file links and {url, scale} entries.
+    if (typeof row === 'string') return [{ repo_id: row, weight_name: '', scale: 1 }]
+    if (!row || typeof row !== 'object') return []
+    return [{ repo_id: String(row.url || row.repo_id || ''), weight_name: String(row.weight_name || ''),
+      scale: Number.isFinite(Number(row.scale)) && row.scale != null ? Number(row.scale) : 1,
+      ...(typeof row.revision === 'string' && { revision: row.revision }) }]
+  })
+}
+
+function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
+  const limits = useStore(s => s.cfg?.limits)
+  return <>
+    {video ? <VideoParameters config={config} patch={patch} /> : <>
+      <ImageModel config={config} patch={patch} />
+      <Field label="提示词模板"><textarea rows={2} value={config.prompt_template} onChange={e => patch({ prompt_template: e.target.value })} /></Field>
+    </>}
+    <div className="field"><span className="fl">画幅 <b className="tabular">{config.width} × {config.height}</b></span>
+      <SizePresets video={video} width={config.width} height={config.height} change={(width, height) => patch({ width, height })} />
+    </div>
+    <RuntimeField value={config.runtime_endpoint || ''} change={runtime_endpoint => patch({ runtime_endpoint })} />
+    <details className="fold node-sampling"><summary>尺寸与采样 · {config.steps} 步 · CFG {config.cfg}</summary>
+      <div className="g2">
+        {(['width', 'height'] as const).map((key, i) => <Field key={key} label={i ? '高' : '宽'}><input type="number" value={config[key]}
+          min={limits?.size_min} max={limits?.size_max} step={limits?.size_step} onChange={e => patch({ [key]: +e.target.value })} /></Field>)}
+      </div>
+      <SamplingFields video={video} steps={config.steps} cfg={config.cfg} limits={limits} change={patch} />
+      <Field label="种子"><input type="number" min={-1} value={config.seed ?? -1} onChange={e => patch({ seed: +e.target.value })} /></Field>
+      <Field label="负面提示词"><textarea rows={2} value={config.negative || ''} onChange={e => patch({ negative: e.target.value })} /></Field>
+      {!video && <>
+        <Field label="提示词前缀"><input type="text" value={config.prompt_prefix || ''} onChange={e => patch({ prompt_prefix: e.target.value })} /></Field>
+        <Field label="最多镜头"><Slider label="最多镜头" min={1} max={8} value={config.max_scenes} onChange={max_scenes => patch({ max_scenes })} /></Field>
+      </>}
+      {video && <Field label="自定义帧数"><input type="number" min={limits?.frames_min} max={limits?.frames_max} value={config.num_frames}
+        onChange={e => patch({ num_frames: +e.target.value })} /></Field>}
+    </details>
+    <LoraField target={{ mode: video ? 'video' : 'image', engine: config.engine, model: config.model, comfy: config.comfy }}
+      value={loraRows(config.loras)} onChange={loras => patch({ loras })} />
+    {video ? <OffloadField kind="video" mode={videoOffloadMode(config)} precision={config.h3_precision || 'bf16'}
+      onChange={h3_precision => patch({ h3_precision, offload_mode: 'auto', auto_offload: true })} />
+      : <OffloadField kind="image" engine={config.engine} />}
+  </>
+}
+
+export function NodeFields({ step, disabled, onChange, run, local, onAct }: {
+  step: WfStep; disabled: boolean; onChange: (s: WfStep) => void; run?: WfRun; local?: DraftFiles; onAct?: RunAction
+}) {
+  const defaults = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.default_config)
+  const config = { ...defaults, ...step.config }
+  // Gallery and file-scan callbacks can finish after another control or the Agent changed this step.
+  const latest = useRef<{ step: WfStep; onChange: typeof onChange } | null>(null)
+  useLayoutEffect(() => {
+    latest.current = disabled ? null : { step, onChange }
+    return () => { latest.current = null }
+  }, [step, onChange, disabled])
+  const patch: Patch = fields => {
+    const editor = latest.current
+    if (editor) editor.onChange({ ...editor.step, config: { ...editor.step.config, ...fields } })
+  }
+  const instruction = (label: string) => <Field label={label}><textarea rows={3} value={config.instruction ?? ''}
+    onChange={e => patch({ instruction: e.target.value })} /></Field>
+  let body
+  switch (step.type) {
+    case 'asset_input':
+      body = <>
+        <Options label="资产角色" value={config.role} choices={[['character', '角色人设'], ['style', '风格参考'], ['scene', '场景参考']]} change={role => patch({ role })} />
+        <AssetInputs step={step} local={local} onAct={onAct} run={run} change={round_ids => patch({ round_ids })} />
+        <Field label="素材备注"><input type="text" value={config.note || ''} onChange={e => patch({ note: e.target.value })} /></Field>
+        <details className="fold"><summary>按作品编号选择</summary><IdList label="画廊作品编号" ids={config.round_ids || []} change={round_ids => patch({ round_ids })} /></details>
+      </>
+      break
+    case 'llm_script':
+      body = <>
+        <Options label="输出格式" value={config.output_format} choices={[['storyboard', '结构化分镜'], ['text', '纯文本']]} change={output_format => patch({ output_format })} />
+        <Field label="镜头数"><Slider label="镜头数" min={1} max={8} value={config.scene_count} onChange={scene_count => patch({ scene_count })} /></Field>
+        {instruction('导演指令')}
+      </>
+      break
+    case 'web_asset_fetch':
+      body = <>
+        <Field label="搜索词"><input type="text" value={config.search_query || ''} onChange={e => patch({ search_query: e.target.value })} /></Field>
+        <Field label="目标网页"><input type="url" placeholder="粘贴网址" value={config.url || ''} onChange={e => patch({ url: e.target.value })} /></Field>
+        <Field label="最多张数"><Slider label="最多张数" min={1} max={6} value={config.max_images} onChange={max_images => patch({ max_images })} /></Field>
+        {instruction('选图要求')}
+      </>
+      break
+    case 'h3_prompt':
+      body = <><VideoParameters config={config} patch={patch} />{instruction('运镜与声音指令')}</>
+      break
+    case 'image_gen':
+    case 'video_gen':
+      body = <Generation config={config} patch={patch} video={step.type === 'video_gen'} />
+      break
+    case 'video_stitch':
+      body = <>
+        <GalleryItems ids={config.clip_round_ids || []} videos change={clip_round_ids => patch(clip_round_ids.length ? { clip_round_ids, clips_from: '' } : { clip_round_ids })} />
+        <IdList label="指定片段编号" ids={config.clip_round_ids || []} change={clip_round_ids => patch(clip_round_ids.length ? { clip_round_ids, clips_from: '' } : { clip_round_ids })} />
+        <Options label="转场" value={config.transition} choices={[['cut', '硬切'], ['fade', '淡入淡出']]} change={transition => patch({ transition })} />
+        {config.transition === 'fade' && <Field label="转场秒数"><input type="number" step=".05" min="0" value={config.fade_s} onChange={e => patch({ fade_s: +e.target.value })} /></Field>}
+        <div className="field"><span className="fl">成片画幅</span><SizePresets video width={config.target_width} height={config.target_height}
+          change={(target_width, target_height) => patch({ target_width, target_height })} /></div>
+        <div className="g2">{['target_width', 'target_height', 'fps'].map((key, i) => <Field key={key} label={['成片宽', '成片高', '帧率'][i]}>
+          <input type="number" min={1} value={config[key]} onChange={e => patch({ [key]: +e.target.value })} /></Field>)}</div>
+      </>
+      break
+  }
+  return <fieldset className={cx('node-fields', (step.type === 'video_gen' || step.type === 'h3_prompt') && 'video-mode')} disabled={disabled} aria-label={step.name + '参数'}>{body}</fieldset>
+}
+
+// The step rail provides the same connections as direct manipulation on the canvas.
+export function SourceFields({ steps, step, disabled, onChange }: { steps: WfStep[]; step: WfStep; disabled: boolean; onChange: (step: WfStep) => void }) {
+  const catalog = useStore(s => s.wfData?.step_catalog)
+  return <fieldset className="node-fields" disabled={disabled} aria-label="节点输入">
+    {activeFields(step, catalog).map(([field, spec]) => {
+      const label = PORT_LABELS[field] ?? field, value = step.config[field]
+      const sources = steps.filter(s => accepts(step, field, s, catalog))
+      const change = (id: string, previous?: string) => onChange(setSource(step, { step: step.id, field, source: previous }, id, catalog))
+      if (spec.multiple) return <div className="field" key={field}><span className="fl">{label}</span><div className="chips">
+        {sources.map(s => {
+          const index = Array.isArray(value) ? value.indexOf(s.id) : -1
+          return <button key={s.id} type="button" className={cx('chip', index >= 0 && 'on')} aria-pressed={index >= 0}
+            onClick={() => index >= 0 ? change('', s.id) : change(s.id)}>{s.name}{index >= 0 && ' · ' + (index + 1)}</button>
+        })}
+        {!sources.length && <span className="dim">还没有参考图节点</span>}
+      </div></div>
+      return <Field key={field} label={label + '来源'}><select value={value || ''} onChange={e => change(e.target.value)}>
+        <option value="">未连接</option>{value && !sources.some(s => s.id === value) && <option value={value}>{value}（来源不可用）</option>}
+        {sources.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+      </select></Field>
+    })}
+  </fieldset>
+}

@@ -1,0 +1,132 @@
+"""Data dependencies shared by the workflow catalog, editor and executor."""
+from __future__ import annotations
+
+import re
+from graphlib import CycleError, TopologicalSorter
+
+
+STEP_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,48}")
+VAR_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
+
+IMAGE_SOURCES = ("asset_input", "web_asset_fetch", "image_gen")
+REF_LISTS = ("ref_sources", "extra_ref_sources")
+SOURCE_TYPES = {
+    "scenes_from": ("llm_script",),
+    "keyframe_from": ("image_gen",),
+    "prompts_from": ("h3_prompt",),
+    "clips_from": ("video_gen",),
+    "video_from": ("video_gen", "video_stitch"),
+    "ref_sources": IMAGE_SOURCES,
+    "extra_ref_sources": IMAGE_SOURCES,
+}
+INPUT_FIELDS = {
+    "web_asset_fetch": ("scenes_from",),
+    "image_gen": ("scenes_from", "ref_sources"),
+    "h3_prompt": ("scenes_from", "keyframe_from", "extra_ref_sources", "video_from"),
+    "video_gen": ("scenes_from", "keyframe_from", "prompts_from", "extra_ref_sources", "video_from"),
+    "video_stitch": ("clips_from",),
+}
+# These are the fields actually passed to render_template in the step executors.
+TEMPLATE_FIELDS = {
+    "llm_script": ("instruction",),
+    "web_asset_fetch": ("url", "search_query", "instruction"),
+    "image_gen": ("prompt_template",),
+    "h3_prompt": ("instruction",),
+}
+
+
+def active_port(field: str, config: dict) -> bool:
+    if field in ("video_from", "extra_ref_sources"):
+        return config.get("workflow") == "ref2va"
+    if field == "clips_from":
+        return not config.get("clip_round_ids")
+    return True
+
+
+def template_source(kind: str, token: str) -> str:
+    root = token.split(".", 1)[0]
+    if (kind == "image_gen" and root == "scene") or (kind == "llm_script" and root == "scene_count"):
+        return ""  # Local context overrides a same-named output in these executors.
+    return root
+
+
+def input_values(step: dict) -> dict:
+    kind, cfg = step["type"], step["config"]
+    fields = (*INPUT_FIELDS.get(kind, ()), *TEMPLATE_FIELDS.get(kind, ()))
+    return {f: cfg[f] for f in fields if cfg.get(f) and active_port(f, cfg)}
+
+
+def disconnect_source(steps: list[dict], source: str) -> None:
+    for step in steps:
+        kind, cfg = step["type"], step["config"]
+        for field in INPUT_FIELDS.get(kind, ()):
+            value = cfg.get(field)
+            if isinstance(value, list) and source in value:
+                cfg[field] = [ref for ref in value if ref != source]
+            elif value == source:
+                cfg[field] = ""
+        for field in TEMPLATE_FIELDS.get(kind, ()):
+            if isinstance(cfg.get(field), str):
+                cfg[field] = VAR_RE.sub(
+                    lambda match: "" if template_source(kind, match[1]) == source else match[0], cfg[field],
+                )
+
+
+class WorkflowGraph:
+    def __init__(self, steps: list[dict]):
+        types = {step["id"]: step["type"] for step in steps}
+        self.parents: dict[str, set[str]] = {sid: set() for sid in types}
+        self.issues: list[dict[str, str]] = []
+        for step in steps:
+            sid, kind = step["id"], step["type"]
+            cfg = step.get("config") or {}
+            fields = INPUT_FIELDS.get(kind, ())
+            for field in (SOURCE_TYPES.keys() & cfg.keys()) - set(fields):
+                if cfg[field]:
+                    self._issue(sid, field, "", f"{sid}（{kind}）没有输入端口 {field}")
+            for field in fields:
+                if field not in cfg or not active_port(field, cfg):
+                    continue
+                value = cfg[field]
+                many = field in REF_LISTS
+                if not many and value == "":
+                    continue
+                if many and not isinstance(value, list):
+                    self._issue(sid, field, "", f"{sid}.{field} 需要上游步骤 ID 列表")
+                    continue
+                for source in value if many else [value]:
+                    if not isinstance(source, str) or not STEP_ID_RE.fullmatch(source):
+                        self._issue(sid, field, "", f"{sid}.{field} 需要有效的上游步骤 ID")
+                    elif types.get(source) not in SOURCE_TYPES[field]:
+                        label = "上游视频步骤" if field == "video_from" else "上游步骤"
+                        self._issue(sid, field, source, f"{sid}.{field} 引用的{label} {source} 不存在或类型不符")
+                    else:
+                        self.parents[sid].add(source)
+            for field in TEMPLATE_FIELDS.get(kind, ()):
+                for token in VAR_RE.findall(str(cfg.get(field) or "")):
+                    root = template_source(kind, token)
+                    if not root:
+                        continue
+                    if root in types:
+                        self.parents[sid].add(root)
+                    elif root not in ("topic", "vars", "scene", "scene_count"):
+                        self._issue(sid, field, root, f"{sid}.{field} 引用的步骤 {root} 不存在")
+        try:
+            TopologicalSorter(self.parents).prepare()
+        except CycleError as exc:
+            cycle = exc.args[1]
+            self._issue(cycle[-1], "", cycle[-2], "工作流存在循环依赖：" + " → ".join(cycle), "dependency_cycle")
+
+    def _issue(self, sid: str, field: str, source: str, message: str, code="upstream_invalid") -> None:
+        self.issues.append({"code": code, "step_id": sid, "field": field, "source": source, "message": message})
+
+    def validate(self) -> None:
+        if self.issues:
+            raise ValueError("。".join(dict.fromkeys(issue["message"] for issue in self.issues)))
+
+    def descendants(self, roots: set[str]) -> set[str]:
+        """Include the roots and every consumer reachable through a port or template."""
+        found = set(roots)
+        while new := {sid for sid, parents in self.parents.items() if parents & found} - found:
+            found.update(new)
+        return found

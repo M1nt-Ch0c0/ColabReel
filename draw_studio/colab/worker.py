@@ -335,7 +335,8 @@ def _normalize_loras(raw_loras: list[dict] | None) -> list[dict]:
         except (TypeError, ValueError):
             scale = 1.0
         scale = max(0.0, min(2.5, scale))
-        items.append({"repo_id": repo, "weight_name": weight, "scale": scale})
+        items.append({"repo_id": repo, "weight_name": weight, "scale": scale,
+                      **({"revision": item["revision"]} if item.get("revision") else {})})
     return items
 
 
@@ -417,7 +418,7 @@ def _convert_minimax_h3_comfy_lora(
     """
     grouped: dict[str, dict[str, Any]] = {}
     for raw_key, val in state_dict.items():
-        k = str(raw_key)
+        k = re.sub(r"(\.lora_[AB])\.default\.weight$", r"\1.weight", str(raw_key))
         for pref in ("model.diffusion_model.", "diffusion_model.", "transformer."):
             if k.startswith(pref):
                 k = k[len(pref) :]
@@ -517,10 +518,11 @@ def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None) -> None:
         weight_name = item["weight_name"]
         scale = item["scale"]
         adapter_name = f"lora_{idx}"
+        revision_args = {"revision": item["revision"]} if item.get("revision") else {}
         if not weight_name:
             try:
                 cands = [
-                    f for f in list_repo_files(repo_id, token=hf_token or None)
+                    f for f in list_repo_files(repo_id, revision=item.get("revision", "main"), token=hf_token or None)
                     if f.endswith(".safetensors")
                 ]
                 if len(cands) == 1:
@@ -540,6 +542,7 @@ def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None) -> None:
             local_file = hf_hub_download(
                 repo_id=repo_id,
                 filename=weight_name,
+                revision=item.get("revision", "main"),
                 local_dir=str(local_dir),
                 token=hf_token or None,
             )
@@ -556,7 +559,7 @@ def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None) -> None:
                             str(p.parent), weight_name=p.name, **kwargs
                         )
                     else:
-                        target.load_lora_weights(repo_id, token=hf_token or None, **kwargs)
+                        target.load_lora_weights(repo_id, token=hf_token or None, **revision_args, **kwargs)
                     loaded = True
                     break
                 except TypeError:
@@ -566,7 +569,7 @@ def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None) -> None:
                             p = Path(local_file)
                             target.load_lora_weights(str(p.parent), weight_name=p.name)
                         else:
-                            target.load_lora_weights(repo_id, token=hf_token or None)
+                            target.load_lora_weights(repo_id, token=hf_token or None, **revision_args)
                         loaded = True
                         break
                     except Exception as exc:
@@ -608,7 +611,7 @@ def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None) -> None:
                             str(p.parent), weight_name=p.name, adapter_name=adapter_name
                         )
                     else:
-                        target.load_lora_adapter(repo_id, token=hf_token or None, adapter_name=adapter_name)
+                        target.load_lora_adapter(repo_id, token=hf_token or None, adapter_name=adapter_name, **revision_args)
                     loaded = True
                     break
                 except Exception as exc:
@@ -1991,7 +1994,9 @@ def _comfy_asset_name(spec: dict) -> str:
     if spec.get("source") == "hf":
         repo = str(spec["repo_id"]).replace("/", "__")
         fn = str(spec["filename"]).replace("/", "__")
-        return f"{repo}__{fn}"
+        revision = str(spec.get("revision") or "main")
+        tag = "" if revision == "main" else hashlib.sha256(revision.encode()).hexdigest()[:12] + "__"
+        return f"{repo}__{tag}{fn}"
     h = hashlib.sha256(str(spec.get("url") or "").encode("utf-8")).hexdigest()[:10]
     base = Path(str(spec.get("basename") or "model.safetensors")).name
     return f"url_{h}__{base}"
@@ -2014,6 +2019,8 @@ def _download_comfy_asset(spec: dict, subdir: str, label: str, hf_token: str | N
         revision = str(spec.get("revision") or "main")
         print(f"下载 {label}：{repo_id} :: {filename}", flush=True)
         cache_dir = COMFY_CACHE_DIR / repo_id.replace("/", "__")
+        if revision != "main":
+            cache_dir = cache_dir / hashlib.sha256(revision.encode()).hexdigest()[:12]
         cache_dir.mkdir(parents=True, exist_ok=True)
         local_src = Path(
             hf_hub_download(
@@ -2291,7 +2298,7 @@ def _run_comfy_image_job(job: dict, hf_token: str | None, vram_gb: float) -> Non
         if not weight_name:
             from huggingface_hub import list_repo_files
 
-            cands = [f for f in list_repo_files(repo_id, token=hf_token or None) if f.endswith(".safetensors")]
+            cands = [f for f in list_repo_files(repo_id, revision=item.get("revision", "main"), token=hf_token or None) if f.endswith(".safetensors")]
             if not cands:
                 raise RuntimeError(f"LoRA 仓库 {repo_id} 中未找到 .safetensors 文件")
             weight_name = cands[0]
@@ -2299,7 +2306,7 @@ def _run_comfy_image_job(job: dict, hf_token: str | None, vram_gb: float) -> Non
             "source": "hf",
             "repo_id": repo_id,
             "filename": weight_name,
-            "revision": "main",
+            "revision": item.get("revision", "main"),
             "basename": weight_name.rsplit("/", 1)[-1],
         }
         local_lora = _download_comfy_asset(lspec, "loras", f"LoRA #{idx + 1}", hf_token)
