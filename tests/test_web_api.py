@@ -168,7 +168,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(host.tool(scope, "studio_generation", {"op": "prepare"})["parameters"]["prompt"], "x")
             # An unrelated session and another tab must not receive this draft.
             self.assertIsNone(host.tool("independent", "studio_read_context", {})["composer"])
-            self.assertEqual(sync(revision, client=uuid.uuid4().hex), {})
+            self.assertGreater(sync(revision, client=uuid.uuid4().hex)["retry_after_ms"], 0)
             patch1 = sync(revision)["patch"]
             self.assertEqual(patch1["changes"], {"prompt": "x", "mode": "image", "width": 768, "height": 768, "mask_id": None})
             edit({"negative": "水印"})
@@ -189,6 +189,29 @@ class WebTests(unittest.TestCase):
                 self.assertTrue(details["reason"])
                 if field == "workspace":
                     self.assertIn("studio_read_context", details["hint"])
+
+    def test_reopened_composer_can_publish_offline_edits_after_the_previous_tab_closes(self):
+        scope = "cr_" + uuid.uuid4().hex
+        route = f"/api/workflows/agent/conversations/{scope}/composer"
+        old = {"client": uuid.uuid4().hex, "workspace": "image", "revision": uuid.uuid4().hex, "claim": True}
+        new = {**old, "client": uuid.uuid4().hex, "revision": uuid.uuid4().hex}
+
+        def sync(tab, prompt=None):
+            snapshot = {"mode": "image", "revision": tab["revision"], "prompt": prompt}
+            return self.req("POST", route, json={**tab, **({"composer": snapshot} if prompt else {})}).json()
+
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, host):
+            self.assertEqual(sync(old, "Original"), {})
+            self.assertGreater(sync(new, "Edited offline")["retry_after_ms"], 0)
+            with patch("draw_studio.workflows.composer_sessions.time", return_value=time.time() + 30):
+                self.assertIn("retry_after_ms", sync({**new, "claim": False}, "Stale tab"))
+                self.assertEqual(sync(new), {"needs_snapshot": True})
+                self.assertEqual(sync(new, "Edited offline"), {})
+                self.assertGreater(sync(old, "Original")["retry_after_ms"], 0)
+                prepared = host.tool(scope, "studio_generation", {"op": "prepare"})
+                self.assertEqual(prepared["parameters"]["prompt"], "Edited offline")
+                host.tool(scope, "studio_generation", {"op": "edit_composer", "spec": {"prompt": "Received"}})
+                self.assertEqual(sync(new)["patch"]["changes"]["prompt"], "Received")
 
     def test_inspected_remote_asset_downloads_original(self):
         data = png()

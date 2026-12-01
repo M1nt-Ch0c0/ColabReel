@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { api } from '../../api/client'
-import { requestId } from '../../lib/util'
+import { LS_KEYS, lsGet, requestId } from '../../lib/util'
 import { applyAssistantComposerPatch, assistantComposerContext, useStore } from '../../store/store'
 
 function tabId() {
@@ -26,13 +26,16 @@ export function useComposerBridge(key: string, workspace?: 'image' | 'video') {
       let delay = 2000
       try {
         const encoded = JSON.stringify(snapshot)
+        const saved = lsGet<{ draftRevision?: string } | null>(LS_KEYS.draft, null)
+        const claim = !document.hidden && (!saved?.draftRevision || saved.draftRevision === snapshot.revision)
         const reply = await api.wf.syncComposer(key, {
-          client: composerClient, workspace, revision: snapshot.revision,
+          client: composerClient, claim, workspace, revision: snapshot.revision,
           composer: shared === encoded ? undefined : snapshot,
         })
         if (!active) return
         shared = reply.needs_snapshot ? '' : encoded
-        if (reply.patch) {
+        if (reply.retry_after_ms) delay = reply.retry_after_ms
+        else if (reply.patch) {
           await applyAssistantComposerPatch(reply.patch, reply.patch.revision, () => active)
           delay = 0
         } else if (reply.needs_snapshot) delay = 0

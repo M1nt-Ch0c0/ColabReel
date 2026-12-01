@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS tool_telemetry (
 );
 CREATE INDEX IF NOT EXISTS telemetry_created ON tool_telemetry (created_at);
 CREATE TABLE IF NOT EXISTS agent_composers (
-    key TEXT PRIMARY KEY, client TEXT NOT NULL, context TEXT NOT NULL, pending TEXT NOT NULL
+    key TEXT PRIMARY KEY, client TEXT NOT NULL, last_seen INTEGER NOT NULL, context TEXT NOT NULL, pending TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agent_sessions (
     key TEXT PRIMARY KEY,

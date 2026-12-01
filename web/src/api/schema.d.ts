@@ -335,6 +335,11 @@ export interface components {
         };
         /** ComposerSync */
         ComposerSync: {
+            /**
+             * Claim
+             * @default false
+             */
+            claim?: boolean;
             /** Client */
             client: string;
             /**

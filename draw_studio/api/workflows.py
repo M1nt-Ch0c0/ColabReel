@@ -418,6 +418,7 @@ def agent_conversation(key: str, s: State):
 
 
 class ComposerSync(BaseModel):
+    claim: bool = False
     client: str = Field(pattern=r"^[a-f0-9]{32}$")
     workspace: Literal["image", "video"]
     revision: str = Field(pattern=r"^[a-f0-9]{32}$")
@@ -435,7 +436,7 @@ def sync_agent_composer(key: str, body: ComposerSync, s: State):
     snapshot = body.composer.model_dump(exclude_none=True) if body.composer else None
     if snapshot is not None and (snapshot.get("mode") != body.workspace or snapshot.get("revision") != body.revision):
         raise HarnessError("invalid_argument", details={"fields": ["composer"], "reason": "快照的工作区和版本须与请求一致"})
-    return sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot)
+    return sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
 
 
 @readable(router, "/agent/conversations/{key}/timeline", response_model=ConversationTimeline)

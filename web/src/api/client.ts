@@ -214,7 +214,7 @@ export const api = {
   wf: {
     agentTurn,
     syncComposer: (key: string, body: ComposerSync) =>
-      post<{ patch?: ComposerPatch & { revision: string }; needs_snapshot?: boolean; conflict?: boolean }>(
+      post<{ patch?: ComposerPatch & { revision: string }; needs_snapshot?: boolean; retry_after_ms?: number; conflict?: boolean }>(
         `api/workflows/agent/conversations/${enc(key)}/composer`, body),
     conversation: (key: string) => get<{ exchanges: SavedAgentExchange[]; writing?: boolean }>(`api/workflows/agent/conversations/${enc(key)}/timeline`),
     deleteConversation: (key: string) => del<{ deleted: boolean; next_active: AgentSession | null }>(`api/workflows/agent/conversations/${enc(key)}`),

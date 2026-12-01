@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from time import time
 
 from .creative_service import merge_spec
 from .harness_errors import HarnessError
 from .harness_store import dump
+
+
+CLIENT_LEASE_SECONDS = 15
 
 
 def read_composer(store, key):
@@ -15,26 +19,30 @@ def read_composer(store, key):
     return json.loads(row["context"]) if row else None
 
 
-def sync_composer(store, key, client, revision, workspace, snapshot=None, *, bind=False):
+def sync_composer(store, key, client, revision, workspace, snapshot=None, *, bind=False, claim=False):
     """Acknowledge by revision. Keep a delivered patch until its revision comes back."""
+    now = int(time())
     with store.transaction() as db:
         row = db.execute("SELECT * FROM agent_composers WHERE key = ?", (key,)).fetchone()
         if row is None:
             if snapshot is None:
                 return {"needs_snapshot": True}
-            db.execute("INSERT INTO agent_composers (key, client, context, pending) VALUES (?, ?, ?, '[]')",
-                       (key, client, dump(snapshot)))
+            db.execute("INSERT INTO agent_composers (key, client, last_seen, context, pending) VALUES (?, ?, ?, ?, '[]')",
+                       (key, client, now, dump(snapshot)))
             return {}
 
         context = json.loads(row["context"])
         pending = json.loads(row["pending"])
         if row["client"] != client:
-            # A reopened tab can take over the same persisted draft. A stale tab cannot replace it.
-            browser_revision = pending[0]["base_revision"] if pending else context["revision"]
-            same_draft = snapshot and workspace == context["mode"] and revision == browser_revision
-            if row["client"] and not bind and not same_draft:
-                return {}
-            db.execute("UPDATE agent_composers SET client = ? WHERE key = ?", (client, key))
+            # Only the current saved draft may claim an abandoned tab's conversation.
+            lease_left = row["last_seen"] + CLIENT_LEASE_SECONDS - now
+            if row["client"] and not bind and (not claim or lease_left > 0):
+                return {"retry_after_ms": 1000 * max(1, min(CLIENT_LEASE_SECONDS, lease_left))}
+            if snapshot is None:
+                return {"needs_snapshot": True}
+            db.execute("UPDATE agent_composers SET client = ?, last_seen = ? WHERE key = ?", (client, now, key))
+        elif (bind or claim) and now - row["last_seen"] >= CLIENT_LEASE_SECONDS // 3:
+            db.execute("UPDATE agent_composers SET last_seen = ? WHERE key = ?", (now, key))
 
         if workspace == context["mode"]:
             if pending and revision == pending[0]["revision"]:
