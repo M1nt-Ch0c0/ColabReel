@@ -45,7 +45,9 @@ function modelLink(link: SavedModelLink | undefined): string {
   return typeof link === 'string' ? link.trim() : link?.raw?.trim() || link?.url?.trim() || ''
 }
 
-export function comfyDraftFields(comfy: Round['comfy']) {
+type ComfyDraft = Pick<Draft, 'comfyTemplate' | 'comfyDiff' | 'comfyTe' | 'comfyVae' | 'comfySampler' | 'comfyScheduler' | 'comfyClipType' | 'comfyDenoise'>
+
+export function comfyDraftFields(comfy: Round['comfy']): ComfyDraft {
   return {
     comfyTemplate: comfy?.template || EMPTY_DRAFT.comfyTemplate,
     comfyDiff: modelLink(comfy?.diffusion), comfyTe: modelLink(comfy?.text_encoder), comfyVae: modelLink(comfy?.vae),
@@ -54,7 +56,7 @@ export function comfyDraftFields(comfy: Round['comfy']) {
   }
 }
 
-export function comfyPayload(draft: Draft): ComfyConfig {
+export function comfyPayload(draft: ComfyDraft): ComfyConfig {
   return {
     template: draft.comfyTemplate, diffusion: draft.comfyDiff.trim(), text_encoder: draft.comfyTe.trim(), vae: draft.comfyVae.trim(),
     sampler: draft.comfySampler, scheduler: draft.comfyScheduler, clip_type: draft.comfyClipType, denoise: draft.comfyDenoise,

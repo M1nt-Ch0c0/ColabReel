@@ -1995,6 +1995,13 @@ function renderStatus(st){
   }
   renderColabChip(st.colab);
   renderGpuChips();
+  for (const select of document.querySelectorAll('#wfNodes select[data-wfc$=":runtime_endpoint"]')){
+    const options = workflowRuntimeOptions(select.value);
+    if (select !== document.activeElement && options !== select.dataset.options) {
+      select.innerHTML = options;
+      select.dataset.options = options;
+    }
+  }
   renderRefs(st.references);
   if (Array.isArray(st.recent_loras) && JSON.stringify(st.recent_loras) !== JSON.stringify(S.recentLoras)) renderRecentLoras(st.recent_loras);
   if (Array.isArray(st.recent_models) && JSON.stringify(st.recent_models) !== JSON.stringify(S.recentModels || [])){
@@ -2674,10 +2681,36 @@ function stepCatalogFor(type){
   return cat.find(x => x.type === type) || {label:type, icon:'⚙', hint:''};
 }
 function upstreamOptions(steps, curIdx, types, selectedVal){
-  const prev = steps.slice(0, curIdx).filter(s => !types || types.includes(s.type));
-  return '<option value="">（无 / 手动）</option>' + prev.map(s =>
+  const sources = steps.filter((s, i) => i !== curIdx && (!types || types.includes(s.type)));
+  return '<option value="">（无 / 手动）</option>' + sources.map(s =>
     `<option value="${esc(s.id)}" ${s.id === selectedVal ? 'selected' : ''}>${esc(s.name)} (${esc(s.id)})</option>`
   ).join('');
+}
+const workflowPorts = ['scenes_from','keyframe_from','prompts_from','clips_from','video_from','ref_sources','extra_ref_sources'];
+function disconnectWorkflowSource(steps, source){
+  const templates = {llm_script:['instruction'], web_asset_fetch:['url','search_query','instruction'],
+    image_gen:['prompt_template'], h3_prompt:['instruction']};
+  for (const step of steps){
+    const cfg = step.config, cat = stepCatalogFor(step.type);
+    for (const field of cat.input_ports ? Object.keys(cat.input_ports) : workflowPorts){
+      if (Array.isArray(cfg[field])) cfg[field] = cfg[field].filter(id => id !== source);
+      else if (cfg[field] === source) cfg[field] = '';
+    }
+    for (const field of cat.template_fields || templates[step.type] || []){
+      if (typeof cfg[field] !== 'string') continue;
+      cfg[field] = cfg[field].replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (token, path) => {
+        const root = path.split('.')[0];
+        if ((step.type === 'image_gen' && root === 'scene') || (step.type === 'llm_script' && root === 'scene_count')) return token;
+        return root === source ? '' : token;
+      });
+    }
+  }
+}
+function workflowRuntimeOptions(selected){
+  const held = (S.status?.colab?.sessions || []).filter(s => s.endpoint && S.cfg?.gpus.some(g => g.id === s.gpu.toUpperCase()));
+  return '<option value="">自动选择已持有 GPU</option>' +
+    (selected && !held.some(s => s.endpoint === selected) ? `<option selected value="${esc(selected)}">当前不可用 · ${esc(selected)}</option>` : '') +
+    held.map(s => `<option value="${esc(s.endpoint)}" ${s.endpoint === selected ? 'selected' : ''}>${esc(s.gpu)} · ${esc(s.name)} · ${esc(s.endpoint)}</option>`).join('');
 }
 function renderStepConfigHTML(step, idx, steps, run){
   const cfg = step.config || {};
@@ -2695,8 +2728,8 @@ function renderStepConfigHTML(step, idx, steps, run){
     if (cfg.workflow === 'fl2va') return gallerySelect('image', 'last_frame_round_id', '尾帧');
     if (cfg.workflow !== 'ref2va') return '';
     const refs = new Set(cfg.extra_ref_sources || []);
-    const sources = steps.slice(0, idx).filter(s => ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
-    const upstream = steps.slice(0, idx).some(s => ['video_gen', 'video_stitch'].includes(s.type)) || cfg.video_from;
+    const sources = steps.filter(s => s.id !== step.id && ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
+    const upstream = steps.some(s => s.id !== step.id && ['video_gen', 'video_stitch'].includes(s.type)) || cfg.video_from;
     return `<div class="g2">${upstream ? `<label class="f">上游参考视频<select data-wfc="${sid}:video_from" ${dis}>
       ${upstreamOptions(steps, idx, ['video_gen', 'video_stitch'], cfg.video_from)}</select></label>` : ''}
       ${cfg.video_from ? '' : gallerySelect('video', 'video_round_id', '参考视频')}
@@ -2749,7 +2782,7 @@ function renderStepConfigHTML(step, idx, steps, run){
       </div>`;
   }
   if (step.type === 'image_gen'){
-    const prevImgSteps = steps.slice(0, idx).filter(s => ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
+    const prevImgSteps = steps.filter(s => s.id !== step.id && ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
     const chosenRefs = new Set(cfg.ref_sources || []);
     const refChecks = prevImgSteps.length
       ? prevImgSteps.map(s => `<label class="pchip ${chosenRefs.has(s.id)?'on':''}" style="cursor:pointer"><input type="checkbox" style="display:none" data-wfref="${sid}:${esc(s.id)}" ${chosenRefs.has(s.id)?'checked':''} ${dis}>${chosenRefs.has(s.id)?'✓ ':''}${esc(s.name)}</label>`).join('')
@@ -2764,7 +2797,7 @@ function renderStepConfigHTML(step, idx, steps, run){
       <div class="g3" style="margin-top:6px">
         <div><label class="f" style="margin-top:0">宽 × 高</label><div class="row"><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:width:int" value="${cfg.width ?? 1280}" ${dis}><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:height:int" value="${cfg.height ?? 768}" ${dis}></div></div>
         <div><label class="f" style="margin-top:0">步数 / CFG</label><div class="row"><input type="number" min="2" max="60" data-wfc="${sid}:steps:int" value="${cfg.steps ?? 35}" ${dis}><input type="number" step="0.5" min="1" max="12" data-wfc="${sid}:cfg:float" value="${cfg.cfg ?? 5.0}" ${dis}></div></div>
-        <div><label class="f" style="margin-top:0">首选 GPU</label><select data-wfc="${sid}:gpu" ${dis}>${(S.cfg.gpus||[]).map(g=>`<option value="${g.id}" ${(cfg.gpu||'A100')===g.id?'selected':''}>${esc(g.label || g.id)}</option>`).join('')}</select></div>
+        <label class="f" style="margin-top:0">运行 GPU<select data-wfc="${sid}:runtime_endpoint" ${dis}>${workflowRuntimeOptions(cfg.runtime_endpoint || '')}</select></label>
       </div>
       <label class="f">提示词模板</label>
       <input type="text" data-wfc="${sid}:prompt_template" value="${esc(cfg.prompt_template || '{{scene.keyframe_prompt}}')}" ${dis}>`;
@@ -2789,7 +2822,7 @@ function renderStepConfigHTML(step, idx, steps, run){
     return `
       <div class="g3">
         <div><label class="f" style="margin-top:0">关键帧来源</label><select data-wfc="${sid}:keyframe_from" ${dis}>${upstreamOptions(steps, idx, ['image_gen'], cfg.keyframe_from || '')}</select></div>
-        <div><label class="f" style="margin-top:0">提示词来源</label><select data-wfc="${sid}:prompts_from" ${dis}>${upstreamOptions(steps, idx, ['h3_prompt','llm_script'], cfg.prompts_from || '')}</select></div>
+        <div><label class="f" style="margin-top:0">提示词来源</label><select data-wfc="${sid}:prompts_from" ${dis}>${upstreamOptions(steps, idx, ['h3_prompt'], cfg.prompts_from || '')}</select></div>
         <div><label class="f" style="margin-top:0">H3 模式</label><select data-wfc="${sid}:workflow" ${dis}>
           <option value="fl2va" ${cfg.workflow==='fl2va'?'selected':''}>fl2va · 首帧 / 尾帧</option>
           <option value="ref2va" ${cfg.workflow==='ref2va'?'selected':''}>ref2va · 图片 / 视频参考</option>
@@ -2799,7 +2832,7 @@ function renderStepConfigHTML(step, idx, steps, run){
       <div class="g3" style="margin-top:6px">
         <div><label class="f" style="margin-top:0">宽 × 高</label><div class="row"><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:width:int" value="${cfg.width ?? 1280}" ${dis}><input type="number" step="64" min="512" max="1536" data-wfc="${sid}:height:int" value="${cfg.height ?? 768}" ${dis}></div></div>
         <div><label class="f" style="margin-top:0">帧数 / 步数</label><div class="row"><input type="number" min="120" max="${S.cfg?.limits?.frames_max || 345}" data-wfc="${sid}:num_frames:int" value="${cfg.num_frames ?? 124}" ${dis}><input type="number" min="2" max="60" data-wfc="${sid}:steps:int" value="${cfg.steps ?? 30}" ${dis}></div></div>
-        <div><label class="f" style="margin-top:0">首选 GPU</label><select data-wfc="${sid}:gpu" ${dis}>${(S.cfg.gpus||[]).map(g=>`<option value="${g.id}" ${(cfg.gpu||'H100')===g.id?'selected':''}>${esc(g.label || g.id)}</option>`).join('')}</select></div>
+        <label class="f" style="margin-top:0">运行 GPU<select data-wfc="${sid}:runtime_endpoint" ${dis}>${workflowRuntimeOptions(cfg.runtime_endpoint || '')}</select></label>
       </div>
       ${videoInputs()}<div style="margin-top:6px">
         ${videoOffloadField(savedOffloadMode(cfg), cfg.h3_precision || 'bf16', `data-plan-step="${sid}" ${dis}`)}
@@ -3424,13 +3457,21 @@ function bind(){
     const base = b.dataset.wfadd;
     let id = base, n = 2;
     while (steps.some(s => s.id === id)) id = `${base}_${n++}`;
+    const config = structuredClone(cat.default_config || {});
+    for (const field of (cat.input_ports ? Object.keys(cat.input_ports) : workflowPorts)) {
+      if (field in config) config[field] = Array.isArray(config[field]) ? [] : '';
+    }
+    if (['image_gen', 'video_gen'].includes(base)) {
+      config.runtime_endpoint = '';
+      for (const field of ['gpu','gpu_pool','poll_rounds','poll_all_proxies']) delete config[field];
+    }
     steps.push({
       id,
       type: b.dataset.wfadd,
       name: `${steps.length + 1}. ${cat.label}`,
       enabled: true,
       pause_after: false,
-      config: JSON.parse(JSON.stringify(cat.default_config || {})),
+      config,
     });
     await saveWorkflowRunNow();
     renderWorkflowCanvas();
@@ -3453,7 +3494,6 @@ function bind(){
       else if (kind === 'float') val = parseFloat(val) || 0;
       else if (kind === 'csv') val = val.split(',').map(x => x.trim()).filter(Boolean);
       st.config[key] = val;
-      if (key === 'gpu') st.config.gpu_pool = [val];
       saveWorkflowRunSoon();
     }
   });
@@ -3485,9 +3525,10 @@ function bind(){
         else if (kind === 'float') val = parseFloat(val) || 0;
         else if (kind === 'csv') val = val.split(',').map(x => x.trim()).filter(Boolean);
         st.config[key] = val;
-        if (key === 'gpu') st.config.gpu_pool = [val];
         saveWorkflowRunSoon();
-        if (key === 'video_from') st.config.video_round_id = '';
+        if (key === 'video_from' && val) st.config.video_round_id = '';
+        if (key === 'workflow' && val !== 'ref2va') { st.config.video_from = ''; st.config.extra_ref_sources = []; }
+        if (key === 'clip_round_ids' && val.length) st.config.clips_from = '';
         if (key === 'workflow' || key === 'video_round_id' || key === 'video_from') renderWorkflowCanvas();
       }
     }
@@ -3583,7 +3624,11 @@ function bind(){
     const delSt = e.target.closest('[data-wfst-del]');
     if (delSt && steps.length > 1){
       const i = steps.findIndex(s => s.id === delSt.dataset.wfstDel);
-      if (i >= 0){ steps.splice(i, 1); await saveWorkflowRunNow(); renderWorkflowCanvas(); }
+      if (i >= 0){
+        const [removed] = steps.splice(i, 1);
+        disconnectWorkflowSource(steps, removed.id);
+        await saveWorkflowRunNow(); renderWorkflowCanvas();
+      }
       return;
     }
     const retrySt = e.target.closest('[data-wfst-retry]');

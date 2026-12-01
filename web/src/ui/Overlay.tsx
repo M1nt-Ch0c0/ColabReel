@@ -1,7 +1,7 @@
 // 弹层、抽屉、确认框、轻提示。全部走 spring，reduced-motion 时退化为瞬间切换。
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { create } from 'zustand'
 import { cx } from '../lib/util'
 import { fade, instant, spring } from './motion'
@@ -73,11 +73,12 @@ export function ConfirmHost() {
 
 export function Seg<T extends string>({ value, onChange, options, ariaLabel }: { value: T; onChange: (v: T) => void; options: { id: T; label: ReactNode; icon?: ReactNode }[]; ariaLabel: string }) {
   const reduce = useReducedMotion()
+  const indicator = useId()
   return (
     <div className="seg" role="tablist" aria-label={ariaLabel}>
       {options.map(o => (
         <button key={o.id} role="tab" aria-selected={value === o.id} className={cx(value === o.id && 'on')} onClick={() => onChange(o.id)}>
-          {value === o.id && <motion.span layoutId={'seg-' + ariaLabel} className="seg-bg" transition={reduce ? instant : spring} />}
+          {value === o.id && <motion.span layoutId={indicator} className="seg-bg" transition={reduce ? instant : spring} />}
           <span className="seg-label">{o.icon}{o.label}</span>
         </button>
       ))}
@@ -85,11 +86,11 @@ export function Seg<T extends string>({ value, onChange, options, ariaLabel }: {
   )
 }
 
-export function Slider({ min, max, step = 1, value, onChange, suffix }: { min: number; max: number; step?: number; value: number; onChange: (v: number) => void; suffix?: string }) {
+export function Slider({ min, max, step = 1, value, onChange, suffix, label }: { label?: string; min: number; max: number; step?: number; value: number; onChange: (v: number) => void; suffix?: string }) {
   return (
     <div className="slider">
-      <input type="range" min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} />
-      <input type="number" min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} />
+      <input type="range" aria-label={label} min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} />
+      <input type="number" aria-label={label} min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} />
       {suffix && <span className="dim suf">{suffix}</span>}
     </div>
   )

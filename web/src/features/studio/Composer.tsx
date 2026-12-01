@@ -3,10 +3,12 @@ import { useMemo, useRef, useState } from 'react'
 import { Dices, Film, ImagePlus, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
 import { api, media } from '../../api/client'
 import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
-import { cx, mp, parseHfLink, ratio, rid } from '../../lib/util'
+import { cx, mp, ratio, rid } from '../../lib/util'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { HeldSession } from '../../ui/HeldSession'
+import { ComfyFields } from '../../ui/ComfyFields'
+import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
 import { NamePrompt } from '../../ui/NamePrompt'
 import { OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
@@ -15,9 +17,6 @@ import { WorkflowAgent } from '../workflow/WorkflowAgent'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
 import '../workflow/workbench.css'
 
-const IMAGE_SIZES: [string, number, number][] = [['1:1', 1024, 1024], ['2:3', 768, 1152], ['3:2', 1152, 768], ['3:4', 896, 1152], ['4:3', 1152, 896], ['9:16', 768, 1344], ['16:9', 1344, 768], ['2:3 高清', 1024, 1536], ['3:2 高清', 1536, 1024]]
-const VIDEO_SIZES: [string, number, number][] = [['16:9 横', 1280, 768], ['9:16 竖', 768, 1280], ['1:1', 768, 768], ['预览', 512, 768]]
-const FRAMES: [number, string][] = [[124, '5 秒'], [175, '7 秒'], [243, '10 秒'], [345, '14 秒']]
 const REF_TASKS: [Draft['videoTask'], string][] = [
   ['images', '参考图'], ['edit', '翻修原片'], ['continue', '续拍下一段'], ['motion', '白模 + 人设'],
 ]
@@ -159,13 +158,7 @@ export function Composer() {
         <section className="block">
           <div className="block-h"><h2>{mask ? '采样' : '画幅与采样'}</h2>{!mask && <span className="mp-badge">{mp(draft.width, draft.height)} MP · {ratio(draft.width, draft.height)}</span>}</div>
           {!mask && <>
-          <div className="chips">
-            {(video ? VIDEO_SIZES : IMAGE_SIZES).map(([l, w, h]) => (
-              <button key={l} className={cx('chip', draft.width === w && draft.height === h && 'on')} onClick={() => patch({ width: w, height: h })}>
-                <i className="ar" style={{ width: Math.round(w / Math.max(w, h) * 13), height: Math.round(h / Math.max(w, h) * 13) }} />{l}
-              </button>
-            ))}
-          </div>
+          <SizePresets video={video} width={draft.width} height={draft.height} change={(width, height) => patch({ width, height })} />
           <div className="wh">
             <span>宽</span><Slider min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.width} onChange={v => patch({ width: v })} />
             <span>高</span><Slider min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.height} onChange={v => patch({ height: v })} />
@@ -185,12 +178,7 @@ export function Composer() {
             </span>
           </div>
           </>}
-          <Field label="采样步数" hint={video ? '视频推荐 30' : '常规 28–40，Turbo 可设 4–8'}>
-            <Slider min={lim?.steps_min ?? 2} max={lim?.steps_max ?? 60} value={draft.steps} onChange={v => patch({ steps: v })} />
-          </Field>
-          <Field label="CFG" hint="提示词遵循强度，Turbo 通常 1.0">
-            <Slider min={lim?.cfg_min ?? 1} max={lim?.cfg_max ?? 12} step={0.5} value={draft.cfg} onChange={v => patch({ cfg: v })} />
-          </Field>
+          <SamplingFields video={video} steps={draft.steps} cfg={draft.cfg} limits={lim} change={patch} />
           <Field label="种子">
             <div className="row">
               <input type="number" value={draft.seed} placeholder="-1 随机" onChange={e => patch({ seed: e.target.value })} />
@@ -393,10 +381,6 @@ function ComfyBox() {
   const toast = useStore(s => s.toast)
   const [saving, setSaving] = useState(false)
   const apply = (p: ComfyPreset) => patch({ ...comfyDraftFields(p), steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, loras: p.loras || [] })
-  const onTemplate = (id: string) => {
-    const t = cfg.comfy.templates.find(x => x.id === id); if (!t) return
-    patch({ comfyTemplate: id, comfySampler: t.defaults.sampler, comfyScheduler: t.defaults.scheduler, comfyClipType: undefined, comfyDenoise: undefined })
-  }
   const save = async (name: string) => {
     try {
       const r = await api.comfy.savePreset({ name, ...comfyPayload(draft), steps: draft.steps, cfg: draft.cfg, width: draft.width, height: draft.height, loras: draft.loras })
@@ -409,19 +393,6 @@ function ComfyBox() {
     const r = await api.comfy.deletePreset(id)
     if (status) useStore.setState({ status: { ...status, comfy_presets: r.presets } })
   }
-  const link = (key: 'comfyDiff' | 'comfyTe' | 'comfyVae', label: string, ph: string) => {
-    const v = draft[key]
-    const spec = parseHfLink(v)
-    return (
-      <Field label={label}>
-        <div className="row">
-          <input type="text" value={v} placeholder={ph} onChange={e => patch({ [key]: e.target.value })} />
-          {v && <button className="iconbtn" onClick={() => patch({ [key]: '' })} aria-label="清空"><X size={14} /></button>}
-        </div>
-        {spec && <span className="link-meta">{spec.repo} · {spec.file.split('/').pop()} · {spec.fmt}</span>}
-      </Field>
-    )
-  }
   return (
     <>
       <div className="row between"><span className="dim">常用组合方案</span><button className="btn sm" onClick={() => setSaving(true)}>保存当前组合</button></div>
@@ -431,18 +402,7 @@ function ComfyBox() {
       <details className="fold" open><summary>内置推荐组合</summary>
         <div className="chips">{cfg.comfy.builtin_presets.map(p => <button key={p.id} className="chip" onClick={() => apply(p)}>{p.name}</button>)}</div>
       </details>
-      <Field label="架构模板"><select value={draft.comfyTemplate} onChange={e => onTemplate(e.target.value)}>{cfg.comfy.templates.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
-      {link('comfyDiff', '扩散模型（Diffusion / UNET）', '粘贴 HF 文件链接，支持 safetensors / NVFP4 / FP8 / GGUF')}
-      {link('comfyTe', '文本编码器（Text Encoder / CLIP）', '粘贴 HF 文件链接')}
-      {link('comfyVae', 'VAE', '粘贴 HF 文件链接')}
-      <div className="g2">
-        <Field label="采样器"><select value={draft.comfySampler} onChange={e => patch({ comfySampler: e.target.value })}>{cfg.comfy.samplers.map(s => <option key={s}>{s}</option>)}</select></Field>
-        <Field label="调度器"><select value={draft.comfyScheduler} onChange={e => patch({ comfyScheduler: e.target.value })}>{cfg.comfy.schedulers.map(s => <option key={s}>{s}</option>)}</select></Field>
-      </div>
-      <div className="chips">
-        <button className="chip" onClick={() => patch({ steps: 35, cfg: 5, comfySampler: 'euler', comfyScheduler: 'simple' })}>35 步精细 · CFG 5</button>
-        <button className="chip" onClick={() => patch({ steps: 8, cfg: 1, comfySampler: 'euler', comfyScheduler: 'simple' })}>8 步 Turbo · CFG 1</button>
-      </div>
+      <ComfyFields draft={draft} patch={patch} />
       {saving && <NamePrompt title="保存 ComfyUI 组合方案" placeholder="例如：Omni BF16 + Turbo 8步" onClose={() => setSaving(false)} onSubmit={save} />}
     </>
   )
@@ -452,15 +412,13 @@ function VideoMode() {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
-  const isCustomDuration = !FRAMES.some(([frames]) => frames === draft.frames)
   return (
     <section className="block video-mode" aria-labelledby="video-mode-title">
       <header className="block-h">
         <h2 id="video-mode-title">视频工作流</h2>
         <small>MiniMax-H3 · 24 fps</small>
       </header>
-      <Seg ariaLabel="视频工作流" value={draft.workflow} options={cfg?.video_workflows ?? []}
-        onChange={workflow => patch({ workflow })} />
+      <VideoModes options={cfg?.video_workflows ?? []} value={draft.workflow} change={workflow => patch({ workflow })} />
 
       {draft.workflow === 'ref2va' && <fieldset className="video-options">
         <legend>参考用途</legend>
@@ -473,24 +431,9 @@ function VideoMode() {
         </div>
       </fieldset>}
 
-      <fieldset className="video-options">
-        <legend>
-          <span className="block-h">
-            时长
-            {isCustomDuration && <small>当前 {draft.frames} 帧 · 约 {(draft.frames / 24).toFixed(1)} 秒</small>}
-          </span>
-        </legend>
-        <div className="video-duration-options">
-          {FRAMES.map(([frames, label]) => (
-            <button key={frames} type="button" aria-pressed={draft.frames === frames} onClick={() => patch({ frames })}>
-              <span>{label}</span><small>{frames} 帧</small>
-            </button>
-          ))}
-        </div>
-        <p className="help">{draft.workflow === 'ref2va' && draft.videoTask === 'continue'
-          ? '时长指新生成的下一段。原片和续拍片段会分别保存在作品库。'
-          : '帧数自动对齐到 17 × n + 5。'}</p>
-      </fieldset>
+      <FramePresets value={draft.frames} change={frames => patch({ frames })} hint={draft.workflow === 'ref2va' && draft.videoTask === 'continue'
+        ? '时长指新生成的下一段。原片和续拍片段会分别保存在作品库。'
+        : '帧数自动对齐到 17 × n + 5。'} />
     </section>
   )
 }

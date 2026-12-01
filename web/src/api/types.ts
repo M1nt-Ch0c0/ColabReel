@@ -68,7 +68,11 @@ export interface Limits {
   prompt_max: number; negative_max: number; upload_max_mb: number; video_upload_max_mb: number; queue_max: number
 }
 
-export interface StepCatalogItem { type: StepType; label: string; icon: string; category: string; hint: string; default_config: Record<string, unknown> }
+export interface PortSpec { source_types: StepType[]; multiple: boolean }
+export interface StepCatalogItem {
+  type: StepType; label: string; icon: string; category: string; hint: string; default_config: Record<string, unknown>
+  input_ports?: Record<string, PortSpec>; template_fields?: string[]
+}
 
 export interface Config {
   version: string

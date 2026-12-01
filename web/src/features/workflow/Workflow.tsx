@@ -1,38 +1,36 @@
-import { videoOffloadMode } from '../../api/types'
-// 工作流工作区：左侧模板与运行记录，中间是纵向步骤轨道，每步可展开配置与产出。
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { ArrowDown, ArrowUp, ChevronDown, Copy, Pause, Play, Plus, RotateCcw, Save, Square, Trash2, Upload, WandSparkles, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, Pause, Play, Plus, RotateCcw, Save, Square, Trash2, WandSparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, ApiError, media } from '../../api/client'
-import type { Proposal, RunShotUpdate, RunStatus, ShotEdit, ShotField, StepState, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
+import type { Proposal, RunShotUpdate, RunStatus, ShotEdit, ShotField, StepState, WfDef, WfRun, WfStep } from '../../api/types'
 import { ago, cx, requestId as newRequestId, rid } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Toggle, useConfirm } from '../../ui/Overlay'
 import { NamePrompt } from '../../ui/NamePrompt'
-import { VideoOffloadField } from '../../ui/VideoOffloadField'
 import { expand, instant } from '../../ui/motion'
 import { AGENT_COPY as C, errorCopy, PROPOSAL_FIELD_LABELS, STEP_OUTPUT_COPY } from './agentCopy'
 import { WorkflowProposal } from './ProposalCard'
 import { WorkflowBoard, useWorkflowSelection } from './WorkflowBoard'
+import { NodeFields, SourceFields } from './NodeFields'
+import { STEP_STATUS } from './NodeCanvas'
+import type { DraftFiles, RunAction } from './WorkflowAssets'
+import { newNode, removeNode } from './workflowGraph'
 import type { AgentBinding } from './WorkflowAgent'
 import './workbench.css'
 
 const RUN_ZH: Record<RunStatus, string> = { draft: '草稿', running: '运行中', paused: '待审核', done: '已完成', error: '失败', canceled: '已终止' }
 const RUN_TAG: Record<RunStatus, string> = { draft: '', running: 'run', paused: 'warn', done: 'ok', error: 'bad', canceled: '' }
-const STEP_ZH: Record<StepStatus, string> = { pending: '等待', running: '执行中', done: '完成', error: '失败', skipped: '跳过', canceled: '终止' }
-const UPSTREAM: Record<string, string[]> = {
-  scenes_from: ['llm_script'], keyframe_from: ['image_gen'], prompts_from: ['h3_prompt'], clips_from: ['video_gen'],
+type Selection = ReturnType<typeof useWorkflowSelection>
+
+function workflowLink(runId = '', selected = '') {
+  if (location.protocol === 'file:') return
+  const url = new URL(location.href)
+  if (runId) url.searchParams.set('workflow', runId)
+  else url.searchParams.delete('workflow')
+  if (selected && runId) url.searchParams.set('node', selected)
+  else url.searchParams.delete('node')
+  if (url.href !== location.href) history.replaceState(history.state, '', url)
 }
-const LABELS: Record<string, string> = {
-  role: '资产角色', note: '备注', scene_count: '镜头数', output_format: '输出格式', instruction: '指令', url: '目标网页', search_query: '搜索词',
-  max_images: '最多张数', scenes_from: '分镜来源', ref_sources: '引用上游参考图', prompt_template: '提示词模板', model: '模型', gpu: '首选 GPU',
-  gpu_pool: '候补 GPU（按选择顺序）', poll_rounds: '轮询轮数', poll_all_proxies: '每轮使用全部代理', auto_offload: '自动显存卸载',
-  width: '宽', height: '高', steps: '步数', cfg: 'CFG', max_scenes: '最多镜头', keyframe_from: '关键帧来源', workflow: '视频模式',
-  extra_ref_sources: '上游参考图（按选择顺序）', video_from: '上游参考视频', video_round_id: '参考视频', video_task: '参考视频用途',
-  num_frames: '帧数', prompts_from: '提示词来源', offload_mode: '显存卸载', clips_from: '片段来源', transition: '转场', fade_s: '转场秒数',
-  target_width: '成片宽', target_height: '成片高', fps: '帧率', clip_round_ids: '追加作品编号', round_ids: '画廊作品编号',
-}
-const HIDDEN = new Set(['asset_files'])
 
 export function WorkflowWorkspace() {
   const data = useStore(s => s.wfData)
@@ -42,28 +40,39 @@ export function WorkflowWorkspace() {
   // 点模板只是本地草稿，点「运行」才真正建运行记录
   const [draft, setDraft] = useState<WfDef | null>(null)
   const [library, setLibrary] = useState(true)
-  const selection = useRef(0)
-  const openTpl = (d: WfDef) => { selection.current++; setRun(null); setDraft(d); setLibrary(false) }
+  const selection = useWorkflowSelection()
+  const opened = useRef(0)
+  const openTpl = (d: WfDef) => { opened.current++; selection.select(''); setRun(null); setDraft(d); setLibrary(false); workflowLink() }
   const activeStatus = useStore(s => s.status?.workflow_active?.status)
   const activeId = useStore(s => s.status?.workflow_active?.id)
   const toast = useStore(s => s.toast)
 
   const openRun = async (id: string) => {
-    const version = ++selection.current
+    const version = ++opened.current
     try {
       const r = await api.wf.run(id)
-      if (selection.current === version) { setDraft(null); setRun(r.run); setLibrary(false) }
+      if (opened.current === version) {
+        const params = new URLSearchParams(location.search)
+        const idToSelect = params.get('workflow') === id ? params.get('node') || '' : ''
+        selection.select(r.run.workflow.steps.some(s => s.id === idToSelect) ? idToSelect : '')
+        setDraft(null); setRun(r.run); setLibrary(false)
+      }
     } catch (e) { toast(e instanceof Error ? e.message : '打开记录失败', 'err') }
   }
   useEffect(() => {
-    const version = selection.current
+    const version = opened.current
     loadWf().then(() => {
       const state = useStore.getState()
       const id = new URLSearchParams(location.search).get('workflow') || state.status?.workflow_active?.id || state.wfData?.runs[0]?.id
-      if (id && !state.wfRun && selection.current === version) void openRun(id)
+      if (id && !state.wfRun && opened.current === version) void openRun(id)
     })
-    return () => { selection.current++ }
+    return () => { opened.current++ }
   }, [loadWf]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (run) workflowLink(run.id, run.workflow.steps.some(s => s.id === selection.selected) ? selection.selected : '')
+  }, [run?.id, run?.workflow.steps, selection.selected])
+  useEffect(() => () => { if (useStore.getState().workspace !== 'workflow') workflowLink() }, [])
 
   useEffect(() => {
     if (!run || run.status !== 'running') return
@@ -103,8 +112,8 @@ export function WorkflowWorkspace() {
       <WfSidebar draft={draft} onOpen={openTpl} openRun={openRun} />
       <div className="wf-main">
         {!data ? <div className="empty"><span className="spinner" /></div>
-          : run ? <RunCanvas key={run.id} run={run} openRun={openRun} />
-          : draft ? <DraftCanvas key={draft.id || 'blank'} tpl={draft} openRun={openRun} /> : (
+          : run ? <RunCanvas key={run.id} run={run} openRun={openRun} selection={selection} />
+          : draft ? <DraftCanvas key={opened.current} tpl={draft} openRun={openRun} selection={selection} /> : (
             <div className="empty"><b>先挑一个模板</b><span>点左边的模板可以先看步骤、改主题，点「运行」才开始。</span></div>
           )}
       </div>
@@ -112,8 +121,6 @@ export function WorkflowWorkspace() {
   )
 }
 
-type DraftFiles = { files: File[]; change: (next: File[]) => void }
-type RunAction = (fn: () => Promise<{ run: WfRun }>, msg?: string) => void
 interface OutputEditor {
   change: (stepId: string, shot: OutputShot, field: EditablePrompt, text: string) => void
   flush: () => Promise<boolean>
@@ -129,24 +136,13 @@ type OutputShot = Partial<Record<ShotField, string>> & {
 }
 const outputKey = (id: string, field: ShotField) => id + ':' + field
 
-function LocalImage({ file, remove }: { file: File; remove: () => void }) {
-  const [url, setUrl] = useState('')
-  useEffect(() => {
-    const objectUrl = URL.createObjectURL(file)
-    setUrl(objectUrl)
-    return () => URL.revokeObjectURL(objectUrl)
-  }, [file])
-  return <figure className="ref-tile">{url && <img src={url} alt={file.name} />}
-    <button className="ref-x" aria-label={`移除 ${file.name}`} onClick={remove}><X size={12} /></button></figure>
-}
-
 function templateSteps(steps: WfStep[]): WfStep[] {
   // Uploaded filenames belong to a run. Gallery round IDs can be reused across runs.
   return steps.map(s => s.type === 'asset_input' ? { ...s, config: { ...s.config, asset_files: [] } } : s)
 }
 
 /** 未落库的模板草稿：编辑主题和步骤，点运行时才创建运行记录 */
-function DraftCanvas({ tpl, openRun }: { tpl: WfDef; openRun: (id: string) => void }) {
+function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: string) => void; selection: Selection }) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
   const loadWf = useStore(s => s.loadWf)
@@ -157,13 +153,17 @@ function DraftCanvas({ tpl, openRun }: { tpl: WfDef; openRun: (id: string) => vo
   const attempted = useRef(false)
   const [topic, setTopic] = useState('')
   const [starting, setStarting] = useState(false)
-  const selection = useWorkflowSelection()
   const setSteps = (steps: WfStep[]) => setWf({ ...wf, steps })
+  const local = (id: string): DraftFiles => ({ files: files[id] || [], change: next => setFiles(all => ({ ...all, [id]: next })) })
+  const remove = (id: string) => {
+    setWf(removeNode(wf, id, data.step_catalog))
+    setFiles(all => { const next = { ...all }; delete next[id]; return next })
+    if (selection.selected === id) selection.select('')
+  }
   const addStep = (type: WfStep['type']) => {
-    const cat = data.step_catalog.find(c => c.type === type)!
-    let id = type.replace(/_.*/, ''); let n = 1
-    while (wf.steps.some(s => s.id === id)) id = `${type.replace(/_.*/, '')}_${++n}`
-    setSteps([...wf.steps, { id, type, name: `${wf.steps.length + 1}. ${cat.label}`, enabled: true, pause_after: false, config: structuredClone(cat.default_config) }])
+    const step = newNode(data.step_catalog.find(c => c.type === type)!, wf.steps)
+    setSteps([...wf.steps, step])
+    selection.select(step.id)
   }
   const start = async (execute = true) => {
     setStarting(true)
@@ -195,7 +195,7 @@ function DraftCanvas({ tpl, openRun }: { tpl: WfDef; openRun: (id: string) => vo
       toast(`「${wf.name}」已开始运行`, 'ok')
     } catch (e) {
       await loadWf()
-      toast(execute && e instanceof Error ? e.message : errorCopy(e instanceof ApiError ? e.code : undefined).text, 'err')
+      toast(e instanceof ApiError && e.code ? errorCopy(e.code).text : e instanceof Error ? e.message : '保存工作流失败', 'err')
     }
     finally { setStarting(false) }
   }
@@ -213,25 +213,25 @@ function DraftCanvas({ tpl, openRun }: { tpl: WfDef; openRun: (id: string) => vo
         <p className="dim">{wf.description}</p>
         <textarea rows={2} value={topic} placeholder="写下这条流水线的主题，例如：雨夜霓虹街头的 3 镜头短片" onChange={e => setTopic(e.target.value)} />
       </div>
-      <WorkflowBoard selection={selection} change={setWf} binding={{
+      <WorkflowBoard selection={selection} change={setWf} local={local} remove={remove} binding={{
         editor: { workflow: wf, topic }, draftId: requestId, locked: starting, openRun,
-        apply: async next => { setWf(next.workflow); setTopic(next.topic); return next }, run: () => void start(),
+        apply: async next => {
+          setFiles(all => Object.fromEntries(Object.entries(all).filter(([id]) => next.workflow.steps.some(s => s.id === id && s.type === 'asset_input'))))
+          setWf(next.workflow); setTopic(next.topic); return next
+        }, run: () => void start(),
       }} />
       <ol className="rail">
         {wf.steps.map((step, i) => (
           <StepCard key={step.id} draft={wf} step={step} idx={i} select={selection.select}
-            local={{ files: files[step.id] || [], change: next => setFiles(all => ({ ...all, [step.id]: next })) }}
+            local={local(step.id)}
             onChange={next => setSteps(wf.steps.map(x => x.id === step.id ? next : x))}
             onMove={d => { const j = i + d; if (j < 0 || j >= wf.steps.length) return; const a = [...wf.steps]; [a[i], a[j]] = [a[j], a[i]]; setSteps(a) }}
-            onRemove={() => {
-              setSteps(wf.steps.filter(x => x.id !== step.id))
-              setFiles(all => { const next = { ...all }; delete next[step.id]; return next })
-            }} />
+            onRemove={() => remove(step.id)} />
         ))}
       </ol>
       <div className="add-step glass">
         <span className="lbl">添加步骤</span>
-        <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" title={c.hint} onClick={() => addStep(c.type)}><span>{c.icon}</span>{c.label}</button>)}</div>
+        <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={wf.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><span>{c.icon}</span>{c.label}</button>)}</div>
       </div>
     </div>
   )
@@ -247,10 +247,7 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
   if (!data) return <aside className="wf-side glass" />
   const blank = (): WfDef => ({
     id: '', builtin: false, name: '我的自定义流水线', description: '自由组合策划、找图、生图、视频与剪辑',
-    steps: [
-      { id: 'script', type: 'llm_script', name: '1. AI 分镜脚本', enabled: true, pause_after: true, config: { scene_count: 3, output_format: 'storyboard' } },
-      { id: 'keyframes', type: 'image_gen', name: '2. 关键帧生图', enabled: true, pause_after: true, config: { scenes_from: 'script', ref_sources: [] } },
-    ],
+    steps: [],
   })
   const delRun = async (id: string) => {
     if (!(await ask({ title: '删除这条运行记录？', body: '已生成的作品仍保留在作品库。', ok: '删除', danger: true }))) return
@@ -290,7 +287,7 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
   )
 }
 
-function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void }) {
+function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: string) => void; selection: Selection }) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
   const loadWf = useStore(s => s.loadWf)
@@ -306,8 +303,8 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
   const flashSeq = useRef(0)
   const reducedMotion = useReducedMotion()
   const [acting, setActing] = useState(false)
+  const [configSave, setConfigSave] = useState<'saved' | 'pending' | 'saving' | 'error'>('saved')
   const running = run.status === 'running'
-  const selection = useWorkflowSelection(run.id)
   useEffect(() => { if (!running) setTopic(run.topic) }, [run.topic]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const flush = async () => {
@@ -321,7 +318,7 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
           if (pending.current.get(key) === write) pending.current.delete(key)
           return true
         }, error => {
-          toast(errorCopy(error instanceof ApiError ? error.code : undefined).text, 'err')
+          toast(error instanceof ApiError && !error.code ? error.message : errorCopy(error instanceof ApiError ? error.code : undefined).text, 'err')
           return false
         }).finally(() => { writing.current = null })
       }
@@ -348,7 +345,25 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
         }
       }
     }
-    pending.current.set('config', () => api.wf.update(run.id, { topic: merged.topic, workflow: merged.workflow }))
+    setConfigSave('pending')
+    pending.current.set('config', async () => {
+      setConfigSave('saving')
+      const { run: saved } = await api.wf.update(run.id, { topic: merged.topic, workflow: merged.workflow }).catch(error => {
+        setConfigSave('error')
+        throw error
+      })
+      const latest = useStore.getState().wfRun
+      if (latest?.id !== run.id || latest.workflow !== merged.workflow || latest.topic !== merged.topic) return
+      // A shot may have been edited while the config request was in flight.
+      const states = { ...saved.step_states }
+      for (const step of saved.workflow.steps) {
+        if (Array.from(outputEdits.current.keys()).some(key => key.startsWith('output:' + step.id + ':'))) {
+          states[step.id] = latest.step_states[step.id]
+        }
+      }
+      setRun({ ...saved, step_states: states })
+      setConfigSave('saved')
+    })
     setRun(merged)
     scheduleSave()
   }
@@ -447,11 +462,14 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
     } catch (e) { toast(e instanceof Error ? e.message : '操作失败', 'err') }
     finally { setActing(false) }
   }
+  const remove = (id: string) => {
+    save({ workflow: removeNode(run.workflow, id, data.step_catalog) })
+    if (selection.selected === id) selection.select('')
+  }
   const addStep = (type: WfStep['type']) => {
-    const cat = data.step_catalog.find(c => c.type === type)!
-    let id = type.replace(/_.*/, ''); let n = 1
-    while (run.workflow.steps.some(s => s.id === id)) id = `${type.replace(/_.*/, '')}_${++n}`
-    setSteps([...run.workflow.steps, { id, type, name: `${run.workflow.steps.length + 1}. ${cat.label}`, enabled: true, pause_after: false, config: structuredClone(cat.default_config) }])
+    const step = newNode(data.step_catalog.find(c => c.type === type)!, run.workflow.steps)
+    setSteps([...run.workflow.steps, step])
+    selection.select(step.id)
   }
   const saveTpl = async (name: string) => {
     try {
@@ -489,7 +507,7 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
   const runAgent: AgentBinding['run'] = action => act(() =>
     action.step_id ? api.wf.retry(run.id, action.step_id, action.single_step)
       : run.status === 'paused' ? api.wf.resume(run.id)
-        : api.wf.start(run.id, run.status === 'draft' ? undefined : run.workflow.steps.find(step => step.enabled)?.id))
+        : api.wf.start(run.id))
   const finalRid = [...run.workflow.steps].reverse().map(s => run.step_states[s.id]?.output?.final_round_id).find(Boolean) as string | undefined
 
   return (
@@ -498,11 +516,14 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
         <div className="row between">
           <div className="run-title"><h2>{run.workflow.name}</h2><span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span><span className="dim tabular">{done}/{run.workflow.steps.length} 步</span></div>
           <span className="grow" />
+          {configSave !== 'saved' && !running && <button className="btn sm ghost" disabled={configSave === 'saving'} onClick={() => void flush()}>
+            <Save size={13} />{configSave === 'saving' ? '正在保存' : configSave === 'error' ? '重新保存' : '保存修改'}
+          </button>}
           <button className="btn sm ghost" onClick={() => setLogOpen(v => !v)}>日志 {run.logs.length}</button>
           <button className="btn sm ghost" onClick={() => setSavingTpl(true)} disabled={running}><Save size={13} />存为模板</button>
           {running ? <button className="btn sm danger" onClick={() => act(() => api.wf.cancel(run.id), '已终止')}><Square size={13} />终止</button>
             : run.status === 'paused' ? <button className="btn sm primary" onClick={() => act(() => api.wf.resume(run.id))}><Play size={13} />继续</button>
-            : <button className="btn sm primary" onClick={() => act(() => api.wf.start(run.id, run.status === 'draft' ? undefined : run.workflow.steps[0]?.id), '开始执行')}><Play size={13} />{run.status === 'draft' ? '运行' : '从头再跑'}</button>}
+            : <button className="btn sm primary" onClick={() => act(() => api.wf.start(run.id), '开始执行')}><Play size={13} />{run.status === 'done' ? '重新运行' : '运行'}</button>}
         </div>
         <p className="dim">{run.workflow.description}</p>
         <textarea rows={2} value={topic} disabled={running} placeholder="写下这条流水线的主题，例如：雨夜霓虹街头的 3 镜头短片"
@@ -514,7 +535,7 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
         <AnimatePresence>{logOpen && <motion.pre className="logbox sm" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }}>{run.logs.join('\n')}</motion.pre>}</AnimatePresence>
       </div>
 
-      <WorkflowBoard selection={selection} run={run} change={workflow => save({ workflow })} binding={{
+      <WorkflowBoard selection={selection} run={run} onAct={act} remove={remove} change={workflow => save({ workflow })} binding={{
         editor: { workflow: run.workflow, topic }, runId: run.id, status: run.status, locked: acting,
         beforeSend: flush, apply: applyAgent, refresh: refreshAgent, openRun, run: runAgent, onShotUpdate: receiveOutput,
       }} />
@@ -522,7 +543,7 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
         {run.workflow.steps.map((s, i) => (
           <StepCard key={s.id} run={run} step={s} idx={i} state={run.step_states[s.id]} select={selection.select} onChange={st => setSteps(run.workflow.steps.map(x => x.id === s.id ? st : x))}
             onMove={d => { const a = [...run.workflow.steps]; const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; setSteps(a) }}
-            onRemove={() => setSteps(run.workflow.steps.filter(x => x.id !== s.id))}
+            onRemove={() => remove(s.id)}
             onAct={act} outputEditor={{ change: editOutput, flush, receive: receiveOutput,
               flashes, clearFlash, selectShot: selection.selectShot }} />
         ))}
@@ -530,7 +551,7 @@ function RunCanvas({ run, openRun }: { run: WfRun; openRun: (id: string) => void
       {!running && (
         <div className="add-step glass">
           <span className="lbl">添加步骤</span>
-          <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" title={c.hint} onClick={() => addStep(c.type)}><span>{c.icon}</span>{c.label}</button>)}</div>
+          <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={run.workflow.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><span>{c.icon}</span>{c.label}</button>)}</div>
         </div>
       )}
       {savingTpl && <NamePrompt title="存为模板" initial={run.workflow.name} onClose={() => setSavingTpl(false)} onSubmit={saveTpl} />}
@@ -563,11 +584,11 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
   const catIcon = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.icon)
   const catLabel = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.label)
   const st = state?.status || 'pending'
-  const [open, setOpen] = useState(st === 'error' || run?.current_step_id === step.id)
+  const [open, setOpen] = useState(st === 'error' || st === 'running' || run?.current_step_id === step.id)
   const running = run?.status === 'running'
   const hasOut = state && Object.keys(state.output || {}).length > 0
   const steps = run?.workflow.steps || draft?.steps || []
-  useEffect(() => { if (run?.current_step_id === step.id) setOpen(true) }, [run?.current_step_id, step.id])
+  useEffect(() => { if (st === 'running' || run?.current_step_id === step.id) setOpen(true) }, [st, run?.current_step_id, step.id])
   return (
     <motion.li layout="position" className={cx('step', `s-${st}`, !step.enabled && 'off')}>
       <span className="step-node">{st === 'running' ? <span className="spinner" /> : st === 'done' ? '✓' : idx + 1}</span>
@@ -580,7 +601,7 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
           <div className="step-t"><b>{step.name}</b><small className="dim">{catLabel} · {step.id}{state?.progress ? ` · ${state.progress}` : ''}</small></div>
           <span className="grow" />
           {step.pause_after && <span className="tag">完成后暂停</span>}
-          <span className={cx('tag', st === 'done' ? 'ok' : st === 'running' ? 'run' : st === 'error' ? 'bad' : '')}>{STEP_ZH[st]}</span>
+          <span className={cx('tag', st === 'done' ? 'ok' : st === 'running' ? 'run' : st === 'error' ? 'bad' : '')}>{STEP_STATUS[st]}</span>
           <ChevronDown size={15} className={cx('chev', open && 'up')} />
         </div>
         <AnimatePresence initial={false}>
@@ -593,7 +614,8 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
                   <Toggle on={step.enabled} onChange={v => onChange({ ...step, enabled: v })}>启用</Toggle>
                   <Toggle on={step.pause_after} onChange={v => onChange({ ...step, pause_after: v })}>完成后暂停</Toggle>
                 </div>
-                <StepConfig run={run} steps={steps} step={step} idx={idx} disabled={running} onChange={onChange} local={local} onAct={onAct} />
+                <SourceFields step={step} steps={steps} disabled={running} onChange={onChange} />
+                <NodeFields run={run} step={step} disabled={running} onChange={onChange} local={local} onAct={onAct} />
                 {run && hasOut && outputEditor && <StepOutput run={run} step={step} state={state!} disabled={running} editor={outputEditor} />}
                 <div className="row wrap step-actions">
                   {run && <><button className="btn sm" disabled={running} onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true), '只跑这一步')}><RotateCcw size={13} />只跑这一步</button>
@@ -601,7 +623,7 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
                   <span className="grow" />
                   <button className="iconbtn sm" disabled={running || idx === 0} onClick={() => onMove(-1)} aria-label="上移"><ArrowUp size={14} /></button>
                   <button className="iconbtn sm" disabled={running || idx === steps.length - 1} onClick={() => onMove(1)} aria-label="下移"><ArrowDown size={14} /></button>
-                  <button className="iconbtn sm" disabled={running} onClick={onRemove} aria-label="删除步骤"><Trash2 size={14} /></button>
+                  <button className="iconbtn sm" disabled={running || (!!run && steps.length === 1)} onClick={onRemove} aria-label="删除步骤"><Trash2 size={14} /></button>
                 </div>
               </div>
             </motion.div>
@@ -609,147 +631,6 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
         </AnimatePresence>
       </div>
     </motion.li>
-  )
-}
-
-function ListField({ label, values, disabled, onChange }: {
-  label: string; values: string[]; disabled: boolean; onChange: (values: string[]) => void
-}) {
-  const [text, setText] = useState<string | null>(null)
-  return <label className="field"><span className="fl">{label}</span>
-    <input type="text" disabled={disabled} placeholder="逗号分隔" value={text ?? values.join(', ')}
-      onChange={e => {
-        const raw = e.target.value
-        setText(raw)
-        onChange(raw.split(/[,，\s]+/).filter(Boolean))
-      }} onBlur={() => setText(null)} />
-  </label>
-}
-
-function StepConfig({ run, steps, step, idx, disabled, onChange, local, onAct }: {
-  run?: WfRun; steps: WfStep[]; step: WfStep; idx: number; disabled: boolean; onChange: (s: WfStep) => void
-  local?: DraftFiles; onAct?: RunAction
-}) {
-  const cfg = useStore(s => s.cfg)
-  const toast = useStore(s => s.toast)
-  const open = useStore(s => s.openSheet)
-  const fileRef = useRef<HTMLInputElement>(null)
-  const prev = steps.slice(0, idx)
-  const set = (k: string, v: unknown) => onChange({ ...step, config: { ...step.config, [k]: v } })
-  const setPool = (pool: string[]) => onChange({ ...step, config: { ...step.config, gpu: pool[0], gpu_pool: pool } })
-  const defaults = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.default_config)
-  const videoStep = step.type === 'h3_prompt' || step.type === 'video_gen'
-  const fields = videoStep ? { ...defaults, ...step.config } : step.config
-  const upload = (files: File[]) => {
-    if (!files.length) return
-    if (files.some(f => !['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > (cfg?.limits.upload_max_mb || 12) * 1048576)) {
-      toast('请使用 12 MB 以内的 PNG、JPEG 或 WebP 图片', 'err')
-      return
-    }
-    if (local) local.change([...local.files, ...files])
-    else if (run && onAct) onAct(async () => {
-      try {
-        for (const file of files) await api.wf.uploadAsset(run.id, file, step.id)
-      } catch (e) { toast(e instanceof Error ? e.message : '上传失败', 'err') }
-      return api.wf.run(run.id)
-    })
-  }
-  const field = (k: string, v: unknown) => {
-    const label = LABELS[k] || k
-    if (k === 'last_frame_round_id') return fields.workflow === 'fl2va' && <div key={k} className="field"><span className="fl">尾帧</span>
-      <div className="row wrap"><button className="btn sm" disabled={disabled} onClick={() => open('picker', { onPick: (r: { id: string }) => set(k, r.id) })}>
-        {v ? `更换尾帧 ${rid(String(v))}` : '从作品库选尾帧'}</button>
-        {!!v && <button className="btn sm ghost" disabled={disabled} onClick={() => set(k, '')}>移除</button>}</div>
-    </div>
-    if (k === 'video_from') {
-      const sources = prev.filter(s => s.type === 'video_gen' || s.type === 'video_stitch')
-      if (fields.workflow !== 'ref2va' || (!sources.length && !v)) return null
-      return <label className="field" key={k}><span className="fl">{label}</span>
-        <select disabled={disabled} value={String(v || '')} onChange={e => onChange({ ...step, config: { ...step.config, video_from: e.target.value, video_round_id: '' } })}>
-          <option value="">手选作品或沿用提示词步骤</option>
-          {!!v && !sources.some(s => s.id === v) && <option value={String(v)}>来源步骤已移除</option>}
-          {sources.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-        </select></label>
-    }
-    if (k === 'video_round_id') return fields.workflow === 'ref2va' && !fields.video_from && <div key={k} className="field wide"><span className="fl">{label}</span>
-      <div className="row wrap"><button className="btn sm" disabled={disabled} onClick={() => open('picker', { slot: 'video', onPick: (r: { id: string }) => set(k, r.id) })}>
-        {v ? `更换视频 ${rid(String(v))}` : '从作品库选视频'}</button>
-        {!!v && <button className="btn sm ghost" disabled={disabled} onClick={() => set(k, '')}>移除</button>}</div>
-      {!v && step.type === 'video_gen' && fields.prompts_from && <small className="dim">可沿用上游 H3 提示词步骤选定的视频。</small>}
-    </div>
-    if (k === 'video_task') return fields.workflow === 'ref2va' && !!(fields.video_round_id || fields.video_from) && <label className="field" key={k}><span className="fl">{label}</span>
-      <select disabled={disabled} value={String(v || 'edit')} onChange={e => set(k, e.target.value)}>
-        <option value="edit">翻修原片</option><option value="continue">续拍下一段</option><option value="motion">白模 + 人设</option>
-      </select></label>
-    if (k === 'extra_ref_sources' && fields.workflow !== 'ref2va') return null
-    if (UPSTREAM[k]) return (
-      <label className="field" key={k}><span className="fl">{label}</span>
-        <select value={String(v || '')} disabled={disabled} onChange={e => set(k, e.target.value)}>
-          <option value="">（无 / 手动）</option>
-          {prev.filter(s => UPSTREAM[k].includes(s.type)).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-        </select></label>
-    )
-    if (k === 'ref_sources' || k === 'extra_ref_sources') return (
-      <div className="field wide" key={k}><span className="fl">{label}</span>
-        <div className="chips">{prev.filter(s => ['asset_input', 'web_asset_fetch', 'image_gen'].includes(s.type)).map(s => {
-          const on = (v as string[] || []).includes(s.id)
-          return <button key={s.id} disabled={disabled} className={cx('chip', on && 'on')} onClick={() => set(k, on ? (v as string[]).filter(x => x !== s.id) : [...(v as string[] || []), s.id])}>{s.name}</button>
-        })}{!prev.length && <span className="dim">前面没有可引用的步骤</span>}</div></div>
-    )
-    if (k === 'model') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}>{cfg?.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}</select></label>
-    if (k === 'gpu') return <label className="field" key={k}><span className="fl">{label}</span>
-      <select value={String(v)} disabled={disabled} onChange={e => setPool([e.target.value])} title="切换首选 GPU 会重置候补列表">
-        {cfg?.gpus.map(g => <option key={g.id} value={g.id}>{g.label}</option>)}
-      </select></label>
-    if (k === 'gpu_pool') {
-      const primary = step.config.gpu
-      const backups: string[] = Array.isArray(v) ? v.filter(id => id !== primary) : []
-      return <div className="field wide" key={k}><span className="fl">{label}</span>
-        <div className="chips" role="group" aria-label={label}>{cfg?.gpus.filter(g => g.id !== primary).map(g => {
-          const pos = backups.indexOf(g.id)
-          return <button type="button" key={g.id} className={cx('chip', pos >= 0 && 'on')} disabled={disabled}
-            aria-label={g.label} aria-pressed={pos >= 0} onClick={() => setPool([primary, ...(pos >= 0 ? backups.filter(id => id !== g.id) : [...backups, g.id])])}>
-            {g.label}{pos >= 0 && ` · ${pos + 1}`}
-          </button>
-        })}</div></div>
-    }
-    if (k === 'workflow') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}>{cfg?.video_workflows.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}</select></label>
-    if (step.type === 'video_gen' && ['h3_precision', 'offload_mode', 'auto_offload'].includes(k)) return null
-    if (k === 'output_format') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="storyboard">结构化分镜</option><option value="text">纯文本</option></select></label>
-    if (k === 'transition') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="fade">淡入淡出</option><option value="cut">硬切</option></select></label>
-    if (k === 'role') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="character">角色人设</option><option value="style">风格参考</option><option value="scene">场景参考</option></select></label>
-    if (typeof v === 'boolean' || typeof defaults?.[k] === 'boolean') return <div className="field" key={k}>
-      <Toggle on={v === true} disabled={disabled} onChange={on => set(k, on)}>{label}</Toggle></div>
-    if (Array.isArray(v)) return <ListField key={k} label={label} values={v} disabled={disabled} onChange={values => set(k, values)} />
-    if (typeof v === 'number') return <label className="field" key={k}><span className="fl">{label}</span><input type="number" disabled={disabled} value={v} step={k === 'cfg' || k === 'fade_s' ? 0.05 : 1} onChange={e => set(k, +e.target.value)} /></label>
-    const long = ['instruction', 'prompt_template', 'note'].includes(k)
-    return long
-      ? <label className="field wide" key={k}><span className="fl">{label}</span><textarea rows={2} disabled={disabled} value={String(v ?? '')} onChange={e => set(k, e.target.value)} /></label>
-      : <label className="field" key={k}><span className="fl">{label}</span><input type="text" disabled={disabled} value={String(v ?? '')} onChange={e => set(k, e.target.value)} /></label>
-  }
-  return (
-    <div className="step-cfg">
-      {step.type === 'asset_input' && (
-        <div className="field wide"><span className="fl">素材</span>
-          <div className="asset-row">
-            {run && (step.config.asset_files as string[] || []).map(f => (
-              <figure key={f} className="ref-tile"><img src={media.assetThumb(run.id, f)} alt="" />
-                {!disabled && <button className="ref-x" onClick={() => onAct?.(async () => {
-                  await api.wf.deleteAsset(run.id, f)
-                  return api.wf.run(run.id)
-                })} aria-label="移除"><X size={12} /></button>}</figure>
-            ))}
-            {local?.files.map((file, i) => <LocalImage key={i} file={file} remove={() => local.change(local.files.filter((_, n) => n !== i))} />)}
-            {!disabled && <button className="ref-add" onClick={() => fileRef.current?.click()}><Upload size={15} /><span>上传</span></button>}
-            {!disabled && <button className="ref-add" onClick={() => open('picker', { onPick: (r: { id: string }) => set('round_ids', [...(step.config.round_ids || []), r.id]) })}><Copy size={15} /><span>从作品库</span></button>}
-          </div>
-          <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={e => { if (e.target.files) upload([...e.target.files]); e.target.value = '' }} />
-        </div>
-      )}
-      {Object.entries(fields).filter(([k]) => !HIDDEN.has(k)).map(([k, v]) => field(k, v))}
-      {step.type === 'video_gen' && <VideoOffloadField mode={videoOffloadMode(step.config)} precision={fields.h3_precision || 'bf16'} disabled={disabled}
-        onChange={precision => onChange({ ...step, config: { ...step.config, offload_mode: 'auto', auto_offload: true, h3_precision: precision } })} />}
-    </div>
   )
 }
 
