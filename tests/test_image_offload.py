@@ -36,6 +36,54 @@ def test_qwen_task_budgets_ref_cache_and_decoder():
         planner.choose(edit, Resources(3, 150, 100), PROFILE)
 
 
+@torch.no_grad()
+def test_qwen_gguf_edit_decodes_norms_and_preserves_q5_weights(tmp_path, monkeypatch):
+    import gguf
+    import huggingface_hub
+    import numpy as np
+    from diffusers import QwenImage21Pipeline, QwenImage21Transformer2DModel
+
+    reference = QwenImage21Transformer2DModel(
+        num_layers=1, num_attention_heads=1, attention_head_dim=32,
+        axes_dims_rope=(8, 12, 12), in_channels=256, context_in_dim=4096,
+    ).eval()
+    # Match the loader's BF16 weights and keep the model's timestep frequencies in FP32.
+    reference.load_state_dict({name: value.bfloat16() for name, value in reference.state_dict().items()}, assign=True)
+    reference.save_config(tmp_path / "Qwen-Image-2.1" / "transformer")
+    reference.txt_in.text_norm.weight.copy_(torch.linspace(-0.875, 0.875, 4096))
+    reference.img_in.weight.zero_()
+    checkpoint = tmp_path / "edit.gguf"
+    writer = gguf.GGUFWriter(checkpoint, "qwen-image")
+    types = gguf.GGMLQuantizationType
+    for name, weight in reference.state_dict().items():
+        if name == "img_in.weight":
+            kind = types.Q5_K
+            data = np.zeros(gguf.quant_shape_to_byte_shape(weight.shape, kind), dtype=np.uint8)
+        else:
+            kind = types.BF16 if name.endswith(("text_norm.weight", "norm_q.weight")) else types.F32
+            data = gguf.quantize(weight.float().numpy(), kind)
+        writer.add_tensor(f"model.diffusion_model.{name}", data, raw_dtype=kind)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    monkeypatch.setattr(worker, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **kw: str(checkpoint))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **kw: None)
+    monkeypatch.setattr(QwenImage21Pipeline, "from_pretrained", lambda *a, transformer, **kw: transformer)
+    loaded = worker._read_image_pipeline("qwen-2.1-q5", {}, None)
+    assert loaded.img_in.weight.quant_type == types.Q5_K
+    inputs = dict(
+        hidden_states=torch.ones(1, 8, 256, dtype=torch.bfloat16),
+        encoder_hidden_states=torch.ones(1, 3, 4096, dtype=torch.bfloat16),
+        timestep=torch.tensor([0.5]), img_shapes=[[(1, 2, 2), (1, 2, 2)]],
+        img_mask=torch.tensor([[False, True, False, True]]),
+    )
+    torch.testing.assert_close(loaded(**inputs).sample, reference(**inputs).sample, rtol=0, atol=0)
+    torch.testing.assert_close(loaded.txt_in.text_norm.weight, reference.txt_in.text_norm.weight, rtol=0, atol=0)
+
+
 def test_group_spool_round_trip_preserves_output(tmp_path, monkeypatch):
     class Blocks(torch.nn.Module):
         def __init__(self):
