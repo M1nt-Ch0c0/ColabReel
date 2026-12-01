@@ -137,6 +137,77 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.req("POST", undo, json={**current, "prompt": written["prompt"]}).json()["prompt"], "Blue light")
             self.assertEqual(self.req("GET", prefix + "/conversations/" + scope).json()["exchanges"][-1]["proposals"][0]["status"], "undone")
 
+    def test_direct_dsh_turn_shares_the_browser_composer(self):
+        scope = "cr_" + uuid.uuid4().hex
+        client = uuid.uuid4().hex
+        revision = uuid.uuid4().hex
+        prompt = "镜头沿着山脊移动" * 100
+        context = {"mode": "image", "revision": revision, "prompt": prompt}
+        route = f"/api/workflows/agent/conversations/{scope}/composer"
+
+        def sync(rev, **extra):
+            return self.req("POST", route, json={"client": client, "workspace": "image", "revision": rev, **extra}).json()
+
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, host):
+            res = self.req("POST", "/api/workflows/agent/turn", json={
+                "workspace": "image", "composer_scope": scope, "composer_client": client, "composer": context,
+                "message": 'USE_CREATIVE_TOOL ["studio_read_context",{}]',
+            })
+            done = json.loads(res.content.splitlines()[-1])
+            self.assertEqual(json.loads(done["message"])["composer"]["prompt"], prompt)
+            self.assertEqual(host.tool(scope, "studio_generation", {"op": "prepare"})["parameters"]["prompt"], prompt)
+
+            def edit(spec):
+                return host.tool(scope, "studio_generation", {"op": "edit_composer", "spec": spec})
+
+            for spec in ({"prompt": "测试"}, {"prompt": "x"}, {"mode": "image", "prompt": "x"},
+                         {"prompt": "x", "width": 768, "height": 768}, {"mask_id": None}):
+                self.assertEqual(edit(spec)["delivery"], "pending_browser")
+            before = host.tool(scope, "studio_read_context", {})
+            self.assertEqual((before["workspace"], before["composer"]["prompt"]), ("image", "x"))
+            self.assertEqual(host.tool(scope, "studio_generation", {"op": "prepare"})["parameters"]["prompt"], "x")
+            # An unrelated session and another tab must not receive this draft.
+            self.assertIsNone(host.tool("independent", "studio_read_context", {})["composer"])
+            self.assertEqual(sync(revision, client=uuid.uuid4().hex), {})
+            patch1 = sync(revision)["patch"]
+            self.assertEqual(patch1["changes"], {"prompt": "x", "mode": "image", "width": 768, "height": 768, "mask_id": None})
+            edit({"negative": "水印"})
+            self.assertEqual(sync(revision)["patch"], patch1)  # response lost before the browser acknowledged it
+            patch2 = sync(patch1["revision"])["patch"]
+            self.assertEqual((patch2["base_revision"], patch2["changes"]), (patch1["revision"], {"negative": "水印"}))
+            self.assertEqual(sync(patch2["revision"]), {})
+            edit({"prompt": "DSH 改动"})
+            manual = {**context, "revision": uuid.uuid4().hex, "prompt": "手动修改"}
+            self.assertEqual(sync(manual["revision"], composer=manual), {"conflict": True})
+            self.assertEqual(host.tool(scope, "studio_read_context", {})["composer"], manual)
+            for tool, args, field in (("studio_generation", {"op": "prepare", "spec": {"negative": []}}, "spec.negative"),
+                                      ("studio_read_workflow", {}, "workspace")):
+                with self.assertRaises(RuntimeError) as error:
+                    host.tool(scope, tool, args)
+                details = json.loads(str(error.exception))["details"]
+                self.assertIn(field, details["fields"])
+                self.assertTrue(details["reason"])
+                if field == "workspace":
+                    self.assertIn("studio_read_context", details["hint"])
+
+    def test_inspected_remote_asset_downloads_original(self):
+        data = png()
+        rid = self.req("POST", "/api/rounds/import?kind=image&name=Frame", data=data).json()["id"]
+        original = self.req("GET", "/api/rounds/" + rid).content
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, host):
+            asset = host.tool("dsh-media", "studio_inspect_asset", {"round_id": rid})
+        self.assertEqual(asset["media_url"], self.url + "/" + asset["download_path"])
+        path = "/" + asset["download_path"]
+        response = self.req("GET", path, auth=False)
+        self.assertEqual(response.content, original)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.req("HEAD", path, auth=False)
+        self.req("GET", "/api/rounds/" + rid, auth=False, expected=401)
+        self.req("GET", path.replace(f"/{rid}?", "/999?"), auth=False, expected=401)
+        self.req("DELETE", path, auth=False, expected=401)
+        with patch("draw_studio.workflows.asset_download.time.time", return_value=time.time() + 301):
+            self.req("GET", path, auth=False, expected=401)
+
     def test_prompt_turns_are_visible_in_the_selected_conversation(self):
         agent = "/api/workflows/agent"
         scope = "cr_" + uuid.uuid4().hex

@@ -21,8 +21,9 @@ from ..generation.parameters import normalize_loras
 from ..generation.video_reference import VIDEO_TASKS
 from ..logs import redact_secrets
 from . import creative_service as creative
+from .asset_download import download_path
 from .definitions import STEP_CATALOG, STEP_ID_RE, STEPS_MAX, VAR_RE, normalize_workflow_def, step_position, workflow_variables
-from .harness_errors import HarnessError
+from .harness_errors import HarnessError, invalid_argument, validation_error
 from .shot_service import RewriteInput, ShotEdit, apply_shot_edits, finish_rewrite, prepare_rewrite, read_shots, rewrite_materials, undo_change
 from .engine import RUN_ID_RE
 
@@ -398,6 +399,7 @@ class EditorTools:
         self.workspace = workspace
         self.selected_shot = selected_shot
         self.composer = composer
+        self.composer_client = ""
         self.run_request = None
         self.calls: list[str] = []
         self.proposal_ids: list[str] = []
@@ -449,28 +451,33 @@ class EditorTools:
         try:
             return self._call(name, args)
         except ValidationError as exc:
-            raise HarnessError("invalid_argument", details={"fields": [list(e["loc"]) for e in exc.errors()]}) from exc
+            prefix = ("spec",) if name == "studio_generation" else ("preset",) if name == "studio_presets" else ()
+            raise validation_error(exc.errors(include_input=False), prefix=prefix) from exc
         except ValueError as exc:
             raise HarnessError("invalid_argument", details={"reason": str(exc)}) from exc
 
     def _call(self, name: str, args: dict):
         with self.lock:
             if self.writing_only:
-                raise HarnessError("invalid_argument", message="请直接在本轮回复中写成稿。")
+                raise HarnessError("invalid_argument", message="请直接在本轮回复中写成稿。", details={"reason": "当前回合仅用于撰写候选稿"})
             if name not in TOOLS:
                 raise ValueError("未知工具")
             if len(self.calls) >= 32:
                 raise HarnessError("tool_limit_reached")
             self.calls.append(name)
             spec = TOOLS[name][1]
-            if not isinstance(args, dict) or args.keys() - spec["properties"].keys() or set(spec["required"]) - args.keys():
-                raise ValueError("工具参数无效")
+            if not isinstance(args, dict):
+                raise invalid_argument("工具参数需要 JSON 对象", "args")
+            unexpected = args.keys() - spec["properties"].keys()
+            missing = set(spec["required"]) - args.keys()
+            if unexpected or missing:
+                hint = "创作参数请放在 spec 对象内" if name == "studio_generation" and unexpected else ""
+                raise invalid_argument("有未识别或缺少的工具字段", *sorted(unexpected | missing), hint=hint)
             run = self._run()
             if name not in ("studio_read_workflow", "studio_list_nodes", "studio_edit_workflow", "studio_request_run"):
                 return self._creative(name, args, run)
             if name == "studio_read_workflow":
-                if self.workspace != "workflow":
-                    raise HarnessError("invalid_argument")
+                self._require_workflow()
                 return self._context(run)
             if name == "studio_list_nodes":
                 if "step_type" in args:
@@ -479,8 +486,7 @@ class EditorTools:
                         raise ValueError("节点类型不存在")
                     return _public_step_type(STEP_TYPES[kind])
                 return [{"type": s["type"], "name": s["label"]} for s in STEP_CATALOG]
-            if self.workspace != "workflow":
-                raise HarnessError("invalid_argument")
+            self._require_workflow()
             if run and run["status"] == "running":
                 raise HarnessError("running_locked")
             if name == "studio_request_run":
@@ -534,6 +540,11 @@ class EditorTools:
             raise ValueError("需要有效的步骤")
         return step
 
+    def _require_workflow(self):
+        if self.workspace != "workflow":
+            raise invalid_argument(f"此工具需要 workflow 工作区，当前为 {self.workspace}", "workspace",
+                                   hint="用 studio_read_context 读取当前创作台的完整 prompt 和 negative")
+
     def _creative(self, name, args, run):
         runtime, engine = self.runtime, self.runtime.workflows
         if name == "studio_read_context":
@@ -545,7 +556,8 @@ class EditorTools:
                     "revision": editor_revision(run or self.editor),
                     "workflow": {"name": view["workflow"]["name"], "topic": view["topic"],
                                  "status": run["status"] if run else "draft"},
-                    "composer": {**self.composer, "prompt": self.composer.get("prompt", "")[:280]} if self.composer else None,
+                    "composer": (creative.merge_spec(self.composer, (self.composer_patch or {}).get("changes"))
+                                 if self.composer or self.composer_patch else None),
                     "references": {
                         "image_count": len(refs.get("items", ())), "first": bool(refs.get("first", {}).get("set")),
                         "last": bool(refs.get("last", {}).get("set")), "video": bool(refs.get("video")),
@@ -606,8 +618,7 @@ class EditorTools:
             self.refresh_library = True
             return {"run_id": saved["id"], "name": saved["workflow"]["name"], "status": saved["status"]}
         if name == "studio_validate_workflow":
-            if self.workspace != "workflow":
-                raise HarnessError("invalid_argument")
+            self._require_workflow()
             return self._validate(self._view(run)["workflow"])
         if name == "studio_manage_run_assets":
             return self._assets(args)
@@ -654,7 +665,8 @@ class EditorTools:
             query = _text(args.get("query", ""), "检索词", 200, empty=True)
             page = runtime.store.list(kind=kind, q=query, starred=starred, offset=offset, limit=limit)
             rows = [{"id": item["id"], "kind": item["kind"], "starred": bool(item.get("starred")),
-                     "prompt": str(item.get("prompt") or "")[:180]} for item in page["rounds"]]
+                     "prompt": str(item.get("prompt") or "")[:180],
+                     "prompt_truncated": len(str(item.get("prompt") or "")) > 180} for item in page["rounds"]]
             return rows
         if name == "studio_edit_media":
             result = creative.edit_media(runtime, creative.MediaEdit.model_validate(args))
@@ -690,7 +702,9 @@ class EditorTools:
         result = {key: value[:160] if isinstance(value, str) else value for key in fields if
                   (value := asset.get(key)) is not None and type(value) in (str, bool, int, float)
                   and (type(value) is not float or math.isfinite(value))}
-        result["prompt"] = str(asset.get("prompt") or "")[:180]
+        result["prompt"] = str(asset.get("prompt") or "")[:LIMITS["prompt_max"]]
+        result["negative"] = str(asset.get("negative") or "")[:LIMITS["negative_max"]]
+        result["download_path"] = download_path(runtime.dsh.bridge_token, rid)
         result["source_rounds"] = [value for value in (asset.get("source_rounds") or []) if Store.valid_id(value)][:16]
         for key in ("chain_from", "edit_source_id"):
             if Store.valid_id(asset.get(key)):
@@ -807,7 +821,7 @@ class EditorTools:
     def _rewrite(self, args):
         if "plan_id" in args or "texts" in args:
             if set(args) != {"plan_id", "texts"} or not isinstance(args["plan_id"], str):
-                raise HarnessError("invalid_argument")
+                raise invalid_argument("提交候选稿需要 plan_id 和 texts", "plan_id", "texts")
             plan = self.runtime.harness_store.get_proposal(args["plan_id"])
             if not plan or plan["scope_key"] != self.scope or plan["status"] != "writing":
                 raise HarnessError("not_found")
@@ -818,7 +832,7 @@ class EditorTools:
         data = {key: value for key, value in args.items() if key not in ("target", "run_id", "step_id")}
         if target == "composer":
             if self.workspace not in ("image", "video") or self.composer is None or {"run_id", "step_id"} & args.keys():
-                raise HarnessError("invalid_argument")
+                raise invalid_argument("改写创作台提示词需要图片或视频草稿，并省略工作流编号", "target", hint="用 studio_read_context 查看当前草稿")
             staged = self.composer_patch["changes"] if self.composer_patch and self.composer_patch.get("workspace") == self.workspace else {}
             merged = creative.merge_spec(self.composer, staged, {"mode": self.workspace})
             if "mask_id" in staged and staged["mask_id"] is None:
@@ -829,7 +843,7 @@ class EditorTools:
             if self.selected_shot and "shot_ids" not in data and kwargs["step_id"] == self.selected and kwargs["run_id"] == self.run_id:
                 data["shot_ids"] = [self.selected_shot]
         else:
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("改写目标应为 shots 或 composer", "target")
         plan, jobs = prepare_rewrite(self.runtime, RewriteInput.model_validate(data), scope=self.scope, cancel=self.cancel, **kwargs)
         materials = rewrite_materials(jobs)
         plan.update(status="writing", after=[], writeset=[], model=self.model)
@@ -843,12 +857,12 @@ class EditorTools:
             proposal_id = args["proposal_id"]
             if (not isinstance(proposal_id, str) or not re.fullmatch(r"pr_[a-f0-9]{24}", proposal_id)
                     or {"edits", "run_id", "step_id"} & args.keys()):
-                raise HarnessError("invalid_argument")
+                raise invalid_argument("采用提案需要有效的 proposal_id，并省略手动编辑字段", "proposal_id")
             kwargs = {"proposal_id": proposal_id}
         else:
             values = args.get("edits")
             if not isinstance(values, list) or not 1 <= len(values) <= 32:
-                raise HarnessError("invalid_argument")
+                raise invalid_argument("需要 1–32 条镜头修改", "edits")
             kwargs = {"run_id": self._target_run(args), "step_id": self._target_step(args, required=True),
                       "patches": [ShotEdit.model_validate(value).model_dump() for value in values]}
         return self._track_write(apply_shot_edits(self.runtime, scope=self.scope, atomicity=atomicity, **kwargs))

@@ -572,7 +572,7 @@ class ShotPersistenceTests(unittest.TestCase):
         with self.store.transaction() as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")},
-                             {"shots", "proposals", "undo_records", "tool_telemetry", "masks", "operations", "operation_items", "agent_sessions"})
+                             {"shots", "proposals", "undo_records", "tool_telemetry", "masks", "operations", "operation_items", "agent_sessions", "agent_composers"})
             self.assertEqual([row[0] for row in db.execute("SELECT shot_id FROM shots ORDER BY seq")], [shot["shot_id"] for shot in shots])
         proposal = self.proposal(shots[:1])
         self.runtime.shutdown()

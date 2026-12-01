@@ -210,6 +210,11 @@ export interface components {
             composer?: components["schemas"]["ComposerContext"] | null;
             /** Composer Scope */
             composer_scope?: string | null;
+            /**
+             * Composer Client
+             * @default
+             */
+            composer_client?: string;
             /** Run Id */
             run_id?: string | null;
             /** Draft Id */
@@ -327,6 +332,19 @@ export interface components {
             workspace: "image" | "video";
             /** Prompt */
             prompt: string;
+        };
+        /** ComposerSync */
+        ComposerSync: {
+            /** Client */
+            client: string;
+            /**
+             * Workspace
+             * @enum {string}
+             */
+            workspace: "image" | "video";
+            /** Revision */
+            revision: string;
+            composer?: components["schemas"]["ComposerContext"] | null;
         };
         /** ComposerWriteResult */
         ComposerWriteResult: {
