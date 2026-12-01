@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from itertools import product
 import math
+from typing import Protocol
 
 
 GIB = 1024 ** 3
@@ -84,9 +85,14 @@ class Placement:
         return "/".join(map(str, (self.precision, self.encoder, self.denoiser, self.keep, self.chunk)))
 
 
+class PlanPlacement(Protocol):
+    @property
+    def signature(self) -> str: ...
+
+
 @dataclass(frozen=True)
 class Candidate:
-    placement: Placement
+    placement: PlanPlacement
     gpu: float
     ram: float
     disk: float
