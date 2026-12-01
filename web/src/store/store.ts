@@ -1,6 +1,7 @@
 // 全局状态。服务端数据以轮询为准，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError } from '../api/client'
+import { videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
   H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
@@ -315,7 +316,7 @@ export const useStore = create<Store>((set, get) => ({
   applyPreset: p => {
     const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu }
     if (p.loras) d.loras = p.loras
-    if (p.mode === 'video') { d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = p.offload_mode || 'auto'; d.precision = p.h3_precision || 'bf16'; set({ workspace: 'video' }) }
+    if (p.mode === 'video') { d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = videoOffloadMode(p); d.precision = p.h3_precision || 'bf16'; set({ workspace: 'video' }) }
     else {
       d.engine = p.engine || 'diffusers'
       d.model = p.model || get().draft.model

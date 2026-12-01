@@ -232,10 +232,10 @@ function config(): Config {
     version: '4.0-mock', gpus: GPUS, image_models: MODELS, recent_models: S.recentModels,
     video_workflows: VIDEO_WF,
     video_offload_modes: [
-      { id: 'auto', label: '自动', hint: '按显存自动选择组件级或逐层卸载' },
-      { id: 'component', label: '组件级', hint: '适合 H100 / G4' },
-      { id: 'group', label: '逐层', hint: '无损 BF16，适配 A100 / L4' },
-      { id: 'none', label: '关闭', hint: '全常驻显存' },
+      { id: 'auto', label: '自动', hint: '按任务规划卸载' },
+      { id: 'component', label: '组件级', hint: '每次载入一个完整组件' },
+      { id: 'group', label: '逐层', hint: '从主存或磁盘分组载入模型层' },
+      { id: 'none', label: '关闭', hint: '模型权重常驻显存' },
     ],
     comfy: {
       templates: [
@@ -283,7 +283,7 @@ function addRound(partial: Partial<Round> & { prompt: string; kind: 'image' | 'v
     gpu: partial.gpu || 'A100', width: partial.width, height: partial.height, steps: partial.steps, cfg: partial.cfg,
     seed: partial.seed, num_frames: partial.num_frames ?? null, loras: partial.loras || [], has_image: !!partial.has_image,
     chain: !!partial.chain, duration_s: partial.duration_s, media_duration_s: partial.media_duration_s, job_id: partial.job_id, idea: partial.idea, engine: partial.engine,
-    comfy: partial.comfy, offload_mode: partial.offload_mode, h3_precision: partial.h3_precision, video_task: partial.video_task,
+    comfy: partial.comfy, offload_mode: partial.offload_mode, auto_offload: partial.auto_offload, h3_precision: partial.h3_precision, video_task: partial.video_task,
     video_reference_source: partial.video_reference_source, source_rounds: partial.source_rounds,
   }
   S.rounds.unshift(r); bumpRev(); return r
@@ -355,7 +355,7 @@ function finish(j: Job) {
     kind: j.mode, prompt: j.prompt, model: j.model, width: j.width, height: j.height, gpu: j.gpu, steps: j.steps,
     cfg: p?.cfg, seed: j.seed, negative: p?.negative, workflow: j.workflow, num_frames: p?.num_frames,
     loras: p?.loras, has_image: p?.has_image, chain: p?.chain, idea: p?.idea, engine: p?.engine,
-    comfy: p?.comfy, offload_mode: p?.offload_mode, h3_precision: p?.h3_precision, video_task: p?.video_task,
+    comfy: p?.comfy, offload_mode: p?.offload_mode, auto_offload: p?.auto_offload, h3_precision: p?.h3_precision, video_task: p?.video_task,
     duration_s: j.started_at ? sec() - j.started_at : undefined, media_duration_s: j.mode === 'video' ? Math.round(((p?.num_frames || 124) / 24) * 10) / 10 : undefined, job_id: j.id,
   })
   j.status = 'done'; j.stage = 'done'; j.round_id = r.id; j.finished_at = sec(); j.progress = { label: '完成', pct: 100, detail: '', rate: '' }

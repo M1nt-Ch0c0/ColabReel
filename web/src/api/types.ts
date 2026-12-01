@@ -19,6 +19,9 @@ export const h3PrecisionOptions = [
 ] as const
 export type H3Precision = typeof h3PrecisionOptions[number][0]
 export type OffloadMode = 'auto' | 'component' | 'group' | 'none'
+export function videoOffloadMode(config: { offload_mode?: OffloadMode; auto_offload?: boolean }): OffloadMode {
+  return config.offload_mode || (config.auto_offload === false ? 'none' : 'auto')
+}
 export type Phase = 'idle' | 'starting' | 'ready' | 'generating' | 'stopping' | 'error'
 export type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'canceled'
 export type JobStage = 'queued' | 'provisioning' | 'uploading' | 'generating' | 'downloading' | 'done'
@@ -128,7 +131,7 @@ export interface Round {
   has_image?: boolean; chain?: boolean; duration_s?: number; job_id?: string; idea?: string
   video_task?: VideoTask; video_reference_source?: string
   media_duration_s?: number; media_operation?: string; edit_source_id?: string; source_rounds?: string[]
-  engine?: Engine; comfy?: Partial<ComfyConfig<SavedModelLink>> | null; offload_mode?: OffloadMode; h3_precision?: H3Precision
+  engine?: Engine; comfy?: Partial<ComfyConfig<SavedModelLink>> | null; offload_mode?: OffloadMode; auto_offload?: boolean; h3_precision?: H3Precision
   deleted_at?: number; purge_at?: number
 }
 export interface RoundsStats { count: number; images: number; videos: number; starred: number; bytes: number }
