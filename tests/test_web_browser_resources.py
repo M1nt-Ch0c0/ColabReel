@@ -29,7 +29,7 @@ def test_monitor_from_settings_selects_exact_card_and_observes_release():
         wait = WebDriverWait(driver, 10)
         wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
         with patch.object(rt.studio, "job_stage_on", side_effect=lambda ep: "generating" if ep == "east" else None):
-            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'a[href="#monitor=east"]'))).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.drawer a[href="#monitor=east"]'))).click()
             wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-activity"), "正在生成"))
             panel = driver.find_element(By.CSS_SELECTOR, ".monitor-panel")
             assert "100%" in panel.text and "57.01 GiB / 95.59 GiB" in panel.text

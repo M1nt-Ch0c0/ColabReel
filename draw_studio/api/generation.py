@@ -14,6 +14,7 @@ from ..generation.catalog import (
     DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
 )
 from ..generation.parameters import normalize_grab, normalize_job, parse_model_link
+from ..logs import redact_secrets
 from ..workflows.definitions import STEP_CATALOG
 from ..workflows.video import ffmpeg_available
 from . import responses

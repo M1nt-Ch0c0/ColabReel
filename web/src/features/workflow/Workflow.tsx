@@ -220,7 +220,7 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
           setWf(next.workflow); setTopic(next.topic); return next
         }, run: () => void start(),
       }} />
-      <ol className="rail">
+      <ul className="workflow-step-details" aria-label="节点详情与产出">
         {wf.steps.map((step, i) => (
           <StepCard key={step.id} draft={wf} step={step} idx={i} select={selection.select}
             local={local(step.id)}
@@ -228,7 +228,7 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
             onMove={d => { const j = i + d; if (j < 0 || j >= wf.steps.length) return; const a = [...wf.steps]; [a[i], a[j]] = [a[j], a[i]]; setSteps(a) }}
             onRemove={() => remove(step.id)} />
         ))}
-      </ol>
+      </ul>
       <div className="add-step glass">
         <span className="lbl">添加步骤</span>
         <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={wf.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><span>{c.icon}</span>{c.label}</button>)}</div>
@@ -539,7 +539,7 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
         editor: { workflow: run.workflow, topic }, runId: run.id, status: run.status, locked: acting,
         beforeSend: flush, apply: applyAgent, refresh: refreshAgent, openRun, run: runAgent, onShotUpdate: receiveOutput,
       }} />
-      <ol className="rail">
+      <ul className="workflow-step-details" aria-label="节点详情与产出">
         {run.workflow.steps.map((s, i) => (
           <StepCard key={s.id} run={run} step={s} idx={i} state={run.step_states[s.id]} select={selection.select} onChange={st => setSteps(run.workflow.steps.map(x => x.id === s.id ? st : x))}
             onMove={d => { const a = [...run.workflow.steps]; const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; setSteps(a) }}
@@ -547,7 +547,7 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
             onAct={act} outputEditor={{ change: editOutput, flush, receive: receiveOutput,
               flashes, clearFlash, selectShot: selection.selectShot }} />
         ))}
-      </ol>
+      </ul>
       {!running && (
         <div className="add-step glass">
           <span className="lbl">添加步骤</span>
@@ -591,7 +591,6 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
   useEffect(() => { if (st === 'running' || run?.current_step_id === step.id) setOpen(true) }, [st, run?.current_step_id, step.id])
   return (
     <motion.li layout="position" className={cx('step', `s-${st}`, !step.enabled && 'off')}>
-      <span className="step-node">{st === 'running' ? <span className="spinner" /> : st === 'done' ? '✓' : idx + 1}</span>
       <div className="step-card glass">
         <div className="step-h" id={'workflow-step-' + step.id} role="button" tabIndex={0} aria-expanded={open}
           onClick={() => { select(step.id); setOpen(value => !value) }} onKeyDown={event => {
