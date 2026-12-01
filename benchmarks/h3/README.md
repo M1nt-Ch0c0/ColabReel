@@ -1,5 +1,7 @@
 # 在自己的运行时复验 H3
 
+本次 G4 实验的逐作业 CSV、按尝试的失败分母、worker 时序、整卡采样与独立音视频测量都可以下载。[实测数据索引](results/g4-2026-12-01/README.md) · [架构图谱](https://colabreel-architecture-atlas.xyjjm1ntch0c0.chatgpt.site/#/p/gen-h3-v2?view=analysis)
+
 同一设备上串行运行对照。先从已有图库确定一组参考图或参考视频，保留输入文件哈希及顺序。固定 prompt、seed、画幅、帧数、采样器、有效前向次数与 LoRA。为保证公平，分别记录首次下载、文件已在本机、进程已加载模型、编译/页缓存状态未知的情况。
 
 ## 提交和归档
@@ -22,6 +24,15 @@ hashes = {name: sha256((folder / name).read_bytes()).hexdigest() for name in nam
 print(sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
 PY
 ```
+
+## 复验开源执行器
+
+要复验两项开源引擎对照，可在自己的参考素材上固定同一组输入并保留校验清单。下表所列的源码版本、比较范围和每一轮的原始耗时均已归档。[对照实测数据](results/g4-2026-12-01/control-measurements.json)
+
+| 引擎 | 复验设置 |
+| --- | --- |
+| MMGP 4.7.0 + Diffusers | 使用与 ColabReel 相同的 H3 checkpoint、Diffusers 预处理、CUDA 随机流与导出。禁用权重量化和编译。编码器、去噪器预算 32/48 GiB，音画 VAE 的预算均为 0，异步单层预取与 autoPreload 开启。单参考图生成 768 × 512、124 帧，两个 sigma 网格点产生一次真实前向。分别计启动/权重核验、原生调用到导出和单次前向。[固定版 MMGP](https://github.com/deepbeepmeep/WanGP/tree/4f8d5edd93eca2d4f0474d9c21fa913c8ced3fa4/mmgp) |
+| DiffSynth-Studio 2.2.4 原生 | 依照 Ref2VA BF16 示例加载四个原生组件，停放与读取为 CPU BF16，准备与计算为 CUDA BF16，显存限额取 GPU 总量减 5 GiB。四图按顺序读入，参考短边 2048，输出 1280 × 768、124 帧。传 `num_inference_steps=29`、`cfg_scale=1`、`flow_shift=12`、`audio_flow_shift=3`、`rand_device="cpu"`，以 24 fps、32 kHz 双声道导出。ColabReel 同规格使用 30 个网格点、实际 29 次前向。对比实际去噪次数、采样网格和解码规格，单列准备原生分片的时间。[固定版 BF16 示例](https://github.com/modelscope/DiffSynth-Studio/blob/f1a21def4c78aebe8c83b8872f424d7eff029412/examples/minimax_h3/model_inference/MiniMax-H3-Ref2VA.py) |
 
 ## 计算错误放行和预测误差
 
