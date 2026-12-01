@@ -35,12 +35,18 @@ def test_real_shapes_and_quality_constraints():
     assert both["precision"] == "int8_both" and "disk" not in both["placement"].values()
 
 
-def test_event_sink_survives_duplicates_and_concurrent_files(tmp_path):
+def test_event_sink_survives_duplicates_and_concurrent_writers(tmp_path):
+    from concurrent.futures import ProcessPoolExecutor
+
     path = tmp_path / "a.jsonl"
-    for seq in (1, 1, 2, 1):
-        append_event(path, {"attempt": "first", "seq": seq})
-    append_event(path, {"attempt": "second", "seq": 1})
-    assert [json.loads(line)["seq"] for line in path.read_text().splitlines()] == [1, 2, 1]
+    path.write_bytes(b'null\n{"incomplete":"\xe5')
+    events = [{"attempt": "first", "seq": seq} for seq in (1, 1, 2, 1)] + [{"attempt": "second", "seq": 1}]
+    with ProcessPoolExecutor(max_workers=3) as pool:
+        list(pool.map(append_event, [path] * len(events), events))
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    assert lines[:2] == ["null", '{"incomplete":"\ufffd']
+    records = [json.loads(line) for line in lines[2:]]
+    assert sorted((ev["attempt"], ev["seq"]) for ev in records) == [("first", 1), ("first", 2), ("second", 1)]
 
 
 def test_generic_selection_accepts_another_models_plans():

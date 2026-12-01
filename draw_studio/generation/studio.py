@@ -1290,7 +1290,7 @@ class Studio:
             return
         try:
             append_event(self.root / "out" / "telemetry" / "h3" / (job["id"] + ".jsonl"), event)
-        except OSError as exc:
+        except Exception as exc:
             if not job.get("h3_recording_error"):
                 job["h3_recording_error"] = type(exc).__name__
                 self.log(f"H3 遥测写入失败（{type(exc).__name__}），继续生成")
@@ -1874,7 +1874,7 @@ class Studio:
             if p["mode"] == "video":
                 try:
                     remote["_h3_history"] = calibration(self.root / "out" / "telemetry" / "h3")
-                except OSError:
+                except (OSError, ValueError, TypeError, KeyError):
                     remote["_h3_history"] = []
                 version = os.environ.get("COLABREEL_H3_PLANNER", "v2")
                 if p.get("h3_precision", "bf16") == "bf16" and version in ("v1", "shadow"):

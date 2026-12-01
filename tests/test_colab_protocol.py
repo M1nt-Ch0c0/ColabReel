@@ -16,9 +16,15 @@ from draw_studio.generation.studio import SESSION_NAME
 from tests.http_fixture import mp4, png, serving
 
 
-@pytest.mark.parametrize(("kernel_error", "video"), [(False, False), (True, False), (False, True), (True, True)],
-                         ids=["save-and-release", "kernel-error-and-release", "h3-journal", "h3-interruption"])
-def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error, video):
+@pytest.mark.parametrize(("kernel_error", "video", "broken_journal"), [
+    (False, False, False), (True, False, False), (False, True, False), (True, True, False),
+    (False, True, True), (True, True, True),
+], ids=["save-and-release", "kernel-error-and-release", "h3-journal", "h3-interruption",
+        "h3-success-with-journal-failure", "h3-interruption-with-journal-failure"])
+def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error, video, broken_journal):
+    if broken_journal:
+        sink = Mock(side_effect=RuntimeError("fixture journal failure"))
+        monkeypatch.setattr("draw_studio.generation.studio.append_event", sink)
     uploaded = {}
     returned = mp4(tmp_path / "clip.mp4", audio=True).read_bytes() if video else png()
     contents = FastAPI()
@@ -100,7 +106,9 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error, vi
                     with Image.open(media) as image:
                         assert image.size == (900, 600)
                 assert media.read_bytes() == returned
-            if video:
+            if broken_journal:
+                assert sink.call_args.args[1]["event"] == "host_terminal"
+            elif video:
                 summary = http.get(origin + "/api/queue/" + job["id"] + "/memory", timeout=5).json()
                 attempt, = summary["attempts"]
                 assert attempt["status"] == ("error" if kernel_error else "ok")

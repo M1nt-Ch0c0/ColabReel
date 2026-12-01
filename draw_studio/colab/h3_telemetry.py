@@ -322,11 +322,13 @@ def trace_pipeline(pipe, trace, denoiser, layout=None):
 
 def append_event(path, event):
     """Single-host event sink; idempotent across replay and safe for concurrent writers."""
-    import fcntl
+    from filelock import FileLock
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    key = (event["attempt"], event["seq"])
+    # A separate lock file allows dashboards to keep reading the journal on Windows.
+    with FileLock(str(path) + ".lock", timeout=5), path.open("a+", encoding="utf-8", errors="replace") as f:
         f.seek(0)
         terminated = True
         for line in f:
@@ -335,7 +337,7 @@ def append_event(path, event):
                 existing = json.loads(line)
             except ValueError:
                 continue
-            if (existing.get("attempt"), existing.get("seq")) == (event["attempt"], event["seq"]):
+            if isinstance(existing, dict) and (existing.get("attempt"), existing.get("seq")) == key:
                 return
         f.seek(0, os.SEEK_END)
         if not terminated:
@@ -353,7 +355,7 @@ def calibration(directory, limit=48):
     for path in sorted(directory.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)[:limit]:
         attempts = {}
         try:
-            with path.open(encoding="utf-8") as records:
+            with path.open(encoding="utf-8", errors="replace") as records:
                 for line in records:
                     try:
                         ev = json.loads(line)
@@ -479,7 +481,7 @@ def calibration_for(records, bucket, old):
 def summarize(path):
     """Read a live or interrupted journal without requiring a finished gallery round."""
     attempts = {}
-    with Path(path).open(encoding="utf-8") as records:
+    with Path(path).open(encoding="utf-8", errors="replace") as records:
         for line in records:
             try:
                 ev = json.loads(line)
