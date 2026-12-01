@@ -77,9 +77,11 @@ jobs:
             VERSION="git-${SHORT_SHA}"
             TAG="${SHORT_SHA}-${STAMP}"
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "full_image=${IMAGE_REPO}:${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "full_image=${IMAGE_REPO}:${TAG}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         if: steps.check_secrets.outputs.gcp_ready == 'true'
