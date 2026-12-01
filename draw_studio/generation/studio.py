@@ -1300,7 +1300,7 @@ class Studio:
         if mode in (None, "video"):
             names.extend(("h3_execution", "h3_runner"))
         if mode in (None, "image"):
-            names.append("qwen_image")
+            names.extend(("image_offload", "qwen_image"))
         return [self.worker_path.with_name(name + ".py") for name in names]
 
     @staticmethod
@@ -1942,7 +1942,7 @@ class Studio:
                 f"if getattr(colab_worker, '_LOADED_REV', None) != {rev!r}:\n"
                 "    if colab_worker._CACHE.get('pipe') is not None: colab_worker._clear_cache()\n"
                 "    for _key in tuple(colab_worker._CACHE):\n"
-                "        if _key.startswith(('h3_', 'qwen_')): colab_worker._CACHE.pop(_key)\n"
+                "        if _key.startswith(('h3_', 'image_')): colab_worker._CACHE.pop(_key)\n"
                 f"    for _part in {tuple(path.stem for path in self._worker_modules())!r}: sys.modules.pop(_part, None)\n"
                 "    colab_worker = importlib.reload(colab_worker)\n"
                 f"    colab_worker._LOADED_REV = {rev!r}\n"

@@ -176,14 +176,14 @@ def _clear_cache() -> None:
         print("切换模型/工作流，释放旧显存…", flush=True)
         pipe = _CACHE.get("pipe")
         manager = _CACHE.get("manager")
-        discard_image = (_CACHE.get("plan") or {}).get("adapter") == "qwen-2.1"
+        discard_image = (_CACHE.get("plan") or {}).get("adapter") == "image_v2"
         _CACHE["pipe"] = None
         _CACHE["manager"] = None
         _CACHE["plan"] = None
         _CACHE["key"] = None
         _CACHE["loras"] = []
 
-        # A discarded Qwen layout has no external owners. Reinstalling Accelerate
+        # A discarded image layout has no external owners. Reinstalling Accelerate
         # hooks or moving disk-backed groups to CPU here can allocate weights again.
         if pipe is not None and not discard_image:
             maybe_free = getattr(pipe, "maybe_free_model_hooks", None)
@@ -1048,32 +1048,22 @@ def _read_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
                 torch_dtype=torch.bfloat16,
                 token=hf_token or None,
             )
+        except torch.OutOfMemoryError:
+            raise
         except Exception as exc:
             print(f"bfloat16 加载提示（{exc}），尝试 float16…", flush=True)
-            pipe = DiffusionPipeline.from_pretrained(
-                model_key,
-                torch_dtype=torch.float16,
-                token=hf_token or None,
-            )
+            traceback.clear_frames(exc.__traceback__)
+        else:
+            return pipe
+        # The failed loader's traceback must release its partially built model first.
+        pipe = DiffusionPipeline.from_pretrained(
+            model_key,
+            torch_dtype=torch.float16,
+            token=hf_token or None,
+        )
     else:
         raise RuntimeError(f"未知生图模型：{model_key}")
 
-    return pipe
-
-
-def _load_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any:
-    cache_id = f"image:{model_key}:{job.get('custom_transformer_repo') or ''}:{job.get('custom_transformer_file') or ''}"
-    if _CACHE["key"] == cache_id and _CACHE["pipe"] is not None:
-        print(f"命中常驻显存模型：{model_key}", flush=True)
-        return _CACHE["pipe"]
-    _clear_cache()
-    t0 = time.time()
-    pipe = _read_image_pipeline(model_key, job, hf_token)
-    plan = _apply_universal_offload(pipe, requested_mode="auto")
-    _CACHE["key"] = cache_id
-    _CACHE["pipe"] = pipe
-    _CACHE["plan"] = plan
-    print(f"模型加载完成，耗时 {time.time() - t0:.1f}s", flush=True)
     return pipe
 
 
@@ -1100,12 +1090,10 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
     from PIL import Image
 
     model_key = str(job.get("model") or "qwen-2.1-bf16")
-    is_qwen = model_key.lower() in {"qwen-2.1-bf16", "qwen-2.1-q5", "qwen/qwen-image-2.1"}
-    qwen_inputs = is_qwen or model_key.startswith("qwen")
     refs: list[Any] = []
     for rp in _load_ref_paths(job):
         with Image.open(rp) as im:
-            refs.append(im.convert("RGBA" if qwen_inputs else "RGB"))
+            refs.append(im.copy())
     if refs:
         sizes = ", ".join(str(im.size) for im in refs)
         print(f"启用参考图编辑（{len(refs)} 张）：{sizes}", flush=True)
@@ -1118,7 +1106,7 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
     prompt = str(job["prompt"])
     negative = str(job.get("negative") or " ")
 
-    def call_once(pipe, w: int, h: int, kv_cache: bool = True):
+    def call_once(pipe, w: int, h: int, kv_cache: bool, qwen_adapter: bool):
         sig = inspect.signature(pipe.__call__)
         params = set(sig.parameters.keys())
         has_var_kw = any(
@@ -1131,62 +1119,41 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             "num_inference_steps": steps,
             "generator": torch.Generator(device="cuda").manual_seed(seed),
         }
-        if qwen_inputs:
+        ref_mode = "RGBA" if qwen_adapter else "RGB"
+        inputs = [im if im.mode == ref_mode else im.convert(ref_mode) for im in refs]
+        if qwen_adapter:
             kwargs["negative_prompt"] = negative
             kwargs["true_cfg_scale"] = cfg
             if "use_kv_cache" in params or has_var_kw:
                 kwargs["use_kv_cache"] = kv_cache
             if refs:
-                kwargs["image"] = refs
+                kwargs["image"] = inputs
                 if "output_resolution" in params or has_var_kw:
                     kwargs["output_resolution"] = max(w, h)
         else:
-            if "guidance_scale" in params or has_var_kw:
+            if "true_cfg_scale" in params:
+                kwargs["true_cfg_scale"] = cfg
+            elif "guidance_scale" in params or has_var_kw:
                 kwargs["guidance_scale"] = cfg
             if negative.strip() and ("negative_prompt" in params):
                 kwargs["negative_prompt"] = negative
             if refs and "image" not in params and not has_var_kw:
                 raise RuntimeError("所选 Diffusers 管线没有 image 输入，请选择支持改图的模型")
             if refs:
-                kwargs["image"] = refs if len(refs) > 1 else refs[0]
+                kwargs["image"] = inputs if len(inputs) > 1 else inputs[0]
 
-        try:
-            return pipe(**kwargs).images[0]
-        except TypeError as exc:
-            if is_qwen or not qwen_inputs or "unexpected keyword" not in str(exc):
-                raise
-            kwargs.pop("output_resolution", None)
-            kwargs.pop("use_kv_cache", None)
-            return pipe(**kwargs).images[0]
+        return pipe(**kwargs).images[0]
 
     torch.cuda.reset_peak_memory_stats()
-    if is_qwen:
-        adapter = _worker_module("qwen_image")
-        # Tokenizer-independent upper bound for prompt bytes plus Qwen's chat template.
-        text = 64 + max(len(prompt.encode()), len(negative.encode()) if cfg > 1 else 0)
-        shape = adapter.ImageShape(width, height, tuple(im.size for im in refs), text, steps, cfg > 1)
-        image = adapter.run(sys.modules[__name__], model_key, job, hf_token, shape, call_once)
-    else:
-        pipe = _load_image_pipeline(model_key, job, hf_token)
-        _apply_loras(pipe, _normalize_loras(job.get("loras")), hf_token)
-        try:
-            try:
-                image = call_once(pipe, width, height)
-            except torch.OutOfMemoryError:
-                print("显存不足，自动降分辨率到 512x768 重试…", flush=True)
-                _release_transient_vram(pipe, _CACHE.get("plan"))
-                image = call_once(pipe, 512, 768)
-        except (torch.OutOfMemoryError, KeyboardInterrupt):
-            _clear_cache()
-            raise
-        except Exception:
-            _release_transient_vram(pipe, _CACHE.get("plan"))
-            raise
+    planner = _worker_module("image_offload")
+    text = 64 + max(len(prompt.encode()), len(negative.encode()) if cfg > 1 else 0)
+    shape = planner.ImageShape(width, height, tuple(im.size for im in refs), text, steps, cfg > 1)
+    image = planner.run(sys.modules[__name__], model_key, job, hf_token, shape, call_once)
 
     out_path = Path("/content/generated.png")
     image.save(out_path)
     _save_thumb(image)
-    peak = round(torch.cuda.max_memory_allocated() / 1024**3, 2)
+    peak = round(max(torch.cuda.max_memory_allocated() / 1024**3, _CACHE["plan"]["peak_gib"]), 2)
     print(f"saved_image {image.size} peak_mem_gb={peak}", flush=True)
     image = None
     refs = []
