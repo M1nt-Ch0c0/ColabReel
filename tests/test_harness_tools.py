@@ -224,8 +224,8 @@ class HarnessToolTests(unittest.TestCase):
         self.assertNotEqual(editor_revision(tools.original), editor_revision(tools.editor))
 
     def test_error_contract_has_all_standard_codes(self):
-        self.assertEqual(len(HARNESS_ERROR_CODES), 19)
-        self.assertEqual(len(AGENT_ERROR_CODES), 21)
+        self.assertEqual(len(HARNESS_ERROR_CODES), 18)
+        self.assertEqual(len(AGENT_ERROR_CODES), 20)
         self.assertEqual(set(AGENT_ERROR_CODES), set(ERROR_DEFAULTS))
         error = HarnessError("revision_conflict", details={"current_revision": "abc"})
         self.assertEqual(error.status, 409)
@@ -233,7 +233,6 @@ class HarnessToolTests(unittest.TestCase):
         self.assertEqual(error.event(), {"type": "error", "code": "revision_conflict", "message": error.message})
         self.assertEqual(HarnessError("model_error").status, 502)
         self.assertEqual(HarnessError("turn_timeout").status, 504)
-        self.assertEqual(HarnessError("turn_blocked").status, 409)
 
     def test_registry_is_static_and_creative_only(self):
         expected = (

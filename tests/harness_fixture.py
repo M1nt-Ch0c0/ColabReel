@@ -219,6 +219,9 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
                         await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"settled": True}})
                         return
 
+                    if message == "HOST_BLOCKED_RPC":
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False, "code": "turn_blocked"})
+                        return
                     if message in {"HOST_BLOCKED", "LEGACY_EMPTY_REPLY"}:
                         if message == "HOST_BLOCKED":
                             await emit({"type": "error", "code": "turn_blocked"})

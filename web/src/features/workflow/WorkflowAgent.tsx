@@ -54,7 +54,7 @@ interface Exchange extends Omit<SavedAgentExchange, 'state'> {
   applied?: string
   action?: AgentRunRequest | null
   version?: string
-  error?: { code?: HarnessErrorCode; runId?: string; unsaved?: boolean }
+  error?: { code?: HarnessErrorCode; message?: string; runId?: string; unsaved?: boolean }
 }
 
 interface PreviewState {
@@ -776,7 +776,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         amend(id, { state: 'stale' })
       } else {
         const runId = error?.details?.run_id
-        amend(id, { state: 'error', error: { code: error?.code, runId: typeof runId === 'string' ? runId : undefined } })
+        amend(id, { state: 'error', error: {
+          code: error?.code, message: error?.code === 'model_error' ? error.message : undefined,
+          runId: typeof runId === 'string' ? runId : undefined,
+        } })
       }
     } finally {
       request.current = null
@@ -1410,7 +1413,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                       onKeep={() => amend(item.id, { state: 'done' })} />}
                   </AnimatePresence>}
                   {item.state === 'error' && !item.instructions && <div className="agent-error" role="alert">
-                    <CircleAlert size={14} /><span>{item.error?.unsaved ? chat.unsaved : info.text}</span>
+                    <CircleAlert size={14} /><span>{item.error?.unsaved ? chat.unsaved : item.error?.message || info.text}</span>
                     {!preview && <div className="agent-links">{actions.map(act => <button type="button" key={act} className="mini-link"
                       disabled={locked || (busy && (act === 'retry' || act === 'regenerate'))}
                       onClick={() => errorAction(act, item)}>{ERROR_ACTION_LABELS[act]}</button>)}</div>}

@@ -1590,6 +1590,8 @@ class BrowserTest(unittest.TestCase):
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "count"))
                 self.assertEqual([row["title"] for row in rt.harness_store.list_sessions(scope=run["id"])],
                                  ["after deleting the last chat"])
+                box.send_keys("HOST_BLOCKED", Keys.ENTER)
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-error"), "DSH 阻止了这轮对话"))
 
 
 if __name__ == "__main__":

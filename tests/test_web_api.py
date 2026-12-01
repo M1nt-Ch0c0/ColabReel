@@ -300,7 +300,9 @@ class WebTests(unittest.TestCase):
                                  {"type": "error", "code": "turn_stopped", "message": "已停止"})
             backend.release.set()
             self.assertEqual(turn("MODEL_FAIL", run=run)[-1]["code"], "model_error")
-            self.assertEqual(turn("HOST_BLOCKED", run=run)[-1]["code"], "turn_blocked")
+            for message in ("HOST_BLOCKED", "HOST_BLOCKED_RPC"):
+                self.assertEqual(turn(message, run=run)[-1],
+                                 {"type": "error", "code": "model_error", "message": "DSH 阻止了这轮对话"})
             self.assertEqual(turn("LEGACY_EMPTY_REPLY", run=run)[-1]["code"], "model_error")
             after_stop = result(turn("continue after stopping", run=run), "reused")
             self.assertEqual(after_stop["pid"], first["pid"])

@@ -126,7 +126,7 @@ stateDiagram-v2
 | `POST …/agent/conversations/{key}/stop` | `{turn_id} → {stopped}`。重复请求及过期 ID 不会停止新一轮。 | 在操作页单独显示已提交任务及其是否仍可取消。 |
 | 工具调用结果 | 分支五个工具返回 JSON 可渲染文本。 | 成功返回 data、resource_handles、revision、operation_id。失败返回 code、retryable、可见范围内的详情。 |
 
-结构化错误码统一定义在 [harness_errors.py](../../draw_studio/workflows/harness_errors.py) 与 [agentCopy.ts](../../web/src/features/workflow/agentCopy.ts) 的 19 个码中（`invalid_argument`、`not_found`、`revision_conflict`、`shot_conflict`、`busy`、`running_locked`、`draft_already_saved`、`model_unconfigured`、`model_error`、`turn_stopped`、`turn_timeout`、`turn_blocked`、`plugin_unavailable`、`approval_required`、`queue_full`、`colab_unauthed`、`media_invalid`、`tool_limit_reached`、`internal_error`）。例如版本冲突对应 HTTP 409，返回冲突字段、当前版本和重新建议的入口；敏感目标不可见时统一最小错误信息；断流只表明传输中断，客户端按 `operation_id` 查询真实结果。
+结构化错误码统一定义在 [harness_errors.py](../../draw_studio/workflows/harness_errors.py) 与 [agentCopy.ts](../../web/src/features/workflow/agentCopy.ts) 的 18 个码中（`invalid_argument`、`not_found`、`revision_conflict`、`shot_conflict`、`busy`、`running_locked`、`draft_already_saved`、`model_unconfigured`、`model_error`、`turn_stopped`、`turn_timeout`、`plugin_unavailable`、`approval_required`、`queue_full`、`colab_unauthed`、`media_invalid`、`tool_limit_reached`、`internal_error`）。例如版本冲突对应 HTTP 409，返回冲突字段、当前版本和重新建议的入口；敏感目标不可见时统一最小错误信息；断流只表明传输中断，客户端按 `operation_id` 查询真实结果。
 
 ## 5. 引擎执行、幂等与故障恢复
 
