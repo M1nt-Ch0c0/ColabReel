@@ -1575,6 +1575,23 @@ class BrowserTest(unittest.TestCase):
                     self.assertEqual(background.alpha, "1", selector)
                 driver.switch_to.active_element.send_keys(Keys.ESCAPE)
                 wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions")))
+                driver.find_element(By.CSS_SELECTOR, 'button[aria-label="最近会话"]').click()
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-session-del"))).click()
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-session-confirm .danger"))).click()
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions-empty")))
+                driver.refresh()
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[aria-label="最近会话"]'))).click()
+                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions-empty")))
+                self.assertEqual(rt.harness_store.list_sessions(scope=run["id"]), [])
+                driver.find_element(By.CSS_SELECTOR, 'button[aria-label="返回对话"]').click()
+                box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+                box.send_keys("after deleting the last chat", Keys.ENTER)
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "count"))
+                self.assertEqual([row["title"] for row in rt.harness_store.list_sessions(scope=run["id"])],
+                                 ["after deleting the last chat"])
+                box.send_keys("HOST_BLOCKED", Keys.ENTER)
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-error"), "DSH 阻止了这轮对话"))
 
 
 if __name__ == "__main__":

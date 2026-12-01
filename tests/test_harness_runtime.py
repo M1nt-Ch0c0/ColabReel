@@ -412,8 +412,10 @@ class HarnessRuntimeTests(unittest.TestCase):
             reactivated = store.activate_session(KEY)
             self.assertTrue(reactivated["active"])
             self.assertFalse(store.get_session(s2["key"])["active"])
-            store.delete_session(s2["key"])
+            self.assertEqual(store.delete_session(s2["key"])["key"], KEY)
             self.assertIsNone(store.get_session(s2["key"]))
+            self.assertIsNone(store.delete_session(s2["key"]))
+            self.assertEqual([s["key"] for s in store.list_sessions(scope=KEY)], [KEY])
 
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()

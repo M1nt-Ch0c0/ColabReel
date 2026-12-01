@@ -120,6 +120,16 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _turn_error(code: str) -> HarnessError:
+    if code == "host_disconnected":
+        return host_disconnected_error()
+    if code == "turn_blocked":
+        return HarnessError("model_error", status=409, message="DSH 阻止了这轮对话", details={"reason": code})
+    if code in {"busy", "model_unconfigured", "turn_stopped", "turn_timeout"}:
+        return HarnessError(code)  # type: ignore[arg-type]
+    return HarnessError("model_error")
+
+
 class DshBridge:
     """Own the authenticated reverse WebSocket bridge to an external host DSH instance."""
 
@@ -668,17 +678,9 @@ class DshBridge:
                                 res = fut.result()
                                 if not res.get("ok"):
                                     code = str(res.get("code") or "model_error")
-                                    if code == "busy":
-                                        raise HarnessError("busy")
-                                    if code == "model_unconfigured":
-                                        raise HarnessError("model_unconfigured")
                                     if code == "invalid_argument":
                                         raise HarnessError("invalid_argument")
-                                    if code == "host_disconnected":
-                                        raise host_disconnected_error()
-                                    if code in {"turn_stopped", "turn_timeout"}:
-                                        raise HarnessError(code)  # type: ignore[arg-type]
-                                    raise HarnessError("model_error")
+                                    raise _turn_error(code)
                                 return answer
                         if time.monotonic() >= deadline_at:
                             raise HarnessError("turn_timeout")
@@ -716,11 +718,7 @@ class DshBridge:
                         continue
                     elif kind == "error":
                         code = str(ev.get("code") or "model_error")
-                        if code == "host_disconnected":
-                            raise host_disconnected_error()
-                        if code not in {"turn_stopped", "turn_timeout", "model_unconfigured", "busy"}:
-                            code = "model_error"
-                        raise HarnessError(code)  # type: ignore[arg-type]
+                        raise _turn_error(code)
         except HarnessError:
             raise
         except Exception as exc:

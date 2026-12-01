@@ -42,28 +42,15 @@ export function useAgentSessions(scopeKey: string) {
   }, [])
 
   const remove = useCallback(async (key: string): Promise<{ next_active: AgentSession | null }> => {
-    let snapshot: AgentSession[] | null = null
+    const result = await api.wf.deleteConversation(key)
+    const nextActive = result.next_active
+    ++reqSeq.current
     setSessions(prev => {
-      snapshot = prev
-      return prev ? prev.filter(s => s.key !== key) : null
+      const remaining = (prev ?? []).filter(s => s.key !== key && s.key !== nextActive?.key)
+      if (!nextActive) return remaining
+      return [nextActive, ...remaining.map(s => s.scope === nextActive.scope ? { ...s, active: false } : s)]
     })
-    try {
-      const res = await api.wf.deleteConversation(key)
-      if (res.next_active) {
-        const nextActive = res.next_active
-        setSessions(prev => {
-          const list = prev ?? []
-          const cleaned = list.filter(s => s.key !== nextActive.key).map(s =>
-            s.scope === nextActive.scope ? { ...s, active: false } : s,
-          )
-          return [nextActive, ...cleaned]
-        })
-      }
-      return { next_active: res.next_active ?? null }
-    } catch (err) {
-      setSessions(snapshot)
-      throw err
-    }
+    return result
   }, [])
 
   const upsertSession = useCallback((patch: Partial<AgentSession> & { key: string }) => {

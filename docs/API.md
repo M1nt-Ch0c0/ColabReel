@@ -395,11 +395,11 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；未连接宿主助手时返回 409 `plugin_unavailable`。 |
+| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `model_error`，消息说明本轮被 DSH 阻止。未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
 | GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 `writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |
-| DELETE | `/agent/conversations/{key}` | 清空/删除对话（回复进行中返回 409 `session_busy`）；删除活动会话时返回新建的 `next_active`。 |
+| DELETE | `/agent/conversations/{key}` | 删除对话。删除当前对话后，`next_active` 返回同一工作区最近更新的剩余对话，删到最后一条时返回 `null`。删除其他对话会保留当前选择。回复进行中返回 409 `session_busy`。 |
 | GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
 | POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |
 | POST | `/agent/sessions/{key}/activate` | 切换并激活同一上下文内的已有会话（生成中返回 409 `session_busy`）。 |

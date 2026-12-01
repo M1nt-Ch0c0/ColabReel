@@ -54,7 +54,7 @@ interface Exchange extends Omit<SavedAgentExchange, 'state'> {
   applied?: string
   action?: AgentRunRequest | null
   version?: string
-  error?: { code?: HarnessErrorCode; runId?: string; unsaved?: boolean }
+  error?: { code?: HarnessErrorCode; message?: string; runId?: string; unsaved?: boolean }
 }
 
 interface PreviewState {
@@ -228,8 +228,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const inputRef = useRef(input)
   inputRef.current = input
 
-  function switchActiveSession(nextKey: string, preserveInput = false) {
-    if (activeKeyRef.current && !preserveInput) {
+  function switchActiveSession(nextKey: string, saveDraft = true) {
+    if (activeKeyRef.current && saveDraft) {
       drafts.current.set(activeKeyRef.current, inputRef.current)
     }
     setExchanges([])
@@ -243,9 +243,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     setModelOpen(false)
     immediateScroll.current = true
     setActiveKey(nextKey)
-    if (!preserveInput) {
-      setInput(drafts.current.get(nextKey) ?? '')
-    }
+    setInput(drafts.current.get(nextKey) ?? '')
   }
 
   // 上下文（scopeKey）切换或首次挂载时，解析当前上下文的活动会话
@@ -778,7 +776,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         amend(id, { state: 'stale' })
       } else {
         const runId = error?.details?.run_id
-        amend(id, { state: 'error', error: { code: error?.code, runId: typeof runId === 'string' ? runId : undefined } })
+        amend(id, { state: 'error', error: {
+          code: error?.code, message: error?.code === 'model_error' ? error.message : undefined,
+          runId: typeof runId === 'string' ? runId : undefined,
+        } })
       }
     } finally {
       request.current = null
@@ -851,14 +852,24 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     }
   }
 
+  async function removeSession(targetKey: string) {
+    const { next_active } = await sessionsHook.remove(targetKey)
+    drafts.current.delete(targetKey)
+    if (targetKey === activeKeyRef.current) {
+      const nextKey = next_active?.key ?? scopeKey
+      switchActiveSession(nextKey, false)
+      // The empty composer can use the same key as the last deleted conversation.
+      if (nextKey === targetKey) setChatRevision(v => v + 1)
+    } else if (preview?.session.key === targetKey) {
+      setPreview(null)
+    }
+    return next_active
+  }
+
   async function executeClearSession() {
     try {
-      const target = activeKeyRef.current
-      const res = await sessionsHook.remove(target)
-      const nextKey = res.next_active?.key || scopeKey
-      drafts.current.delete(target)
-      setClearConfirm(false)
-      switchActiveSession(nextKey)
+      // /clear explicitly opens an empty chat even when other conversations survive.
+      if (await removeSession(activeKeyRef.current)) await executeNewSession()
     } catch (err) {
       toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
     }
@@ -866,12 +877,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   async function executeDeleteSession(targetKey: string) {
     try {
-      const res = await sessionsHook.remove(targetKey)
-      if (targetKey === activeKeyRef.current) {
-        const nextKey = res.next_active?.key || scopeKey
-        drafts.current.delete(targetKey)
-        switchActiveSession(nextKey)
-      }
+      await removeSession(targetKey)
     } catch (err) {
       toast(err instanceof ApiError && err.code === 'session_busy'
         ? errorCopy('session_busy').text
@@ -1407,7 +1413,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                       onKeep={() => amend(item.id, { state: 'done' })} />}
                   </AnimatePresence>}
                   {item.state === 'error' && !item.instructions && <div className="agent-error" role="alert">
-                    <CircleAlert size={14} /><span>{item.error?.unsaved ? chat.unsaved : info.text}</span>
+                    <CircleAlert size={14} /><span>{item.error?.unsaved ? chat.unsaved : item.error?.message || info.text}</span>
                     {!preview && <div className="agent-links">{actions.map(act => <button type="button" key={act} className="mini-link"
                       disabled={locked || (busy && (act === 'retry' || act === 'regenerate'))}
                       onClick={() => errorAction(act, item)}>{ERROR_ACTION_LABELS[act]}</button>)}</div>}

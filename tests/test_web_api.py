@@ -300,6 +300,10 @@ class WebTests(unittest.TestCase):
                                  {"type": "error", "code": "turn_stopped", "message": "已停止"})
             backend.release.set()
             self.assertEqual(turn("MODEL_FAIL", run=run)[-1]["code"], "model_error")
+            for message in ("HOST_BLOCKED", "HOST_BLOCKED_RPC"):
+                self.assertEqual(turn(message, run=run)[-1],
+                                 {"type": "error", "code": "model_error", "message": "DSH 阻止了这轮对话"})
+            self.assertEqual(turn("LEGACY_EMPTY_REPLY", run=run)[-1]["code"], "model_error")
             after_stop = result(turn("continue after stopping", run=run), "reused")
             self.assertEqual(after_stop["pid"], first["pid"])
             self.assertGreater(after_stop["count"], independent["count"])
@@ -500,8 +504,13 @@ class WebTests(unittest.TestCase):
             self.assertTrue(reactivated["active"])
             deleted = self.req("DELETE", prefix + "/conversations/" + run["id"]).json()
             self.assertTrue(deleted["deleted"])
-            self.assertIsNotNone(deleted["next_active"])
+            self.assertEqual(deleted["next_active"]["key"], created_sess["key"])
             self.assertTrue(deleted["next_active"]["active"])
+            sessions_path = prefix + "/sessions?scope=" + run["id"]
+            self.assertEqual(self.req("GET", sessions_path).json()["sessions"], [deleted["next_active"]])
+            last = self.req("DELETE", prefix + "/conversations/" + created_sess["key"]).json()
+            self.assertIsNone(last["next_active"])
+            self.assertEqual(self.req("GET", sessions_path).json()["sessions"], [])
 
             old_tok = dsh_status["bridge_token"]
             rotated = self.req("POST", prefix + "/dsh/token/rotate", json={}).json()
