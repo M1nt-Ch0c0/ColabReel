@@ -12,6 +12,36 @@ from test_lora_compat import FILE, QWEN_BASE, ROW, hub
 from test_web_browser import SHORTCUT, signed_in_browser
 
 
+def test_workflow_card_reuses_recent_lora_and_checks_the_selected_engine(hub):
+    hub.repo(base=QWEN_BASE)
+    with signed_in_browser() as (rt, driver, url):
+        rt.studio.save_recent_lora(ROW)
+        run = rt.workflows.create_run({"workflow": {"name": "挂载检查", "steps": [
+            {"id": "image", "type": "image_gen", "config": {"scenes_from": "", "ref_sources": []}},
+        ]}})
+        driver.get(f"{url}/?workflow={run['id']}&node=image")
+        wait = WebDriverWait(driver, 10)
+        card = '.graph-node[data-step-id="image"] '
+
+        def control(selector):
+            return wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, card + selector)))
+
+        assert control(".offload-field").accessible_name == "Auto Offload V2"
+        control(".lora-field summary").click()
+        Select(control('select[aria-label="重用最近 LoRA"]')).select_by_index(1)
+        result = (By.CSS_SELECTOR, card + ".lora-result")
+        wait.until(EC.text_to_be_present_in_element(result, "基础模型匹配"))
+        model = control("input[list]")
+        model.clear()
+        model.send_keys("flux2-dev")
+        wait.until(EC.text_to_be_present_in_element(result, "不匹配"))
+        wait.until(lambda _: rt.workflows.get_run(run["id"])["workflow"]["steps"][0]["config"]["model"] == "flux2-dev")
+        saved = rt.workflows.get_run(run["id"])["workflow"]["steps"][0]["config"]["loras"]
+        assert [(r["repo_id"], r["weight_name"], r["scale"]) for r in saved] == [(ROW["repo_id"], FILE, ROW["scale"])]
+        control('[aria-label="生图引擎"] button:last-child').click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, card + ".offload-field")))
+
+
 def test_lora_reuse_and_out_of_order_model_checks(hub):
     hub.repo(base=QWEN_BASE)
     with signed_in_browser() as (rt, driver, url):
