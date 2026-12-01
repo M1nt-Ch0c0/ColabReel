@@ -808,6 +808,7 @@ class BrowserTest(unittest.TestCase):
                 driver.get(url + ("/legacy" if legacy else "/"))
                 wait = WebDriverWait(driver, 12)
                 if legacy:
+                    wait.until(EC.text_to_be_present_in_element((By.ID, "gCollapsedStat"), "共 1 个作品"))
                     wait.until(EC.element_to_be_clickable((By.ID, "galleryToggleBtn"))).click()
                     trigger = (By.ID, "cleanBtn")
                     selector = ".modal #cGo"
