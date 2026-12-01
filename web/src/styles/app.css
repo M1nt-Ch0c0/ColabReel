@@ -146,7 +146,7 @@ img, video { max-width: 100%; display: block; }
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: -.01em; padding-right: 6px; }
 .brand-mark { display: block; width: 28px; height: 28px; flex: none; }
-.brand small { color: var(--faint); font-weight: 500; font-size: 11px; }
+.brand small { color: var(--faint); font-weight: 500; font-size: 11px; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .seg { display: flex; padding: 3px; gap: 2px; background: var(--shade); border-radius: 13px; }
 .seg button {
   border: 0; background: transparent; color: var(--muted); border-radius: 10px; height: 32px; padding: 0 12px;

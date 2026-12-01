@@ -80,6 +80,8 @@ dsh web
 
 ## GitHub 自动发布（维护者）
 
+工作台左上角和 `/healthz` 的 `version` 显示当前镜像的版本。推送 Git 标签后，这里显示完整标签（例如 `v1.2.3`）。从分支手动发布时显示 `git-` 加提交短 SHA。本地运行默认显示 `dev`，可用 `QP_RELEASE_VERSION` 指定版本，自建镜像时可传 `--build-arg RELEASE_VERSION=...`。
+
 推送 `v*` 标签或手动运行 `Build, Push to GCP Artifact Registry & Deploy` 会执行测试。镜像发布目标由 GitHub 仓库的 **Settings → Secrets and variables → Actions** 提供。
 
 | 类型 | 名称 | 用途 |

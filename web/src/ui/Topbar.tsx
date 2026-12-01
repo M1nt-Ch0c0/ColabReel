@@ -38,7 +38,7 @@ export function Topbar() {
 
   return (
     <header className="topbar glass">
-      <div className="brand"><BrandMark />{PRODUCT_NAME}<small>{cfg?.version}</small></div>
+      <div className="brand"><BrandMark />{PRODUCT_NAME}<small title={cfg?.version}>{cfg?.version}</small></div>
       <Seg ariaLabel="工作台" value={ws} onChange={v => setWs(v as Workspace)} options={[
         { id: 'image', label: <span className="hide-sm">生图</span>, icon: <ImageIcon size={15} /> },
         { id: 'video', label: <span className="hide-sm">视频</span>, icon: <Clapperboard size={15} /> },
