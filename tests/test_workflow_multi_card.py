@@ -26,6 +26,18 @@ def test_independent_image_and_video_use_two_held_cards_then_feed_a_dependent_im
     video = mp4(tmp_path / "clip.mp4", duration=1).read_bytes()
     cards = {"card-a": {}, "card-b": {}}
     contents = FastAPI()
+    assignments = []
+
+    @contents.get("/tun/m/assignments")
+    def list_assignments():
+        return {"assignments": [a.model_dump(by_alias=True) for a in assignments]}
+
+    @contents.get("/{card}/api/colab/resources")
+    def resources(card: str, request: Request):
+        assert request.headers["X-Colab-Runtime-Proxy-Token"] == card
+        return {"memory": {"totalBytes": 8192, "freeBytes": 2048}, "gpus": [{
+            "name": "A100", "gpuUtilization": .25 if card == "card-a" else .75,
+            "memoryUsedBytes": 512, "memoryTotalBytes": 2048}]}
 
     @contents.get("/{card}/api/kernels")
     def kernels(card: str, request: Request):
@@ -80,10 +92,11 @@ def test_independent_image_and_video_use_two_held_cards_then_feed_a_dependent_im
         http.trust_env = False
         http.headers["Authorization"] = "Bearer fixture"
         rt = app.state.runtime
+        cloud.colab_domain = gateway
+        cloud.session = requests.Session()
         monkeypatch.setattr(rt.colab, "_client", lambda: cloud)
         monkeypatch.setattr(rt.colab, "has_credentials", lambda: True)
         monkeypatch.setattr(rt.colab, "_fetch_eligible_accelerators", lambda _: (["A100"], []))
-        assignments = []
         for card in cards:
             proxy = {"token": card, "tokenExpiresInSeconds": 3600, "url": f"{gateway}/{card}"}
             assignment = ListedAssignment(accelerator="A100", endpoint=card, variant=1,
@@ -113,6 +126,13 @@ def test_independent_image_and_video_use_two_held_cards_then_feed_a_dependent_im
             overlap = entered["image"].wait(8) and entered["clip"].wait(8)
             observed = http.get(run_url, timeout=5).json()["run"]["step_states"]
             too_early = entered["detail"].is_set()
+            if overlap:
+                for card, percent in (("card-a", 25), ("card-b", 75)):
+                    report = http.get(origin + "/api/colab/resources", params={"endpoint": card}, timeout=5).json()
+                    assert (report["endpoint"], report["job_stage"]) == (card, "generating")
+                    assert report["reading"]["gpus"][0]["utilization_percent"] == percent
+                busy = http.post(origin + "/api/release", json={"endpoint": "card-b"}, timeout=5)
+                assert busy.status_code == 409, busy.text
         finally:
             finish.set()
         deadline = time.monotonic() + 15
