@@ -6,7 +6,7 @@ import { checkChatImage, MAX_CHAT_BYTES, MAX_CHAT_IMAGES } from '../lib/chatImag
 import { requestId } from '../lib/util'
 import type {
   ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, Job, Lora, ProxyState, ProxyTest, References, RewriteBody,
-  Round, RoundsStats, Status, StepCatalogItem, StudioPreset, WfDef, WfRun, WfStep, WorkflowActive,
+  Round, RoundsStats, Status, StepCatalogItem, StudioPreset, WfDef, WfRun, WfStep, WorkflowActive, ResourceReport,
   LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, AgentSession, CreateSessionBody,
   ChatImageRef, DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentTelemetry, Proposal, ProposalAction,
   RewriteInput, Shot, ShotConflict, ShotEdit, ShotField, ShotWriteResult,
@@ -1539,6 +1539,27 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
 
   if (head === 'colab') {
     if (seg[1] === 'status') return ok(S.colab)
+    if (seg[1] === 'resources' && method === 'GET') {
+      const instances = S.colab.authed ? S.colab.sessions : []
+      const endpoint = q.get('endpoint') || instances[0]?.endpoint || null
+      const card = instances.find(i => i.endpoint === endpoint)
+      const report: ResourceReport = {
+        state: !S.colab.authed ? 'not_connected' : card ? 'held' : endpoint ? 'released' : 'empty',
+        instances, endpoint,
+      }
+      if (card) {
+        const stage = S.running.find(j => j.runtime_endpoint === endpoint)?.stage ?? null
+        const busy = stage === 'generating'
+        const used = stage === 'downloading' || S.history.some(j => j.runtime_endpoint === endpoint)
+        report.job_stage = stage
+        report.reading = {
+          status: 'online', kernel: busy ? 'busy' : used ? 'idle' : 'not_started', sampled_at: sec(),
+          gpus: [{ name: card.gpu, utilization_percent: busy ? 82 : 0, used_bytes: (busy ? 28 : 0) * 2 ** 30, total_bytes: 40 * 2 ** 30 }],
+          ram_used_bytes: (busy ? 12 : 2) * 2 ** 30, ram_total_bytes: 80 * 2 ** 30,
+        }
+      }
+      return ok(report)
+    }
     if (seg[1] === 'auth' && seg[2] === 'start') return ok({ auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?mock=1' })
     if (seg[1] === 'auth' && seg[2] === 'complete') {
       const code = body<{ code: string }>(raw).code || ''

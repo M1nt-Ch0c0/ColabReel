@@ -6,6 +6,7 @@ from fastapi import APIRouter, Body, HTTPException
 
 from .. import release_version
 from ..colab.client import ColabOAuthError
+from ..colab.resources import ResourceReport
 from ..errors import StateConflict
 from ..gallery import TRASH_DAYS
 from ..generation.catalog import (
@@ -212,6 +213,14 @@ def list_loras(body: dict, s: State) -> responses.ModelFiles:
 @readable(router, "/colab/status")
 def colab_status(s: State) -> responses.ColabStatus:
     return s.colab.status_report(force=True, blocking=True)
+
+
+@router.get("/colab/resources")
+def colab_resources(s: State, endpoint: str | None = None) -> ResourceReport:
+    report = s.colab.resource_report(endpoint)
+    if report.state == "held" and report.endpoint:
+        report.job_stage = s.studio.job_stage_on(report.endpoint)
+    return report
 
 
 @router.post("/colab/auth/start")

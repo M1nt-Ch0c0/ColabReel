@@ -95,6 +95,7 @@ export interface Job {
 }
 
 export interface ColabSession { name: string; gpu: string; shape: string; endpoint: string }
+export type ResourceReport = Wire['ResourceReport']
 export interface GpuHealth { status: 'ok' | 'unavailable' | 'error'; at: number; code?: number }
 export interface ColabStatus {
   authed: boolean; ok: boolean; email: string; balance: number | null; rate_per_hour: number | null

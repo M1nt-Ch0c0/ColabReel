@@ -390,6 +390,16 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/colab/hf-token` | `{"token":"hf_…"}` 保存，空字符串表示清除。格式不对返回 400 |
 | POST | `/api/hf/list-loras` | `{"repo_id":"owner/repo"}` → `{"files":["a.safetensors",…]}` |
 
+### `GET /api/colab/resources?endpoint=<endpoint>`
+
+读取当前 Colab 账号已分配的实例，遵循工作台的 Cookie / Bearer 认证。用 `sessions[].endpoint` 的原值进行 URL 编码，省略参数时选取列表中的第一台。响应的 `instances` 包含各台的 endpoint、GPU 型号和规格。状态 `held` 表示选中实例仍在列表中，`empty` 表示账号没有实例，`released` 表示指定 endpoint 已不在当前账号列表中。缺少 Colab 授权时返回 `not_connected`，查询列表失败时返回 `inventory_unavailable`。
+
+- `reading.gpus[]` 提供设备名、利用率百分数和显存已用 / 总字节数。远端主机内存的已用值由 `memory.totalBytes - memory.freeBytes` 算出。缺失数值为 `null`，真实零值为 `0`。
+- `reading.sampled_at` 是工作台收到最近一次有效指标的 Unix 秒数。缓存命中或读取失败时保留原时间。失败时当前指标清空，`reading.status` 区分指标缺失、访问受限和实例失联。
+- `reading.kernel` 来自所选实例的 Jupyter 内核列表。空列表为 `not_started`，全部空闲为 `idle`，任一忙碌为 `busy`。工作台确认当前任务使用同一 endpoint 时附上 `job_stage`，其他实例上的内核活动独立显示。
+
+工作台从经过 OAuth 认证的 `GET /tun/m/assignments` 获取运行时代理地址和凭据，随后对选中实例发送 `GET /api/colab/resources` 和 `GET /api/kernels`。Colab 扩展在服务器进程中读取 NVIDIA 和系统内存指标，返回带 XSSI 前缀的 JSON。实例列表和各卡采样分别缓存 5 秒，同一卡的并发请求共享采样。[Colab 扩展路由与资源处理器](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_handlers.py) · [指标字段及单位](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_resource_monitor.py)
+
 ## 8. 工作流中的视频参考
 
 `h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时支持 `video_round_id`、`video_task`（`edit`、`continue`、`motion`）和 `extra_ref_sources`（上游图片步骤 ID 列表）。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。也可以用 `video_from` 替代 `video_round_id`，选择前面的 `video_gen` 或 `video_stitch` 步骤。保存或更新工作流时会校验这一引用，删除被引用的步骤或把它移到引用方之后会报错。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。工作流读取自己的配置与上游产出，创作台的参考槽可独立使用。

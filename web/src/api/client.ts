@@ -1,7 +1,7 @@
 // 唯一的网络出口。组件只调用 api.xxx()，不直接 fetch。
 // mock 模式下请求交给 src/mock/server.ts，真实模式走同源 /api/*。
 import type {
-  AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest,
+  AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest, ResourceReport,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
   LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
   AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
@@ -39,21 +39,24 @@ function apiError(status: number, data: unknown) {
   return new ApiError(status, body?.error || 'HTTP ' + status, body?.code, body?.details)
 }
 
-async function request<T>(method: string, path: string, body?: Body): Promise<T> {
+async function request<T>(method: string, path: string, body?: Body, signal?: AbortSignal): Promise<T> {
   if (__MOCK__ && mockHandler) {
     const [p, qs] = path.split('?')
     const r = await mockHandler(method, p, body, new URLSearchParams(qs || ''))
     if (r.status >= 400) throw apiError(r.status, r.json)
     return r.json as T
   }
-  const init: RequestInit = { method, credentials: 'same-origin', headers: {} }
+  const init: RequestInit = { method, credentials: 'same-origin', headers: {}, signal }
   if (body instanceof Blob) init.body = body
   else if (body !== undefined) {
     init.body = JSON.stringify(body)
     ;(init.headers as Record<string, string>)['Content-Type'] = 'application/json'
   }
   const res = await fetch(BASE + path, init)
-  if (res.status === 401 && path !== 'api/login') location.hash = 'login'
+  if (res.status === 401 && path !== 'api/login' && !location.hash.startsWith('#login?')) {
+    const view = new URLSearchParams(location.hash.slice(1))
+    location.hash = view.has('monitor') ? 'login?' + view.toString() : 'login'
+  }
   const ct = res.headers.get('content-type') || ''
   if (!ct.includes('json')) throw new ApiError(res.status, `服务返回了非 JSON 响应（HTTP ${res.status}）`)
   const data = await res.json()
@@ -202,6 +205,8 @@ export const api = {
 
   colab: {
     status: () => get<ColabStatus>('api/colab/status'),
+    resources: (endpoint: string | null, signal: AbortSignal) =>
+      request<ResourceReport>('GET', 'api/colab/resources' + (endpoint ? `?endpoint=${enc(endpoint)}` : ''), undefined, signal),
     authStart: () => post<{ auth_url: string }>('api/colab/auth/start'),
     authComplete: (code: string) => post<ColabStatus>('api/colab/auth/complete', { code }),
     logout: () => post('api/colab/auth/logout'),

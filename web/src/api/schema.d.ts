@@ -570,6 +570,17 @@ export interface components {
             /** Minor Gate */
             minor_gate: boolean;
         };
+        /** DeviceUsage */
+        DeviceUsage: {
+            /** Name */
+            name: string | null;
+            /** Utilization Percent */
+            utilization_percent: number | null;
+            /** Used Bytes */
+            used_bytes: number | null;
+            /** Total Bytes */
+            total_bytes: number | null;
+        };
         /** DshCommandItem */
         DshCommandItem: {
             /** Name */
@@ -790,6 +801,15 @@ export interface components {
             queue_len: number;
             /** Busy */
             busy: boolean;
+        };
+        /** HeldInstance */
+        HeldInstance: {
+            /** Endpoint */
+            endpoint: string;
+            /** Gpu */
+            gpu: string;
+            /** Shape */
+            shape: string;
         };
         /** InlineRewrite */
         InlineRewrite: {
@@ -1519,6 +1539,42 @@ export interface components {
             endpoint?: string;
             /** Released */
             released?: boolean;
+        };
+        /** ResourceReading */
+        ResourceReading: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "online" | "metrics_unavailable" | "access_denied" | "unreachable";
+            /**
+             * Kernel
+             * @enum {string}
+             */
+            kernel: "not_started" | "idle" | "busy" | "starting" | "unknown";
+            /** Sampled At */
+            sampled_at: number | null;
+            /** Gpus */
+            gpus: components["schemas"]["DeviceUsage"][];
+            /** Ram Used Bytes */
+            ram_used_bytes: number | null;
+            /** Ram Total Bytes */
+            ram_total_bytes: number | null;
+        };
+        /** ResourceReport */
+        ResourceReport: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "held" | "empty" | "released" | "not_connected" | "inventory_unavailable";
+            /** Instances */
+            instances: components["schemas"]["HeldInstance"][];
+            /** Endpoint */
+            endpoint?: string | null;
+            reading?: components["schemas"]["ResourceReading"] | null;
+            /** Job Stage */
+            job_stage?: string | null;
         };
         /** RestoredMedia */
         RestoredMedia: {

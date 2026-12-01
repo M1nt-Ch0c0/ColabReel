@@ -45,6 +45,7 @@ from colab_cli.state import SessionState, StateStore
 
 from ..logs import redact_secrets
 from ..proxy import install_websocket_socks_support
+from .resources import ResourceMonitor, ResourceReport
 
 TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 STATUS_TTL_SECONDS = 15.0
@@ -224,6 +225,7 @@ class ColabBackend:
         self._status_generation = 0
         self._runtime_lock = threading.Lock()
         self._runtimes: dict[str, tuple[SessionState, ColabRuntime]] = {}
+        self._resource_monitor = ResourceMonitor()
         self._gpu_health_lock = threading.Lock()
         self._gpu_health: dict[str, dict[str, Any]] = {}
 
@@ -298,6 +300,7 @@ class ColabBackend:
                 raise ColabOAuthError(msg) from exc
             creds = flow.credentials
             _write_private(self.token_path, creds.to_json())
+            self._resource_monitor = ResourceMonitor()
             self._pending_flow = None
             self._email_cache = self._fetch_email(creds)
         self.invalidate_status()
@@ -307,6 +310,7 @@ class ColabBackend:
     def logout(self) -> None:
         with self._auth_lock:
             self.token_path.unlink(missing_ok=True)
+            self._resource_monitor = ResourceMonitor()
             self._pending_flow = None
             self._email_cache = ""
         with self._status_lock:
@@ -362,6 +366,17 @@ class ColabBackend:
         with self._status_lock:
             self._status_generation += 1
             self._status_at = 0.0
+            self._resource_monitor = ResourceMonitor()
+
+    def resource_report(self, endpoint: str | None) -> ResourceReport:
+        for _ in range(2):
+            monitor = self._resource_monitor
+            if not self.has_credentials():
+                return ResourceReport(state="not_connected", instances=[])
+            report = monitor.read(endpoint, self._client)
+            if monitor is self._resource_monitor:
+                return report
+        return ResourceReport(state="inventory_unavailable", instances=[], endpoint=endpoint)
 
     def _local_sessions(self) -> dict[str, SessionState]:
         with self._sessions_lock:

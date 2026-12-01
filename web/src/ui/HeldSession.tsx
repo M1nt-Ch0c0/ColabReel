@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { CardMonitorLink } from '../features/settings/CardMonitor'
 import { api } from '../api/client'
 import type { ColabSession } from '../api/types'
 import { cx } from '../lib/util'
@@ -40,6 +41,7 @@ export function HeldSession({ session, selected, onSelect }: {
     {onSelect ? <button className={cx('gpu-item', selected && 'on')} aria-pressed={selected} onClick={onSelect}>
       <span className={cx('radio', selected && 'on')} />{details}
     </button> : details}
+    <CardMonitorLink session={session} />
     <button className="btn sm danger" aria-label={`释放 ${endpoint}`} disabled={!endpoint || releasing || !!job || !!queued || connecting}
       onClick={release}>释放</button>
   </div>

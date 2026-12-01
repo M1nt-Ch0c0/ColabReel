@@ -2227,6 +2227,13 @@ class Studio:
 
     # ── snapshot ──────────────────────────────────────────────────────
 
+    def job_stage_on(self, endpoint: str) -> str | None:
+        snapshot = self.snapshot()
+        for job in snapshot.get("running", [snapshot.get("current")]):
+            if job and job.get("runtime_endpoint") == endpoint and job["status"] == "running":
+                return job["stage"]
+        return None
+
     def snapshot(self) -> dict:
         with self._lock:
             running = [self._job_public(j) for j in self._running.values()]
