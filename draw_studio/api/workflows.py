@@ -510,7 +510,7 @@ def agent_turn(body: AgentTurn, s: State):
               "default_topic": str(raw.get("default_topic") or "")[:600],
               "variables": workflow_variables(raw.get("variables", {}))}
     else:
-        wf = normalize_workflow_def({**raw, "id": ""})
+        wf = normalize_workflow_def({**raw, "id": ""}, validate_graph=False)
     wf.update(id=str(raw.get("id") or "")[:80], builtin=bool(raw.get("builtin")))
     snapshot = {"workflow": wf, "topic": body.topic}
     revision = None
@@ -520,7 +520,7 @@ def agent_turn(body: AgentTurn, s: State):
             raise HarnessError("not_found")
         revision = editor_revision(saved)
         stored = saved["workflow"]
-        normalized = normalize_workflow_def({**stored, "id": ""})
+        normalized = normalize_workflow_def({**stored, "id": ""}, validate_graph=False)
         if editor_value({"topic": body.topic.strip(), "workflow": wf}) != editor_value({
             "topic": saved["topic"], "workflow": normalized,
         }):

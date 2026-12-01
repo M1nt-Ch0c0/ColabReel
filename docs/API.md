@@ -400,9 +400,27 @@ H="Authorization: Bearer $QP_TOKEN"
 
 工作台从经过 OAuth 认证的 `GET /tun/m/assignments` 获取运行时代理地址和凭据，随后对选中实例发送 `GET /api/colab/resources` 和 `GET /api/kernels`。Colab 扩展在服务器进程中读取 NVIDIA 和系统内存指标，返回带 XSSI 前缀的 JSON。实例列表和各卡采样分别缓存 5 秒，同一卡的并发请求共享采样。[Colab 扩展路由与资源处理器](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_handlers.py) · [指标字段及单位](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_resource_monitor.py)
 
-## 8. 工作流中的视频参考
+## 8. 工作流节点与执行
 
-`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时支持 `video_round_id`、`video_task`（`edit`、`continue`、`motion`）和 `extra_ref_sources`（上游图片步骤 ID 列表）。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。也可以用 `video_from` 替代 `video_round_id`，选择前面的 `video_gen` 或 `video_stitch` 步骤。保存或更新工作流时会校验这一引用，删除被引用的步骤或把它移到引用方之后会报错。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。工作流读取自己的配置与上游产出，创作台的参考槽可独立使用。
+`GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types` 和表示多输入的 `multiple`。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入填有序的 ID 数组，断开时写 `[]`。数组中的顺序决定参考图顺序。画布位置与步骤列表顺序均可自由调整。
+
+| 输入字段 | 接收节点 | 来源节点 |
+|---|---|---|
+| `scenes_from` | 网页找图、生图、H3 提示词、生视频 | `llm_script` |
+| `ref_sources` | 生图 | `asset_input`、`web_asset_fetch`、`image_gen` |
+| `keyframe_from` | H3 提示词、生视频 | `image_gen` |
+| `extra_ref_sources` | H3 提示词、生视频 | `asset_input`、`web_asset_fetch`、`image_gen` |
+| `prompts_from` | 生视频 | `h3_prompt` |
+| `video_from` | H3 提示词、生视频 | `video_gen`、`video_stitch` |
+| `clips_from` | 剪辑合成 | `video_gen` |
+
+脚本与 H3 的 `instruction`、网页找图的 `url` / `search_query` / `instruction` 和生图的 `prompt_template` 会展开模板。允许用 `{{节点ID}}` 引用整个输出，用 `{{节点ID.字段}}` 读取字段。工作流变量使用 `{{vars.变量名}}`，主题使用 `{{topic}}`。生图中的 `scene` 和脚本中的 `scene_count` 优先读取当前步骤的局部值。保存时校验节点 ID、输入类型、失联引用和环。独立节点的输入默认为空。载入旧记录会清理旧目录自动填入且已失效的默认来源，同时保留已有输出。
+
+生图和生视频支持 `config.runtime_endpoint`。具体值绑定一张已持有的 Colab GPU，空字符串表示自动选择已持有的 GPU。每个生成任务都携带 `held_only=true`、`workflow_run_id`、`workflow_step_id` 和 `runtime_endpoint`。Agent 可从 `studio_read_context.held_gpus` 读取 endpoint，用 `studio_edit_workflow` 更新节点的 `config`。
+
+就绪节点并行执行，消费者等待所有上游写入输出。各节点的实时状态在 `run.step_states`，多个节点同时运行时，兼容字段 `current_step_id` 返回其中一个节点。某个节点失败时，其下游保持等待，其他可执行分支可以完成。禁用的节点记为 `skipped`，仍依赖其输出的步骤需要先断开输入或重新启用来源。触发 `pause_after` 后，已开始的分支会先完成，再进入可编辑的暂停状态。继续会使用已提交的输出。重试指定节点会重跑该节点及其传递下游，`single_step=true` 只重跑指定节点。局部重跑要求所选范围以外的上游已完成。单独分支的执行遇到检查点或服务重启时，继续仍遵循原有范围。
+
+`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。
 
 ## 创作助手接口
 

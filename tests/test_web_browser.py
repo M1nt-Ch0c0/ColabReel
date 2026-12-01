@@ -665,7 +665,7 @@ class BrowserTest(unittest.TestCase):
                 engine = app.state.runtime.workflows
                 engine.save_workflow({"name": "浏览器素材审核", "steps": [
                     {"id": "first", "type": "asset_input", "pause_after": True},
-                    {"id": "second", "type": "asset_input"},
+                    {"id": "second", "type": "llm_script", "config": {"instruction": "{{first.count}}", "output_format": "text"}},
                 ]})
                 with chrome() as driver:
                     driver.get(url)
@@ -780,11 +780,11 @@ class BrowserTest(unittest.TestCase):
                 source = app.state.runtime.store.save(mp4(root / "blocking.mp4"), "video", {"prompt": "white model"})
                 engine.save_workflow({"name": "表单参数测试", "steps": [
                     {"id": "gate", "type": "asset_input", "pause_after": True},
-                    {"id": "image", "name": "测试生图", "type": "image_gen"},
-                    {"id": "video", "name": "测试视频", "type": "video_gen"},
+                    {"id": "image", "name": "测试生图", "type": "image_gen", "config": {"ref_sources": ["gate"]}},
+                    {"id": "video", "name": "测试视频", "type": "video_gen", "config": {"keyframe_from": "image"}},
                     {"id": "next", "name": "后续镜头", "type": "video_gen",
-                     "config": {"auto_offload": False, "h3_precision": "int8_encoder"}},
-                    {"id": "join", "name": "测试拼接", "type": "video_stitch"},
+                     "config": {"keyframe_from": "image", "auto_offload": False, "h3_precision": "int8_encoder"}},
+                    {"id": "join", "name": "测试拼接", "type": "video_stitch", "config": {"clips_from": "next"}},
                 ]})
                 driver.get(url + "/healthz")
                 driver.add_cookie({"name": "qp_auth", "value": "browser-test", "path": "/"})
@@ -1168,7 +1168,7 @@ class BrowserTest(unittest.TestCase):
                 run = engine.create_run({"topic": "fixture", "workflow": {"name": "审核保存", "steps": [
                     {"id": "review", "name": "审核产出", "type": source, "pause_after": True},
                     {"id": "generate", "name": "使用审核结果", "type": downstream,
-                     "config": {"scenes_from": "review", "prompts_from": "review", "ref_sources": [], "workflow": "t2va"}},
+                     "config": {"prompts_from" if is_retry else "scenes_from": "review", "workflow": "t2va"}},
                 ]}})
                 rid = run["id"]
                 output = {group: [{"title": f"shot {n}", field: f"old {n}"} for n in (1, 2)]}

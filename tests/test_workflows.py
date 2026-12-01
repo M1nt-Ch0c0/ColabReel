@@ -416,7 +416,8 @@ class StudioV3Tests(unittest.TestCase):
         self.wf.start_run(run["id"])
         finished = self._wait_run_not_running(run["id"])
         self.assertEqual(finished["status"], "done", finished["error"])
-        image_job, video_job = self.colab.uploaded_jobs
+        by_mode = {job["mode"]: job for job in self.colab.uploaded_jobs}
+        image_job, video_job = by_mode["image"], by_mode["video"]
         self.assertEqual((image_job["runtime_endpoint"], image_job["gpu"], image_job["gpu_pool"]), ("ep-h100", "H100", ["L4"]))
         self.assertIs(image_job["poll_all_proxies"], False)
         self.assertEqual((video_job["runtime_endpoint"], video_job["gpu"], video_job["gpu_pool"]), ("ep-h100", "H100", ["G4"]))
@@ -474,8 +475,8 @@ class StudioV3Tests(unittest.TestCase):
             {"id": "edited", "type": "video_gen", "config": {"workflow": "ref2va", "prompts_from": "retouch"}},
             {"id": "next", "type": "video_gen", "config": {"workflow": "ref2va", "video_from": "edited", "video_task": "continue"}},
         ]
-        run = self.wf.create_run({"topic": "follow her", "workflow": {"name": "逐镜续拍", "steps": steps}})
-        with mock.patch.object(self.wf, "_exec_llm_script", side_effect=[{"scenes": scenes}, {"scenes": scenes[::-1]}]), \
+        run = self.wf.create_run({"topic": "follow her", "workflow": {"name": "逐镜续拍", "steps": steps[::-1]}})
+        with mock.patch.object(self.wf, "_exec_llm_script", side_effect=lambda run, st: {"scenes": scenes if st["id"] == "outline" else scenes[::-1]}), \
              mock.patch.object(self.studio, "write_prompt_rich", return_value={"prompt": "change the coat"}):
             self.wf.start_run(run["id"])
             done = self._wait_run_not_running(run["id"])
@@ -497,15 +498,15 @@ class StudioV3Tests(unittest.TestCase):
                     "workflow": "ref2va", "video_from": "original", "video_task": "continue",
                 }}
                 run = self.wf.create_run({"workflow": {"name": "续拍", "steps": [original, follow]}})
-                for invalid in ([follow], [follow, original], [{**original, "type": "image_gen"}, follow]):
+                for invalid in ([follow], [{**original, "type": "image_gen"}, follow]):
                     with self.assertRaisesRegex(ValueError, "上游视频步骤 original"):
                         self.wf.update_run_config(run["id"], {"workflow": {"steps": invalid}})
                     self.assertEqual(self.wf.get_run(run["id"])["workflow"], run["workflow"])
 
                 edited = self.wf.update_run_config(run["id"], {"workflow": {
-                    "steps": [{**original, "type": "video_stitch"}, follow],
+                    "steps": [follow, {**original, "type": "video_stitch"}],
                 }})
-                self.assertEqual(edited["workflow"]["steps"][1]["config"]["video_from"], "original")
+                self.assertEqual(edited["workflow"]["steps"][0]["config"]["video_from"], "original")
 
     def _wait_run_not_running(self, run_id: str, timeout: float = 20.0) -> dict:
         deadline = time.time() + timeout

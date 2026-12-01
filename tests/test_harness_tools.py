@@ -47,7 +47,7 @@ class HarnessToolTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, code)
         return caught.exception
 
-    def test_add_step_repairs_only_inherited_connections(self):
+    def test_add_step_starts_disconnected_until_explicitly_wired(self):
         tools = editor()
         self.edit(tools, operation("add_step", step_type="image_gen", step_id="first"))
         self.assertEqual(self.config(tools, "first")["ref_sources"], [])
@@ -55,8 +55,8 @@ class HarnessToolTests(unittest.TestCase):
 
         tools = editor(step("character_assets", "asset_input"), step("web_refs", "llm_script"))
         self.edit(tools, operation("add_step", step_type="image_gen", step_id="image"))
-        self.assertEqual(self.config(tools, "image")["ref_sources"], ["character_assets"])
-        self.assertEqual(self.config(tools, "image")["scenes_from"], "web_refs")
+        self.assertEqual(self.config(tools, "image")["ref_sources"], [])
+        self.assertEqual(self.config(tools, "image")["scenes_from"], "")
         for ref in ("web_refs", "missing"):
             self.assert_code("invalid_argument", self.edit, tools, operation(
                 "add_step", step_type="image_gen", step_id="invalid", config={"ref_sources": [ref]},
@@ -64,11 +64,38 @@ class HarnessToolTests(unittest.TestCase):
 
         tools = editor(step("another", "asset_input"))
         self.assert_code("invalid_argument", self.edit, tools, operation(
-            "add_step", step_type="h3_prompt", step_id="h3", config={"extra_ref_sources": ["missing"]},
+            "add_step", step_type="h3_prompt", step_id="h3", config={"workflow": "ref2va", "extra_ref_sources": ["missing"]},
         ))
         self.edit(tools, operation("add_step", step_type="h3_prompt", step_id="h3",
-                                   config={"extra_ref_sources": ["another"]}))
+                                   config={"workflow": "ref2va", "extra_ref_sources": ["another"]}))
         self.assertEqual(self.config(tools, "h3")["extra_ref_sources"], ["another"])
+
+    def test_agent_writes_a_forward_edge_rejects_cycles_and_removes_attached_wires(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            run = runtime.workflows.create_run({"workflow": {"steps": [step("image", "image_gen")]}})
+            tools = EditorTools(runtime, run, run_id=run["id"])
+            report = {"sessions": [{"endpoint": "card", "gpu": "A100"}, {"endpoint": "cpu", "gpu": "CPU"}]}
+            with patch.object(runtime.colab, "status_report", return_value=report):
+                context = tools.call("studio_read_context", {})
+                self.assertEqual(context["held_gpus"], [{"endpoint": "card", "gpu": "A100"}])
+            self.edit(tools, operation("update_step", step_id="image", config={
+                "scenes_from": "plan", "runtime_endpoint": "card", "seed": 12, "negative": "rain",
+                "prompt_template": "{{plan.title}} {{scene.title}}",
+            }), operation("add_step", step_id="plan", step_type="llm_script"))
+            self.assertTrue(tools.call("studio_validate_workflow", {})["valid"])
+            saved = runtime.workflows.update_run_config(run["id"], {
+                "if_revision": editor_revision(run), "workflow": tools.editor["workflow"],
+            })
+            self.assertEqual(saved["workflow"]["steps"][0]["config"]["scenes_from"], "plan")
+            before = copy.deepcopy(tools.editor)
+            self.assert_code("invalid_argument", self.edit, tools, operation(
+                "update_step", step_id="plan", config={"instruction": "{{image.items}}"},
+            ))
+            self.assertEqual(tools.editor, before)
+            self.edit(tools, operation("remove_step", step_id="plan"))
+            config = self.config(tools, "image")
+            self.assertEqual((config["scenes_from"], config["prompt_template"]), ("", " {{scene.title}}"))
+            self.assertTrue(tools.call("studio_validate_workflow", {})["valid"])
 
     def test_video_edges_and_gallery_ids_have_different_types(self):
         tools = editor(step("script", "llm_script"), step("video", "video_gen"),
@@ -77,8 +104,8 @@ class HarnessToolTests(unittest.TestCase):
                                    config={"workflow": "ref2va", "video_from": "cut", "video_task": "continue",
                                            "last_frame_round_id": "005"}))
         self.assertEqual(self.config(tools, "h3")["video_from"], "cut")
-        self.assert_code("invalid_argument", self.edit, tools,
-                         operation("move_step", step_id="cut", after="h3"))
+        self.edit(tools, operation("move_step", step_id="cut", after="h3"))
+        self.assertEqual(self.config(tools, "h3")["video_from"], "cut")
         self.assert_code("invalid_argument", self.edit, tools, operation(
             "update_step", step_id="h3", config={"video_from": "script"},
         ))
@@ -171,7 +198,8 @@ class HarnessToolTests(unittest.TestCase):
         self.assert_code("invalid_argument", self.edit, tools, operation("add_step", step_id="s", step_type="llm_script"))
 
     def test_legacy_bad_reference_can_be_edited_but_not_supplied_again(self):
-        tools = editor(step("image", "image_gen", ref_sources=["missing"]))
+        tools = editor(step("image", "image_gen"))
+        self.config(tools, "image")["ref_sources"] = ["missing"]  # Legacy draft before graph validation.
         self.edit(tools, operation("rename_workflow", name="Retitle"))
         self.assert_code("invalid_argument", self.edit, tools, operation(
             "update_step", step_id="image", config={"ref_sources": ["missing"]},
@@ -270,10 +298,15 @@ class HarnessToolTests(unittest.TestCase):
             definition = {"name": "Cut", "variables": {"tone": "blue"}, "steps": [
                 step("refs", "asset_input", asset_files=["missing.png"]),
                 step("script", "llm_script", instruction="{{vars.palette}}"),
-                step("prompts", "h3_prompt", scenes_from="script", video_from="missing"),
+                step("prompts", "h3_prompt", scenes_from="script", workflow="ref2va"),
                 step("clips", "video_gen", scenes_from="script", prompts_from="prompts", extra_ref_sources=["refs"]),
             ]}
             run = runtime.workflows.create_run({"workflow": definition, "topic": "Moon"})
+            # A historical record with a broken explicit wire can still be opened for repair.
+            with runtime.workflows.shot_run(run["id"], write=True) as stored:
+                stored["workflow"]["steps"][2]["config"]["video_from"] = "missing"
+                runtime.workflows._write_run_locked(stored)
+            run = runtime.workflows.get_run(run["id"])
             tools = EditorTools(runtime, run, run_id=run["id"], selected="script", selected_shot="sh_abcdef123456")
             context = tools.call("studio_read_context", {})
             self.assertEqual((context["workspace"], context["run_id"], context["selected_step"], context["selected_shot"]),

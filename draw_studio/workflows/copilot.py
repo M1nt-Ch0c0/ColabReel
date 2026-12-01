@@ -197,7 +197,6 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
     """Submit a writing request to the selected conversation and keep its answer for the caller."""
     store = runtime.harness_store
     key = conversation.key or store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
-    conversation.key = key
     turn_id = secrets.token_hex(16)
     cancel = threading.Event() if conversation.cancel is None else conversation.cancel
     text = f"{conversation.title}\n\n{user}"
@@ -207,7 +206,17 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         row["proposal_ids"] = [conversation.proposal_id]
     if direct:
         row["direct"] = True
-    runtime.harness_sessions.register_turn(key, turn_id, cancel, row)
+    try:
+        runtime.harness_sessions.register_turn(key, turn_id, cancel, row)
+    except HarnessError as exc:
+        if exc.code != "busy" or not conversation.parallel_step:
+            raise
+        # A native chat accepts one turn at a time. Keep simultaneous node turns in
+        # separate chats under the same run without changing the selected chat.
+        key = store.create_session(scope=conversation.scope, workspace=conversation.workspace,
+                                   run_id=conversation.run_id, title=conversation.title, activate=False)["key"]
+        runtime.harness_sessions.register_turn(key, turn_id, cancel, row)
+    conversation.key = key
     try:
         rows = recent_exchanges(runtime.root, key)
         prior = _history(rows)

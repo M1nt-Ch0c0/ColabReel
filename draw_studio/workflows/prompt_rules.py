@@ -22,6 +22,7 @@ class PromptConversation:
     cancel: Event | None = None
     key: str | None = None
     proposal_id: str | None = None
+    parallel_step: bool = False
 
     @classmethod
     def composer(cls, mode: str, scope: str | None = None):

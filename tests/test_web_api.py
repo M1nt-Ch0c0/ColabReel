@@ -1489,7 +1489,8 @@ class WebTests(unittest.TestCase):
             r = self.req("POST", "/api/workflows/runs", expected=201, json={"topic": "mountains", "workflow": {
                 "name": "模型审核", "steps": [
                     {"id": "script", "type": "llm_script", "pause_after": True, "config": {"output_format": "text"}},
-                    {"id": "refs", "type": "web_asset_fetch", "config": {"url": "https://images.example/gallery", "max_images": 1}},
+                    {"id": "refs", "type": "web_asset_fetch", "config": {"url": "https://images.example/gallery", "max_images": 1,
+                     "instruction": "{{script.text}}"}},
                     {"id": "prompt", "type": "h3_prompt", "config": {"workflow": "ref2va", "extra_ref_sources": ["refs"]}},
                 ]}}).json()["run"]
             path = "/api/workflows/runs/"+r["id"]
@@ -1598,7 +1599,8 @@ class WebTests(unittest.TestCase):
     def test_running_summary_and_multiple_paused_runs(self):
         engine = self.s.workflows
         body = {"workflow": {"name": "审核", "steps": [
-            {"id": "one", "type": "asset_input", "pause_after": True}, {"id": "two", "type": "asset_input"}]}}
+            {"id": "one", "type": "asset_input", "pause_after": True},
+            {"id": "two", "type": "llm_script", "config": {"instruction": "{{one.count}}"}}]}}
         def wait_paused(rid):
             thread = engine._active_thread
             if thread:
@@ -1649,7 +1651,8 @@ class WebTests(unittest.TestCase):
 
     def test_draft_upload_thumbnail_pause_resume(self):
         create = {"request_id": "b"*32, "workflow": {"name": "审核素材", "steps": [
-            {"id": "first", "type": "asset_input", "pause_after": True}, {"id": "second", "type": "asset_input"}]}}
+            {"id": "first", "type": "asset_input", "pause_after": True},
+            {"id": "second", "type": "llm_script", "config": {"instruction": "{{first.count}}", "output_format": "text"}}]}}
         run = self.req("POST", "/api/workflows/runs", json=create, expected=201).json()["run"]
         rid = run["id"]
         self.assertEqual(self.req("POST", "/api/workflows/runs", json=create, expected=201).json()["run"]["id"], rid)
@@ -1693,8 +1696,9 @@ class WebTests(unittest.TestCase):
         recovered = WorkflowEngine(self.root, self.s.studio, self.s.store, self.s.log)
         self.assertEqual(recovered.active_summary(), summary)
         self.req("POST", base+"/start", json={"draft_only": True}, expected=409)
-        self.req("POST", base+"/resume", json={}, expected=202)
-        wait("done")
+        with patch.object(self.s.studio, "call_llm", return_value=("OK", "test")):
+            self.req("POST", base+"/resume", json={}, expected=202)
+            wait("done")
         self.assertIsNone(self.req("GET", "/api/status").json()["workflow_active"])
         self.req("DELETE", url)
         self.req("GET", url+"?thumb=1", expected=404)
