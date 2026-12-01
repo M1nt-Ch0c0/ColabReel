@@ -253,10 +253,10 @@ VIDEO_WORKFLOWS = [
     {"id": "ref2va", "label": "图片 / 视频参考", "needs": ["image_or_video"]},
 ]
 VIDEO_OFFLOAD_MODES = [
-    {"id": "auto", "label": "自动", "hint": "按素材、内存与预计耗时选择"},
-    {"id": "component", "label": "组件级", "hint": "每个阶段载入整个组件"},
-    {"id": "group", "label": "逐层", "hint": "按组从主内存或磁盘载入"},
-    {"id": "none", "label": "关闭", "hint": "全常驻显存"},
+    {"id": "auto", "label": "自动", "hint": "按任务规划卸载"},
+    {"id": "component", "label": "组件级", "hint": "每次载入一个完整组件"},
+    {"id": "group", "label": "逐层", "hint": "从主存或磁盘分组载入模型层"},
+    {"id": "none", "label": "关闭", "hint": "模型权重常驻显存"},
 ]
 
 

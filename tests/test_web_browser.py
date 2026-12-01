@@ -696,7 +696,7 @@ class BrowserTest(unittest.TestCase):
                     {"id": "gate", "type": "asset_input", "pause_after": True},
                     {"id": "image", "name": "测试生图", "type": "image_gen"},
                     {"id": "video", "name": "测试视频", "type": "video_gen"},
-                    {"id": "next", "name": "后续镜头", "type": "video_gen"},
+                    {"id": "next", "name": "后续镜头", "type": "video_gen", "config": {"offload_mode": "component"}},
                     {"id": "join", "name": "测试拼接", "type": "video_stitch"},
                 ]})
                 driver.get(url + "/healthz")
@@ -748,6 +748,9 @@ class BrowserTest(unittest.TestCase):
                 toggle(clip, "每轮使用全部代理").click()
                 toggle(clip, "自动显存卸载").click()
                 follow = open_step("后续镜头")
+                offload = Select(follow.find_element(By.CSS_SELECTOR, ".offload-field select"))
+                self.assertEqual(offload.first_selected_option.get_property("value"), "component")
+                offload.select_by_value("none")
                 dropdown(follow, "视频模式").select_by_value("ref2va")
                 dropdown(follow, "上游参考视频").select_by_value("video")
                 dropdown(follow, "参考视频用途").select_by_value("continue")
@@ -776,6 +779,8 @@ class BrowserTest(unittest.TestCase):
                 self.assertEqual(configs["video"]["h3_precision"], "int8_encoder")
                 self.assertEqual((configs["video"]["video_round_id"], configs["video"]["video_task"]), (source, "motion"))
                 self.assertEqual((configs["next"]["video_from"], configs["next"]["video_task"]), ("video", "continue"))
+                self.assertEqual(configs["next"]["offload_mode"], "none")
+                self.assertIs(configs["next"]["auto_offload"], False)
                 self.assertEqual(configs["join"]["transition"], "cut")
                 self.assertEqual(configs["join"]["clip_round_ids"], ["001", "002", "003", "004"])
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-head .tag"), "待审核"))
@@ -854,9 +859,11 @@ class BrowserTest(unittest.TestCase):
                 button("续拍下一段").click()
                 quality = Select(driver.find_element(By.XPATH, "//aside//select[option[@value='int8_encoder']]"))
                 quality.select_by_value("int8_encoder")
+                Select(driver.find_element(By.CSS_SELECTOR, ".composer .offload-field select")).select_by_value("group")
                 continuation = submit(2)
                 self.assertEqual(continuation["video_reference_id"], edit["video_reference_id"])
                 self.assertEqual((continuation["video_task"], continuation["h3_precision"]), ("continue", "int8_encoder"))
+                self.assertEqual(continuation["offload_mode"], "group")
                 button("白模 + 人设").click()
                 button("从作品库选人设图").click()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.trash-tile[title="角色正面"]'))).click()

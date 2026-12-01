@@ -232,10 +232,10 @@ function config(): Config {
     version: '4.0-mock', gpus: GPUS, image_models: MODELS, recent_models: S.recentModels,
     video_workflows: VIDEO_WF,
     video_offload_modes: [
-      { id: 'auto', label: '自动', hint: '按显存自动选择组件级或逐层卸载' },
-      { id: 'component', label: '组件级', hint: '适合 H100 / G4' },
-      { id: 'group', label: '逐层', hint: '无损 BF16，适配 A100 / L4' },
-      { id: 'none', label: '关闭', hint: '全常驻显存' },
+      { id: 'auto', label: '自动', hint: '按任务规划卸载' },
+      { id: 'component', label: '组件级', hint: '每次载入一个完整组件' },
+      { id: 'group', label: '逐层', hint: '从主存或磁盘分组载入模型层' },
+      { id: 'none', label: '关闭', hint: '模型权重常驻显存' },
     ],
     comfy: {
       templates: [

@@ -9,6 +9,7 @@ import { ago, cx, requestId as newRequestId, rid } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Toggle, useConfirm } from '../../ui/Overlay'
 import { NamePrompt } from '../../ui/NamePrompt'
+import { VideoOffloadField } from '../../ui/VideoOffloadField'
 import { expand, instant } from '../../ui/motion'
 import { AGENT_COPY as C, errorCopy, PROPOSAL_FIELD_LABELS, STEP_OUTPUT_COPY } from './agentCopy'
 import { WorkflowProposal } from './ProposalCard'
@@ -717,7 +718,8 @@ function StepConfig({ run, steps, step, idx, disabled, onChange, local, onAct }:
       <select value={String(v || 'bf16')} disabled={disabled} onChange={e => onChange({ ...step, config: { ...step.config, h3_precision: e.target.value } })}>
         {h3PrecisionOptions.map(([id, name]) => <option value={id} key={id}>{name}</option>)}
       </select></label>
-    if (k === 'offload_mode') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => onChange({ ...step, config: { ...step.config, offload_mode: e.target.value, auto_offload: e.target.value !== 'none' } })}>{cfg?.video_offload_modes.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}</select></label>
+    if (k === 'offload_mode') return <VideoOffloadField key={k} value={String(v)} disabled={disabled}
+      onChange={mode => onChange({ ...step, config: { ...step.config, offload_mode: mode, auto_offload: mode !== 'none' } })} />
     if (k === 'output_format') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="storyboard">结构化分镜</option><option value="text">纯文本</option></select></label>
     if (k === 'transition') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="fade">淡入淡出</option><option value="cut">硬切</option></select></label>
     if (k === 'role') return <label className="field" key={k}><span className="fl">{label}</span><select value={String(v)} disabled={disabled} onChange={e => set(k, e.target.value)}><option value="character">角色人设</option><option value="style">风格参考</option><option value="scene">场景参考</option></select></label>

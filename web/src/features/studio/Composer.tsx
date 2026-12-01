@@ -8,6 +8,7 @@ import { cx, mp, parseHfLink, ratio, rid } from '../../lib/util'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { NamePrompt } from '../../ui/NamePrompt'
+import { VideoOffloadField } from '../../ui/VideoOffloadField'
 import type { Draft } from '../../store/store'
 import { WorkflowAgent } from '../workflow/WorkflowAgent'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
@@ -197,13 +198,7 @@ export function Composer() {
               <button className="iconbtn" title="恢复为随机" onClick={() => patch({ seed: '-1' })}><RefreshCw size={15} /></button>
             </div>
           </Field>
-          {video && (
-            <Field label="显存卸载" hint="自动按输入和可用内存规划">
-              <select value={draft.offload} onChange={e => patch({ offload: e.target.value as Draft['offload'] })}>
-                {(cfg?.video_offload_modes || []).map(o => <option key={o.id} value={o.id}>{o.label} · {o.hint}</option>)}
-              </select>
-            </Field>
-          )}
+          {video && <VideoOffloadField value={draft.offload} onChange={offload => patch({ offload })} />}
           {video && (
             <Field label="权重精度" hint="INT8 可减少权重占用，画面和动作可能变化">
               <select value={draft.precision || 'bf16'} onChange={e => patch({ precision: e.target.value as Draft['precision'] })}>

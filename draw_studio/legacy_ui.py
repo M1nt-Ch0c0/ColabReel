@@ -251,6 +251,10 @@ details.block>summary .chev{margin-left:6px;transition:transform .2s;color:var(-
 details.block[open]>summary .chev{transform:rotate(90deg)}
 
 label.f{display:block;color:var(--muted);font-size:12px;margin:10px 0 5px;font-weight:500}
+.offload-field{display:grid;gap:7px;padding:10px;border:1px solid var(--line2);border-radius:10px;background:var(--card)}
+.offload-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted)}
+.offload-heading strong{font-size:14px;color:var(--text);margin-right:4px}
+.offload-field .help{margin:0;color:var(--muted)}
 label.f:first-child{margin-top:0}
 .row{display:flex;gap:8px;align-items:center;min-width:0}
 .row.wrap{flex-wrap:wrap}
@@ -763,15 +767,7 @@ _BODY = r"""
           <button class="iconbtn" id="seedRand" title="随机固定种子"><i data-i="dice"></i></button>
           <button class="iconbtn" id="seedAuto" title="重置为 -1 随机"><i data-i="reuse"></i></button>
         </div>
-        <div id="offloadWrap" class="hide" style="margin-top:8px">
-          <label class="f" style="margin-top:0">显存卸载 <span class="tip-q" title="自动：80G/96G 走组件级，40G/24G 自动切逐层 Group Offload">?</span></label>
-          <select id="offloadMode" data-p>
-            <option value="auto">自动</option>
-            <option value="component">组件级 · H100 / G4</option>
-            <option value="group">逐层 · A100 / L4 无损 BF16</option>
-            <option value="none">关闭</option>
-          </select>
-        </div>
+        <div id="offloadWrap" class="hide" style="margin-top:8px"></div>
       </section>
 
       <details class="block" id="loraBlock">
@@ -1184,8 +1180,23 @@ function applyStudioPreset(pid){
 }
 
 /* ── option rendering ── */
+function videoOffloadField(id, attrs, selected = 'auto'){
+  const options = S.cfg.video_offload_modes.map(o =>
+    `<option value="${esc(o.id)}" ${selected===o.id?'selected':''}>${esc(o.label)} · ${esc(o.hint)}</option>`
+  ).join('');
+  return `<div class="offload-field">
+    <div class="offload-heading">
+      <label for="${id}"><strong>Auto Offload V2</strong> 显存卸载引擎</label>
+      <a href="https://colabreel-architecture-atlas.xyjjm1ntch0c0.chatgpt.site/#/p/gen-h3-v2" target="_blank" rel="noopener noreferrer">算法图解 <span aria-hidden="true">↗</span></a>
+    </div>
+    <p class="help" id="${id}-help">自动模式会结合素材、帧数和可用内存，比较不同方案的预计用时，决定每个阶段把哪些权重留在显存。</p>
+    <select id="${id}" aria-describedby="${id}-help" ${attrs}>${options}</select>
+  </div>`;
+}
+
 function renderStaticOptions(){
   const c = S.cfg;
+  $('#offloadWrap').innerHTML = videoOffloadField('offloadMode', 'data-p');
   $('#ver').textContent = 'v' + c.version;
   S.recentModels = Array.isArray(c.recent_models) ? c.recent_models.slice() : [];
   const cc = c.comfy || {};
@@ -2710,13 +2721,8 @@ function renderStepConfigHTML(step, idx, steps, run){
         <div><label class="f" style="margin-top:0">帧数 / 步数</label><div class="row"><input type="number" min="120" max="${S.cfg?.limits?.frames_max || 345}" data-wfc="${sid}:num_frames:int" value="${cfg.num_frames ?? 124}" ${dis}><input type="number" min="2" max="60" data-wfc="${sid}:steps:int" value="${cfg.steps ?? 30}" ${dis}></div></div>
         <div><label class="f" style="margin-top:0">首选 GPU</label><select data-wfc="${sid}:gpu" ${dis}>${(S.cfg.gpus||[]).map(g=>`<option value="${g.id}" ${(cfg.gpu||'H100')===g.id?'selected':''}>${esc(g.label || g.id)}</option>`).join('')}</select></div>
       </div>
-      ${videoInputs()}<div style="margin-top:6px"><label class="f" style="margin-top:0">显存卸载</label>
-        <select data-wfc="${sid}:offload_mode" ${dis}>
-          <option value="auto" ${(cfg.offload_mode||'auto')==='auto'?'selected':''}>自动</option>
-          <option value="component" ${cfg.offload_mode==='component'?'selected':''}>组件级 · H100 / G4</option>
-          <option value="group" ${cfg.offload_mode==='group'?'selected':''}>逐层 · A100 / L4 无损 BF16</option>
-          <option value="none" ${cfg.offload_mode==='none'?'selected':''}>关闭</option>
-        </select>
+      ${videoInputs()}<div style="margin-top:6px">
+        ${videoOffloadField('wf-offload-'+sid, `data-wfc="${sid}:offload_mode" ${dis}`, cfg.offload_mode || 'auto')}
       </div>`;
   }
   if (step.type === 'video_stitch'){
