@@ -1,0 +1,505 @@
+{
+  "mmgp_initial_failure": {
+    "trial": "F05",
+    "stage": "checking the entire offline repository before inference",
+    "child_elapsed_s": 3.365,
+    "unrelated_missing_files": 227,
+    "inference_started": false
+  },
+  "mmgp": {
+    "trial": "R057",
+    "child_model_execution": {
+      "stock_invoke_to_export_s": 40.558,
+      "stages": {
+        "encoder": {
+          "count": 1,
+          "cuda_ms": [
+            7552.45361328125
+          ],
+          "host_s": [
+            7.434309314001439
+          ]
+        },
+        "denoiser": {
+          "count": 1,
+          "cuda_ms": [
+            8679.4970703125
+          ],
+          "host_s": [
+            7.351923993999662
+          ]
+        }
+      },
+      "host_rss_peak_gib": 145.73801040649414,
+      "minimum_available_gib": 159.90732955932617,
+      "sample_period_s": 1.0
+    },
+    "offline_snapshot_checked_by_s": 105.517,
+    "placement": {
+      "budgets_mib": {
+        "text_encoder": 32768,
+        "transformer_ref": 49152,
+        "vae": 0,
+        "audio_vae": 0
+      },
+      "auto_preload_active": true,
+      "dtype_signature_matched": true,
+      "pin_fraction": 0.1,
+      "prefetch": 1
+    }
+  },
+  "R062": {
+    "candidate_selection": [
+      {
+        "automatic": "bf16/cpu/cpu/0/0",
+        "automatic_predicted_s": 535.5173309798987,
+        "controlled": "bf16/full/partial/32/0",
+        "controlled_predicted_s": 535.9534414312129,
+        "same_real_budget": true,
+        "exact_match": true
+      },
+      {
+        "automatic": "bf16/cpu/cpu/0/0",
+        "automatic_predicted_s": 535.4910005077024,
+        "controlled": "bf16/full/partial/32/0",
+        "controlled_predicted_s": 535.92711096351,
+        "same_real_budget": true,
+        "exact_match": true
+      }
+    ]
+  },
+  "R063": {
+    "candidate_selection": [
+      {
+        "automatic": "bf16/cpu/cpu/0/0",
+        "automatic_predicted_s": 94.57128676923081,
+        "controlled": "bf16/disk/full/50/0",
+        "controlled_predicted_s": 176.22430504359832,
+        "same_real_budget": true,
+        "exact_match": true
+      }
+    ],
+    "storage": {
+      "role": "actual H3 dedicated offload spool, stat only",
+      "sample_interval_seconds": 2,
+      "volume_free_before": 108087078912,
+      "volume_free_sampled_min": 108086624256,
+      "spool_peak_allocated_bytes": 0,
+      "spool_peak_logical_bytes": 0,
+      "spool_peak_regular_files": 0,
+      "spool_peak_hardlinked_allocated_bytes": 0,
+      "spool_peak_symlinks": 0,
+      "sample_count": 22,
+      "owned_spool_count": 1,
+      "process_io_delta_bytes": {
+        "rchar": 30494818,
+        "wchar": 873987,
+        "read_bytes": 208896,
+        "write_bytes": 921600
+      },
+      "worker_removed_its_spools": true,
+      "scope_wall_seconds": 32.65,
+      "dedicated_spools_removed": true,
+      "volume_free_after_cleanup": 108090830848
+    }
+  },
+  "diffsynth_trial": "R064",
+  "diffsynth_checkpoint_staging": {
+    "inventory": {
+      "required_gib": 134.13641116395593,
+      "reused_gib": 62.14381309598684,
+      "missing_gib": 71.99259806796908,
+      "largest_missing_gib": 9.700235277414322,
+      "missing_files": 15,
+      "missing_by_component": {
+        "text_encoder": 0.0,
+        "dit": 61.728512808680534,
+        "video_vae": 9.700235277414322,
+        "audio_vae": 0.5638499818742275,
+        "processor": 0.0
+      }
+    },
+    "staging_wall_s": 890.402,
+    "temporary_weights_removed": true,
+    "volume_free_bytes_before_and_after_removal": [
+      30760398848,
+      108062257152
+    ],
+    "after_load_reserved_peak_gib": 82.3828125,
+    "official_vram_headroom_gib": 5,
+    "tiling_size_px": 256,
+    "tiling_overlap_px": 64,
+    "external_by_phase": {
+      "probe": {
+        "count": 0
+      },
+      "inventory": {
+        "count": 4,
+        "gpu_used_max_gib": 1.077,
+        "host_used_max_gib": 5.514,
+        "host_free_min_gib": 171.371,
+        "gpu_util_range": [
+          0.0,
+          0.0
+        ]
+      },
+      "stage": {
+        "count": 86,
+        "gpu_used_max_gib": 1.077,
+        "host_used_max_gib": 5.745,
+        "host_free_min_gib": 171.139,
+        "gpu_util_range": [
+          0.0,
+          0.0
+        ]
+      },
+      "run": {
+        "count": 174,
+        "gpu_used_max_gib": 84.111,
+        "host_used_max_gib": 123.604,
+        "host_free_min_gib": 53.281,
+        "gpu_util_range": [
+          0.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "counterfactual": {
+    "no_history": {
+      "admitted": "bf16/cpu/cpu/0/0",
+      "selected": "bf16/cpu/cpu/0/0",
+      "predicted_s": 244.27980188680348,
+      "costs": {
+        "load": 59.17792736180127,
+        "encode": 88.65232720772157,
+        "first_denoise": 90.282880650614,
+        "remaining_denoise": 0.0,
+        "output": 6.166666666666667
+      }
+    },
+    "recorded_history": {
+      "admitted": "bf16/cpu/full/50/0",
+      "selected": "bf16/cpu/full/50/0",
+      "predicted_s": 137.11031000000023,
+      "costs": {
+        "load": 4.65,
+        "encode": 26.234,
+        "first_denoise": 86.35635,
+        "remaining_denoise": 0.0,
+        "output": 19.86996000000022
+      }
+    }
+  },
+  "checkpoint_storage": {
+    "hf_revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+    "scope": "published header key/dtype/shape records, no weight payload",
+    "files": 28,
+    "header_bytes": 206880,
+    "dtypes": {
+      "BF16": 1684,
+      "F32": 12
+    },
+    "gib": {
+      "bf16": {
+        "text_encoder": 48.8771114051342,
+        "denoiser": 61.72846078872681,
+        "block": 1.2024712562561035
+      },
+      "int8_encoder": {
+        "text_encoder": 25.731550186872482,
+        "denoiser": 61.72846078872681,
+        "block": 1.2024712562561035
+      },
+      "int8_denoiser": {
+        "text_encoder": 48.8771114051342,
+        "denoiser": 43.79547357559204,
+        "block": 0.8438115119934082
+      },
+      "int8_both": {
+        "text_encoder": 25.731550186872482,
+        "denoiser": 43.79547357559204,
+        "block": 0.8438115119934082
+      }
+    }
+  },
+  "portable_int8_matrices": {
+    "trimmed_conditioner": {
+      "layers": 51,
+      "bf16_bytes": 52481399408,
+      "quantized_linear_matrices_per_layer": [
+        {
+          "relative_key": "mlp.down_proj.weight",
+          "shape": [
+            5120,
+            25600
+          ],
+          "bf16_bytes": 262144000,
+          "int8_plus_fp32_channel_scale_bytes": 131092480
+        },
+        {
+          "relative_key": "mlp.gate_proj.weight",
+          "shape": [
+            25600,
+            5120
+          ],
+          "bf16_bytes": 262144000,
+          "int8_plus_fp32_channel_scale_bytes": 131174400
+        },
+        {
+          "relative_key": "mlp.up_proj.weight",
+          "shape": [
+            25600,
+            5120
+          ],
+          "bf16_bytes": 262144000,
+          "int8_plus_fp32_channel_scale_bytes": 131174400
+        },
+        {
+          "relative_key": "self_attn.k_proj.weight",
+          "shape": [
+            1024,
+            5120
+          ],
+          "bf16_bytes": 10485760,
+          "int8_plus_fp32_channel_scale_bytes": 5246976
+        },
+        {
+          "relative_key": "self_attn.o_proj.weight",
+          "shape": [
+            5120,
+            8192
+          ],
+          "bf16_bytes": 83886080,
+          "int8_plus_fp32_channel_scale_bytes": 41963520
+        },
+        {
+          "relative_key": "self_attn.q_proj.weight",
+          "shape": [
+            8192,
+            5120
+          ],
+          "bf16_bytes": 83886080,
+          "int8_plus_fp32_channel_scale_bytes": 41975808
+        },
+        {
+          "relative_key": "self_attn.v_proj.weight",
+          "shape": [
+            1024,
+            5120
+          ],
+          "bf16_bytes": 10485760,
+          "int8_plus_fp32_channel_scale_bytes": 5246976
+        }
+      ],
+      "byte_saving_per_layer": 487301120,
+      "expected_int8_weight_store_bytes": 27629042288,
+      "expected_int8_gib": 25.73155079782009,
+      "estimated_fraction_retained": 0.5264539932178022
+    },
+    "denoiser_ref": {
+      "layers": 50,
+      "bf16_bytes": 66280430080,
+      "quantized_linear_matrices_per_layer": [
+        {
+          "relative_key": "attn.to_k.weight",
+          "shape": [
+            7168,
+            5376
+          ],
+          "bf16_bytes": 77070336,
+          "int8_plus_fp32_channel_scale_bytes": 38563840
+        },
+        {
+          "relative_key": "attn.to_out.0.weight",
+          "shape": [
+            5376,
+            7168
+          ],
+          "bf16_bytes": 77070336,
+          "int8_plus_fp32_channel_scale_bytes": 38556672
+        },
+        {
+          "relative_key": "attn.to_q.weight",
+          "shape": [
+            7168,
+            5376
+          ],
+          "bf16_bytes": 77070336,
+          "int8_plus_fp32_channel_scale_bytes": 38563840
+        },
+        {
+          "relative_key": "attn.to_v.weight",
+          "shape": [
+            7168,
+            5376
+          ],
+          "bf16_bytes": 77070336,
+          "int8_plus_fp32_channel_scale_bytes": 38563840
+        },
+        {
+          "relative_key": "ff.net.0.proj.weight",
+          "shape": [
+            28672,
+            5376
+          ],
+          "bf16_bytes": 308281344,
+          "int8_plus_fp32_channel_scale_bytes": 154255360
+        },
+        {
+          "relative_key": "ff.net.2.weight",
+          "shape": [
+            5376,
+            14336
+          ],
+          "bf16_bytes": 154140672,
+          "int8_plus_fp32_channel_scale_bytes": 77091840
+        }
+      ],
+      "byte_saving_per_layer": 385107968,
+      "expected_int8_weight_store_bytes": 47025031680,
+      "expected_int8_gib": 43.79547357559204,
+      "estimated_fraction_retained": 0.7094859164800398
+    }
+  },
+  "protocol": {
+    "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition (Colab G4)",
+    "hf_revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+    "diffusers_revision": "08d5de30ed6ccde08f27ef2884e9c4c971cc3bbb",
+    "ref2va_four_images": {
+      "ordered_reference_wh": [
+        [
+          2048,
+          1152
+        ],
+        [
+          2176,
+          1024
+        ],
+        [
+          1344,
+          768
+        ],
+        [
+          1344,
+          768
+        ]
+      ],
+      "two_same_size_replacements": true,
+      "output_whf": [
+        1280,
+        768,
+        124
+      ],
+      "geometry_unit": "width,height,frames",
+      "fps": 24,
+      "audio_rate_hz": 32000,
+      "audio_channels": 2,
+      "loras": []
+    },
+    "mmgp_revision": "4f8d5edd93eca2d4f0474d9c21fa913c8ced3fa4",
+    "diffsynth_revision": "f1a21def4c78aebe8c83b8872f424d7eff029412",
+    "diffsynth_full_control": {
+      "requested_intervals": 29,
+      "effective_cfg_scale": 1,
+      "video_shift": 12,
+      "audio_shift": 3,
+      "reference_short_edge": 2048,
+      "original_diffusers_request_cfg": 3,
+      "native_noise": "separate seeded CPU BF16 draws",
+      "diffusers_noise": "sequential CUDA FP32 draws",
+      "scope": "same task specification across engines; output trajectories may differ"
+    }
+  },
+  "diffsynth": {
+    "scope": "same four-image end-to-end task on two engines; initial RNG, VAE numerics and exporter can differ",
+    "status": "successful_same_task_not_identical_noise",
+    "verified_geometry": {
+      "width": 1280,
+      "height": 768,
+      "effective_frames": 124,
+      "fps": 24
+    },
+    "nfe": 29,
+    "max_sigma_abs_difference": {
+      "scheduler": 4.645080986520611e-10,
+      "audio_scheduler": 4.5581050045484517e-10
+    },
+    "native_rng": "ColabReel stock CUDA generator; continuous FP32 draws",
+    "diffsynth_observed_noise": [
+      {
+        "shape": [
+          1,
+          24,
+          37,
+          48,
+          80
+        ],
+        "dtype": "torch.bfloat16",
+        "device": "cpu"
+      },
+      {
+        "shape": [
+          2,
+          32,
+          207
+        ],
+        "dtype": "torch.bfloat16",
+        "device": "cpu"
+      }
+    ],
+    "requested_cfg": 3.0,
+    "diffsynth_cfg": 1.0,
+    "timing_boundaries": "DiffSynth child load/generation/export excludes immutable checkpoint staging; its first Studio job also includes acquiring missing native weights. OS and framework caches are not matched.",
+    "measurements": {
+      "load_s": 240.488,
+      "generation_s": 1518.5046847699996,
+      "export_s": 0.905111506996036,
+      "worker_load_generate_export_s": 1760.0635369640004,
+      "steps_ms": [
+        53874.898,
+        50215.258,
+        50295.289,
+        50257.555,
+        50241.352,
+        50241.016,
+        50307.047,
+        50295.824,
+        50277.738,
+        50247.145,
+        50350.883,
+        50324.004,
+        50260.129,
+        50242.496,
+        50310.672,
+        50292.508,
+        50297.164,
+        50245.945,
+        50272.133,
+        50377.273,
+        50259.641,
+        50250.383,
+        50212.852,
+        50313.148,
+        50332.066,
+        50257.363,
+        50246.02,
+        50303.621,
+        50300.223
+      ],
+      "first_forward_cuda_s": 53.874898,
+      "later_forward_median_cuda_s": 50.2749355,
+      "cpu_rss_sampled_gib": 119.21540069580078,
+      "post_load_allocator_peak_gib": 76.30876541137695,
+      "vram_management_active": true,
+      "gallery_wall_s": 2798.6,
+      "bridge_s": 2765.916,
+      "research_phase_wall_s": {
+        "probe": 4.676,
+        "inventory": 33.384,
+        "stage": 890.402,
+        "run": 1835.68
+      }
+    }
+  }
+}

@@ -73,6 +73,7 @@ Colab GPU 的可用性、配额和费用由你的账号和套餐决定，不保�
 
 ## 文档与贡献
 
+- [H3 内存与耗时规划](docs/h3-memory-planner.md) · [G4 实验报告](docs/h3-v2-validation.md) · [复验方法](benchmarks/h3/README.md)
 - [创作指南](docs/guide.md)：改图、视频参考、续拍与工作流。
 - [部署与运维](docs/deployment.md)：本机运行、环境变量、可选 Docker 配置与自动发布。
 - [贡献指南](CONTRIBUTING.md) · [后端设计](docs/backend-redesign.md) · [HTTP API](docs/API.md)

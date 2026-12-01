@@ -285,6 +285,8 @@ export interface components {
             num_frames?: number | null;
             /** Offload Mode */
             offload_mode?: ("auto" | "component" | "group" | "none") | null;
+            /** H3 Precision */
+            h3_precision?: ("bf16" | "int8_encoder" | "int8_denoiser" | "int8_both" | "auto_int8") | null;
             /** Width */
             width?: number | null;
             /** Height */

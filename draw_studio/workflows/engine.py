@@ -1389,6 +1389,7 @@ class WorkflowEngine:
                 "seed": cfg.get("seed", -1),
                 "auto_offload": cfg.get("auto_offload", True),
                 "offload_mode": cfg.get("offload_mode"),
+                "h3_precision": cfg.get("h3_precision", "bf16"),
                 "gpu": cfg.get("gpu") or "H100",
                 "gpu_pool": cfg.get("gpu_pool") or [cfg.get("gpu") or "H100"],
                 "poll_rounds": cfg.get("poll_rounds") or 2,

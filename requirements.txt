@@ -1,5 +1,6 @@
 google-colab-cli>=0.8.0
 PySocks>=1.7.1
+filelock>=3.13,<5
 Pillow>=10.0.0
 fastapi~=0.165.0
 pydantic~=2.14.4

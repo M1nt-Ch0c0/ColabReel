@@ -1154,6 +1154,18 @@ class ColabBackend:
             clean = strip_ansi(raw_line).strip()
             if not clean:
                 return
+            if clean.startswith("H3METRIC ") and len(clean) <= 32768:
+                try:
+                    event = json.loads(clean[9:])
+                    if (event.get("v") == 2 and isinstance(event.get("seq"), int)
+                            and isinstance(event.get("attempt"), str) and isinstance(event.get("event"), str)):
+                        if progress_cb:
+                            progress_cb({"h3_event": event})
+                        if event["event"] in ("plan", "oom", "finish"):
+                            self.log(f"H3 {event['event']} · {event.get('signature') or event.get('status') or event.get('stage')}")
+                        return
+                except (ValueError, TypeError, AttributeError):
+                    pass
             if "hf_" in clean.lower() and "token" in clean.lower():
                 return
             info = parse_tqdm_line(clean)

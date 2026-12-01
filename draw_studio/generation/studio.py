@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
+from ..colab.h3_telemetry import append_event, calibration, stage_role, summarize
 from ..errors import StateConflict
 from ..gallery import Store
 from ..llm import Providers, chat
@@ -36,7 +37,7 @@ from .catalog import (
 )
 from .parameters import (
     REPO_RE, as_float, as_int, clamp, comfy_template_by_id, expand_prompt_wildcards, normalize_comfy_config,
-    normalize_idle_minutes, normalize_loras, normalize_video_offload_mode, snap_size, validate_image_model,
+    normalize_h3_precision, normalize_idle_minutes, normalize_loras, normalize_video_offload_mode, snap_size, validate_image_model,
 )
 from .video_reference import VIDEO_TASKS, probe_reference_video, reference_prompt
 from .masked_edit import MaskedEdit, source_image
@@ -299,6 +300,7 @@ class Studio:
             entry["num_frames"] = int(clamp(frames, LIMITS["frames_min"], LIMITS["frames_max"]))
             om = normalize_video_offload_mode(body.get("offload_mode"), body.get("auto_offload", True))
             entry["offload_mode"] = om
+            entry["h3_precision"] = normalize_h3_precision(body.get("h3_precision"))
             entry["auto_offload"] = om != "none"
         else:
             engine = "comfyui" if str(body.get("engine") or "").strip().lower() == "comfyui" else "diffusers"
@@ -499,6 +501,12 @@ class Studio:
                 prev_cur["finished_at"] = int(time.time())
                 prev_cur["progress"] = None
                 payload = prev_cur["payload"]
+                if payload.get("mode") == "video":
+                    attempts = self.memory_attempts(str(prev_cur["id"])) or []
+                    if attempts and attempts[-1]["status"] == "running":
+                        self._record_memory(prev_cur, dict(v=2, attempt=attempts[-1]["attempt"], seq=-1,
+                                                           event="host_terminal", status="interrupted",
+                                                           kernel_restart=None))
                 prev_cur["retryable"] = (not payload.get("workflow_run_id") and not payload.get("operation_id")
                                          and (not payload.get("chain") or payload.get("chain_resolved", False)))
                 self._remember_job(prev_cur)
@@ -1266,7 +1274,30 @@ class Studio:
         return minutes
 
     def _worker_rev(self) -> str:
-        return hashlib.sha256(self.worker_path.read_bytes()).hexdigest()[:12]
+        digest = hashlib.sha256()
+        for path in (self.worker_path, *self._h3_modules()):
+            digest.update(path.read_bytes())
+        return digest.hexdigest()[:12]
+
+    def memory_attempts(self, job_id):
+        if not re.fullmatch(r"j[0-9]+", job_id):
+            return None
+        path = self.root / "out" / "telemetry" / "h3" / (job_id + ".jsonl")
+        return summarize(path) if path.is_file() else None
+
+    def _record_memory(self, job, event):
+        if not re.fullmatch(r"j[0-9]+", str(job["id"])):
+            return
+        try:
+            append_event(self.root / "out" / "telemetry" / "h3" / (job["id"] + ".jsonl"), event)
+        except Exception as exc:
+            if not job.get("h3_recording_error"):
+                job["h3_recording_error"] = type(exc).__name__
+                self.log(f"H3 遥测写入失败（{type(exc).__name__}），继续生成")
+
+    def _h3_modules(self):
+        return [self.worker_path.with_name(name + ".py") for name in
+                ("memory_planner", "h3_telemetry", "h3_execution", "h3_runner")]
 
     @staticmethod
     def _job_public(job: dict | None) -> dict | None:
@@ -1835,8 +1866,19 @@ class Studio:
             self._stage(job, "uploading")
             self.log("上传远端执行脚本与任务配置到 Colab…")
             self.colab.upload_file(session, self.worker_path, "content/colab_worker.py")
+            if p["mode"] == "video":
+                for module_path in self._h3_modules():
+                    self.colab.upload_file(session, module_path, "content/" + module_path.name)
 
             remote = dict(p)
+            if p["mode"] == "video":
+                try:
+                    remote["_h3_history"] = calibration(self.root / "out" / "telemetry" / "h3")
+                except (OSError, ValueError, TypeError, KeyError):
+                    remote["_h3_history"] = []
+                version = os.environ.get("COLABREEL_H3_PLANNER", "v2")
+                if p.get("h3_precision", "bf16") == "bf16" and version in ("v1", "shadow"):
+                    remote["h3_planner"] = version
             refs_to_upload: list[bytes] = list(job.get("ref_blobs") or [])
             if not refs_to_upload and job.get("first_ref"):
                 refs_to_upload = [job["first_ref"]]
@@ -1894,6 +1936,10 @@ class Studio:
                 "if '/content' not in sys.path: sys.path.insert(0, '/content')\n"
                 "import colab_worker\n"
                 f"if getattr(colab_worker, '_LOADED_REV', None) != {rev!r}:\n"
+                "    if colab_worker._CACHE.get('pipe') is not None: colab_worker._clear_cache()\n"
+                "    for _key in tuple(colab_worker._CACHE):\n"
+                "        if _key.startswith('h3_'): colab_worker._CACHE.pop(_key)\n"
+                "    for _part in ('memory_planner','h3_telemetry','h3_execution','h3_runner'): sys.modules.pop(_part, None)\n"
                 "    colab_worker = importlib.reload(colab_worker)\n"
                 f"    colab_worker._LOADED_REV = {rev!r}\n"
                 "colab_worker.run_job('/content/job.json')\n"
@@ -1901,6 +1947,23 @@ class Studio:
             self.log(f"开始在 Colab GPU 上执行任务 {job['id']}（seed={p['seed']}）…")
 
             def on_progress(info: dict) -> None:
+                if "h3_event" in info:
+                    if p["mode"] != "video":
+                        return
+                    event = info["h3_event"]
+                    self._record_memory(job, event)
+                    job["h3_attempt"] = event["attempt"]
+                    if event["event"] == "plan":
+                        job["h3_plan"] = event["signature"]
+                        job["h3_evaluations"] = event.get("workload", {}).get("evaluations", 0)
+                    if event["event"] == "heartbeat" and stage_role(event.get("stage")) == "denoise" and job.get("h3_evaluations"):
+                        total = job["h3_evaluations"]
+                        done = min(total, event.get("forwards_finished", 0))
+                        job["progress"] = dict(label="H3 去噪", pct=round(100 * done / total),
+                                               detail=f"{done}/{total}", rate="")
+                    if event["event"] == "finish":
+                        job["h3_peak_gib"] = event.get("gpu_peak")
+                    return
                 job["progress"] = info
 
             self.colab.execute_code(
@@ -1927,7 +1990,7 @@ class Studio:
             meta = {k: p.get(k) for k in (
                 "prompt", "prompt_template", "negative", "idea", "engine", "model", "comfy", "workflow", "gpu", "width", "height", "steps",
                 "cfg", "seed", "num_frames", "loras", "has_image", "has_last_image", "chain",
-                "custom_transformer_repo", "custom_transformer_file", "auto_offload", "offload_mode",
+                "custom_transformer_repo", "custom_transformer_file", "auto_offload", "offload_mode", "h3_precision",
                 "workflow_run_id", "workflow_step_id", "video_task", "video_reference_source",
             )}
             if video:
@@ -1941,6 +2004,9 @@ class Studio:
             meta["job_id"] = job["id"]
             meta["boot_s"] = job.get("boot_s")
             meta["infer_s"] = job.get("infer_s")
+            if job.get("h3_attempt"):
+                meta.update(h3_attempt=job["h3_attempt"], h3_plan=job.get("h3_plan"),
+                            h3_peak_gib=job.get("h3_peak_gib"), h3_precision=p.get("h3_precision", "bf16"))
             meta["duration_s"] = round(time.time() - t0, 1)
             if edit:
                 from PIL import Image
@@ -1956,6 +2022,11 @@ class Studio:
                             sampling_width=p["width"], sampling_height=p["height"])
             rid = self.store.save(out, "video" if video else "image", meta, thumb)
             job["round_id"] = rid
+            if job.get("h3_attempt"):
+                self._record_memory(job, dict(v=2, attempt=job["h3_attempt"], seq=-1, event="host_terminal",
+                                              status="ok", round_id=rid, duration_s=meta["duration_s"],
+                                              boot_s=meta["boot_s"], infer_s=meta["infer_s"],
+                                              queue_wait_s=max(0, job["started_at"] - job.get("created_at", job["started_at"]))))
             job["status"] = "done"
             self._stage(job, "done")
             self.colab.invalidate_status()
@@ -1971,6 +2042,10 @@ class Studio:
             )
         except Exception as exc:
             canceled = self._cancel or "取消" in str(exc)
+            if p.get("mode") == "video":
+                self._record_memory(job, {"v": 2, "attempt": job.get("h3_attempt", "host"), "seq": -1,
+                                          "event": "host_terminal", "status": "canceled" if canceled else "error",
+                                          "kernel_restart": "kernel restarting" in str(exc).lower()})
             job["status"] = "canceled" if canceled else "error"
             job["error"] = str(exc)[:400]
             self.log(("已取消：" if canceled else "失败：") + str(exc))

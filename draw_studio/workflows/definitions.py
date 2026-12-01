@@ -151,6 +151,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "width": 1280,
             "height": 768,
             "num_frames": 124,
+            "h3_precision": "bf16",
             "steps": 30,
             "cfg": 5.0,
             "auto_offload": True,

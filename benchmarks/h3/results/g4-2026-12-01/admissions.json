@@ -1,0 +1,544 @@
+{
+  "counts": {
+    "v2_all_including_controlled": {
+      "terminal_v2_product_jobs": 16,
+      "technical_successes": 15,
+      "unique_product_attempts_in_terminal_jobs": 16,
+      "unique_jobs_with_recorded_admission": 16,
+      "unique_recorded_admissions_by_attempt": 16,
+      "explicit_postadmission_cuda_oom_attempts": 0,
+      "explicit_postadmission_cuda_oom_jobs": 0,
+      "observed_oom_fraction_per_admitted_attempt": 0.0,
+      "admitted_attempts_observed_to_success_or_explicit_cuda_oom": 15,
+      "admitted_attempts_censored_by_other_terminal_outcome": 1,
+      "observed_oom_fraction_per_admitted_job": 0.0,
+      "successful_jobs_with_prior_oom_retry": 0,
+      "admitted_attempts_with_comparable_cgroup_counters": 16,
+      "admitted_attempts_with_cgroup_kill_counter_rise": 0,
+      "admitted_attempts_with_host_threshold_retry": 0,
+      "other_execution_errors": 1,
+      "matched_material_combinations": 4,
+      "distinct_input_media_by_digest": 6,
+      "short_grid_jobs": 9,
+      "full_grid_jobs": 7
+    },
+    "v2_automatic_placement": {
+      "terminal_v2_product_jobs": 14,
+      "technical_successes": 13,
+      "unique_product_attempts_in_terminal_jobs": 14,
+      "unique_jobs_with_recorded_admission": 14,
+      "unique_recorded_admissions_by_attempt": 14,
+      "explicit_postadmission_cuda_oom_attempts": 0,
+      "explicit_postadmission_cuda_oom_jobs": 0,
+      "observed_oom_fraction_per_admitted_attempt": 0.0,
+      "admitted_attempts_observed_to_success_or_explicit_cuda_oom": 13,
+      "admitted_attempts_censored_by_other_terminal_outcome": 1,
+      "observed_oom_fraction_per_admitted_job": 0.0,
+      "successful_jobs_with_prior_oom_retry": 0,
+      "admitted_attempts_with_comparable_cgroup_counters": 14,
+      "admitted_attempts_with_cgroup_kill_counter_rise": 0,
+      "admitted_attempts_with_host_threshold_retry": 0,
+      "other_execution_errors": 1,
+      "matched_material_combinations": 4,
+      "distinct_input_media_by_digest": 6,
+      "short_grid_jobs": 7,
+      "full_grid_jobs": 7
+    },
+    "v2_automatic_precision_and_placement": {
+      "terminal_v2_product_jobs": 2,
+      "technical_successes": 2,
+      "unique_product_attempts_in_terminal_jobs": 2,
+      "unique_jobs_with_recorded_admission": 2,
+      "unique_recorded_admissions_by_attempt": 2,
+      "explicit_postadmission_cuda_oom_attempts": 0,
+      "explicit_postadmission_cuda_oom_jobs": 0,
+      "observed_oom_fraction_per_admitted_attempt": 0.0,
+      "admitted_attempts_observed_to_success_or_explicit_cuda_oom": 2,
+      "admitted_attempts_censored_by_other_terminal_outcome": 0,
+      "observed_oom_fraction_per_admitted_job": 0.0,
+      "successful_jobs_with_prior_oom_retry": 0,
+      "admitted_attempts_with_comparable_cgroup_counters": 2,
+      "admitted_attempts_with_cgroup_kill_counter_rise": 0,
+      "admitted_attempts_with_host_threshold_retry": 0,
+      "other_execution_errors": 0,
+      "matched_material_combinations": 1,
+      "distinct_input_media_by_digest": 4,
+      "short_grid_jobs": 1,
+      "full_grid_jobs": 1
+    }
+  },
+  "terminal_outcomes": {
+    "native_reference_success": 2,
+    "native_reference_kernel_restart_host_pressure_suspected": 1,
+    "v2_other_execution_error": 1,
+    "pre_dispatch_transport": 3,
+    "v2_success": 15,
+    "native_comparison_failure": 1,
+    "native_comparison_success": 2
+  },
+  "jobs": [
+    {
+      "trial": "R046",
+      "outcome": "native_reference_success",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "F01",
+      "outcome": "native_reference_kernel_restart_host_pressure_suspected",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "R047",
+      "outcome": "native_reference_success",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "F02",
+      "outcome": "v2_other_execution_error",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "F02.a1",
+          "first_recorded_admission_seq": 28,
+          "first_admission_event": "plan",
+          "initial_signature": "bf16/disk/full/50/0",
+          "last_plan_signature": "bf16/disk/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "error",
+          "failed_stage": null,
+          "nfe": null
+        }
+      ]
+    },
+    {
+      "trial": "F03",
+      "outcome": "pre_dispatch_transport",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "R048",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R048.a1",
+          "first_recorded_admission_seq": 5,
+          "first_admission_event": "plan",
+          "initial_signature": "bf16/full/full/50/0",
+          "last_plan_signature": "bf16/full/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "R049",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R049.a1",
+          "first_recorded_admission_seq": 5,
+          "first_admission_event": "plan",
+          "initial_signature": "bf16/full/full/50/0",
+          "last_plan_signature": "bf16/full/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 29
+        }
+      ]
+    },
+    {
+      "trial": "R050",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R050.a1",
+          "first_recorded_admission_seq": 5,
+          "first_admission_event": "plan",
+          "initial_signature": "bf16/full/partial/32/0",
+          "last_plan_signature": "bf16/full/partial/32/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 29
+        }
+      ]
+    },
+    {
+      "trial": "R051",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R051.a1",
+          "first_recorded_admission_seq": 3,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/cpu/full/50/0",
+          "last_plan_signature": "bf16/cpu/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 29
+        }
+      ]
+    },
+    {
+      "trial": "R052",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R052.a1",
+          "first_recorded_admission_seq": 3,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/cpu/full/50/0",
+          "last_plan_signature": "bf16/cpu/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "R053",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R053.a1",
+          "first_recorded_admission_seq": 3,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/cpu/cpu/0/0",
+          "last_plan_signature": "bf16/cpu/cpu/0/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "F04",
+      "outcome": "pre_dispatch_transport",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "R054",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R054.a1",
+          "first_recorded_admission_seq": 4,
+          "first_admission_event": "admission",
+          "initial_signature": "int8_encoder/cpu/cpu/0/0",
+          "last_plan_signature": "int8_encoder/cpu/cpu/0/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "R055",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R055.a1",
+          "first_recorded_admission_seq": 3,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/cpu/full/50/0",
+          "last_plan_signature": "bf16/cpu/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 29
+        }
+      ]
+    },
+    {
+      "trial": "F05",
+      "outcome": "native_comparison_failure",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "R056",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R056.a1",
+          "first_recorded_admission_seq": 4,
+          "first_admission_event": "admission",
+          "initial_signature": "int8_encoder/cpu/full/50/0",
+          "last_plan_signature": "int8_encoder/cpu/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 29
+        }
+      ]
+    },
+    {
+      "trial": "F06",
+      "outcome": "pre_dispatch_transport",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "R057",
+      "outcome": "native_comparison_success",
+      "entered_v2": false,
+      "attempts": []
+    },
+    {
+      "trial": "R058",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R058.a1",
+          "first_recorded_admission_seq": 4,
+          "first_admission_event": "admission",
+          "initial_signature": "int8_denoiser/cpu/full/50/0",
+          "last_plan_signature": "int8_denoiser/cpu/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 29
+        }
+      ]
+    },
+    {
+      "trial": "R059",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R059.a1",
+          "first_recorded_admission_seq": 4,
+          "first_admission_event": "admission",
+          "initial_signature": "int8_both/cpu/full/50/0",
+          "last_plan_signature": "int8_both/cpu/cpu/0/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "R060",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R060.a1",
+          "first_recorded_admission_seq": 4,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/cpu/full/50/0",
+          "last_plan_signature": "bf16/cpu/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 29
+        }
+      ]
+    },
+    {
+      "trial": "R061",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R061.a1",
+          "first_recorded_admission_seq": 4,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/cpu/full/50/0",
+          "last_plan_signature": "bf16/cpu/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "R062",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R062.a1",
+          "first_recorded_admission_seq": 3,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/full/partial/32/0",
+          "last_plan_signature": "bf16/full/partial/32/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "R063",
+      "outcome": "v2_success",
+      "entered_v2": true,
+      "attempts": [
+        {
+          "attempt": "R063.a1",
+          "first_recorded_admission_seq": 3,
+          "first_admission_event": "admission",
+          "initial_signature": "bf16/disk/full/50/0",
+          "last_plan_signature": "bf16/disk/full/50/0",
+          "explicit_cuda_oom_after_admission": false,
+          "explicit_cuda_oom_without_prior_recorded_admission": false,
+          "sampled_host_pressure": false,
+          "host_pressure_controlled_retry": false,
+          "cgroup_oom_kill_counter_increase": 0,
+          "postadmission_cgroup_kill_counter_increase": 0,
+          "shape_replan": false,
+          "infeasible": false,
+          "finish": "ok",
+          "failed_stage": null,
+          "nfe": 1
+        }
+      ]
+    },
+    {
+      "trial": "R064",
+      "outcome": "native_comparison_success",
+      "entered_v2": false,
+      "attempts": []
+    }
+  ],
+  "historical_unidentified_jobs": [
+    {
+      "source": "https://github.com/M1nt-Ch0c0/ColabReel/issues/50",
+      "reported_seed_attempts": 4,
+      "stage": "conditioning encoder",
+      "failed_request_gib": 1.51,
+      "scope": "legacy incident without joinable job IDs; excluded from the v2 admission denominator"
+    }
+  ]
+}

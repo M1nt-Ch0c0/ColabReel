@@ -160,7 +160,7 @@ function ActionBar({ round }: { round: Round }) {
       steps: m.steps || 35, cfg: m.cfg || 5, seed: m.seed != null ? String(m.seed) : '-1', gpu: m.gpu || 'A100',
       ...(m.kind === 'video'
         ? { workflow: (m.workflow as 't2va') || 't2va', videoTask: m.video_task || 'images', videoUseImages: !!m.has_image,
-          useFirstFrame: m.has_image !== false, frames: m.num_frames || 124, offload: m.offload_mode || 'auto' }
+          useFirstFrame: m.has_image !== false, frames: m.num_frames || 124, offload: m.offload_mode || 'auto', precision: m.h3_precision || 'bf16' }
         : comfy ? { engine: 'comfyui', ...comfy } : { engine: 'diffusers', model: m.model }),
       loras: m.loras || [],
     })

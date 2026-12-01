@@ -1,0 +1,483 @@
+"""H3 workload discovery, plan lifecycle and bounded retry for the notebook worker."""
+from __future__ import annotations
+
+import gc
+import hashlib
+import importlib.metadata
+import json
+import os
+import shutil
+import statistics
+import tempfile
+import time
+import traceback
+import uuid
+from pathlib import Path
+
+if __package__:
+    from . import h3_execution, h3_telemetry, memory_planner
+else:
+    import h3_execution
+    import h3_telemetry
+    import memory_planner
+
+
+def shape_for(job, refs, video, last):
+    from PIL import Image
+    sizes = []
+    for p in [*refs, *([last] if job.get("has_last_image") and last.is_file() else [])]:
+        with Image.open(p) as im:
+            sizes.append(im.size)
+    info = None
+    if video is not None:
+        import av
+        with av.open(str(video)) as container:
+            stream = container.streams.video[0]
+            fps = float(stream.average_rate or stream.guessed_rate or 24)
+            secs = float(stream.duration * stream.time_base) if stream.duration else float(container.duration or 0) / av.time_base
+            count = stream.frames or round(secs * fps)
+            if count < 1:
+                raise ValueError("参考片缺少帧数与时长，不能安全预算整段解码")
+            info = (stream.width, stream.height, count, fps)
+    return memory_planner.H3Shape(int(job.get("width") or 768), int(job.get("height") or 1280),
+                                  min(345, int(job.get("num_frames") or 121)), int(job.get("steps") or 30),
+                                  tuple(sizes), info, max(64, len(str(job.get("prompt", ""))) + 128),
+                                  job.get("workflow") or "t2va")
+
+
+def measure_h2d(torch):
+    from time import monotonic
+    size = 16 * 1024 ** 2
+    host = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+    pageable = torch.zeros(size, dtype=torch.uint8)
+    device = torch.empty(size, dtype=torch.uint8, device="cuda")
+    host.fill_(1)
+    device.copy_(host, non_blocking=True)
+    torch.cuda.synchronize()
+    def rate(fn, sync):
+        rates = []
+        for _ in range(3):
+            start = monotonic()
+            fn()
+            if sync:
+                torch.cuda.synchronize()
+            rates.append(size / 1024 ** 3 / max(.00001, monotonic() - start))
+        return statistics.median(rates)
+    return dict(h2d=rate(lambda: device.copy_(host, non_blocking=True), True),
+                pageable_h2d=rate(lambda: device.copy_(pageable), True),
+                host_copy=rate(lambda: host.copy_(pageable), False))
+
+
+def measure_compute(torch):
+    import torch.nn.functional as functional
+    m, k, n = 2048, 4096, 4096
+    dtype = torch.bfloat16
+    a = torch.zeros((m, k), device="cuda", dtype=dtype)
+    b = torch.zeros((k, n), device="cuda", dtype=dtype)
+    out = torch.empty((m, n), device="cuda", dtype=dtype)
+    q = torch.zeros((1, 8, 2048, 128), device="cuda", dtype=dtype)
+    def timed(fn, flops):
+        fn()
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(5):
+            fn()
+        end.record()
+        end.synchronize()
+        return min(10000., max(1., 5 * flops / max(start.elapsed_time(end) / 1000, 1e-6) / 1e12))
+    return (timed(lambda: torch.mm(a, b, out=out), 2 * m * k * n),
+            timed(lambda: functional.scaled_dot_product_attention(q, q, q), 4 * 8 * 2048 ** 2 * 128))
+
+
+def cache_key(workflow, precision, revision):
+    return f"video:h3:v2:{workflow}:{precision}:{revision or 'unknown'}"
+
+
+def versions(torch):
+    result = {"torch": str(torch.__version__), "cuda": str(torch.version.cuda),
+              "gpu": torch.cuda.get_device_name(), "cc": list(torch.cuda.get_device_capability())}
+    for name in ("diffusers", "transformers", "accelerate", "torchao"):
+        try:
+            result[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            result[name] = None
+    try:
+        direct = json.loads(importlib.metadata.distribution("diffusers").read_text("direct_url.json") or "{}")
+        result["diffusers_revision"] = direct.get("vcs_info", {}).get("commit_id")
+        from huggingface_hub import try_to_load_from_cache
+        index = try_to_load_from_cache("MiniMaxAI/MiniMax-H3", "modular_model_index.json")
+        result["checkpoint_revision"] = Path(index).parent.name if isinstance(index, str) else None
+    except (ImportError, OSError, ValueError):
+        pass
+    return result
+
+
+def checkpoint_files(workflow):
+    """Inspect the local snapshot without downloading or evicting cached pages."""
+    from huggingface_hub import try_to_load_from_cache
+    index = try_to_load_from_cache("MiniMaxAI/MiniMax-H3", "modular_model_index.json")
+    if not isinstance(index, str):
+        return "missing", None
+    root = Path(index).parent
+    sample_file = None
+    for name in ("text_encoder", "transformer_ref" if workflow == "ref2va" else "transformer", "vae", "audio_vae"):
+        folder = root / name
+        indexes = list(folder.glob("*.safetensors.index.json"))
+        if indexes:
+            try:
+                names = set(json.loads(indexes[0].read_text())["weight_map"].values())
+            except (OSError, ValueError, KeyError):
+                return "unknown", sample_file
+            files = [folder / n for n in sorted(names)]
+        else:
+            files = list(folder.glob("*.safetensors"))
+        if not files or not all(p.is_file() for p in files):
+            return "partial", sample_file
+        if sample_file is None:
+            sample_file = files[0]
+    return "ready", sample_file
+
+
+def measure_disk(path):
+    if path is None:
+        return 1.2, "prior"
+    chunk = 4 * 1024 ** 2
+    size = path.stat().st_size
+    if size < chunk:
+        return 1.2, "prior"
+    def physical():
+        try:
+            lines = Path("/proc/self/io").read_text().splitlines()
+            return int(next(k.split()[-1] for k in lines if k.startswith("read_bytes:")))
+        except (OSError, ValueError, StopIteration):
+            return 0
+    before = physical()
+    start = time.monotonic()
+    with path.open("rb") as f:
+        received = sum(len(os.pread(f.fileno(), chunk, int((size - chunk) * position)))
+                       for position in (.17, .53, .81))
+    speed = received / 1024 ** 3 / max(.0001, time.monotonic() - start)
+    warm = physical() - before < received / 2
+    # New group files may be cold even if the checkpoint pages were cached.
+    return max(.05, min(speed, 1.2 if warm else 20.)), "cached-probe" if warm else "read-probe"
+
+
+def prepare_precision(requested, trace):
+    if requested == "bf16":
+        return "none"
+    try:
+        import torch
+        from torchao.quantization import Int8WeightOnlyConfig, quantize_
+        with torch.random.fork_rng(devices=[]), torch.inference_mode():
+            probe = torch.nn.Sequential(torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)).eval()
+            quantize_(probe, Int8WeightOnlyConfig(version=2))
+            probe.to("cuda")(torch.zeros(1, 64, dtype=torch.bfloat16, device="cuda"))
+            torch.cuda.synchronize()
+        return "torchao"
+    except (ImportError, OSError, TypeError, RuntimeError, AttributeError, ValueError, AssertionError) as exc:
+        trace.emit("capability", feature="torchao_int8_v2", supported=False, reason=type(exc).__name__,
+                   fallback="pytorch_int8")
+        return "pytorch_int8"
+
+
+def _anonymous():
+    return h3_telemetry.linux_kib("/proc/self/status", {"RssAnon": "anon"}).get("anon", 0.)
+
+
+def reclaim_host(torch):
+    """Release only unused allocator pages at a model boundary on a persistent Linux VM."""
+    gc.collect()
+    empty = getattr(getattr(getattr(torch, "accelerator", None), "memory", None), "empty_host_cache", None)
+    if empty is not None:
+        empty()
+    if Path("/proc/self/status").is_file():
+        import ctypes
+        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if trim:
+            trim(0)
+
+
+class Attempt:
+    def __init__(self, worker, job, trace, index, rejected, resolved, stage_limits):
+        self.worker, self.job, self.trace = worker, job, trace
+        self.index, self.rejected = index, rejected
+        self.resolved = resolved
+        self.stage_limits = stage_limits
+        self.plan = None
+        self.bucket = None
+        self.checkpoint = self.previous_signature = None
+
+    def check_shape(self, stage, rows):
+        import torch
+        axis = "enc" if stage == "text_encoder" else "den"
+        self.resolved[axis] = rows
+        p = self.plan
+        counts = p["features"]
+        free, total = torch.cuda.mem_get_info()
+        external = max(0., (total - free - torch.cuda.memory_reserved()) / 1024 ** 3)
+        lost = max(0., external - self.external_used)
+        if rows <= counts[axis] and lost < .25:
+            return
+        new = dict(counts, **{axis: rows})
+        prev = memory_planner.h3_activation(counts["enc"], counts["den"], p["placement"]["chunk"], p["capture"])
+        next_ = memory_planner.h3_activation(new["enc"], new["den"], p["placement"]["chunk"], p["capture"])
+        role, idx = ("encode", 0) if axis == "enc" else ("denoise", 1)
+        if p["stage_upper_gib"][role] + next_[idx] - prev[idx] > p["resources"]["gpu"] - lost:
+            raise ShapeReplan(f"{role} 的真实序列长度 {rows} 超出原计划余量")
+
+    def prepare(self, refs, video, last, hf_token, loras):
+        import torch
+        cache = self.worker._CACHE
+        if cache.get("pipe") is not None and not str(cache.get("key")).startswith(
+                "video:h3:v2:" + self.job.get("workflow", "t2va") + ":"):
+            self.worker._clear_cache()
+        with self.trace.stage("probe"):
+            if cache.get("pipe") is None:
+                reclaim_host(torch)
+            shape = shape_for(self.job, refs, video, last)
+            mode = self.job.get("offload_mode") or ("auto" if self.job.get("auto_offload", True) else "none")
+            quality = self.job.get("h3_precision", "bf16")
+            if quality == "bf16":
+                backend = "none"
+            else:
+                if "h3_quant_backend" not in cache:
+                    cache["h3_quant_backend"] = prepare_precision(quality, self.trace)
+                backend = cache["h3_quant_backend"]
+            v = versions(torch)
+            v["quant_backend"] = backend
+            revision = getattr(self.worker, "_LOADED_REV", None)
+            if not revision:
+                modules = (self.worker, memory_planner, h3_execution, h3_telemetry)
+                code = [Path(m.__file__).read_bytes() for m in modules] + [Path(__file__).read_bytes()]
+                revision = hashlib.sha256(b"".join(code)).hexdigest()[:16]
+            v["worker_revision"] = revision
+            map_family = (shape.workflow, v.get("checkpoint_revision"))
+            verified_maps = cache.setdefault("h3_verified_maps", {}).setdefault(map_family, set())
+            if "h3_bandwidth" not in cache:
+                cache["h3_bandwidth"] = measure_h2d(torch)
+            if "h3_compute" not in cache:
+                cache["h3_compute"] = measure_compute(torch)
+            if "h3_partial_ok" not in cache:
+                try:
+                    cache["h3_partial_ok"] = h3_execution.verify_block_swap(torch)
+                except (RuntimeError, TypeError, ValueError) as exc:
+                    cache["h3_partial_ok"] = False
+                    self.trace.emit("capability", feature="partial_swap", supported=False, reason=type(exc).__name__)
+            checkpoint, disk_file = checkpoint_files(shape.workflow)
+            if "h3_disk" not in cache or (disk_file and cache["h3_disk"][1] == "prior"):
+                cache["h3_disk"] = measure_disk(disk_file)
+            snap = h3_telemetry.sample(torch)
+            self.external_used = max(0., snap["gpu_total"] - snap["gpu_free"] - snap["reserved"])
+            old = cache.get("plan") or {}
+            self.checkpoint, self.previous_signature = checkpoint, old.get("signature")
+            resident = old.get("placement", {}).get("encoder") == "resident"
+            gpu_credit = min(old.get("resident_weights", 0.), snap["allocated"]) if resident else 0.
+            gpu = min(snap["gpu_total"], snap["gpu_free"] + max(0., snap["reserved"] - snap["allocated"]) + gpu_credit)
+            ram = min(snap["host_total"], snap["host_free"] + min(cache.get("h3_cpu_credit", 0.), _anonymous()))
+            if "ram" in self.stage_limits:
+                ram = min(ram, self.stage_limits["ram"])
+            self.trace.host_floor = max(1., min(4., ram * .02))
+            hw = memory_planner.Resources(gpu, ram, shutil.disk_usage(tempfile.gettempdir()).free / 1024 ** 3,
+                                          **cache["h3_bandwidth"], disk_read=cache["h3_disk"][0], gemm_tflops=cache["h3_compute"][0],
+                                          attention_tflops=cache["h3_compute"][1], mapped_origins=tuple(sorted(verified_maps)))
+            features = shape.features()
+            fingerprint = (v, shape.workflow, shape.width, shape.height, features["frames"],
+                           round(gpu / 4), round(ram / 16),
+                           round(features["enc"] / 256), round(features["den"] / 512),
+                           [(x.get("repo_id"), x.get("weight_name"), x.get("scale")) for x in loras])
+            self.step_bucket = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:20]
+            self.bucket = self.step_bucket + "-" + str(shape.steps)
+            local = cache.setdefault("h3_observations", [])
+            records = [*self.job.get("_h3_history", []), *local]
+            history, past_failures = h3_telemetry.calibration_for(records, self.bucket, old)
+            step_samples = h3_telemetry.step_calibration(records, self.step_bucket, old, checkpoint)
+            lora_key = tuple((x.get("repo_id"), x.get("weight_name")) for x in loras)
+            sizes = cache.setdefault("h3_sizes", {}).setdefault((shape.workflow, v.get("checkpoint_revision"), backend, lora_key), {})
+            headers = {}
+            if checkpoint == "ready" and disk_file is not None and not loras:
+                profile_key = (map_family, v.get("diffusers_revision"), backend)
+                profiles = cache.setdefault("h3_checkpoint_sizes", {})
+                if profile_key not in profiles:
+                    # This released H3 pair selects hidden_states[50]; keep the full encoder for unknown revisions.
+                    known_prefix = (v.get("checkpoint_revision") == "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+                                    and v.get("diffusers_revision") == "08d5de30ed6ccde08f27ef2884e9c4c971cc3bbb")
+                    profiles[profile_key] = h3_execution.checkpoint_profiles(
+                        disk_file.parent.parent, shape.workflow, backend, 50 if known_prefix else None)
+                headers = profiles[profile_key]
+            self.trace.emit("device", **v, h2d_gib_s=round(hw.h2d, 2), checkpoint=checkpoint,
+                            disk_probe=cache["h3_disk"][1], bucket=self.bucket)
+            failures = cache.setdefault("h3_failed", {}).setdefault(self.bucket, set()) | past_failures
+            def select():
+                return memory_planner.choose_plan(shape, hw, mode=mode, precision=quality, cached=old,
+                    measured=headers | sizes, has_lora=bool(loras), retry=self.index, rejected=failures | self.rejected,
+                    feedback=history, allow_partial=cache["h3_partial_ok"], resolved=self.resolved,
+                    step_samples=step_samples, stage_limits={k: v for k, v in self.stage_limits.items() if k != "ram"})
+            try:
+                self.plan = select()
+            except ValueError as exc:
+                self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc))
+                raise
+            plan = self.plan
+            quality_key = plan["precision"]
+            component_sizes = headers.get(quality_key, {})
+            source = "checkpoint_headers" if component_sizes else "prior"
+            if quality_key in sizes:
+                component_sizes, source = sizes[quality_key], "loaded"
+            # A kernel can disappear while weights are being loaded or converted.
+            self.trace.emit("admission", bucket=self.bucket, step_bucket=self.step_bucket, signature=plan["signature"],
+                            weight_source=source, component_gib=component_sizes,
+                            checkpoint_profiles_gib=headers if quality == "auto_int8" else None,
+                            stage_gib=plan["stage_gib"], stage_upper_gib=plan["stage_upper_gib"],
+                            ram_gib=round(plan["ram"], 3), disk_gib=round(plan["disk"], 3),
+                            predicted_s=round(plan["seconds"], 3))
+        with self.trace.stage("load"):
+            identity = cache_key(shape.workflow, plan["precision"], v.get("checkpoint_revision"))
+            disk_layout = "disk" in (old.get("placement", {}).get("encoder"), old.get("placement", {}).get("denoiser"))
+            if disk_layout and old.get("disk_backing"):
+                disk_layout = "group_files" in old["disk_backing"].values()
+            reload = (cache.get("key") != identity or cache.get("pipe") is None or
+                      disk_layout and (old.get("signature") != plan["signature"] or cache.get("loras") != loras))
+            den = "transformer_ref" if shape.workflow == "ref2va" else "transformer"
+            spool = None
+            early = []
+            if reload:
+                self.worker._clear_cache()
+                anon_before = _anonymous()
+                spool = Path(tempfile.mkdtemp(prefix="h3-groups-"))
+                early = [k for k, role in (("text_encoder", "encoder"), (den, "denoiser"))
+                         if plan["placement"][role] == "disk"]
+                try:
+                    pipe, manager = self.worker._read_h3_components(shape.workflow, hf_token, plan["precision"], early,
+                                                                   spool, trim=True, quant_backend=backend, trace=self.trace)
+                except BaseException:
+                    shutil.rmtree(spool, ignore_errors=True)
+                    raise
+                actual_rev = v.get("checkpoint_revision") or versions(torch).get("checkpoint_revision")
+                cache.update(key=cache_key(shape.workflow, plan["precision"], actual_rev), pipe=pipe, manager=manager, plan=None)
+                cache["h3_anon_before"] = anon_before
+                cache["h3_cpu_credit"] = max(0., _anonymous() - anon_before)
+            else:
+                pipe = cache["pipe"]
+            if old.get("signature") != plan["signature"] or reload or cache.get("loras") != loras:
+                previous = cache.pop("h3_layout", None)
+                if previous is not None:
+                    with self.trace.cost("detach_old_layout"):
+                        previous.close()
+                with self.trace.cost("adapters"):
+                    self.worker._apply_loras(pipe, loras, hf_token)
+                parts = {k: h3_execution.parameter_bytes(getattr(pipe, k)) / 1024 ** 3
+                         for k in ("text_encoder", den, "vae", "audio_vae")}
+                blocks = getattr(pipe, den).transformer_blocks
+                measured = dict(text_encoder=parts["text_encoder"], denoiser=parts[den], vae=parts["vae"] + parts["audio_vae"],
+                                block=max(h3_execution.parameter_bytes(b) for b in blocks) / 1024 ** 3)
+                sizes[plan["precision"]] = measured
+                # Refine once from real weights, with the precision and any already-spooled layout fixed.
+                if not early:
+                    chosen_precision = quality
+                    quality = plan["precision"]
+                    plan = self.plan = select()
+                    quality = chosen_precision
+                with self.trace.cost("install_layout"):
+                    cache["h3_layout"] = h3_execution.Layout(pipe, den, plan, spool, early)
+                plan["resident_weights"] = sum(parts.values())
+            else:
+                plan["resident_weights"] = old.get("resident_weights", 0.)
+            cache["plan"] = plan
+            plan["disk_backing"] = {}
+            for name, role in (("text_encoder", "encoder"), (den, "denoiser")):
+                if plan["placement"][role] == "disk":
+                    target = pipe.text_encoder.model if role == "encoder" else getattr(pipe, name)
+                    plan["disk_backing"][role] = getattr(target, "_h3_backing_kind", "group_files")
+                    if plan["disk_backing"][role] == "checkpoint_mmap":
+                        verified_maps.add(role)
+            self.cache_state = "checkpoint" if reload else "weights"
+            self.trace.shape_check = self.check_shape
+            self.trace.emit("plan", bucket=self.bucket, step_bucket=self.step_bucket, cache="checkpoint" if reload else "weights",
+                            previous_signature=self.previous_signature,
+                            signature=plan["signature"], candidates=plan["candidate_count"],
+                            workload=plan["features"], stage_gib=plan["stage_gib"],
+                            component_gib=sizes.get(plan["precision"], {}), disk_backing=plan["disk_backing"],
+                            stage_upper_gib=plan["stage_upper_gib"], alternatives=plan["alternatives"],
+                            rejection_reasons=plan["rejection_reasons"], observed_time_range_s=plan["observed_time_range_s"],
+                            predicted_s=round(plan["seconds"], 3), ram_gib=round(plan["ram"], 3),
+                            transfer_gib=round(plan["transfer_gib"], 3), costs=plan["time_s"],
+                            prior=plan["estimate"], measured_step_terms=plan["measured_step_terms"], budget=plan["resources"])
+            return pipe, plan
+
+
+class ShapeReplan(RuntimeError):
+    pass
+
+
+def shadow(worker, job, token):
+    import torch
+    with h3_telemetry.Trace(torch, uuid.uuid4().hex[:14] + "-shadow") as trace:
+        try:
+            refs = worker._load_ref_paths(job)
+            video = Path("/content/reference_video.mp4") if job.get("video_reference_id") or job.get("video_round_id") else None
+            shape = shape_for(job, refs, video, Path("/content/last_frame.bin"))
+            snap = h3_telemetry.sample(torch)
+            resources = memory_planner.Resources(snap["gpu_free"], snap["host_free"],
+                                                  shutil.disk_usage(tempfile.gettempdir()).free / 1024 ** 3)
+            plan = memory_planner.choose_plan(shape, resources, mode=job.get("offload_mode", "auto"))
+            trace.emit("shadow_plan", signature=plan["signature"], stage_gib=plan["stage_gib"], predicted_s=plan["seconds"])
+        except (OSError, ValueError, KeyError) as exc:
+            trace.emit("shadow_unavailable", reason=type(exc).__name__)
+        worker._run_video_job(job, token, baseline_trace=trace)
+
+
+def run(worker, job, token):
+    import torch
+    root = uuid.uuid4().hex[:14]
+    rejected = set()
+    resolved = {}
+    stage_limits = {}
+    for idx in range(3):
+        error = None
+        with h3_telemetry.Trace(torch, f"{root}-{idx}") as trace:
+            attempt = Attempt(worker, job, trace, idx, rejected, resolved, stage_limits)
+            try:
+                worker._run_video_job(job, token, attempt=attempt)
+            except (torch.OutOfMemoryError, ShapeReplan, h3_telemetry.HostPressure) as exc:
+                error = str(exc)
+                is_oom = isinstance(exc, torch.OutOfMemoryError)
+                host_pressure = isinstance(exc, h3_telemetry.HostPressure)
+                trace.emit("oom" if is_oom else "host_pressure" if host_pressure else "replan",
+                           stage=trace.last_failure, message=error[:350],
+                           signature=attempt.plan and attempt.plan["signature"])
+                traceback.clear_frames(exc.__traceback__)
+            else:
+                seconds = sum(v["seconds"] for k, v in trace.done.items() if k != "probe")
+                if "h3_anon_before" in worker._CACHE:
+                    logical = attempt.plan.get("resident_weights", 0.)
+                    worker._CACHE["h3_cpu_credit"] = min(logical, max(0., _anonymous() - worker._CACHE["h3_anon_before"]))
+                history = worker._CACHE["h3_observations"]
+                swap = worker._CACHE["h3_layout"].swap
+                overlap = (swap.timing or {}).get("overlap", 0.) if swap else 0.
+                estimates = attempt.plan["stage_gib"]
+                bias = h3_telemetry.positive_residuals({k: v["allocated"] for k, v in trace.done.items()}, estimates)
+                history.append(dict(attempt=trace.attempt, bucket=attempt.bucket, signature=attempt.plan["signature"],
+                                    cache=attempt.cache_state, seconds=seconds, excess=max(bias.values(), default=0.),
+                                    excess_by_stage=bias, overlap=overlap,
+                                    step_bucket=attempt.step_bucket, step_times=trace.step_times, step_total_s=trace.step_total_s,
+                                    previous_signature=attempt.previous_signature, checkpoint=attempt.checkpoint,
+                                    stage_seconds={k: v["seconds"] for k, v in trace.done.items()}))
+                del history[:-48]
+                return
+            if error:
+                trace.last_failure = trace.last_failure or "inference"
+        if attempt.plan is None or job.get("offload_mode") == "none" or idx == 2:
+            worker._clear_cache()
+            kind = torch.OutOfMemoryError if is_oom else h3_telemetry.HostPressure if host_pressure else ShapeReplan
+            raise kind(error)
+        rejected.add(attempt.plan["signature"])
+        if host_pressure:
+            stage_limits["ram"] = max(0., attempt.plan["ram"] - 2.)
+        if is_oom:
+            worker._CACHE["h3_failed"][attempt.bucket].add(attempt.plan["signature"])
+            role = h3_telemetry.stage_role(trace.last_failure)
+            if role:
+                stage_limits[role] = attempt.plan["stage_gib"][role] - max(1., .025 * attempt.plan["resources"]["gpu"])
+        worker._clear_cache()
+        gc.collect()
+        torch.cuda.empty_cache()
