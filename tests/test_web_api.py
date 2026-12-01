@@ -1,5 +1,6 @@
 """HTTP contract tests for the React client. All media, credentials and upstreams are local fixtures."""
 import asyncio
+import base64
 import io
 import json
 import os
@@ -126,6 +127,42 @@ class WebTests(unittest.TestCase):
         for name, fields in {"GenerationResult": {"jobs", "ok"}, "Queue": {"current", "history", "queue"},
                              "GalleryPage": {"rounds", "rev", "stats", "total"}}.items():
             self.assertTrue(fields <= set(models[name]["required"]))
+
+    def test_chat_images_stay_scoped_and_generation_requires_approval(self):
+        prefix = "/api/workflows/agent"
+        scope = "cr_" + "b" * 32
+        chat = prefix + "/conversations/" + scope
+        raw = png((9, 8))
+
+        def upload(data, mime="image/png"):
+            return {"name": "frame", "data_url": f"data:{mime};base64," + base64.b64encode(data).decode()}
+
+        def turn(images, message="look", expected=200):
+            return self.req("POST", prefix + "/turn", expected=expected, json={
+                "workspace": "image", "composer_scope": scope, "message": message, "images": images,
+            })
+
+        with stateful_model(self.root, runtime=self.s, url=self.url):
+            before = self.s.studio.refs_report()
+            for images in ([upload(raw, "image/jpeg")], [upload(b"broken")], [upload(raw, "image/svg+xml")],
+                           [upload(png((4001, 4200)))], [upload(raw.ljust(3 * 1024 * 1024, b"x"))] * 3):
+                self.assertEqual(turn(images, expected=400).json()["code"], "media_invalid")
+            self.assertEqual(self.req("GET", chat + "/timeline").json()["exchanges"], [])
+            message = "USE_CREATIVE_TOOL " + json.dumps(["studio_generation", {
+                "op": "submit_image", "idempotency_key": "chat-frame", "spec": {"prompt": "Evening light"},
+            }])
+            result = json.loads(turn([upload(raw)], message).content.splitlines()[-1])
+            self.assertEqual(result["operations"][0]["state"], "awaiting_approval")
+            self.assertIsNone(result["operations"][0]["items"][0]["job_id"])
+            self.assertEqual(self.s.studio.refs_report(), before)
+            ref, = result["attachments"]
+            self.assertEqual(self.req("GET", chat).json()["exchanges"][-1]["attachments"], [ref])
+            path = chat + "/images/" + ref["id"]
+            self.assertEqual(self.req("GET", path).content, raw)
+            self.req("GET", path, auth=False, expected=401)
+            self.req("GET", path.replace(scope, "as_" + "c" * 32), expected=404)
+            self.req("DELETE", chat)
+            self.req("GET", path, expected=404)
 
     def test_harness_operation_and_composer_live_contract(self):
         prefix = "/api/workflows/agent"

@@ -178,7 +178,8 @@ function usePasteUpload() {
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       const s = useStore.getState()
-      if (s.workspace === 'workflow' || s.sheet) return
+      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('.workflow-agent')) ||
+          s.workspace === 'workflow' || s.sheet) return
       const f = [...(e.clipboardData?.files || [])].find(x => /^image\/(png|jpeg|webp)$/.test(x.type))
       if (!f) return
       e.preventDefault()

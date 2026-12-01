@@ -178,6 +178,8 @@ export interface WfDef { id: string; builtin?: boolean; name: string; descriptio
 export interface EditorSnapshot { workflow: WfDef; topic: string }
 export interface AgentRunRequest { step_id: string; single_step: boolean }
 export type AgentTurnBody = Omit<Wire['AgentTurn'], 'workflow'> & EditorSnapshot
+export type ChatImageRef = Wire['ChatImageRef']
+export type ChatImage = ChatImageRef | (Wire['ChatImageUpload'] & { size: number })
 export type AgentPlugins = Wire['AgentInventory']
 export type DshStatus = Wire['DshStatus']
 export type DshCommandItem = Wire['DshCommandItem']
@@ -214,11 +216,12 @@ export type AgentEvent =
   | ({ type: 'tool'; operations?: Operation[]; composer_patch?: ComposerPatch; run_updated?: RunShotUpdate[];
       refresh_run?: boolean; refresh_library?: boolean } & AgentTool)
   | { type: 'heartbeat' }
-  | { type: 'error'; code: AgentErrorCode; message: string; run_updated?: RunShotUpdate[];
+  | { type: 'text_delta'; text: string }
+  | { type: 'error'; code: AgentErrorCode; message: string; attachments?: ChatImageRef[]; run_updated?: RunShotUpdate[];
       refresh_run?: boolean; refresh_library?: boolean }
   | { type: 'done'; message: string; editor: EditorSnapshot | null; run_request: AgentRunRequest | null; base_revision: string | null;
       proposals?: Proposal[]; run_updated?: RunShotUpdate[]; refresh_run?: boolean; refresh_library?: boolean;
-      operations?: Operation[]; composer_patch?: ComposerPatch | null; mask_editor?: MaskEditorHint | null }
+      operations?: Operation[]; composer_patch?: ComposerPatch | null; mask_editor?: MaskEditorHint | null; attachments?: ChatImageRef[] }
 export interface StepState { status: StepStatus; started_at: number | null; finished_at: number | null; progress: string; output: Record<string, any>; error: string }
 export interface WfRun {
   id: string; topic: string; workflow: WfDef; status: RunStatus; current_step_id: string | null

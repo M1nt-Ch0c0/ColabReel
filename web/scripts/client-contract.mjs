@@ -12,13 +12,14 @@ async function checkClient(mock) {
     server: { middlewareMode: true, hmr: false, watch: null, ws: false },
   })
   try {
-    const { api, installMock } = await vite.ssrLoadModule('/src/api/client.ts')
+    const { api, installMock, media, mockMedia } = await vite.ssrLoadModule('/src/api/client.ts')
     if (mock) {
-      const { handle } = await vite.ssrLoadModule('/src/mock/server.ts')
+      const { handle, chatImageUrl } = await vite.ssrLoadModule('/src/mock/server.ts')
+      mockMedia.chatImage = chatImageUrl
       installMock(async (...args) => structuredClone(await handle(...args)))
     } else {
       let cookie
-      globalThis.fetch = async (path, init) => {
+      globalThis.fetch = async (path, init = {}) => {
         const url = new URL(path, origin)
         assert.equal(url.origin, origin.origin)
         const headers = new Headers(init.headers)
@@ -51,6 +52,26 @@ async function checkClient(mock) {
     assert.ok(done.message.length > 0)
     assert.ok(events.some(event => event.type === 'tool' && event.ok === true))
     assert.equal((await api.wf.stopTurn(run.id, turn_id)).stopped, false)
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP8zwACTGCSAQANHQEDgslx/wAAAABJRU5ErkJggg=='
+    const image = { name: 'frame.png', data_url: 'data:image/png;base64,' + png }
+    const imageTurn = (images, extra = {}) => api.wf.agentTurn({ topic: run.topic, workflow: run.workflow,
+      run_id: run.id, message: '', images, ...extra }, new AbortController().signal, () => {})
+    const pictured = await imageTurn([image])
+    const [ref] = pictured.attachments
+    assert.match(ref.id, /^[a-f0-9]{64}$/)
+    assert.equal(ref.name, image.name)
+    assert.equal(ref.size, Buffer.from(png, 'base64').length)
+    const saved = (await api.wf.conversation(run.id)).exchanges.at(-1)
+    assert.deepEqual(saved.attachments, [ref])
+    assert.ok(!JSON.stringify(saved).includes(png))
+    const imageUrl = media.chatImage(run.id, ref.id)
+    const fetched = mock ? await nativeFetch(imageUrl) : await fetch(imageUrl)
+    assert.equal(fetched.headers.get('content-type'), 'image/png')
+    assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), Buffer.from(png, 'base64'))
+    assert.deepEqual((await imageTurn([ref])).attachments, [ref])
+    await assert.rejects(imageTurn([ref], { conversation_key: 'as_' + request_id }), e => e.code === 'media_invalid')
+    await assert.rejects(imageTurn([{ ...image, data_url: 'data:image/png;base64,AAAA' }]), e => e.code === 'media_invalid')
+    await assert.rejects(imageTurn(Array(5).fill(image)), e => e.code === 'invalid_argument')
     await assert.rejects(api.wf.retryOperation('op_' + request_id.slice(0, 24)), error => error.status === 404 && error.code === 'not_found')
     assert.equal((await api.wf.cancel(run.id)).run.status, 'draft')
     await api.wf.deleteRun(run.id)

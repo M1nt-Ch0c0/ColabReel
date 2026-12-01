@@ -20,6 +20,7 @@ import requests
 
 from draw_studio.logs import redact_secrets
 from draw_studio.workflows import agent_plugins as plugins, copilot, dsh_daemon, prompt_rules
+from draw_studio.workflows.chat_images import ChatImageRef, image_folder, save_images
 from draw_studio.workflows.agent_bridge import ToolBridge
 from draw_studio.workflows.agent_tools import TOOLS, EditorTools
 from draw_studio.workflows.harness_errors import HarnessError
@@ -296,6 +297,25 @@ class HarnessRuntimeTests(unittest.TestCase):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
         self.assertEqual(stat.S_IMODE(conv_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(plugins.profile_home(self.root).stat().st_mode), 0o700)
+
+    def test_chat_images_expire_with_the_last_retained_reference(self):
+        first = ChatImageRef(id="a" * 64, name="first.png", size=1)
+        other = ChatImageRef(id="b" * 64, name="other.png", size=1)
+        folder = image_folder(self.root, KEY)
+        save_images(self.root, KEY, [(first, b"a"), (other, b"b")])
+        self.assertEqual(stat.S_IMODE((folder / first.id).stat().st_mode), 0o600)
+
+        def remember(n, *images):
+            copilot._remember(self.root, KEY, {"id": str(n), "user": "hi", "answer": "ok", "state": "done",
+                                              "tools": [], "attachments": [image.model_dump() for image in images]})
+
+        remember(0, first, other)
+        remember(1, first)
+        for n in range(2, 25):
+            remember(n)
+        self.assertEqual({p.name for p in folder.iterdir()}, {first.id})
+        remember(25)
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_ephemeral_bridge_call_and_clean_daemon_shutdown(self):
         with local_runtime(self.root) as runtime:

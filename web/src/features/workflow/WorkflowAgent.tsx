@@ -7,7 +7,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Keyb
 import { createPortal } from 'react-dom'
 import { api, ApiError, promptChatEvent } from '../../api/client'
 import type {
-  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession,
+  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, ChatImage,
   EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange,
 } from '../../api/types'
 import { clamp, requestId } from '../../lib/util'
@@ -15,6 +15,8 @@ import { applyAssistantComposerPatch, assistantComposerContext, useStore } from 
 import { expand, fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { Seg } from '../../ui/Overlay'
 import { AgentComposer } from './AgentComposer'
+import { ChatImages } from './ChatImages'
+import { ChatMarkdown } from './ChatMarkdown'
 import { AgentConnectGuide } from './AgentConnectGuide'
 import { AgentPlugins } from './AgentPlugins'
 import { AgentStatusCapsule } from './AgentStatusCapsule'
@@ -31,6 +33,7 @@ import { buildCommands, matchModel, type SlashCommand } from './slashCommands'
 import { ToolBadges } from './ToolBadges'
 import { composerClient, useComposerBridge } from './useComposerBridge'
 import { useAgentSessions } from './useAgentSessions'
+import { useChatImages } from './useChatImages'
 
 export interface AgentBinding {
   editor: EditorSnapshot
@@ -48,8 +51,9 @@ export interface AgentBinding {
   run: (request: AgentRunRequest) => void
 }
 
-interface Exchange extends Omit<SavedAgentExchange, 'state'> {
+interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments'> {
   state: 'working' | 'done' | 'error' | 'stopped' | 'stale'
+  attachments?: ChatImage[]
   fresh?: boolean
   dismissedProposalIds?: string[]
   applied?: string
@@ -123,8 +127,9 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
     if (prior) ordered.push(...prior)
     const own = local.get(row.id)
     const proposals = savedProposals(row.proposals, own?.proposals)
-    if (own && (own.state === 'stale' || own.state === 'error' || own.state === 'stopped')) {
-      ordered.push({ ...own, proposals })
+    if (own && (own.state === 'stale' || own.state === 'error' || own.state === 'stopped' ||
+        (own.fresh && (own.state === 'working' || row.state === 'working')))) {
+      ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals })
     } else {
       ordered.push({
         ...row,
@@ -152,6 +157,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const reduce = useReducedMotion()
   const scopeKey = binding.runId || binding.composerScope || (binding.draftId ? 'wr_' + binding.draftId : '')
   const [activeKey, setActiveKey] = useState(scopeKey)
+  const chatImages = useChatImages(activeKey)
   const [resolvedScope, setResolvedScope] = useState('')
   const [preview, setPreview] = useState<PreviewState | null>(null)
   const drafts = useRef(new Map<string, string>())
@@ -167,7 +173,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const operationVersion = useRef(0)
   const [input, setInput] = useState('')
   const [sending, setBusy] = useState(false)
-  const writing = exchanges.find(row => row.instructions && row.state === 'working')
+  const writing = exchanges.find(row => row.state === 'working')
   const busy = sending || !!writing
   const [chatRevision, setChatRevision] = useState(0)
   const [promptRequests, setPromptRequests] = useState({ scope: scopeKey, count: 0 })
@@ -645,16 +651,19 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }))
   }
 
-  async function send(text: string, consumeDraft = false, command?: AgentCommandCall) {
-    const message = text.trim()
+  async function send(text: string, consumeDraft = false, command?: AgentCommandCall, images: ChatImage[] = []) {
+    const message = text.trim() || (images.length ? chat.composer.imagePrompt : '')
     if (!message || busy || request.current || latest.current.locked || preview) return
     const targetKey = activeKeyRef.current
     const active = { controller: new AbortController(), id: requestId(), started: false, key: targetKey }
     const { id, controller } = active
     request.current = active
     setBusy(true)
-    if (consumeDraft) setInput('')
-    setExchanges(rows => [...rows, { id, user: message, answer: '', state: 'working', tools: [], fresh: true }])
+    if (consumeDraft) {
+      setInput('')
+      chatImages.clear(targetKey)
+    }
+    setExchanges(rows => [...rows, { id, user: message, answer: '', state: 'working', attachments: images, tools: [], fresh: true }])
     let original: string | undefined
     let needsRunRefresh = false
     let needsLibraryRefresh = false
@@ -672,16 +681,21 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         run_id: base.runId, draft_id: base.draftId, turn_id: id, message,
         conversation_key: targetKey || undefined,
         command: command ?? undefined,
+        images: images.length ? images.map(image => 'id' in image ? image : { name: image.name, data_url: image.data_url }) : undefined,
         history: turnHistory(exchangeRef.current),
         workspace: base.workspace, composer_scope: base.composerScope,
         composer: base.workspace ? assistantComposerContext() : undefined,
         composer_client: base.workspace ? composerClient : undefined,
       }, controller.signal, event => {
         if (event.type === 'started') active.started = true
+        if (event.type === 'text_delta') {
+          setExchanges(rows => rows.map(row => row.id === id ? { ...row, answer: row.answer + event.text } : row))
+        }
         if (event.type === 'session' && event.key && event.title) {
           sessionsHook.upsertSession({ key: event.key, title: event.title })
         }
         if (event.type === 'error') {
+          if (event.attachments?.length) amend(id, { attachments: event.attachments })
           if (event.run_updated?.length) for (const update of event.run_updated) latest.current.onShotUpdate?.(update)
           if (event.refresh_run) needsRunRefresh = true
           if (event.refresh_library) needsLibraryRefresh = true
@@ -716,7 +730,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const updates = done.run_updated ?? []
       for (const update of updates) latest.current.onShotUpdate?.(update)
       setExchanges(rows => rows.map(row => row.id === id
-        ? { ...row, answer: done.message, proposals: savedProposals(proposals, row.proposals) } : row))
+        ? { ...row, answer: done.message, attachments: done.attachments ?? row.attachments, proposals: savedProposals(proposals, row.proposals) } : row))
       if (done.operations?.length) {
         rememberOperations(done.operations)
         amend(id, { operation_id: done.operations.at(-1)?.operation_id })
@@ -780,7 +794,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       } else {
         const runId = error?.details?.run_id
         amend(id, { state: 'error', error: {
-          code: error?.code, message: error?.code === 'model_error' ? error.message : undefined,
+          code: error?.code, message: error?.code === 'model_error' || (error?.code === 'plugin_unavailable' && images.length)
+            ? error.message : undefined,
           runId: typeof runId === 'string' ? runId : undefined,
         } })
       }
@@ -820,8 +835,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }
 
   function errorAction(action: ErrorAction, item: Exchange) {
-    if (action === 'edit') fill(item.user)
-    if (action === 'retry' || action === 'regenerate') void send(item.user)
+    if (action === 'edit') {
+      fill(item.user)
+      chatImages.restore(item.attachments ?? [])
+    }
+    if (action === 'retry' || action === 'regenerate') void send(item.user, false, undefined, item.attachments)
     if (action === 'openModelSettings' || action === 'openHostSettings') openHostSettings()
     if (action === 'openCompute') settings('settings')
     if (action === 'openRun' && item.error?.runId) binding.openRun(item.error.runId)
@@ -836,7 +854,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         draft_id: binding.draftId ?? null,
         composer_scope: binding.composerScope ?? null,
       })
-      switchActiveSession(created.key)
+      const sameKey = created.key === activeKeyRef.current
+      if (sameKey) {
+        drafts.current.delete(created.key)
+        chatImages.clear(created.key)
+      }
+      switchActiveSession(created.key, !sameKey)
       setDrawerOpen(false)
       setTab('chat')
     } catch (err) {
@@ -858,6 +881,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   async function removeSession(targetKey: string) {
     const { next_active } = await sessionsHook.remove(targetKey)
     drafts.current.delete(targetKey)
+    chatImages.clear(targetKey)
     if (targetKey === activeKeyRef.current) {
       const nextKey = next_active?.key ?? scopeKey
       switchActiveSession(nextKey, false)
@@ -1369,7 +1393,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
               )}
               {displayExchanges.map(item => {
                 const fresh = item.fresh && !reduce && !preview
-                const info = errorCopy(item.error?.code)
+                const info = errorCopy(item.error?.code ?? item.error_code)
                 const actions: ErrorAction[] = info.action && info.action !== 'edit' ? [info.action, 'edit'] : ['edit']
                 const action = preview ? null : item.action
                 const operation = operationOwners.get(item.operation_id ?? '') === item.id
@@ -1377,25 +1401,28 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 const target = action?.step_id && binding.editor.workflow.steps.find(node => node.id === action.step_id && node.enabled)
                 const cmdParts = splitCommandBubble(item.user)
                 return <div key={item.id} className="agent-exchange">
-                  <motion.p
+                  <motion.div
                     className="agent-user"
                     data-user-content=""
                     data-command={cmdParts ? '' : undefined}
-                    style={{ originX: 1, originY: 1, whiteSpace: 'pre-wrap' }}
+                    style={{ originX: 1, originY: 1 }}
                     initial={fresh ? { opacity: 0, y: 8, scale: .98 } : false}
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     transition={panelTransition}
                   >
-                    {cmdParts ? <><span className="agent-cmd">{cmdParts.cmd}</span>{cmdParts.rest}</> : item.user}
-                  </motion.p>
+                    <ChatImages session={preview?.session.key ?? activeKey} entries={(item.attachments ?? []).map((image, index) =>
+                      ({ key: String(index), image, name: image.name, size: image.size }))} />
+                    {cmdParts ? <span style={{ whiteSpace: 'pre-wrap' }}><span className="agent-cmd">{cmdParts.cmd}</span>{cmdParts.rest}</span>
+                      : <ChatMarkdown text={item.user} />}
+                  </motion.div>
                   {item.instructions && <details className="agent-writing-guide">
                     <summary>写作要求{item.images?.length ? ` · ${item.images.length} 张参考图` : ''}</summary>
                     <div style={{ whiteSpace: 'pre-wrap' }}>{[...(item.images ?? []), item.instructions].join('\n')}</div>
                   </details>}
                   {!!item.tools.length && <ToolBadges tools={item.tools} fresh={!!fresh} />}
-                  {item.answer && <motion.p className="agent-answer" data-user-content="answer" style={{ whiteSpace: 'pre-wrap' }}
+                  {item.answer && <motion.div className="agent-answer" data-user-content="answer"
                     initial={fresh ? { opacity: 0, y: 4 } : false} animate={{ opacity: 1, y: 0 }}
-                    transition={reduce ? instant : fade}>{item.answer}</motion.p>}
+                    transition={reduce ? instant : fade}><ChatMarkdown text={item.answer} /></motion.div>}
                   {item.applied && <motion.span className="tag ok agent-applied" initial={fresh ? { opacity: 0, scale: .9 } : false}
                     animate={{ opacity: 1, scale: 1 }} transition={reduce ? instant : { ...springSmall, delay: .05 }}>
                     <Check size={12} />{item.applied}
@@ -1405,14 +1432,14 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     beforeWrite={() => latest.current.beforeSend?.() ?? Promise.resolve(true)}
                     onUpdate={(update, output) => latest.current.onShotUpdate?.(update, output)}
                     onChange={updateProposal}
-                    onRegenerateComposer={() => void send(proposal.target.instruction)}
+                    onRegenerateComposer={() => void send(proposal.target.instruction, false, undefined, item.attachments)}
                     onDismiss={() => dismissProposal(item.id, proposal.proposal_id)} />)}
                   {operation && <OperationCard key={operation.operation_id} operation={operation}
                     update={next => rememberOperations([next])} animateEntry={!!item.fresh && !preview} disabled={!!preview || locked || !connected}
                     reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />}
                   {!preview && <AnimatePresence initial={false}>
                     {item.state === 'stale' && <ConflictBar key="stale" conflict={{ kind: 'stale' }} disabled={locked || busy || !connected}
-                      onRegenerate={() => { amend(item.id, { state: 'done' }); void send(item.user) }}
+                      onRegenerate={() => { amend(item.id, { state: 'done' }); void send(item.user, false, undefined, item.attachments) }}
                       onKeep={() => amend(item.id, { state: 'done' })} />}
                   </AnimatePresence>}
                   {item.state === 'error' && !item.instructions && <div className="agent-error" role="alert">
@@ -1426,7 +1453,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     transition={reduce ? instant : { ...fade, delay: .25 }}>
                     <span className="spinner" />{stopping ? chat.status.stopping : chat.status.working}
                   </motion.span>}
-                  {item.state === 'stopped' && <span className="agent-stopped">{chat.status.stopped}</span>}
+                  {item.state === 'stopped' && <span className="agent-stopped">{chat.status.stopped}
+                    {!preview && !item.instructions && <button type="button" className="mini-link" disabled={locked || busy || !connected}
+                      onClick={() => errorAction('retry', item)}>{ERROR_ACTION_LABELS.retry}</button>}
+                  </span>}
                   {action && item.version === activeVersion && (!action.step_id || target) && binding.status !== 'running' &&
                     <button type="button" className="btn sm" disabled={busy || locked} onClick={() => {
                       binding.run(action)
@@ -1473,6 +1503,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           </div>
           <AgentComposer
             textareaRef={composer}
+            session={activeKey}
+            images={chatImages}
             value={input}
             onChange={setInput}
             placeholder={composerPlaceholder}
@@ -1481,7 +1513,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             stopping={stopping}
             commands={commands}
             commandState={commandState}
-            onSubmit={text => void send(text, true)}
+            onSubmit={text => void send(text, true, undefined, chatImages.entries.flatMap(entry => entry.image ? [entry.image] : []))}
             onCommand={(cmd, args) => void handleCommand(cmd, args)}
             onStop={() => void stop()}
             slashOpen={slashOpen}

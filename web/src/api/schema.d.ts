@@ -48,6 +48,8 @@ export interface components {
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
             operation_id?: string | null;
+            /** Attachments */
+            attachments?: components["schemas"]["ChatImageRef"][];
             /**
              * State
              * @constant
@@ -183,6 +185,8 @@ export interface components {
         AgentTurn: {
             /** Message */
             message: string;
+            /** Images */
+            images?: (components["schemas"]["ChatImageUpload"] | components["schemas"]["ChatImageRef"])[];
             /** History */
             history?: components["schemas"]["AgentMessage"][];
             /** Workflow */
@@ -278,6 +282,22 @@ export interface components {
             ok: boolean;
             /** Custom */
             custom: components["schemas"]["WorkflowDefinition"][];
+        };
+        /** ChatImageRef */
+        ChatImageRef: {
+            /** Name */
+            name: string;
+            /** Id */
+            id: string;
+            /** Size */
+            size: number;
+        };
+        /** ChatImageUpload */
+        ChatImageUpload: {
+            /** Name */
+            name: string;
+            /** Data Url */
+            data_url: string;
         };
         /** Cleanup */
         Cleanup: {
@@ -1983,6 +2003,8 @@ export interface components {
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
             operation_id?: string | null;
+            /** Attachments */
+            attachments?: components["schemas"]["ChatImageRef"][];
             /**
              * State
              * @enum {string}
@@ -1992,6 +2014,8 @@ export interface components {
             instructions?: string | null;
             /** Images */
             images?: string[];
+            /** Error Code */
+            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
         };
         /** TokenState */
         TokenState: {

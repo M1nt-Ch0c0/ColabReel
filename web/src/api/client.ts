@@ -123,6 +123,7 @@ async function agentTurn(body: AgentTurnBody, signal: AbortSignal, receive: (eve
 
 /** 媒体地址。mock 模式由 mock 层生成 data/blob URL */
 export const media = {
+  chatImage: (key: string, id: string) => (__MOCK__ ? mockMedia.chatImage(key, id) : `api/workflows/agent/conversations/${enc(key)}/images/${enc(id)}`),
   round: (id: string, v?: number) => (__MOCK__ ? mockMedia.round(id) : `api/rounds/${id}${v ? `?v=${v}` : ''}`),
   thumb: (r: Round) => (__MOCK__ ? mockMedia.thumb(r.id) : r.has_thumb ? `api/rounds/${r.id}/thumb?v=${r.mtime}` : `api/rounds/${r.id}`),
   download: (id: string) => (__MOCK__ ? mockMedia.round(id) : `api/rounds/${id}?download=1`),
@@ -133,6 +134,7 @@ export const media = {
   assetThumb: (runId: string, f: string) => (__MOCK__ ? mockMedia.ref(f) : `api/workflows/runs/${enc(runId)}/assets/${enc(f)}?thumb=1`),
 }
 export const mockMedia = {
+  chatImage: (_key: string, _id: string) => '',
   round: (_id: string) => '', thumb: (_id: string) => '', ref: (_k: string) => '',
 }
 

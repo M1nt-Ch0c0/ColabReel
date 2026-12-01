@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import agent_plugins
 from .agent_tools import EditorTools
+from .chat_images import prune_images, save_images
 from .dsh_daemon import SYSTEM
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
@@ -46,11 +47,12 @@ def recent_exchanges(root, key):
 def _remember(root, key, exchange):
     directory = agent_plugins.private_dir(agent_plugins.profile_home(root) / "conversations") / key
     agent_plugins.private_dir(directory)
-    rows = recent_exchanges(root, key)
+    rows = [*recent_exchanges(root, key)[-23:], exchange]
     agent_plugins.write_private(
         directory / "recent.json",
-        json.dumps([*rows[-23:], exchange], ensure_ascii=False),
+        json.dumps(rows, ensure_ascii=False),
     )
+    prune_images(root, key, rows)
 
 
 def _history(rows):
@@ -110,6 +112,10 @@ class HarnessSessions:
     def timeline_activity(self, key: str):
         with self.lock:
             return self.prompt_exchanges.get(key), key in self.active_turns or key in self.shot_rewrites
+
+    def publish_exchange(self, key, exchange):
+        with self.lock:
+            self.prompt_exchanges[key] = exchange
 
     def clear_turn(self, key: str):
         with self.lock:
@@ -253,6 +259,7 @@ async def turn_events(
     *,
     session_scope=None,
     command=None,
+    images=(),
 ):
     loop = asyncio.get_running_loop()
     queue = asyncio.Queue()
@@ -273,6 +280,7 @@ async def turn_events(
         metrics = None
         editor.cancel = cancel
         registered = False
+        row = {"id": exchange_id, "user": prompt, "answer": "", "tools": tools_used, "state": "working"}
         try:
             dsh_provider, dsh_model, display_model, secrets_tuple = _resolve_model_for_turn(runtime)
             editor.model = display_model
@@ -285,10 +293,19 @@ async def turn_events(
             elif conversation_key and editor.workspace == "workflow" and runtime.workflows.get_run(conversation_key):
                 raise HarnessError("draft_already_saved", details={"run_id": conversation_key})
 
-            runtime.harness_sessions.register_turn(session_key, turn_id, cancel)
+            runtime.harness_sessions.register_turn(session_key, exchange_id, cancel)
             registered = True
+            if conversation_key:
+                if images:
+                    save_images(runtime.root, conversation_key, images)
+                    row["attachments"] = [ref.model_dump() for ref, _ in images]
+                runtime.harness_sessions.publish_exchange(session_key, row.copy())
 
             def publish(event):
+                if event["type"] == "text_delta":
+                    row["answer"] += event["text"]
+                    if conversation_key:
+                        runtime.harness_sessions.publish_exchange(session_key, row.copy())
                 if event["type"] == "session" and event.get("model"):
                     editor.model = event["model"]
                 if event["type"] in ("tool", "_usage"):
@@ -315,38 +332,13 @@ async def turn_events(
                 command=command,
                 provider=dsh_provider,
                 model=dsh_model,
+                images=[(ref.name, raw) for ref, raw in images],
             )
             if cancel.is_set():
                 raise HarnessError("turn_stopped")
             # Older hosts can acknowledge a blocked turn with an empty success.
             if not answer.strip() and not tools_used:
                 raise HarnessError("model_error")
-            if conversation_key:
-                try:
-                    _remember(runtime.root, conversation_key, {
-                        "id": exchange_id,
-                        "user": prompt,
-                        "answer": answer,
-                        "tools": tools_used,
-                        "state": "done",
-                        "operation_id": editor.operation_ids[-1] if editor.operation_ids else None,
-                        "proposal_ids": list(dict.fromkeys(editor.proposal_ids))[-2:],
-                    })
-                except (ValueError, OSError) as exc:
-                    runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
-                store = getattr(runtime, "harness_store", None)
-                if store is not None:
-                    touched = store.touch_session(
-                        conversation_key,
-                        scope=session_scope or editor.run_id or conversation_key,
-                        workspace=editor.workspace,
-                        run_id=editor.run_id,
-                        title=prompt.strip()[:48],
-                        preview=answer,
-                        increment_count=True,
-                        activate=True,
-                    )
-                    emit({"type": "session", "key": conversation_key, "title": touched["title"]})
             proposal_ids = list(dict.fromkeys(editor.proposal_ids))[-2:]
             store = getattr(runtime, "harness_store", None)
             proposals = [store.public_proposal(p) for pid in proposal_ids if store and (p := store.get_proposal(pid))]
@@ -374,6 +366,27 @@ async def turn_events(
             result = HarnessError("internal_error").event()
         finally:
             if registered:
+                if conversation_key:
+                    if result["type"] == "done":
+                        row.update(state="done", answer=result["message"])
+                    else:
+                        row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
+                    row.update(operation_id=editor.operation_ids[-1] if editor.operation_ids else None,
+                               proposal_ids=list(dict.fromkeys(editor.proposal_ids))[-2:])
+                    try:
+                        _remember(runtime.root, conversation_key, row)
+                        if row.get("attachments"):
+                            result["attachments"] = row["attachments"]
+                        store = getattr(runtime, "harness_store", None)
+                        if store is not None:
+                            touched = store.touch_session(
+                                conversation_key, scope=session_scope or editor.run_id or conversation_key,
+                                workspace=editor.workspace, run_id=editor.run_id, title=prompt.strip()[:48],
+                                preview=row["answer"], increment_count=True, activate=True,
+                            )
+                            emit({"type": "session", "key": conversation_key, "title": touched["title"]})
+                    except Exception as exc:
+                        runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
                 runtime.harness_sessions.clear_turn(session_key)
                 if not conversation_key and getattr(runtime, "dsh", None) is not None:
                     runtime.dsh.forget(session_key)

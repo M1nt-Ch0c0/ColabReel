@@ -52,7 +52,7 @@ def _ws_bridge_url(http_url: str) -> str:
 
 
 @contextmanager
-def stateful_model(directory, *, runtime=None, url: str | None = None):
+def stateful_model(directory, *, runtime=None, url: str | None = None, turn_reply=None):
     """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""
     del directory
     state = SimpleNamespace(
@@ -245,7 +245,9 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
                         return
 
                     await emit({"type": "usage", "hit": 8, "miss": 6})
-                    if "USE_CREATIVE_TOOL " in message:
+                    if turn_reply is not None:
+                        answer = await turn_reply(payload, emit)
+                    elif "USE_CREATIVE_TOOL " in message:
                         encoded = message.split("USE_CREATIVE_TOOL ", 1)[1]
                         (tool_name, arguments), _ = json.JSONDecoder().raw_decode(encoded)
                         rpc_res = await rpc_to_studio(sock, "/tool", {

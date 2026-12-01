@@ -1,11 +1,14 @@
 // 假后端：实现 docs/API.md 的全部行为，让前端在没有 Python 服务的情况下完整可验收。
 // 生成任务按真实阶段推进（排队 → 拉起实例 → 上传 → 生成 → 回传），工作流逐步执行并产出示例图。
 import { makeArt } from './art'
+import { openChatHistory, readChatImages, saveChatHistory } from './chatHistory'
+import { checkChatImage, MAX_CHAT_BYTES, MAX_CHAT_IMAGES } from '../lib/chatImages'
+import { requestId } from '../lib/util'
 import type {
   ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, Job, Lora, ProxyState, ProxyTest, References, RewriteBody,
   Round, RoundsStats, Status, StepCatalogItem, StudioPreset, WfDef, WfRun, WfStep, WorkflowActive,
   LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, AgentSession, CreateSessionBody,
-  DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentTelemetry, Proposal, ProposalAction,
+  ChatImageRef, DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentTelemetry, Proposal, ProposalAction,
   RewriteInput, Shot, ShotConflict, ShotEdit, ShotField, ShotWriteResult,
   ComposerPatch, ComposerPrompt, EditMask, MaskRecord, Operation, OperationItem,
 } from '../api/types'
@@ -645,6 +648,29 @@ const mockDshStatus: DshStatus = {
 const conversations = new Map<string, SavedAgentExchange[]>()
 const activeRewrites = new Map<string, string>()
 const mockSessions = new Map<string, AgentSession>()
+const chatImages = new Map<string, Map<string, string>>()
+
+export const chatImageUrl = (key: string, id: string) => chatImages.get(key)?.get(id) ?? ''
+
+async function loadChatImages(key: string) {
+  if (!chatImages.has(key)) {
+    const saved = await readChatImages(key)
+    if (!chatImages.has(key)) chatImages.set(key, saved)
+  }
+}
+
+function persistChat(scope: string, key?: string, options: { deleted?: string; newImages?: boolean } = {}) {
+  const rows = key ? conversations.get(key) ?? [] : []
+  const images = key ? chatImages.get(key) : undefined
+  const retained = new Set(rows.flatMap(row => (row.attachments ?? []).map(image => image.id)))
+  let imagesChanged = options.newImages
+  if (images) for (const id of images.keys()) {
+    if (!retained.has(id)) { images.delete(id); imagesChanged = true }
+  }
+  const operations = [...mockOperations.values()].filter(op => op.scope_key === key)
+  return saveChatHistory([...mockSessions.values()].filter(s => s.scope === scope), key ? { key, rows, operations } : undefined,
+    imagesChanged ? images : undefined, options.deleted)
+}
 
 function writingKey(scope: string, requested?: string | null) {
   if (requested) return requested === scope || mockSessions.get(requested)?.scope === scope ? requested : null
@@ -658,6 +684,7 @@ function rememberWriting(scope: string, workspace: AgentSession['workspace'], us
     run_id: workspace === 'workflow' ? scope : null, active_operations: 0 })
   conversations.set(key, [...(conversations.get(key) ?? []).slice(-23), { id: mockId('', 32), user, answer,
     state: 'done', tools: [], proposals: cards, instructions: '根据当前创作要求给出完整成稿。' }])
+  void persistChat(scope, key)
 }
 const proposals = new Map<string, Proposal>()
 const adoptedProposals = new Map<string, ShotWriteResult>()
@@ -695,6 +722,8 @@ function updateMockOperation(op: Operation) {
       : states.has('done') ? 'partial' : states.has('unknown') ? 'unknown' : states.has('failed') ? 'failed' : 'canceled'
   op.done = op.items.filter(item => item.state === 'done').length
   op.updated_at = sec()
+  const session = mockSessions.get(op.scope_key)
+  if (session) void persistChat(session.scope, session.key)
 }
 
 function submitMockOperation(op: Operation, items: OperationItem[], retry: boolean) {
@@ -884,7 +913,7 @@ function mockTelemetry(): AgentTelemetry {
     proposal_outcomes: outcomes, proposal_adoption_rate: decided ? adopted / decided : 0 }
 }
 
-function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchParams) {
+async function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchParams) {
   const [section, id, action] = route
   if (section === 'operations') return mockOperationRoute(method, id, action, raw, q)
   if (section === 'masks') {
@@ -989,6 +1018,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
         active_operations: 0,
       }
       mockSessions.set(key, created)
+      await persistChat(b.scope)
       return ok(created)
     }
     if (method === 'POST' && id && action === 'activate') {
@@ -998,6 +1028,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
         if (s.scope === target.scope) s.active = s.key === id
       }
       target.updated_at = new Date().toISOString()
+      await persistChat(target.scope)
       return ok(target)
     }
   }
@@ -1005,10 +1036,12 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     if (method === 'POST' && action === 'composer') return ok({})
     if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
     if (method === 'GET' && (!action || action === 'timeline')) {
+      await loadChatImages(id)
       const rows = conversations.get(id) ?? []
       const exchanges = (action === 'timeline' ? rows : rows.filter(row => row.state === 'done')).map(row => ({
         id: row.id, user: row.user, answer: row.answer, tools: row.tools, state: row.state, operation_id: row.operation_id,
-        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images } : {}),
+        attachments: row.attachments ?? [],
+        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images, error_code: row.error_code } : {}),
         proposals: row.proposals?.flatMap(item => {
           const proposal = proposals.get(item.proposal_id)
           return proposal ? [proposalView(proposal)] : []
@@ -1020,11 +1053,13 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
       const deletedRow = mockSessions.get(id)
       mockSessions.delete(id)
       conversations.delete(id)
+      chatImages.delete(id)
       const peers = [...mockSessions.values()].reverse().filter(s => s.scope === deletedRow?.scope)
       const next_active = (deletedRow?.active
         ? peers.sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
         : peers.find(s => s.active)) ?? null
       if (next_active) next_active.active = true
+      await persistChat(deletedRow?.scope ?? id, undefined, { deleted: id })
       return ok({ deleted: true, next_active })
     }
     if (method === 'POST' && action === 'stop') {
@@ -1035,7 +1070,10 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
   if (section === 'turn' && method === 'POST') {
     const start = performance.now()
     const turn = body<AgentTurnBody>(raw)
-    if (!turn.message?.trim() || !Array.isArray(turn.workflow?.steps)) return agentError(400, 'invalid_argument')
+    const inputs = turn.images ?? []
+    if (typeof turn.message !== 'string' || (!turn.message.trim() && !inputs.length) || !Array.isArray(turn.workflow?.steps) ||
+        !Array.isArray(inputs) || inputs.length > MAX_CHAT_IMAGES || (inputs.length && turn.command)) return agentError(400, 'invalid_argument')
+    if (!turn.message.trim()) turn.message = C.agent.composer.imagePrompt
     if (!mockDshStatus.connected) return agentError(409, 'plugin_unavailable', { reason: 'host_disconnected' })
     if (!mockDshStatus.routable && !S.llm.active) return agentError(400, 'model_unconfigured')
     const scopeKey = turn.run_id || turn.composer_scope || (turn.draft_id && 'wr_' + turn.draft_id) || ''
@@ -1044,13 +1082,31 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     if (run && !turn.run_id) return agentError(409, 'draft_already_saved', { run_id: run.id })
     if (!run && turn.run_id) return agentError(404, 'not_found')
 
+    if (key) await loadChatImages(key)
+    const attachments: ChatImageRef[] = []
+    const files = new Map<string, string>()
+    let total = 0
+    for (const input of inputs) {
+      if (!input?.name?.trim() || input.name.length > 120) return agentError(400, 'invalid_argument')
+      const id = 'id' in input ? input.id : requestId() + requestId()
+      const data = 'id' in input ? chatImageUrl(key, id) : input.data_url
+      if (!data) return agentError(400, 'media_invalid')
+      try {
+        const size = await checkChatImage(data)
+        total += size
+        if (total > MAX_CHAT_BYTES || ('id' in input && size !== input.size)) return agentError(400, 'media_invalid')
+        attachments.push({ id, name: input.name, size })
+        files.set(id, data)
+      } catch { return agentError(400, 'media_invalid') }
+    }
+
     const { topic, workflow } = structuredClone(turn)
     const script = workflow.steps.find(item => item.type === 'llm_script' && item.id === turn.selected_step)
       ?? workflow.steps.find(item => item.type === 'llm_script')
     const targetCount = [3, 5].find(count => C.agent.suggestions.sceneCount(count).prompt === turn.message)
     const changed = targetCount !== undefined && script !== undefined && run?.status !== 'running'
     let name = changed ? 'studio_edit_workflow' : 'studio_read_workflow'
-    let answer: string = C.board.hint
+    let answer: string = attachments.length ? `收到了 **${attachments.length} 张图片**。` : C.board.hint
     let proposal: Proposal | undefined
     let code: AgentErrorCode | undefined
     let operation: Operation | undefined
@@ -1106,8 +1162,11 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     const cards = proposal ? [proposal] : []
     recordMockUse(name, start, code, proposal?.proposal_id)
     if (key) {
+      const savedFiles = chatImages.get(key) ?? new Map<string, string>()
+      for (const [id, data] of files) savedFiles.set(id, data)
+      chatImages.set(key, savedFiles)
       conversations.set(key, [...(conversations.get(key) ?? []).slice(-23),
-        { id: exchangeId, user: turn.message, answer, tools, state: 'done', proposals: cards, operation_id: operation?.operation_id }])
+        { id: exchangeId, user: turn.message, answer, attachments, tools, state: 'done', proposals: cards, operation_id: operation?.operation_id }])
       const effScope = scopeKey || key
       for (const s of mockSessions.values()) {
         if (s.scope === effScope) s.active = false
@@ -1126,6 +1185,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
         run_id: turn.run_id ?? null,
         active_operations: 0,
       })
+      await persistChat(effScope, key, { newImages: inputs.some(input => 'data_url' in input) })
     }
     return ok([
       { type: 'started', model: mockDshStatus.default_model?.model || 'mock' },
@@ -1133,7 +1193,9 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
       ...tools.map(row => ({ type: 'tool' as const, ...row,
         ...(operation ? { operations: [structuredClone(operation)] } : {}), ...(composerPatch ? { composer_patch: composerPatch } : {}) })),
       ...(key ? [{ type: 'session' as const, key, title: mockSessions.get(key)?.title || '' }] : []),
+      { type: 'text_delta', text: answer },
       { type: 'done', message: answer, editor: changed ? { topic, workflow } : null,
+        ...(key && attachments.length ? { attachments } : {}),
         run_request: changed && run && script ? { step_id: script.id, single_step: true } : null,
         base_revision: run ? mockRevision(run) : null, proposals: cards, operations: operation ? [structuredClone(operation)] : [], composer_patch: composerPatch },
     ] satisfies AgentEvent[])
@@ -1583,7 +1645,12 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       if (seg.length === 3 && method === 'DELETE') {
         if (run.status === 'running') return err(409, '运行中不能删除')
         S.runs = S.runs.filter(item => item.id !== run.id)
-        conversations.delete(run.id)
+        for (const session of [...mockSessions.values()].filter(row => row.scope === run.id)) {
+          conversations.delete(session.key)
+          chatImages.delete(session.key)
+          mockSessions.delete(session.key)
+          await persistChat(run.id, undefined, { deleted: session.key })
+        }
         return ok({ ok: true })
       }
       const action = seg[3]
@@ -1693,7 +1760,14 @@ function setMockVideo(url: string, source: string, bytes: number, duration: numb
   return ok({ references: refsReport() })
 }
 
-export function boot() {
+export async function boot() {
+  const saved = await openChatHistory()
+  for (const session of saved.sessions) mockSessions.set(session.key, session)
+  for (const chat of saved.history) {
+    conversations.set(chat.key, chat.rows)
+    for (const op of chat.operations) mockOperations.set(op.operation_id, op)
+    for (const row of chat.rows) for (const p of row.proposals ?? []) proposals.set(p.proposal_id, p)
+  }
   for (const s of SEED_ROUNDS) {
     const url = makeArt({ w: s.w, h: s.h, seed: s.seed, label: s.kind === 'video' ? `${s.dur}s` : '', video: s.kind === 'video' })
     S.urls[s.id] = url

@@ -400,10 +400,11 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `model_error`，消息说明本轮被 DSH 阻止。未连接宿主助手时返回 409 `plugin_unavailable`。 |
+| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `model_error`，消息说明本轮被 DSH 阻止。未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
 | GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 `writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |
+| GET | `/agent/conversations/{key}/images/{image_id}` | 登录后读取该会话的聊天图片原件。删除会话或最后一条引用该图的消息退出最近 24 轮历史后，图片随之清理。 |
 | DELETE | `/agent/conversations/{key}` | 删除对话。删除当前对话后，`next_active` 返回同一工作区最近更新的剩余对话，删到最后一条时返回 `null`。删除其他对话会保留当前选择。回复进行中返回 409 `session_busy`。 |
 | GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
 | POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |
@@ -431,6 +432,10 @@ H="Authorization: Bearer $QP_TOKEN"
 | GET | `/agent/masks/{mask_id}` | 读取蒙版笔迹，供画笔编辑器恢复。 |
 
 `tool` 事件保留 `op` 并可带操作或创作台补丁。`done` 可返回 `proposals`、`run_updated`、`operations`、`composer_patch` 和 `mask_editor`。创作台用发起时的修订号校验参数补丁。
+
+普通聊天的 `images` 按数组顺序传给宿主模型。新图使用 `{name, data_url}`，其中 `data_url` 是静态 PNG、JPEG 或 WebP 的 base64 数据 URL。每轮最多 4 张，单张最多 4 MiB、1600 万像素，原图合计最多 8 MiB。只发图片时可传空字符串 `message`。有会话编号时，成功事件和历史消息的 `attachments` 返回 `{id, name, size}`，其中 `size` 为原图字节数。同一会话重试可将这些引用原样放回 `images`。模型返回错误时，时间线上的 `error_code` 和附件可供重试。写作请求原有的 `images` 标签仍位于写作要求中。
+
+宿主提供增量文本时，客户端依次拼接 `{"type":"text_delta","text":"…"}`。终态 `done.message` 是完整 Markdown，单次返回全文的宿主也使用该字段。
 
 `studio_generation` 的提交操作按会话范围、工具动作和 `idempotency_key` 去重。同键同参数返回已有候选，同键异参返回工具错误 `invalid_argument`（进程内 ToolBridge 为 400，对外 `/agent/turn` 仍为 200 NDJSON 流中的失败 `tool` 事件）。批准前状态为 `awaiting_approval`。恢复时以预留任务编号向队列和作品核对，结果无法核实时显示 `unknown`，由账本保留记录。`studio_jobs` 的 `retry` 打开相应操作卡，用户可以确认重试单项或全部失败项。
 
