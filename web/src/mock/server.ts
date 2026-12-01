@@ -970,6 +970,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     }
   }
   if (section === 'conversations') {
+    if (method === 'POST' && action === 'composer') return ok({})
     if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
     if (method === 'GET' && (!action || action === 'timeline')) {
       const rows = conversations.get(id) ?? []

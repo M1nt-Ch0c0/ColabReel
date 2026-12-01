@@ -76,6 +76,27 @@ class HarnessError(Exception):
         return {"type": "error", "code": self.code, "message": self.message}
 
 
+def invalid_argument(reason: str, *fields: str, hint: str = "") -> HarnessError:
+    details = {"reason": reason}
+    if fields:
+        details["fields"] = list(fields)
+    if hint:
+        details["hint"] = hint
+    return HarnessError("invalid_argument", details=details)
+
+
+def validation_error(errors, *, prefix=(), strip_source=False):
+    fields = []
+    reasons = []
+    for error in errors:
+        location = error["loc"][1:] if strip_source else error["loc"]
+        field = ".".join(str(part) for part in (*prefix, *location)) or "body"
+        if field not in fields:
+            fields.append(field)
+        reasons.append(f"{field} {error['msg']}")
+    return invalid_argument("，".join(reasons), *fields)
+
+
 def host_disconnected_error() -> HarnessError:
     return HarnessError("plugin_unavailable", message="助手端还没连上", details={"reason": "host_disconnected"})
 

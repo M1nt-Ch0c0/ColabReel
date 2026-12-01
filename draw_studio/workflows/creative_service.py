@@ -10,7 +10,7 @@ from .. import media
 from ..errors import StateConflict
 from ..generation.catalog import COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS
 from ..generation.parameters import normalize_job, normalize_loras, parse_model_link
-from .harness_errors import HarnessError
+from .harness_errors import HarnessError, invalid_argument
 from .operation_service import MaskId, MaskInput, round_media
 from .shot_service import RoundId
 
@@ -162,12 +162,12 @@ def edit_media(runtime, data: MediaEdit):
             elif op == "extract_frame" and set(args) <= {"position", "time_s"}:
                 position = args.get("position", "time" if "time_s" in args else "first")
                 if position == "time" and "time_s" not in args:
-                    raise HarnessError("invalid_argument")
+                    raise invalid_argument("按时间取帧需要 time_s", "time_s")
                 new_id = media.video_frame(runtime.store, rid, source, position, args.get("time_s", 0))
             elif op == "clip_video" and {"start_s", "end_s"} <= set(args) <= {"start_s", "end_s", "mute"}:
                 new_id = media.video_clip(runtime.store, rid, source, args["start_s"], args["end_s"], args.get("mute", False))
             else:
-                raise HarnessError("invalid_argument")
+                raise invalid_argument(f"{op} 的字段组合无效", "op", *sorted(args))
         except (ValueError, OSError) as exc:
             raise HarnessError("media_invalid") from exc
     return {"round_id": new_id}
@@ -186,22 +186,22 @@ def references(runtime, data: ReferencesAction):
     op, slot = data.op, data.slot
     if op == "read":
         if data.model_fields_set != {"op"}:
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("读取参考图只需 op", *sorted(data.model_fields_set - {"op"}))
         return studio.refs_report()
     if not slot:
-        raise HarnessError("invalid_argument")
+        raise invalid_argument("修改参考素材需要指定槽位", "slot")
     with studio._lock:
         try:
             if op == "use_round" and data.round_id:
                 with runtime.store._lock:
                     if data.reference_id:
                         if slot != "first" or data.append is not None:
-                            raise HarnessError("invalid_argument")
+                            raise invalid_argument("原位替换仅适用于 first 槽，需省略 append", "slot", "append")
                         path = round_media(runtime.store, data.round_id, "image")
                         studio.replace_ref(data.reference_id, path.read_bytes(), f"round:{data.round_id}")
                     else:
                         if slot != "first" and data.append is not None:
-                            raise HarnessError("invalid_argument")
+                            raise invalid_argument("只有 first 槽支持 append", "append")
                         studio.use_round(data.round_id, slot, append=bool(data.append))
             elif op in ("remove", "clear") and not data.round_id and data.append is None:
                 if slot == "video":
@@ -209,20 +209,20 @@ def references(runtime, data: ReferencesAction):
                     if op == "remove" and (not data.reference_id or not entry):
                         raise HarnessError("not_found")
                     if op == "clear" and data.reference_id:
-                        raise HarnessError("invalid_argument")
+                        raise invalid_argument("清空槽位无需 reference_id", "reference_id")
                     if entry:
                         studio.clear_video_ref(data.reference_id or entry["id"])
                 elif op == "remove" and slot == "first":
                     if not data.reference_id:
-                        raise HarnessError("invalid_argument")
+                        raise invalid_argument("移除单张参考图需要 reference_id", "reference_id")
                     if not studio.remove_ref(data.reference_id):
                         raise HarnessError("not_found")
                 elif not data.reference_id and (op == "clear" or slot == "last"):
                     studio.clear_ref(slot)
                 else:
-                    raise HarnessError("invalid_argument")
+                    raise invalid_argument(f"{slot} 槽的 {op} 操作无需 reference_id", "reference_id")
             else:
-                raise HarnessError("invalid_argument")
+                raise invalid_argument(f"{op} 的参考素材参数无效", "op", "round_id", "slot")
         except StateConflict as exc:
             raise HarnessError("revision_conflict") from exc
         except (RuntimeError, ValueError, OSError) as exc:
@@ -245,7 +245,7 @@ def library_action(store, data: LibraryAction):
         return {"rounds": [{key: item.get(key) for key in ("id", "kind", "deleted_at", "starred")}
                            for item in page[data.offset:data.offset + data.limit]], "total": len(page)}
     if not rid or data.model_fields_set & {"offset", "limit"}:
-        raise HarnessError("invalid_argument")
+        raise invalid_argument("操作单件作品需要 round_id，分页仅用于 list_trash", "round_id", *sorted(data.model_fields_set & {"offset", "limit"}))
     if op == "star":
         starred = data.starred is not False
         if store.set_star(rid, starred):
@@ -256,7 +256,7 @@ def library_action(store, data: LibraryAction):
         if op == "restore" and store.restore([rid])["restored"]:
             return {"round_id": rid, "state": "restored"}
     else:
-        raise HarnessError("invalid_argument")
+        raise invalid_argument("只有 star 操作接受 starred", "starred")
     raise HarnessError("not_found")
 
 
@@ -272,7 +272,7 @@ def presets(runtime, args):
     if op == "parse_comfy_link" and extra == {"url"} and isinstance(args["url"], str):
         return {"spec": parse_model_link(args["url"])}
     if group not in ("studio", "comfy") or op not in ("list", "save", "delete"):
-        raise HarnessError("invalid_argument")
+        raise invalid_argument("预设类型或操作无效；解析模型链接需要 url", "op", "kind")
     builtin, read, save, remove = (
         (STUDIO_BUILTIN_PRESETS, studio.studio_presets, studio.save_studio_preset, studio.delete_studio_preset)
         if group == "studio" else (COMFY_BUILTIN_PRESETS, studio.comfy_presets, studio.save_comfy_preset, studio.delete_comfy_preset)
@@ -284,7 +284,7 @@ def presets(runtime, args):
         allowed = {"id", "name", "mode", "width", "height", "steps", "cfg", "loras", "negative", "engine",
                    "model", "comfy", "workflow", "video_task", "num_frames", "offload_mode", "h3_precision"}
         if p.keys() - allowed:
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("预设含有不支持的字段", *(f"preset.{key}" for key in sorted(p.keys() - allowed)))
         if "id" in p and not any(item["id"] == p["id"] for item in read()):
             raise HarnessError("not_found")
         return {"preset": save(p)[0]}
@@ -292,11 +292,11 @@ def presets(runtime, args):
         pid = args["preset_id"]
         prefix = "sp" if group == "studio" else "cp"
         if not isinstance(pid, str) or not re.fullmatch(prefix + r"_[A-Za-z0-9_-]{4,40}", pid):
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("预设编号和预设类型不匹配", "preset_id")
         if not remove(pid)[0]:
             raise HarnessError("not_found")
         return {"deleted": pid}
-    raise HarnessError("invalid_argument")
+    raise invalid_argument(f"{op} 的预设参数无效", "op", *sorted(extra))
 
 
 def merge_spec(*layers):
@@ -315,7 +315,7 @@ def merge_spec(*layers):
 def generation(editor, args):
     op = args["op"]
     if op not in ("edit_composer", "prepare", "submit_image", "submit_video"):
-        raise HarnessError("invalid_argument")
+        raise invalid_argument("未知生成操作", "op")
     raw_spec = args.get("spec", {})
     clear_mask = isinstance(raw_spec, dict) and "mask_id" in raw_spec and raw_spec["mask_id"] is None
     changes = GenerationSpec.model_validate(raw_spec).model_dump(exclude_none=True)
@@ -325,16 +325,22 @@ def generation(editor, args):
     if op in ("submit_image", "submit_video"):
         mode = op.removeprefix("submit_")
         if changes.get("mode", mode) != mode:
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("提交操作与生成模式不一致", "op", "spec.mode")
     checked_fields = set(changes) | ({"mask_id"} if clear_mask else set())
-    if checked_fields & (VIDEO_FIELDS if mode == "image" else IMAGE_FIELDS):
-        raise HarnessError("invalid_argument")
+    incompatible = checked_fields & (VIDEO_FIELDS if mode == "image" else IMAGE_FIELDS)
+    if incompatible:
+        raise invalid_argument(f"{mode} 模式不支持这些字段", *(f"spec.{key}" for key in sorted(incompatible)))
     service = editor.runtime.operations
     if op == "edit_composer":
-        if editor.workspace not in ("image", "video") or mode != editor.workspace or "idempotency_key" in args or not (changes or clear_mask):
-            raise HarnessError("invalid_argument")
-        if changes.keys() & REFERENCE_FIELDS:
-            raise HarnessError("invalid_argument")
+        if editor.workspace not in ("image", "video") or mode != editor.workspace:
+            raise invalid_argument(f"当前工作区为 {editor.workspace}，编辑创作台需要对应的图片或视频工作区",
+                                   "workspace", "spec.mode", hint="从对应创作台打开此会话")
+        if "idempotency_key" in args:
+            raise invalid_argument("只有提交生成时需要幂等键", "idempotency_key")
+        if not (changes or clear_mask):
+            raise invalid_argument("请在 spec 内填写要改的字段", "spec", hint='例如 {"op":"edit_composer","spec":{"prompt":"测试"}}')
+        if refs := changes.keys() & REFERENCE_FIELDS:
+            raise invalid_argument("请用 studio_references 调整参考素材", *(f"spec.{key}" for key in sorted(refs)))
         if mask_id := changes.get("mask_id"):
             service.get_mask(mask_id)
         prev_changes = (editor.composer_patch or {}).get("changes") or {}
@@ -383,7 +389,7 @@ def generation(editor, args):
         raw.pop("video_reference_id", None)
     if changes.keys() & {"video_round_id", "video_reference_id"}:
         if raw.get("workflow") != "ref2va" or changes.get("video_task") == "images":
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("参考视频需要 ref2va 工作流和视频参考任务", "spec.workflow", "spec.video_task")
         if raw.get("video_task") == "images":
             raw["video_task"] = "edit"
     implicit_video = (raw.get("video_task") in ("edit", "continue", "motion") and mode == "video"
@@ -392,12 +398,14 @@ def generation(editor, args):
         # The current slot is resolved after looking up the idempotency key.
         raw["video_reference_id"] = "v" + "0" * 32
     mask_id = raw.pop("mask_id", None)
+    if not (raw.get("prompt") or "").strip():
+        raise invalid_argument("提示词不能为空", "spec.prompt", hint="在当前创作台填写提示词，或传入 spec.prompt")
     normalized = _normalize(raw)
     if implicit_video:
         normalized.pop("video_reference_id")
     if op == "prepare":
         if "idempotency_key" in args:
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("预检无需幂等键", "idempotency_key")
         p, refs, last, video = service.prepare(normalized, mask_id)
         return {"parameters": {k: v for k, v in p.items() if k not in {"gpu", "gpu_pool", "auto_fallback", "poll_rounds", "poll_all_proxies", "edit_mask"}},
                 "references": {"images": len(refs), "last": bool(last), "video": bool(video), "mask": bool(mask_id)}}
@@ -447,13 +455,13 @@ def jobs(editor, args: JobAction):
             raise HarnessError("not_found")
         return {"job_id": job_id, "cancel_requested": True}
     if op not in ("read", "retry") or bool(operation_id) == bool(job_id):
-        raise HarnessError("invalid_argument")
+        raise invalid_argument("读取或重试需指定一个 job_id 或 operation_id", "job_id", "operation_id")
     operation = operations.get(operation_id, scope=editor.scope) if operation_id else operations.for_job(job_id, scope=editor.scope)
     if op == "retry":
         if not operation:
             raise HarnessError("approval_required")
         if not any(item["state"] == "failed" and (not job_id or item["job_id"] == job_id) for item in operation["items"]):
-            raise HarnessError("invalid_argument")
+            raise invalid_argument("只有已失败的任务可以重试", "op")
         editor.operation_ids.append(operation["operation_id"])
         return {"operation": operation, "retry_requires_approval": True}
     if operation:
@@ -466,7 +474,7 @@ def jobs(editor, args: JobAction):
 def prepare_mask(editor, args):
     rid = args["source_id"]
     if not editor.runtime.store.valid_id(rid):
-        raise HarnessError("invalid_argument")
+        raise invalid_argument("需要有效的图片作品编号", "source_id")
     if "strokes" in args:
         mask = editor.runtime.operations.create_mask(MaskInput.model_validate(args))
         editor.mask_editor = {"source_id": rid, "mask_id": mask["mask_id"]}

@@ -92,7 +92,7 @@ interface Store {
   refresh: () => Promise<void>
   loadRounds: () => Promise<void>
   setWorkspace: (w: Workspace) => void
-  patchDraft: (p: Partial<Draft>) => void
+  patchDraft: (p: Partial<Draft>, revision?: string) => void
   openSheet: (s: SheetName, args?: Record<string, unknown>) => void
   closeSheet: () => void
   toast: (text: string, kind?: ToastItem['kind'], undo?: ToastItem['undo']) => void
@@ -129,6 +129,9 @@ function shouldNotifyError(st: Status, previous: Status | null) {
 
 // 初始状态在模块加载时读取 localStorage，必须先把旧 key 搬过来。
 migrateLocalStorage()
+const { draftRevision: savedRevision, ...savedDraft } = lsGet<Partial<Draft> & { draftRevision?: string }>(LS_KEYS.draft, {}) ?? {}
+const initialRevision = savedRevision && /^[a-f0-9]{32}$/.test(savedRevision) ? savedRevision : requestId()
+if (initialRevision !== savedRevision) lsSet(LS_KEYS.draft, { ...savedDraft, draftRevision: initialRevision })
 
 export const useStore = create<Store>((set, get) => ({
   booted: false, bootError: '', statusError: '',
@@ -137,8 +140,8 @@ export const useStore = create<Store>((set, get) => ({
   logSeq: 0, logs: [],
   workspace: new URLSearchParams(location.search).has('workflow') ? 'workflow' : 'image',
   videoRefBusy: false,
-  draft: { ...EMPTY_DRAFT, ...lsGet<Partial<Draft>>(LS_KEYS.draft, {}) },
-  draftRevision: requestId(),
+  draft: { ...EMPTY_DRAFT, ...savedDraft },
+  draftRevision: initialRevision,
   sheet: null, sheetArgs: {},
   viewing: null,
   galleryFilter: { kind: '', starred: false, q: '' },
@@ -220,12 +223,16 @@ export const useStore = create<Store>((set, get) => ({
     } catch { /* 轮询会重试 */ }
   },
   setWorkspace: w => set({ workspace: w }),
-  patchDraft: p => {
+  patchDraft: (p, revision) => {
     const draft = { ...get().draft, ...p }
     if (p.useRef || p.chain) { draft.editMask = null; draft.maskId = null }
     if (Object.hasOwn(p, 'editMask') && !Object.hasOwn(p, 'maskId')) draft.maskId = null
-    set({ draft, draftRevision: requestId() })
-    clearTimeout(saveTimer); saveTimer = window.setTimeout(() => lsSet(LS_KEYS.draft, draft), 300)
+    const draftRevision = revision ?? requestId()
+    set({ draft, draftRevision })
+    clearTimeout(saveTimer)
+    const save = () => lsSet(LS_KEYS.draft, { ...draft, draftRevision })
+    if (revision) save()
+    else saveTimer = window.setTimeout(save, 300)
   },
   openSheet: (s, args = {}) => set({ sheet: s, sheetArgs: args }),
   closeSheet: () => set({ sheet: null, sheetArgs: {} }),
@@ -460,10 +467,11 @@ export function assistantComposerContext(): ComposerContext {
   }
 }
 
-export async function applyAssistantComposerPatch({ workspace, base_revision, changes }: ComposerPatch) {
+export async function applyAssistantComposerPatch({ workspace, base_revision, changes }: ComposerPatch, revision?: string,
+                                                 current = () => true) {
   const applies = () => {
     const s = useStore.getState()
-    return workspace === s.workspace && !!base_revision && base_revision === s.draftRevision
+    return current() && workspace === s.workspace && !!base_revision && base_revision === s.draftRevision
   }
   if (!applies()) return false
   const mask = changes.mask_id ? await api.wf.mask(changes.mask_id) : undefined
@@ -503,7 +511,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
       else patch.videoUseImages = changes.has_image
     }
   }
-  patchDraft(patch)
+  patchDraft(patch, revision)
   return true
 }
 

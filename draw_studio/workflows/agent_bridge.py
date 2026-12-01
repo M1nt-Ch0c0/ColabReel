@@ -14,8 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal
 
 from .agent_tools import TOOLS, EditorTools, editor_revision
+from .composer_sessions import read_composer, stage_composer, sync_composer
 from .engine import RUN_ID_RE
-from .harness_errors import HarnessError
+from .harness_errors import HarnessError, invalid_argument
 
 StopState = Literal["cancelled", "idle", "unconfirmed"]
 EPHEMERAL_CAP = 32
@@ -44,6 +45,13 @@ class ToolBridge:
 
     @contextmanager
     def bind(self, editor, emit, cancel, session_id=None):
+        if (session_id and not session_id.startswith("once-") and editor.workspace in ("image", "video")
+                and editor.composer and editor.composer.get("revision") and not editor.writing_only):
+            snapshot = {**editor.composer, "mode": editor.workspace}
+            synced = sync_composer(editor.runtime.harness_store, session_id, editor.composer_client, snapshot["revision"],
+                                   editor.workspace, snapshot, bind=True)
+            if synced.get("patch"):
+                raise HarnessError("revision_conflict", details={"reason": "创作台还有待接收的 DSH 修改，请在页面同步后重试"})
         with self.lock:
             if session_id:
                 self.active_turns[session_id] = (editor, emit, cancel)
@@ -68,6 +76,9 @@ class ToolBridge:
             return
         with self.lock:
             self._ephemeral_editors.pop(session_id, None)
+        if self.runtime is not None:
+            with self.runtime.harness_store.transaction() as db:
+                db.execute("DELETE FROM agent_composers WHERE key = ?", (session_id,))
 
     def _ephemeral_editor(self, session_id):
         if self.runtime is None:
@@ -160,6 +171,17 @@ class ToolBridge:
             editor, emit, _ = active
 
         with ephemeral_lock or nullcontext():
+            missing_composer = False
+            if ephemeral and session_id and not editor.run_id:
+                snapshot = read_composer(self.runtime.harness_store, session_id)
+                if snapshot:
+                    editor.workspace, editor.composer = snapshot["mode"], snapshot
+                else:
+                    session = self.runtime.harness_store.get_session(session_id)
+                    editor.workspace = session["workspace"] if session else "workflow"
+                    editor.composer = None
+                    missing_composer = session_id.startswith("cr_") or editor.workspace in ("image", "video")
+                editor.composer_patch = None
             if path == "/context":
                 return editor.context()
             turn_epoch = body.get("turn_epoch")
@@ -178,7 +200,16 @@ class ToolBridge:
             prev_refresh_run = editor.refresh_run
             prev_refresh_library = editor.refresh_library
             try:
+                if missing_composer and name == "studio_generation" and isinstance(args, dict) and args.get("op") == "edit_composer":
+                    raise invalid_argument("此会话尚未同步创作台草稿", "composer", hint="在图片或视频创作台打开此会话")
                 value = editor.call(name, args)
+                if missing_composer and name == "studio_read_context":
+                    value["hint"] = "在图片或视频创作台打开此会话以同步提示词"
+                    if not session:
+                        value["workspace"] = None
+                if ephemeral and name == "studio_generation" and "composer_patch" in value:
+                    stage_composer(self.runtime.harness_store, session_id, value["composer_patch"])
+                    value["delivery"] = "pending_browser"
                 if ephemeral and editor.run_id and editor.editor != editor.original:
                     config_update = {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]}
                     if snapshot_revision is not None:
