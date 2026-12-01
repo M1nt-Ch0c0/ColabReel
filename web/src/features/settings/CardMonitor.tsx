@@ -8,8 +8,12 @@ const POLL_MS = 5000
 const monitorUrl = (endpoint: string) => `#monitor=${encodeURIComponent(endpoint)}`
 type Reading = NonNullable<ResourceReport['reading']>
 
-export function CardMonitorLink({ session }: { session: ColabSession }) {
-  return <a className="btn sm" href={monitorUrl(session.endpoint)} aria-label={`查看 ${session.gpu} ${session.endpoint} 卡状态`}>监控</a>
+export function CardMonitorLink({ session }: { session?: ColabSession }) {
+  const label = session ? '监控（新标签页）' : '卡状态监控（新标签页）'
+  return <a href={session ? monitorUrl(session.endpoint) : '#monitor'} target="_blank" rel="noopener noreferrer"
+    className={session ? 'btn sm' : undefined} aria-label={session ? `${label} · ${session.gpu} ${session.endpoint}` : undefined}>
+    {label}
+  </a>
 }
 
 function useResources(initialEndpoint: string | null) {

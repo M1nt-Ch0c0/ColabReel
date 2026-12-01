@@ -7,6 +7,7 @@ import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
 import { HeldSession } from '../../ui/HeldSession'
+import { CardMonitorLink } from './CardMonitor'
 
 import { ProxyBox } from './ProxyBox'
 
@@ -134,7 +135,7 @@ function GrabBox() {
         <div className="sess-list">{c.sessions.map(s => (
           <HeldSession key={s.endpoint} session={s} />
         ))}</div>
-      ) : <p className="help">{!c.ok ? '暂时无法读取持有实例。' : c.refreshing ? '正在核对持有实例。' : '当前没有持有任何实例。'} <a href="#monitor">卡状态监控</a></p>}
+      ) : <p className="help">{!c.ok ? '暂时无法读取持有实例。' : c.refreshing ? '正在核对持有实例。' : '当前没有持有任何实例。'} <CardMonitorLink /></p>}
       <div className="lbl">抢卡顺序 <span className="dim">抢到第一张即停，顺序自动保存在此浏览器</span></div>
       <div className="grab-list">
         {orderedGpus.map((g, index) => {
