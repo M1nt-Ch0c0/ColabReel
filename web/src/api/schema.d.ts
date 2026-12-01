@@ -249,6 +249,58 @@ export interface components {
             /** Assets */
             assets: components["schemas"]["AssetInfo"][];
         };
+        /** AuthorizationURL */
+        AuthorizationURL: {
+            /** Auth Url */
+            auth_url: string;
+        };
+        /** ChangedComfyPresets */
+        ChangedComfyPresets: {
+            /** Ok */
+            ok: boolean;
+            /** Presets */
+            presets: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** ChangedPresets */
+        ChangedPresets: {
+            /** Ok */
+            ok: boolean;
+            /** Custom */
+            custom: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** ChangedWorkflows */
+        ChangedWorkflows: {
+            /** Ok */
+            ok: boolean;
+            /** Custom */
+            custom: components["schemas"]["WorkflowDefinition"][];
+        };
+        /** Cleanup */
+        Cleanup: {
+            /** Dry Run */
+            dry_run: boolean;
+            /** Matched */
+            matched: string[];
+            /** Count */
+            count: number;
+            /** Bytes */
+            bytes: number;
+            /** Deleted */
+            deleted?: string[];
+            /** Permanent */
+            permanent?: boolean;
+        };
+        /** ClearedQueue */
+        ClearedQueue: {
+            /** Ok */
+            ok: boolean;
+            /** Removed */
+            removed: number;
+        };
         /** ClipRequest */
         ClipRequest: {
             /** Start S */
@@ -260,6 +312,52 @@ export interface components {
              * @default false
              */
             mute?: boolean;
+        };
+        /** ColabStatus */
+        ColabStatus: {
+            /** Authed */
+            authed: boolean;
+            /** Ok */
+            ok: boolean;
+            /** Email */
+            email: string;
+            /** Balance */
+            balance: number | null;
+            /** Rate Per Hour */
+            rate_per_hour: number | null;
+            /** Sessions */
+            sessions: {
+                [key: string]: unknown;
+            }[];
+            /** Any Running */
+            any_running: boolean;
+            /** Eligible Gpus */
+            eligible_gpus: string[];
+            /** Eligible Tpus */
+            eligible_tpus: string[];
+            /** Gpu Health */
+            gpu_health: {
+                [key: string]: unknown;
+            };
+            /** Hf Token Set */
+            hf_token_set: boolean;
+            /** Refreshing */
+            refreshing: boolean;
+            /** Error */
+            error: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ComfyPresets */
+        ComfyPresets: {
+            /** Presets */
+            presets: {
+                [key: string]: unknown;
+            }[];
+            /** Builtin Presets */
+            builtin_presets: {
+                [key: string]: unknown;
+            }[];
         };
         /** ComposerContext */
         ComposerContext: {
@@ -351,6 +449,19 @@ export interface components {
             revision: string;
             composer?: components["schemas"]["ComposerContext"] | null;
         };
+        /** ComposerSyncResult */
+        ComposerSyncResult: {
+            /** Needs Snapshot */
+            needs_snapshot?: boolean;
+            /** Retry After Ms */
+            retry_after_ms?: number;
+            /** Conflict */
+            conflict?: boolean;
+            /** Patch */
+            patch?: {
+                [key: string]: unknown;
+            };
+        };
         /** ComposerWriteResult */
         ComposerWriteResult: {
             /**
@@ -413,6 +524,17 @@ export interface components {
             width: number;
             /** Height */
             height: number;
+        };
+        /** DeletedMedia */
+        DeletedMedia: {
+            /** Deleted */
+            deleted: string[];
+            /** Missing */
+            missing: string[];
+            /** Bytes */
+            bytes: number;
+            /** Permanent */
+            permanent: boolean;
         };
         /** DetectRequest */
         DetectRequest: {
@@ -604,6 +726,51 @@ export interface components {
              */
             time_s?: number;
         };
+        /** GalleryPage */
+        GalleryPage: {
+            /** Rounds */
+            rounds: components["schemas"]["MediaItem"][];
+            /** Total */
+            total: number;
+            /** Rev */
+            rev: number;
+            stats: components["schemas"]["MediaStats"];
+        };
+        /** GenerationResult */
+        GenerationResult: {
+            /** Ok */
+            ok: boolean;
+            /** Jobs */
+            jobs: components["schemas"]["QueueJob"][];
+        };
+        /** GrabResult */
+        GrabResult: {
+            /** Ok */
+            ok: boolean;
+            /** Gpu Pool */
+            gpu_pool: string[];
+            /** Poll Rounds */
+            poll_rounds: number;
+            /** Poll All Proxies */
+            poll_all_proxies: boolean;
+        };
+        /** Health */
+        Health: {
+            /** Ok */
+            ok: boolean;
+            /** Backend */
+            backend: string;
+            /** Version */
+            version: string;
+            /** Build Id */
+            build_id: string | null;
+            /** Workflow Running */
+            workflow_running: boolean;
+            /** Queue Len */
+            queue_len: number;
+            /** Busy */
+            busy: boolean;
+        };
         /** InlineRewrite */
         InlineRewrite: {
             /** Shot Ids */
@@ -621,6 +788,24 @@ export interface components {
         InterruptTurn: {
             /** Turn Id */
             turn_id: string;
+        };
+        /** ItemId */
+        ItemId: {
+            /** Id */
+            id: string;
+        };
+        /** JobProgress */
+        JobProgress: {
+            /** Label */
+            label: string;
+            /** Pct */
+            pct: number | null;
+            /** Detail */
+            detail: string;
+            /** Rate */
+            rate: string;
+        } & {
+            [key: string]: unknown;
         };
         /** LlmState */
         LlmState: {
@@ -658,8 +843,121 @@ export interface components {
                 number
             ][];
         };
+        /** MediaDetails */
+        MediaDetails: {
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "image" | "video";
+            /** Prompt */
+            prompt: string;
+            /** Model */
+            model: string;
+            /** Created At */
+            created_at: number;
+            /** Bytes */
+            bytes: number;
+            /** Starred */
+            starred: boolean;
+            /** Has Thumb */
+            has_thumb: boolean;
+            /** Mtime */
+            mtime: number;
+            /** Meta */
+            meta: {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /** MediaItem */
+        MediaItem: {
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "image" | "video";
+            /** Prompt */
+            prompt: string;
+            /** Model */
+            model: string;
+            /** Created At */
+            created_at: number;
+            /** Bytes */
+            bytes: number;
+            /** Starred */
+            starred: boolean;
+            /** Has Thumb */
+            has_thumb: boolean;
+            /** Mtime */
+            mtime: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** MediaStats */
+        MediaStats: {
+            /** Count */
+            count: number;
+            /** Images */
+            images: number;
+            /** Videos */
+            videos: number;
+            /** Starred */
+            starred: number;
+            /** Bytes */
+            bytes: number;
+        };
+        /** MemoryAttempts */
+        MemoryAttempts: {
+            /** Job Id */
+            job_id: string;
+            /** Attempts */
+            attempts: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** ModelFiles */
+        ModelFiles: {
+            /** Files */
+            files: string[];
+        };
+        /** ModelLink */
+        ModelLink: {
+            /** Raw */
+            raw: string;
+            /** Source */
+            source: string;
+            /** Repo Id */
+            repo_id: string;
+            /** Filename */
+            filename: string;
+            /** Revision */
+            revision: string;
+            /** Url */
+            url: string;
+            /** Basename */
+            basename: string;
+            /** Ext */
+            ext: string;
+            /** Format */
+            format: string;
+        } & {
+            [key: string]: unknown;
+        };
         /** Ok */
         Ok: {
+            /** Ok */
+            ok: boolean;
+        };
+        /** OkId */
+        OkId: {
+            /** Id */
+            id: string;
             /** Ok */
             ok: boolean;
         };
@@ -727,6 +1025,12 @@ export interface components {
             /** Operations */
             operations: components["schemas"]["Operation"][];
         };
+        /** ParsedLink */
+        ParsedLink: {
+            /** Ok */
+            ok: boolean;
+            spec: components["schemas"]["ModelLink"];
+        };
         /** Password */
         Password: {
             /**
@@ -742,6 +1046,17 @@ export interface components {
              * @enum {string}
              */
             action: "install" | "enable" | "disable" | "remove";
+        };
+        /** Presets */
+        Presets: {
+            /** Builtin */
+            builtin: {
+                [key: string]: unknown;
+            }[];
+            /** Custom */
+            custom: {
+                [key: string]: unknown;
+            }[];
         };
         /** Probe */
         Probe: {
@@ -1059,6 +1374,93 @@ export interface components {
             defaults: components["schemas"]["PurgeSettingsState"];
             audit: components["schemas"]["PurgeAudit"];
         };
+        /** PurgedMedia */
+        PurgedMedia: {
+            /** Purged */
+            purged: string[];
+            /** Bytes */
+            bytes: number;
+        };
+        /** Queue */
+        Queue: {
+            current: components["schemas"]["QueueJob"] | null;
+            /** Queue */
+            queue: components["schemas"]["QueueJob"][];
+            /** History */
+            history: components["schemas"]["QueueJob"][];
+        };
+        /** QueueJob */
+        QueueJob: {
+            /** Id */
+            id: string;
+            /** Status */
+            status: string;
+            /** Mode */
+            mode: string;
+            /** Engine */
+            engine: string;
+            /** Comfy */
+            comfy: {
+                [key: string]: unknown;
+            } | null;
+            /** Model */
+            model: string;
+            /** Workflow */
+            workflow: string | null;
+            /** Gpu */
+            gpu: string;
+            /** Width */
+            width: number;
+            /** Height */
+            height: number;
+            /** Steps */
+            steps: number;
+            /** Seed */
+            seed: number;
+            /** Prompt */
+            prompt: string;
+            /** Created At */
+            created_at: number;
+            /** Started At */
+            started_at: number | null;
+            /** Finished At */
+            finished_at: number | null;
+            /** Stage */
+            stage: string | null;
+            progress: components["schemas"]["JobProgress"] | null;
+            /** Round Id */
+            round_id: string | null;
+            /** Boot S */
+            boot_s: number | null;
+            /** Infer S */
+            infer_s: number | null;
+            /** Error */
+            error: string;
+            /** Retryable */
+            retryable: boolean;
+            /** Retried As */
+            retried_as: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RecentModels */
+        RecentModels: {
+            /** Recent Models */
+            recent_models: string[];
+        };
+        /** ReferenceSlot */
+        ReferenceSlot: {
+            /** Set */
+            set: boolean;
+            /** Bytes */
+            bytes: number;
+            /** Source */
+            source: string;
+            /** Updated At */
+            updated_at: number;
+        } & {
+            [key: string]: unknown;
+        };
         /** ReferenceUsed */
         ReferenceUsed: {
             /** Id */
@@ -1067,6 +1469,28 @@ export interface components {
             thumb: string;
             /** Label */
             label: string;
+        };
+        /** References */
+        References: {
+            first: components["schemas"]["ReferenceSlot"];
+            last: components["schemas"]["ReferenceSlot"];
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /** Max */
+            max: number;
+            /** Video */
+            video: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** RestoredMedia */
+        RestoredMedia: {
+            /** Restored */
+            restored: string[];
+            /** Missing */
+            missing: string[];
         };
         /** RetryItems */
         RetryItems: {
@@ -1143,6 +1567,10 @@ export interface components {
             /** Images Used */
             images_used: number;
         };
+        /** RunResult */
+        RunResult: {
+            run: components["schemas"]["WorkflowRun"];
+        };
         /** RunShotUpdate */
         RunShotUpdate: {
             /** Run Id */
@@ -1151,6 +1579,87 @@ export interface components {
             step_id: string;
             /** Changes */
             changes: components["schemas"]["ShotChange"][];
+        };
+        /** RunSummary */
+        RunSummary: {
+            /** Id */
+            id: string;
+            /** Status */
+            status: string;
+            /** Topic */
+            topic: string;
+            /** Current Step Id */
+            current_step_id: string | null;
+            /** Done Steps */
+            done_steps: number;
+            /** Total Steps */
+            total_steps: number;
+            /** Workflow Id */
+            workflow_id: string;
+            /** Workflow Name */
+            workflow_name: string;
+            /** Final Round Id */
+            final_round_id: string | null;
+            /** Created At */
+            created_at: number;
+            /** Updated At */
+            updated_at: number;
+            /** Error */
+            error: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SavedComfyPreset */
+        SavedComfyPreset: {
+            /** Ok */
+            ok: boolean;
+            /** Presets */
+            presets: {
+                [key: string]: unknown;
+            }[];
+            /** Preset */
+            preset: {
+                [key: string]: unknown;
+            };
+        };
+        /** SavedPreset */
+        SavedPreset: {
+            /** Ok */
+            ok: boolean;
+            /** Custom */
+            custom: {
+                [key: string]: unknown;
+            }[];
+            /** Preset */
+            preset: {
+                [key: string]: unknown;
+            };
+        };
+        /** SavedWorkflow */
+        SavedWorkflow: {
+            /** Ok */
+            ok: boolean;
+            /** Custom */
+            custom: components["schemas"]["WorkflowDefinition"][];
+            workflow: components["schemas"]["WorkflowDefinition"];
+        };
+        /** SelectedProxy */
+        SelectedProxy: {
+            /** Active */
+            active: string;
+            /** Profiles */
+            profiles: components["schemas"]["ProxyInfo"][];
+            last_test: components["schemas"]["ProxyTest"] | null;
+            /** Ok */
+            ok: boolean;
+        };
+        /** SelectedReference */
+        SelectedReference: {
+            /** Ok */
+            ok: boolean;
+            references: components["schemas"]["References"];
+            /** Slot */
+            slot: string;
         };
         /** Selection */
         Selection: {
@@ -1274,10 +1783,134 @@ export interface components {
             /** Shots */
             shots: components["schemas"]["Shot"][];
         };
+        /** StarredItems */
+        StarredItems: {
+            /** Ok */
+            ok: boolean;
+            /** Updated */
+            updated: string[];
+            /** Starred */
+            starred: boolean;
+        };
+        /** StarredMedia */
+        StarredMedia: {
+            /** Id */
+            id: string;
+            /** Ok */
+            ok: boolean;
+            /** Starred */
+            starred: boolean;
+        };
         /** StopResult */
         StopResult: {
             /** Stopped */
             stopped: boolean;
+        };
+        /** Storage */
+        Storage: {
+            rounds: components["schemas"]["MediaStats"];
+            trash: components["schemas"]["TrashStats"];
+            /** Total Bytes */
+            total_bytes: number;
+            /** Disk Free Bytes */
+            disk_free_bytes: number;
+            /** Disk Total Bytes */
+            disk_total_bytes: number;
+        };
+        /** StudioConfig */
+        StudioConfig: {
+            /** Version */
+            version: string;
+            /** Gpus */
+            gpus: {
+                [key: string]: unknown;
+            }[];
+            /** Image Models */
+            image_models: {
+                [key: string]: unknown;
+            }[];
+            /** Recent Models */
+            recent_models: string[];
+            /** Video Workflows */
+            video_workflows: {
+                [key: string]: unknown;
+            }[];
+            /** Video Offload Modes */
+            video_offload_modes: {
+                [key: string]: unknown;
+            }[];
+            /** Comfy */
+            comfy: {
+                [key: string]: unknown;
+            };
+            studio_presets: components["schemas"]["Presets"];
+            /** Workflow Step Catalog */
+            workflow_step_catalog: {
+                [key: string]: unknown;
+            }[];
+            /** Ffmpeg Available */
+            ffmpeg_available: boolean;
+            proxy: components["schemas"]["ProxyState"];
+            /** Limits */
+            limits: {
+                [key: string]: unknown;
+            };
+            /** Defaults */
+            defaults: {
+                [key: string]: unknown;
+            };
+            /** Trash Retention Days */
+            trash_retention_days: number;
+        };
+        /** StudioSettings */
+        StudioSettings: {
+            /** Ok */
+            ok: boolean;
+            /** Idle Minutes */
+            idle_minutes?: number;
+        };
+        /** StudioStatus */
+        StudioStatus: {
+            current: components["schemas"]["QueueJob"] | null;
+            /** Queue */
+            queue: components["schemas"]["QueueJob"][];
+            /** History */
+            history: components["schemas"]["QueueJob"][];
+            /** Phase */
+            phase: string;
+            /** Error */
+            error: string;
+            /** Error Id */
+            error_id: string | null;
+            /** Active Gpu */
+            active_gpu: string;
+            /** Idle Minutes */
+            idle_minutes: number;
+            /** Idle Deadline */
+            idle_deadline: number | null;
+            /** Logs */
+            logs: string[];
+            /** Log Seq */
+            log_seq: number;
+            /** Gallery Rev */
+            gallery_rev: number;
+            latest: components["schemas"]["MediaItem"] | null;
+            references: components["schemas"]["References"];
+            /** Recent Models */
+            recent_models: string[];
+            /** Comfy Presets */
+            comfy_presets: {
+                [key: string]: unknown;
+            }[];
+            /** Studio Presets */
+            studio_presets: {
+                [key: string]: unknown;
+            }[];
+            workflow_active: components["schemas"]["RunSummary"] | null;
+            proxy: components["schemas"]["ProxyState"];
+            colab: components["schemas"]["ColabStatus"];
+            /** Server Time */
+            server_time: number;
         };
         /** Telemetry */
         Telemetry: {
@@ -1341,6 +1974,13 @@ export interface components {
             /** Images */
             images?: string[];
         };
+        /** TokenState */
+        TokenState: {
+            /** Ok */
+            ok: boolean;
+            /** Set */
+            set: boolean;
+        };
         /** ToolStats */
         ToolStats: {
             /** Total */
@@ -1353,6 +1993,115 @@ export interface components {
             p95_ms: number;
             /** Retries */
             retries: number;
+        };
+        /** TrashPage */
+        TrashPage: {
+            /** Count */
+            count: number;
+            /** Bytes */
+            bytes: number;
+            /** Retention Days */
+            retention_days: number;
+            /** Items */
+            items: components["schemas"]["MediaItem"][];
+            /** Now */
+            now: number;
+        };
+        /** TrashStats */
+        TrashStats: {
+            /** Count */
+            count: number;
+            /** Bytes */
+            bytes: number;
+            /** Retention Days */
+            retention_days: number;
+        };
+        /** UpdatedAssets */
+        UpdatedAssets: {
+            /** Ok */
+            ok: boolean;
+            /** Assets */
+            assets: components["schemas"]["AssetInfo"][];
+        };
+        /** UpdatedModels */
+        UpdatedModels: {
+            /** Recent Models */
+            recent_models: string[];
+            /** Ok */
+            ok: boolean;
+        };
+        /** UpdatedReferences */
+        UpdatedReferences: {
+            /** Ok */
+            ok: boolean;
+            references: components["schemas"]["References"];
+        };
+        /** UpdatedRun */
+        UpdatedRun: {
+            run: components["schemas"]["WorkflowRun"];
+            /** Ok */
+            ok: boolean;
+        };
+        /** UploadedReference */
+        UploadedReference: {
+            /** Ok */
+            ok: boolean;
+            references: components["schemas"]["References"];
+            /** Slot */
+            slot: string;
+            /** Id */
+            id: string;
+            /** Bytes */
+            bytes: number;
+        };
+        /** WorkflowCatalog */
+        WorkflowCatalog: {
+            /** Builtin */
+            builtin: components["schemas"]["WorkflowDefinition"][];
+            /** Custom */
+            custom: components["schemas"]["WorkflowDefinition"][];
+            /** Step Catalog */
+            step_catalog: {
+                [key: string]: unknown;
+            }[];
+            /** Ffmpeg Available */
+            ffmpeg_available: boolean;
+            /** Runs */
+            runs: components["schemas"]["RunSummary"][];
+        };
+        /** WorkflowDefinition */
+        WorkflowDefinition: {
+            /** Name */
+            name: string;
+            /** Steps */
+            steps: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
+        };
+        /** WorkflowRun */
+        WorkflowRun: {
+            /** Id */
+            id: string;
+            /** Topic */
+            topic: string;
+            workflow: components["schemas"]["WorkflowDefinition"];
+            /** Status */
+            status: string;
+            /** Step States */
+            step_states: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /** WorkflowRuns */
+        WorkflowRuns: {
+            /** Runs */
+            runs: components["schemas"]["RunSummary"][];
         };
         ApiError: {
             error: string;

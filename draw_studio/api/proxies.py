@@ -30,6 +30,10 @@ class ProxyState(BaseModel):
     last_test: ProxyTest | None
 
 
+class SelectedProxy(ProxyState):
+    ok: bool
+
+
 class ProfileInput(BaseModel):
     id: str | None = None
     label: str
@@ -61,7 +65,7 @@ def delete_profile(profile_id: str, s: State):
 
 
 @router.post("")
-def select_profile(body: ProxySelection, s: State):
+def select_profile(body: ProxySelection, s: State) -> SelectedProxy:
     url = body.custom_url.get_secret_value() if body.custom_url is not None else None
     return {"ok": True, **s.studio.proxies.configure(body.active, url)}
 
