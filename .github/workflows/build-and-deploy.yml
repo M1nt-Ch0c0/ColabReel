@@ -70,14 +70,18 @@ jobs:
           SHORT_SHA=$(git rev-parse --short=8 HEAD)
           STAMP=$(date -u +%Y%m%d%H%M)
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            RAW_TAG="${GITHUB_REF#refs/tags/}"
-            SAFE_TAG=${RAW_TAG//[^A-Za-z0-9._-]/-}
+            VERSION="${GITHUB_REF#refs/tags/}"
+            SAFE_TAG=${VERSION//[^A-Za-z0-9._-]/-}
             TAG="${SAFE_TAG}-${SHORT_SHA}"
           else
+            VERSION="git-${SHORT_SHA}"
             TAG="${SHORT_SHA}-${STAMP}"
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "full_image=${IMAGE_REPO}:${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "full_image=${IMAGE_REPO}:${TAG}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         if: steps.check_secrets.outputs.gcp_ready == 'true'
@@ -90,7 +94,9 @@ jobs:
         with:
           context: .
           push: true
-          build-args: BUILD_ID=${{ env.BUILD_ID }}
+          build-args: |
+            BUILD_ID=${{ env.BUILD_ID }}
+            RELEASE_VERSION=${{ steps.meta.outputs.version }}
           tags: ${{ steps.meta.outputs.full_image }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -100,9 +106,10 @@ jobs:
         if: steps.check_secrets.outputs.gcp_ready == 'true'
         env:
           IMAGE: ${{ env.IMAGE_REPO }}@${{ steps.publish.outputs.digest }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           docker pull "$IMAGE"
-          python3 .github/scripts/image_smoke.py "$IMAGE" "$BUILD_ID"
+          python3 .github/scripts/image_smoke.py "$IMAGE" "$BUILD_ID" "$RELEASE_VERSION"
           docker buildx imagetools create --tag "${IMAGE_REPO}:latest" "$IMAGE"
 
       - name: Wait for idle before Dokploy deploy
@@ -182,15 +189,17 @@ jobs:
         shell: bash
         env:
           APP_HEALTH_URL: ${{ vars.APP_HEALTH_URL }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           deadline=$((SECONDS + 300))
           while (( SECONDS < deadline )); do
             live_build=$(curl -fsS --max-time 8 -H 'Cache-Control: no-cache' "$APP_HEALTH_URL" |
               jq -er 'if .ok != true then "unhealthy"
                       elif .build_id == null then "missing build ID"
+                      elif .build_id == env.BUILD_ID and .version != env.RELEASE_VERSION then "unexpected release version"
                       else .build_id | strings | select(test("^[0-9]+-[0-9]+$")) end') || live_build="unavailable or invalid response"
             if [[ "$live_build" == "$BUILD_ID" ]]; then
-              echo "Build $BUILD_ID is healthy at the application endpoint."
+              echo "Build $BUILD_ID ($RELEASE_VERSION) is healthy at the application endpoint."
               exit 0
             fi
             sleep 5

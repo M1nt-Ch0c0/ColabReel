@@ -799,11 +799,14 @@ class WebTests(unittest.TestCase):
         self.req("GET", "/api/trash/" + replacement)
 
     def test_health_identifies_the_running_build(self):
-        for configured, expected in (("", None), ("12345-2", "12345-2")):
-            with self.subTest(configured=configured), patch.dict(os.environ, {"QP_BUILD_ID": configured}):
+        for build_id, version in (("", ""), ("12345-2", "v1.2.3-rc.1"), ("12346-1", "git-abcd1234")):
+            env = {"QP_BUILD_ID": build_id, "QP_RELEASE_VERSION": version}
+            with self.subTest(version=version), patch.dict(os.environ, env):
                 health = self.req("GET", "/healthz", auth=False).json()
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["build_id"], expected)
+                self.assertEqual(health["build_id"], build_id or None)
+                self.assertEqual(health["version"], version or "dev")
+                self.assertEqual(self.req("GET", "/api/config").json()["version"], health["version"])
 
     def test_existing_clients_and_media_contract(self):
         preset = self.req("POST", "/api/presets", json={"mode": "image", "name": "我的预设", "model": "qwen-2.1-bf16"}).json()

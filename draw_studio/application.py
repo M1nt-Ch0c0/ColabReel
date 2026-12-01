@@ -14,7 +14,7 @@ from pydantic import BaseModel, SecretStr
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
-from . import __version__
+from . import __version__, release_version
 from .api import generation, library, llm, proxies, purge, workflows
 from .api.responses import Health, Ok
 from .api.core import COOKIE, HttpBoundary, LoginAttempts, State, authenticated, media_file, readable
@@ -106,7 +106,7 @@ def create_app(*, root: Path | None = None, dist: Path | None = None, services: 
         active = s.workflows.active_summary()
         running = bool(active and active["status"] == "running")
         snap = s.studio.snapshot()
-        return {"ok": True, "backend": "colab", "version": __version__, "build_id": os.getenv("QP_BUILD_ID") or None,
+        return {"ok": True, "backend": "colab", "version": release_version(), "build_id": os.getenv("QP_BUILD_ID") or None,
                 "workflow_running": running,
                 "queue_len": len(snap["queue"]), "busy": bool(snap["current"] or snap["queue"] or running
                                                                or snap["phase"] in {"starting", "stopping"})}

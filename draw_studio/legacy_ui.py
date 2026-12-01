@@ -116,7 +116,7 @@ a{color:var(--a2)}
   background:var(--topbar-bg);backdrop-filter:blur(16px) saturate(140%);border-bottom:1px solid var(--line)}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px;letter-spacing:.2px;white-space:nowrap}
 .brand .logo{display:block;width:32px;height:32px;flex:none}
-.brand small{color:var(--dim);font-weight:500;font-size:11px;margin-left:2px}
+.brand small{color:var(--dim);font-weight:500;font-size:11px;margin-left:2px;max-width:16ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .grow{flex:1}
 .chip{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--line);
   background:var(--card);color:var(--muted);font-size:12.5px;white-space:nowrap;cursor:default}
@@ -1213,7 +1213,8 @@ function setStudioOffload(mode, precision){
 
 function renderStaticOptions(){
   const c = S.cfg;
-  $('#ver').textContent = 'v' + c.version;
+  $('#ver').textContent = c.version;
+  $('#ver').title = c.version;
   S.recentModels = Array.isArray(c.recent_models) ? c.recent_models.slice() : [];
   const cc = c.comfy || {};
   S.comfyPresets = Array.isArray(cc.presets) ? cc.presets.slice() : [];
@@ -2986,7 +2987,7 @@ function openSettings(){
         <h4 style="margin-top:16px">${I('clock')}空闲自动释放</h4>
         <div class="help" style="margin:0 0 8px">最后一个任务结束后，空闲多久自动释放 Colab 运行时（停止消耗 CU）。选「永不超期」则一直持有，直到手动释放。</div>
         <div class="chips" id="sIdle">${[[5,'5 分钟'],[10,'10 分钟'],[20,'20 分钟'],[30,'30 分钟'],[60,'60 分钟'],[0,'永不超期']].map(([n, label]) => `<button class="pchip ${S.status && S.status.idle_minutes===n?'on':''}" data-idle="${n}">${label}</button>`).join('')}</div></div>
-      <div class="sect"><h4>${I('info')}关于</h4><div class="kv"><span>版本</span><span>ColabReel v${S.cfg.version}</span>
+      <div class="sect"><h4>${I('info')}关于</h4><div class="kv"><span>版本</span><span>ColabReel ${esc(S.cfg.version)}</span>
         <span>快捷键</span><span>Ctrl/⌘+Enter 生成 · ←/→ 切换作品 · S 收藏 · D 下载 · Delete 删除 · F 全屏 · L 日志</span>
         <span>回收站</span><span>删除的作品保留 ${S.cfg.trash_retention_days} 天</span></div></div>
     </div></div>`;
