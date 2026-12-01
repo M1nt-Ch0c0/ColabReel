@@ -697,7 +697,7 @@ export interface components {
             /** Round Id */
             round_id: string | null;
             /** Error Code */
-            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
+            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "turn_blocked" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
         };
         /** OperationList */
         OperationList: {
@@ -1342,7 +1342,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error";
+            code: "invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "turn_blocked" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error";
             /** Details */
             details: {
                 [key: string]: unknown;
@@ -1356,7 +1356,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error";
+            code: "invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "turn_blocked" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error";
             /** Details */
             details: {
                 [key: string]: unknown;

@@ -300,6 +300,8 @@ class WebTests(unittest.TestCase):
                                  {"type": "error", "code": "turn_stopped", "message": "已停止"})
             backend.release.set()
             self.assertEqual(turn("MODEL_FAIL", run=run)[-1]["code"], "model_error")
+            self.assertEqual(turn("HOST_BLOCKED", run=run)[-1]["code"], "turn_blocked")
+            self.assertEqual(turn("LEGACY_EMPTY_REPLY", run=run)[-1]["code"], "model_error")
             after_stop = result(turn("continue after stopping", run=run), "reused")
             self.assertEqual(after_stop["pid"], first["pid"])
             self.assertGreater(after_stop["count"], independent["count"])

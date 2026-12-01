@@ -318,6 +318,9 @@ async def turn_events(
             )
             if cancel.is_set():
                 raise HarnessError("turn_stopped")
+            # Older hosts can acknowledge a blocked turn with an empty success.
+            if not answer.strip() and not tools_used:
+                raise HarnessError("model_error")
             if conversation_key:
                 try:
                     _remember(runtime.root, conversation_key, {

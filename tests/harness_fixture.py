@@ -219,6 +219,14 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
                         await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"settled": True}})
                         return
 
+                    if message in {"HOST_BLOCKED", "LEGACY_EMPTY_REPLY"}:
+                        if message == "HOST_BLOCKED":
+                            await emit({"type": "error", "code": "turn_blocked"})
+                        else:
+                            await emit({"type": "done", "message": ""})
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "data": {"settled": True}})
+                        return
+
                     if "HOLD_ACTIVE_TURN" in message:
                         state.held.set()
                         deadline = time.monotonic() + float(payload.get("timeout_seconds") or 12.0)

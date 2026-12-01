@@ -395,7 +395,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；未连接宿主助手时返回 409 `plugin_unavailable`。 |
+| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `turn_blocked` 错误。未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
 | GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 `writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |

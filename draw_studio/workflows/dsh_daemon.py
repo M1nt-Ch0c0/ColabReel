@@ -676,7 +676,7 @@ class DshBridge:
                                         raise HarnessError("invalid_argument")
                                     if code == "host_disconnected":
                                         raise host_disconnected_error()
-                                    if code in {"turn_stopped", "turn_timeout"}:
+                                    if code in {"turn_stopped", "turn_timeout", "turn_blocked"}:
                                         raise HarnessError(code)  # type: ignore[arg-type]
                                     raise HarnessError("model_error")
                                 return answer
@@ -718,7 +718,7 @@ class DshBridge:
                         code = str(ev.get("code") or "model_error")
                         if code == "host_disconnected":
                             raise host_disconnected_error()
-                        if code not in {"turn_stopped", "turn_timeout", "model_unconfigured", "busy"}:
+                        if code not in {"turn_stopped", "turn_timeout", "turn_blocked", "model_unconfigured", "busy"}:
                             code = "model_error"
                         raise HarnessError(code)  # type: ignore[arg-type]
         except HarnessError:

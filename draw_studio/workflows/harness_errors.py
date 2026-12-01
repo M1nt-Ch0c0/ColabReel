@@ -9,14 +9,14 @@ from pydantic import BaseModel
 HarnessErrorCode = Literal[
     "invalid_argument", "not_found", "revision_conflict", "shot_conflict", "busy",
     "running_locked", "draft_already_saved", "model_unconfigured", "model_error",
-    "turn_stopped", "turn_timeout", "plugin_unavailable", "approval_required",
+    "turn_stopped", "turn_timeout", "turn_blocked", "plugin_unavailable", "approval_required",
     "queue_full", "colab_unauthed", "media_invalid", "tool_limit_reached", "internal_error",
 ]
 AgentErrorCode = Literal[
     "invalid_argument", "not_found", "revision_conflict", "shot_conflict", "busy",
     "running_locked", "draft_already_saved", "model_unconfigured", "model_error",
     "host_disconnected", "session_busy",
-    "turn_stopped", "turn_timeout", "plugin_unavailable", "approval_required",
+    "turn_stopped", "turn_timeout", "turn_blocked", "plugin_unavailable", "approval_required",
     "queue_full", "colab_unauthed", "media_invalid", "tool_limit_reached", "internal_error",
 ]
 
@@ -34,6 +34,7 @@ ERROR_DEFAULTS: dict[AgentErrorCode, tuple[int, str]] = {
     "session_busy": (409, "这段对话还在回复"),
     "turn_stopped": (200, "已停止"),
     "turn_timeout": (504, "响应超时"),
+    "turn_blocked": (409, "DSH 阻止了这轮对话"),
     "plugin_unavailable": (409, "插件暂不可用"),
     "approval_required": (409, "等你确认后再执行"),
     "queue_full": (409, "队列已满"),
