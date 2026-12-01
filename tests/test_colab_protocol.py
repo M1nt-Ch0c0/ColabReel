@@ -54,6 +54,8 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error, vi
         assert "colab_worker.run_job('/content/job.json')" in code
         assert json.loads(uploaded["content/job.json"])["prompt"] == "A harbour at dawn"
         assert b"def run_job(" in uploaded["content/colab_worker.py"]
+        assert b"def fastest_feasible(" in uploaded["content/memory_planner.py"]
+        assert b"def host_snapshot(" in uploaded["content/h3_telemetry.py"]
         if video:
             assert json.loads(uploaded["content/job.json"])["h3_precision"] == "int8_encoder"
             assert b"class Layout:" in uploaded["content/h3_execution.py"]
@@ -64,6 +66,10 @@ def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error, vi
                 output_hook({"output_type": "stream", "text": fragment})
             if not kernel_error:
                 output_hook({"output_type": "stream", "text": 'H3METRIC {"v":2,"attempt":"test-h3","seq":2,"event":"finish","status":"ok","gpu_peak":8.1}\n'})
+        else:
+            assert b"class ImageShape:" in uploaded["content/image_offload.py"]
+            assert b"def stages(" in uploaded["content/qwen_image.py"]
+            assert "image_offload" in code  # Re-import planners when the worker revision changes.
         for fragment in [" 50%|#####     | 1/2 [00:01<00:01", ", 1.00it/s]\r", "kernel completed\n"]:
             output_hook({"output_type": "stream", "text": fragment})
         if kernel_error:

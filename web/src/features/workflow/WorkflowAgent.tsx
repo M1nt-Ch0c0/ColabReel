@@ -29,6 +29,7 @@ import { publishProposalStatus, WorkflowProposal } from './ProposalCard'
 import { SessionHistoryDrawer, type PendingAction } from './SessionHistoryDrawer'
 import { buildCommands, matchModel, type SlashCommand } from './slashCommands'
 import { ToolBadges } from './ToolBadges'
+import { composerClient, useComposerBridge } from './useComposerBridge'
 import { useAgentSessions } from './useAgentSessions'
 
 export interface AgentBinding {
@@ -219,6 +220,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const locked = !!binding.locked
   const connected = !!dsh?.connected
 
+  useComposerBridge(connected && resolvedScope === scopeKey && !sending ? activeKey : '', binding.workspace)
   const sessionsHook = useAgentSessions(scopeKey)
   const commands = useMemo(() => buildCommands(dsh?.commands), [dsh?.commands])
 
@@ -673,6 +675,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         history: turnHistory(exchangeRef.current),
         workspace: base.workspace, composer_scope: base.composerScope,
         composer: base.workspace ? assistantComposerContext() : undefined,
+        composer_client: base.workspace ? composerClient : undefined,
       }, controller.signal, event => {
         if (event.type === 'started') active.started = true
         if (event.type === 'session' && event.key && event.title) {

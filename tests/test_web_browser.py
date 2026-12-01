@@ -111,6 +111,25 @@ def connected_fake_dsh(rt, extra=None):
 
 
 class BrowserTest(unittest.TestCase):
+    def test_direct_dsh_edit_reaches_open_composer(self):
+        scope = "cr_" + "d" * 32
+        with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_, host):
+            driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
+            driver.get(url)
+            wait = WebDriverWait(driver, 15)
+            prompt = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'textarea[placeholder^="写中文"]')))
+            prompt.clear()
+            prompt.send_keys("Original draft")
+            wait.until(lambda _: (host.tool(scope, "studio_read_context", {}).get("composer") or {}).get("prompt") == "Original draft")
+            host.tool(scope, "studio_generation", {"op": "edit_composer", "spec": {"prompt": "Edited in DSH"}})
+            wait.until(lambda _: prompt.get_attribute("value") == "Edited in DSH")
+            prepared = host.tool(scope, "studio_generation", {"op": "prepare"})
+            self.assertEqual(prepared["parameters"]["prompt"], "Edited in DSH")
+            driver.get(url + "/healthz")
+            host.tool(scope, "studio_generation", {"op": "edit_composer", "spec": {"prompt": "Edited while away"}})
+            driver.get(url)
+            wait.until(lambda d: d.find_element(By.CSS_SELECTOR, 'textarea[placeholder^="写中文"]').get_attribute("value") == "Edited while away")
+
     def test_proposal_actions_sync_between_the_chat_and_the_shot(self):
         with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
             run = rt.workflows.create_run({"workflow": {"steps": [{"id": "script", "name": "测试分镜", "type": "llm_script"}]}})
@@ -809,6 +828,7 @@ class BrowserTest(unittest.TestCase):
                 driver.get(url + ("/legacy" if legacy else "/"))
                 wait = WebDriverWait(driver, 12)
                 if legacy:
+                    wait.until(EC.text_to_be_present_in_element((By.ID, "gCollapsedStat"), "共 1 个作品"))
                     wait.until(EC.element_to_be_clickable((By.ID, "galleryToggleBtn"))).click()
                     trigger = (By.ID, "cleanBtn")
                     selector = ".modal #cGo"

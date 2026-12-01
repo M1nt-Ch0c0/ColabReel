@@ -263,7 +263,7 @@ class Operations:
 
     def create(self, scope, key, payload, mask_id=None):
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", key):
-            raise HarnessError("invalid_argument")
+            raise HarnessError("invalid_argument", details={"fields": ["idempotency_key"], "reason": "提交生成需要有效的幂等键（1–96 字符）"})
         if not re.fullmatch(SCOPE_KEY, scope):
             raise HarnessError("invalid_argument")
         mode = payload["mode"]

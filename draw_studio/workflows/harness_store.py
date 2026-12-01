@@ -71,6 +71,9 @@ CREATE TABLE IF NOT EXISTS tool_telemetry (
     proposal_outcome TEXT, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS telemetry_created ON tool_telemetry (created_at);
+CREATE TABLE IF NOT EXISTS agent_composers (
+    key TEXT PRIMARY KEY, client TEXT NOT NULL, last_seen INTEGER NOT NULL, context TEXT NOT NULL, pending TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agent_sessions (
     key TEXT PRIMARY KEY,
     scope TEXT NOT NULL,
@@ -523,6 +526,7 @@ class HarnessStore:
             row = db.execute("SELECT scope, active FROM agent_sessions WHERE key = ?", (key,)).fetchone()
             if row is None:
                 return None
+            db.execute("DELETE FROM agent_composers WHERE key = ?", (key,))
             db.execute("DELETE FROM agent_sessions WHERE key = ?", (key,))
             if row["active"]:
                 db.execute("""UPDATE agent_sessions SET active = 1 WHERE key = (
@@ -535,5 +539,6 @@ class HarnessStore:
         with self.transaction() as db:
             rows = db.execute("SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope)).fetchall()
             keys = [row["key"] for row in rows]
+            db.executemany("DELETE FROM agent_composers WHERE key = ?", ((key,) for key in [scope, *keys]))
             db.execute("DELETE FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope))
         return keys

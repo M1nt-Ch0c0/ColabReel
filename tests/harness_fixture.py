@@ -374,6 +374,14 @@ def stateful_model(directory, *, runtime=None, url: str | None = None):
                 ack = json.loads(await sock.recv())
                 if not ack.get("ok"):
                     raise RuntimeError(f"Fixture bridge rejected hello: {ack}")
+                loop = asyncio.get_running_loop()
+
+                def tool(session_id, name, args, turn_epoch=1):
+                    call = rpc_to_studio(sock, "/tool", {"session_id": session_id, "name": name, "args": args,
+                                                         "turn_epoch": turn_epoch})
+                    return asyncio.run_coroutine_threadsafe(call, loop).result(timeout=16)
+
+                state.tool = tool
                 state.connected.set()
 
                 async def watchdog() -> None:

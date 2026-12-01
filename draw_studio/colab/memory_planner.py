@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from itertools import product
 import math
+from typing import Protocol
 
 
 GIB = 1024 ** 3
@@ -23,6 +24,29 @@ class Resources:
     mapped_origins: tuple[str, ...] = ()
     pageable_h2d: float = 9.
     host_copy: float = 12.
+
+
+def available_memory(snapshot, *, gpu_weights=0., host_weights=0.):
+    """Budget only free memory, reusable allocator blocks and weights owned by this layout."""
+    allocated = snapshot["allocated"]
+    gpu = snapshot["gpu_free"] + max(0., snapshot["reserved"] - allocated) + min(allocated, gpu_weights)
+    host = snapshot["host_free"] + max(0., host_weights)
+    return min(snapshot["gpu_total"], gpu), min(snapshot["host_total"], host)
+
+
+@dataclass(frozen=True)
+class Stage:
+    """One operation, its transient GiB, and components which can overlap under CPU hooks."""
+    name: str
+    component: str
+    activation: float
+    overlap: tuple[str, ...] = ()
+
+
+def reject_stage(excluded, limits, signature, stage_gib, stage, *, margin=0.):
+    excluded.add(signature)
+    if stage in stage_gib:
+        limits[stage] = min(limits.get(stage, math.inf), stage_gib[stage] - margin)
 
 
 @dataclass(frozen=True)
@@ -84,9 +108,14 @@ class Placement:
         return "/".join(map(str, (self.precision, self.encoder, self.denoiser, self.keep, self.chunk)))
 
 
+class PlanPlacement(Protocol):
+    @property
+    def signature(self) -> str: ...
+
+
 @dataclass(frozen=True)
 class Candidate:
-    placement: Placement
+    placement: PlanPlacement
     gpu: float
     ram: float
     disk: float

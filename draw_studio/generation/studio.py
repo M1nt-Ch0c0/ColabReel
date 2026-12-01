@@ -1275,7 +1275,7 @@ class Studio:
 
     def _worker_rev(self) -> str:
         digest = hashlib.sha256()
-        for path in (self.worker_path, *self._h3_modules()):
+        for path in (self.worker_path, *self._worker_modules()):
             digest.update(path.read_bytes())
         return digest.hexdigest()[:12]
 
@@ -1295,9 +1295,13 @@ class Studio:
                 job["h3_recording_error"] = type(exc).__name__
                 self.log(f"H3 遥测写入失败（{type(exc).__name__}），继续生成")
 
-    def _h3_modules(self):
-        return [self.worker_path.with_name(name + ".py") for name in
-                ("memory_planner", "h3_telemetry", "h3_execution", "h3_runner")]
+    def _worker_modules(self, mode=None):
+        names = ["memory_planner", "h3_telemetry"]
+        if mode in (None, "video"):
+            names.extend(("h3_execution", "h3_runner"))
+        if mode in (None, "image"):
+            names.extend(("image_offload", "qwen_image"))
+        return [self.worker_path.with_name(name + ".py") for name in names]
 
     @staticmethod
     def _job_public(job: dict | None) -> dict | None:
@@ -1866,8 +1870,8 @@ class Studio:
             self._stage(job, "uploading")
             self.log("上传远端执行脚本与任务配置到 Colab…")
             self.colab.upload_file(session, self.worker_path, "content/colab_worker.py")
-            if p["mode"] == "video":
-                for module_path in self._h3_modules():
+            if p.get("engine") != "comfyui":
+                for module_path in self._worker_modules(p["mode"]):
                     self.colab.upload_file(session, module_path, "content/" + module_path.name)
 
             remote = dict(p)
@@ -1938,8 +1942,8 @@ class Studio:
                 f"if getattr(colab_worker, '_LOADED_REV', None) != {rev!r}:\n"
                 "    if colab_worker._CACHE.get('pipe') is not None: colab_worker._clear_cache()\n"
                 "    for _key in tuple(colab_worker._CACHE):\n"
-                "        if _key.startswith('h3_'): colab_worker._CACHE.pop(_key)\n"
-                "    for _part in ('memory_planner','h3_telemetry','h3_execution','h3_runner'): sys.modules.pop(_part, None)\n"
+                "        if _key.startswith(('h3_', 'image_')): colab_worker._CACHE.pop(_key)\n"
+                f"    for _part in {tuple(path.stem for path in self._worker_modules())!r}: sys.modules.pop(_part, None)\n"
                 "    colab_worker = importlib.reload(colab_worker)\n"
                 f"    colab_worker._LOADED_REV = {rev!r}\n"
                 "colab_worker.run_job('/content/job.json')\n"

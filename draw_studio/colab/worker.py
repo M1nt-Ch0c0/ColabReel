@@ -176,13 +176,16 @@ def _clear_cache() -> None:
         print("切换模型/工作流，释放旧显存…", flush=True)
         pipe = _CACHE.get("pipe")
         manager = _CACHE.get("manager")
+        discard_image = (_CACHE.get("plan") or {}).get("adapter") == "image_v2"
         _CACHE["pipe"] = None
         _CACHE["manager"] = None
         _CACHE["plan"] = None
         _CACHE["key"] = None
         _CACHE["loras"] = []
 
-        if pipe is not None:
+        # A discarded image layout has no external owners. Reinstalling Accelerate
+        # hooks or moving disk-backed groups to CPU here can allocate weights again.
+        if pipe is not None and not discard_image:
             maybe_free = getattr(pipe, "maybe_free_model_hooks", None)
             if callable(maybe_free):
                 try:
@@ -967,18 +970,10 @@ def _apply_universal_offload(
 # ── Image pipelines ───────────────────────────────────────────────────
 
 
-def _load_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any:
+def _read_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any:
     import torch
 
-    cache_id = f"image:{model_key}:{job.get('custom_transformer_repo') or ''}:{job.get('custom_transformer_file') or ''}"
-    if _CACHE["key"] == cache_id and _CACHE["pipe"] is not None:
-        print(f"命中常驻显存模型：{model_key}", flush=True)
-        return _CACHE["pipe"]
-
-    _clear_cache()
-    t0 = time.time()
-
-    if model_key in {"qwen-2.1-bf16", "Qwen/Qwen-Image-2.1"}:
+    if model_key.lower() in {"qwen-2.1-bf16", "qwen/qwen-image-2.1"}:
         from diffusers import QwenImage21Pipeline
 
         print("加载 Qwen/Qwen-Image-2.1 满血 BF16…", flush=True)
@@ -988,7 +983,7 @@ def _load_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
             token=hf_token or None,
         )
 
-    elif model_key == "qwen-2.1-q5":
+    elif model_key.lower() == "qwen-2.1-q5":
         from diffusers import (
             GGUFQuantizationConfig,
             QwenImage21Pipeline,
@@ -1053,21 +1048,22 @@ def _load_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
                 torch_dtype=torch.bfloat16,
                 token=hf_token or None,
             )
+        except torch.OutOfMemoryError:
+            raise
         except Exception as exc:
             print(f"bfloat16 加载提示（{exc}），尝试 float16…", flush=True)
-            pipe = DiffusionPipeline.from_pretrained(
-                model_key,
-                torch_dtype=torch.float16,
-                token=hf_token or None,
-            )
+            traceback.clear_frames(exc.__traceback__)
+        else:
+            return pipe
+        # The failed loader's traceback must release its partially built model first.
+        pipe = DiffusionPipeline.from_pretrained(
+            model_key,
+            torch_dtype=torch.float16,
+            token=hf_token or None,
+        )
     else:
         raise RuntimeError(f"未知生图模型：{model_key}")
 
-    plan = _apply_universal_offload(pipe, requested_mode="auto")
-    _CACHE["key"] = cache_id
-    _CACHE["pipe"] = pipe
-    _CACHE["plan"] = plan
-    print(f"模型加载完成，耗时 {time.time() - t0:.1f}s", flush=True)
     return pipe
 
 
@@ -1094,14 +1090,10 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
     from PIL import Image
 
     model_key = str(job.get("model") or "qwen-2.1-bf16")
-    pipe = _load_image_pipeline(model_key, job, hf_token)
-    loras = _normalize_loras(job.get("loras"))
-    _apply_loras(pipe, loras, hf_token)
-
-    is_qwen = model_key.startswith("qwen") or model_key.lower() == "qwen/qwen-image-2.1"
     refs: list[Any] = []
     for rp in _load_ref_paths(job):
-        refs.append(Image.open(rp).convert("RGBA" if is_qwen else "RGB"))
+        with Image.open(rp) as im:
+            refs.append(im.copy())
     if refs:
         sizes = ", ".join(str(im.size) for im in refs)
         print(f"启用参考图编辑（{len(refs)} 张）：{sizes}", flush=True)
@@ -1114,7 +1106,7 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
     prompt = str(job["prompt"])
     negative = str(job.get("negative") or " ")
 
-    def call_once(w: int, h: int):
+    def call_once(pipe, w: int, h: int, variant: str, adapter):
         sig = inspect.signature(pipe.__call__)
         params = set(sig.parameters.keys())
         has_var_kw = any(
@@ -1127,55 +1119,23 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             "num_inference_steps": steps,
             "generator": torch.Generator(device="cuda").manual_seed(seed),
         }
-        if is_qwen:
-            kwargs["negative_prompt"] = negative
-            kwargs["true_cfg_scale"] = cfg
-            kwargs["use_kv_cache"] = True
-            if refs:
-                kwargs["image"] = refs
-                kwargs["output_resolution"] = max(w, h)
-        else:
-            if "guidance_scale" in params or has_var_kw:
-                kwargs["guidance_scale"] = cfg
-            if negative.strip() and ("negative_prompt" in params):
-                kwargs["negative_prompt"] = negative
-            if refs and "image" not in params and not has_var_kw:
-                raise RuntimeError("所选 Diffusers 管线没有 image 输入，请选择支持改图的模型")
-            if refs:
-                kwargs["image"] = refs if len(refs) > 1 else refs[0]
-
-        try:
-            return pipe(**kwargs).images[0]
-        except TypeError as exc:
-            if not is_qwen or "unexpected keyword" not in str(exc):
-                raise
-            kwargs.pop("output_resolution", None)
-            kwargs.pop("use_kv_cache", None)
-            return pipe(**kwargs).images[0]
+        kwargs.update(adapter.inputs(params, has_var_kw, refs, w, h, cfg, negative, variant))
+        return pipe(**kwargs).images[0]
 
     torch.cuda.reset_peak_memory_stats()
-    try:
-        try:
-            image = call_once(width, height)
-        except torch.OutOfMemoryError:
-            print("显存不足，自动降分辨率到 512x768 重试…", flush=True)
-            _release_transient_vram(pipe, _CACHE.get("plan"))
-            image = call_once(512, 768)
-    except (torch.OutOfMemoryError, KeyboardInterrupt):
-        _clear_cache()
-        raise
-    except Exception:
-        _release_transient_vram(pipe, _CACHE.get("plan"))
-        raise
+    planner = _worker_module("image_offload")
+    text = 64 + max(len(prompt.encode()), len(negative.encode()) if cfg > 1 else 0)
+    shape = planner.ImageShape(width, height, tuple(im.size for im in refs), text, steps, cfg > 1)
+    image = planner.run(sys.modules[__name__], model_key, job, hf_token, shape, call_once)
 
     out_path = Path("/content/generated.png")
     image.save(out_path)
     _save_thumb(image)
-    peak = round(torch.cuda.max_memory_allocated() / 1024**3, 2)
+    peak = round(max(torch.cuda.max_memory_allocated() / 1024**3, _CACHE["plan"]["peak_gib"]), 2)
     print(f"saved_image {image.size} peak_mem_gb={peak}", flush=True)
     image = None
     refs = []
-    _release_transient_vram(pipe, _CACHE.get("plan"))
+    _release_transient_vram(_CACHE.get("pipe"), _CACHE.get("plan"))
 
 
 def _save_thumb(img: Any) -> None:
@@ -1294,7 +1254,7 @@ def _load_minimax_h3(workflow: str, offload_mode: str, hf_token: str | None) -> 
     return pipe, plan
 
 
-def _h3_module(name: str):
+def _worker_module(name: str):
     return importlib.import_module("." + name, __package__) if __package__ else importlib.import_module(name)
 
 
@@ -1317,7 +1277,7 @@ def _read_h3_components(workflow, hf_token, precision="bf16", early_disk=(), spo
         load_args = {"workflow": workflow}
     if precision != "bf16":
         with trace.cost("load_and_quantize") if trace else nullcontext():
-            _h3_module("h3_execution").quantized_components(pipe, workflow, precision, repo, torch.bfloat16,
+            _worker_module("h3_execution").quantized_components(pipe, workflow, precision, repo, torch.bfloat16,
                                                            hf_token or None, quant_backend)
     for name in early_disk:
         pipe.load_components(names=[name], dtype=torch.bfloat16)
@@ -1325,14 +1285,14 @@ def _read_h3_components(workflow, hf_token, precision="bf16", early_disk=(), spo
         if module is None:
             raise RuntimeError(f"H3 未能加载需落盘的组件 {name}")
         if name == "text_encoder" and trim:
-            _h3_module("h3_execution").trim_conditioner(pipe)
+            _worker_module("h3_execution").trim_conditioner(pipe)
         with trace.cost("prepare_backing_" + name) if trace else nullcontext():
-            _h3_module("h3_execution").install_group(module, name, "disk", spool)
+            _worker_module("h3_execution").install_group(module, name, "disk", spool)
     if trim and "text_encoder" not in early_disk:
         if getattr(pipe, "text_encoder", None) is None:
             pipe.load_components(names=["text_encoder"], dtype=torch.bfloat16)
         if getattr(pipe, "text_encoder", None) is not None:
-            _h3_module("h3_execution").trim_conditioner(pipe)
+            _worker_module("h3_execution").trim_conditioner(pipe)
     with trace.cost("remaining_checkpoint") if trace else nullcontext():
         pipe.load_components(dtype=torch.bfloat16, **load_args)
 
@@ -1366,7 +1326,7 @@ def _read_h3_components(workflow, hf_token, precision="bf16", early_disk=(), spo
         )
 
     if trim and "text_encoder" not in early_disk:
-        _h3_module("h3_execution").trim_conditioner(pipe)
+        _worker_module("h3_execution").trim_conditioner(pipe)
     return pipe, manager
 
 
@@ -1626,8 +1586,8 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt=None, baseline_tr
             return pipe(**kwargs)
 
     if attempt is not None:
-        with _h3_module("h3_execution").activation_policy(pipe, denoiser, plan, attempt.trace):
-            with _h3_module("h3_telemetry").trace_pipeline(pipe, attempt.trace, denoiser, _CACHE["h3_layout"]):
+        with _worker_module("h3_execution").activation_policy(pipe, denoiser, plan, attempt.trace):
+            with _worker_module("h3_telemetry").trace_pipeline(pipe, attempt.trace, denoiser, _CACHE["h3_layout"]):
                 results = invoke()
         layout = _CACHE["h3_layout"]
         layout.release()
@@ -1639,7 +1599,7 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt=None, baseline_tr
             layout.swap.last_transfer = 0
     else:
         try:
-            with _h3_module("h3_telemetry").trace_pipeline(pipe, trace, denoiser) if trace else nullcontext():
+            with _worker_module("h3_telemetry").trace_pipeline(pipe, trace, denoiser) if trace else nullcontext():
                 results = invoke()
         except (torch.OutOfMemoryError, KeyboardInterrupt):
             _clear_cache()
@@ -2514,10 +2474,10 @@ def run_job(job_path: str = "/content/job.json") -> None:
         if version == "v1":
             _run_video_job(job, hf_token)
         elif version == "shadow":
-            _h3_module("h3_runner").shadow(sys.modules[__name__], job, hf_token)
+            _worker_module("h3_runner").shadow(sys.modules[__name__], job, hf_token)
         else:
             try:
-                _h3_module("h3_runner").run(sys.modules[__name__], job, hf_token)
+                _worker_module("h3_runner").run(sys.modules[__name__], job, hf_token)
             except (Exception, KeyboardInterrupt):
                 _clear_cache()
                 raise

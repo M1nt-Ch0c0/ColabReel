@@ -18,6 +18,7 @@ import time
 import uuid
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import urljoin
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -33,7 +34,8 @@ HELLO_TIMEOUT_SECONDS = 10.0
 
 SYSTEM = """你是 ColabReel 视频工作流的创作搭档。
 工具规则：
-- 只有需要最新工作流或分镜上下文，或发现外部有改动时，再读取 studio_read_workflow 或 studio_read_shots。
+- 图片和视频创作台用 studio_read_context 读取完整提示词，用 studio_generation 的 edit_composer 和 spec 修改。工作流用 studio_read_workflow 或 studio_read_shots。
+- 看作品原件用 studio_inspect_asset，media_url 可在有效期内直接下载，地址过期时重新读取作品。
 - 编辑需要一组 operations。改已有节点用 update_step，仅填写这次要改的字段。查参数时用 studio_list_nodes。
 - 变量用 set_variable 定义，文本中用双花括号包住 vars.变量名 引用。
 - 检查连线、变量和素材时用 studio_validate_workflow。改写用 studio_rewrite_prompt 生成候选卡，保留现稿。
@@ -248,6 +250,9 @@ class DshBridge:
                 if not supports_chat:
                     raise HarnessError("plugin_unavailable", message="请更新助手端 ColabReel 插件以在当前对话内改写")
             result = await asyncio.to_thread(self._bridge.handle, path, body if isinstance(body, dict) else {})
+            if path == "/tool" and body.get("name") == "studio_inspect_asset":
+                base = websocket.base_url.replace(scheme="https" if websocket.url.scheme == "wss" else "http")
+                result["media_url"] = urljoin(str(base), result["download_path"])
             reply = {"type": "rpc_from_studio", "req_id": req_id, "ok": True, "result": result}
         except HarnessError as exc:
             reply = {"type": "rpc_from_studio", "req_id": req_id, "ok": False, "error": exc.body()}

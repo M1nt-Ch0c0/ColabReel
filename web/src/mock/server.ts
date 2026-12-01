@@ -22,9 +22,9 @@ const GPUS = [
   { id: 'T4', label: 'T4', hint: '仅轻量测试' },
 ]
 const MODELS = [
-  { id: 'qwen-2.1-bf16', label: 'Qwen-Image-2.1 · BF16', hint: '满血约 33GB，支持参考图改图' },
-  { id: 'qwen-2.1-q5', label: 'Qwen-Image-2.1 · Q5 GGUF', hint: '约 23GB，L4 可跑，可换自定义 GGUF' },
-  { id: 'flux2-dev', label: 'FLUX.2 [dev] · 32B', hint: '约 70GB，建议 H100 / G4' },
+  { id: 'qwen-2.1-bf16', label: 'Qwen-Image-2.1 · BF16', hint: '保留 BF16 精度，Auto Offload V2 按画幅和参考图规划显存' },
+  { id: 'qwen-2.1-q5', label: 'Qwen-Image-2.1 · Q5 GGUF', hint: 'Auto Offload V2 使用所选 GGUF 去噪器，支持自定义权重' },
+  { id: 'flux2-dev', label: 'FLUX.2 [dev] · 32B', hint: 'Auto Offload V2 按画幅、参考图和当前可用显存规划卸载' },
 ]
 const VIDEO_WF = [
   { id: 't2va' as const, label: '文生视频 + 音频', needs: [] as string[] },
@@ -970,6 +970,7 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
     }
   }
   if (section === 'conversations') {
+    if (method === 'POST' && action === 'composer') return ok({})
     if (!/^(?:wr_[A-Za-z0-9_-]{4,48}|cr_[a-f0-9]{32}|as_[a-f0-9]{32})$/.test(id ?? '')) return agentError(400, 'invalid_argument')
     if (method === 'GET' && (!action || action === 'timeline')) {
       const rows = conversations.get(id) ?? []
