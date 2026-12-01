@@ -1384,6 +1384,8 @@ export interface components {
         /** Queue */
         Queue: {
             current: components["schemas"]["QueueJob"] | null;
+            /** Running */
+            running: components["schemas"]["QueueJob"][];
             /** Queue */
             queue: components["schemas"]["QueueJob"][];
             /** History */
@@ -1409,6 +1411,10 @@ export interface components {
             workflow: string | null;
             /** Gpu */
             gpu: string;
+            /** Held Only */
+            held_only: boolean;
+            /** Runtime Endpoint */
+            runtime_endpoint: string;
             /** Width */
             width: number;
             /** Height */
@@ -1484,6 +1490,15 @@ export interface components {
             video: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** ReleaseResult */
+        ReleaseResult: {
+            /** Ok */
+            ok: boolean;
+            /** Endpoint */
+            endpoint?: string;
+            /** Released */
+            released?: boolean;
         };
         /** RestoredMedia */
         RestoredMedia: {
@@ -1872,10 +1887,14 @@ export interface components {
         /** StudioStatus */
         StudioStatus: {
             current: components["schemas"]["QueueJob"] | null;
+            /** Running */
+            running: components["schemas"]["QueueJob"][];
             /** Queue */
             queue: components["schemas"]["QueueJob"][];
             /** History */
             history: components["schemas"]["QueueJob"][];
+            /** Releasing Endpoints */
+            releasing_endpoints: string[];
             /** Phase */
             phase: string;
             /** Error */

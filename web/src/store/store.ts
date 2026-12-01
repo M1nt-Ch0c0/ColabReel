@@ -28,7 +28,7 @@ export interface Draft {
   editMask: EditMask | null
   maskId: string | null
   loras: Lora[]
-  gpu: string
+  gpu: string; runtimeEndpoint?: string
 }
 
 const EMPTY_DRAFT: Draft = {
@@ -290,10 +290,17 @@ export const useStore = create<Store>((set, get) => ({
     if (v && draft.workflow === 'fl2va' && !firstFrame && !refs?.last.set) { toast('请设置首帧或尾帧', 'err'); return }
     const needsImage = v ? draft.workflow === 'ref2va' && (!videoTask || videoTask === 'motion') : draft.useRef && !draft.chain && !draft.editMask
     if (needsImage && !refs?.first.set) { toast(videoTask === 'motion' ? '请添加一张人设图' : '请上传参考图，或从作品库选一张', 'err'); return }
-    const held = (status?.colab.sessions || []).map(s => s.gpu.toUpperCase())
-    const gpu = held.includes(draft.gpu) ? draft.gpu : held[0] || draft.gpu
+    const held = (status?.colab.sessions || []).filter(s => cfg?.gpus.some(g => g.id === s.gpu))
+    const selected = held.find(s => s.endpoint === draft.runtimeEndpoint)
+    if (draft.runtimeEndpoint && !selected) { toast('所选算力已释放，请重新选择', 'err'); return }
+    if (status?.colab.authed && !held.length) { toast('请先持有一张 GPU', 'err'); get().openSheet('settings'); return }
+    const gpu = (selected || held.find(s => s.gpu === draft.gpu) || held[0])?.gpu || draft.gpu
+    const sameModel = held.filter(s => s.gpu === gpu)
+    const endpoint = selected?.endpoint || (sameModel.length > 1 ? sameModel[0].endpoint : '')
+
     const p: GeneratePayload = {
       mode: v ? 'video' : 'image', prompt: draft.prompt.trim(), negative: draft.negative, idea: draft.idea.trim(),
+      ...(endpoint ? { runtime_endpoint: endpoint, held_only: true } : {}),
       gpu, gpu_pool: [gpu], poll_rounds: 1, poll_all_proxies: false,
       width: draft.width, height: draft.height, steps: draft.steps, cfg: draft.cfg,
       seed: draft.seed === '' ? -1 : +draft.seed, count: draft.count,
@@ -321,7 +328,7 @@ export const useStore = create<Store>((set, get) => ({
     } catch (e) { toast(e instanceof Error ? e.message : '提交失败', 'err') }
   },
   applyPreset: p => {
-    const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu }
+    const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu, runtimeEndpoint: undefined }
     if (p.loras) d.loras = p.loras
     if (p.mode === 'video') { d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = videoOffloadMode(p); d.precision = p.h3_precision || 'bf16'; set({ workspace: 'video' }) }
     else {

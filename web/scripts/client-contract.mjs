@@ -55,6 +55,28 @@ async function checkClient(mock) {
     assert.equal((await api.wf.cancel(run.id)).run.status, 'draft')
     await api.wf.deleteRun(run.id)
     await assert.rejects(api.wf.run(run.id), error => error.status === 404)
+    if (mock) {
+      const { colab } = await api.status(0)
+      const [a, b] = colab.sessions
+      assert.equal(a.name, b.name)
+      assert.equal(a.gpu, b.gpu)
+      assert.notEqual(a.endpoint, b.endpoint)
+      const image = { prompt: 'mock image', mode: 'image', gpu: a.gpu, seed: 0, steps: 10, width: 512, height: 512 }
+      const { jobs: [first, next] } = await api.generate({ ...image, count: 2, held_only: true, runtime_endpoint: a.endpoint })
+      const { jobs: [video] } = await api.generate({ ...image, mode: 'video', workflow_run_id: 'fixture' })
+      const status = await api.status(0)
+      assert.deepEqual(status.running.map(j => [j.id, j.runtime_endpoint]), [[first.id, a.endpoint], [video.id, b.endpoint]])
+      assert.deepEqual(status.queue.map(j => j.id), [next.id])
+      await assert.rejects(api.releaseEndpoint(a.endpoint), error => error.status === 409)
+      await api.cancelJob(first.id)
+      assert.deepEqual((await api.status(0)).running.map(j => j.id).sort(), [video.id, next.id].sort())
+      await api.cancelJob(next.id)
+      assert.equal((await api.releaseEndpoint(a.endpoint)).released, true)
+      assert.equal((await api.releaseEndpoint(a.endpoint)).released, false)
+      assert.deepEqual((await api.status(0)).running.map(j => j.id), [video.id])
+      await api.release()
+      assert.equal((await api.status(0)).running.length, 0)
+    }
     console.log((mock ? 'Vite mock' : 'FastAPI') + ': client contract passed')
   } finally {
     globalThis.fetch = nativeFetch

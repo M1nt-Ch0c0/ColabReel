@@ -1175,7 +1175,7 @@ function applyStudioPreset(pid){
   if (p.cfg) setNum('cfg', p.cfg);
   if (p.gpu){
     S.grabPool = [p.gpu];
-    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === p.gpu)){ S.gpu = p.gpu; S.gpuPool = [p.gpu]; }
+    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === p.gpu)){ S.gpu = p.gpu; S.gpuPool = [p.gpu]; S.runtimeEndpoint = ''; }
     renderGpuChips();
   }
   if (p.negative !== undefined && p.negative !== '') $('#negative').value = p.negative;
@@ -1382,19 +1382,26 @@ function renderGpuChips(){
   const ids = owned.map(s => String(s.gpu).toUpperCase());
   if (!ids.includes(S.gpu)) S.gpu = ids[0];
   S.gpuPool = [S.gpu];
+  const current = S.runtimeEndpoint || owned.find(card => String(card.gpu).toUpperCase() === S.gpu)?.endpoint;
   box.innerHTML = owned.map(s => {
     const id = String(s.gpu).toUpperCase();
     const meta = (S.cfg.gpus || []).find(g => g.id === id) || {label: id};
-    const on = id === S.gpu;
+    const on = s.endpoint === current;
     const sub = [s.shape, s.endpoint].filter(Boolean).join(' · ');
-    return `<button type="button" class="gpu-item ${on?'on':''}" data-gpu="${esc(id)}" title="使用这台已持有的卡">
+    const job = (S.status.running || []).find(j => j.runtime_endpoint === s.endpoint);
+    const queued = (S.status.queue || []).find(j => j.runtime_endpoint === s.endpoint);
+    const releasing = S.status.phase === 'stopping' || (S.status.releasing_endpoints || []).includes(s.endpoint);
+    const connecting = S.status.phase === 'starting' && (!S.status.current || S.status.running.some(j => !j.runtime_endpoint));
+    const state = releasing ? '释放中' : job ? '运行中 · ' + job.id : queued ? '已排队 · ' + queued.id : connecting ? '连接中' : '空闲';
+    return `<div class="row"><button type="button" class="gpu-item ${on?'on':''}" data-gpu="${esc(id)}" data-endpoint="${esc(s.endpoint)}" title="${esc(s.endpoint)}">
       <span class="g-radio">${on ? '✓' : ''}</span>
       <span class="g-main">
         <span class="g-top"><span>${esc(meta.label || id)}</span></span>
         <span class="g-sub">${esc(sub)}</span>
       </span>
-      <span class="gpu-badge run">持有中</span>
-    </button>`;
+      <span class="gpu-badge run">${esc(state)}</span>
+    </button><button type="button" class="btn sm danger" data-release-endpoint="${esc(s.endpoint)}" aria-label="释放 ${esc(s.endpoint)}"
+      ${job || queued || releasing || connecting || !s.endpoint ? 'disabled' : ''}>释放</button></div>`;
   }).join('');
   $('#gpuHint').textContent = `${owned.length} 台持有中`;
   $('#gpuHelp').textContent = owned.length > 1
@@ -1790,6 +1797,8 @@ function buildPayload(){
   const gpu = held.some(s => String(s.gpu).toUpperCase() === S.gpu) ? S.gpu : (held[0] ? String(held[0].gpu).toUpperCase() : (S.gpu || 'A100'));
   const p = {
     mode:S.mode, gpu, gpu_pool:[gpu],
+    ...((S.runtimeEndpoint || held.filter(s => s.gpu === gpu).length > 1)
+      ? {held_only:true, runtime_endpoint:S.runtimeEndpoint || held.find(s => s.gpu === gpu).endpoint} : {}),
     poll_rounds: 1,
     poll_all_proxies: false,
     prompt:$('#prompt').value.trim(), negative:$('#negative').value, idea:$('#idea').value.trim(),
@@ -2269,7 +2278,7 @@ function reuse(it){
   if (m.gpu){
     const gid = String(m.gpu).toUpperCase();
     S.grabPool = [gid];
-    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === gid)) S.gpu = gid;
+    if (ownedSessions().some(s => String(s.gpu).toUpperCase() === gid)){ S.gpu = gid; S.runtimeEndpoint = ''; }
     renderGpuChips();
   }
   if (Array.isArray(m.loras)) renderLoraRows(m.loras);
@@ -3700,12 +3709,25 @@ function bind(){
     $('#'+id).value = v; $('#'+id+'R').value = v; renderSizeChips(); updateResInfo();
   }));
   $('#sizeChips').onclick = e => { const b = e.target.closest('[data-w]'); if (!b) return; setNum('width', +b.dataset.w); setNum('height', +b.dataset.h); saveSoon(); };
-  $('#gpuChips').onclick = e => {
+  $('#gpuChips').onclick = async e => {
     if (e.target.closest('[data-open-settings]')){ openSettings(); return; }
+    const release = e.target.closest('[data-release-endpoint]');
+    if (release){
+      const endpoint = release.dataset.releaseEndpoint;
+      if (!await confirmBox({title:'释放 ' + endpoint + '？', body:'此实例将关闭，已加载的模型会从显存中移除。', ok:'释放此卡', danger:true})) return;
+      release.disabled = true;
+      try {
+        await post('api/release', {endpoint});
+        if (S.runtimeEndpoint === endpoint) S.runtimeEndpoint = '';
+        toast('此卡已释放', 'ok');
+      } catch(err){ toast(err.message, 'err'); }
+      await refresh(); return;
+    }
     const b = e.target.closest('[data-gpu]'); if (!b) return;
     const id = b.dataset.gpu;
     if (!ownedSessions().some(s => String(s.gpu).toUpperCase() === id)) return;
     S.gpu = id;
+    S.runtimeEndpoint = b.dataset.endpoint;
     S.gpuPool = [id];
     renderGpuChips();
     saveSoon();

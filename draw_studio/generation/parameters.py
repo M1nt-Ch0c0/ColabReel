@@ -459,6 +459,13 @@ def normalize_job(body: dict) -> dict:
     }
     if idle_minutes is not None:
         job["idle_minutes"] = idle_minutes
+    endpoint = body.get("runtime_endpoint")
+    if endpoint is not None and not isinstance(endpoint, str):
+        raise ValueError("算力端点必须是字符串")
+    if as_bool(body.get("held_only", False), "held_only") or body.get("workflow_run_id") or endpoint:
+        job.update(held_only=True, runtime_endpoint=(endpoint or "").strip())
+    if body.get("workflow_run_id"):
+        job["workflow_run_id"] = str(body["workflow_run_id"])
     if body.get("edit_mask") is not None:
         if mode != "image" or as_bool(body.get("chain", False), "chain"):
             raise ValueError("局部改图需要指定一张图片作品")

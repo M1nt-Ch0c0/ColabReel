@@ -61,6 +61,57 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, expected, (method, path, response.status_code, response.text[:160]))
         return response
 
+    def test_release_invalidates_an_inflight_held_assignment_list(self):
+        lookup, resume = threading.Event(), threading.Event()
+        releasing, unassign = threading.Event(), threading.Event()
+        assignments = {ep: SimpleNamespace(endpoint=ep, accelerator="A100", machine_shape="HIGH_RAM")
+                       for ep in ("first", "second")}
+        used = []
+
+        def sessions():
+            snapshot = dict(assignments)
+            lookup.set()
+            assert resume.wait(5)
+            return snapshot
+
+        def release(ep):
+            releasing.set()
+            assert unassign.wait(5)
+            del assignments[ep]
+            return True, ["A100"]
+
+        with patch.object(self.s.colab, "has_credentials", return_value=True), \
+             patch.object(self.s.colab, "held_gpu_sessions", side_effect=sessions), \
+             patch.object(self.s.colab, "release_endpoint", side_effect=release), \
+             patch.object(self.s.colab, "upload_file"), \
+             patch.object(self.s.colab, "execute_code", side_effect=lambda session, *a, **k: used.append(session.endpoint)), \
+             patch.object(self.s.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+            payload = {"prompt": "held", "held_only": True}
+            job = self.req("POST", "/api/generate", json=payload, expected=202).json()["jobs"][0]
+            try:
+                self.assertTrue(lookup.wait(3))
+                pinned = self.req("POST", "/api/generate", json=dict(payload, runtime_endpoint="second"),
+                                  expected=202).json()["jobs"][0]
+                conflict = self.req("POST", "/api/release", json={"endpoint": "second"}, expected=409)
+                self.assertIn(pinned["id"], conflict.json()["error"])
+                self.req("DELETE", "/api/queue/" + pinned["id"])
+                with ThreadPoolExecutor(1) as pool:
+                    future = pool.submit(self.req, "POST", "/api/release", json={"endpoint": "first"})
+                    try:
+                        self.assertTrue(releasing.wait(3))
+                        self.assertEqual(self.s.studio.snapshot()["releasing_endpoints"], ["first"])
+                        self.req("POST", "/api/generate", json=dict(payload, runtime_endpoint="first"), expected=409)
+                    finally:
+                        unassign.set()
+                    self.assertTrue(future.result().json()["released"])
+            finally:
+                unassign.set()
+                resume.set()
+            result = self.s.studio.wait_for_job(job["id"], timeout=8)
+            self.assertEqual((result["status"], result["runtime_endpoint"], used), ("done", "second", ["second"]))
+            self.req("POST", "/api/release", json={"endpoint": ""}, expected=400)
+            self.req("POST", "/api/release", json={"name": "external"}, expected=400)
+
     def test_json_success_responses_publish_their_shape(self):
         spec = self.app.openapi()
         missing = []
@@ -978,7 +1029,7 @@ class WebTests(unittest.TestCase):
         with patch.object(self.s.colab, "has_credentials", return_value=False):
             self.assertEqual(studio.recover()["queued"], 1)
         uploads = {}
-        session = SimpleNamespace(accelerator="A100", machine_shape="test")
+        session = SimpleNamespace(endpoint="ep-a100", accelerator="A100", machine_shape="test")
         with patch.object(studio, "_acquire_session", return_value=session), \
              patch.object(self.s.colab, "upload_file", side_effect=lambda s, p, dest: uploads.update({dest: p.read_bytes()})), \
              patch.object(self.s.colab, "execute_code"), \
@@ -1081,7 +1132,7 @@ class WebTests(unittest.TestCase):
                 configs.append(json.loads(path.read_text()))
             elif remote == "content/reference_video.mp4":
                 uploads.append(path.read_bytes())
-        session = SimpleNamespace(accelerator="A100", machine_shape="HIGH_RAM")
+        session = SimpleNamespace(endpoint="ep-a100", accelerator="A100", machine_shape="HIGH_RAM")
         with patch.object(studio, "_acquire_session", return_value=session), \
              patch.object(self.s.colab, "upload_file", side_effect=capture), patch.object(self.s.colab, "execute_code"), \
              patch.object(self.s.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(source.read_bytes()) if r.endswith(".mp4") else None):

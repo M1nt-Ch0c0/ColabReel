@@ -81,7 +81,9 @@ H="Authorization: Bearer $QP_TOKEN"
 | `error_id` | 本次失败的唯一标识，同一次失败在轮询中保持一致。其他状态为 null。 |
 | `active_gpu` | 当前占用的 Colab GPU，比如 `"A100 (HIGH_RAM)"` |
 | `idle_minutes`, `idle_deadline` | 空闲自动释放的分钟数（`0` 为永不超期），以及预计释放的时间点（没在倒计时或永不超期就是 `null`） |
-| `current` | 正在跑的任务（结构见 [任务对象](#任务对象)），没有就是 `null` |
+| `current` | 最早开始且仍在运行的任务，空闲时为 `null` |
+| `running` | 所有运行任务，分别报告 `runtime_endpoint`、阶段和进度 |
+| `releasing_endpoints` | 正在单独释放的端点列表 |
 | `queue` | 排队中的任务数组（持久化在 `out/queue.json`，服务重启后自动恢复） |
 | `history` | 最近 10 个已结束的任务（持久化在 `out/queue.json`） |
 | `logs`, `log_seq` | 新增日志行、最新日志序号 |
@@ -185,6 +187,8 @@ H="Authorization: Bearer $QP_TOKEN"
 | `negative` | string | `""` | 负面提示词，≤ 1200 字 |
 | `gpu` | string | `A100` | `A100` / `H100` / `G4` / `L4` / `T4` |
 | `gpu_pool` | array | `[gpu]` | 指定轮询的 GPU 列表（按顺序优先，如 `["G4","H100"]`） |
+| `held_only` | bool | false | 为 true 或带有 `workflow_run_id` 时，只使用已持有 GPU。所有卡忙时排队，未持有 GPU 时任务报错 |
+| `runtime_endpoint` | string | 空 | 可指定 `colab.sessions[].endpoint` 精确绑定一张卡。在已持有模式中留空会自动选择空闲 GPU |
 | `poll_rounds` | int | 1 | 轮询轮数（1–10） |
 | `poll_all_proxies` | bool | false | `true` 时每轮依次切换全部已配置的代理 |
 | `auto_fallback` | bool | false | 兼容旧版：`gpu_pool` 仅 1 张卡且为 `true` 时自动顺延尝试其余有权限的 GPU |
@@ -250,14 +254,15 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/queue` | `{"current":…, "queue":[…], "history":[…]}` |
+| GET | `/api/queue` | `{"current":…, "running":[…], "queue":[…], "history":[…]}` |
 | GET | `/api/queue/<job_id>/memory` | H3 v2 尝试记录，含计划、各阶段 GPU/主存、耗时、重试与终态；历史任务没有遥测时返回 404。 |
-| DELETE | `/api/queue/<job_id>` | 把排队中的任务移出队列（也可以用 `POST /api/queue/<job_id>/cancel`）。已经在跑的任务返回 `404`，要用 `/api/stop` |
+| DELETE | `/api/queue/<job_id>` | 移出排队中的任务，已开始运行时返回 404 |
+| POST | `/api/queue/<job_id>/cancel` | 取消该 ID 的排队或运行任务 |
 | POST | `/api/queue/<job_id>/retry` | 以该次提交的种子、参数和素材重试一条 `retryable=true` 的失败任务。返回 202 和 `{"id":"新任务编号"}`。重复调用返回同一编号。工作流按步骤重试 |
 | DELETE | `/api/queue/history/<job_id>` | 删除一条仍可重试的失败任务及其素材快照，返回 `{"ok":true}`。找不到历史记录时返回 404，记录已重试或不可重试时返回 409 |
 | POST | `/api/queue/clear` | 清空队列，返回 `{"ok":true,"removed":N}` |
 | POST | `/api/stop` | 取消当前任务。body `{"clear_queue": true}` 会同时清空队列 |
-| POST | `/api/release` | 马上释放所有 Colab 运行时（停止消耗 CU），同时清空队列。异步执行，看 `phase` 变化 |
+| POST | `/api/release` | 传 `{"endpoint":"…"}` 同步释放单卡，返回 `{ok, endpoint, released}`。已释放时 `released=false`，有任务占用或排队指定此卡时返回 409，上游失败返回 502。空请求体或 `{}` 异步停止所有任务、清空队列并释放全部实例，可轮询 `phase` |
 
 ---
 

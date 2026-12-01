@@ -6,6 +6,7 @@ import type { DshStatus } from '../../api/types'
 import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
+import { HeldSession } from '../../ui/HeldSession'
 
 import { ProxyBox } from './ProxyBox'
 
@@ -122,15 +123,16 @@ function GrabBox() {
     finally { setSubmitting(false) }
   }
   const release = async () => {
-    if (!(await ask({ title: '释放全部算力？', body: '会停止当前任务、清空队列并关闭所有 Colab 实例，停止计费。', ok: '释放', danger: true }))) return
-    await api.release(); toast('正在释放', 'ok'); refresh()
+    if (!(await ask({ title: '释放全部算力？', body: '会停止所有运行中的任务、清空队列并关闭所有 Colab 实例。', ok: '释放', danger: true }))) return
+    try { await api.release(); toast('正在释放', 'ok'); await refresh() }
+    catch (e) { toast(e instanceof Error ? e.message : '释放失败', 'err') }
   }
   return (
     <section className="sect card">
       <h4><Cpu size={14} />算力</h4>
       {c.sessions.length > 0 ? (
         <div className="sess-list">{c.sessions.map(s => (
-          <div key={s.name} className="sess"><i className="dot ok" /><b>{s.gpu}</b><span className="dim">{s.shape}</span><span className="grow" /><span className="dim mono">{s.name}</span></div>
+          <HeldSession key={s.endpoint} session={s} />
         ))}</div>
       ) : <p className="help">当前没有持有任何实例。</p>}
       <div className="lbl">抢卡顺序 <span className="dim">抢到第一张即停，顺序自动保存在此浏览器</span></div>

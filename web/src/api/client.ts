@@ -147,6 +147,8 @@ export const api = {
   rewrite: (b: RewriteBody) => inPromptChat(b.composer_scope, key => post<RewriteResult>('api/prompt', { ...b, conversation_key: key ?? b.conversation_key })),
   stop: (clear_queue = false) => post('api/stop', { clear_queue }),
   release: () => post('api/release'),
+  releaseEndpoint: (endpoint: string) => post<{ ok: boolean; released: boolean }>('api/release', { endpoint: endpoint ?? '' }),
+  cancelJob: (id: string) => post(`api/queue/${enc(id)}/cancel`),
   unqueue: (id: string) => del(`api/queue/${enc(id)}`),
   retry: (id: string) => post<{ id: string }>(`api/queue/${enc(id)}/retry`),
   deleteFailedJob: (id: string) => del(`api/queue/history/${enc(id)}`),

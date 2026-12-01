@@ -6,6 +6,7 @@ from fastapi import APIRouter, Body, HTTPException
 
 from .. import release_version
 from ..colab.client import ColabOAuthError
+from ..errors import StateConflict
 from ..gallery import TRASH_DAYS
 from ..generation.catalog import (
     COMFY_BUILTIN_PRESETS, COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
@@ -108,7 +109,7 @@ def generate(body: dict, s: State) -> responses.GenerationResult:
 @readable(router, "/queue")
 def queue(s: State) -> responses.Queue:
     snap = s.studio.snapshot()
-    return {k: snap[k] for k in ("current", "queue", "history")}
+    return {k: snap[k] for k in ("current", "running", "queue", "history")}
 
 
 @router.post("/queue/clear")
@@ -139,10 +140,16 @@ def delete_failed_job(job_id: str, s: State) -> responses.Ok:
 
 
 @router.delete("/queue/{job_id}")
-@router.post("/queue/{job_id}/cancel")
 def unqueue(job_id: str, s: State) -> responses.Ok:
     if not s.studio.remove_queued(job_id):
         raise HTTPException(404, "队列里没有这个任务（可能已开始运行，请用 /api/stop）")
+    return {"ok": True}
+
+
+@router.post("/queue/{job_id}/cancel")
+def cancel_job(job_id: str, s: State) -> responses.Ok:
+    if not s.studio.cancel_job(job_id):
+        raise HTTPException(404, "没有这个待处理任务")
     return {"ok": True}
 
 
@@ -153,7 +160,19 @@ def stop(s: State, body: dict = Body(default_factory=dict)) -> responses.Ok:
 
 
 @router.post("/release")
-def release(s: State) -> responses.Ok:
+def release(s: State, body: dict = Body(default_factory=dict)) -> responses.ReleaseResult:
+    if body:
+        if set(body) != {"endpoint"}:
+            raise ValueError("请指定要释放的算力端点")
+        if not s.colab.has_credentials():
+            raise ValueError("请先在设置中授权 Google Colab")
+        try:
+            released = s.studio.release_endpoint(body["endpoint"])
+        except (ValueError, StateConflict):
+            raise
+        except Exception as exc:
+            raise HTTPException(502, "释放算力失败：" + redact_secrets(str(exc))[:260]) from exc
+        return {"ok": True, "endpoint": body["endpoint"], "released": released}
     threading.Thread(target=s.studio.release_all, daemon=True).start()
     return {"ok": True}
 

@@ -183,6 +183,11 @@ details.neg textarea, details.fold > * + * { margin-top: 8px; }
 .ord-btns button:disabled { opacity: .35; cursor: not-allowed; }
 .sess-list { display: flex; flex-direction: column; gap: 4px; }
 .sess { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.sess + .sess { margin-top: 5px; }
+.sess .gpu-item { flex: 1; min-width: 0; }
+.sess .sess-endpoint, .progress .sess-endpoint { overflow-wrap: anywhere; white-space: normal; }
+.sess-state { color: var(--muted); font-size: 12px; }
+.confirm-body, .modal .mh h3 { overflow-wrap: anywhere; }
 .grow-btn { flex: 1; justify-content: center; }
 
 .go-bar { flex: none; margin: 6px 4px 0 0; border-radius: 20px; padding: 8px; display: flex; gap: 8px; align-items: center; }

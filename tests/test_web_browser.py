@@ -439,6 +439,72 @@ class BrowserTest(unittest.TestCase):
                     wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lightbox")))
             self.assertEqual(seen_dims, {(1024, 1536), (1024, 1024)})
 
+    def test_release_one_of_two_identical_cards_while_other_job_runs(self):
+        for route in ("/", "/legacy"):
+            with self.subTest(route=route), signed_in_browser() as (rt, driver, url):
+                entered, finish = threading.Event(), threading.Event()
+                sessions = [{"gpu": "A100", "name": "external", "shape": "HIGH_RAM", "endpoint": ep}
+                            for ep in ("card-a", "card-b")]
+                report = dict(rt.colab.status_report(), authed=True, any_running=True, sessions=sessions)
+                assigned = {s["endpoint"]: SimpleNamespace(endpoint=s["endpoint"], accelerator=s["gpu"],
+                                                            machine_shape=s["shape"]) for s in sessions}
+                attempts = []
+
+                def release(ep):
+                    attempts.append(ep)
+                    if len(attempts) == 1:
+                        raise RuntimeError("fixture unassign failure")
+                    sessions[:] = [s for s in sessions if s["endpoint"] != ep]
+                    return True, [s["gpu"] for s in sessions]
+
+                def execute(*args, **kwargs):
+                    entered.set()
+                    assert finish.wait(35)
+
+                with patch.object(rt.colab, "has_credentials", return_value=True), \
+                     patch.object(rt.colab, "status_report", return_value=report), \
+                     patch.object(rt.colab, "held_gpu_sessions", return_value=assigned), \
+                     patch.object(rt.colab, "release_endpoint", side_effect=release), \
+                     patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code", side_effect=execute), \
+                     patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+                    jobs = rt.studio.enqueue(normalize_job(dict(prompt="image", count=2, held_only=True, runtime_endpoint="card-b")))
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        driver.get(url + route)
+                        wait = WebDriverWait(driver, 8)
+                        if route == "/":
+                            # Both the creator and settings identify the same two targets by endpoint.
+                            wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".gpu-list .sess")) == 2)
+                            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
+                            root = ".drawer "
+                        else:
+                            root = "#gpuChips "
+                        idle = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-a"]')
+                        busy = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-b"]')
+                        self.assertFalse(wait.until(EC.presence_of_element_located(busy)).is_enabled())
+                        busy_row = driver.find_element(*busy).find_element(By.XPATH, "..")
+                        self.assertIn(jobs[0]["id"], busy_row.text)
+                        if route == "/":
+                            driver.set_window_size(390, 850)
+                            self.assertLessEqual(busy_row.rect["x"] + busy_row.rect["width"], 391)
+                        for attempt in range(2):
+                            wait.until(EC.element_to_be_clickable(idle)).click()
+                            dialog = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".modal")))
+                            self.assertIn("card-a", dialog.text)
+                            dialog.find_element(By.CSS_SELECTOR, "button.solid-danger").click()
+                            if attempt == 0:
+                                wait.until(lambda d: "fixture unassign failure" in d.find_element(By.TAG_NAME, "body").text)
+                                self.assertTrue(driver.find_elements(*idle))
+                        wait.until(lambda d: not d.find_elements(*idle))
+                        self.assertFalse(driver.find_element(*busy).is_enabled())
+                        self.assertEqual(attempts, ["card-a", "card-a"])
+                        self.assertEqual(rt.studio.find_job(jobs[0]["id"])["status"], "running")
+                        self.assertEqual(rt.studio.find_job(jobs[1]["id"])["status"], "queued")
+                    finally:
+                        finish.set()
+                        for job in jobs:
+                            rt.studio.wait_for_job(job["id"], timeout=10)
+
     def test_grab_failure_is_reported_once_per_attempt(self):
         with signed_in_browser() as (rt, driver, url):
             message = "A100 暂无空闲库存（HTTP 503），可换卡、换出口或稍后重试。"

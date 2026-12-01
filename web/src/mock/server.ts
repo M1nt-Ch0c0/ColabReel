@@ -123,7 +123,7 @@ const SEED_ROUNDS: { id: string; kind: 'image' | 'video'; prompt: string; model:
 interface RefRec { id: string; bytes: number; source: string; updated_at: number; url: string }
 interface State {
   phase: Status['phase']; error: string; activeGpu: string; idleMinutes: number; idleDeadline: number | null
-  current: Job | null; queue: Job[]; history: Job[]
+  running: Job[]; queue: Job[]; history: Job[]
   rounds: Round[]; trash: Round[]; rev: number; nextId: number
   refs: RefRec[]; last: RefRec | null; video: References['video']
   recentModels: string[]; comfyPresets: ComfyPreset[]; studioPresets: StudioPreset[]
@@ -135,13 +135,15 @@ interface State {
 }
 const S: State = {
   phase: 'ready', error: '', activeGpu: 'A100 (HIGH_RAM)', idleMinutes: 10, idleDeadline: null,
-  current: null, queue: [], history: [],
+  running: [], queue: [], history: [],
   rounds: [], trash: [], rev: 1, nextId: 19,
   refs: [], last: null, video: null,
   recentModels: ['qwen-2.1-bf16', 'flux2-dev'], comfyPresets: [], studioPresets: [],
   colab: {
     authed: true, ok: true, email: 'studio@example.com', balance: 128.4, rate_per_hour: 3.2,
-    sessions: [{ name: 'colab-a100-7f', gpu: 'A100', shape: 'HIGH_RAM', endpoint: 'https://colab.example/a100' }],
+    sessions: ['a100', 'a100-2'].map(id => ({
+      name: 'colab-studio', gpu: 'A100', shape: 'HIGH_RAM', endpoint: `https://colab.example/${id}`,
+    })),
     any_running: true, eligible_gpus: ['A100', 'H100', 'G4', 'L4', 'T4'], eligible_tpus: [],
     gpu_health: { A100: { status: 'ok', at: sec() - 240 }, H100: { status: 'unavailable', at: sec() - 900, code: 503 } },
     hf_token_set: true, refreshing: false, error: '',
@@ -217,7 +219,7 @@ function status(since: number): Status {
   return {
     phase: S.phase, error: S.error, active_gpu: S.activeGpu, idle_minutes: S.idleMinutes,
     idle_deadline: S.idleDeadline,
-    current: S.current ? publicJob(S.current) : null,
+    current: S.running[0] ? publicJob(S.running[0]) : null, running: S.running.map(publicJob), releasing_endpoints: [],
     queue: S.queue.map(publicJob), history: S.history.slice(0, 10).map(publicJob),
     logs: S.logs.filter(l => l.seq > since).map(l => l.line), log_seq: S.seq,
     gallery_rev: S.rev, latest: S.rounds[0] || null,
@@ -268,7 +270,7 @@ function err(status: number, error: string) { return { status, json: { error } }
 function ok(json: unknown, status = 200) { return { status, json } }
 
 function armIdle() {
-  if (S.idleMinutes <= 0 || S.current || S.queue.length) { S.idleDeadline = null; return }
+  if (S.idleMinutes <= 0 || S.running.length || S.queue.length) { S.idleDeadline = null; return }
   if (S.colab.any_running) S.idleDeadline = sec() + S.idleMinutes * 60
 }
 function bumpRev() { S.rev++ }
@@ -291,26 +293,30 @@ function addRound(partial: Partial<Round> & { prompt: string; kind: 'image' | 'v
 
 /* ── 生成队列 ── */
 const STAGES: Job['stage'][] = ['provisioning', 'uploading', 'generating', 'downloading', 'done']
+let jobSequence = 0
+let grabSequence = 0
 function enqueue(p: GeneratePayload) {
   if (!S.colab.authed) return err(400, '还没有连接 Google Colab，请先在设置里完成授权')
+  if (S.phase === 'stopping' || (S.phase === 'starting' && !S.running.length)) return err(409, '算力正在申请或释放')
   if (!p.prompt?.trim()) return err(400, '提示词不能为空')
   if (p.prompt.length > 12000) return err(400, '提示词不超过 12000 字')
   if (p.video_task && (!S.video || S.video.id !== p.video_reference_id)) return err(409, '参考视频已移除或更换')
   if (p.video_task === 'motion' && !S.refs.length) return err(400, '请添加一张人设图')
-  if (S.queue.length + (S.current ? 1 : 0) + (p.count || 1) > 12) return err(409, '队列已满（最多 12 个），请等当前任务完成')
+  if (S.queue.length + (p.count || 1) > 12) return err(409, '队列已满（最多 12 个），请等当前任务完成')
   const n = Math.max(1, Math.min(4, p.count || 1))
   const base = p.seed === -1 || p.seed == null ? Math.floor(Math.random() * 9_000_000) + 100_000 : p.seed
-  const jobs: { id: string; status: string }[] = []
+  const jobs: Job[] = []
   for (let i = 0; i < n; i++) {
     const j: Job = {
-      id: 'j' + sec().toString().slice(-5) + String(i) + Math.floor(Math.random() * 90 + 10),
+      id: 'j' + sec().toString().slice(-5) + String(++jobSequence).padStart(3, '0'),
       status: 'queued', mode: p.mode, model: p.model || (p.mode === 'video' ? 'MiniMax-H3' : 'qwen-2.1-bf16'),
+      runtime_endpoint: p.runtime_endpoint || '', held_only: !!(p.held_only || p.workflow_run_id || p.runtime_endpoint),
       workflow: p.workflow || null, gpu: p.gpu, width: p.width, height: p.height, steps: p.steps, seed: base + i,
       prompt: p.prompt, created_at: sec(), started_at: null, finished_at: null, stage: 'queued', progress: null,
       round_id: null, error: '',
     }
     ;(j as Job & { _payload: GeneratePayload })._payload = { ...p, seed: base + i }
-    S.queue.push(j); jobs.push({ id: j.id, status: 'queued' })
+    S.queue.push(j); jobs.push(publicJob(j))
   }
   log(`已入队 ${n} 个${p.mode === 'video' ? '视频' : '生图'}任务 · ${p.width}×${p.height} · ${p.gpu}`)
   if (p.model && !S.recentModels.includes(p.model)) { S.recentModels.unshift(p.model); S.recentModels = S.recentModels.slice(0, 16) }
@@ -320,24 +326,51 @@ function enqueue(p: GeneratePayload) {
 }
 
 function pump() {
-  if (S.current || !S.queue.length) return
-  const j = S.queue.shift()!
-  j.status = 'running'; j.started_at = sec(); j.stage = 'provisioning'
-  S.current = j; S.phase = S.colab.any_running ? 'generating' : 'starting'; S.idleDeadline = null
-  log(`开始任务 ${j.id} · ${j.gpu}`)
-  advance(j, 0)
+  if (S.phase === 'stopping') return
+  for (const j of [...S.queue]) {
+    if (!j.held_only && S.running.length) continue
+    const eligible = S.colab.sessions.filter(s => GPUS.some(g => g.id === s.gpu) &&
+      (j.held_only || j.gpu === s.gpu) && (!j.runtime_endpoint || s.endpoint === j.runtime_endpoint))
+    const free = eligible.filter(s => !S.running.some(r => r.runtime_endpoint === s.endpoint))
+    let card = free.find(s => !S.queue.some(q => q !== j && q.runtime_endpoint === s.endpoint)) || free[0]
+    if (!card && eligible.length) continue
+    S.queue.splice(S.queue.indexOf(j), 1)
+    if (j.held_only && !card) {
+      j.status = 'error'; j.error = '没有匹配的已持有 GPU'; j.finished_at = sec()
+      S.history.unshift(j); S.error = j.error
+      continue
+    }
+    if (!card) {
+      card = { name: 'colab-studio', gpu: j.gpu, shape: 'HIGH_RAM', endpoint: `https://colab.example/${j.gpu.toLowerCase()}-${j.id}` }
+      S.colab.sessions.push(card); S.colab.any_running = true
+    }
+    j.runtime_endpoint = card.endpoint; j.gpu = card.gpu
+    S.error = ''
+    j.status = 'running'; j.started_at = sec(); j.stage = 'provisioning'
+    S.running.push(j); S.idleDeadline = null
+    log(`开始任务 ${j.id} · ${j.gpu}`)
+    advance(j, 0)
+  }
+  S.phase = S.running.length ? 'generating' : S.error ? 'error' : S.colab.any_running ? 'ready' : 'idle'
+  if (!S.running.length) armIdle()
+}
+function cancelJob(j: Job) {
+  S.running = S.running.filter(r => r !== j)
+  S.queue = S.queue.filter(q => q !== j)
+  j.status = 'canceled'; j.error = '已取消'; j.finished_at = sec()
+  S.history.unshift(j); log(`已取消任务 ${j.id}`)
 }
 function advance(j: Job, i: number) {
-  if (S.current?.id !== j.id) return
+  if (!S.running.includes(j)) return
   const stage = STAGES[i]
   j.stage = stage
-  if (stage === 'provisioning') { S.phase = 'starting'; log(`正在申请 ${j.gpu} 实例…`); setTimeout(() => advance(j, 1), 1400); return }
+  if (stage === 'provisioning') { log(`正在连接 ${j.gpu} 实例…`); setTimeout(() => advance(j, 1), 1400); return }
   if (stage === 'uploading') { S.phase = 'generating'; S.activeGpu = `${j.gpu} (HIGH_RAM)`; log('实例就绪，上传任务参数'); setTimeout(() => advance(j, 2), 900); return }
   if (stage === 'generating') {
     const total = j.steps
     let stepN = 0
     const tick = () => {
-      if (S.current?.id !== j.id) return
+      if (!S.running.includes(j)) return
       stepN = Math.min(total, stepN + Math.max(1, Math.round(total / 8)))
       j.progress = { label: '采样', pct: Math.round(stepN / total * 100), detail: `${stepN}/${total}`, rate: '1.6it/s' }
       log(`\r采样 ${stepN}/${total}`)
@@ -359,10 +392,9 @@ function finish(j: Job) {
     duration_s: j.started_at ? sec() - j.started_at : undefined, media_duration_s: j.mode === 'video' ? Math.round(((p?.num_frames || 124) / 24) * 10) / 10 : undefined, job_id: j.id,
   })
   j.status = 'done'; j.stage = 'done'; j.round_id = r.id; j.finished_at = sec(); j.progress = { label: '完成', pct: 100, detail: '', rate: '' }
-  S.history.unshift(j); S.current = null
+  S.history.unshift(j); S.running = S.running.filter(r => r !== j)
   log(`任务完成 · 作品 #${+r.id}`)
-  if (S.queue.length) { S.phase = 'generating'; pump() }
-  else { S.phase = 'ready'; armIdle() }
+  pump()
 }
 
 /* ── 工作流执行 ── */
@@ -1142,19 +1174,42 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
   }
   if (head === 'stop' && method === 'POST') {
     const b = body<{ clear_queue?: boolean }>(raw)
-    if (S.current) { S.current.status = 'canceled'; S.current.error = '已取消'; S.history.unshift(S.current); log(`已取消任务 ${S.current.id}`); S.current = null }
-    if (b.clear_queue) { const n = S.queue.length; S.queue = []; log(`已清空队列 ${n} 个任务`) }
-    S.phase = S.queue.length ? 'generating' : 'ready'; pump(); armIdle()
+    if (S.running[0]) cancelJob(S.running[0])
+    if (b.clear_queue) for (const j of [...S.queue]) cancelJob(j)
+    pump()
     return ok({ ok: true })
   }
   if (head === 'release' && method === 'POST') {
-    S.queue = []; if (S.current) { S.current.status = 'canceled'; S.current = null }
+    const request = body<{ endpoint?: string }>(raw) || {}
+    if (Object.keys(request).length) {
+      const { endpoint } = request
+      if (typeof endpoint !== 'string' || !endpoint.trim() || Object.keys(request).length !== 1) return err(400, '请指定要释放的算力端点')
+      if (!S.colab.authed) return err(400, '请先在设置中授权 Google Colab')
+      if (S.phase === 'stopping' || (S.phase === 'starting' && !S.running.length)) return err(409, '算力正在申请或释放')
+      const busy = [...S.running, ...S.queue].find(j => j.runtime_endpoint === endpoint)
+      if (busy) return err(409, `任务 ${busy.id} 正在使用此卡，请等任务结束后释放`)
+      const released = S.colab.sessions.some(s => s.endpoint === endpoint)
+      S.colab.sessions = S.colab.sessions.filter(s => s.endpoint !== endpoint)
+      S.colab.any_running = !!S.colab.sessions.length
+      S.activeGpu = S.colab.sessions.map(s => s.gpu).join(', ')
+      if (!S.colab.any_running) { S.phase = 'idle'; S.idleDeadline = null; S.colab.rate_per_hour = 0 }
+      return ok({ ok: true, endpoint, released })
+    }
+    if (S.phase === 'stopping') return ok({ ok: true })
+    grabSequence++
+    for (const j of [...S.running, ...S.queue]) cancelJob(j)
     S.phase = 'stopping'; S.colab.any_running = false; S.colab.sessions = []; S.colab.rate_per_hour = 0; S.activeGpu = ''
     log('正在释放全部 Colab 运行时…')
     setTimeout(() => { S.phase = 'idle'; S.idleDeadline = null; log('已释放，停止计费') }, 1200)
     return ok({ ok: true })
   }
   if (head === 'queue') {
+    if (seg[2] === 'cancel' && method === 'POST') {
+      const job = [...S.running, ...S.queue].find(j => j.id === seg[1])
+      if (!job) return err(404, '没有这个待处理任务')
+      cancelJob(job); pump(); return ok({ ok: true })
+    }
+    if (!seg[1] && method === 'GET') return ok({ current: S.running[0] || null, running: S.running, queue: S.queue, history: S.history.slice(0, 10) })
     if (seg[1] === 'history' && seg[2] && method === 'DELETE') {
       const index = S.history.findIndex(job => job.id === seg[2])
       if (index < 0) return err(404, '找不到这条任务记录')
@@ -1432,14 +1487,16 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
     if (seg[1] === 'auth' && seg[2] === 'logout') { S.colab = { ...S.colab, authed: false, email: '', balance: null, sessions: [], any_running: false }; return ok({ ok: true }) }
     if (seg[1] === 'hf-token') { const t = body<{ token: string }>(raw).token; if (t && !/^hf_/.test(t)) return err(400, 'HF Token 应以 hf_ 开头'); S.colab.hf_token_set = !!t; return ok({ ok: true }) }
     if (seg[1] === 'grab' && method === 'POST') {
-      if (S.phase === 'starting' || S.current) return err(409, '正在抢卡或有任务在跑')
+      if (S.phase === 'starting' || S.phase === 'stopping' || S.running.length) return err(409, '算力或任务正在处理中')
       const b = body<{ gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean }>(raw)
       if (!b.gpu_pool?.length) return err(400, '请先勾选要抢的卡')
       S.phase = 'starting'; S.error = ''
       const order = b.gpu_pool.join(' → ')
       log(`开始抢卡：${order} · ${b.poll_rounds || 1} 轮${b.poll_all_proxies ? ' · 全部代理' : ''}`)
       const target = b.gpu_pool[0]
+      const attempt = ++grabSequence
       setTimeout(() => {
+        if (attempt !== grabSequence) return
         S.colab.sessions = [{ name: `colab-${target.toLowerCase()}-${uid('')}`, gpu: target, shape: 'HIGH_RAM', endpoint: `https://colab.example/${target.toLowerCase()}` }]
         S.colab.any_running = true; S.colab.rate_per_hour = target === 'H100' ? 6.4 : target === 'T4' ? 1.1 : 3.2
         S.colab.gpu_health[target] = { status: 'ok', at: sec() }
@@ -1654,7 +1711,7 @@ export function boot() {
   log('ColabReel mock 后端已就绪（示例数据，不会产生真实费用）')
   log('Colab 已授权（studio@example.com），余额 128.4 CU，当前运行实例 1 台')
   setInterval(() => {
-    if (S.idleDeadline && sec() > S.idleDeadline && !S.current && !S.queue.length && S.colab.any_running) {
+    if (S.idleDeadline && sec() > S.idleDeadline && !S.running.length && !S.queue.length && S.colab.any_running) {
       S.colab.any_running = false; S.colab.sessions = []; S.colab.rate_per_hour = 0; S.activeGpu = ''; S.phase = 'idle'; S.idleDeadline = null
       log('空闲到期，已自动释放 Colab 运行时')
     }

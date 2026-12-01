@@ -87,6 +87,7 @@ export interface Config {
 export interface Progress { label: string; pct: number | null; detail: string; rate: string }
 export interface Job {
   id: string; status: JobStatus; mode: Mode; model: string; workflow: VideoWorkflow | null; gpu: string
+  runtime_endpoint: string; held_only: boolean
   width: number; height: number; steps: number; seed: number; prompt: string
   created_at: number; started_at: number | null; finished_at: number | null
   stage: JobStage; progress: Progress | null; round_id: string | null; error: string
@@ -118,7 +119,7 @@ export interface WorkflowActive {
 
 export interface Status {
   phase: Phase; error: string; error_id?: string | null; active_gpu: string; idle_minutes: number; idle_deadline: number | null
-  current: Job | null; queue: Job[]; history: Job[]
+  current: Job | null; running: Job[]; queue: Job[]; history: Job[]; releasing_endpoints: string[]
   logs: string[]; log_seq: number; gallery_rev: number; latest: Round | null
   references: References; recent_models: string[]; comfy_presets: ComfyPreset[]; studio_presets: StudioPreset[]
   workflow_active: WorkflowActive | null; proxy: ProxyState; colab: ColabStatus; server_time: number
@@ -146,6 +147,7 @@ export interface CleanupResult { matched: string[]; count: number; bytes: number
 export interface GeneratePayload {
   mode: Mode; prompt: string; negative: string; idea?: string
   gpu: string; gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean
+  runtime_endpoint?: string; held_only?: boolean; workflow_run_id?: string
   width: number; height: number; steps: number; cfg: number; seed: number; count: number; loras: Lora[]
   has_image: boolean
   engine?: Engine; model?: string; chain?: boolean

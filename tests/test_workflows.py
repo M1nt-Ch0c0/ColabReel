@@ -99,6 +99,7 @@ def make_mp4_via_ffmpeg(path: Path, color: str = "blue", dur_s: float = 1.0, wit
 
 
 class FakeSession:
+    endpoint = "ep-h100"
     accelerator = "H100"
     machine_shape = "hm"
 
@@ -121,7 +122,10 @@ class FakeColab:
         pass
 
     def status_report(self, force: bool = False, blocking: bool = True) -> dict:
-        return {"authed": True, "ok": True, "balance": 100.0, "sessions": [], "eligible_gpus": ["A100", "H100"]}
+        return {"authed": True, "ok": True, "balance": 100.0, "sessions": [{"gpu": "H100", "endpoint": FakeSession.endpoint}], "eligible_gpus": ["A100", "H100"]}
+
+    def held_gpu_sessions(self):
+        return {FakeSession.endpoint: FakeSession()}
 
     def ensure_session(self, **kwargs):
         return FakeSession()
@@ -145,7 +149,7 @@ class FakeColab:
         else:
             raise FileNotFoundError(remote_path)
 
-    def interrupt_active(self) -> None:
+    def interrupt_active(self, endpoint=None) -> None:
         pass
 
     def release_all(self) -> list[str]:
@@ -413,9 +417,9 @@ class StudioV3Tests(unittest.TestCase):
         finished = self._wait_run_not_running(run["id"])
         self.assertEqual(finished["status"], "done", finished["error"])
         image_job, video_job = self.colab.uploaded_jobs
-        self.assertEqual((image_job["gpu"], image_job["gpu_pool"]), ("L4", ["L4"]))
+        self.assertEqual((image_job["runtime_endpoint"], image_job["gpu"], image_job["gpu_pool"]), ("ep-h100", "H100", ["L4"]))
         self.assertIs(image_job["poll_all_proxies"], False)
-        self.assertEqual((video_job["gpu"], video_job["gpu_pool"]), ("G4", ["G4"]))
+        self.assertEqual((video_job["runtime_endpoint"], video_job["gpu"], video_job["gpu_pool"]), ("ep-h100", "H100", ["G4"]))
         self.assertIs(video_job["poll_all_proxies"], True)
         self.assertIs(video_job["auto_offload"], False)
         self.assertEqual(video_job["offload_mode"], "none")

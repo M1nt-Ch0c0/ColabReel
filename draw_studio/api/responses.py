@@ -50,6 +50,8 @@ class QueueJob(OpenRecord):
     model: str
     workflow: str | None
     gpu: str
+    held_only: bool
+    runtime_endpoint: str
     width: int
     height: int
     steps: int
@@ -75,6 +77,7 @@ class GenerationResult(TypedDict):
 
 class Queue(TypedDict):
     current: QueueJob | None
+    running: list[QueueJob]
     queue: list[QueueJob]
     history: list[QueueJob]
 
@@ -331,6 +334,7 @@ class RunSummary(OpenRecord):
 
 
 class StudioStatus(Queue):
+    releasing_endpoints: list[str]
     phase: str
     error: str
     error_id: str | None
@@ -349,6 +353,12 @@ class StudioStatus(Queue):
     proxy: ProxyState
     colab: ColabStatus
     server_time: int
+
+
+class ReleaseResult(TypedDict):
+    ok: bool
+    endpoint: NotRequired[str]
+    released: NotRequired[bool]
 
 
 class ComposerSyncResult(TypedDict, total=False):

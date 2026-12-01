@@ -862,11 +862,12 @@ class OperationTests(unittest.TestCase):
         running = self.ops.approve(pending)
         target, queued = (row["job_id"] for row in running["items"])
         with self.studio._lock:
-            self.studio._current = self.studio._queue.popleft()
-            self.studio._current["status"] = "running"
-        def interrupt():
-            self.assertTrue(self.studio._lock._is_owned())
-            self.assertEqual(self.studio._current["id"], target)
+            job = self.studio._queue.popleft()
+            job.update(status="running", runtime_endpoint="ep-a100")
+            self.studio._running[target] = job
+        def interrupt(endpoint):
+            self.assertEqual(endpoint, "ep-a100")
+            self.assertTrue(self.studio._running[target]["cancel_requested"])
         with patch.object(self.runtime.colab, "interrupt_active", side_effect=interrupt) as interrupted:
             self.assertFalse(self.studio.cancel_job("j00000000"))
             self.assertTrue(self.studio.cancel_job(queued))
@@ -889,7 +890,7 @@ class OperationTests(unittest.TestCase):
             self.studio._run_job(first_job)
         with self.studio._lock:
             self.studio._remember_job(first_job)
-            self.studio._current = second_job
+            self.studio._running[second_jid] = second_job
             self.studio._save_state_locked()
         self.assertFalse(self.studio.find_job(first_jid)["retryable"])
         with self.assertRaises(StateConflict):

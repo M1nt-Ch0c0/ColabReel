@@ -6,6 +6,7 @@ import type { ComfyPreset, LlmKind, Lora, StudioPreset } from '../../api/types'
 import { cx, mp, parseHfLink, ratio, rid } from '../../lib/util'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
+import { HeldSession } from '../../ui/HeldSession'
 import { NamePrompt } from '../../ui/NamePrompt'
 import { VideoOffloadField } from '../../ui/VideoOffloadField'
 import type { Draft } from '../../store/store'
@@ -58,7 +59,6 @@ export function Composer() {
   const [histOpen, setHistOpen] = useState(false)
   const hist = useStore(s => s.promptHist)
 
-  const held = (status?.colab.sessions || []).map(s => s.gpu.toUpperCase())
   const busy = !!status?.current
   const grabbing = status?.phase === 'starting' && !status.current
 
@@ -205,7 +205,7 @@ export function Composer() {
 
         <section className="block">
           <div className="block-h"><h2>算力</h2><button className="btn sm ghost" onClick={() => open('settings')}>抢卡</button></div>
-          <GpuPicker held={held} />
+          <GpuPicker />
         </section>
       </div>
 
@@ -678,28 +678,20 @@ function LoraBlock() {
   )
 }
 
-function GpuPicker({ held }: { held: string[] }) {
+function GpuPicker() {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
   const status = useStore(s => s.status)
   const open = useStore(s => s.openSheet)
   if (!status?.colab.authed) return <p className="help">还没连接 Google Colab。<button className="mini-link" onClick={() => open('settings')}>去设置连接</button></p>
+  const held = status.colab.sessions.filter(s => cfg?.gpus.some(g => g.id === s.gpu))
   if (!held.length) return <p className="help">还没有持有的算力。<button className="mini-link" onClick={() => open('settings')}>去设置抢卡</button></p>
-  const current = held.includes(draft.gpu) ? draft.gpu : held[0]
+  const current = draft.runtimeEndpoint || (held.find(s => s.gpu === draft.gpu) || held[0]).endpoint
   return (
     <div className="gpu-list">
-      {held.map(id => {
-        const meta = cfg?.gpus.find(g => g.id === id)
-        const sess = status.colab.sessions.find(s => s.gpu.toUpperCase() === id)
-        return (
-          <button key={id} className={cx('gpu-item', current === id && 'on')} onClick={() => patch({ gpu: id })}>
-            <span className={cx('radio', current === id && 'on')} />
-            <span className="gpu-main"><b>{meta?.label || id}</b><small>{[sess?.shape, sess?.endpoint].filter(Boolean).join(' · ')}</small></span>
-            <span className="tag run">持有中</span>
-          </button>
-        )
-      })}
+      {held.map(s => <HeldSession key={s.endpoint} session={s} selected={s.endpoint === current}
+        onSelect={() => patch({ gpu: s.gpu, runtimeEndpoint: s.endpoint })} />)}
       <p className="help">{held.length > 1 ? '点选这次生成用哪张卡。要申请新卡，去设置里抢卡。' : '生成会直接复用这张卡。'}</p>
     </div>
   )
