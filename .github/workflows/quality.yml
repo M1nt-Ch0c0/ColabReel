@@ -99,12 +99,22 @@ jobs:
         with:
           chrome-version: '158.0.8127.88'
           install-chromedriver: true
-      - name: Install Chinese fonts for browser diagnostics
-        if: matrix.suite == 'browser'
+      - name: Install test tools
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
-          if ! fc-list :lang=zh | grep . >/dev/null; then
+          npm install --global --prefix "$RUNNER_TEMP/ci-pnpm" --no-audit --no-fund pnpm@10.32.1
+          echo "$RUNNER_TEMP/ci-pnpm/bin" >> "$GITHUB_PATH"
+          packages=()
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            packages+=(ffmpeg)
+          fi
+          if [[ "$SUITE" == browser ]] && ! fc-list :lang=zh | grep . >/dev/null; then
+            packages+=(fonts-noto-cjk)
+          fi
+          if (( ${#packages[@]} )); then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
           fi
       - name: Run ${{ matrix.suite }} suite
         env:

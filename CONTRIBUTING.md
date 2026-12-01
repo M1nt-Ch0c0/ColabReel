@@ -77,7 +77,7 @@ python .github/scripts/run_tests.py core
 python .github/scripts/run_tests.py browser
 ```
 
-只验证前端构建、客户端契约和浏览器时，可以把安装命令中的依赖文件换成 `requirements-ci-light.txt`。核心测试使用完整的 `requirements-ci.txt`。
+前端构建和客户端契约只需要 `requirements.txt` 和 Node。运行浏览器测试时使用 `requirements-ci-light.txt`，运行核心测试时使用完整的 `requirements-ci.txt`。
 
 H3 执行器测试使用小尺寸模型在 CPU 上验证分块、选择性 INT8、磁盘映射与故障恢复。Linux x86-64 的 Python 3.13 测试环境会通过测试依赖清单安装固定版本的 CPU wheel。Windows 和 macOS 可用 `python -m pytest -q tests/test_h3_planner.py::test_event_sink_survives_duplicates_and_concurrent_writers` 单独核对主机的多进程文件锁。
 
