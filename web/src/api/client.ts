@@ -6,7 +6,7 @@ import type {
   LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
   AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
-  Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult,
+  Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult, ComposerPatch, ComposerSync,
 } from './types'
 
 export class ApiError extends Error {
@@ -213,6 +213,9 @@ export const api = {
 
   wf: {
     agentTurn,
+    syncComposer: (key: string, body: ComposerSync) =>
+      post<{ patch?: ComposerPatch & { revision: string }; needs_snapshot?: boolean; retry_after_ms?: number; conflict?: boolean }>(
+        `api/workflows/agent/conversations/${enc(key)}/composer`, body),
     conversation: (key: string) => get<{ exchanges: SavedAgentExchange[]; writing?: boolean }>(`api/workflows/agent/conversations/${enc(key)}/timeline`),
     deleteConversation: (key: string) => del<{ deleted: boolean; next_active: AgentSession | null }>(`api/workflows/agent/conversations/${enc(key)}`),
     stopTurn: (key: string, turn_id: string) => post<{ stopped: boolean }>(`api/workflows/agent/conversations/${enc(key)}/stop`, { turn_id }),

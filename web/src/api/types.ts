@@ -201,6 +201,7 @@ export type Operation = Wire['Operation']
 export type OperationItem = Wire['OperationItem']
 export type MaskRecord = Wire['MaskRecord']
 export type ComposerContext = Wire['ComposerContext']
+export type ComposerSync = Wire['ComposerSync']
 export type ComposerPrompt = Wire['ComposerPrompt']
 export type ComposerWriteResult = Wire['ComposerWriteResult']
 export type ComposerPatch = { workspace: 'image' | 'video'; base_revision: string | null; changes: Omit<ComposerContext, 'revision'> }

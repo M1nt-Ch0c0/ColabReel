@@ -12,6 +12,7 @@ from ..errors import LlmError
 from ..workflows import agent_plugins
 from ..workflows.agent_tools import EditorTools, editor_revision, editor_value
 from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
+from ..workflows.composer_sessions import sync_composer
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE
@@ -63,6 +64,7 @@ class AgentTurn(BaseModel):
     workspace: Literal["workflow", "image", "video"] = "workflow"
     composer: ComposerContext | None = None
     composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
+    composer_client: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     run_id: str | None = Field(default=None, max_length=80)
     draft_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     conversation_key: str | None = Field(default=None, max_length=80)
@@ -415,6 +417,28 @@ def agent_conversation(key: str, s: State):
     return _conversation_rows(key, s, timeline=False)
 
 
+class ComposerSync(BaseModel):
+    claim: bool = False
+    client: str = Field(pattern=r"^[a-f0-9]{32}$")
+    workspace: Literal["image", "video"]
+    revision: str = Field(pattern=r"^[a-f0-9]{32}$")
+    composer: ComposerContext | None = None
+
+
+@router.post("/agent/conversations/{key}/composer")
+def sync_agent_composer(key: str, body: ComposerSync, s: State):
+    if not (COMPOSER_KEY.fullmatch(key) or AGENT_SESSION_KEY.fullmatch(key)):
+        raise HarnessError("invalid_argument", details={"fields": ["key"], "reason": "需要创作台会话编号"})
+    if AGENT_SESSION_KEY.fullmatch(key):
+        session = s.harness_store.get_session(key)
+        if not session or not COMPOSER_KEY.fullmatch(session["scope"]):
+            raise HarnessError("not_found")
+    snapshot = body.composer.model_dump(exclude_none=True) if body.composer else None
+    if snapshot is not None and (snapshot.get("mode") != body.workspace or snapshot.get("revision") != body.revision):
+        raise HarnessError("invalid_argument", details={"fields": ["composer"], "reason": "快照的工作区和版本须与请求一致"})
+    return sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
+
+
 @readable(router, "/agent/conversations/{key}/timeline", response_model=ConversationTimeline)
 def conversation_timeline(key: str, s: State):
     return _conversation_rows(key, s, timeline=True)
@@ -504,6 +528,7 @@ def agent_turn(body: AgentTurn, s: State):
                          workspace=body.workspace, selected_shot=body.selected_shot,
                          composer=body.composer.model_dump(exclude_none=True) if body.composer else None)
 
+    editor.composer_client = body.composer_client
     cmd = body.command.model_dump() if body.command else None
 
     async def stream():

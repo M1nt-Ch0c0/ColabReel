@@ -22,7 +22,7 @@ from .legacy_ui import LOGIN_HTML, PAGE_HTML
 from .logs import redact_secrets
 from .proxy import ProxyNotFound
 from .runtime import Runtime, open_runtime
-from .workflows.harness_errors import AgentErrorBody, HarnessError, HarnessErrorBody, is_agent_path
+from .workflows.harness_errors import AgentErrorBody, HarnessError, HarnessErrorBody, is_agent_path, validation_error
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,8 +65,7 @@ def create_app(*, root: Path | None = None, dist: Path | None = None, services: 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         if is_agent_path(request.scope["path"].removeprefix(request.scope.get("root_path", ""))):
-            fields = list(dict.fromkeys(".".join(str(k) for k in e["loc"][1:]) for e in exc.errors()))
-            return await harness_error(request, HarnessError("invalid_argument", details={"fields": fields}))
+            return await harness_error(request, validation_error(exc.errors(), strip_source=True))
         fields = "、".join(dict.fromkeys(".".join(str(k) for k in e["loc"][1:]) or "请求体" for e in exc.errors()))
         return JSONResponse({"error": f"请求参数无效（{fields}）"}, 400)
 

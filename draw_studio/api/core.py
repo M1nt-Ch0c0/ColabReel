@@ -13,6 +13,7 @@ from starlette.responses import FileResponse, JSONResponse, Response
 
 from ..runtime import Runtime
 from ..generation.catalog import LIMITS
+from ..workflows.asset_download import valid_download
 from ..workflows.harness_errors import HarnessError, is_agent_path
 
 COOKIE = "qp_auth"
@@ -77,8 +78,13 @@ class HttpBoundary:
                 response_headers["X-Frame-Options"] = "DENY"
             await send(message)
 
-        if path.startswith("/api/") and path != "/api/login" and not authenticated(Request(scope)):
-            return await failure("需要登录", 401)(scope, receive, send_headers)
+        if path.startswith("/api/") and path != "/api/login":
+            request = Request(scope)
+            if not authenticated(request):
+                rid = path.removeprefix("/api/rounds/") if path.startswith("/api/rounds/") else ""
+                if (request.method not in {"GET", "HEAD"} or not rid or
+                        not valid_download(runtime(request).dsh.bridge_token, rid, request.query_params.get("ticket"))):
+                    return await failure("需要登录", 401)(scope, receive, send_headers)
         if scope["method"] in {"POST", "PATCH", "DELETE"}:
             media_upload = path in ("/api/video-reference", "/api/rounds/import") and scope["method"] == "POST"
             limit = LIMITS["video_upload_max_mb"] * 1048576 if media_upload else MAX_BODY

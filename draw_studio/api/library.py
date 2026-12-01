@@ -133,7 +133,8 @@ def serve_round(request: Request, found: tuple[str, Path] | None, **options):
 def round_media(rid: str, request: Request, s: State, download: bool = False):
     found = s.store.media_path(rid)
     filename = f"colab-studio-{rid}{found[1].suffix}" if found and download else None
-    return serve_round(request, found, cache=IMMUTABLE, download=filename)
+    cache = "no-store" if "ticket" in request.query_params else IMMUTABLE
+    return serve_round(request, found, cache=cache, download=filename)
 
 
 @media_route(router, "/rounds/{rid}/thumb", "image/jpeg")
