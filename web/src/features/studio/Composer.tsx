@@ -359,7 +359,7 @@ function ImageEngine() {
             </div>
           </Field>
           <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
-          <p className="help">{cfg.image_models.find(m => m.id === draft.model)?.hint || '可直接填任意 Hugging Face Diffusers 仓库'}</p>
+          <p className="help">{cfg.image_models.find(m => m.id === draft.model)?.hint || '可填写 Hugging Face 的 Diffusers 模型仓库，Auto Offload V2 会读取模型组件并规划显存'}</p>
           {(status?.recent_models || []).length > 0 && (
             <div className="chips">{status!.recent_models.map(m => (
               <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" onClick={() => removeModel(m)} aria-label="移除"><X size={11} /></button></span>

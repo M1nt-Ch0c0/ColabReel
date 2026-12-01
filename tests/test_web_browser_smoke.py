@@ -58,6 +58,7 @@ def test_video_planner_quality_preference_and_algorithm_link_in_each_studio():
                 driver.find_element(By.ID, "spOk").click()
                 saved = wait.until(lambda _: next((p for p in rt.studio.studio_presets() if p["name"] == "按需降低精度"), None))
                 assert (saved["offload_mode"], saved["h3_precision"]) == ("auto", "auto_int8")
+                wait.until(lambda d: d.find_element(By.ID, "studioPresetSel").get_property("value") == saved["id"])
             if page != demo.as_uri():
                 selector = "#studioPresetSel" if page.endswith("/legacy") else ".preset-bar select"
                 Select(driver.find_element(By.CSS_SELECTOR, selector)).select_by_value(preset["id"])

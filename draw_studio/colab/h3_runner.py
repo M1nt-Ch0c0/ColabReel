@@ -271,9 +271,9 @@ class Attempt:
             old = cache.get("plan") or {}
             self.checkpoint, self.previous_signature = checkpoint, old.get("signature")
             resident = old.get("placement", {}).get("encoder") == "resident"
-            gpu_credit = min(old.get("resident_weights", 0.), snap["allocated"]) if resident else 0.
-            gpu = min(snap["gpu_total"], snap["gpu_free"] + max(0., snap["reserved"] - snap["allocated"]) + gpu_credit)
-            ram = min(snap["host_total"], snap["host_free"] + min(cache.get("h3_cpu_credit", 0.), _anonymous()))
+            gpu, ram = memory_planner.available_memory(
+                snap, gpu_weights=old.get("resident_weights", 0.) if resident else 0.,
+                host_weights=min(cache.get("h3_cpu_credit", 0.), _anonymous()))
             if "ram" in self.stage_limits:
                 ram = min(ram, self.stage_limits["ram"])
             self.trace.host_floor = max(1., min(4., ram * .02))
@@ -476,8 +476,8 @@ def run(worker, job, token):
         if is_oom:
             worker._CACHE["h3_failed"][attempt.bucket].add(attempt.plan["signature"])
             role = h3_telemetry.stage_role(trace.last_failure)
-            if role:
-                stage_limits[role] = attempt.plan["stage_gib"][role] - max(1., .025 * attempt.plan["resources"]["gpu"])
+            memory_planner.reject_stage(rejected, stage_limits, attempt.plan["signature"], attempt.plan["stage_gib"],
+                                        role, margin=max(1., .025 * attempt.plan["resources"]["gpu"]))
         worker._clear_cache()
         gc.collect()
         torch.cuda.empty_cache()
