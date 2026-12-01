@@ -16,7 +16,31 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    name: Select product checks
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check changed paths
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 .github/scripts/ci_scope.py
+          else
+            echo 'mode=full' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     name: Build web and verify sources
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -62,6 +86,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/test-environment
+        with:
+          requirements: ${{ matrix.suite == 'core' && 'requirements-ci.txt' || 'requirements-ci-light.txt' }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: web-build
@@ -73,12 +99,22 @@ jobs:
         with:
           chrome-version: '158.0.8127.88'
           install-chromedriver: true
-      - name: Install Chinese fonts for browser diagnostics
-        if: matrix.suite == 'browser'
+      - name: Install test tools
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
-          if ! fc-list :lang=zh | grep . >/dev/null; then
+          npm install --global --prefix "$RUNNER_TEMP/ci-pnpm" --no-audit --no-fund pnpm@10.32.1
+          echo "$RUNNER_TEMP/ci-pnpm/bin" >> "$GITHUB_PATH"
+          packages=()
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            packages+=(ffmpeg)
+          fi
+          if [[ "$SUITE" == browser ]] && ! fc-list :lang=zh | grep . >/dev/null; then
+            packages+=(fonts-noto-cjk)
+          fi
+          if (( ${#packages[@]} )); then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
           fi
       - name: Run ${{ matrix.suite }} suite
         env:
@@ -97,6 +133,8 @@ jobs:
           overwrite: true
 
   contracts:
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     name: Actions and OpenAPI compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -109,16 +147,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install verified checkers
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl --fail --silent --show-error --location --retry 2 -o oasdiff.tgz https://github.com/oasdiff/oasdiff/releases/download/v1.41.0/oasdiff_1.41.0_linux_amd64.tar.gz
-          curl --fail --silent --show-error --location --retry 2 -o actionlint.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          echo '96365453163118e6503eb71742643d9ee67f91aedbaadd1a1ce9c6213e3b71c7  oasdiff.tgz' | sha256sum -c -
-          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tgz' | sha256sum -c -
-          mkdir -p ci-tools
-          tar -C ci-tools -xzf oasdiff.tgz oasdiff
-          tar -C ci-tools -xzf actionlint.tgz actionlint
-          echo "$RUNNER_TEMP/ci-tools" >> "$GITHUB_PATH"
+        run: bash .github/scripts/install_checkers.sh
       - name: Lint workflows
         run: actionlint
       - name: Check the candidate API against the base revision
@@ -133,6 +162,8 @@ jobs:
           bash .github/scripts/api_compat.sh "$RUNNER_TEMP/api-base" "$RUNNER_TEMP/base-python/bin/python"
 
   image:
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     name: Production image and persistent volume
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -143,20 +174,27 @@ jobs:
       - name: Build and exercise the local image
         env:
           BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          RELEASE_VERSION: v0.0.0-ci
         run: |
-          docker build --build-arg BUILD_ID="$BUILD_ID" -t colabreel:ci .
-          python3 .github/scripts/image_smoke.py colabreel:ci "$BUILD_ID"
+          docker build --build-arg BUILD_ID --build-arg RELEASE_VERSION -t colabreel:ci .
+          python3 .github/scripts/image_smoke.py colabreel:ci "$BUILD_ID" "$RELEASE_VERSION"
 
   gate:
     name: PR CI
     if: always()
-    needs: [build, tests, contracts, image]
+    needs: [scope, build, tests, contracts, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require every product job to succeed
+      - name: Verify the selected product checks
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key)  \(.value.result)"' <<< "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$RESULTS"
+          jq -e '
+            .scope.result == "success" and
+            (.scope.outputs.mode as $mode | del(.scope) |
+              if $mode == "docs" then all(.[]; .result == "skipped")
+              elif $mode == "full" then all(.[]; .result == "success")
+              else false end)
+          ' <<< "$RESULTS"

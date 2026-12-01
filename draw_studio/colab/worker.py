@@ -1015,9 +1015,12 @@ def _read_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
             ignore_patterns=["transformer/*.safetensors", "transformer/*.index.json", "assets/*"],
             token=hf_token or None,
         )
+        quantization = GGUFQuantizationConfig(compute_dtype=torch.bfloat16)
+        # RMSNorm multiplies by its weight directly, so unpack its GGUF vectors at load time.
+        quantization.modules_to_not_convert = ["text_norm", "norm_q", "norm_k"]
         transformer = QwenImage21Transformer2DModel.from_single_file(
             gguf_path,
-            quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
+            quantization_config=quantization,
             config=str(bdir),
             subfolder="transformer",
             torch_dtype=torch.bfloat16,

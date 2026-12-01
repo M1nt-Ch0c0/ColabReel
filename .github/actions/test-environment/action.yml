@@ -1,21 +1,25 @@
 name: Test environment
-description: Install the Python, Node and media tools used by the product suites
+description: Set up Python and Node for product checks
+inputs:
+  requirements:
+    description: Python requirements for this job
+    default: requirements.txt
 runs:
   using: composite
   steps:
     - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
       with:
         python-version: '3.13'
+        cache: pip
+        cache-dependency-path: |
+          requirements.txt
+          requirements-ci-light.txt
+          ${{ inputs.requirements }}
     - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
       with:
         node-version: '22'
         package-manager-cache: false
     - shell: bash
-      run: |
-        python -m pip install --disable-pip-version-check -r requirements-ci.txt
-        npm install --global --prefix "$RUNNER_TEMP/ci-pnpm" --no-audit --no-fund pnpm@10.32.1
-        echo "$RUNNER_TEMP/ci-pnpm/bin" >> "$GITHUB_PATH"
-        if ! command -v ffmpeg || ! command -v ffprobe; then
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-        fi
+      env:
+        REQUIREMENTS: ${{ inputs.requirements }}
+      run: python -m pip install --disable-pip-version-check -r "$REQUIREMENTS"

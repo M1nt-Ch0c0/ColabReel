@@ -1,7 +1,7 @@
 // 唯一的网络出口。组件只调用 api.xxx()，不直接 fetch。
 // mock 模式下请求交给 src/mock/server.ts，真实模式走同源 /api/*。
 import type {
-  AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest,
+  AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
   LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
   AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
@@ -143,7 +143,7 @@ export const api = {
   status: (since: number) => get<Status>(`api/status?log_since=${since}`),
   storage: () => get<Storage>('api/storage'),
 
-  generate: (p: GeneratePayload) => post<{ ok: true; jobs: { id: string; status: string }[] }>('api/generate', p),
+  generate: (p: GeneratePayload) => post<GenerationResult>('api/generate', p),
   rewrite: (b: RewriteBody) => inPromptChat(b.composer_scope, key => post<RewriteResult>('api/prompt', { ...b, conversation_key: key ?? b.conversation_key })),
   stop: (clear_queue = false) => post('api/stop', { clear_queue }),
   release: () => post('api/release'),

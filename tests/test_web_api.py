@@ -61,6 +61,21 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, expected, (method, path, response.status_code, response.text[:160]))
         return response
 
+    def test_json_success_responses_publish_their_shape(self):
+        spec = self.app.openapi()
+        missing = []
+        for path, methods in spec["paths"].items():
+            for method, operation in methods.items():
+                for code, response in operation["responses"].items():
+                    media = response.get("content", {}).get("application/json")
+                    if code.startswith("2") and media is not None and not media.get("schema"):
+                        missing.append((method, path, code))
+        self.assertEqual(missing, [])
+        models = spec["components"]["schemas"]
+        for name, fields in {"GenerationResult": {"jobs", "ok"}, "Queue": {"current", "history", "queue"},
+                             "GalleryPage": {"rounds", "rev", "stats", "total"}}.items():
+            self.assertTrue(fields <= set(models[name]["required"]))
+
     def test_harness_operation_and_composer_live_contract(self):
         prefix = "/api/workflows/agent"
         scope = "cr_" + "a" * 32
@@ -784,11 +799,14 @@ class WebTests(unittest.TestCase):
         self.req("GET", "/api/trash/" + replacement)
 
     def test_health_identifies_the_running_build(self):
-        for configured, expected in (("", None), ("12345-2", "12345-2")):
-            with self.subTest(configured=configured), patch.dict(os.environ, {"QP_BUILD_ID": configured}):
+        for build_id, version in (("", ""), ("12345-2", "v1.2.3-rc.1"), ("12346-1", "git-abcd1234")):
+            env = {"QP_BUILD_ID": build_id, "QP_RELEASE_VERSION": version}
+            with self.subTest(version=version), patch.dict(os.environ, env):
                 health = self.req("GET", "/healthz", auth=False).json()
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["build_id"], expected)
+                self.assertEqual(health["build_id"], build_id or None)
+                self.assertEqual(health["version"], version or "dev")
+                self.assertEqual(self.req("GET", "/api/config").json()["version"], health["version"])
 
     def test_existing_clients_and_media_contract(self):
         preset = self.req("POST", "/api/presets", json={"mode": "image", "name": "我的预设", "model": "qwen-2.1-bf16"}).json()
@@ -1625,7 +1643,7 @@ class WebTests(unittest.TestCase):
         with patch.object(self.s.colab._pending_flow, "fetch_token", return_value={"access_token": "ok"}) as fetch_mock, \
              patch.object(type(self.s.colab._pending_flow), "credentials", property(lambda _self: fake_creds), create=True), \
              patch.object(self.s.colab, "_fetch_email", return_value="user@example.com"), \
-             patch.object(self.s.colab, "status_report", return_value={"authed": True, "ok": True, "email": "user@example.com"}):
+             patch.object(self.s.colab, "status_report", return_value={**self.s.colab._unauthed_report(), "authed": True, "email": "user@example.com"}):
             done = self.req("POST", "/api/colab/auth/complete", json={"code": "4/0A-good"}).json()
         fetch_mock.assert_called_once_with(code="4/0A-good")
         self.assertTrue(done["authed"])
