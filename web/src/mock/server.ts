@@ -987,25 +987,11 @@ function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchP
       const deletedRow = mockSessions.get(id)
       mockSessions.delete(id)
       conversations.delete(id)
-      let next_active: AgentSession | null = null
-      if (deletedRow?.active) {
-        const hasPeers = [...mockSessions.values()].some(s => s.scope === deletedRow.scope)
-        const nextKey = hasPeers ? mockId('as_', 32) : deletedRow.scope
-        next_active = {
-          key: nextKey,
-          scope: deletedRow.scope,
-          title: '',
-          workspace: deletedRow.workspace,
-          updated_at: new Date().toISOString(),
-          message_count: 0,
-          preview: '',
-          active: true,
-          running: false,
-          run_id: deletedRow.run_id ?? null,
-          active_operations: 0,
-        }
-        mockSessions.set(nextKey, next_active)
-      }
+      const peers = [...mockSessions.values()].reverse().filter(s => s.scope === deletedRow?.scope)
+      const next_active = (deletedRow?.active
+        ? peers.sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
+        : peers.find(s => s.active)) ?? null
+      if (next_active) next_active.active = true
       return ok({ deleted: true, next_active })
     }
     if (method === 'POST' && action === 'stop') {

@@ -426,21 +426,9 @@ def delete_agent_conversation(key: str, s: State):
         raise HarnessError("invalid_argument")
     if s.harness_sessions.is_turn_active(key):
         raise HarnessError("session_busy")
-    deleted_row = s.harness_store.delete_session(key)
     s.harness_sessions.forget(s.root, key, on_forget=s.dsh.forget)
-    if deleted_row is None:
-        return {"deleted": True, "next_active": None}
-    if deleted_row["active"]:
-        next_row = s.harness_store.create_session(
-            scope=deleted_row["scope"],
-            workspace=deleted_row["workspace"],
-            run_id=deleted_row["run_id"],
-            activate=True,
-        )
-        return {"deleted": True, "next_active": _hydrate_session(s, next_row)}
-    active_peers = [r for r in s.harness_store.list_sessions(limit=50, scope=deleted_row["scope"]) if r["active"]]
-    next_active = _hydrate_session(s, active_peers[0]) if active_peers else None
-    return {"deleted": True, "next_active": next_active}
+    active = s.harness_store.delete_session(key)
+    return {"deleted": True, "next_active": _hydrate_session(s, active) if active else None}
 
 
 @router.post("/agent/conversations/{key}/stop", response_model=StopResult)

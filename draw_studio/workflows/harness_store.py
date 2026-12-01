@@ -518,14 +518,18 @@ class HarnessStore:
         return self._session_dict(updated)
 
     def delete_session(self, key: str) -> dict | None:
-        """Delete a session row and return the deleted record if it existed."""
+        """Delete a session and return the active conversation remaining in its scope."""
         with self.transaction() as db:
-            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            row = db.execute("SELECT scope, active FROM agent_sessions WHERE key = ?", (key,)).fetchone()
             if row is None:
                 return None
-            info = self._session_dict(row)
             db.execute("DELETE FROM agent_sessions WHERE key = ?", (key,))
-        return info
+            if row["active"]:
+                db.execute("""UPDATE agent_sessions SET active = 1 WHERE key = (
+                    SELECT key FROM agent_sessions WHERE scope = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1
+                )""", (row["scope"],))
+            active = db.execute("SELECT * FROM agent_sessions WHERE scope = ? AND active = 1", (row["scope"],)).fetchone()
+        return self._session_dict(active) if active else None
 
     def delete_scope_sessions(self, scope: str) -> list[str]:
         with self.transaction() as db:

@@ -502,8 +502,13 @@ class WebTests(unittest.TestCase):
             self.assertTrue(reactivated["active"])
             deleted = self.req("DELETE", prefix + "/conversations/" + run["id"]).json()
             self.assertTrue(deleted["deleted"])
-            self.assertIsNotNone(deleted["next_active"])
+            self.assertEqual(deleted["next_active"]["key"], created_sess["key"])
             self.assertTrue(deleted["next_active"]["active"])
+            sessions_path = prefix + "/sessions?scope=" + run["id"]
+            self.assertEqual(self.req("GET", sessions_path).json()["sessions"], [deleted["next_active"]])
+            last = self.req("DELETE", prefix + "/conversations/" + created_sess["key"]).json()
+            self.assertIsNone(last["next_active"])
+            self.assertEqual(self.req("GET", sessions_path).json()["sessions"], [])
 
             old_tok = dsh_status["bridge_token"]
             rotated = self.req("POST", prefix + "/dsh/token/rotate", json={}).json()
