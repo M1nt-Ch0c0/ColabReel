@@ -13,6 +13,7 @@ from draw_studio.workflows.definitions import normalize_workflow_def
 from draw_studio.workflows.engine import WorkflowEngine
 from draw_studio.workflows.graph import WorkflowGraph
 from tests.harness_fixture import local_runtime
+from tests.http_fixture import png
 
 
 @pytest.fixture
@@ -62,7 +63,16 @@ def test_ports_templates_and_independent_additions(engine):
     assert wf["steps"][0]["config"]["ref_sources"] == ["b", "a"]
     catalog = {c["type"]: c for c in engine.list_workflows()["step_catalog"]}
     assert catalog["image_gen"]["input_ports"]["ref_sources"] == {
-        "multiple": True, "source_types": ["asset_input", "web_asset_fetch", "image_gen"],
+        "multiple": True, "source_types": ["asset_input", "web_asset_fetch", "image_gen"], "active_when": None,
+    }
+    for kind in ("video_gen", "h3_prompt"):
+        ports = catalog[kind]["input_ports"]
+        assert ports["video_from"]["active_when"] == ports["extra_ref_sources"]["active_when"] == {
+            "field": "workflow", "equals": "ref2va",
+        }
+        assert ports["keyframe_from"]["active_when"] is None
+    assert catalog["video_stitch"]["input_ports"]["clips_from"]["active_when"] == {
+        "field": "clip_round_ids", "empty": True,
     }
     assert catalog["web_asset_fetch"]["template_fields"] == ["url", "search_query", "instruction"]
     for wf in engine.list_workflows()["builtin"]:
@@ -276,6 +286,40 @@ def test_legacy_defaults_and_interrupted_runs(engine, tmp_path, monkeypatch):
     recovered.start_run(rid)
     assert end(recovered, rid)["status"] == "done"
     assert calls == ["character_assets", "image"]
+
+
+def test_templates_keep_gallery_bindings_and_detach_run_uploads(engine, tmp_path):
+    source_id = create(engine, node("assets", round_ids=["007"]),
+                       node("image", "image_gen", ref_sources=["assets"], runtime_endpoint="held-card"))
+    blob = png((32, 24))
+    uploaded = engine.upload_asset(source_id, blob, step_id="assets")["filename"]
+    source = engine.get_run(source_id)["workflow"]
+    assert source["steps"][0]["config"]["asset_files"] == [uploaded]
+
+    def check_template(workflow):
+        assets, image = [step["config"] for step in workflow["steps"]]
+        assert assets["asset_files"] == []
+        assert assets["round_ids"] == ["007"]
+        assert image["runtime_endpoint"] == "held-card"
+        assert image["ref_sources"] == ["assets"]
+
+    saved, templates = engine.save_workflow(source)
+    check_template(saved)
+    check_template(templates[0])
+    check_template(json.loads(engine.defs_path.read_text())[0])
+    assert source["steps"][0]["config"]["asset_files"] == [uploaded]
+
+    # Simulate a template written by the old HTTP or legacy UI path.
+    saved["steps"][0]["config"]["asset_files"] = [uploaded]
+    engine.defs_path.write_text(json.dumps([saved]))
+    reloaded = WorkflowEngine(tmp_path, None, None, lambda line: None)
+    check_template(reloaded.list_workflows()["custom"][0])
+    cloned = reloaded.create_run({"workflow_id": saved["id"]})
+    check_template(cloned["workflow"])
+    assert cloned["assets"] == []
+    original = reloaded.get_run(source_id)
+    assert original["workflow"]["steps"][0]["config"]["asset_files"] == [uploaded]
+    assert reloaded.asset_path(source_id, uploaded).read_bytes() == blob
 
 
 def test_generation_steps_enqueue_held_only_with_independent_endpoints(engine):

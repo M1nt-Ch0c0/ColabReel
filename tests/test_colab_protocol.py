@@ -271,7 +271,79 @@ def _live_assignment(ep, url, gpu="A100", variant="GPU"):
                                expires_at=lambda: datetime.now(timezone.utc) + timedelta(hours=1)))
 
 
-def test_prestart_joins_one_grab_through_503_and_runs_the_frozen_jobs(tmp_path, monkeypatch):
+def test_operation_held_only_uses_live_endpoints_and_preserves_legacy_allocation(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=test\ntoken=fixture\n")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+    rt = Runtime.open(tmp_path)
+    app = create_app(root=tmp_path, services=rt)
+    cloud = Mock(spec=client.Client)
+    cloud.list_assignments.return_value = []
+    cached_status = {
+        **rt.colab._unauthed_report(),
+        "authed": True,
+        "any_running": True,
+        "sessions": [{"endpoint": "gone", "name": "fixture", "gpu": "H100", "shape": "High-RAM"}],
+    }
+    legacy_card = _make_session()
+    legacy_card.accelerator = "H100"
+    scope = "cr_" + "a" * 32
+    with (
+        patch.object(rt.colab, "has_credentials", return_value=True),
+        patch.object(rt.colab, "status_report", return_value=cached_status),
+        patch.object(rt.colab, "_client", return_value=cloud),
+        patch.object(rt.colab, "ensure_session", return_value=legacy_card) as allocate,
+        patch.object(rt.colab, "upload_file"),
+        patch.object(rt.colab, "execute_code"),
+        patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())),
+        serving(app) as origin,
+        requests.Session() as http,
+    ):
+        http.trust_env = False
+        http.headers["Authorization"] = "Bearer fixture"
+        status = http.get(origin + "/api/status", timeout=5)
+        assert status.status_code == 200, status.text
+        assert status.json()["colab"]["sessions"][0]["endpoint"] == "gone"
+        operation = rt.operations.create(scope, "held-approval", normalize_job({"prompt": "City walk", "count": 2}))
+        base = f"{origin}/api/workflows/agent/operations/{operation['operation_id']}"
+
+        response = http.post(base + "/approve", json={"held_only": True}, timeout=5)
+        assert response.status_code == 200, response.text
+        items = response.json()["items"]
+        assert len(items) == 2
+        for item in items:
+            job = rt.studio.wait_for_job(item["job_id"], timeout=5)
+            assert job["status"] == "error" and job["held_only"], job
+            assert "没有已持有的 GPU" in job["error"]
+        allocate.assert_not_called()
+
+        cloud.list_assignments.return_value = [
+            _live_assignment("left", "http://127.0.0.1", "A100"),
+            _live_assignment("right", "http://127.0.0.1", "G4"),
+        ]
+        response = http.post(base + "/retry-failed", json={"held_only": True, "item_keys": [i["item_key"] for i in items]},
+                             timeout=5)
+        assert response.status_code == 200, response.text
+        jobs = [rt.studio.wait_for_job(item["job_id"], timeout=8) for item in response.json()["items"]]
+        assert all(job["status"] == "done" and job["held_only"] for job in jobs), jobs
+        assert {job["runtime_endpoint"] for job in jobs} == {"left", "right"}
+        allocate.assert_not_called()
+
+        cloud.list_assignments.return_value = []
+        legacy = rt.operations.create(scope, "legacy-approval", normalize_job({"prompt": "City portrait"}))
+        response = http.post(f"{origin}/api/workflows/agent/operations/{legacy['operation_id']}/approve", timeout=5)
+        assert response.status_code == 200, response.text
+        item, = response.json()["items"]
+        job = rt.studio.wait_for_job(item["job_id"], timeout=5)
+        assert (job["status"], job["held_only"], job["runtime_endpoint"]) == ("done", False, legacy_card.endpoint), job
+        allocate.assert_called_once()
+        assert allocate.call_args.kwargs["gpu"] == "H100"
+
+
+@pytest.mark.parametrize("approval_body", [None, {"held_only": True, "wait_for_gpu": True}],
+                         ids=["legacy-client", "workbench-client"])
+def test_prestart_joins_one_grab_through_503_and_runs_the_frozen_jobs(tmp_path, monkeypatch, approval_body):
     secret = tmp_path / "secret.env"
     secret.write_text("password=test\ntoken=fixture\n")
     monkeypatch.setenv("QP_SECRET", str(secret))
@@ -324,13 +396,12 @@ def test_prestart_joins_one_grab_through_503_and_runs_the_frozen_jobs(tmp_path, 
             assert waiting.wait(5)
             assert direct["stage"] == "waiting_for_gpu"
             rt.studio.set_ref("first", png((32, 32), "green"), "replacement")
-            # An older confirmation client can still join the in-flight grab.
-            response = http.post(path, timeout=5)
+            response = http.post(path, json=approval_body, timeout=5)
             assert response.status_code == 200, response.text
             approved = response.json()
             assert approved["state"] == "queued"
             assistant, = approved["items"]
-            assert http.post(path, timeout=5).json()["items"] == approved["items"]
+            assert http.post(path, json=approval_body, timeout=5).json()["items"] == approved["items"]
             snapshot = rt.studio.snapshot()
             assert snapshot["current"] is None and snapshot["grab"]["round"] == 1
             assert [j["id"] for j in snapshot["queue"]] == [direct["id"], assistant["job_id"]]

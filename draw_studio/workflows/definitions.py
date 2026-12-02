@@ -11,7 +11,7 @@ from typing import Any
 
 from ..generation.parameters import as_bool, boolean_input
 from ..generation.video_reference import VIDEO_TASKS
-from .graph import INPUT_FIELDS, REF_LISTS, SOURCE_TYPES, STEP_ID_RE, TEMPLATE_FIELDS, VAR_RE, WorkflowGraph
+from .graph import INPUT_FIELDS, SOURCE_TYPES, STEP_ID_RE, TEMPLATE_FIELDS, VAR_RE, WorkflowGraph, active_port, input_ports
 from .video import TRANSITIONS, normalize_transition
 
 STEPS_MAX = 16
@@ -181,10 +181,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
     },
 ]
 for _node in STEP_CATALOG:
-    _node["input_ports"] = {
-        field: {"source_types": list(SOURCE_TYPES[field]), "multiple": field in REF_LISTS}
-        for field in INPUT_FIELDS.get(_node["type"], ())
-    }
+    _node["input_ports"] = input_ports(_node["type"])
     _node["template_fields"] = list(TEMPLATE_FIELDS.get(_node["type"], ()))
 _STEP_BY_TYPE = {s["type"]: s for s in STEP_CATALOG}
 
@@ -592,6 +589,17 @@ def upgrade_stored_workflow(workflow: dict) -> dict:
     return workflow
 
 
+def without_run_assets(workflow: dict) -> dict:
+    """Copy a workflow for reuse without the original run's uploaded files."""
+    template = copy.deepcopy(workflow)
+    steps = template.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict) and isinstance(config := step.get("config"), dict) and "asset_files" in config:
+                config["asset_files"] = []
+    return template
+
+
 def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"第 {idx + 1} 个步骤格式无效")
@@ -617,7 +625,7 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
         cfg["runtime_endpoint"] = cfg["runtime_endpoint"].strip()
     if stype == "video_stitch":
         cfg["transition"] = normalize_transition(cfg["transition"])
-    if (stype in ("video_gen", "h3_prompt") and cfg["workflow"] == "ref2va"
+    if (stype in ("video_gen", "h3_prompt") and active_port("video_from", cfg)
             and (cfg.get("video_round_id") or cfg.get("video_from"))):
         source, rid = cfg.get("video_from"), cfg.get("video_round_id")
         if source and (not isinstance(source, str) or not STEP_ID_RE.fullmatch(source) or rid):

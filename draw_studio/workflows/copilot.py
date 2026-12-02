@@ -300,6 +300,13 @@ async def turn_events(
         editor.cancel = cancel
         registered = False
         row = {"id": exchange_id, "user": prompt, "answer": "", "tools": tools_used, "state": "working"}
+
+        def record_operations():
+            touched = editor.operation_ids.copy()
+            row["operation_ids"] = list(dict.fromkeys(touched))
+            # Preserve the last touch separately for older timeline readers.
+            row["operation_id"] = touched[-1] if touched else None
+
         try:
             dsh_provider, dsh_model, display_model, secrets_tuple = _resolve_model_for_turn(runtime)
             editor.model = display_model
@@ -323,8 +330,6 @@ async def turn_events(
             def publish(event):
                 if event["type"] == "text_delta":
                     row["answer"] += event["text"]
-                    if conversation_key:
-                        runtime.harness_sessions.publish_exchange(session_key, row.copy())
                 if event["type"] == "session" and event.get("model"):
                     editor.model = event["model"]
                 if event["type"] in ("tool", "_usage"):
@@ -333,6 +338,11 @@ async def turn_events(
                         return
                     if event["ok"] is not None:
                         tools_used.append({k: event[k] for k in ("name", "op", "ok") if k in event})
+                operations_changed = bool(event.get("operations"))
+                if operations_changed:
+                    record_operations()
+                if conversation_key and (event["type"] == "text_delta" or operations_changed):
+                    runtime.harness_sessions.publish_exchange(session_key, row.copy())
                 emit({key: value for key, value in event.items() if key != "_proposal_id"})
 
             rows = recent_exchanges(runtime.root, conversation_key) if conversation_key else []
@@ -366,7 +376,8 @@ async def turn_events(
             proposal_ids = list(dict.fromkeys(editor.proposal_ids))[-2:]
             store = getattr(runtime, "harness_store", None)
             proposals = [store.public_proposal(p) for pid in proposal_ids if store and (p := store.get_proposal(pid))]
-            operations = [runtime.operations.get(oid) for oid in dict.fromkeys(editor.operation_ids)]
+            record_operations()
+            operations = [runtime.operations.get(oid) for oid in row["operation_ids"]]
             result = {
                 "type": "done",
                 "message": answer,
@@ -395,8 +406,8 @@ async def turn_events(
                         row.update(state="done", answer=result["message"])
                     else:
                         row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
-                    row.update(operation_id=editor.operation_ids[-1] if editor.operation_ids else None,
-                               proposal_ids=list(dict.fromkeys(editor.proposal_ids))[-2:])
+                    record_operations()
+                    row["proposal_ids"] = list(dict.fromkeys(editor.proposal_ids))[-2:]
                     try:
                         _remember(runtime.root, conversation_key, row)
                         if row.get("attachments"):

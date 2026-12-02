@@ -80,13 +80,19 @@ class ToolBridge:
             with self.runtime.harness_store.transaction() as db:
                 db.execute("DELETE FROM agent_composers WHERE key = ?", (session_id,))
 
-    def _ephemeral_editor(self, session_id):
+    def _ephemeral_editor(self, session_id, session):
         if self.runtime is None:
             return None, None, None, None
         run = None
-        run_id = session_id if isinstance(session_id, str) and RUN_ID_RE.fullmatch(session_id) else None
-        if run_id:
-            run = self.runtime.workflows.get_run(run_id)
+        if session is None or session["workspace"] == "workflow":
+            bound_run = session["run_id"] if session else None
+            scope = session["scope"] if session else session_id
+            # A workflow scope is also its run ID once the draft is saved.
+            run_id = scope if RUN_ID_RE.fullmatch(scope) else bound_run
+            if run_id and RUN_ID_RE.fullmatch(run_id):
+                run = self.runtime.workflows.get_run(run_id)
+            if bound_run and run_id == bound_run and run is None:
+                raise HarnessError("not_found")
         if run:
             with self.lock:
                 self._ephemeral_editors.pop(session_id, None)
@@ -160,9 +166,12 @@ class ToolBridge:
         ephemeral_lock = None
         ephemeral_epoch = None
         snapshot_revision = None
+        session = None
         if not active:
             # Allow direct tool calls originating inside dsh-web when no Studio turn lease is held.
-            editor, ephemeral_lock, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id)
+            if session_id and self.runtime is not None:
+                session = self.runtime.harness_store.get_session(session_id)
+            editor, ephemeral_lock, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id, session)
             if editor is None:
                 raise HarnessError("busy")
             emit = lambda _event: None  # noqa: E731
@@ -179,7 +188,6 @@ class ToolBridge:
                 if snapshot:
                     editor.workspace, editor.composer = snapshot["mode"], snapshot
                 else:
-                    session = self.runtime.harness_store.get_session(session_id)
                     editor.workspace = session["workspace"] if session else "workflow"
                     editor.composer = None
                     missing_composer = session_id.startswith("cr_") or editor.workspace in ("image", "video")

@@ -33,6 +33,7 @@ from draw_studio.llm import Providers
 from draw_studio.proxy import ProxyProfiles, install_websocket_socks_support
 from draw_studio.workflows.engine import WorkflowEngine
 from draw_studio.workflows import agent_plugins
+from draw_studio.workflows.agent_bridge import ToolBridge
 from draw_studio.workflows.agent_tools import TOOLS, editor_revision
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import gateway, mp4, png, serving
@@ -349,6 +350,40 @@ class WebTests(unittest.TestCase):
         self.req("DELETE", path, auth=False, expected=401)
         with patch("draw_studio.workflows.asset_download.time.time", return_value=time.time() + 301):
             self.req("GET", path, auth=False, expected=401)
+
+    def test_dsh_host_uses_the_run_bound_to_the_conversation(self):
+        request_id = uuid.uuid4().hex
+        scope = f"wr_{request_id}"
+        sessions = "/api/workflows/agent/sessions"
+        first = self.req("POST", sessions, json={"scope": scope}).json()
+        second = self.req("POST", sessions, json={"scope": scope}).json()
+        self.assertEqual(first["key"], scope)
+        self.assertTrue(second["key"].startswith("as_"))
+        bridge = ToolBridge(runtime=self.s)
+        host = {"session_id": second["key"]}
+        self.assertEqual(bridge.handle("/context", host)["steps"], [])
+
+        run = self.req("POST", "/api/workflows/runs", json={
+            "request_id": request_id, "topic": "Saved topic",
+            "workflow": {"name": "Shared run", "steps": [{"id": "script", "type": "llm_script"}]},
+        }, expected=201).json()["run"]
+        self.assertEqual(self.s.harness_store.get_session(second["key"])["run_id"], run["id"])
+        context = bridge.handle("/context", host)
+        self.assertEqual([step["id"] for step in context["steps"]], ["script"])
+        self.assertEqual(context["revision"], editor_revision(run))
+        bridge.handle("/tool", {**host, "name": "studio_edit_workflow", "args": {"operations": [
+            {"op": "set_topic", "text": "Edited from the second conversation"},
+        ]}})
+        first_context = bridge.handle("/context", {"session_id": first["key"]})
+        self.assertEqual(first_context["topic"], "Edited from the second conversation")
+
+        other = self.req("POST", "/api/workflows/runs", json={
+            "topic": "Other run", "workflow": run["workflow"],
+        }, expected=201).json()["run"]
+        mismatched = self.req("POST", sessions, json={"scope": scope, "run_id": other["id"]}).json()
+        context = bridge.handle("/context", {"session_id": mismatched["key"]})
+        self.assertEqual(context["topic"], first_context["topic"])
+        self.assertEqual(context["revision"], first_context["revision"])
 
     def test_prompt_turns_are_visible_in_the_selected_conversation(self):
         agent = "/api/workflows/agent"

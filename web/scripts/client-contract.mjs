@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createServer } from 'vite'
 
 const nativeFetch = globalThis.fetch
@@ -31,6 +32,27 @@ async function checkClient(mock) {
     }
     assert.equal((await api.login('contract-fixture')).ok, true)
     assert.ok(Array.isArray((await api.rounds()).rounds))
+    const catalog = (await api.wf.list()).step_catalog
+    const port = (type, field) => catalog.find(node => node.type === type).input_ports[field]
+    assert.deepEqual(port('video_gen', 'video_from').active_when, { field: 'workflow', equals: 'ref2va' })
+    assert.deepEqual(port('video_stitch', 'clips_from').active_when, { field: 'clip_round_ids', empty: true })
+    assert.equal(port('image_gen', 'ref_sources').active_when, null)
+
+    const { workflow: template } = await api.wf.saveTemplate({ name: 'Reusable references', steps: [
+      { id: 'refs', type: 'asset_input', config: { asset_files: ['run-local.png'], round_ids: ['007'] } },
+      { id: 'image', type: 'image_gen', config: { ref_sources: ['refs'], runtime_endpoint: 'held-fixture' } },
+    ] })
+    const savedTemplate = (await api.wf.list()).custom.find(item => item.id === template.id)
+    const { run: fromTemplate } = await api.wf.createRun({ workflow_id: template.id })
+    for (const wf of [template, savedTemplate, fromTemplate.workflow]) {
+      assert.deepEqual(wf.steps[0].config.asset_files, [])
+      assert.deepEqual(wf.steps[0].config.round_ids, ['007'])
+      assert.equal(wf.steps[1].config.runtime_endpoint, 'held-fixture')
+    }
+    assert.deepEqual(fromTemplate.assets, [])
+    await api.wf.deleteRun(fromTemplate.id)
+    await api.wf.deleteTemplate(template.id)
+
     const request_id = randomUUID().replaceAll('-', '')
     const payload = { request_id, topic: 'Harbour at dawn', workflow: {
       name: 'Harbour', steps: [{ id: 'scene', type: 'llm_script', config: { scene_count: 1 } }],
@@ -76,9 +98,19 @@ async function checkClient(mock) {
       turn_id, request_id: 'expired-question', answers: [{ id: 'style', selected: [] }],
     }), error => error.status === 409 && error.code === 'revision_conflict' && error.details?.reason === 'question_expired')
     await assert.rejects(api.wf.retryOperation('op_' + request_id.slice(0, 24)), error => error.status === 404 && error.code === 'not_found')
+    const stageOperation = async idempotency_key => {
+      const turn = await api.wf.agentTurn({ run_id: run.id, topic: run.topic, workflow: run.workflow,
+        message: 'USE_CREATIVE_TOOL ' + JSON.stringify(['studio_generation', {
+          op: 'submit_image', idempotency_key, spec: { prompt: '生成一张港口的图片' },
+        }]) }, new AbortController().signal, () => {})
+      assert.equal(turn.operations.length, 1)
+      return turn.operations[0].operation_id
+    }
+    const operationId = await stageOperation(request_id)
+    const lastTurn = (await api.wf.conversation(run.id)).exchanges.at(-1)
+    assert.deepEqual(lastTurn.operation_ids, [operationId])
+    assert.equal(lastTurn.operation_id, operationId)
     assert.equal((await api.wf.cancel(run.id)).run.status, 'draft')
-    await api.wf.deleteRun(run.id)
-    await assert.rejects(api.wf.run(run.id), error => error.status === 404)
     if (mock) {
       const { colab } = await api.status(0)
       const [a, b] = colab.sessions
@@ -91,6 +123,11 @@ async function checkClient(mock) {
       const status = await api.status(0)
       assert.deepEqual(status.running.map(j => [j.id, j.runtime_endpoint]), [[first.id, a.endpoint], [video.id, b.endpoint]])
       assert.deepEqual(status.queue.map(j => j.id), [next.id])
+      const approved = await api.wf.approveOperation(operationId, { held_only: true })
+      const [item] = approved.items
+      assert.ok((await api.status(0)).queue.some(job => job.id === item.job_id && job.held_only))
+      assert.equal((await api.wf.operation(operationId)).state, 'queued')
+      await api.wf.cancelOperation(operationId)
       await assert.rejects(api.releaseEndpoint(a.endpoint), error => error.status === 409)
       await api.cancelJob(first.id)
       assert.deepEqual((await api.status(0)).running.map(j => j.id).sort(), [video.id, next.id].sort())
@@ -100,7 +137,18 @@ async function checkClient(mock) {
       assert.deepEqual((await api.status(0)).running.map(j => j.id), [video.id])
       await api.release()
       assert.equal((await api.status(0)).running.length, 0)
+      const releaseDeadline = Date.now() + 3000
+      while (Date.now() < releaseDeadline && (await api.status(0)).phase === 'stopping') await delay(50)
+      assert.equal((await api.status(0)).phase, 'idle')
+      const staleOperation = await stageOperation(randomUUID().replaceAll('-', ''))
+      await api.wf.approveOperation(staleOperation, { held_only: true })
+      assert.equal((await api.wf.operation(staleOperation)).state, 'failed')
+      assert.deepEqual((await api.status(0)).colab.sessions, [])
+    } else {
+      await api.wf.cancelOperation(operationId)
     }
+    await api.wf.deleteRun(run.id)
+    await assert.rejects(api.wf.run(run.id), error => error.status === 404)
     console.log((mock ? 'Vite mock' : 'FastAPI') + ': client contract passed')
   } finally {
     globalThis.fetch = nativeFetch

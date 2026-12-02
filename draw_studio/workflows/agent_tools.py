@@ -22,7 +22,9 @@ from ..generation.video_reference import VIDEO_TASKS
 from ..logs import redact_secrets
 from . import creative_service as creative
 from .asset_download import download_path
-from .definitions import STEP_CATALOG, STEP_ID_RE, STEPS_MAX, VAR_RE, normalize_workflow_def, step_position, workflow_variables
+from .definitions import (
+    STEP_CATALOG, STEP_ID_RE, STEPS_MAX, VAR_RE, normalize_workflow_def, step_position, without_run_assets, workflow_variables,
+)
 from .graph import SOURCE_TYPES, TEMPLATE_FIELDS, WorkflowGraph, disconnect_source
 from .harness_errors import HarnessError, invalid_argument, validation_error
 from .shot_service import RewriteInput, ShotEdit, apply_shot_edits, finish_rewrite, prepare_rewrite, read_shots, rewrite_materials, undo_change
@@ -311,13 +313,6 @@ def _apply(editor, op):
         step["config"] = creative.merge_spec(step["config"], changes)
 
 
-def _template_definition(workflow):
-    result = copy.deepcopy(workflow)
-    for step in result.get("steps", ()):
-        step["config"].pop("asset_files", None)
-    return result
-
-
 def _new_definition(raw):
     if not isinstance(raw, dict) or raw.keys() - {"name", "description", "default_topic", "variables", "steps"}:
         raise ValueError("工作流定义无效")
@@ -554,7 +549,7 @@ class EditorTools:
                 return {"deleted": identifier}
             if op != "save":
                 raise ValueError("模板操作无效")
-            wf = _template_definition(self.editor["workflow"])
+            wf = {**self.editor["workflow"]}
             if "name" in args:
                 wf["name"] = _text(args["name"], "模板名", 80)
             saved, _ = engine.save_workflow({**wf, "id": identifier or ""})
@@ -583,7 +578,7 @@ class EditorTools:
                 raise ValueError("草稿至少需要一个步骤")
             topic = _text(args.get("topic", self.editor["topic"] if set(args).isdisjoint({"template_id", "definition"})
                                    else definition.get("default_topic", "")), "主题", 2000, empty=True)
-            saved = engine.create_run({"workflow": _template_definition(definition), "topic": topic, "request_id": request_id})
+            saved = engine.create_run({"workflow": without_run_assets(definition), "topic": topic, "request_id": request_id})
             self.refresh_library = True
             return {"run_id": saved["id"], "name": saved["workflow"]["name"], "status": saved["status"]}
         if name == "studio_validate_workflow":

@@ -96,6 +96,7 @@ class ExchangeContent(BaseModel):
     tools: list[dict]
     proposals: list[Proposal] = Field(default_factory=list)
     operation_id: str | None = None
+    operation_ids: list[str] = Field(default_factory=list)
     attachments: list[ChatImageRef] = Field(default_factory=list)
 
 
@@ -435,6 +436,8 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
         ids = row.get("proposal_ids")
         row["proposals"] = [store.public_proposal(proposal) for pid in ids[-2:] if isinstance(pid, str)
                             and (proposal := store.get_proposal(pid)) and proposal["scope_key"] == key] if isinstance(ids, list) else []
+        if "operation_ids" not in row and (operation_id := row.get("operation_id")):
+            row["operation_ids"] = [operation_id]
     return {"exchanges": exchanges, "writing": writing} if timeline else {"exchanges": exchanges}
 
 
@@ -611,12 +614,13 @@ def get_operation(operation_id: OperationId, s: State):
 
 @router.post("/agent/operations/{operation_id}/approve", response_model=Operation)
 def approve_operation(operation_id: OperationId, s: State, body: OperationApproval = Body(default_factory=OperationApproval)):
-    return s.operations.approve(operation_id, grab=body.grab, wait_for_gpu=body.wait_for_gpu)
+    return s.operations.approve(operation_id, grab=body.grab, wait_for_gpu=body.wait_for_gpu, held_only=body.held_only)
 
 
 @router.post("/agent/operations/{operation_id}/retry-failed", response_model=Operation)
 def retry_operation(operation_id: OperationId, s: State, body: RetryItems = Body(default_factory=RetryItems)):
-    return s.operations.retry(operation_id, body.item_keys, grab=body.grab, wait_for_gpu=body.wait_for_gpu)
+    return s.operations.retry(operation_id, body.item_keys, grab=body.grab, wait_for_gpu=body.wait_for_gpu,
+                              held_only=body.held_only)
 
 
 @router.post("/agent/operations/{operation_id}/cancel", response_model=Operation)

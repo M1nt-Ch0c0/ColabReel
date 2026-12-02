@@ -63,9 +63,10 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
     }
     setBusy(item ?? action)
     try {
-      const next = action === 'approve' ? await api.wf.approveOperation(id, { grab, wait_for_gpu })
+      const compute = { grab, wait_for_gpu, held_only: true }
+      const next = action === 'approve' ? await api.wf.approveOperation(id, compute)
         : action === 'cancel' ? await api.wf.cancelOperation(id)
-          : await api.wf.retryOperation(id, item ? [item] : undefined, { grab, wait_for_gpu })
+          : await api.wf.retryOperation(id, item ? [item] : undefined, compute)
       update(next)
       if (action === 'approve' && operationActive(next.state)) store.toast(C.toast.queued, 'ok')
       if (action === 'approve') setComputeBlocked(false)

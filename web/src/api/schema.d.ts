@@ -48,6 +48,8 @@ export interface components {
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
             operation_id?: string | null;
+            /** Operation Ids */
+            operation_ids?: string[];
             /** Attachments */
             attachments?: components["schemas"]["ChatImageRef"][];
             /**
@@ -1116,6 +1118,11 @@ export interface components {
              * @default false
              */
             wait_for_gpu?: boolean;
+            /**
+             * Held Only
+             * @default false
+             */
+            held_only?: boolean;
         };
         /** OperationItem */
         OperationItem: {
@@ -1679,6 +1686,11 @@ export interface components {
              * @default false
              */
             wait_for_gpu?: boolean;
+            /**
+             * Held Only
+             * @default false
+             */
+            held_only?: boolean;
             /** Item Keys */
             item_keys?: string[] | null;
         };
@@ -2156,6 +2168,8 @@ export interface components {
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
             operation_id?: string | null;
+            /** Operation Ids */
+            operation_ids?: string[];
             /** Attachments */
             attachments?: components["schemas"]["ChatImageRef"][];
             /**

@@ -81,6 +81,11 @@ const screenDock = (): Dock => innerWidth <= 760 ? 'sheet' : innerWidth < 1280 ?
 const version = ({ workflow, topic }: EditorSnapshot) =>
   JSON.stringify([topic, workflow.name, workflow.description, workflow.default_topic, workflow.variables ?? {}, workflow.steps])
 
+function exchangeOperationIds(exchange: Pick<SavedAgentExchange, 'operation_ids' | 'operation_id'>) {
+  if (exchange.operation_ids?.length) return exchange.operation_ids
+  return exchange.operation_id ? [exchange.operation_id] : []
+}
+
 function savedProposals(saved: Proposal[] | undefined, local: Proposal[] | undefined) {
   if (!saved || !local) return local ?? saved
   const merged = new Map(local.map(proposal => [proposal.proposal_id, proposal]))
@@ -129,9 +134,12 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
     if (prior) ordered.push(...prior)
     const own = local.get(row.id)
     const proposals = savedProposals(row.proposals, own?.proposals)
+    const operation_ids = [...new Set([
+      ...(row.operation_ids ?? []), ...(own ? exchangeOperationIds(own) : []), ...exchangeOperationIds(row),
+    ])]
     if (own && (own.state === 'stale' || own.state === 'error' || own.state === 'stopped' ||
         (own.fresh && (own.state === 'working' || row.state === 'working')))) {
-      ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals })
+      ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals, operation_ids })
     } else {
       ordered.push({
         ...row,
@@ -139,7 +147,7 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
         applied: own?.applied, action: own?.action, version: own?.version, proposals,
         dismissedProposalIds: own?.dismissedProposalIds,
         questions: own?.questions,
-        operation_id: row.operation_id ?? own?.operation_id,
+        operation_ids,
       })
     }
   }
@@ -391,12 +399,20 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     let timer = 0
     let pending = exchangeRef.current.some(row => row.state === 'working')
     let failed = false
+    const seenOperations = new Set<string>()
     async function load() {
       try {
         const { exchanges: saved, writing } = await api.wf.conversation(activeKey)
         pending = !!writing || saved.some(row => row.state === 'working')
         failed = false
-        if (active) setExchanges(current => mergeHistory(saved, current))
+        if (active) {
+          setExchanges(current => mergeHistory(saved, current))
+          const newlyLinked = saved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
+          for (const id of newlyLinked) seenOperations.add(id)
+          if (newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))) {
+            setSyncNonce(n => n + 1)
+          }
+        }
       } catch {
         if (active && !failed) toast(C.toast.historyFailed, 'err')
         failed = true
@@ -714,10 +730,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           } : row))
         }
         if (event.type === 'tool') {
-          if (event.operations?.length) {
-            rememberOperations(event.operations)
-            amend(id, { operation_id: event.operations.at(-1)?.operation_id })
-          }
+          if (event.operations?.length) rememberOperations(event.operations)
           if (event.run_updated?.length) for (const update of event.run_updated) latest.current.onShotUpdate?.(update)
           if (event.refresh_run) needsRunRefresh = true
           if (event.refresh_library) needsLibraryRefresh = true
@@ -726,11 +739,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             run_updated: _runUpdated, refresh_run: _refreshRun, refresh_library: _refreshLibrary,
             ...tool
           } = event
+          const touched = event.operations?.map(operation => operation.operation_id) ?? []
           setExchanges(rows => rows.map(row => {
             if (row.id !== id) return row
             const index = tool.call_id ? row.tools.findIndex(item => item.call_id === tool.call_id) : -1
             const tools = index < 0 ? [...row.tools, tool] : row.tools.map((item, i) => i === index ? tool : item)
-            return { ...row, tools }
+            return { ...row, tools, operation_ids: [...new Set([...exchangeOperationIds(row), ...touched])] }
           }))
         }
       })
@@ -742,12 +756,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       }
       const updates = done.run_updated ?? []
       for (const update of updates) latest.current.onShotUpdate?.(update)
+      const touched = done.operations?.map(operation => operation.operation_id) ?? []
+      if (done.operations?.length) rememberOperations(done.operations)
       setExchanges(rows => rows.map(row => row.id === id
-        ? { ...row, answer: done.message, attachments: done.attachments ?? row.attachments, proposals: savedProposals(proposals, row.proposals) } : row))
-      if (done.operations?.length) {
-        rememberOperations(done.operations)
-        amend(id, { operation_id: done.operations.at(-1)?.operation_id })
-      }
+        ? { ...row, answer: done.message, attachments: done.attachments ?? row.attachments,
+            proposals: savedProposals(proposals, row.proposals), operation_ids: [...new Set([...touched, ...exchangeOperationIds(row)])] } : row))
       if (done.refresh_library) {
         void useStore.getState().loadWf()
         void useStore.getState().loadRounds()
@@ -969,7 +982,6 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           ...row,
           tools: row.tools.filter(t => typeof t.name === 'string'),
           proposals: row.proposals,
-          operation_id: row.operation_id,
           fresh: false,
         })),
         operations: opsRes.operations,
@@ -1165,7 +1177,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const activeVersion = version(binding.editor)
   const displayExchanges = preview ? preview.exchanges : exchanges
   const displayOperations = preview ? preview.operations : operations
-  const operationOwners = new Map(displayExchanges.flatMap(item => item.operation_id ? [[item.operation_id, item.id] as const] : []))
+  const operationsById = new Map(displayOperations.map(operation => [operation.operation_id, operation]))
+  const operationOwners = new Map(displayExchanges.flatMap(item => exchangeOperationIds(item).map(id => [id, item.id] as const)))
   const panelTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
 
   const composerDisabled = locked || !!preview || !connected
@@ -1420,8 +1433,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 const actions: ErrorAction[] = info.action && info.action !== 'edit' ? [info.action, 'edit'] : ['edit']
                 if (item.error?.code === 'model_error' && connected) actions.splice(1, 0, 'switchModel')
                 const action = preview ? null : item.action
-                const operation = operationOwners.get(item.operation_id ?? '') === item.id
-                  ? displayOperations.find(op => op.operation_id === item.operation_id) : undefined
+                const ownedOperations = exchangeOperationIds(item).flatMap(id => {
+                  const operation = operationsById.get(id)
+                  return operationOwners.get(id) === item.id && operation ? [operation] : []
+                })
                 const target = action?.step_id && binding.editor.workflow.steps.find(node => node.id === action.step_id && node.enabled)
                 const cmdParts = splitCommandBubble(item.user)
                 return <div key={item.id} className="agent-exchange">
@@ -1461,9 +1476,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     onChange={updateProposal}
                     onRegenerateComposer={() => void send(proposal.target.instruction, false, undefined, item.attachments)}
                     onDismiss={() => dismissProposal(item.id, proposal.proposal_id)} />)}
-                  {operation && <OperationCard key={operation.operation_id} operation={operation}
+                  {ownedOperations.map(operation => <OperationCard key={operation.operation_id} operation={operation}
                     update={next => rememberOperations([next])} animateEntry={!!item.fresh && !preview} disabled={!!preview || locked || !connected}
-                    reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />}
+                    reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />)}
                   {!preview && <AnimatePresence initial={false}>
                     {item.state === 'stale' && <ConflictBar key="stale" conflict={{ kind: 'stale' }} disabled={locked || busy || !connected}
                       onRegenerate={() => { amend(item.id, { state: 'done' }); void send(item.user, false, undefined, item.attachments) }}

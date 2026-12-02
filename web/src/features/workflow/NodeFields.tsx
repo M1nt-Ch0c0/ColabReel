@@ -71,23 +71,25 @@ function ImageModel({ config, patch }: FieldProps) {
   </>
 }
 
-function VideoParameters({ config, patch }: FieldProps) {
+function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_prompt' | 'video_gen' }) {
   const modes = useStore(s => s.cfg?.video_workflows || [])
+  const catalog = useStore(s => s.wfData?.step_catalog)
   const open = useStore(s => s.openSheet)
   const ref = config.workflow === 'ref2va', tail = config.workflow === 'fl2va'
+  const videoFrom = activeFields({ type, config }, catalog).some(([field]) => field === 'video_from') && config.video_from
   const field = tail ? 'last_frame_round_id' : 'video_round_id'
   const id = config[field]
   return <>
-    <VideoModes options={modes} value={config.workflow} change={workflow => patch(workflow === 'ref2va' ? { workflow } : { workflow, video_from: '', extra_ref_sources: [] })} />
+    <VideoModes options={modes} value={config.workflow} change={workflow => patch({ workflow })} />
     <FramePresets value={config.num_frames} change={num_frames => patch({ num_frames })} />
-    {(tail || (ref && !config.video_from)) && <div className="row wrap">
+    {(tail || (ref && !videoFrom)) && <div className="row wrap">
       <button type="button" className="btn sm" onClick={() => open('picker', { slot: tail ? 'image' : 'video',
         onPick: (r: { id: string }) => patch({ [field]: r.id }) })}>
         {id ? '更换' + (tail ? '尾帧' : '视频') + ' ' + rid(id) : tail ? '从作品库选尾帧' : '从作品库选视频'}
       </button>
       {id && <button type="button" className="btn sm ghost" onClick={() => patch({ [field]: '' })}>移除</button>}
     </div>}
-    {ref && (config.video_from || config.video_round_id) && <Field label="参考视频用途"><select value={config.video_task || 'edit'} onChange={e => patch({ video_task: e.target.value })}>
+    {ref && (videoFrom || config.video_round_id) && <Field label="参考视频用途"><select value={config.video_task || 'edit'} onChange={e => patch({ video_task: e.target.value })}>
       <option value="edit">翻修原片</option><option value="continue">续拍下一段</option><option value="motion">白模 + 人设</option>
     </select></Field>}
   </>
@@ -108,7 +110,7 @@ function loraRows(raw: unknown): Lora[] {
 function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
   const limits = useStore(s => s.cfg?.limits)
   return <>
-    {video ? <VideoParameters config={config} patch={patch} /> : <>
+    {video ? <VideoParameters config={config} patch={patch} type="video_gen" /> : <>
       <ImageModel config={config} patch={patch} />
       <Field label="提示词模板"><textarea rows={2} value={config.prompt_template} onChange={e => patch({ prompt_template: e.target.value })} /></Field>
     </>}
@@ -182,7 +184,7 @@ export function NodeFields({ step, disabled, onChange, run, local, onAct }: {
       </>
       break
     case 'h3_prompt':
-      body = <><VideoParameters config={config} patch={patch} />{instruction('运镜与声音指令')}</>
+      body = <><VideoParameters config={config} patch={patch} type="h3_prompt" />{instruction('运镜与声音指令')}</>
       break
     case 'image_gen':
     case 'video_gen':
@@ -190,8 +192,8 @@ export function NodeFields({ step, disabled, onChange, run, local, onAct }: {
       break
     case 'video_stitch':
       body = <>
-        <GalleryItems ids={config.clip_round_ids || []} videos change={clip_round_ids => patch(clip_round_ids.length ? { clip_round_ids, clips_from: '' } : { clip_round_ids })} />
-        <IdList label="指定片段编号" ids={config.clip_round_ids || []} change={clip_round_ids => patch(clip_round_ids.length ? { clip_round_ids, clips_from: '' } : { clip_round_ids })} />
+        <GalleryItems ids={config.clip_round_ids || []} videos change={clip_round_ids => patch({ clip_round_ids })} />
+        <IdList label="指定片段编号" ids={config.clip_round_ids || []} change={clip_round_ids => patch({ clip_round_ids })} />
         <Options label="转场" value={config.transition} choices={[['cut', '硬切'], ['fade', '淡入淡出']]} change={transition => patch({ transition })} />
         {config.transition === 'fade' && <Field label="转场秒数"><input type="number" step=".05" min="0" value={config.fade_s} onChange={e => patch({ fade_s: +e.target.value })} /></Field>}
         <div className="field"><span className="fl">成片画幅</span><SizePresets video width={config.target_width} height={config.target_height}
