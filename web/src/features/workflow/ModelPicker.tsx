@@ -119,7 +119,7 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
     try {
       const next = await api.wf.selectDshModel(opt.provider, opt.model)
       useStore.getState().setDshStatus(next, 'dsh')
-      toast(C.agent.model.switched(opt.label), 'ok')
+      toast(C.agent.model.switched(`${opt.providerName} · ${opt.label}`), 'ok')
       onOpenChange(false)
     } catch (err) {
       toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
@@ -151,7 +151,12 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
   }
 
   const showChip = !!dsh?.connected && !!dsh.default_model?.model
-  const currentModelName = dsh?.default_model?.model ?? ''
+  const selectedModel = dsh?.default_model
+  const provider = groups.find(g => g.id === selectedModel?.provider)
+  const modelName = provider?.models.find(m => m.id === selectedModel?.model)?.name || selectedModel?.model || ''
+  const sameName = groups.some(g => g.id !== provider?.id && g.models.some(m => m.id === selectedModel?.model || m.name === modelName))
+  const providerName = provider?.name || selectedModel?.provider
+  const fullName = providerName ? `${providerName} · ${modelName}` : modelName
   const activeOptionId = flatOptions[activeIndex] ? `${pickerId}-opt-${activeIndex}` : undefined
 
   let optionCursor = 0
@@ -164,10 +169,10 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
           className="agent-model"
           aria-haspopup="listbox"
           aria-expanded={open}
-          aria-label={C.agent.model.aria(currentModelName)}
+          aria-label={C.agent.model.aria(fullName)} title={fullName}
           onClick={() => onOpenChange(!open)}
         >
-          <span data-user-content="">{currentModelName}</span>
+          <span className="agent-model-label" data-user-content=""><span>{modelName}</span>{sameName && <small>{providerName}</small>}</span>
           <ChevronDown size={12} />
         </button>
       )}

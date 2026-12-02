@@ -72,6 +72,9 @@ async function checkClient(mock) {
     await assert.rejects(imageTurn([ref], { conversation_key: 'as_' + request_id }), e => e.code === 'media_invalid')
     await assert.rejects(imageTurn([{ ...image, data_url: 'data:image/png;base64,AAAA' }]), e => e.code === 'media_invalid')
     await assert.rejects(imageTurn(Array(5).fill(image)), e => e.code === 'invalid_argument')
+    await assert.rejects(api.wf.answerQuestion(run.id, {
+      turn_id, request_id: 'expired-question', answers: [{ id: 'style', selected: [] }],
+    }), error => error.status === 409 && error.code === 'revision_conflict' && error.details?.reason === 'question_expired')
     await assert.rejects(api.wf.retryOperation('op_' + request_id.slice(0, 24)), error => error.status === 404 && error.code === 'not_found')
     assert.equal((await api.wf.cancel(run.id)).run.status, 'draft')
     await api.wf.deleteRun(run.id)

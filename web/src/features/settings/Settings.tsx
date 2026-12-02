@@ -61,7 +61,7 @@ function ColabAccount() {
           <div className="kv">
             <span>账号</span><span>{c.email || '已授权'}</span>
             <span>余额</span><span className="tabular">{c.balance == null ? '—' : `${Number(c.balance).toFixed(1)} CU`}</span>
-            <span>消耗</span><span className="tabular">{c.rate_per_hour ? `${Number(c.rate_per_hour).toFixed(1)} CU / 小时` : '当前不计费'}</span>
+            <span>消耗</span><span className="tabular">{!c.ok || c.rate_per_hour == null ? '待确认' : c.rate_per_hour ? `${Number(c.rate_per_hour).toFixed(1)} CU / 小时` : '当前不计费'}</span>
           </div>
           {c.error && <div className="warnbox">{c.error}</div>}
           <div className="row"><span className="grow" /><button className="btn sm ghost" onClick={logout}><LogOut size={13} />断开</button></div>
@@ -96,6 +96,12 @@ function GrabBox() {
   const rounds = useStore(s => s.pollRounds)
   const allPx = useStore(s => s.pollAllProxies)
   const [submitting, setSubmitting] = useState(false)
+  const section = useRef<HTMLElement>(null)
+  const focus = useStore(s => s.sheetArgs.focus)
+  const open = useStore(s => s.openSheet)
+  useEffect(() => {
+    if (focus === 'compute') section.current?.scrollIntoView({ block: 'start' })
+  }, [focus, !!st, !!cfg])
   const toast = useStore(s => s.toast)
   const refresh = useStore(s => s.refresh)
   const ask = useConfirm(s => s.ask)
@@ -103,6 +109,8 @@ function GrabBox() {
   const c = st.colab
   const lim = cfg.limits
   const grabbing = submitting || (st.phase === 'starting' && !st.current)
+  const progress = st.phase === 'starting' ? st.grab : null
+  const failed = !submitting && st.phase === 'error' && st.grab
   const selectedGpus = cfg.gpus.filter(g => savedPool.includes(g.id))
     .sort((a, b) => savedPool.indexOf(a.id) - savedPool.indexOf(b.id))
   const pool = selectedGpus.map(g => g.id)
@@ -129,13 +137,24 @@ function GrabBox() {
     catch (e) { toast(e instanceof Error ? e.message : '释放失败', 'err') }
   }
   return (
-    <section className="sect card">
+    <section className="sect card" ref={section} aria-label="算力">
       <h4><Cpu size={14} />算力</h4>
       {c.sessions.length > 0 ? (
         <div className="sess-list">{c.sessions.map(s => (
           <HeldSession key={s.endpoint} session={s} />
         ))}</div>
-      ) : <p className="help">{!c.ok ? '暂时无法读取持有实例。' : c.refreshing ? '正在核对持有实例。' : '当前没有持有任何实例。'} <CardMonitorLink /></p>}
+      ) : !grabbing && <p className="help">{!c.ok ? '暂时无法确认持有的实例。' : c.refreshing || (c.checked_at === 0 && c.authed) ? '正在查询持有的实例…' : '当前没有持有任何实例。'} <CardMonitorLink /></p>}
+      {grabbing && <div className="grab-feedback" role="status">
+        <div><b>{progress?.gpu ? `正在申请 ${progress.gpu}` : '正在申请算力'}</b>
+          <span>{progress?.round ? `第 ${progress.round}/${progress.rounds} 轮${progress.route ? ' · ' + progress.route : ''}` : '正在查询可复用的实例…'}</span></div>
+        <button className="btn sm ghost" onClick={() => open('logs')}>查看日志</button>
+      </div>}
+      {failed && <div className="grab-feedback failed" role="alert">
+        <div><b>{failed.gpu} 申请失败</b>
+          {failed.round > 0 && <span>最后尝试 · 第 {failed.round}/{failed.rounds} 轮{failed.route && ' · ' + failed.route}</span>}
+          <span>{st.error}</span></div>
+        <button className="btn sm ghost" onClick={() => open('logs')}>查看日志</button>
+      </div>}
       <div className="lbl">抢卡顺序 <span className="dim">抢到第一张即停，顺序自动保存在此浏览器</span></div>
       <div className="grab-list">
         {orderedGpus.map((g, index) => {
@@ -144,14 +163,16 @@ function GrabBox() {
           const eligible = !c.eligible_gpus.length || c.eligible_gpus.includes(g.id)
           return (
             <div key={g.id} className={cx('grab-row', on && 'on', !eligible && 'off')}>
-              <button className={cx('check', on && 'on')} disabled={!eligible} onClick={() => toggle(g.id)} aria-label={`选择 ${g.label}`} aria-pressed={on} />
-              <span className="gpu-main"><b>{g.label}</b><small>{g.hint}</small></span>
-              {h && <span className={cx('tag', h.status === 'ok' ? 'ok' : h.status === 'unavailable' ? 'warn' : 'bad')} title={ago(h.at)}>{h.status === 'ok' ? '可用' : h.status === 'unavailable' ? '无库存' : '出错'}</span>}
-              {!eligible && <span className="tag">账号不可用</span>}
-              {on && <span className="ord tabular">{index + 1}</span>}
+              <button className="grab-choice" disabled={grabbing || (!eligible && !on)} onClick={() => toggle(g.id)} aria-label={`选择 ${g.label}`} aria-pressed={on}>
+                <span className={cx('check', on && 'on')} aria-hidden="true" />
+                <span className="gpu-main"><b>{g.label}</b><small>{g.hint}</small></span>
+                {h && <span className={cx('tag', h.status === 'ok' ? 'ok' : 'warn')} title={`上次分配 · ${ago(h.at)}`}>{h.status === 'ok' ? '上次可用' : h.code === 503 ? '暂无库存' : h.code === 502 || h.code === 504 ? '连接异常' : '分配失败'}</span>}
+                {!eligible && <span className="tag">账号不可用</span>}
+                {on && <span className="ord tabular">{index + 1}</span>}
+              </button>
               {on && <span className="ord-btns" role="group" aria-label={g.label}>
-                <button disabled={index === 0} onClick={() => move(index, index - 1)} aria-label="上移">↑</button>
-                <button disabled={index === pool.length - 1} onClick={() => move(index, index + 1)} aria-label="下移">↓</button>
+                <button disabled={grabbing || index === 0} onClick={() => move(index, index - 1)} aria-label="上移">↑</button>
+                <button disabled={grabbing || index === pool.length - 1} onClick={() => move(index, index + 1)} aria-label="下移">↓</button>
               </span>}
             </div>
           )
@@ -159,9 +180,9 @@ function GrabBox() {
       </div>
       <div className="row wrap">
         <span className="lbl">轮询</span>
-        <input type="number" className="inl" min={lim.poll_rounds_min} max={lim.poll_rounds_max} value={rounds} onChange={e => { const v = Math.max(lim.poll_rounds_min, Math.min(lim.poll_rounds_max, +e.target.value || 1)); lsSet(LS_KEYS.rounds, v); useStore.setState({ pollRounds: v }) }} />
+        <input type="number" className="inl" aria-label="抢卡轮数" disabled={grabbing} min={lim.poll_rounds_min} max={lim.poll_rounds_max} value={rounds} onChange={e => { const v = Math.max(lim.poll_rounds_min, Math.min(lim.poll_rounds_max, Math.trunc(+e.target.value) || 1)); lsSet(LS_KEYS.rounds, v); useStore.setState({ pollRounds: v }) }} />
         <span className="dim">轮</span>
-        <Toggle on={allPx} onChange={v => { lsSet(LS_KEYS.pollpx, v); useStore.setState({ pollAllProxies: v }) }}>每轮换遍所有出口</Toggle>
+        <Toggle on={allPx} disabled={grabbing} onChange={v => { lsSet(LS_KEYS.pollpx, v); useStore.setState({ pollAllProxies: v }) }}>每轮换遍所有出口</Toggle>
       </div>
       <div className="row">
         <button className="btn primary grow-btn" disabled={!c.authed || !pool.length || grabbing || !!st.current} onClick={grab}>{grabbing ? <><span className="spinner" />正在抢卡</> : '开始抢卡'}</button>

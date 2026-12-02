@@ -1,7 +1,9 @@
 """Tool edits use the same workflow model as the browser without changing a stored run."""
+import asyncio
 import copy
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -507,3 +509,104 @@ class HarnessToolTests(unittest.TestCase):
             self.assert_code("invalid_argument", tools.call, "studio_generation", {"op": "submit_image", "idempotency_key": "z",
                              "spec": {"poll_all_proxies": True}})
             self.assertFalse(runtime.studio.snapshot()["queue"])
+
+    def test_studio_rewrite_refused_normalizes_curly_apostrophe(self):
+        from draw_studio.generation.studio import Studio
+
+        self.assertTrue(Studio._rewrite_refused("I can\u2019t write explicit sexual content."))
+        self.assertTrue(Studio._rewrite_refused("I won\u2019t do that."))
+        self.assertFalse(Studio._rewrite_refused("For the target video, at 0.00 seconds..."))
+
+    def test_dsh_bridge_bidirectional_cancel(self):
+        from draw_studio.workflows.dsh_daemon import DshBridge
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            bridge = DshBridge(runtime)
+            loop = asyncio.new_event_loop()
+            sent = []
+            ready = threading.Event()
+            cancel_sent = threading.Event()
+
+            class FakeWs:
+                async def send_text(self, text):
+                    msg = json.loads(text)
+                    sent.append(msg)
+                    if msg.get("type") == "cancel":
+                        cancel_sent.set()
+
+            ws = FakeWs()
+
+            def run_loop():
+                asyncio.set_event_loop(loop)
+                with bridge._lock:
+                    bridge._ws = ws
+                    bridge._ws_lock = asyncio.Lock()
+                    bridge._loop = loop
+                ready.set()
+                loop.run_forever()
+
+            thread = threading.Thread(target=run_loop, daemon=True)
+            thread.start()
+            self.assertTrue(ready.wait(2))
+            try:
+                # 1. Outbound _call_ws with cancel sends {"type": "cancel", "req_id": ...} and raises turn_stopped.
+                cancel_ev = threading.Event()
+
+                def trigger_cancel():
+                    threading.Event().wait(0.05)
+                    cancel_ev.set()
+
+                threading.Thread(target=trigger_cancel, daemon=True).start()
+                with self.assertRaises(HarnessError) as caught:
+                    bridge._call_ws("llm", {"messages": []}, timeout=5.0, cancel=cancel_ev)
+                self.assertEqual(caught.exception.code, "turn_stopped")
+                self.assertTrue(cancel_sent.wait(1))
+                req_frames = [m for m in sent if m.get("type") == "request"]
+                cancel_frames = [m for m in sent if m.get("type") == "cancel"]
+                self.assertEqual(len(req_frames), 1)
+                self.assertEqual(len(cancel_frames), 1)
+                self.assertEqual(cancel_frames[0]["req_id"], req_frames[0]["req_id"])
+
+                # 2. Inbound rpc_cancel sets the cancel event passed to ToolBridge.handle and suppresses reply.
+                inbound_entered = threading.Event()
+                inbound_cancelled = threading.Event()
+                sent_before = len(sent)
+
+                def fake_handle(path, body, *, cancel=None):
+                    del path, body
+                    inbound_entered.set()
+                    self.assertIsNotNone(cancel)
+                    while not cancel.is_set():
+                        threading.Event().wait(0.01)
+                    inbound_cancelled.set()
+                    raise HarnessError("turn_stopped")
+
+                with patch.object(bridge._bridge, "handle", side_effect=fake_handle):
+                    rpc_cancel = threading.Event()
+                    with bridge._lock:
+                        bridge._inbound_rpc_cancels[(ws, "rpc-1")] = rpc_cancel
+                    fut = asyncio.run_coroutine_threadsafe(
+                        bridge._handle_inbound_rpc(
+                            ws,
+                            bridge._ws_lock,
+                            {"type": "rpc_to_studio", "req_id": "rpc-1", "path": "/tool", "body": {}},
+                            rpc_cancel,
+                        ),
+                        loop,
+                    )
+                    self.assertTrue(inbound_entered.wait(2))
+                    bridge._fail_socket_waiters(ws)
+                    fut.result(2)
+                self.assertTrue(inbound_cancelled.is_set())
+                self.assertEqual(len(sent), sent_before)
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join(timeout=2)
+                loop.close()
+
+    def test_cancelled_tool_cannot_edit_the_draft(self):
+        tools = editor()
+        cancel = threading.Event()
+        cancel.set()
+        self.assert_code("turn_stopped", lambda: tools.call("studio_read_context", {}, cancel=cancel))
+        self.assertEqual(tools.calls, [])

@@ -42,7 +42,12 @@ export function WorkflowWorkspace() {
   const [library, setLibrary] = useState(true)
   const selection = useWorkflowSelection()
   const opened = useRef(0)
-  const openTpl = (d: WfDef) => { opened.current++; selection.select(''); setRun(null); setDraft(d); setLibrary(false); workflowLink() }
+  const openTpl = (d: WfDef, withAgent = false) => {
+    opened.current++
+    selection.select('')
+    selection.setAgentOpen(withAgent)
+    setRun(null); setDraft(d); setLibrary(false); workflowLink()
+  }
   const activeStatus = useStore(s => s.status?.workflow_active?.status)
   const activeId = useStore(s => s.status?.workflow_active?.id)
   const toast = useStore(s => s.toast)
@@ -114,7 +119,7 @@ export function WorkflowWorkspace() {
         {!data ? <div className="empty"><span className="spinner" /></div>
           : run ? <RunCanvas key={run.id} run={run} openRun={openRun} selection={selection} />
           : draft ? <DraftCanvas key={opened.current} tpl={draft} openRun={openRun} selection={selection} /> : (
-            <div className="empty"><b>先挑一个模板</b><span>点左边的模板可以先看步骤、改主题，点「运行」才开始。</span></div>
+            <div className="empty"><b>创建工作流</b><span>选一个模板，或用助手把想法编排成步骤。</span></div>
           )}
       </div>
     </div>
@@ -151,8 +156,9 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
   const [files, setFiles] = useState<Record<string, File[]>>({})
   const [requestId] = useState(newRequestId)
   const attempted = useRef(false)
-  const [topic, setTopic] = useState('')
-  const [starting, setStarting] = useState(false)
+  const [topic, setTopic] = useState(tpl.default_topic || '')
+  const [pending, setPending] = useState<'save' | 'run' | null>(null)
+  const starting = pending !== null
   const setSteps = (steps: WfStep[]) => setWf({ ...wf, steps })
   const local = (id: string): DraftFiles => ({ files: files[id] || [], change: next => setFiles(all => ({ ...all, [id]: next })) })
   const remove = (id: string) => {
@@ -166,7 +172,7 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
     selection.select(step.id)
   }
   const start = async (execute = true) => {
-    setStarting(true)
+    setPending(execute ? 'run' : 'save')
     try {
       const retry = attempted.current
       attempted.current = true
@@ -195,22 +201,22 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
       toast(`「${wf.name}」已开始运行`, 'ok')
     } catch (e) {
       await loadWf()
-      toast(e instanceof ApiError && e.code ? errorCopy(e.code).text : e instanceof Error ? e.message : '保存工作流失败', 'err')
+      toast(e instanceof ApiError && e.code ? errorCopy(e.code).text : e instanceof Error ? e.message : (execute ? '启动工作流失败' : '保存草稿失败'), 'err')
     }
-    finally { setStarting(false) }
+    finally { setPending(null) }
   }
   return (
     <div className="run" inert={starting}>
       <div className="run-head glass">
         <div className="row between">
-          <div className="run-title"><h2>{wf.name}</h2><span className="tag">模板</span><span className="dim tabular">{wf.steps.length} 步</span></div>
+          <div className="run-title"><h2>{wf.name}</h2><span className="tag">未保存</span><span className="dim tabular">{wf.steps.length} 步</span></div>
           <span className="grow" />
-          <button className="btn sm ghost" disabled={starting || !wf.steps.length} onClick={() => void start(false)}><Save size={13} />{C.board.saveDraft}</button>
+          <button className="btn sm ghost" disabled={starting || !wf.steps.length} onClick={() => void start(false)}>{pending === 'save' ? <><span className="spinner" />正在保存</> : <><Save size={13} />{C.board.saveDraft}</>}</button>
           <button className="btn sm primary" disabled={starting || !wf.steps.some(s => s.enabled)} onClick={() => void start()}>
-            {starting ? <span className="spinner" /> : <Play size={13} />}{C.agent.run.start}
+            {pending === 'run' ? <><span className="spinner" />正在启动</> : <><Play size={13} />{C.agent.run.start}</>}
           </button>
         </div>
-        <p className="dim">{wf.description}</p>
+        {wf.description && <p className="dim">{wf.description}</p>}
         <textarea rows={2} value={topic} placeholder="写下这条流水线的主题，例如：雨夜霓虹街头的 3 镜头短片" onChange={e => setTopic(e.target.value)} />
       </div>
       <WorkflowBoard selection={selection} change={setWf} local={local} remove={remove} binding={{
@@ -237,7 +243,7 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
   )
 }
 
-function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d: WfDef) => void; openRun: (id: string) => void }) {
+function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d: WfDef, withAgent?: boolean) => void; openRun: (id: string) => void }) {
   const data = useStore(s => s.wfData)
   const run = useStore(s => s.wfRun)
   const setRun = useStore(s => s.setWfRun)
@@ -246,8 +252,7 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
   const ask = useConfirm(s => s.ask)
   if (!data) return <aside className="wf-side glass" />
   const blank = (): WfDef => ({
-    id: '', builtin: false, name: '我的自定义流水线', description: '自由组合策划、找图、生图、视频与剪辑',
-    steps: [],
+    id: '', builtin: false, name: '未命名工作流', description: '', steps: [],
   })
   const delRun = async (id: string) => {
     if (!(await ask({ title: '删除这条运行记录？', body: '已生成的作品仍保留在作品库。', ok: '删除', danger: true }))) return
@@ -259,6 +264,7 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
   }
   return (
     <aside className="wf-side glass">
+      {(!draft || run) && <button className="btn primary" onClick={() => onOpen(blank(), true)}><WandSparkles size={15} />用助手创建工作流</button>}
       <div className="wf-side-h"><h2>模板</h2><span className={cx('tag', data.ffmpeg_available ? 'ok' : 'warn')}>FFmpeg {data.ffmpeg_available ? '就绪' : '未安装'}</span></div>
       <div className="wf-list">
         {[...data.builtin, ...data.custom].map(t => (
@@ -476,6 +482,7 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
       await api.wf.saveTemplate({
         name,
         description: run.workflow.description,
+        default_topic: topic,
         steps: templateSteps(run.workflow.steps),
         ...(run.workflow.variables ? { variables: run.workflow.variables } : {}),
       })

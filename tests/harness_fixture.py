@@ -69,6 +69,10 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
         counter=0,
         default_model={"provider": "openai", "model": "test"},
         active_cancels={},
+        question_requests=[],
+        answers=[],
+        pending_questions={},
+        fail_answer_once=False,
         cancel_lock=threading.Lock(),
     )
 
@@ -216,6 +220,41 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                         "process_id": os.getpid(),
                     })
 
+                    if "SESSION_ARCHIVED" in message:
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False,
+                                               "status": 409, "code": "session_archived"})
+                        return
+
+                    if "ASK_QUESTION" in message:
+                        question_id = uuid.uuid4().hex
+                        future = asyncio.get_running_loop().create_future()
+                        state.pending_questions[question_id] = (payload, future)
+                        event = {"type": "question", "request_id": question_id, "questions": [
+                            {"id": "style", "question": "你希望画面采用哪种风格？", "options": [
+                                {"label": "写实", "description": "自然光线与真实材质"},
+                                {"label": "动画", "description": "鲜明色彩与夸张造型"}], "multi_select": False},
+                            {"id": "elements", "question": "画面中需要哪些元素？", "options": [
+                                {"label": "雨"}, {"label": "夜景"}], "multi_select": True},
+                            {"id": "note", "question": "还有什么需要补充？", "options": [], "multi_select": False},
+                        ]}
+                        state.question_requests.append({**event, "session_id": session_id, "turn_id": payload.get("turn_id")})
+                        await emit(event)
+                        try:
+                            while not future.done() and not cancel_ev.is_set() and not state.release.is_set():
+                                await asyncio.sleep(0.01)
+                            if cancel_ev.is_set():
+                                await emit({"type": "error", "code": "turn_stopped", "message": "已停止"})
+                                return
+                            answers = future.result() if future.done() else None
+                            await emit({"type": "question_resolved", "request_id": question_id,
+                                        "outcome": "answered" if answers is not None else "cancelled",
+                                        **({"answers": answers} if answers is not None else {})})
+                            await emit({"type": "done", "message": "已收到回答，继续制作。" if answers is not None else "问题已结束。"})
+                            await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200})
+                            return
+                        finally:
+                            state.pending_questions.pop(question_id, None)
+
                     if "MODEL_FAIL" in message:
                         await emit({"type": "error", "code": "model_error", "message": "Model request failed"})
                         await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"settled": True}})
@@ -325,6 +364,20 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                 payload = msg.get("payload") or {}
                 if op == "status":
                     await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": build_status()})
+                elif op == "answer_question":
+                    pending = state.pending_questions.get(payload.get("request_id"))
+                    code = None
+                    if not pending or pending[1].done() or any(pending[0].get(k) != payload.get(k) for k in ("session_id", "turn_id")):
+                        code = "question_expired"
+                    elif state.fail_answer_once:
+                        state.fail_answer_once = False
+                        code = "internal_error"
+                    if code:
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False, "status": 409, "code": code})
+                    else:
+                        state.answers.append(payload)
+                        pending[1].set_result(payload["answers"])
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"accepted": True}})
                 elif op == "select_model":
                     provider = str(payload.get("provider") or "").strip()
                     model = str(payload.get("model") or "").strip()

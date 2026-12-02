@@ -232,6 +232,23 @@ fieldset.node-fields:empty { display: none; }
 @media (max-width: 760px) {
   .agent-image-open { width: 84px; height: 62px; }
 }
+.agent-question { display: flex; flex-direction: column; gap: 12px; width: 100%; min-width: 0; padding-block: 8px; color: var(--fg); }
+.agent-question fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.agent-question fieldset + fieldset { padding-top: 12px; border-top: 1px solid var(--line); }
+.agent-question legend { padding: 0; font-size: 14px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.agent-question-option { display: flex; align-items: flex-start; gap: 10px; padding: 10px; margin-top: 8px; border: 1px solid var(--line); border-radius: var(--r-sm); cursor: pointer; }
+.agent-question-option:hover { background: var(--shade); }
+.agent-question-option:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.agent-question-option:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.agent-question-option input { flex: none; margin: 3px 0 0; accent-color: var(--accent); }
+.agent-question-option > span { display: grid; gap: 4px; min-width: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.agent-question-option b { font-weight: 600; }
+.agent-question-option span span, .agent-question-hint { color: var(--fg-soft); font-size: 14px; }
+.agent-question-hint { display: block; margin: 4px 0 0; }
+.agent-question-custom { display: grid; gap: 6px; margin-top: 12px; font-size: 14px; }
+.agent-question-custom textarea { width: 100%; min-width: 0; resize: vertical; font-size: 16px; }
+.agent-question-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.agent-question-detail, .agent-question-answer { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.6; }
 .agent-tools, .agent-links { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .agent-tools .agent-tool, .agent-tools .agent-more {
   height: 22px; padding: 0 8px; background: var(--shade); color: var(--fg-soft); font-size: 11.5px; font-weight: 500;
@@ -296,6 +313,9 @@ fieldset.node-fields:empty { display: none; }
   font: 600 12px var(--font); color: var(--fg-soft); display: inline-flex; align-items: center; gap: 4px; min-width: 0;
 }
 .agent-model span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-model:has(small) { height: 30px; }
+.agent-model-label { min-width: 0; display: grid; text-align: left; line-height: 1.1; }
+.agent-model-label small { overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 500; color: var(--fg-soft); }
 .agent-model svg { flex: none; }
 .agent-model:hover { background: var(--shade-2); }
 

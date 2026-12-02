@@ -5,6 +5,7 @@ import base64
 import collections
 import errno
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -142,6 +143,7 @@ class Studio:
         self._runner: threading.Thread | None = None
         self._grab_canceled = False
         self._grabbing = False
+        self._grab_progress: dict | None = None
         self._job_seq = 0
         self.on_job_finished: Callable[[dict], None] | None = None
         self._recent_models: list[str] = []
@@ -1046,7 +1048,7 @@ class Studio:
             return True
         if stripped.startswith("REFUSED_MINOR"):
             return False
-        first = stripped.splitlines()[0].strip()[:160].lower()
+        first = stripped.splitlines()[0].strip()[:160].lower().replace("’", "'").replace("‘", "'")
         return any(first.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
 
     @staticmethod
@@ -1320,6 +1322,8 @@ class Studio:
         with self._lock:
             self.phase = phase
             self.error = error
+            if not (self._grabbing and phase == "error"):
+                self._grab_progress = None
             if phase == "error":
                 self._error_id = uuid.uuid4().hex
 
@@ -1931,24 +1935,24 @@ class Studio:
             job["progress"] = None
             self._update_running_phase_locked()
 
-    def _proxy_hooks(self, candidates: list[str], poll_rounds: int, poll_all_proxies: bool):
-        configured_px = self.proxies.polling_routes(all_routes=poll_all_proxies)
-        if poll_all_proxies and configured_px:
-            return [
-                (lbl, (lambda pid=pid: self.proxies.use_for_polling(pid)))
-                for pid, lbl in configured_px
-            ]
-        if configured_px and (poll_rounds > 1 or len(candidates) > 1):
-            return [(configured_px[0][1], None)]
-        return None
-
     def _acquire_session(self, candidates: list[str], poll_rounds: int, poll_all_proxies: bool, cancel_check=None):
-        return self.colab.ensure_session(
-            gpu=candidates[0], high_mem=True, session_name=SESSION_NAME,
-            cancel_check=cancel_check or (lambda: self._grab_canceled),
-            fallback_gpus=candidates[1:] or None, poll_rounds=poll_rounds,
-            proxy_hooks=self._proxy_hooks(candidates, poll_rounds, poll_all_proxies),
-        )
+        # Older adapters omit polling keywords. Negotiate before calling: an exception
+        # inside the allocator must never cause another assignment request.
+        ensure = self.colab.ensure_session
+        params = inspect.signature(ensure).parameters
+        with self.proxies.allocation_routes(all_routes=poll_all_proxies) as routes:
+            options = {"poll_rounds": poll_rounds, "proxy_hooks": routes}
+            if self._grabbing:
+                options["on_attempt"] = self._record_grab_attempt
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                options = {k: v for k, v in options.items() if k in params}
+            return ensure(gpu=candidates[0], high_mem=True, session_name=SESSION_NAME,
+                          cancel_check=cancel_check or (lambda: self._grab_canceled), fallback_gpus=candidates[1:] or None, **options)
+
+    def _record_grab_attempt(self, gpu: str, round_number: int, route: str) -> None:
+        with self._lock:
+            if self.phase == "starting" and self._grab_progress is not None:
+                self._grab_progress.update(gpu=gpu, round=round_number, route=route)
 
     def grab_card(self, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
         """Assign a Colab runtime from Settings and hold it. Does not run a job."""
@@ -1957,6 +1961,7 @@ class Studio:
                 raise StateConflict("当前有任务或正在申请算力，请稍后再抢卡")
             self._grabbing = True
             self._grab_canceled = False
+            self._grab_progress = {"gpu": gpu_pool[0], "round": 0, "rounds": poll_rounds, "route": ""}
             self.phase = "starting"
             self.error = ""
             # A grab is not a queued job, so an armed idle timer would release the
@@ -2325,6 +2330,7 @@ class Studio:
                 "error": self.error,
                 "error_id": self._error_id if self.phase == "error" else None,
                 "active_gpu": self.active_gpu,
+                "grab": dict(self._grab_progress) if self._grab_progress is not None else None,
                 "idle_minutes": 0 if self.idle_seconds <= 0 else self.idle_seconds // 60,
                 "idle_deadline": int(self.idle_deadline) if self.idle_deadline else None,
                 "current": running[0] if running else None,

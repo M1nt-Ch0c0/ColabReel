@@ -181,7 +181,15 @@ details.neg textarea, details.fold > * + * { margin-top: 8px; }
 .gpu-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .gpu-main b { font-weight: 600; font-size: 13px; }
 .gpu-main small { color: var(--faint); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.grab-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; background: var(--glass-hi); border: 1px solid transparent; }
+.grab-row { display: flex; align-items: center; border-radius: 12px; background: var(--glass-hi); border: 1px solid transparent; }
+.grab-choice { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; padding: 8px 10px; text-align: left; color: inherit; background: transparent; border: 0; border-radius: inherit; }
+.grab-choice:hover:not(:disabled) { background: var(--shade); }
+.grab-row .ord-btns { margin-right: 8px; }
+.grab-feedback { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin-block: 8px; border-radius: var(--r-sm); background: var(--accent-soft); }
+.grab-feedback > div { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.grab-feedback b { font-size: 13px; }
+.grab-feedback span { color: var(--fg-soft); font-size: 12px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.grab-feedback.failed { background: var(--warn-soft); }
 .grab-row.on { border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 .grab-row.off { opacity: .5; }
 .ord { width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 11px; font-weight: 650; display: grid; place-items: center; }

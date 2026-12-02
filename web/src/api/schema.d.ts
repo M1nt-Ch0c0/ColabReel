@@ -107,6 +107,15 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** AgentQuestionAnswer */
+        AgentQuestionAnswer: {
+            /** Id */
+            id: string;
+            /** Selected */
+            selected: string[];
+            /** Custom */
+            custom?: string | null;
+        };
         /** AgentSession */
         AgentSession: {
             /** Key */
@@ -233,6 +242,15 @@ export interface components {
              * @default false
              */
             reload_plugins?: boolean;
+        };
+        /** AnswerAgentQuestion */
+        AnswerAgentQuestion: {
+            /** Turn Id */
+            turn_id: string;
+            /** Request Id */
+            request_id: string;
+            /** Answers */
+            answers: components["schemas"]["AgentQuestionAnswer"][];
         };
         /** AssetInfo */
         AssetInfo: {
@@ -775,6 +793,17 @@ export interface components {
             ok: boolean;
             /** Jobs */
             jobs: components["schemas"]["QueueJob"][];
+        };
+        /** GrabProgress */
+        GrabProgress: {
+            /** Gpu */
+            gpu: string;
+            /** Round */
+            round: number;
+            /** Rounds */
+            rounds: number;
+            /** Route */
+            route: string;
         };
         /** GrabResult */
         GrabResult: {
@@ -1455,6 +1484,11 @@ export interface components {
             /** Bytes */
             bytes: number;
         };
+        /** QuestionAnswerResult */
+        QuestionAnswerResult: {
+            /** Accepted */
+            accepted: boolean;
+        };
         /** Queue */
         Queue: {
             current: components["schemas"]["QueueJob"] | null;
@@ -2008,6 +2042,7 @@ export interface components {
             queue: components["schemas"]["QueueJob"][];
             /** History */
             history: components["schemas"]["QueueJob"][];
+            grab?: components["schemas"]["GrabProgress"] | null;
             /** Releasing Endpoints */
             releasing_endpoints: string[];
             /** Phase */

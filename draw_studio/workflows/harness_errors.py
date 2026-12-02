@@ -73,7 +73,10 @@ class HarnessError(Exception):
         return {"error": self.message, "code": self.code, "details": self.details}
 
     def event(self) -> dict:
-        return {"type": "error", "code": self.code, "message": self.message}
+        event = {"type": "error", "code": self.code, "message": self.message}
+        if self.details.get("reason") in ("session_archived", "session_blocked"):
+            event["reason"] = self.details["reason"]
+        return event
 
 
 def invalid_argument(reason: str, *fields: str, hint: str = "") -> HarnessError:

@@ -347,6 +347,7 @@ async def turn_events(
                 publish,
                 cancel,
                 context_note=_context_note(editor),
+                interactive_questions=bool(conversation_key),
                 local_history=_direct_history(rows),
                 command=command,
                 provider=dsh_provider,

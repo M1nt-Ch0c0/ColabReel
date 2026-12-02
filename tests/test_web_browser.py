@@ -509,6 +509,7 @@ class BrowserTest(unittest.TestCase):
         with signed_in_browser() as (rt, driver, url):
             message = "A100 暂无空闲库存（HTTP 503），可换卡、换出口或稍后重试。"
             status = {**rt.colab.status_report(), "authed": True}
+            rt.studio.active_gpu = "T4 (HIGH_RAM)"  # a cached card that no longer appears in assignments
             rt.studio.set_phase("error", message)
             posting, accept = threading.Event(), threading.Event()
             grab_card = rt.studio.grab_card
@@ -529,6 +530,8 @@ class BrowserTest(unittest.TestCase):
                 driver.get(url)
                 first = wait.until(EC.visibility_of_element_located(error))
                 self.assertEqual(first.text, message)
+                self.assertNotIn("T4", driver.find_element(By.CSS_SELECTOR, ".topbar").text)
+                self.assertNotIn("保持持有", driver.find_element(By.CSS_SELECTOR, ".topbar").text)
                 wait.until(EC.staleness_of(first))  # allow the notification to expire naturally
                 wait.until(EC.element_to_be_clickable(settings)).click()
                 idle = (By.XPATH, "//button[normalize-space(.)='20 分钟']")
@@ -554,6 +557,7 @@ class BrowserTest(unittest.TestCase):
                 self.assertEqual(acquire.call_count, 1)
                 second.find_element(By.CSS_SELECTOR, 'button[aria-label="关闭提示"]').click()
                 wait.until(EC.staleness_of(second))
+                self.assertIn(message, driver.find_element(By.CSS_SELECTOR, ".grab-feedback.failed").text)
                 idle = (By.XPATH, "//button[normalize-space(.)='30 分钟']")
                 driver.find_element(*idle).click()
                 wait.until(lambda d: "on" in d.find_element(*idle).get_attribute("class").split())
@@ -1243,6 +1247,17 @@ class BrowserTest(unittest.TestCase):
                     saved = finished["step_states"]["review"]["output"][group]
                     self.assertEqual([item[field] for item in saved], ["edited 1", "edited 2"])
 
+    def test_assistant_creation_opens_an_unsaved_empty_canvas(self):
+        with signed_in_browser() as (rt, driver, url):
+            driver.get(url)
+            wait = WebDriverWait(driver, 8)
+            wait.until(EC.element_to_be_clickable((By.XPATH, "//button[@role='tab' and normalize-space(.)='工作流']"))).click()
+            wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='用助手创建工作流']"))).click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".workflow-agent[role='dialog']")))
+            self.assertFalse(driver.find_elements(By.CSS_SELECTOR, ".graph-node"))
+            self.assertFalse(driver.find_element(By.XPATH, "//button[normalize-space(.)='保存草稿']").is_enabled())
+            self.assertEqual(rt.workflows.list_runs(), [])
+
     def test_workflow_assistant_restores_the_right_dock(self):
         with signed_in_browser() as (rt, driver, url):
             run = rt.workflows.create_run({"workflow": {"name": "Docking", "steps": [{"id": "refs", "type": "asset_input"}]}})
@@ -1381,8 +1396,11 @@ class BrowserTest(unittest.TestCase):
             wait.until(EC.element_to_be_clickable((By.XPATH, "//div[contains(@class,'modal')]//button[normalize-space(.)='保存']"))).click()
             wait.until(lambda _: any(t["name"] == "已保存的变量模板" for t in engine.list_workflows()["custom"]))
             saved = next(t for t in engine.list_workflows()["custom"] if t["name"] == "已保存的变量模板")
+            self.assertEqual(saved["default_topic"], "fixture")
             self.assertEqual(saved["variables"], variables)
             self.assertEqual(saved["steps"][0]["position"], {"x": 120, "y": 240})
+            driver.find_element(By.XPATH, "//div[@role='button'][.//b[.='已保存的变量模板']]").click()
+            wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".run-head textarea").get_property("value") == "fixture")
 
             driver.get(url + "/legacy")
             wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#wsWorkflow"))).click()

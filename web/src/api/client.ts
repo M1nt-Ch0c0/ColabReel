@@ -4,7 +4,7 @@ import type {
   AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest, ResourceReport,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
   Lora, LoraCheck, LoraTarget, LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
-  AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry,
+  AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry, AnswerAgentQuestion,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
   Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult, ComposerPatch, ComposerSync,
 } from './types'
@@ -74,7 +74,7 @@ async function agentTurn(body: AgentTurnBody, signal: AbortSignal, receive: (eve
   function consume(event: AgentEvent) {
     if (event.type === 'error') {
       receive(event)
-      throw new ApiError(200, event.message, event.code)
+      throw new ApiError(200, event.message, event.code, event.reason ? { reason: event.reason } : undefined)
     }
     receive(event)
     if (event.type === 'done') return event
@@ -230,6 +230,8 @@ export const api = {
     conversation: (key: string) => get<{ exchanges: SavedAgentExchange[]; writing?: boolean }>(`api/workflows/agent/conversations/${enc(key)}/timeline`),
     deleteConversation: (key: string) => del<{ deleted: boolean; next_active: AgentSession | null }>(`api/workflows/agent/conversations/${enc(key)}`),
     stopTurn: (key: string, turn_id: string) => post<{ stopped: boolean }>(`api/workflows/agent/conversations/${enc(key)}/stop`, { turn_id }),
+    answerQuestion: (key: string, body: AnswerAgentQuestion) =>
+      post<{ accepted: boolean }>(`api/workflows/agent/conversations/${enc(key)}/answer`, body),
     sessions: (q?: { scope?: string; limit?: number }) => {
       const params = new URLSearchParams()
       if (q?.scope) params.set('scope', q.scope)

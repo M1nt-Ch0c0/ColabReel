@@ -1,5 +1,5 @@
 // 弹层、抽屉、确认框、轻提示。全部走 spring，reduced-motion 时退化为瞬间切换。
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
 import { useEffect, useId, useState, type ReactNode } from 'react'
 import { create } from 'zustand'
@@ -8,13 +8,16 @@ import { fade, instant, spring } from './motion'
 
 export function Scrim({ onClose, children, align = 'center' }: { onClose: () => void; children: ReactNode; align?: 'center' | 'end' }) {
   const reduce = useReducedMotion()
+  const present = useIsPresent()
   useEffect(() => {
+    if (!present) return
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
+  }, [onClose, present])
   return (
-    <motion.div className={cx('scrim', align)} onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}
+    <motion.div className={cx('scrim', align)} inert={!present} style={{ pointerEvents: present ? undefined : 'none' }}
+      onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}
       initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={reduce ? instant : fade}>
       {children}
     </motion.div>
