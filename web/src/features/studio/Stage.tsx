@@ -48,7 +48,7 @@ function EmptyStage({ hasHistory }: { hasHistory: boolean }) {
     <motion.div className="stage-empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
       <span className="stage-mark"><Film size={26} /></span>
       <h3>{hasHistory ? '选一张作品，或直接生成新的' : '从左边开始'}</h3>
-      <p>{hasHistory ? '作品库里已有作品，点开缩略图即可在这里查看。' : '写一句想法，选好模型，点「开始生成」。成品会留在作品库里。'}</p>
+      <p>{hasHistory ? '作品库里已有作品，点开缩略图即可在这里查看。' : '选好模型，填写提示词并提交，成品会留在作品库里。'}</p>
       {hasHistory && <button className="btn sm" onClick={() => setLibOpen(true)}>打开作品库</button>}
     </motion.div>
   )
@@ -103,15 +103,20 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
 function Queue() {
   const q = useStore(s => s.status?.queue) || EMPTY_QUEUE
   const toast = useStore(s => s.toast)
+  const refresh = useStore(s => s.refresh)
   if (!q.length) return null
   return (
     <div className="queue glass">
-      <div className="row between"><b>排队中</b><span className="dim">{q.length} 个</span><span className="grow" /><button className="btn sm ghost" onClick={async () => { await api.clearQueue(); toast('队列已清空', 'ok') }}>清空队列</button></div>
+      <div className="row between"><b>排队中</b><span className="dim">{q.length} 个</span><span className="grow" /><button className="btn sm ghost" onClick={async () => {
+        try { await api.clearQueue(); toast('队列已清空', 'ok'); await refresh() }
+        catch (e) { toast(e instanceof Error ? e.message : '清空失败', 'err') }
+      }}>清空队列</button></div>
       {q.map((j, i) => (
         <div className="qrow" key={j.id}>
           <span className="n">{i + 1}</span>{j.mode === 'video' ? <Film size={13} /> : <ImageIcon size={13} />}
-          <span className="q-prompt">{j.prompt}</span><span className="dim">{j.width}×{j.height} · seed {j.seed}</span>
-          <button className="iconbtn sm" title="移出队列" onClick={async () => { try { await api.unqueue(j.id) } catch (e) { toast(e instanceof Error ? e.message : '移除失败', 'err') } }}><X size={13} /></button>
+          <span className="q-prompt">{j.prompt}</span>
+          <span className="dim">{j.stage === 'waiting_for_gpu' ? '等待算力' : `${j.width}×${j.height} · seed ${j.seed}`}</span>
+          <button className="iconbtn sm" title="移出队列" onClick={async () => { try { await api.unqueue(j.id); await refresh() } catch (e) { toast(e instanceof Error ? e.message : '移除失败', 'err') } }}><X size={13} /></button>
         </div>
       ))}
     </div>

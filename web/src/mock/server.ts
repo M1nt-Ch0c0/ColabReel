@@ -11,7 +11,7 @@ import type {
   LlmKind, LlmProvider, LlmProviderBody, LlmState, AgentEvent, AgentPlugins, AgentSession, CreateSessionBody,
   ChatImageRef, DshStatus, AgentTurnBody, SavedAgentExchange, AgentErrorCode, AgentTelemetry, Proposal, ProposalAction,
   RewriteInput, Shot, ShotConflict, ShotEdit, ShotField, ShotWriteResult,
-  ComposerPatch, ComposerPrompt, EditMask, MaskRecord, Operation, OperationItem,
+  ComposerPatch, ComposerPrompt, EditMask, GenerationCompute, GenerationResult, GrabOptions, MaskRecord, Operation, OperationItem,
 } from '../api/types'
 import { AGENT_COPY as C, STATIC_TOOLS, approxDuration, errorCopy, toolLabel, shotList } from '../features/workflow/agentCopy'
 
@@ -304,9 +304,42 @@ function rememberMockLora(row: Lora) {
 }
 let jobSequence = 0
 let grabSequence = 0
+let automaticGrab = false
+
+function startGrab(options: GrabOptions, automatic = false) {
+  const { gpu_pool, poll_rounds, poll_all_proxies } = options
+  const target = gpu_pool[0]
+  const attempt = ++grabSequence
+  automaticGrab = automatic
+  S.phase = 'starting'; S.error = ''; S.idleDeadline = null
+  S.grab = { gpu: target, round: 1, rounds: poll_rounds || 1,
+    route: S.proxy.profiles.find(profile => profile.id === S.proxy.active)?.label || '' }
+  log(`开始抢卡：${gpu_pool.join(' → ')} · ${poll_rounds || 1} 轮${poll_all_proxies ? ' · 全部代理' : ''}`)
+  setTimeout(() => {
+    if (attempt !== grabSequence) return
+    S.grab = null
+    S.colab.sessions = [{ name: `colab-${target.toLowerCase()}-${uid('')}`, gpu: target, shape: 'HIGH_RAM', endpoint: `https://colab.example/${target.toLowerCase()}` }]
+    S.colab.any_running = true; S.colab.rate_per_hour = target === 'H100' ? 6.4 : target === 'T4' ? 1.1 : 3.2
+    S.colab.gpu_health[target] = { status: 'ok', at: sec() }
+    S.activeGpu = `${target} (HIGH_RAM)`
+    log(`抢到 ${target}，实例已就绪`)
+    pump()
+  }, 1800)
+}
+
+function stopGrab() {
+  if (!S.grab) return
+  ++grabSequence
+  S.grab = null
+  pump()
+}
+
 function enqueue(p: GeneratePayload) {
   if (!S.colab.authed) return err(400, '还没有连接 Google Colab，请先在设置里完成授权')
-  if (S.phase === 'stopping' || (S.phase === 'starting' && !S.running.length)) return err(409, '算力正在申请或释放')
+  const waiting = !p.runtime_endpoint && !p.workflow_run_id && (!!p.wait_for_gpu || !!p.grab || (!!S.grab && p.held_only))
+  const heldOnly = !!(waiting || p.held_only || p.workflow_run_id || p.runtime_endpoint)
+  if (S.phase === 'stopping' || (S.grab && !heldOnly)) return err(409, '算力正在申请或释放')
+  if (p.grab && !GPUS.some(g => g.id === p.grab?.gpu_pool[0])) return err(400, '请先选择要抢的 GPU')
   if (!p.prompt?.trim()) return err(400, '提示词不能为空')
   if (p.prompt.length > 12000) return err(400, '提示词不超过 12000 字')
   if (p.video_task && (!S.video || S.video.id !== p.video_reference_id)) return err(409, '参考视频已移除或更换')
@@ -319,9 +352,9 @@ function enqueue(p: GeneratePayload) {
     const j: Job = {
       id: 'j' + sec().toString().slice(-5) + String(++jobSequence).padStart(3, '0'),
       status: 'queued', mode: p.mode, model: p.model || (p.mode === 'video' ? 'MiniMax-H3' : 'qwen-2.1-bf16'),
-      runtime_endpoint: p.runtime_endpoint || '', held_only: !!(p.held_only || p.workflow_run_id || p.runtime_endpoint),
+      runtime_endpoint: p.runtime_endpoint || '', held_only: heldOnly,
       workflow: p.workflow || null, gpu: p.gpu, width: p.width, height: p.height, steps: p.steps, seed: base + i,
-      prompt: p.prompt, created_at: sec(), started_at: null, finished_at: null, stage: 'queued', progress: null,
+      prompt: p.prompt, created_at: sec(), started_at: null, finished_at: null, stage: waiting ? 'waiting_for_gpu' : 'queued', progress: null,
       round_id: null, error: '',
     }
     ;(j as Job & { _payload: GeneratePayload })._payload = { ...p, seed: base + i }
@@ -331,19 +364,20 @@ function enqueue(p: GeneratePayload) {
   if (p.model && !S.recentModels.includes(p.model)) { S.recentModels.unshift(p.model); S.recentModels = S.recentModels.slice(0, 16) }
   else if (p.model) S.recentModels = [p.model, ...S.recentModels.filter(m => m !== p.model)]
   for (const row of p.loras || []) rememberMockLora(row)
+  if (waiting && p.grab && !S.grab && !S.colab.sessions.some(s => GPUS.some(g => g.id === s.gpu))) startGrab(p.grab, true)
   pump()
   return ok({ ok: true, jobs }, 202)
 }
 
 function pump() {
-  if (S.phase === 'stopping') return
+  if (S.phase === 'stopping' || S.grab) return
   for (const j of [...S.queue]) {
     if (!j.held_only && S.running.length) continue
     const eligible = S.colab.sessions.filter(s => GPUS.some(g => g.id === s.gpu) &&
       (j.held_only || j.gpu === s.gpu) && (!j.runtime_endpoint || s.endpoint === j.runtime_endpoint))
     const free = eligible.filter(s => !S.running.some(r => r.runtime_endpoint === s.endpoint))
     let card = free.find(s => !S.queue.some(q => q !== j && q.runtime_endpoint === s.endpoint)) || free[0]
-    if (!card && eligible.length) continue
+    if (!card && (eligible.length || j.stage === 'waiting_for_gpu')) continue
     S.queue.splice(S.queue.indexOf(j), 1)
     if (j.held_only && !card) {
       j.status = 'error'; j.error = '没有匹配的已持有 GPU'; j.finished_at = sec()
@@ -369,6 +403,7 @@ function cancelJob(j: Job) {
   S.queue = S.queue.filter(q => q !== j)
   j.status = 'canceled'; j.error = '已取消'; j.finished_at = sec()
   S.history.unshift(j); log(`已取消任务 ${j.id}`)
+  if (automaticGrab && !S.queue.some(q => q.stage === 'waiting_for_gpu')) stopGrab()
 }
 function advance(j: Job, i: number) {
   if (!S.running.includes(j)) return
@@ -733,10 +768,22 @@ function updateMockOperation(op: Operation) {
   if (session) void persistChat(session.scope, session.key)
 }
 
-function submitMockOperation(op: Operation, items: OperationItem[], retry: boolean) {
+function submitMockOperation(op: Operation, items: OperationItem[], retry: boolean, compute: GenerationCompute) {
   if (!items.length) return ok(op)
   if (!S.colab.authed) return agentError(400, 'colab_unauthed')
   if (S.queue.length + items.length > 12) return agentError(409, 'queue_full')
+  if (compute.wait_for_gpu || compute.grab || S.grab) {
+    const p = { mode: op.kind, prompt: op.references[0]?.label || op.model, negative: '', loras: [], has_image: false,
+      gpu: compute.grab?.gpu_pool[0] ?? 'A100', gpu_pool: [], poll_rounds: 1, poll_all_proxies: false,
+      width: op.width, height: op.height, steps: 35, cfg: 5, seed: items[0].seq, count: items.length,
+      num_frames: op.num_frames ?? undefined, ...compute, wait_for_gpu: true }
+    const result = enqueue(p)
+    if (result.status !== 202) return agentError(result.status, 'invalid_argument')
+    const { jobs } = result.json as GenerationResult
+    items.forEach((item, index) => Object.assign(item, { job_id: jobs[index].id, state: 'queued', error_code: null }))
+    updateMockOperation(op)
+    return ok(structuredClone(op))
+  }
   for (const item of items) {
     const id = mockId('j', 24)
     Object.assign(item, { job_id: id, state: 'queued', error_code: null })
@@ -765,7 +812,20 @@ function submitMockOperation(op: Operation, items: OperationItem[], retry: boole
 }
 
 function mockOperationRoute(method: string, id: string | undefined, action: string | undefined, raw: unknown, q: URLSearchParams) {
-  const view = (op: Operation) => structuredClone({ ...op, needs_compute: !S.colab.authed })
+  const view = (op: Operation) => {
+    let changed = false
+    for (const item of op.items) {
+      if (item.state !== 'queued' && item.state !== 'running') continue
+      const job = [...S.running, ...S.history].find(j => j.id === item.job_id)
+      if (!job || job.status === 'queued' || job.status === item.state) continue
+      item.state = job.status === 'error' ? 'failed' : job.status
+      item.round_id = job.round_id
+      if (job.round_id) op.results.push({ id: job.round_id, thumb: S.urls[job.round_id], label: job.prompt })
+      changed = true
+    }
+    if (changed) updateMockOperation(op)
+    return structuredClone({ ...op, needs_compute: !S.colab.authed })
+  }
   if (method === 'GET' && !id) {
     const scope = q.get('scope_key')
     return ok({ operations: [...mockOperations.values()].reverse().filter(op => !scope || op.scope_key === scope).slice(0, 24).map(view) })
@@ -774,14 +834,20 @@ function mockOperationRoute(method: string, id: string | undefined, action: stri
   if (!op) return agentError(404, 'not_found')
   if (method === 'GET' && !action) return ok(view(op))
   if (method !== 'POST') return agentError(404, 'not_found')
-  if (action === 'approve') return submitMockOperation(op, op.items.filter(i => i.state === 'awaiting_approval'), false)
+  if (action === 'approve') return submitMockOperation(op, op.items.filter(i => i.state === 'awaiting_approval'), false, body<GenerationCompute>(raw))
   if (action === 'retry-failed') {
-    const { item_keys: keys } = body<{ item_keys?: string[] }>(raw)
+    const { item_keys: keys, ...compute } = body<GenerationCompute & { item_keys?: string[] }>(raw)
     if (keys && (!keys.length || keys.some(key => !op.items.some(i => i.item_key === key)))) return agentError(400, 'invalid_argument')
-    return submitMockOperation(op, op.items.filter(i => i.state === 'failed' && (!keys || keys.includes(i.item_key))), true)
+    return submitMockOperation(op, op.items.filter(i => i.state === 'failed' && (!keys || keys.includes(i.item_key))), true, compute)
   }
   if (action === 'cancel') {
-    for (const item of op.items) if (['awaiting_approval', 'queued', 'running', 'unknown'].includes(item.state)) item.state = 'canceled'
+    view(op)
+    for (const item of op.items) if (['awaiting_approval', 'queued', 'running', 'unknown'].includes(item.state)) {
+      const job = [...S.queue, ...S.running].find(j => j.id === item.job_id)
+      if (job) cancelJob(job)
+      item.state = 'canceled'
+    }
+    pump()
     updateMockOperation(op)
     return ok(view(op))
   }
@@ -1244,6 +1310,7 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
   }
   if (head === 'stop' && method === 'POST') {
     const b = body<{ clear_queue?: boolean }>(raw)
+    stopGrab()
     if (S.running[0]) cancelJob(S.running[0])
     if (b.clear_queue) for (const j of [...S.queue]) cancelJob(j)
     pump()
@@ -1289,8 +1356,17 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       S.history.splice(index, 1)
       return ok({ ok: true })
     }
-    if (seg[1] === 'clear' && method === 'POST') { const n = S.queue.length; S.queue = []; return ok({ ok: true, removed: n }) }
-    if (seg[1] && method === 'DELETE') { const i = S.queue.findIndex(j => j.id === seg[1]); if (i < 0) return err(404, '任务不在队列中'); S.queue.splice(i, 1); return ok({ ok: true }) }
+    if (seg[1] === 'clear' && method === 'POST') {
+      const queued = [...S.queue]
+      for (const job of queued) cancelJob(job)
+      return ok({ ok: true, removed: queued.length })
+    }
+    if (seg[1] && method === 'DELETE') {
+      const job = S.queue.find(j => j.id === seg[1])
+      if (!job) return err(404, '任务不在队列中')
+      cancelJob(job)
+      return ok({ ok: true })
+    }
   }
   if (head === 'settings' && method === 'POST') {
     const m = +body<{ idle_minutes: number }>(raw).idle_minutes
@@ -1589,26 +1665,12 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
     if (seg[1] === 'auth' && seg[2] === 'logout') { S.colab = { ...S.colab, authed: false, email: '', balance: null, sessions: [], any_running: false }; return ok({ ok: true }) }
     if (seg[1] === 'hf-token') { const t = body<{ token: string }>(raw).token; if (t && !/^hf_/.test(t)) return err(400, 'HF Token 应以 hf_ 开头'); S.colab.hf_token_set = !!t; return ok({ ok: true }) }
     if (seg[1] === 'grab' && method === 'POST') {
-      if (S.phase === 'starting' || S.phase === 'stopping' || S.running.length) return err(409, '算力或任务正在处理中')
-      const b = body<{ gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean }>(raw)
+      if (seg[2] === 'cancel') { stopGrab(); return ok({ ok: true }) }
+      if (S.grab || S.phase === 'stopping' || S.running.length) return err(409, '算力或任务正在处理中')
+      const b = body<GrabOptions>(raw)
       if (!b.gpu_pool?.length) return err(400, '请先勾选要抢的卡')
-      S.phase = 'starting'; S.error = ''
-      const order = b.gpu_pool.join(' → ')
-      log(`开始抢卡：${order} · ${b.poll_rounds || 1} 轮${b.poll_all_proxies ? ' · 全部代理' : ''}`)
-      const target = b.gpu_pool[0]
-      const attempt = ++grabSequence
-      S.grab = { gpu: target, round: 1, rounds: b.poll_rounds || 1,
-        route: S.proxy.profiles.find(profile => profile.id === S.proxy.active)?.label || '' }
-      setTimeout(() => {
-        if (attempt !== grabSequence) return
-        S.grab = null
-        S.colab.sessions = [{ name: `colab-${target.toLowerCase()}-${uid('')}`, gpu: target, shape: 'HIGH_RAM', endpoint: `https://colab.example/${target.toLowerCase()}` }]
-        S.colab.any_running = true; S.colab.rate_per_hour = target === 'H100' ? 6.4 : target === 'T4' ? 1.1 : 3.2
-        S.colab.gpu_health[target] = { status: 'ok', at: sec() }
-        S.activeGpu = `${target} (HIGH_RAM)`; S.phase = 'ready'; armIdle()
-        log(`抢到 ${target}，实例已就绪`)
-      }, 1800)
-      return ok({ ok: true }, 202)
+      startGrab(b)
+      return ok({ ok: true, ...b }, 202)
     }
   }
   if (head === 'proxy') {

@@ -1105,6 +1105,18 @@ export interface components {
             /** Updated At */
             updated_at: number;
         };
+        /** OperationApproval */
+        OperationApproval: {
+            /** Grab */
+            grab?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Wait For Gpu
+             * @default false
+             */
+            wait_for_gpu?: boolean;
+        };
         /** OperationItem */
         OperationItem: {
             /** Item Key */
@@ -1658,6 +1670,15 @@ export interface components {
         };
         /** RetryItems */
         RetryItems: {
+            /** Grab */
+            grab?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Wait For Gpu
+             * @default false
+             */
+            wait_for_gpu?: boolean;
             /** Item Keys */
             item_keys?: string[] | null;
         };

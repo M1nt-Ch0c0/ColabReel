@@ -25,7 +25,7 @@ export function videoOffloadMode(config: { offload_mode?: OffloadMode; auto_offl
 }
 export type Phase = 'idle' | 'starting' | 'ready' | 'generating' | 'stopping' | 'error'
 export type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'canceled'
-export type JobStage = 'queued' | 'provisioning' | 'uploading' | 'generating' | 'downloading' | 'done'
+export type JobStage = 'queued' | 'waiting_for_gpu' | 'provisioning' | 'uploading' | 'generating' | 'downloading' | 'done'
 
 export interface GpuInfo { id: string; label: string; hint: string; vram?: number }
 export interface ModelInfo { id: string; label: string; hint: string }
@@ -105,6 +105,8 @@ export interface Job {
 
 export interface ColabSession { name: string; gpu: string; shape: string; endpoint: string }
 export type ResourceReport = Wire['ResourceReport']
+export type GrabOptions = Omit<Wire['GrabResult'], 'ok'>
+export type GenerationCompute = { wait_for_gpu?: boolean; grab?: GrabOptions }
 export interface GpuHealth { status: 'ok' | 'unavailable' | 'error'; at: number; code?: number }
 export interface ColabStatus {
   authed: boolean; ok: boolean; email: string; balance: number | null; rate_per_hour: number | null
@@ -156,7 +158,7 @@ export interface CleanupBody {
 }
 export interface CleanupResult { matched: string[]; count: number; bytes: number; deleted?: string[] }
 
-export interface GeneratePayload {
+export interface GeneratePayload extends GenerationCompute {
   mode: Mode; prompt: string; negative: string; idea?: string
   gpu: string; gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean
   runtime_endpoint?: string; held_only?: boolean; workflow_run_id?: string

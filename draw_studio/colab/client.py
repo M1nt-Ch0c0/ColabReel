@@ -744,6 +744,8 @@ class ColabBackend:
         poll_rounds: int = 1,
         proxy_hooks: Optional[list[tuple[str, Optional[Callable[[], None]]]]] = None,
         on_attempt: Optional[Callable[[str, int, str], None]] = None,
+        prefer_held: bool = False,
+        on_allocated: Optional[Callable[[], None]] = None,
     ) -> SessionState:
         gpu_key = gpu.upper().strip()
         if gpu_key not in GPU_MAP:
@@ -768,7 +770,14 @@ class ColabBackend:
             local = self._local_sessions()
             existing = local.get(session_name)
 
-            if existing and existing.endpoint in by_ep:
+            if prefer_held:
+                owned_by_endpoint = {s.endpoint: s for s in local.values()}
+                for live in assignments:
+                    if live.endpoint and live.variant.name == "GPU" and live.accelerator.value in GPU_MAP:
+                        cached = owned_by_endpoint.get(live.endpoint)
+                        return self._held_session(live, cached, cached.name if cached else f"held-{live.endpoint}")
+
+            if not prefer_held and existing and existing.endpoint in by_ep:
                 live = by_ep[existing.endpoint]
                 if live.accelerator == accelerator or (len(candidates) > 1 and live.accelerator.value in candidates):
                     existing.token = live.runtime_proxy_info.token
@@ -811,6 +820,7 @@ class ColabBackend:
             per_gpu_retries = 0 if total_slots > 1 else None
             last_err: Optional[Exception] = None
             slot_idx = 0
+            backoff = max(0.0, float(os.getenv("COLAB_CLI_RETRY_BACKOFF", "10"))) if rounds > 1 else 0
 
             for r_idx in range(1, rounds + 1):
                 for p_idx, (p_label, switch_fn) in enumerate(proxies):
@@ -946,13 +956,16 @@ class ColabBackend:
                             ),
                         )
                         self._save_session(s)
+                        if on_allocated:
+                            on_allocated()
                         self.invalidate_status()
                         self.log(f"Colab {cand_key} 已就绪（{p_label + ' · ' if p_label else ''}{s.endpoint}）")
                         return s
 
-                if r_idx < rounds:
-                    self.log(f"第 {r_idx}/{rounds} 轮未抢到空闲卡，5 秒后开始下一轮轮询…")
-                    self._sleep_with_cancel(5.0, cancel_check)
+                if r_idx < rounds and backoff:
+                    delay = min(30.0, backoff * 2 ** (r_idx - 1))
+                    self.log(f"第 {r_idx}/{rounds} 轮未抢到空闲卡，{delay:g} 秒后开始下一轮轮询…")
+                    self._sleep_with_cancel(delay, cancel_check)
 
             proxy_names = " / ".join(lbl for lbl, _ in proxies if lbl)
             raise RuntimeError(

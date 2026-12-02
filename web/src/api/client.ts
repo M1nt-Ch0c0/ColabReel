@@ -6,7 +6,7 @@ import type {
   Lora, LoraCheck, LoraTarget, LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
   AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry, AnswerAgentQuestion,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
-  Operation, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult, ComposerPatch, ComposerSync,
+  Operation, GenerationCompute, GrabOptions, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult, ComposerPatch, ComposerSync,
 } from './types'
 
 export class ApiError extends Error {
@@ -213,7 +213,8 @@ export const api = {
     authComplete: (code: string) => post<ColabStatus>('api/colab/auth/complete', { code }),
     logout: () => post('api/colab/auth/logout'),
     hfToken: (token: string) => post('api/colab/hf-token', { token }),
-    grab: (b: { gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean }) => post('api/colab/grab', b),
+    grab: (b: GrabOptions) => post('api/colab/grab', b),
+    cancelGrab: () => post('api/colab/grab/cancel'),
   },
   proxy: {
     set: (active: string) => post<ProxyState>('api/proxy', { active }),
@@ -257,10 +258,10 @@ export const api = {
       post<ComposerWriteResult>(`api/workflows/agent/undo/${enc(id)}/composer`, body),
     operations: (scope: string) => get<{ operations: Operation[] }>(`api/workflows/agent/operations?scope_key=${enc(scope)}`),
     operation: (id: string) => get<Operation>(`api/workflows/agent/operations/${enc(id)}`),
-    approveOperation: (id: string) => post<Operation>(`api/workflows/agent/operations/${enc(id)}/approve`),
+    approveOperation: (id: string, compute?: GenerationCompute) => post<Operation>(`api/workflows/agent/operations/${enc(id)}/approve`, compute),
     cancelOperation: (id: string) => post<Operation>(`api/workflows/agent/operations/${enc(id)}/cancel`),
-    retryOperation: (id: string, item_keys?: string[]) =>
-      post<Operation>(`api/workflows/agent/operations/${enc(id)}/retry-failed`, { item_keys }),
+    retryOperation: (id: string, item_keys?: string[], compute?: GenerationCompute) =>
+      post<Operation>(`api/workflows/agent/operations/${enc(id)}/retry-failed`, { item_keys, ...compute }),
     createMask: (body: EditMask) => post<MaskRecord>('api/workflows/agent/masks', body),
     mask: (id: string) => get<MaskRecord>(`api/workflows/agent/masks/${enc(id)}`),
     telemetry: () => get<AgentTelemetry>('api/workflows/agent/telemetry'),
