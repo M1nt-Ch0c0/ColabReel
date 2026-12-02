@@ -19,7 +19,9 @@ from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE
 from ..workflows.harness_errors import AgentErrorCode, HarnessError, host_disconnected_error
 from ..workflows.harness_telemetry import TurnTelemetry
-from ..workflows.operation_service import MaskInput, MaskRecord, OPERATION_ID, Operation, OperationList, RetryItems, SCOPE_KEY
+from ..workflows.operation_service import (
+    MaskInput, MaskRecord, OPERATION_ID, Operation, OperationApproval, OperationList, RetryItems, SCOPE_KEY,
+)
 from ..workflows.shot_service import (
     ComposerPrompt, ComposerWriteResult, Proposal, ProposalAction, RewriteInput, ShotEdit, ShotId, Shots, ShotWriteResult, Telemetry,
     apply_composer, apply_shot_edits, read_shots, reject_proposal, rewrite_prompt, undo_change, undo_composer,
@@ -608,13 +610,13 @@ def get_operation(operation_id: OperationId, s: State):
 
 
 @router.post("/agent/operations/{operation_id}/approve", response_model=Operation)
-def approve_operation(operation_id: OperationId, s: State):
-    return s.operations.approve(operation_id)
+def approve_operation(operation_id: OperationId, s: State, body: OperationApproval = Body(default_factory=OperationApproval)):
+    return s.operations.approve(operation_id, grab=body.grab, wait_for_gpu=body.wait_for_gpu)
 
 
 @router.post("/agent/operations/{operation_id}/retry-failed", response_model=Operation)
 def retry_operation(operation_id: OperationId, s: State, body: RetryItems = Body(default_factory=RetryItems)):
-    return s.operations.retry(operation_id, body.item_keys)
+    return s.operations.retry(operation_id, body.item_keys, grab=body.grab, wait_for_gpu=body.wait_for_gpu)
 
 
 @router.post("/agent/operations/{operation_id}/cancel", response_model=Operation)

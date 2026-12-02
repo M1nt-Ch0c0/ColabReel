@@ -3,7 +3,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { api, ApiError } from '../../api/client'
 import type { Operation, OperationItem } from '../../api/types'
-import { useStore } from '../../store/store'
+import { grabOptions, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { expand, fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { AGENT_COPY as C, errorCopy, framesLabel, sizeLabel } from './agentCopy'
 
@@ -26,6 +26,10 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
   const [computeBlocked, setComputeBlocked] = useState(false)
   const seenFailed = useRef(new Map<string, OperationItem>())
   const authed = useStore(s => s.status?.colab.authed)
+  const grabbing = useStore(s => isGrabbing(s.status))
+  const prestart = useStore(needsGpuGrab)
+  const waitingForGpu = useStore(s => s.status?.queue.some(job => job.stage === 'waiting_for_gpu' && items.some(item => item.job_id === job.id)) ?? false)
+  const confirmLabel = prestart ? (grabbing ? copy.prestart : copy.prestartGrab) : copy.confirm
   const needsCompute = state === 'awaiting_approval' && (authed === false || operation.needs_compute || (computeBlocked && authed !== true))
   useEffect(() => {
     if (computeBlocked && authed === true && !operation.needs_compute) setComputeBlocked(false)
@@ -49,12 +53,19 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
 
   async function act(action: 'approve' | 'cancel' | 'retry', item?: string) {
     if (locked) return
-    setBusy(item ?? action)
     const store = useStore.getState()
+    const wait_for_gpu = action !== 'cancel' && needsGpuGrab(store) || undefined
+    const grab = wait_for_gpu && !isGrabbing(store.status) ? grabOptions(store) : undefined
+    if (grab && !grab.gpu_pool.length) {
+      store.toast('请先选择要抢的 GPU', 'err')
+      store.openSheet('settings', { focus: 'compute' })
+      return
+    }
+    setBusy(item ?? action)
     try {
-      const next = action === 'approve' ? await api.wf.approveOperation(id)
+      const next = action === 'approve' ? await api.wf.approveOperation(id, { grab, wait_for_gpu })
         : action === 'cancel' ? await api.wf.cancelOperation(id)
-          : await api.wf.retryOperation(id, item ? [item] : undefined)
+          : await api.wf.retryOperation(id, item ? [item] : undefined, { grab, wait_for_gpu })
       update(next)
       if (action === 'approve' && operationActive(next.state)) store.toast(C.toast.queued, 'ok')
       if (action === 'approve') setComputeBlocked(false)
@@ -62,7 +73,7 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
     } catch (error) {
       const code = error instanceof ApiError ? error.code : undefined
       if (action === 'approve' && code === 'colab_unauthed') { setComputeBlocked(true); void store.refresh() }
-      else store.toast(errorCopy(code).text, 'err')
+      else store.toast((code === 'busy' && error instanceof ApiError ? error.message : errorCopy(code).text), 'err')
     } finally { setBusy(undefined) }
   }
   async function view() {
@@ -81,7 +92,7 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
       <AnimatePresence mode="popLayout" initial={false}>
         <motion.span className={`tag ${tones[state]}`} key={state} initial={reduce ? false : { opacity: 0, y: 3 }}
           animate={{ opacity: 1, y: 0 }} exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }} transition={reduce ? instant : quick}>
-          {state === 'unknown' && reconciling && <span className="spinner" />}{copy.state[state]}
+          {state === 'unknown' && reconciling && <span className="spinner" />}{state === 'queued' && waitingForGpu ? copy.waitingForGpu : copy.state[state]}
         </motion.span>
       </AnimatePresence>
       {hasUnknown && !reconciling && onRefresh && <button className="iconbtn sm" aria-label={copy.refresh}
@@ -100,7 +111,7 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
         aria-valuemin={state === 'queued' ? undefined : 0}
         aria-valuemax={state === 'queued' ? undefined : total}
         aria-valuenow={state === 'queued' ? undefined : done}
-        aria-valuetext={state === 'queued' ? copy.state.queued : copy.progress(done, total)}>
+        aria-valuetext={state === 'queued' ? (waitingForGpu ? copy.waitingForGpu : copy.state.queued) : copy.progress(done, total)}>
         <i style={state === 'queued' ? undefined : { width: `${done / total * 100}%` }} />
       </div>
       <span className="tabular">{copy.progress(done, total)}</span>
@@ -139,7 +150,7 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
         {canConfirm && <button className="btn sm primary" disabled={locked || needsCompute}
           style={busy === 'approve' ? { minWidth: width } : undefined}
           onClick={event => { setWidth(event.currentTarget.offsetWidth); void act('approve') }}>
-          <span className="proposal-spinner">{busy === 'approve' && <span className="spinner" />}</span>{copy.confirm}
+          <span className="proposal-spinner">{busy === 'approve' && <span className="spinner" />}</span>{confirmLabel}
         </button>}
         {canRetry && <button className="btn sm primary"
           disabled={locked} onClick={() => void act('retry')}>{busy === 'retry' && <span className="spinner" />}{copy.retryFailed(failures.length)}</button>}

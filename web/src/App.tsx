@@ -10,7 +10,6 @@ import { Library } from './features/library/Library'
 import { MediaEditor } from './features/library/MediaEditor'
 import { CleanupSheet, CompareSheet, LibrarySheet, Lightbox, PickerSheet, TrashSheet } from './features/library/Sheets'
 import { SettingsSheet } from './features/settings/Settings'
-import { CardMonitor } from './features/settings/CardMonitor'
 import { LogsSheet } from './features/console/Logs'
 import { WorkflowWorkspace } from './features/workflow/Workflow'
 import { Login } from './features/login/Login'
@@ -21,12 +20,10 @@ export function App() {
   const [hash, setHash] = useState(location.hash)
   useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f) }, [])
   if (hash === '#login' || hash.startsWith('#login?')) return <Login />
-  const view = new URLSearchParams(hash.slice(1))
-  if (view.has('monitor')) return <CardMonitor key={hash} endpoint={view.get('monitor') || null} />
-  return <Studio />
+  return <Studio monitorEndpoint={new URLSearchParams(hash.slice(1)).get('monitor')} />
 }
 
-function Studio() {
+function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   const booted = useStore(s => s.booted)
   const bootError = useStore(s => s.bootError)
   const boot = useStore(s => s.boot)
@@ -37,6 +34,9 @@ function Studio() {
   const roundsReady = useStore(s => s.roundsRev >= 0)
 
   useEffect(() => { boot() }, [boot])
+  useEffect(() => {
+    if (monitorEndpoint) useStore.getState().setMonitorEndpoint(monitorEndpoint)
+  }, [monitorEndpoint])
   useEffect(() => {
     if (!booted) return
     let last = 0

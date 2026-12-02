@@ -10,6 +10,7 @@ import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
@@ -1350,32 +1351,71 @@ class BrowserTest(unittest.TestCase):
                     {"role": "assistant", "text": "回复：第一句"},
                 ])
 
-    def test_composer_assistant_copy_and_colab_unauthed_unlock(self):
+    def test_composer_and_assistant_prestart_while_one_card_is_being_acquired(self):
         with signed_in_browser() as (rt, driver, url):
             authed_state = {"ok": False}
+            held = {}
+            started, finish_grab = threading.Event(), threading.Event()
+            card = SimpleNamespace(endpoint="test-g4", accelerator="G4", machine_shape="HIGH_RAM",
+                                   token_expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
             status_base = rt.colab.status_report()
+
             def status_report(force=False, blocking=True):
-                return {**status_base, "authed": authed_state["ok"], "ok": authed_state["ok"], "sessions": []}
+                sessions = [{"name": "browser fixture", "endpoint": s.endpoint, "gpu": s.accelerator, "shape": s.machine_shape}
+                            for s in held.values()]
+                return {**status_base, "authed": authed_state["ok"], "ok": authed_state["ok"], "sessions": sessions}
+
+            def allocate(**kwargs):
+                started.set()
+                assert finish_grab.wait(15)
+                held[card.endpoint] = card
+                return card
+
             scope = "cr_" + "b" * 32
             op = rt.operations.create(scope, "unauthed-unlock", normalize_job({"mode": "image", "prompt": "Sunset", "count": 1, "seed": 5}))
             with connected_fake_dsh(rt), \
                  patch.object(rt.colab, "status_report", side_effect=status_report), \
                  patch.object(rt.colab, "has_credentials", side_effect=lambda: authed_state["ok"]), \
-                 patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
+                 patch.object(rt.colab, "held_gpu_sessions", side_effect=lambda: dict(held)), \
+                 patch.object(rt.colab, "ensure_session", side_effect=allocate) as provision, \
+                 patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code"), \
+                 patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
                 driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
+                driver.execute_script("localStorage.setItem('colabreel.grab', JSON.stringify(['G4', 'H100']))")
                 driver.get(url)
                 wait = WebDriverWait(driver, 10)
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
-                # Context label in image composer says 生图 (not 关键帧).
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-context"), "生图"))
-                card = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".op-card")))
-                confirm = card.find_element(By.XPATH, ".//button[normalize-space(.)='开始生成']")
+                operation_card = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".op-card")))
+                confirm = operation_card.find_element(By.CSS_SELECTOR, "footer button.primary")
                 self.assertFalse(confirm.is_enabled())
-                # Now simulate Colab OAuth completion without grabbing a card (sessions still empty).
                 authed_state["ok"] = True
-                wait.until(lambda _: card.find_element(By.XPATH, ".//button[normalize-space(.)='开始生成']").is_enabled())
-                card.find_element(By.XPATH, ".//button[normalize-space(.)='开始生成']").click()
-                wait.until(lambda _: rt.operations.get(op["operation_id"])["state"] == "queued")
+                assistant = (By.XPATH, "//article[contains(@class,'op-card')]//button[normalize-space(.)='预提交并抢卡']")
+                try:
+                    wait.until(EC.element_to_be_clickable(assistant)).click()
+                    self.assertTrue(started.wait(3))
+                    wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".op-card .tag"), "等待算力"))
+                    self.assertEqual(rt.operations.get(op["operation_id"])["state"], "queued")
+
+                    driver.find_element(By.CSS_SELECTOR, '.agent-head button[aria-label="收起"]').click()
+                    wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, '.agent-head')))
+                    prompt = driver.find_element(By.CSS_SELECTOR, 'textarea[placeholder^="写中文"]')
+                    prompt.click()
+                    prompt.send_keys("A quiet harbour")
+                    self.assertEqual(prompt.get_property("value"), "A quiet harbour")
+                    direct = (By.XPATH, "//button[contains(@class,'go') and normalize-space(.)='预提交']")
+                    wait.until(EC.element_to_be_clickable(direct)).click()
+                    wait.until(lambda _: len(rt.studio.snapshot()["queue"]) == 2)
+                    self.assertEqual(provision.call_count, 1)
+                    self.assertEqual(provision.call_args.kwargs["gpu"], "G4")
+                    ids = [job["id"] for job in rt.studio.snapshot()["queue"]]
+                    driver.refresh()
+                    wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".queue .qrow")) == 2)
+                finally:
+                    finish_grab.set()
+                for jid in ids:
+                    result = rt.studio.wait_for_job(jid, timeout=8)
+                    self.assertEqual((result["status"], result["runtime_endpoint"]), ("done", card.endpoint), result)
 
     def test_workflow_save_template_preserves_variables_and_positions(self):
         with signed_in_browser() as (rt, driver, url):

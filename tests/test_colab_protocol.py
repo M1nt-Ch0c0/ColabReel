@@ -1,6 +1,7 @@
 """Replay the Colab control plane and Jupyter events through the actual app and ContentsClient."""
 import base64
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,7 +13,9 @@ from PIL import Image
 
 from draw_studio.application import create_app
 from draw_studio.colab import client
+from draw_studio.generation.parameters import normalize_job
 from draw_studio.generation.studio import SESSION_NAME
+from draw_studio.runtime import Runtime
 from tests.http_fixture import mp4, png, serving
 
 
@@ -266,6 +269,155 @@ def _live_assignment(ep, url, gpu="A100", variant="GPU"):
                            variant=SimpleNamespace(name=variant), machine_shape=client.Shape.HIGH_RAM,
                            runtime_proxy_info=SimpleNamespace(url=url + "/" + ep, token="token-" + ep,
                                expires_at=lambda: datetime.now(timezone.utc) + timedelta(hours=1)))
+
+
+def test_prestart_joins_one_grab_through_503_and_runs_the_frozen_jobs(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=test\ntoken=fixture\n")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("COLAB_CLI_RETRY_BACKOFF", "10")
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+    rt = Runtime.open(tmp_path)
+    app = create_app(root=tmp_path, services=rt)
+    cloud = Mock(spec=client.Client)
+    live = []
+    cloud.list_assignments.side_effect = lambda: list(live)
+    cloud._get_assignment.return_value = SimpleNamespace(token="grant")
+    busy = requests.Response()
+    busy.status_code = 503
+    busy._content = b"Fixture capacity unavailable"
+    acquired = _live_assignment("allocated", "http://127.0.0.1", "G4")
+    waiting, proceed = threading.Event(), threading.Event()
+    observed = []
+
+    def assign(*_args):
+        if not waiting.is_set():
+            raise client.ColabRequestError("Service unavailable", request=None, response=busy)
+        live.append(acquired)
+        return acquired
+
+    def backoff(delay, cancel_check):
+        assert delay == 10 and not cancel_check()
+        waiting.set()
+        assert proceed.wait(8)
+
+    def upload(session, local, remote):
+        if remote.endswith("reference.bin"):
+            observed.append((session.endpoint, local.read_bytes()))
+
+    cloud._post_assignment.side_effect = assign
+    old_ref = png((32, 32), "red")
+    with serving(app) as origin, requests.Session() as http, \
+         patch.object(rt.colab, "has_credentials", return_value=True), patch.object(rt.colab, "_client", return_value=cloud), \
+         patch.object(rt.colab, "_sleep_with_cancel", side_effect=backoff), patch.object(rt.colab, "upload_file", side_effect=upload), \
+         patch.object(rt.colab, "execute_code"), patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+        http.trust_env = False
+        http.headers["Authorization"] = "Bearer fixture"
+        rt.studio.set_ref("first", old_ref, "fixture")
+        operation = rt.operations.create("cr_" + "a" * 32, "prestart-test", normalize_job({"prompt": "Evening light"}))
+        path = f"{origin}/api/workflows/agent/operations/{operation['operation_id']}/approve"
+        response = http.post(origin + "/api/generate", json={"prompt": "A quiet harbour", "has_image": True,
+                             "grab": {"gpu_pool": ["G4"], "poll_rounds": 2}}, timeout=5)
+        assert response.status_code == 202, response.text
+        direct, = response.json()["jobs"]
+        try:
+            assert waiting.wait(5)
+            assert direct["stage"] == "waiting_for_gpu"
+            rt.studio.set_ref("first", png((32, 32), "green"), "replacement")
+            # An older confirmation client can still join the in-flight grab.
+            response = http.post(path, timeout=5)
+            assert response.status_code == 200, response.text
+            approved = response.json()
+            assert approved["state"] == "queued"
+            assistant, = approved["items"]
+            assert http.post(path, timeout=5).json()["items"] == approved["items"]
+            snapshot = rt.studio.snapshot()
+            assert snapshot["current"] is None and snapshot["grab"]["round"] == 1
+            assert [j["id"] for j in snapshot["queue"]] == [direct["id"], assistant["job_id"]]
+        finally:
+            proceed.set()
+        for jid in (direct["id"], assistant["job_id"]):
+            job = rt.studio.wait_for_job(jid, timeout=8)
+            assert (job["status"], job["runtime_endpoint"]) == ("done", acquired.endpoint), job
+        assert rt.operations.get(operation["operation_id"])["state"] == "done"
+        assert observed == [(acquired.endpoint, old_ref)]
+        assert cloud._post_assignment.call_count == 2
+        cloud.unassign.assert_not_called()
+
+
+def test_exhausted_grab_preserves_the_queue_and_manual_retry_uses_it(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=test\ntoken=fixture\n")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+    rt = Runtime.open(tmp_path)
+    options = {"gpu_pool": ["G4"], "poll_rounds": 2, "poll_all_proxies": False}
+    with patch.object(rt.colab, "has_credentials", return_value=True), patch.object(rt.colab, "held_gpu_sessions", return_value={}), \
+         patch.object(rt.colab, "ensure_session", side_effect=RuntimeError("HTTP 503")) as allocate:
+        job, = rt.studio.enqueue(normalize_job({"prompt": "A lake at sunrise"}), grab=options)
+        with rt.studio._work:
+            assert rt.studio._work.wait_for(lambda: rt.studio.phase == "error" and not rt.studio._grabbing, timeout=5)
+        assert rt.studio.find_job(job["id"])["stage"] == "waiting_for_gpu"
+        assert json.loads(rt.studio.queue_state_path.read_text())["grab_plan"] is None
+        allocate.assert_called_once()
+    rt.shutdown()
+
+    restarted = Runtime.open(tmp_path)
+    card = _make_session()
+    try:
+        with patch.object(restarted.colab, "has_credentials", return_value=True), \
+             patch.object(restarted.colab, "held_gpu_sessions", return_value={}), \
+             patch.object(restarted.colab, "ensure_session", return_value=card) as manual, \
+             patch.object(restarted.colab, "upload_file"), patch.object(restarted.colab, "execute_code"), \
+             patch.object(restarted.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+            assert restarted.studio.recover()["queued"] == 1
+            assert restarted.studio.find_job(job["id"])["stage"] == "waiting_for_gpu"
+            manual.assert_not_called()
+            restarted.studio.grab_card(**options)
+            finished = restarted.studio.wait_for_job(job["id"], timeout=8)
+            assert (finished["status"], finished["runtime_endpoint"]) == ("done", card.endpoint), finished
+            manual.assert_called_once()
+    finally:
+        restarted.shutdown()
+
+
+@pytest.mark.parametrize("stop_only", [False, True], ids=["remove-last-task", "stop-grab"])
+def test_cancel_prestart_discards_a_late_allocation(tmp_path, monkeypatch, stop_only):
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=test\ntoken=fixture\n")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    rt = Runtime.open(tmp_path)
+    card = _live_assignment("late-card", "http://127.0.0.1", "G4")
+    cloud = Mock(spec=client.Client)
+    cloud.list_assignments.return_value = []
+    cloud._get_assignment.return_value = SimpleNamespace(token="grant")
+    pending, respond = threading.Event(), threading.Event()
+
+    def assign(*_args):
+        pending.set()
+        assert respond.wait(5)
+        return card
+
+    cloud._post_assignment.side_effect = assign
+    try:
+        with patch.object(rt.colab, "has_credentials", return_value=True), patch.object(rt.colab, "_client", return_value=cloud):
+            job, = rt.studio.enqueue(normalize_job({"prompt": "A red lighthouse"}),
+                                     grab={"gpu_pool": ["G4"], "poll_rounds": 1, "poll_all_proxies": False})
+            try:
+                assert pending.wait(4)
+                if stop_only:
+                    rt.studio.cancel_grab()
+                else:
+                    assert rt.studio.remove_queued(job["id"])
+            finally:
+                respond.set()
+            with rt.studio._work:
+                assert rt.studio._work.wait_for(lambda: not rt.studio._grabbing, timeout=5)
+            cloud.unassign.assert_called_once_with(card.endpoint)
+            assert rt.studio.phase == "idle"
+            assert rt.studio.find_job(job["id"])["status"] == ("queued" if stop_only else "canceled")
+    finally:
+        rt.shutdown()
 
 
 @pytest.mark.parametrize("action", ["finish-both", "cancel-image", "release-all"])

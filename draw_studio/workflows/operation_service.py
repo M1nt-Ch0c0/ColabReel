@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..errors import StateConflict
 from ..generation.lora_compat import LoraMismatch
 from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS
+from ..generation.parameters import normalize_grab
 from ..generation.video_reference import probe_reference_video
 from ..media import image_thumbnail
 from .agent_plugins import private_dir
@@ -67,7 +68,12 @@ class OperationList(BaseModel):
     operations: list[Operation]
 
 
-class RetryItems(BaseModel):
+class OperationApproval(BaseModel):
+    grab: dict | None = None
+    wait_for_gpu: bool = False
+
+
+class RetryItems(OperationApproval):
     model_config = ConfigDict(extra="forbid")
     item_keys: list[str] | None = Field(default=None, min_length=1, max_length=4)
 
@@ -444,14 +450,19 @@ class Operations:
             row = db.execute("SELECT operation_id FROM operation_items WHERE job_id=?", (job_id,)).fetchone()
         return self.get(row["operation_id"], scope=scope) if row else None
 
-    def approve(self, operation_id):
-        return self._submit(operation_id)
+    def approve(self, operation_id, *, grab=None, wait_for_gpu=False):
+        return self._submit(operation_id, grab=grab, wait_for_gpu=wait_for_gpu)
 
-    def retry(self, operation_id, item_keys=None):
-        return self._submit(operation_id, retry=True, item_keys=item_keys)
+    def retry(self, operation_id, item_keys=None, *, grab=None, wait_for_gpu=False):
+        return self._submit(operation_id, retry=True, item_keys=item_keys, grab=grab, wait_for_gpu=wait_for_gpu)
 
-    def _submit(self, operation_id, *, retry=False, item_keys=None):
+    def _submit(self, operation_id, *, retry=False, item_keys=None, grab=None, wait_for_gpu=False):
         studio = self.studio
+        if grab is not None:
+            try:
+                grab = normalize_grab(grab)
+            except ValueError as exc:
+                raise HarnessError("invalid_argument", message=str(exc)) from exc
         # An approval can race a cancel, retry or another approval. Only the
         # frozen inputs are read optimistically; reconcile the states again below.
         with self.store.transaction() as db:
@@ -472,8 +483,6 @@ class Operations:
                 raise HarnessError("colab_unauthed")
             if len(studio._queue) + len(targets) > LIMITS["queue_max"]:
                 raise HarnessError("queue_full")
-            if studio._grabbing:
-                raise HarnessError("busy")
             frozen = json.loads(op["frozen_refs_json"])
             folder = self.inputs / operation_id
             try:
@@ -484,7 +493,7 @@ class Operations:
                     raise FileNotFoundError
             except OSError as exc:
                 raise HarnessError("media_invalid") from exc
-            held = self._held_gpus()
+            held = [] if grab is not None or wait_for_gpu or studio._grabbing else self._held_gpus()
             jobs = []
             for item in targets:
                 payload = dict(json.loads(item["frozen_input_json"]), operation_id=operation_id)
@@ -501,7 +510,7 @@ class Operations:
                                   WHERE operation_id=? AND item_key=?""", (job_id, _now(), operation_id, item["item_key"]))
                 self._aggregate(db, *self._rows(db, operation_id))
             try:
-                studio.enqueue_frozen(jobs, refs, last, video, lora_checks=checks)
+                studio.enqueue_frozen(jobs, refs, last, video, lora_checks=checks, grab=grab, wait_for_gpu=wait_for_gpu)
             except (StateConflict, ValueError, OSError) as exc:
                 # The batch writer rolls back on an unsuccessful durable enqueue.
                 with self.store.transaction() as db:
@@ -513,7 +522,9 @@ class Operations:
                     self._aggregate(db, *self._rows(db, operation_id))
                 if isinstance(exc, LoraMismatch):
                     raise HarnessError("invalid_argument", message=str(exc), details={"fields": ["loras"]}) from exc
-                code = "busy" if isinstance(exc, StateConflict) else "media_invalid" if isinstance(exc, ValueError) else "internal_error"
+                if isinstance(exc, StateConflict):
+                    raise HarnessError("busy", message=str(exc)) from exc
+                code = "media_invalid" if isinstance(exc, ValueError) else "internal_error"
                 raise HarnessError(code) from exc
             return self.get(operation_id)
 

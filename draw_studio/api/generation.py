@@ -104,7 +104,12 @@ def settings(body: dict, s: State) -> responses.StudioSettings:
 def generate(body: dict, s: State) -> responses.GenerationResult:
     if not s.colab.has_credentials():
         raise ValueError("请先在「设置」里完成 Google Colab 授权")
-    return {"ok": True, "jobs": s.studio.enqueue(normalize_job(body))}
+    grab = body.get("grab")
+    if grab is not None and not isinstance(grab, dict):
+        raise ValueError("抢卡参数必须是对象")
+    jobs = s.studio.enqueue(normalize_job(body), grab=normalize_grab(grab) if grab is not None else None,
+                            wait_for_gpu=flag(body.get("wait_for_gpu")))
+    return {"ok": True, "jobs": jobs}
 
 
 @readable(router, "/queue")
@@ -266,6 +271,12 @@ def grab(body: dict, s: State) -> responses.GrabResult:
     spec = normalize_grab(body)
     s.studio.grab_card(**spec)
     return {"ok": True, **spec}
+
+
+@router.post("/colab/grab/cancel")
+def cancel_grab(s: State) -> responses.Ok:
+    s.studio.cancel_grab()
+    return {"ok": True}
 
 
 @router.post("/colab/hf-token")

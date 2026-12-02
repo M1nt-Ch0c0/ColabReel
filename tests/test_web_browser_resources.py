@@ -13,6 +13,11 @@ from tests.http_fixture import png
 from tests.resource_fixture import resource_cloud
 from tests.test_web_browser import chrome, signed_in_browser
 
+MONITOR = (By.CSS_SELECTOR, ".topbar-resources")
+GPU = (By.CSS_SELECTOR, ".resource-gpu dd")
+ACTIVITY = (By.CSS_SELECTOR, ".resource-activity")
+SELECT = (By.CSS_SELECTOR, 'select[aria-label="监控实例"]')
+
 
 def capture(driver, name):
     directory = os.environ.get("CI_ARTIFACTS")
@@ -22,76 +27,53 @@ def capture(driver, name):
         assert driver.save_screenshot(str(path))
 
 
-def open_monitor_tab(driver, selector):
-    workbench = driver.current_window_handle
-    handles = driver.window_handles
-    wait = WebDriverWait(driver, 10)
-    link = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, selector)))
-    assert "新标签页" in link.text and "新标签页" in link.accessible_name
-    link.click()
-    wait.until(EC.new_window_is_opened(handles))
-    monitor, = set(driver.window_handles) - set(handles)
-    driver.switch_to.window(monitor)
-    assert driver.execute_script("return window.opener === null")
-    return workbench
-
-
-def test_monitor_from_settings_selects_exact_card_and_observes_release():
+def test_topbar_monitor_updates_live_and_switches_cards_without_a_new_tab():
     with signed_in_browser() as (rt, driver, url), resource_cloud(rt.colab) as cloud:
         cloud.kernels["east"] = [{"id": "generating-kernel", "execution_state": "busy"}]
         cloud.kernels["west"] = []
         rt.colab.status_report(force=True)
+        driver.set_window_size(1560, 950)
         driver.get(url)
-        wait = WebDriverWait(driver, 10)
-        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
+        wait = WebDriverWait(driver, 15)
         with patch.object(rt.studio, "job_stage_on", side_effect=lambda ep: "generating" if ep == "east" else None):
-            workbench = open_monitor_tab(driver, '.drawer a[href="#monitor=east"]')
-            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-activity"), "正在生成"))
-            panel = driver.find_element(By.CSS_SELECTOR, ".monitor-panel")
-            assert "100%" in panel.text and "57.01 GiB / 95.59 GiB" in panel.text
-            assert panel.find_element(By.TAG_NAME, "time").get_attribute("datetime")
+            wait.until(EC.text_to_be_present_in_element(ACTIVITY, "正在生成"))
+            panel = driver.find_element(*MONITOR)
+            assert "100%" in panel.text and "57 / 95.6 GiB" in panel.text
+            cloud.resources["east"]["gpus"][0]["gpuUtilization"] = .42
+            wait.until(EC.text_to_be_present_in_element(GPU, "42%"))
+            assert driver.find_element(By.CSS_SELECTOR, ".resource-gpu path").get_attribute("d").count("L") >= 1
             capture(driver, "card-monitor-desktop.png")
             driver.set_window_size(390, 844)
-            assert driver.execute_script("return document.querySelector('.card-monitor').scrollWidth <= innerWidth")
+            assert driver.execute_script("""const bar = document.querySelector('.topbar');
+                return bar.scrollWidth <= bar.clientWidth + 1;""")
             capture(driver, "card-monitor-mobile.png")
-            Select(driver.find_element(By.CSS_SELECTOR, ".monitor-select select")).select_by_value("west")
-            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-activity"), "尚未启动内核"))
-            text = driver.find_element(By.CSS_SELECTOR, ".monitor-panel").text
-            assert "0%" in text and "0 GiB / 暂无数据" in text and "1 GiB / 16 GiB" in text
-        cloud.kernels["west"] = [{"id": "k", "execution_state": "idle"}]
-        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-activity"), "内核空闲"))
-        cloud.held.remove("west")
-        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-notice"), "已释放"))
-        assert driver.current_url.endswith("#monitor=west")
-        assert not driver.find_elements(By.CSS_SELECTOR, ".resource-metric")
-        assert "east" in driver.find_element(By.CSS_SELECTOR, ".monitor-select").text
-        assert all(method == "GET" for method, _ in cloud.calls)
-        driver.close()
-        driver.switch_to.window(workbench)
-        assert driver.find_element(By.CSS_SELECTOR, ".drawer").is_displayed()
 
-
-def test_composer_opens_selected_card_monitor_in_another_tab():
-    with signed_in_browser() as (rt, driver, url), resource_cloud(rt.colab):
-        rt.colab.status_report(force=True)
-        driver.get(url)
-        workbench = open_monitor_tab(driver, '.gpu-list a[href="#monitor=west"]')
-        wait = WebDriverWait(driver, 10)
-        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-activity"), "内核运行中"))
-        assert driver.current_url.endswith("#monitor=west")
-        driver.close()
-        driver.switch_to.window(workbench)
-        assert driver.find_element(By.CSS_SELECTOR, ".composer").is_displayed()
+            handles = driver.window_handles
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.drawer button[aria-label="在顶栏监控 west"]'))).click()
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".drawer")))
+            wait.until(EC.text_to_be_present_in_element(ACTIVITY, "尚未启动内核"))
+            assert driver.window_handles == handles and driver.current_url == url + "/"
+            assert Select(driver.find_element(*SELECT)).first_selected_option.get_attribute("value") == "west"
+            text = driver.find_element(*MONITOR).text
+            assert "0%" in text and "0 GiB" in text and "1 / 16 GiB" in text
+            west_path = driver.find_element(By.CSS_SELECTOR, ".resource-gpu path").get_attribute("d")
+            assert west_path.startswith("M") and "L" not in west_path
+            cloud.held.remove("west")
+            rt.colab.status_report(force=True)
+            wait.until(EC.text_to_be_present_in_element(ACTIVITY, "正在生成"))
+            assert not driver.find_elements(*SELECT)
+            assert all(method == "GET" for method, _ in cloud.calls)
 
 
 @pytest.mark.parametrize("has_card", [True, False], ids=["held-card", "empty-list"])
-def test_workflow_draft_and_local_file_survive_monitor_visit(tmp_path, has_card):
+def test_workflow_draft_and_local_file_survive_monitor_selection(tmp_path, has_card):
     with signed_in_browser() as (rt, driver, url), resource_cloud(rt.colab) as cloud:
         if not has_card:
             cloud.held.clear()
         rt.colab.status_report(force=True)
         driver.get(url)
-        wait = WebDriverWait(driver, 10)
+        wait = WebDriverWait(driver, 12)
         wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='工作流']"))).click()
         wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='空白工作流']"))).click()
         topic = "雨后港湾的灯光"
@@ -106,27 +88,17 @@ def test_workflow_draft_and_local_file_survive_monitor_visit(tmp_path, has_card)
         preview = (By.CSS_SELECTOR, asset_node + ' img[alt="harbour.png"]')
         wait.until(lambda d: d.find_element(*preview).get_property("naturalWidth") == 144)
         assert rt.workflows.list_runs() == []
-        original_url = driver.current_url
+        handles, original_url = driver.window_handles, driver.current_url
 
-        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
-        href = "#monitor=east" if has_card else "#monitor"
-        workbench = open_monitor_tab(driver, f'.drawer a[href="{href}"]')
         if has_card:
-            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".monitor-panel")))
+            Select(wait.until(EC.element_to_be_clickable(SELECT))).select_by_value("west")
+            wait.until(EC.text_to_be_present_in_element(ACTIVITY, "内核运行中"))
         else:
-            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-notice"), "当前没有持有的实例"))
-        assert driver.current_url.endswith(href)
-        driver.close()
-        driver.switch_to.window(workbench)
-        assert driver.current_url == original_url
-        driver.find_element(By.CSS_SELECTOR, '.drawer button[aria-label="关闭"]').click()
-        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".drawer")))
+            assert not driver.find_elements(*MONITOR)
+        assert driver.current_url == original_url and driver.window_handles == handles
         assert driver.find_element(*topic_box).get_property("value") == topic
         assert [n.get_attribute("data-step-id") for n in driver.find_elements(By.CSS_SELECTOR, ".graph-node")] == ["asset", "image"]
         assert driver.find_element(*preview).get_property("naturalWidth") == 144
-        assert rt.workflows.list_runs() == []
-        if has_card:
-            capture(driver, "monitor-returned-draft.png")
 
         wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='保存草稿']"))).click()
         wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title .tag"), "草稿"))
@@ -140,17 +112,16 @@ def test_workflow_draft_and_local_file_survive_monitor_visit(tmp_path, has_card)
         assert saved_image is not None and saved_image.read_bytes() == image.read_bytes()
 
 
-def test_monitor_deep_link_requires_login_and_stops_polling_when_closed():
+def test_monitor_deep_link_opens_workbench_and_pauses_polling_when_hidden():
     with signed_in_browser() as (rt, driver, url), resource_cloud(rt.colab):
-        previous = driver.current_window_handle
         driver.delete_all_cookies()
-        driver.switch_to.new_window("tab")
         driver.get(url + "/#monitor=west")
-        wait = WebDriverWait(driver, 10)
+        wait = WebDriverWait(driver, 12)
         login = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.login input[type="password"]')))
         login.send_keys("fixture", Keys.ENTER)
-        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".monitor-activity"), "内核运行中"))
-        assert driver.current_url.endswith("#monitor=west")
+        wait.until(EC.text_to_be_present_in_element(ACTIVITY, "内核运行中"))
+        assert Select(driver.find_element(*SELECT)).first_selected_option.get_attribute("value") == "west"
+        assert driver.find_element(By.CSS_SELECTOR, ".composer").is_displayed()
         called = Event()
         original = rt.colab.resource_report
 
@@ -165,16 +136,12 @@ def test_monitor_deep_link_requires_login_and_stops_polling_when_closed():
             assert not called.wait(5.5)
             driver.execute_script("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));")
             assert called.wait(3)
-            driver.close()
-            driver.switch_to.window(previous)
-            called.clear()
-            assert not called.wait(5.5)
 
 
 def test_single_file_monitor_identifies_its_simulated_readings():
     demo = Path(__file__).resolve().parents[1] / "web/dist-mock/index.html"
     with chrome() as driver:
         driver.get(demo.as_uri() + "#monitor")
-        WebDriverWait(driver, 10).until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".monitor-panel")))
-        assert "模拟数据" in driver.find_element(By.CSS_SELECTOR, ".monitor-header").text
-        assert "0%" in driver.find_element(By.CSS_SELECTOR, ".resource-metric").text
+        wait = WebDriverWait(driver, 10)
+        wait.until(EC.text_to_be_present_in_element(ACTIVITY, "模拟数据"))
+        wait.until(EC.text_to_be_present_in_element(GPU, "0%"))

@@ -150,13 +150,15 @@ H="Authorization: Bearer $QP_TOKEN"
 
 ### `POST /api/colab/grab`
 
-在设置里抢一张卡并持有，不提交生图/生视频任务。需要已经完成 Colab 授权。
+在设置里抢一张卡并持有。队列中等待算力的任务会在抢卡成功后自动执行。需要已经完成 Colab 授权。
 
 ```json
 {"gpu_pool": ["A100", "H100"], "poll_rounds": 2, "poll_all_proxies": false}
 ```
 
-异步执行，看 `phase` 从 `starting` 变成 `ready`。已有任务或正在抢卡时返回 `409`。
+异步执行，抢卡进度可从 `/api/status` 的 `grab` 查询。正在执行任务或抢卡时返回 `409`。
+
+`POST /api/colab/grab/cancel` 停止当前抢卡，保留等待算力的队列任务。
 
 ---
 
@@ -188,6 +190,8 @@ H="Authorization: Bearer $QP_TOKEN"
 | `negative` | string | `""` | 负面提示词，≤ 1200 字 |
 | `gpu` | string | `A100` | `A100` / `H100` / `G4` / `L4` / `T4` |
 | `gpu_pool` | array | `[gpu]` | 指定轮询的 GPU 列表（按顺序优先，如 `["G4","H100"]`） |
+| `wait_for_gpu` | bool | false | 预提交任务，等待可用的已持有 GPU。可加入正在进行的抢卡 |
+| `grab` | object | 可选 | 预提交并按 `/api/colab/grab` 的参数抢卡，已有可用算力时会复用 |
 | `held_only` | bool | false | 为 true 或带有 `workflow_run_id` 时，只使用已持有 GPU。所有卡忙时排队，未持有 GPU 时任务报错 |
 | `runtime_endpoint` | string | 空 | 可指定 `colab.sessions[].endpoint` 精确绑定一张卡。在已持有模式中留空会自动选择空闲 GPU |
 | `poll_rounds` | int | 1 | 轮询轮数（1–10） |
@@ -244,7 +248,7 @@ H="Authorization: Bearer $QP_TOKEN"
   "mode": "image", "model": "qwen-2.1-bf16", "workflow": null, "gpu": "A100",
   "width": 1024, "height": 1024, "steps": 30, "seed": 1234567,
   "prompt": "前 160 字…", "created_at": 0, "started_at": 0, "finished_at": 0,
-  "stage": "queued|provisioning|uploading|generating|downloading|done",
+  "stage": "queued|waiting_for_gpu|provisioning|uploading|generating|downloading|done",
   "progress": {"label": "", "pct": 45, "detail": "16/35", "rate": "00:10<00:12, 1.52it/s"},
   "round_id": "007", "error": ""
 }
@@ -460,8 +464,8 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 | GET | `/agent/telemetry` | 返回 30 天内最近 20,000 条的脱敏聚合。 |
 | GET | `/agent/operations` | 通过 `scope_key` 筛选账本，`limit` 可选。回读每项的队列、进度与作品。 |
 | GET | `/agent/operations/{operation_id}` | 回读单个操作及其 `items`。 |
-| POST | `/agent/operations/{operation_id}/approve` | 确认后按冻结素材入队。重复确认返回当前操作。算力未连接为 400 `colab_unauthed`，队列满为 409 `queue_full`。 |
-| POST | `/agent/operations/{operation_id}/retry-failed` | 仅重试失败项，可用 `item_keys` 指定子集。沿用冻结素材及种子，保留成功作品。 |
+| POST | `/agent/operations/{operation_id}/approve` | 确认后按冻结素材入队。可传与生成接口相同的 `wait_for_gpu` 和 `grab`。重复确认返回当前操作。算力未连接为 400 `colab_unauthed`，队列满为 409 `queue_full`。 |
+| POST | `/agent/operations/{operation_id}/retry-failed` | 仅重试失败项，可用 `item_keys` 指定子集，并传预提交参数。沿用冻结素材及种子，保留成功作品。 |
 | POST | `/agent/operations/{operation_id}/cancel` | 取消候选或关联排队与运行中任务。完成项保留。 |
 | GET | `/agent/operations/{operation_id}/refs/{slot}` | 读取操作冻结的参考图缩略图。 |
 | POST | `/agent/masks` | 传入图片 `source_id` 和 `strokes`。返回 201 与七天有效的 `mask_id`。笔刷大小与坐标归一化。 |

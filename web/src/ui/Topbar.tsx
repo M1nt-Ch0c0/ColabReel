@@ -3,7 +3,8 @@ import { AnimatePresence, motion } from 'motion/react'
 import { Clapperboard, Film, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
 import { useSyncExternalStore } from 'react'
 import { api } from '../api/client'
-import { useStore } from '../store/store'
+import { isGrabbing, useStore } from '../store/store'
+import { CardMonitor } from '../features/settings/CardMonitor'
 import { BrandMark, PRODUCT_NAME } from './Brand'
 import { Seg, useTick } from './Overlay'
 import { cx, dur, now } from '../lib/util'
@@ -27,24 +28,29 @@ export function Topbar() {
   const wfStatus = useStore(s => s.status?.workflow_active?.status)
   const wfDone = useStore(s => s.status?.workflow_active?.done_steps)
   const wfTotal = useStore(s => s.status?.workflow_active?.total_steps)
+  const monitorEndpoint = useStore(s => s.monitorEndpoint)
+  const selectMonitor = useStore(s => s.setMonitorEndpoint)
   useTick(1000)
 
   const statusError = useStore(s => s.statusError)
   const colab = st?.colab
-  const held = colab?.ok ? colab.sessions : []
-  const grabbing = st?.phase === 'starting' && !st.current
+  const held = colab?.ok ? colab.sessions.filter(s => s.endpoint) : []
+  const session = held.find(s => s.endpoint === monitorEndpoint) || held.find(s => s.endpoint === st?.current?.runtime_endpoint) || held[0]
+  const grabbing = isGrabbing(st)
   const grabFailed = st?.phase === 'error' && !!st.grab
+  const waiting = !held.length && st?.queue.some(j => j.stage === 'waiting_for_gpu')
   const phase = st?.phase === 'ready' && !held.length ? 'idle' : st?.phase || 'idle'
   const uncertain = colab?.authed && (!colab.ok || colab.checked_at === 0)
-  const label = grabbing ? '正在抢卡' : grabFailed ? '抢卡失败' : phase === 'idle' && uncertain ? '算力待确认' : PHASE_TEXT[phase]
-  const card = grabbing || grabFailed ? st.grab?.gpu : held.map(session => session.gpu).join('、')
+  const label = grabbing ? '正在抢卡' : grabFailed ? '抢卡失败' : waiting ? '等待算力' : phase === 'idle' && uncertain ? '算力待确认' : PHASE_TEXT[phase]
+  const card = grabbing || grabFailed ? st?.grab?.gpu : null
   const showIdle = !!held.length && !st?.current && !grabbing && phase !== 'stopping' && !statusError
   const holding = showIdle && st?.idle_minutes === 0
   const countdown = showIdle && st?.idle_deadline ? st.idle_deadline - now() : null
   const bal = colab?.balance == null ? null : Number(colab.balance).toFixed(1)
 
   return (
-    <header className="topbar glass">
+    <header className={cx('topbar glass', session && 'with-resources')}>
+      <div className="topbar-main">
       <div className="brand"><BrandMark />{PRODUCT_NAME}<small title={cfg?.version}>{cfg?.version}</small></div>
       <Seg ariaLabel="工作台" value={ws} onChange={v => setWs(v as Workspace)} options={[
         { id: 'image', label: <span className="hide-sm">生图</span>, icon: <ImageIcon size={15} /> },
@@ -63,7 +69,9 @@ export function Topbar() {
           </motion.span>
         )}
       </AnimatePresence>
-      <span className="grow" />
+      </div>
+      {session ? <CardMonitor key={session.endpoint} session={session} sessions={held} select={selectMonitor} /> : <span className="grow" />}
+      <div className="topbar-actions">
       {dsh && (
         <button className="status-pill btn-pill" onClick={() => open('settings', { focus: 'host' })}
           title={dsh.connected ? '查看助手端连接与默认模型' : '在设置中连接本机助手端'}>
@@ -87,6 +95,7 @@ export function Topbar() {
         try { await api.logout(); location.hash = 'login' }
         catch (e) { useStore.getState().toast(e instanceof Error ? e.message : '退出失败', 'err') }
       }}><LogOut size={16} /></button>
+      </div>
     </header>
   )
 }
