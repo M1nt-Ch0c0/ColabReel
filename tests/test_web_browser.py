@@ -1439,7 +1439,9 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(saved["default_topic"], "fixture")
             self.assertEqual(saved["variables"], variables)
             self.assertEqual(saved["steps"][0]["position"], {"x": 120, "y": 240})
-            driver.find_element(By.XPATH, "//div[@role='button'][.//b[.='已保存的变量模板']]").click()
+            wait.until(EC.invisibility_of_element_located((By.ID, "name-prompt")))
+            template = (By.XPATH, "//div[@role='button'][.//b[.='已保存的变量模板']]")
+            wait.until(EC.element_to_be_clickable(template)).click()
             wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".run-head textarea").get_property("value") == "fixture")
 
             driver.get(url + "/legacy")
