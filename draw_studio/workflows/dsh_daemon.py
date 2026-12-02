@@ -691,6 +691,7 @@ class DshBridge:
             "history": history,
             **({"local_history": local_history} if local_history else {}),
             "timeout_seconds": deadline_seconds,
+            "interactive_questions": interactive_questions,
             **({"context_note": context_note} if context_note else {}),
             **({"command": command} if command else {}),
             **({"provider": provider} if provider else {}),
