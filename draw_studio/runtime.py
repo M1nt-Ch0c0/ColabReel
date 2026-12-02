@@ -64,15 +64,6 @@ class Runtime:
         return cls(root, secret, log, colab, store, studio, WorkflowEngine(root, studio, store, log))
 
     def recover(self) -> None:
-        rep = self.colab.status_report(force=True)
-        if rep.get("authed") and rep.get("ok"):
-            self.log(f"Colab 已授权（{rep.get('email') or 'ok'}），余额 {rep.get('balance')} CU，当前运行实例 {len(rep.get('sessions') or [])} 台")
-            if rep.get("any_running"):
-                self.studio.active_gpu = ", ".join(s["gpu"] for s in rep.get("sessions") or [])
-                self.studio.set_phase("ready")
-                self.studio.arm_idle()
-        else:
-            self.log("尚未授权 Google Colab，打开网页右上角「设置」完成授权")
         self.studio.recover()
         self.dsh.start_async()
 
