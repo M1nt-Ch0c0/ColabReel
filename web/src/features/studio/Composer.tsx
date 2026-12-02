@@ -4,7 +4,7 @@ import { Dices, Film, ImagePlus, Lock, Minus, Plus, RefreshCw, Save, Sparkles, T
 import { api, media } from '../../api/client'
 import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
-import { assistantComposerScope, comfyDraftFields, comfyPayload, useStore } from '../../store/store'
+import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { HeldSession } from '../../ui/HeldSession'
 import { ComfyFields } from '../../ui/ComfyFields'
@@ -61,7 +61,9 @@ export function Composer() {
   const hist = useStore(s => s.promptHist)
 
   const busy = !!status?.current
-  const grabbing = status?.phase === 'starting' && !status.current
+  const grabbing = isGrabbing(status)
+  const prestart = needsGpuGrab({ status, cfg })
+  const submitLabel = prestart ? (grabbing ? '预提交' : '预提交并抢卡') : busy ? '加入队列' : '开始生成'
 
   const rewrite = async () => {
     if (!draft.idea.trim()) { toast('先写一句想法', 'err'); return }
@@ -206,7 +208,7 @@ export function Composer() {
           <span>{draft.count}</span>
           <button onClick={() => patch({ count: Math.min(lim?.count_max ?? 4, draft.count + 1) })} disabled={draft.count >= (lim?.count_max ?? 4)}><Plus size={14} /></button>
         </div>
-        <button className="btn primary go" onClick={gen} disabled={grabbing || loraBlocked}><Sparkles size={16} />{busy ? '加入队列' : '开始生成'}</button>
+        <button className="btn primary go" onClick={gen} disabled={loraBlocked || status?.phase === 'stopping'}><Sparkles size={16} />{submitLabel}</button>
       </div>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
       <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
@@ -593,7 +595,7 @@ function GpuPicker() {
   const held = status.colab.sessions.filter(s => cfg?.gpus.some(g => g.id === s.gpu))
   if (status.phase === 'starting' && !status.current) return <p className="help" role="status">正在申请{status.grab?.gpu ? ' ' + status.grab.gpu : '算力'}…</p>
   if (!status.colab.ok || status.colab.checked_at === 0) return <p className="help">持有的实例待确认。<button className="mini-link" onClick={() => open('settings', { focus: 'compute' })}>查看算力</button></p>
-  if (!held.length) return <p className="help">还没有持有的算力。<button className="mini-link" onClick={() => open('settings', { focus: 'compute' })}>去设置抢卡</button></p>
+  if (!held.length) return <p className="help">预提交会按设置里的顺序抢卡，抢到后自动生成。</p>
   const current = draft.runtimeEndpoint || (held.find(s => s.gpu === draft.gpu) || held[0]).endpoint
   return (
     <div className="gpu-list">

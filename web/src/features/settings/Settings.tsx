@@ -4,10 +4,9 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import type { DshStatus } from '../../api/types'
 import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
-import { useStore } from '../../store/store'
+import { grabOptions, isGrabbing, useStore } from '../../store/store'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
 import { HeldSession } from '../../ui/HeldSession'
-import { CardMonitorLink } from './CardMonitor'
 
 import { ProxyBox } from './ProxyBox'
 
@@ -96,6 +95,7 @@ function GrabBox() {
   const rounds = useStore(s => s.pollRounds)
   const allPx = useStore(s => s.pollAllProxies)
   const [submitting, setSubmitting] = useState(false)
+  const [canceling, setCanceling] = useState(false)
   const section = useRef<HTMLElement>(null)
   const focus = useStore(s => s.sheetArgs.focus)
   const open = useStore(s => s.openSheet)
@@ -108,9 +108,10 @@ function GrabBox() {
   if (!st || !cfg) return null
   const c = st.colab
   const lim = cfg.limits
-  const grabbing = submitting || (st.phase === 'starting' && !st.current)
+  const grabbing = submitting || isGrabbing(st)
   const progress = st.phase === 'starting' ? st.grab : null
   const failed = !submitting && st.phase === 'error' && st.grab
+  const waiting = st.queue.filter(job => job.stage === 'waiting_for_gpu').length
   const selectedGpus = cfg.gpus.filter(g => savedPool.includes(g.id))
     .sort((a, b) => savedPool.indexOf(a.id) - savedPool.indexOf(b.id))
   const pool = selectedGpus.map(g => g.id)
@@ -125,11 +126,17 @@ function GrabBox() {
   const grab = async () => {
     setSubmitting(true)
     try {
-      await api.colab.grab({ gpu_pool: pool, poll_rounds: rounds, poll_all_proxies: allPx })
+      await api.colab.grab(grabOptions(useStore.getState()))
       await refresh()
     }
     catch (e) { toast(e instanceof Error ? e.message : '抢卡失败', 'err') }
     finally { setSubmitting(false) }
+  }
+  const stopGrab = async () => {
+    setCanceling(true)
+    try { await api.colab.cancelGrab(); await refresh() }
+    catch (e) { toast(e instanceof Error ? e.message : '停止抢卡失败', 'err') }
+    finally { setCanceling(false) }
   }
   const release = async () => {
     if (!(await ask({ title: '释放全部算力？', body: '会停止所有运行中的任务、清空队列并关闭所有 Colab 实例。', ok: '释放', danger: true }))) return
@@ -143,7 +150,8 @@ function GrabBox() {
         <div className="sess-list">{c.sessions.map(s => (
           <HeldSession key={s.endpoint} session={s} />
         ))}</div>
-      ) : !grabbing && <p className="help">{!c.ok ? '暂时无法确认持有的实例。' : c.refreshing || (c.checked_at === 0 && c.authed) ? '正在查询持有的实例…' : '当前没有持有任何实例。'} <CardMonitorLink /></p>}
+      ) : !grabbing && <p className="help">{!c.ok ? '暂时无法确认持有的实例。' : c.refreshing || (c.checked_at === 0 && c.authed) ? '正在查询持有的实例…' : '当前没有持有任何实例。'}</p>}
+      {waiting > 0 && <p className="help">{waiting} 个任务等待算力，抢到后自动执行。</p>}
       {grabbing && <div className="grab-feedback" role="status">
         <div><b>{progress?.gpu ? `正在申请 ${progress.gpu}` : '正在申请算力'}</b>
           <span>{progress?.round ? `第 ${progress.round}/${progress.rounds} 轮${progress.route ? ' · ' + progress.route : ''}` : '正在查询可复用的实例…'}</span></div>
@@ -184,8 +192,9 @@ function GrabBox() {
         <span className="dim">轮</span>
         <Toggle on={allPx} disabled={grabbing} onChange={v => { lsSet(LS_KEYS.pollpx, v); useStore.setState({ pollAllProxies: v }) }}>每轮换遍所有出口</Toggle>
       </div>
-      <div className="row">
-        <button className="btn primary grow-btn" disabled={!c.authed || !pool.length || grabbing || !!st.current} onClick={grab}>{grabbing ? <><span className="spinner" />正在抢卡</> : '开始抢卡'}</button>
+      <div className="row wrap">
+        <button className="btn primary grow-btn" disabled={!c.authed || !pool.length || grabbing || !!st.current} onClick={grab}>{grabbing ? <><span className="spinner" />正在抢卡</> : waiting ? '继续抢卡' : '开始抢卡'}</button>
+        {progress && <button className="btn" disabled={canceling} onClick={stopGrab}>停止抢卡</button>}
         <button className="btn danger" disabled={!c.any_running && st.phase !== 'starting'} onClick={release}><Power size={14} />释放全部</button>
       </div>
     </section>

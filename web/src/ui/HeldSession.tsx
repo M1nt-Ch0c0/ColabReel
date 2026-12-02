@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { CardMonitorLink } from '../features/settings/CardMonitor'
+import { Activity } from 'lucide-react'
 import { api } from '../api/client'
 import type { ColabSession } from '../api/types'
 import { cx } from '../lib/util'
@@ -13,6 +13,8 @@ export function HeldSession({ session, selected, onSelect }: {
   const refresh = useStore(s => s.refresh)
   const toast = useStore(s => s.toast)
   const ask = useConfirm(s => s.ask)
+  const selectMonitor = useStore(s => s.setMonitorEndpoint)
+  const closeSheet = useStore(s => s.closeSheet)
   const [pending, setPending] = useState(false)
   const { endpoint, gpu, shape, name } = session
   const job = st?.running.find(j => j.runtime_endpoint === endpoint)
@@ -41,7 +43,9 @@ export function HeldSession({ session, selected, onSelect }: {
     {onSelect ? <button className={cx('gpu-item', selected && 'on')} aria-pressed={selected} onClick={onSelect}>
       <span className={cx('radio', selected && 'on')} />{details}
     </button> : details}
-    <CardMonitorLink session={session} />
+    <button className="iconbtn sm" title="在顶栏监控" aria-label={`在顶栏监控 ${endpoint}`} onClick={() => {
+      selectMonitor(endpoint); closeSheet()
+    }}><Activity size={15} /></button>
     <button className="btn sm danger" aria-label={`释放 ${endpoint}`} disabled={!endpoint || releasing || !!job || !!queued || connecting}
       onClick={release}>释放</button>
   </div>

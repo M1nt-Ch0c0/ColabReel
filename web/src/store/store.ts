@@ -5,7 +5,7 @@ import { checkLoras, loraCheckKey } from '../lib/loraCheck'
 import { videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
-  H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
+  GrabOptions, H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
 } from '../api/types'
 import { LS_KEYS, lsGet, lsSet, migrateLocalStorage, now, parseHfLink, requestId, setClockSkew } from '../lib/util'
 
@@ -90,6 +90,8 @@ interface Store {
   setLibraryOpen: (v: boolean) => void
   grabPool: string[]; pollRounds: number; pollAllProxies: boolean
   setGrabPool: (pool: string[]) => void
+  monitorEndpoint: string
+  setMonitorEndpoint: (endpoint: string) => void
 
   boot: () => Promise<void>
   refresh: () => Promise<void>
@@ -113,7 +115,7 @@ interface Store {
 
 let toastSeq = 1
 let saveTimer = 0
-const pendingLoraSubmissions = new Set<string>()
+const pendingSubmissions = new Set<string>()
 let booting: Promise<void> | null = null
 let statusRequest = 0
 let dshRequest = 0
@@ -187,6 +189,8 @@ export const useStore = create<Store>((set, get) => ({
   setGrabPool: pool => { lsSet(LS_KEYS.grab, pool); set({ grabPool: pool }) },
   pollRounds: lsGet<number>(LS_KEYS.rounds, 2),
   pollAllProxies: lsGet<boolean>(LS_KEYS.pollpx, false),
+  monitorEndpoint: '',
+  setMonitorEndpoint: endpoint => set({ monitorEndpoint: endpoint }),
 
   boot: () => {
     if (booting) return booting
@@ -280,14 +284,10 @@ export const useStore = create<Store>((set, get) => ({
     finally { set({ videoRefBusy: false }) }
   },
   generate: async () => {
-    const { draft, draftRevision, workspace, status, cfg, toast, promptHist } = get()
-    const v = get().workspace === 'video'
+    const store = get()
+    const { draft, draftRevision, workspace, status, cfg, toast, promptHist } = store
+    const v = workspace === 'video'
     const refs = status?.references
-    if (status?.phase === 'starting' && !status.current) { toast('正在抢卡，等算力就绪后再生成', 'err'); return }
-    if (status?.colab.authed && !status.colab.sessions.length) {
-      toast(status.colab.ok && status.colab.checked_at !== 0 ? '还没有持有的算力，先去设置里抢卡' : '暂时无法确认持有的算力，请查看连接状态', 'err')
-      get().openSheet('settings', { focus: 'compute' }); return
-    }
     if (!draft.prompt.trim()) { toast('先写提示词', 'err'); return }
     if (!v && draft.engine === 'comfyui' && (!draft.comfyDiff || !draft.comfyTe || !draft.comfyVae)) { toast('ComfyUI 需要填齐扩散模型、文本编码器和 VAE 三个链接', 'err'); return }
     const videoTask = v && draft.workflow === 'ref2va' && draft.videoTask !== 'images' ? draft.videoTask : null
@@ -299,15 +299,20 @@ export const useStore = create<Store>((set, get) => ({
     if (needsImage && !refs?.first.set) { toast(videoTask === 'motion' ? '请添加一张人设图' : '请上传参考图，或从作品库选一张', 'err'); return }
     const held = (status?.colab.sessions || []).filter(s => cfg?.gpus.some(g => g.id === s.gpu))
     const selected = held.find(s => s.endpoint === draft.runtimeEndpoint)
-    if (draft.runtimeEndpoint && !selected) { toast('所选算力已释放，请重新选择', 'err'); return }
-    if (status?.colab.authed && !held.length) { toast('请先持有一张 GPU', 'err'); get().openSheet('settings'); return }
-    const gpu = (selected || held.find(s => s.gpu === draft.gpu) || held[0])?.gpu || draft.gpu
-    const sameModel = held.filter(s => s.gpu === gpu)
-    const endpoint = selected?.endpoint || (sameModel.length > 1 ? sameModel[0].endpoint : '')
+    const prestart = needsGpuGrab(store)
+    const grabbing = isGrabbing(status)
+    const grab = prestart && !grabbing ? grabOptions(store) : undefined
+    if (prestart && !grabbing && !grab?.gpu_pool.length) {
+      toast('请先选择要抢的 GPU', 'err'); store.openSheet('settings', { focus: 'compute' }); return
+    }
+    if (!prestart && draft.runtimeEndpoint && !selected) { toast('所选算力已释放，请重新选择', 'err'); return }
+    const card = selected || held.find(s => s.gpu === draft.gpu) || held[0]
+    const gpu = card?.gpu || draft.gpu
+    const endpoint = prestart ? undefined : card?.endpoint
 
     const p: GeneratePayload = {
       mode: v ? 'video' : 'image', prompt: draft.prompt.trim(), negative: draft.negative, idea: draft.idea.trim(),
-      ...(endpoint ? { runtime_endpoint: endpoint, held_only: true } : {}),
+      runtime_endpoint: endpoint, held_only: true, grab, wait_for_gpu: prestart || undefined,
       gpu, gpu_pool: [gpu], poll_rounds: 1, poll_all_proxies: false,
       width: draft.width, height: draft.height, steps: draft.steps, cfg: draft.cfg,
       seed: draft.seed === '' ? -1 : +draft.seed, count: draft.count,
@@ -325,11 +330,11 @@ export const useStore = create<Store>((set, get) => ({
       if (draft.engine === 'comfyui') p.comfy = comfyPayload(draft)
       else { p.model = draft.model.trim(); p.custom_transformer_repo = draft.ggufRepo.trim(); p.custom_transformer_file = draft.ggufFile.trim() }
     }
-    const submission = p.loras.length ? `${workspace}/${draftRevision}` : ''
-    if (submission && pendingLoraSubmissions.has(submission)) return
-    if (submission) pendingLoraSubmissions.add(submission)
+    const submission = `${workspace}/${draftRevision}`
+    if (pendingSubmissions.has(submission)) return
+    pendingSubmissions.add(submission)
     try {
-      if (submission) {
+      if (p.loras.length) {
         const checks = await checkLoras(loraCheckKey(p, p.loras))
         if (get().draftRevision !== draftRevision || get().workspace !== workspace) {
           toast('生成参数已更改，请重新提交')
@@ -341,11 +346,10 @@ export const useStore = create<Store>((set, get) => ({
       const r = await api.generate(p)
       const hist = [p.prompt, ...promptHist.filter(h => h !== p.prompt)].slice(0, 15)
       lsSet(LS_KEYS.phist, hist); set({ promptHist: hist, viewing: null })
-      toast(r.jobs.length > 1 ? `已加入队列，${r.jobs.length} 个任务` : '已提交', 'ok')
-      if (cfg) { /* 触达 */ }
-      get().refresh()
+      toast(r.jobs.some(j => j.stage === 'waiting_for_gpu') ? '已预提交，等待算力' : r.jobs.length > 1 ? `已加入队列，${r.jobs.length} 个任务` : '已提交', 'ok')
+      await get().refresh()
     } catch (e) { toast(e instanceof Error ? e.message : '提交失败', 'err') }
-    finally { pendingLoraSubmissions.delete(submission) }
+    finally { pendingSubmissions.delete(submission) }
   },
   applyPreset: p => {
     const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu, runtimeEndpoint: undefined }
@@ -369,9 +373,26 @@ export const useStore = create<Store>((set, get) => ({
 }))
 
 export function selectPollInterval({ status }: Store) {
-  if (status?.phase === 'starting' && !status.current) return 750
-  if (status && (status.current || status.queue.length || status.phase === 'stopping' || status.workflow_active?.status === 'running')) return 1300
+  if (isGrabbing(status)) return 750
+  if (status && (status.current || status.queue.some(j => j.stage !== 'waiting_for_gpu') || status.phase === 'stopping' || status.workflow_active?.status === 'running')) return 1300
   return 5000
+}
+
+export function isGrabbing(status: Status | null) {
+  return status?.phase === 'starting' && !status.current
+}
+
+export function needsGpuGrab({ status, cfg }: Pick<Store, 'status' | 'cfg'>) {
+  return !!status?.colab.authed && (isGrabbing(status) || !status.colab.ok
+    || !status.colab.sessions.some(s => cfg?.gpus.some(g => g.id === s.gpu)))
+}
+
+export function grabOptions({ cfg, grabPool, pollRounds, pollAllProxies }: Store): GrabOptions {
+  return {
+    gpu_pool: grabPool.filter(id => cfg?.gpus.some(gpu => gpu.id === id)),
+    poll_rounds: pollRounds,
+    poll_all_proxies: pollAllProxies,
+  }
 }
 
 export const selectRefs = (s: Store): References | null => s.status?.references || null
