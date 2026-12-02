@@ -284,7 +284,10 @@ export const useStore = create<Store>((set, get) => ({
     const v = get().workspace === 'video'
     const refs = status?.references
     if (status?.phase === 'starting' && !status.current) { toast('正在抢卡，等算力就绪后再生成', 'err'); return }
-    if (status?.colab.authed && !status.colab.sessions.length) { toast('还没有持有的算力，先去设置里抢卡', 'err'); get().openSheet('settings'); return }
+    if (status?.colab.authed && !status.colab.sessions.length) {
+      toast(status.colab.ok && status.colab.checked_at !== 0 ? '还没有持有的算力，先去设置里抢卡' : '暂时无法确认持有的算力，请查看连接状态', 'err')
+      get().openSheet('settings', { focus: 'compute' }); return
+    }
     if (!draft.prompt.trim()) { toast('先写提示词', 'err'); return }
     if (!v && draft.engine === 'comfyui' && (!draft.comfyDiff || !draft.comfyTe || !draft.comfyVae)) { toast('ComfyUI 需要填齐扩散模型、文本编码器和 VAE 三个链接', 'err'); return }
     const videoTask = v && draft.workflow === 'ref2va' && draft.videoTask !== 'images' ? draft.videoTask : null

@@ -1,5 +1,5 @@
 import { Eye, EyeOff, Globe, Pencil, Plus, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import type { ProxyProfile, ProxyState } from '../../api/types'
 import { cx } from '../../lib/util'
@@ -11,12 +11,16 @@ function applyState(proxy: ProxyState) {
 }
 
 function RouteForm({ initial, done }: { initial: ProxyProfile | null; done: () => void }) {
+  const form = useRef<HTMLFormElement>(null)
   const [label, setLabel] = useState(initial?.label || '')
   const [url, setUrl] = useState('')
   const [masked, setMasked] = useState(false)
   const [saving, setSaving] = useState(false)
   const toast = useStore(s => s.toast)
-  return <form className="llm-form" onSubmit={async e => {
+  useLayoutEffect(() => {
+    form.current?.scrollIntoView({ block: 'nearest' })
+  }, [])
+  return <form ref={form} className="llm-form" onSubmit={async e => {
     e.preventDefault()
     setSaving(true)
     try {

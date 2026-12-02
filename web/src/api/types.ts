@@ -108,6 +108,7 @@ export type ResourceReport = Wire['ResourceReport']
 export interface GpuHealth { status: 'ok' | 'unavailable' | 'error'; at: number; code?: number }
 export interface ColabStatus {
   authed: boolean; ok: boolean; email: string; balance: number | null; rate_per_hour: number | null
+  checked_at?: number
   sessions: ColabSession[]; any_running: boolean; eligible_gpus: string[]; eligible_tpus: string[]
   gpu_health: Record<string, GpuHealth>; hf_token_set: boolean; refreshing: boolean; error: string
 }
@@ -128,6 +129,7 @@ export interface WorkflowActive {
 }
 
 export interface Status {
+  grab?: Wire['GrabProgress'] | null
   phase: Phase; error: string; error_id?: string | null; active_gpu: string; idle_minutes: number; idle_deadline: number | null
   current: Job | null; running: Job[]; queue: Job[]; history: Job[]; releasing_endpoints: string[]
   logs: string[]; log_seq: number; gallery_rev: number; latest: Round | null

@@ -383,9 +383,12 @@ def test_gpu_shape_and_retry_cancel() -> None:
                 return FakePostResp()
 
         backend._client = lambda: FallbackClient()  # type: ignore[method-assign]
+        attempts = []
         sess_fb = backend.ensure_session(
-            gpu="A100", high_mem=True, session_name="s-fb", fallback_gpus=["A100", "L4"]
+            gpu="A100", high_mem=True, session_name="s-fb", fallback_gpus=["A100", "L4"],
+            proxy_hooks=[("本地", None)], on_attempt=lambda gpu, n, route: attempts.append((gpu, n, route)),
         )
+        assert attempts == [("A100", 1, "本地"), ("L4", 1, "本地")]
         assert sess_fb.accelerator == "L4"
         gh = backend.gpu_health_snapshot()
         assert gh["A100"]["status"] == "unavailable" and gh["L4"]["status"] == "ok", gh

@@ -79,7 +79,8 @@ H="Authorization: Bearer $QP_TOKEN"
 | `phase` | `idle` / `starting` / `ready` / `generating` / `stopping` / `error` |
 | `error` | `phase=error` 时的错误信息 |
 | `error_id` | 本次失败的唯一标识，同一次失败在轮询中保持一致。其他状态为 null。 |
-| `active_gpu` | 当前占用的 Colab GPU，比如 `"A100 (HIGH_RAM)"` |
+| `active_gpu` | 本地上次使用的卡型。账号当前持有的实例见 `colab.sessions`。 |
+| `grab` | 手动抢卡的进度，含当前卡型 `gpu`、当前轮次 `round`、总轮次 `rounds` 和线路名 `route`。轮次 0 表示正在查找可复用实例。失败时保留最后一次尝试，其他阶段为 `null`。 |
 | `idle_minutes`, `idle_deadline` | 空闲自动释放的分钟数（`0` 为永不超期），以及预计释放的时间点（没在倒计时或永不超期就是 `null`） |
 | `current` | 最早开始且仍在运行的任务，空闲时为 `null` |
 | `running` | 所有运行任务，分别报告 `runtime_endpoint`、阶段和进度 |

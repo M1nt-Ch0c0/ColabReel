@@ -127,6 +127,7 @@ const SEED_ROUNDS: { id: string; kind: 'image' | 'video'; prompt: string; model:
 interface RefRec { id: string; bytes: number; source: string; updated_at: number; url: string }
 interface State {
   phase: Status['phase']; error: string; activeGpu: string; idleMinutes: number; idleDeadline: number | null
+  grab: Status['grab']
   running: Job[]; queue: Job[]; history: Job[]
   rounds: Round[]; trash: Round[]; rev: number; nextId: number
   refs: RefRec[]; last: RefRec | null; video: References['video']
@@ -138,7 +139,7 @@ interface State {
   urls: Record<string, string>
 }
 const S: State = {
-  phase: 'ready', error: '', activeGpu: 'A100 (HIGH_RAM)', idleMinutes: 10, idleDeadline: null,
+  phase: 'ready', error: '', activeGpu: 'A100 (HIGH_RAM)', idleMinutes: 10, idleDeadline: null, grab: null,
   running: [], queue: [], history: [],
   rounds: [], trash: [], rev: 1, nextId: 19,
   refs: [], last: null, video: null,
@@ -221,7 +222,7 @@ function publicJob(j: Job): Job { return { ...j, prompt: j.prompt.slice(0, 160) 
 function status(since: number): Status {
   const active = S.runs.find(r => r.status === 'running') || S.runs.filter(r => r.status === 'paused').sort((a, b) => b.updated_at - a.updated_at)[0]
   return {
-    phase: S.phase, error: S.error, active_gpu: S.activeGpu, idle_minutes: S.idleMinutes,
+    phase: S.phase, error: S.error, active_gpu: S.activeGpu, idle_minutes: S.idleMinutes, grab: S.grab,
     idle_deadline: S.idleDeadline,
     current: S.running[0] ? publicJob(S.running[0]) : null, running: S.running.map(publicJob), releasing_endpoints: [],
     queue: S.queue.map(publicJob), history: S.history.slice(0, 10).map(publicJob),
@@ -1264,6 +1265,7 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       return ok({ ok: true, endpoint, released })
     }
     if (S.phase === 'stopping') return ok({ ok: true })
+    S.grab = null
     grabSequence++
     for (const j of [...S.running, ...S.queue]) cancelJob(j)
     S.phase = 'stopping'; S.colab.any_running = false; S.colab.sessions = []; S.colab.rate_per_hour = 0; S.activeGpu = ''
@@ -1594,8 +1596,11 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       log(`开始抢卡：${order} · ${b.poll_rounds || 1} 轮${b.poll_all_proxies ? ' · 全部代理' : ''}`)
       const target = b.gpu_pool[0]
       const attempt = ++grabSequence
+      S.grab = { gpu: target, round: 1, rounds: b.poll_rounds || 1,
+        route: S.proxy.profiles.find(profile => profile.id === S.proxy.active)?.label || '' }
       setTimeout(() => {
         if (attempt !== grabSequence) return
+        S.grab = null
         S.colab.sessions = [{ name: `colab-${target.toLowerCase()}-${uid('')}`, gpu: target, shape: 'HIGH_RAM', endpoint: `https://colab.example/${target.toLowerCase()}` }]
         S.colab.any_running = true; S.colab.rate_per_hour = target === 'H100' ? 6.4 : target === 'T4' ? 1.1 : 3.2
         S.colab.gpu_health[target] = { status: 'ok', at: sec() }

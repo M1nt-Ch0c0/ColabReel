@@ -743,6 +743,7 @@ class ColabBackend:
         fallback_gpus: Optional[list[str]] = None,
         poll_rounds: int = 1,
         proxy_hooks: Optional[list[tuple[str, Optional[Callable[[], None]]]]] = None,
+        on_attempt: Optional[Callable[[str, int, str], None]] = None,
     ) -> SessionState:
         gpu_key = gpu.upper().strip()
         if gpu_key not in GPU_MAP:
@@ -825,6 +826,8 @@ class ColabBackend:
                     for g_idx, cand_key in enumerate(candidates):
                         if cancel_check and cancel_check():
                             raise RuntimeError("任务已取消")
+                        if on_attempt:
+                            on_attempt(cand_key, r_idx, p_label)
                         slot_idx += 1
                         has_more = slot_idx < total_slots
                         cand_acc = GPU_MAP[cand_key]
@@ -924,9 +927,8 @@ class ColabBackend:
                                 raise RuntimeError(
                                     f"向 Google Colab 申请 {cand_key} 多次超时，请稍后重试或切换其他 GPU。"
                                 ) from exc
-                            raise RuntimeError(
-                                f"向 Google Colab 申请 {cand_key} 失败（{redact_secrets(str(exc))[:220]}），请检查网络或切换出口线路。"
-                            ) from exc
+                            self.log(f"{cand_key} 连接异常：{redact_secrets(str(exc))[:220]}")
+                            raise RuntimeError(f"当前出口未能连接 Google Colab，{cand_key} 申请失败。请检查出口线路后重试。") from exc
 
                         self._record_gpu_health(cand_key, "ok", 200, "已就绪")
                         s = SessionState(

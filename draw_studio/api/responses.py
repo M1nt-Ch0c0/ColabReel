@@ -356,7 +356,15 @@ class RunSummary(OpenRecord):
     error: str
 
 
+class GrabProgress(TypedDict):
+    gpu: str
+    round: int
+    rounds: int
+    route: str
+
+
 class StudioStatus(Queue):
+    grab: NotRequired[GrabProgress | None]
     releasing_endpoints: list[str]
     phase: str
     error: str

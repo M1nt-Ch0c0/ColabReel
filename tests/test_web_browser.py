@@ -509,6 +509,7 @@ class BrowserTest(unittest.TestCase):
         with signed_in_browser() as (rt, driver, url):
             message = "A100 暂无空闲库存（HTTP 503），可换卡、换出口或稍后重试。"
             status = {**rt.colab.status_report(), "authed": True}
+            rt.studio.active_gpu = "T4 (HIGH_RAM)"  # a cached card that no longer appears in assignments
             rt.studio.set_phase("error", message)
             posting, accept = threading.Event(), threading.Event()
             grab_card = rt.studio.grab_card
@@ -529,6 +530,8 @@ class BrowserTest(unittest.TestCase):
                 driver.get(url)
                 first = wait.until(EC.visibility_of_element_located(error))
                 self.assertEqual(first.text, message)
+                self.assertNotIn("T4", driver.find_element(By.CSS_SELECTOR, ".topbar").text)
+                self.assertNotIn("保持持有", driver.find_element(By.CSS_SELECTOR, ".topbar").text)
                 wait.until(EC.staleness_of(first))  # allow the notification to expire naturally
                 wait.until(EC.element_to_be_clickable(settings)).click()
                 idle = (By.XPATH, "//button[normalize-space(.)='20 分钟']")
@@ -554,6 +557,7 @@ class BrowserTest(unittest.TestCase):
                 self.assertEqual(acquire.call_count, 1)
                 second.find_element(By.CSS_SELECTOR, 'button[aria-label="关闭提示"]').click()
                 wait.until(EC.staleness_of(second))
+                self.assertIn(message, driver.find_element(By.CSS_SELECTOR, ".grab-feedback.failed").text)
                 idle = (By.XPATH, "//button[normalize-space(.)='30 分钟']")
                 driver.find_element(*idle).click()
                 wait.until(lambda d: "on" in d.find_element(*idle).get_attribute("class").split())

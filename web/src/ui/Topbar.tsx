@@ -30,10 +30,17 @@ export function Topbar() {
   useTick(1000)
 
   const statusError = useStore(s => s.statusError)
-  const phase = st?.phase || 'idle'
-  const holding = st?.idle_minutes === 0 && (st.active_gpu || st.colab.any_running) && !st.current
-  const countdown = st?.idle_deadline && !st.current ? st.idle_deadline - now() : null
   const colab = st?.colab
+  const held = colab?.ok ? colab.sessions : []
+  const grabbing = st?.phase === 'starting' && !st.current
+  const grabFailed = st?.phase === 'error' && !!st.grab
+  const phase = st?.phase === 'ready' && !held.length ? 'idle' : st?.phase || 'idle'
+  const uncertain = colab?.authed && (!colab.ok || colab.checked_at === 0)
+  const label = grabbing ? '正在抢卡' : grabFailed ? '抢卡失败' : phase === 'idle' && uncertain ? '算力待确认' : PHASE_TEXT[phase]
+  const card = grabbing || grabFailed ? st.grab?.gpu : held.map(session => session.gpu).join('、')
+  const showIdle = !!held.length && !st?.current && !grabbing && phase !== 'stopping' && !statusError
+  const holding = showIdle && st?.idle_minutes === 0
+  const countdown = showIdle && st?.idle_deadline ? st.idle_deadline - now() : null
   const bal = colab?.balance == null ? null : Number(colab.balance).toFixed(1)
 
   return (
@@ -44,10 +51,11 @@ export function Topbar() {
         { id: 'video', label: <span className="hide-sm">视频</span>, icon: <Clapperboard size={15} /> },
         { id: 'workflow', label: <span>工作流{(wfStatus === 'running' || wfStatus === 'paused') && <em className={cx('nav-badge', wfStatus === 'paused' && 'warn')} title={wfStatus === 'paused' ? '待审核' : '运行中'}>{wfStatus === 'paused' && '待审核 '}{wfDone}/{wfTotal}</em>}</span>, icon: <Film size={15} /> },
       ]} />
-      <span className="status-pill" title={statusError || st?.error || ''}>
+      <button className="status-pill btn-pill" onClick={() => open('settings', { focus: 'compute' })}
+        title={statusError || st?.error || '查看算力与抢卡进度'}>
         <i className={cx('dot', statusError ? 'warn' : PHASE_DOT[phase])} />
-        <span>{statusError ? '连接中断' : PHASE_TEXT[phase]}{!statusError && st?.active_gpu ? ` · ${st.active_gpu}` : ''}</span>
-      </span>
+        <span>{statusError ? '连接中断' : label}{!statusError && card ? ` · ${card}` : ''}</span>
+      </button>
       <AnimatePresence>
         {(holding || countdown != null) && (
           <motion.span className="status-pill idle" initial={{ opacity: 0, scale: .9 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }} title={holding ? '不会自动释放，直到手动释放' : '空闲到期自动释放'}>

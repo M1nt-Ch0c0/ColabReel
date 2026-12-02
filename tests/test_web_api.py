@@ -1233,11 +1233,22 @@ class WebTests(unittest.TestCase):
         self.req("POST", create, json={"id": second, "label": "Backup edited"})
         self.assertEqual(self.req("GET", base).json()["active"], "")
         self.req("POST", base, json={"active": second})
-        hooks = self.s.studio._proxy_hooks(["A100"], 1, True)
-        self.assertEqual([label for label, _ in hooks], ["Backup edited", "Renamed"])
-        hooks[1][1]()
+        routes = self.s.studio.proxies.allocation_routes
+        with self.assertRaisesRegex(RuntimeError, "unavailable"), routes(all_routes=True) as hooks:
+            hooks[1][1]()
+            raise RuntimeError("unavailable")
+        self.assertEqual(self.req("GET", base).json()["active"], second)
+        self.assertEqual(os.environ["HTTPS_PROXY"], "http://backup.example:8080")
+        with routes(all_routes=True) as hooks:
+            self.assertEqual([label for label, _ in hooks], ["Backup edited", "Renamed"])
+            hooks[1][1]()
         self.assertEqual(os.environ["HTTP_PROXY"], url)
         self.assertEqual(self.req("GET", base).json()["active"], first)
+        with self.assertRaisesRegex(RuntimeError, "出口配置已更改"), routes(all_routes=True) as hooks:
+            self.req("POST", base, json={"active": second})
+            hooks[0][1]()
+        self.assertEqual(self.req("GET", base).json()["active"], second)
+        self.req("POST", base, json={"active": first})
         self.req("DELETE", create+"/"+first)
         self.assertEqual(os.environ["HTTPS_PROXY"], "http://backup.example:8080")
         self.req("DELETE", create+"/"+second)

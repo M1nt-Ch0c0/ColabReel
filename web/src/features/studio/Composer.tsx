@@ -195,7 +195,7 @@ export function Composer() {
           value={draft.loras} onChange={loras => patch({ loras })} onBlockedChange={setLoraBlocked} />
 
         <section className="block">
-          <div className="block-h"><h2>算力</h2><button className="btn sm ghost" onClick={() => open('settings')}>抢卡</button></div>
+          <div className="block-h"><h2>算力</h2><button className="btn sm ghost" onClick={() => open('settings', { focus: 'compute' })}>{grabbing ? '查看进度' : '抢卡'}</button></div>
           <GpuPicker />
         </section>
       </div>
@@ -591,7 +591,9 @@ function GpuPicker() {
   const open = useStore(s => s.openSheet)
   if (!status?.colab.authed) return <p className="help">还没连接 Google Colab。<button className="mini-link" onClick={() => open('settings')}>去设置连接</button></p>
   const held = status.colab.sessions.filter(s => cfg?.gpus.some(g => g.id === s.gpu))
-  if (!held.length) return <p className="help">还没有持有的算力。<button className="mini-link" onClick={() => open('settings')}>去设置抢卡</button></p>
+  if (status.phase === 'starting' && !status.current) return <p className="help" role="status">正在申请{status.grab?.gpu ? ' ' + status.grab.gpu : '算力'}…</p>
+  if (!status.colab.ok || status.colab.checked_at === 0) return <p className="help">持有的实例待确认。<button className="mini-link" onClick={() => open('settings', { focus: 'compute' })}>查看算力</button></p>
+  if (!held.length) return <p className="help">还没有持有的算力。<button className="mini-link" onClick={() => open('settings', { focus: 'compute' })}>去设置抢卡</button></p>
   const current = draft.runtimeEndpoint || (held.find(s => s.gpu === draft.gpu) || held[0]).endpoint
   return (
     <div className="gpu-list">

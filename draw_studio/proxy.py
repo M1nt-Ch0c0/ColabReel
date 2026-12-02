@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -210,6 +211,7 @@ class ProxyProfiles:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "proxies.json"
         self._lock = threading.RLock()
+        self._selection_revision = 0
         self._on_change = on_change
         self._log = log
         self._environment = {name: os.environ.get(name) for name in (*PROXY_ENV, *BYPASS_ENV)}
@@ -292,6 +294,8 @@ class ProxyProfiles:
         before = self._routes.get(self._active)
         after = routes.get(active)
         if self._active == active and self._routes == routes:
+            if notify:
+                self._selection_revision += 1
             return self.state()
         self._write(routes, active)
         if self._last_test:
@@ -299,6 +303,8 @@ class ProxyProfiles:
             if self._routes.get(pid) != routes.get(pid):
                 self._last_test = None
         self._routes, self._active = routes, active
+        if notify:
+            self._selection_revision += 1
         if (before.url if before else None) != (after.url if after else None):
             self._apply(after.url if after else "")
             if notify:
@@ -350,9 +356,29 @@ class ProxyProfiles:
             rows = sorted(self._routes.values(), key=lambda r: r.id != self._active)
             return [(r.id, r.label) for r in rows]
 
-    def use_for_polling(self, pid: str) -> None:
+    @contextmanager
+    def allocation_routes(self, *, all_routes: bool):
         with self._lock:
-            self._commit(self._routes, pid, notify=False)
+            original = self._active
+            revision = self._selection_revision
+            routes = self.polling_routes(all_routes=all_routes)
+        if not all_routes or not routes:
+            yield [(routes[0][1], None)] if routes else None
+            return
+
+        def switch(pid: str) -> None:
+            with self._lock:
+                if revision != self._selection_revision:
+                    raise RuntimeError("出口配置已更改，请按当前线路重新申请算力。")
+                self._commit(self._routes, pid, notify=False)
+
+        try:
+            yield [(label, lambda pid=pid: switch(pid)) for pid, label in routes]
+        except Exception:
+            with self._lock:
+                if revision == self._selection_revision:
+                    self._commit(self._routes, original, notify=False)
+            raise
 
     def test(self, profile_id: str | None = None) -> dict:
         with self._lock:

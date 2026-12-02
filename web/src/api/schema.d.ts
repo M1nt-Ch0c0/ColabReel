@@ -776,6 +776,17 @@ export interface components {
             /** Jobs */
             jobs: components["schemas"]["QueueJob"][];
         };
+        /** GrabProgress */
+        GrabProgress: {
+            /** Gpu */
+            gpu: string;
+            /** Round */
+            round: number;
+            /** Rounds */
+            rounds: number;
+            /** Route */
+            route: string;
+        };
         /** GrabResult */
         GrabResult: {
             /** Ok */
@@ -2008,6 +2019,7 @@ export interface components {
             queue: components["schemas"]["QueueJob"][];
             /** History */
             history: components["schemas"]["QueueJob"][];
+            grab?: components["schemas"]["GrabProgress"] | null;
             /** Releasing Endpoints */
             releasing_endpoints: string[];
             /** Phase */
