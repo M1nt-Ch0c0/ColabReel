@@ -163,9 +163,11 @@ class HarnessRuntimeTests(unittest.TestCase):
             events = []
             ed = editor()
             answer = daemon.run_turn(ed, KEY, "t1", "hi", [], events.append, threading.Event(), context_note="选中镜头=3")
+            daemon.run_turn(ed, KEY, "t2", "hi again", [], lambda _: None, threading.Event(), interactive_questions=True)
             stop.set()
             t.join(timeout=3)
         self.assertEqual(answer, "Done")
+        self.assertEqual([turn["interactive_questions"] for turn in turns], [False, True])
         self.assertNotIn("preset", turns[0])
         self.assertEqual(turns[0]["context_note"], "选中镜头=3")
         tool_events = [e for e in events if e["type"] == "tool"]
