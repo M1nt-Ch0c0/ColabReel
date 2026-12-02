@@ -19,9 +19,11 @@ class QuestionBrowserTests(unittest.TestCase):
             wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
 
             def send(message):
+                submit = (By.CSS_SELECTOR, '.agent-send[type="submit"]')
+                wait.until(EC.presence_of_element_located(submit))
                 box = driver.find_element(By.CSS_SELECTOR, ".agent-compose textarea")
                 box.send_keys(message)
-                driver.find_element(By.CSS_SELECTOR, ".agent-send").click()
+                wait.until(EC.element_to_be_clickable(submit)).click()
 
             def active_form():
                 return driver.find_elements(By.CSS_SELECTOR, ".agent-question")[-1]
@@ -71,7 +73,7 @@ class QuestionBrowserTests(unittest.TestCase):
 
             send("ASK_QUESTION stop")
             wait.until(lambda _: len(driver.find_elements(By.CSS_SELECTOR, ".agent-question")) == 3)
-            driver.find_element(By.CSS_SELECTOR, ".agent-send").click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="button"]'))).click()
             wait.until(lambda _: "问题已结束" in active_form().text)
             wait.until(lambda _: not driver.find_elements(By.CSS_SELECTOR, ".agent-working"))
 

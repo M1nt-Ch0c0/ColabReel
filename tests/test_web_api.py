@@ -28,6 +28,7 @@ ROOT = Path(sys.argv[1]).resolve() if __name__ == "__main__" and len(sys.argv) >
 sys.path.insert(0, str(ROOT))
 from app import create_app
 from draw_studio.api import workflows as workflow_api
+from draw_studio.colab.client import ColabBackend
 from draw_studio.llm import Providers
 from draw_studio.proxy import ProxyProfiles, install_websocket_socks_support
 from draw_studio.workflows.engine import WorkflowEngine
@@ -35,6 +36,21 @@ from draw_studio.workflows import agent_plugins
 from draw_studio.workflows.agent_tools import TOOLS, editor_revision
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import gateway, mp4, png, serving
+
+
+def test_health_starts_without_contacting_colab():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        secret = root / "secret.env"
+        secret.write_text("password=fixture-password\ntoken=fixture-token\n")
+        with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), \
+             patch.object(ColabBackend, "status_report", side_effect=TimeoutError) as status_report, \
+             serving(create_app(root=root)) as url, requests.Session() as session:
+            session.trust_env = False
+            response = session.get(url + "/healthz", timeout=5)
+            assert response.status_code == 200
+            assert response.json()["ok"] is True
+            status_report.assert_not_called()
 
 
 class WebTests(unittest.TestCase):
