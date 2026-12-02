@@ -296,7 +296,7 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
                     requestAnimationFrame(() => reveal(step.id))
                   }
                 }}>
-                <Icon size={17} /><span className="graph-label"><b>{nodeName(step)}</b><small>{C.board.nodeTypes[step.type]} · {step.id}</small></span>
+                <Icon size={17} /><span className="graph-label"><b>{nodeName(step)}</b><small>{C.board.nodeTypes[step.type]} · {step.id}{(step.type === 'image_gen' || step.type === 'video_gen') && step.config.gpu && ' · ' + step.config.gpu}</small></span>
                 {!step.enabled && <small>{C.board.nodeOff}</small>}
                 {state && <span className={'graph-state s-' + state.status}>{STEP_STATUS[state.status]}</span>}
                 <GripHorizontal size={15} />

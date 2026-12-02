@@ -296,6 +296,9 @@ fieldset.node-fields:empty { display: none; }
   font: 600 12px var(--font); color: var(--fg-soft); display: inline-flex; align-items: center; gap: 4px; min-width: 0;
 }
 .agent-model span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-model:has(small) { height: 30px; }
+.agent-model-label { min-width: 0; display: grid; text-align: left; line-height: 1.1; }
+.agent-model-label small { overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 500; color: var(--fg-soft); }
 .agent-model svg { flex: none; }
 .agent-model:hover { background: var(--shade-2); }
 
