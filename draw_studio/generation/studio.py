@@ -1937,6 +1937,11 @@ class Studio:
                     self._start_job_locked(job, session, "" if session else reason)
                     started = True
                 if not started:
+                    # A paused prestart must not block the next ordinary job from acquiring compute.
+                    next_job = next((j for j in self._queue if not j["payload"].get("wait_for_gpu")), None)
+                    if next_job and not _held_only(next_job["payload"]) and not self._running and not self._releasing:
+                        self._start_job_locked(next_job)
+                        continue
                     # Woken immediately on enqueue/completion. Also notice new external assignments.
                     self._work.wait(timeout=15)
 

@@ -345,7 +345,8 @@ def test_prestart_joins_one_grab_through_503_and_runs_the_frozen_jobs(tmp_path, 
         cloud.unassign.assert_not_called()
 
 
-def test_exhausted_grab_preserves_the_queue_and_manual_retry_uses_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resume", ["manual-grab", "legacy-job"])
+def test_exhausted_grab_restores_queue_and_accepts_new_allocation(tmp_path, monkeypatch, resume):
     secret = tmp_path / "secret.env"
     secret.write_text("password=test\ntoken=fixture\n")
     monkeypatch.setenv("QP_SECRET", str(secret))
@@ -364,19 +365,30 @@ def test_exhausted_grab_preserves_the_queue_and_manual_retry_uses_it(tmp_path, m
 
     restarted = Runtime.open(tmp_path)
     card = _make_session()
+    held = {}
+
+    def acquire(**_kwargs):
+        held[card.endpoint] = card
+        return card
+
     try:
         with patch.object(restarted.colab, "has_credentials", return_value=True), \
-             patch.object(restarted.colab, "held_gpu_sessions", return_value={}), \
-             patch.object(restarted.colab, "ensure_session", return_value=card) as manual, \
+             patch.object(restarted.colab, "held_gpu_sessions", side_effect=lambda: dict(held)), \
+             patch.object(restarted.colab, "ensure_session", side_effect=acquire) as allocate, \
              patch.object(restarted.colab, "upload_file"), patch.object(restarted.colab, "execute_code"), \
              patch.object(restarted.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
             assert restarted.studio.recover()["queued"] == 1
             assert restarted.studio.find_job(job["id"])["stage"] == "waiting_for_gpu"
-            manual.assert_not_called()
-            restarted.studio.grab_card(**options)
+            allocate.assert_not_called()
+            if resume == "manual-grab":
+                restarted.studio.grab_card(**options)
+            else:
+                legacy, = restarted.studio.enqueue(normalize_job({"prompt": "Another lake", "gpu": "G4"}))
+                result = restarted.studio.wait_for_job(legacy["id"], timeout=8)
+                assert (result["status"], result["runtime_endpoint"]) == ("done", card.endpoint), result
             finished = restarted.studio.wait_for_job(job["id"], timeout=8)
             assert (finished["status"], finished["runtime_endpoint"]) == ("done", card.endpoint), finished
-            manual.assert_called_once()
+            allocate.assert_called_once()
     finally:
         restarted.shutdown()
 
