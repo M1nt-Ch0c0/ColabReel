@@ -155,6 +155,7 @@ class DshBridge:
 
         self._pending_rpcs: dict[str, tuple[WebSocket, concurrent.futures.Future]] = {}
         self._stream_queues: dict[str, tuple[WebSocket, queue.Queue]] = {}
+        self._inbound_rpc_cancels: dict[tuple[WebSocket, str], threading.Event] = {}
 
     def _load_or_create_token(self) -> str:
         env_token = (os.environ.get("QP_DSH_BRIDGE_TOKEN") or "").strip()
@@ -226,6 +227,8 @@ class DshBridge:
             q_items = [(rid, q) for rid, (sock, q) in self._stream_queues.items() if sock is target_ws]
             for rid, _ in q_items:
                 self._stream_queues.pop(rid, None)
+            for key in [key for key in self._inbound_rpc_cancels if key[0] is target_ws]:
+                self._inbound_rpc_cancels.pop(key).set()
         for _rid, fut in rpc_items:
             if not fut.done():
                 fut.set_exception(host_disconnected_error())
@@ -237,7 +240,8 @@ class DshBridge:
         async with send_lock:
             await websocket.send_text(text)
 
-    async def _handle_inbound_rpc(self, websocket: WebSocket, send_lock: asyncio.Lock, msg: dict) -> None:
+    async def _handle_inbound_rpc(self, websocket: WebSocket, send_lock: asyncio.Lock, msg: dict,
+                                  rpc_cancel: threading.Event) -> None:
         req_id = msg.get("req_id")
         path = msg.get("path")
         body = msg.get("body")
@@ -249,7 +253,12 @@ class DshBridge:
                     supports_chat = self._host_status.get("prompt_chat")
                 if not supports_chat:
                     raise HarnessError("plugin_unavailable", message="请更新助手端 ColabReel 插件以在当前对话内改写")
-            result = await asyncio.to_thread(self._bridge.handle, path, body if isinstance(body, dict) else {})
+            result = await asyncio.to_thread(
+                self._bridge.handle,
+                path,
+                body if isinstance(body, dict) else {},
+                cancel=rpc_cancel,
+            )
             if path == "/tool" and body.get("name") == "studio_inspect_asset":
                 base = websocket.base_url.replace(scheme="https" if websocket.url.scheme == "wss" else "http")
                 result["media_url"] = urljoin(str(base), result["download_path"])
@@ -263,6 +272,11 @@ class DshBridge:
                 "ok": False,
                 "error": {"code": "internal_error", "error": str(exc)},
             }
+        finally:
+            with self._lock:
+                self._inbound_rpc_cancels.pop((websocket, req_id), None)
+        if rpc_cancel.is_set():
+            return
         try:
             await self._send_json(websocket, send_lock, reply)
         except Exception:
@@ -384,7 +398,22 @@ class DshBridge:
                         if entry is not None and entry[0] is websocket and not entry[1].done():
                             entry[1].set_result(msg)
                 elif mtype == "rpc_to_studio":
-                    asyncio.create_task(self._handle_inbound_rpc(websocket, send_lock, msg))
+                    req_id = msg.get("req_id")
+                    if not isinstance(req_id, str) or not req_id:
+                        continue
+                    rpc_cancel = threading.Event()
+                    with self._lock:
+                        if self._ws is not websocket or (websocket, req_id) in self._inbound_rpc_cancels:
+                            continue
+                        self._inbound_rpc_cancels[(websocket, req_id)] = rpc_cancel
+                    asyncio.create_task(self._handle_inbound_rpc(websocket, send_lock, msg, rpc_cancel))
+                elif mtype == "rpc_cancel":
+                    req_id = msg.get("req_id")
+                    if isinstance(req_id, str):
+                        with self._lock:
+                            event = self._inbound_rpc_cancels.get((websocket, req_id))
+                        if event is not None:
+                            event.set()
         except (WebSocketDisconnect, Exception):
             pass
         finally:
@@ -407,9 +436,12 @@ class DshBridge:
         *,
         timeout: float = 30.0,
         stream_queue: queue.Queue | None = None,
+        cancel: threading.Event | None = None,
     ) -> dict:
         if not self.enabled:
             raise host_disconnected_error()
+        if cancel is not None and cancel.is_set():
+            raise HarnessError("turn_stopped")
         with self._lock:
             ws = self._ws
             send_lock = self._ws_lock
@@ -426,14 +458,40 @@ class DshBridge:
             if stream_queue is not None:
                 self._stream_queues[req_id] = (ws, stream_queue)
 
+        def _send_cancel() -> None:
+            if loop.is_closed():
+                return
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self._send_json(ws, send_lock, {"type": "cancel", "req_id": req_id}),
+                    loop,
+                )
+            except Exception:
+                pass
+
         frame = {"type": "request", "req_id": req_id, "op": op, "payload": payload}
         try:
             send_fut = asyncio.run_coroutine_threadsafe(self._send_json(ws, send_lock, frame), loop)
             send_fut.result(timeout=min(10.0, max(1.0, float(timeout))))
-            return fut.result(timeout=float(timeout))
+            if cancel is None:
+                return fut.result(timeout=float(timeout))
+            deadline = time.monotonic() + float(timeout)
+            while True:
+                if cancel.is_set():
+                    _send_cancel()
+                    raise HarnessError("turn_stopped")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _send_cancel()
+                    raise HarnessError("turn_timeout")
+                try:
+                    return fut.result(timeout=min(0.2, remaining))
+                except concurrent.futures.TimeoutError:
+                    continue
         except HarnessError:
             raise
         except concurrent.futures.TimeoutError as exc:
+            _send_cancel()
             raise HarnessError("turn_timeout") from exc
         except Exception as exc:
             if not self.connected:
@@ -540,6 +598,7 @@ class DshBridge:
         timeout: float = 180.0,
         provider: str | None = None,
         model: str | None = None,
+        cancel: threading.Event | None = None,
     ) -> dict:
         self.ensure_started()
         encoded_images = _prepare_bridge_images(images)
@@ -552,7 +611,7 @@ class DshBridge:
             **({"provider": provider} if provider else {}),
             **({"model": model} if model else {}),
         }
-        res = self._call_ws("llm", payload, timeout=max(5.0, float(timeout)) + 10.0)
+        res = self._call_ws("llm", payload, timeout=max(5.0, float(timeout)) + 10.0, cancel=cancel)
         if not res.get("ok"):
             code = str(res.get("code") or "")
             if code == "model_unconfigured":
@@ -574,6 +633,7 @@ class DshBridge:
         timeout: float = 180.0,
         provider: str | None = None,
         model: str | None = None,
+        cancel: threading.Event | None = None,
     ) -> dict | None:
         if not self.enabled or not self.connected:
             return None
@@ -588,6 +648,7 @@ class DshBridge:
             timeout=timeout,
             provider=provider,
             model=model,
+            cancel=cancel,
         )
 
     def run_turn(

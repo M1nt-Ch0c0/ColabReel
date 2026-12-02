@@ -407,17 +407,19 @@ class EditorTools:
                 self.run_request = None
             return self.run_request
 
-    def call(self, name: str, args: dict):
+    def call(self, name: str, args: dict, *, cancel=None):
         try:
-            return self._call(name, args)
+            return self._call(name, args, cancel)
         except ValidationError as exc:
             prefix = ("spec",) if name == "studio_generation" else ("preset",) if name == "studio_presets" else ()
             raise validation_error(exc.errors(include_input=False), prefix=prefix) from exc
         except ValueError as exc:
             raise HarnessError("invalid_argument", details={"reason": str(exc)}) from exc
 
-    def _call(self, name: str, args: dict):
+    def _call(self, name: str, args: dict, cancel):
         with self.lock:
+            if (cancel is not None and cancel.is_set()) or (self.cancel is not None and self.cancel.is_set()):
+                raise HarnessError("turn_stopped")
             if self.writing_only:
                 raise HarnessError("invalid_argument", message="请直接在本轮回复中写成稿。", details={"reason": "当前回合仅用于撰写候选稿"})
             if name not in TOOLS:

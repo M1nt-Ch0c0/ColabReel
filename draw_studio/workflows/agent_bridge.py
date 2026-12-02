@@ -132,7 +132,9 @@ class ToolBridge:
             workspace="workflow",
         ), None, None, None
 
-    def handle(self, path, body):
+    def handle(self, path, body, *, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise HarnessError("turn_stopped")
         if not isinstance(body, dict):
             raise HarnessError("invalid_argument")
         ready_callback = None
@@ -202,7 +204,7 @@ class ToolBridge:
             try:
                 if missing_composer and name == "studio_generation" and isinstance(args, dict) and args.get("op") == "edit_composer":
                     raise invalid_argument("此会话尚未同步创作台草稿", "composer", hint="在图片或视频创作台打开此会话")
-                value = editor.call(name, args)
+                value = editor.call(name, args, cancel=cancel)
                 if missing_composer and name == "studio_read_context":
                     value["hint"] = "在图片或视频创作台打开此会话以同步提示词"
                     if not session:

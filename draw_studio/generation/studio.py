@@ -1048,7 +1048,7 @@ class Studio:
             return True
         if stripped.startswith("REFUSED_MINOR"):
             return False
-        first = stripped.splitlines()[0].strip()[:160].lower()
+        first = stripped.splitlines()[0].strip()[:160].lower().replace("’", "'").replace("‘", "'")
         return any(first.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
 
     @staticmethod
