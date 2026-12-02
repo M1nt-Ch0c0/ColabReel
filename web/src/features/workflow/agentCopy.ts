@@ -80,6 +80,9 @@ export const HARNESS_ERROR_CODES = [
   'model_error',
   'host_disconnected',
   'session_busy',
+  'session_archived',
+  'session_blocked',
+  'question_expired',
   'turn_stopped',
   'turn_timeout',
   'plugin_unavailable',
@@ -93,8 +96,7 @@ export const HARNESS_ERROR_CODES = [
 
 export type HarnessErrorCode = (typeof HARNESS_ERROR_CODES)[number]
 
-/** 错误提示旁最多一个动作按钮。 */
-export type ErrorAction = 'retry' | 'regenerate' | 'edit' | 'openModelSettings' | 'openHostSettings' | 'openCompute' | 'openRun'
+export type ErrorAction = 'retry' | 'regenerate' | 'edit' | 'switchModel' | 'openModelSettings' | 'openHostSettings' | 'openCompute' | 'openRun' | 'newSession'
 
 export interface ErrorCopy {
   readonly text: string
@@ -113,6 +115,9 @@ export const HARNESS_ERROR_COPY: Readonly<Record<HarnessErrorCode, ErrorCopy>> =
   model_error: { text: '模型这次没有回应', action: 'retry' },
   host_disconnected: { text: '助手端没连上', action: 'openHostSettings' },
   session_busy: { text: '这段对话还在回复', action: 'retry' },
+  session_archived: { text: '这段对话已在 DSH 中归档。请在 DSH 取消归档后重试，或新建对话。', action: 'newSession' },
+  session_blocked: { text: 'DSH 已阻止这段对话继续，请到 DSH 查看会话状态。' },
+  question_expired: { text: '这个问题已结束，请查看最新回复' },
   turn_stopped: { text: '已停止' },
   turn_timeout: { text: '响应超时', action: 'retry' },
   plugin_unavailable: { text: '助手端还没连上', action: 'openHostSettings' },
@@ -128,10 +133,12 @@ export const ERROR_ACTION_LABELS: Readonly<Record<ErrorAction, string>> = {
   retry: '重试',
   regenerate: '重新生成',
   edit: '重新编辑',
+  switchModel: '换模型',
   openModelSettings: '去设置',
   openHostSettings: '去设置',
   openCompute: '去连接',
   openRun: '打开记录',
+  newSession: '新建对话',
 }
 
 export function isHarnessErrorCode(value: unknown): value is HarnessErrorCode {
@@ -246,6 +253,7 @@ export function isToolName(value: string): value is ToolName {
 
 /** 徽章标签：优先 op 级标签，其次工具标签，第三方插件工具直接显示工具名。 */
 export function toolLabel(name: string, op?: string): string {
+  if (name === 'ask_user_question') return '询问你'
   const byOp = op ? OP_LABEL_INDEX[name]?.[op] : undefined
   if (byOp) return byOp
   if (isToolName(name)) return TOOL_LABELS[name]
@@ -479,6 +487,7 @@ export const AGENT_COPY = {
     },
     status: {
       working: '处理中',
+      waiting: '等待你回答',
       stopping: '正在停止',
       stopped: '已停止',
       jumpLatest: '回到最新',
@@ -488,6 +497,19 @@ export const AGENT_COPY = {
       failedAria: (label: string) => `${label}失败`,
       more: (n: number) => `+${n}`,
       repeat: (n: number) => `×${n}`,
+    },
+    question: {
+      aria: '回答助手的问题',
+      custom: '文字回答',
+      customHint: '可选择选项，也可直接输入',
+      multiple: '可多选',
+      submit: '提交回答',
+      submitting: '提交中',
+      skip: '跳过问题',
+      skipped: '已跳过',
+      answered: '已回答',
+      closed: '问题已结束',
+      blankHint: '留空的问题将跳过',
     },
     applied: {
       workflow: '已更新工作流',

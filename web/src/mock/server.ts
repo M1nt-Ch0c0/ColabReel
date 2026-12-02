@@ -1073,6 +1073,7 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
       if (!/^[a-f0-9]{32}$/.test(body<{ turn_id: string }>(raw).turn_id ?? '')) return agentError(400, 'invalid_argument')
       return ok({ stopped: false })
     }
+    if (method === 'POST' && action === 'answer') return agentError(409, 'revision_conflict', { reason: 'question_expired' })
   }
   if (section === 'turn' && method === 'POST') {
     const start = performance.now()

@@ -222,14 +222,26 @@ export interface AgentTool {
   name: string; op?: unknown; ok: boolean | null; call_id?: string; code?: AgentErrorCode
 }
 export type SavedAgentExchange = Omit<Wire['TimelineExchange'], 'tools'> & { tools: AgentTool[] }
+export interface AgentQuestion {
+  id: string; question: string; header?: string; detail?: string
+  options: { label: string; description?: string }[]; multi_select: boolean
+}
+export type AgentQuestionAnswer = Wire['AgentQuestionAnswer']
+export type AnswerAgentQuestion = Wire['AnswerAgentQuestion']
+export interface AgentQuestionBatch {
+  request_id: string; questions: AgentQuestion[]
+  outcome?: 'answered' | 'cancelled'; answers?: AgentQuestionAnswer[]
+}
 export type AgentEvent =
   | { type: 'started'; model: string }
   | { type: 'session'; state?: 'new' | 'reused' | 'resumed'; process_id?: number; key?: string; title?: string }
   | ({ type: 'tool'; operations?: Operation[]; composer_patch?: ComposerPatch; run_updated?: RunShotUpdate[];
       refresh_run?: boolean; refresh_library?: boolean } & AgentTool)
   | { type: 'heartbeat' }
+  | ({ type: 'question' } & AgentQuestionBatch)
+  | { type: 'question_resolved'; request_id: string; outcome: 'answered' | 'cancelled'; answers?: AgentQuestionAnswer[] }
   | { type: 'text_delta'; text: string }
-  | { type: 'error'; code: AgentErrorCode; message: string; attachments?: ChatImageRef[]; run_updated?: RunShotUpdate[];
+  | { type: 'error'; code: AgentErrorCode; message: string; reason?: 'session_archived' | 'session_blocked'; attachments?: ChatImageRef[]; run_updated?: RunShotUpdate[];
       refresh_run?: boolean; refresh_library?: boolean }
   | { type: 'done'; message: string; editor: EditorSnapshot | null; run_request: AgentRunRequest | null; base_revision: string | null;
       proposals?: Proposal[]; run_updated?: RunShotUpdate[]; refresh_run?: boolean; refresh_library?: boolean;

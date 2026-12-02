@@ -107,6 +107,15 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** AgentQuestionAnswer */
+        AgentQuestionAnswer: {
+            /** Id */
+            id: string;
+            /** Selected */
+            selected: string[];
+            /** Custom */
+            custom?: string | null;
+        };
         /** AgentSession */
         AgentSession: {
             /** Key */
@@ -233,6 +242,15 @@ export interface components {
              * @default false
              */
             reload_plugins?: boolean;
+        };
+        /** AnswerAgentQuestion */
+        AnswerAgentQuestion: {
+            /** Turn Id */
+            turn_id: string;
+            /** Request Id */
+            request_id: string;
+            /** Answers */
+            answers: components["schemas"]["AgentQuestionAnswer"][];
         };
         /** AssetInfo */
         AssetInfo: {
@@ -1465,6 +1483,11 @@ export interface components {
             purged: string[];
             /** Bytes */
             bytes: number;
+        };
+        /** QuestionAnswerResult */
+        QuestionAnswerResult: {
+            /** Accepted */
+            accepted: boolean;
         };
         /** Queue */
         Queue: {

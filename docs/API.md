@@ -429,10 +429,15 @@ H="Authorization: Bearer $QP_TOKEN"
 
 路径以下均相对于 `/api/workflows`，沿用工作台登录。结构化错误形如 `{"error":"简短说明","code":"shot_conflict","details":{}}`。界面按 `code` 选取文案。
 
+助手流中的 `question` 事件携带 `request_id` 和 `questions: [{id, question, header?, detail?, options, multi_select}]`，等待用户选择或输入；`question_resolved` 事件携带同一 `request_id`、`outcome=answered|cancelled`，回答成功时还携带 `answers`。等待用户回答期间暂停普通轮次超时，停止或断线会结束等待。每个问题都需提交一条答案，`selected: []` 且无 `custom` 表示用户明确跳过；不会自动选择推荐项。
+
+DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` 分别为 `session_archived` 或 `session_blocked`。ColabReel 展示对应原因；用户可在 DSH 取消归档后重试，或在 ColabReel 新建对话。提问交互与这些状态码需要同时更新 ColabReel 和桥接插件，并重新加载插件。
+
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
 | POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `model_error`，消息说明本轮被 DSH 阻止。未连接宿主助手时返回 409 `plugin_unavailable`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
+| POST | `/agent/conversations/{key}/answer` | 提交 `turn_id`、`request_id` 和 `answers: [{id, selected, custom?}]`，回答正在等待的 DSH 提问。返回 `accepted`；问题已结束、重复提交或不属于当前轮次时返回 409 `revision_conflict`，`details.reason` 为 `question_expired`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
 | GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 `writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |
 | GET | `/agent/conversations/{key}/images/{image_id}` | 登录后读取该会话的聊天图片原件。删除会话或最后一条引用该图的消息退出最近 24 轮历史后，图片随之清理。 |

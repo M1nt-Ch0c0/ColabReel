@@ -125,9 +125,15 @@ def _now_iso() -> str:
 def _turn_error(code: str) -> HarnessError:
     if code == "host_disconnected":
         return host_disconnected_error()
+    if code == "question_expired":
+        return HarnessError("revision_conflict", message="这个问题已结束，请查看最新回复", details={"reason": code})
+    if code in {"session_archived", "session_blocked"}:
+        message = ("这段对话已在 DSH 中归档，请取消归档或新建对话" if code == "session_archived"
+                   else "DSH 已阻止这段对话继续，请到 DSH 查看会话状态")
+        return HarnessError("model_error", status=409, message=message, details={"reason": code})
     if code == "turn_blocked":
         return HarnessError("model_error", status=409, message="DSH 阻止了这轮对话", details={"reason": code})
-    if code in {"busy", "model_unconfigured", "turn_stopped", "turn_timeout"}:
+    if code in {"busy", "invalid_argument", "internal_error", "model_unconfigured", "turn_stopped", "turn_timeout"}:
         return HarnessError(code)  # type: ignore[arg-type]
     return HarnessError("model_error")
 
@@ -156,6 +162,7 @@ class DshBridge:
         self._pending_rpcs: dict[str, tuple[WebSocket, concurrent.futures.Future]] = {}
         self._stream_queues: dict[str, tuple[WebSocket, queue.Queue]] = {}
         self._inbound_rpc_cancels: dict[tuple[WebSocket, str], threading.Event] = {}
+        self._questions: dict[tuple[str, str, str], tuple[WebSocket, bool]] = {}
 
     def _load_or_create_token(self) -> str:
         env_token = (os.environ.get("QP_DSH_BRIDGE_TOKEN") or "").strip()
@@ -436,6 +443,7 @@ class DshBridge:
         *,
         timeout: float = 30.0,
         stream_queue: queue.Queue | None = None,
+        owner: WebSocket | None = None,
         cancel: threading.Event | None = None,
     ) -> dict:
         if not self.enabled:
@@ -444,6 +452,8 @@ class DshBridge:
             raise HarnessError("turn_stopped")
         with self._lock:
             ws = self._ws
+            if owner is not None and ws is not owner:
+                raise _turn_error("question_expired")
             send_lock = self._ws_lock
             loop = self._loop
         if ws is None or send_lock is None or loop is None or loop.is_closed():
@@ -668,6 +678,7 @@ class DshBridge:
         timeout_seconds: float = 180.0,
         images=(),
         local_history=(),
+        interactive_questions: bool = False,
     ) -> str:
         bridge = self.ensure_started()
         if cancel.is_set():
@@ -708,33 +719,25 @@ class DshBridge:
             self._pending_rpcs[req_id] = (ws, fut)
             self._stream_queues[req_id] = (ws, ev_queue)
 
-        deadline_hit = threading.Event()
-
-        def _on_deadline() -> None:
-            deadline_hit.set()
-            self.stop_turn(session_id)
-            ev_queue.put({"_bridge_timeout": True})
-
-        deadline_timer = threading.Timer(deadline_seconds + 2.0, _on_deadline)
-        deadline_timer.daemon = True
-        deadline_timer.start()
-
         answer = ""
+        waiting: set[str] = set()
+        waiting_since: float | None = None
+        deadline_at = time.monotonic() + deadline_seconds + 2.0
         try:
             with bridge.bind(editor, emit, cancel, session_id=session_id):
                 frame = {"type": "request", "req_id": req_id, "op": "turn", "payload": payload}
                 send_fut = asyncio.run_coroutine_threadsafe(self._send_json(ws, send_lock, frame), loop)
                 send_fut.result(timeout=10.0)
 
-                deadline_at = time.monotonic() + deadline_seconds + 2.0
                 while True:
                     if cancel.is_set():
                         self.stop_turn(session_id)
                         raise HarnessError("turn_stopped")
-                    if deadline_hit.is_set():
+                    if not waiting and time.monotonic() >= deadline_at:
+                        self.stop_turn(session_id)
                         raise HarnessError("turn_timeout")
 
-                    remaining = max(0.05, min(0.25, deadline_at - time.monotonic()))
+                    remaining = 0.25 if waiting else max(0.05, min(0.25, deadline_at - time.monotonic()))
                     try:
                         ev = ev_queue.get(timeout=remaining)
                     except queue.Empty:
@@ -748,19 +751,40 @@ class DshBridge:
                                         raise HarnessError("invalid_argument")
                                     raise _turn_error(code)
                                 return answer
-                        if time.monotonic() >= deadline_at:
-                            raise HarnessError("turn_timeout")
                         continue
 
                     if ev.get("_bridge_disconnected"):
                         if cancel.is_set():
                             raise HarnessError("turn_stopped")
                         raise host_disconnected_error()
-                    if ev.get("_bridge_timeout"):
-                        raise HarnessError("turn_timeout")
 
                     kind = ev.get("type")
-                    if kind == "session":
+                    if kind == "question":
+                        if not interactive_questions:
+                            self.stop_turn(session_id)
+                            raise HarnessError("model_error", message="请在工作台对话中回答助手的问题")
+                        question_id = ev.get("request_id")
+                        questions = ev.get("questions")
+                        if not isinstance(question_id, str) or not question_id or not isinstance(questions, list) or not questions:
+                            raise HarnessError("internal_error")
+                        if not waiting:
+                            waiting_since = time.monotonic()
+                        waiting.add(question_id)
+                        with self._lock:
+                            self._questions.setdefault((session_id, turn_id, question_id), (ws, False))
+                        emit({"type": "question", "request_id": question_id, "questions": questions})
+                    elif kind == "question_resolved":
+                        question_id = ev.get("request_id")
+                        if question_id not in waiting:
+                            continue
+                        waiting.remove(question_id)
+                        with self._lock:
+                            self._questions.pop((session_id, turn_id, question_id), None)
+                        if not waiting and waiting_since is not None:
+                            deadline_at += time.monotonic() - waiting_since
+                            waiting_since = None
+                        emit({k: ev[k] for k in ("type", "request_id", "outcome", "answers") if k in ev})
+                    elif kind == "session":
                         emit({"type": "session", "state": ev.get("state", "new"), "process_id": ev.get("process_id", 0),
                               "model": ev.get("model", "")})
                     elif kind == "usage":
@@ -792,16 +816,36 @@ class DshBridge:
         except Exception as exc:
             if cancel.is_set():
                 raise HarnessError("turn_stopped") from exc
-            if deadline_hit.is_set():
-                raise HarnessError("turn_timeout") from exc
             if not self.connected:
                 raise host_disconnected_error() from exc
             raise HarnessError("model_error") from exc
         finally:
-            deadline_timer.cancel()
             with self._lock:
                 self._pending_rpcs.pop(req_id, None)
                 self._stream_queues.pop(req_id, None)
+                for question_id in waiting:
+                    self._questions.pop((session_id, turn_id, question_id), None)
+
+    def answer_question(self, session_id: str, turn_id: str, request_id: str, answers: list[dict]) -> dict:
+        key = (session_id, turn_id, request_id)
+        with self._lock:
+            entry = self._questions.get(key)
+            if not entry or entry[0] is not self._ws or entry[1]:
+                raise _turn_error("question_expired")
+            owner = entry[0]
+            self._questions[key] = (owner, True)
+        try:
+            res = self._call_ws("answer_question", {
+                "session_id": session_id, "turn_id": turn_id, "request_id": request_id, "answers": answers,
+            }, timeout=15.0, owner=owner)
+            if not res.get("ok"):
+                raise _turn_error(str(res.get("code") or "model_error"))
+        except Exception:
+            with self._lock:
+                if self._questions.get(key) == (owner, True):
+                    self._questions[key] = (owner, False)
+            raise
+        return {"accepted": True}
 
     def stop_turn(self, session_id: str) -> bool:
         if not self.connected:

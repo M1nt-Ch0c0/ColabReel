@@ -125,6 +125,21 @@ class StopResult(BaseModel):
     stopped: bool
 
 
+class AgentQuestionAnswer(BaseModel):
+    id: str = Field(min_length=1, max_length=200)
+    selected: list[str] = Field(max_length=100)
+    custom: str | None = Field(default=None, max_length=10000)
+
+
+class AnswerAgentQuestion(InterruptTurn):
+    request_id: str = Field(min_length=1, max_length=200)
+    answers: list[AgentQuestionAnswer] = Field(min_length=1, max_length=100)
+
+
+class QuestionAnswerResult(BaseModel):
+    accepted: bool
+
+
 class DshModelSelection(BaseModel):
     provider: str
     model: str
@@ -484,8 +499,16 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
     return {"stopped": stopped}
 
 
+@router.post("/agent/conversations/{key}/answer", response_model=QuestionAnswerResult)
+def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
+    if not _valid_conversation_key(key):
+        raise HarnessError("invalid_argument")
+    return s.dsh.answer_question(key, body.turn_id, body.request_id,
+                                 [answer.model_dump(exclude_none=True) for answer in body.answers])
+
+
 @router.post("/agent/turn", response_class=StreamingResponse, responses={200: {
-    "description": "逐行 JSON 事件（started、session、tool、text_delta、heartbeat、done 或 error）",
+    "description": "逐行 JSON 事件（started、session、tool、text_delta、question、question_resolved、heartbeat、done 或 error）",
     "content": {"application/x-ndjson": {}},
 }})
 def agent_turn(body: AgentTurn, s: State):

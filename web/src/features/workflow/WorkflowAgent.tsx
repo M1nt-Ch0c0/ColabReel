@@ -7,7 +7,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Keyb
 import { createPortal } from 'react-dom'
 import { api, ApiError, promptChatEvent } from '../../api/client'
 import type {
-  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, ChatImage,
+  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, ChatImage, AgentQuestionBatch,
   EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange,
 } from '../../api/types'
 import { clamp, requestId } from '../../lib/util'
@@ -19,6 +19,7 @@ import { ChatImages } from './ChatImages'
 import { ChatMarkdown } from './ChatMarkdown'
 import { AgentConnectGuide } from './AgentConnectGuide'
 import { AgentPlugins } from './AgentPlugins'
+import { AgentQuestionForm } from './AgentQuestionForm'
 import { AgentStatusCapsule } from './AgentStatusCapsule'
 import {
   AGENT_COPY as C, ERROR_ACTION_LABELS, errorCopy, relativeTime,
@@ -56,6 +57,7 @@ interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments'> {
   attachments?: ChatImage[]
   fresh?: boolean
   dismissedProposalIds?: string[]
+  questions?: AgentQuestionBatch[]
   applied?: string
   action?: AgentRunRequest | null
   version?: string
@@ -136,6 +138,7 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
         applied: own?.applied, action: own?.action, version: own?.version, proposals,
         dismissedProposalIds: own?.dismissedProposalIds,
+        questions: own?.questions,
         operation_id: row.operation_id ?? own?.operation_id,
       })
     }
@@ -700,6 +703,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           if (event.refresh_run) needsRunRefresh = true
           if (event.refresh_library) needsLibraryRefresh = true
         }
+        if (event.type === 'question') {
+          setExchanges(rows => rows.map(row => row.id === id ? { ...row,
+            questions: [...(row.questions ?? []).filter(q => q.request_id !== event.request_id), event],
+          } : row))
+        }
+        if (event.type === 'question_resolved') {
+          setExchanges(rows => rows.map(row => row.id === id ? { ...row,
+            questions: row.questions?.map(q => q.request_id === event.request_id ? { ...q, outcome: event.outcome, answers: event.answers } : q),
+          } : row))
+        }
         if (event.type === 'tool') {
           if (event.operations?.length) {
             rememberOperations(event.operations)
@@ -794,12 +807,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       } else {
         const runId = error?.details?.run_id
         amend(id, { state: 'error', error: {
-          code: error?.code, message: error?.code === 'model_error' || (error?.code === 'plugin_unavailable' && images.length)
+          code: error?.details?.reason === 'session_archived' || error?.details?.reason === 'session_blocked'
+            ? error.details.reason : error?.code, message: error?.code === 'model_error' || (error?.code === 'plugin_unavailable' && images.length)
             ? error.message : undefined,
           runId: typeof runId === 'string' ? runId : undefined,
         } })
       }
     } finally {
+      setExchanges(rows => rows.map(row => row.id === id ? { ...row,
+        questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' }),
+      } : row))
       request.current = null
       setBusy(false)
       setStopping(false)
@@ -835,11 +852,17 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }
 
   function errorAction(action: ErrorAction, item: Exchange) {
+    if (action === 'newSession') handleNewSessionClick()
     if (action === 'edit') {
       fill(item.user)
       chatImages.restore(item.attachments ?? [])
     }
     if (action === 'retry' || action === 'regenerate') void send(item.user, false, undefined, item.attachments)
+    if (action === 'switchModel') {
+      setSlashOpen(false)
+      setModelQuery('')
+      setModelOpen(true)
+    }
     if (action === 'openModelSettings' || action === 'openHostSettings') openHostSettings()
     if (action === 'openCompute') settings('settings')
     if (action === 'openRun' && item.error?.runId) binding.openRun(item.error.runId)
@@ -1395,6 +1418,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 const fresh = item.fresh && !reduce && !preview
                 const info = errorCopy(item.error?.code ?? item.error_code)
                 const actions: ErrorAction[] = info.action && info.action !== 'edit' ? [info.action, 'edit'] : ['edit']
+                if (item.error?.code === 'model_error' && connected) actions.splice(1, 0, 'switchModel')
                 const action = preview ? null : item.action
                 const operation = operationOwners.get(item.operation_id ?? '') === item.id
                   ? displayOperations.find(op => op.operation_id === item.operation_id) : undefined
@@ -1420,6 +1444,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     <div style={{ whiteSpace: 'pre-wrap' }}>{[...(item.images ?? []), item.instructions].join('\n')}</div>
                   </details>}
                   {!!item.tools.length && <ToolBadges tools={item.tools} fresh={!!fresh} />}
+                  {item.questions?.map(batch => <AgentQuestionForm key={batch.request_id} batch={batch}
+                    disabled={!!preview || item.state !== 'working' || stopping || !connected}
+                    onAnswer={answers => api.wf.answerQuestion(activeKey, { turn_id: item.id, request_id: batch.request_id, answers })} />)}
                   {item.answer && <motion.div className="agent-answer" data-user-content="answer"
                     initial={fresh ? { opacity: 0, y: 4 } : false} animate={{ opacity: 1, y: 0 }}
                     transition={reduce ? instant : fade}><ChatMarkdown text={item.answer} /></motion.div>}
@@ -1451,7 +1478,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   {item.state === 'working' && <motion.span className="agent-working"
                     initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }}
                     transition={reduce ? instant : { ...fade, delay: .25 }}>
-                    <span className="spinner" />{stopping ? chat.status.stopping : chat.status.working}
+                    {!(item.questions?.some(q => !q.outcome)) && <span className="spinner" />}
+                    {stopping ? chat.status.stopping : item.questions?.some(q => !q.outcome) ? chat.status.waiting : chat.status.working}
                   </motion.span>}
                   {item.state === 'stopped' && <span className="agent-stopped">{chat.status.stopped}
                     {!preview && !item.instructions && <button type="button" className="mini-link" disabled={locked || busy || !connected}
