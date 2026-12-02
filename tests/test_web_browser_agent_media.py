@@ -1,4 +1,4 @@
-"""Clipboard turns through the production browser, ASGI API and reverse WebSocket."""
+"""Assistant messages and cards through the production browser, ASGI API and reverse WebSocket."""
 import asyncio
 import base64
 import io
@@ -11,6 +11,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from draw_studio.generation.parameters import normalize_job
 from test_web_browser import chrome, signed_in_browser
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import png
@@ -136,3 +137,71 @@ def test_offline_mock_image_only_turn_reloads():
                 driver.refresh()
             wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer strong"), "1 张图片"))
             wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".agent-user img").get_property("naturalWidth") == 11)
+
+
+def test_operation_cards_follow_their_latest_exchange_after_reload():
+    scope = "cr_" + "d" * 32
+    allow_operations = threading.Event()
+    release = threading.Event()
+    first_turn, next_turn = "准备两种构图", "再打开第一张卡片"
+
+    async def reply(payload, _emit):
+        is_first = payload["message"] == first_turn
+        if is_first:
+            await asyncio.to_thread(allow_operations.wait, 15)
+        variants = ("first", "second", "first") if is_first else ("first",)
+        for variant in variants:
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_generation", {
+                "op": "submit_image", "idempotency_key": variant,
+                "spec": {"prompt": variant, "width": 512 if variant == "first" else 768, "height": 512},
+            })
+        if is_first:
+            await asyncio.to_thread(release.wait, 12)
+        return "生成卡已准备。"
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply) as (_, host):
+        rt.operations.create(scope, "unlinked", normalize_job({"mode": "image", "prompt": "Outside the chat",
+                                                               "width": 1024, "height": 512}))
+        driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
+        driver.get(url + "/?assistant=open")
+        wait = WebDriverWait(driver, 10)
+
+        def send(message):
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea"))).send_keys(message)
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-send"))).click()
+
+        def layout():
+            return driver.execute_script("""
+                return Array.from(document.querySelectorAll('.agent-log .agent-exchange'), row => [
+                    row.querySelector('.agent-user')?.textContent.trim() ?? '',
+                    Array.from(row.querySelectorAll('.op-card .op-meta'), card => card.textContent.split(' · ').at(-1).replaceAll(' ', '')),
+                ]);
+            """)
+
+        outside = ["", ["1024×512"]]
+        wait.until(lambda _: layout() == [outside])
+        send(first_turn)
+        linked = [[first_turn, ["512×512", "768×512"]], outside]
+        try:
+            wait.until(lambda _: rt.harness_sessions.is_turn_active(scope))
+            sender = driver.current_window_handle
+            driver.switch_to.new_window("tab")
+            driver.get(url + "/?assistant=open")
+            wait.until(lambda _: layout() == [[first_turn, []], outside])
+            allow_operations.set()
+            wait.until(lambda _: layout() == linked)
+            assert driver.find_elements(By.CSS_SELECTOR, ".agent-working")
+            driver.close()
+            driver.switch_to.window(sender)
+            wait.until(lambda _: layout() == linked)
+            assert driver.find_elements(By.CSS_SELECTOR, ".agent-working")
+        finally:
+            allow_operations.set()
+            release.set()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        send(next_turn)
+        expected = [[first_turn, ["768×512"]], [next_turn, ["512×512"]], outside]
+        wait.until(lambda _: layout() == expected)
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        driver.refresh()
+        wait.until(lambda _: layout() == expected)

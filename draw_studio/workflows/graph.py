@@ -26,6 +26,12 @@ INPUT_FIELDS = {
     "video_gen": ("scenes_from", "keyframe_from", "prompts_from", "extra_ref_sources", "video_from"),
     "video_stitch": ("clips_from",),
 }
+_VIDEO_REFERENCE_SOURCE = {"field": "workflow", "equals": "ref2va"}
+_PORT_CONDITIONS = {
+    "video_from": _VIDEO_REFERENCE_SOURCE,
+    "extra_ref_sources": _VIDEO_REFERENCE_SOURCE,
+    "clips_from": {"field": "clip_round_ids", "empty": True},
+}
 # These are the fields actually passed to render_template in the step executors.
 TEMPLATE_FIELDS = {
     "llm_script": ("instruction",),
@@ -35,12 +41,23 @@ TEMPLATE_FIELDS = {
 }
 
 
+def input_ports(kind: str) -> dict:
+    return {
+        field: {
+            "source_types": list(SOURCE_TYPES[field]),
+            "multiple": field in REF_LISTS,
+            "active_when": _PORT_CONDITIONS[field].copy() if field in _PORT_CONDITIONS else None,
+        }
+        for field in INPUT_FIELDS.get(kind, ())
+    }
+
+
 def active_port(field: str, config: dict) -> bool:
-    if field in ("video_from", "extra_ref_sources"):
-        return config.get("workflow") == "ref2va"
-    if field == "clips_from":
-        return not config.get("clip_round_ids")
-    return True
+    condition = _PORT_CONDITIONS.get(field)
+    if condition is None:
+        return True
+    value = config.get(condition["field"])
+    return not value if "empty" in condition else value == condition["equals"]
 
 
 def template_source(kind: str, token: str) -> str:

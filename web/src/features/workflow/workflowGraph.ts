@@ -6,24 +6,26 @@ export const PORT_LABELS: Record<string, string> = {
   video_from: '参考视频', ref_sources: '参考图', extra_ref_sources: '补充参考图',
 }
 // Catalogs served before input_ports was introduced, including offline previews.
-const images: PortSpec = { source_types: ['asset_input', 'web_asset_fetch', 'image_gen'], multiple: true }
-const scenes: PortSpec = { source_types: ['llm_script'], multiple: false }
+const referenceVideo = { field: 'workflow', equals: 'ref2va' }
+const images: PortSpec = { source_types: ['asset_input', 'web_asset_fetch', 'image_gen'], multiple: true, active_when: null }
+const scenes: PortSpec = { source_types: ['llm_script'], multiple: false, active_when: null }
 const videoPorts: Record<string, PortSpec> = {
-  scenes_from: scenes, keyframe_from: { source_types: ['image_gen'], multiple: false },
-  extra_ref_sources: images, video_from: { source_types: ['video_gen', 'video_stitch'], multiple: false },
+  scenes_from: scenes, keyframe_from: { source_types: ['image_gen'], multiple: false, active_when: null },
+  extra_ref_sources: { ...images, active_when: referenceVideo },
+  video_from: { source_types: ['video_gen', 'video_stitch'], multiple: false, active_when: referenceVideo },
 }
-const LEGACY_PORTS: Record<StepType, Record<string, PortSpec>> = {
+export const LEGACY_PORTS: Record<StepType, Record<string, PortSpec>> = {
   asset_input: {}, llm_script: {}, web_asset_fetch: { scenes_from: scenes },
   image_gen: { scenes_from: scenes, ref_sources: images }, h3_prompt: videoPorts,
-  video_gen: { ...videoPorts, prompts_from: { source_types: ['h3_prompt'], multiple: false } },
-  video_stitch: { clips_from: { source_types: ['video_gen'], multiple: false } },
+  video_gen: { ...videoPorts, prompts_from: { source_types: ['h3_prompt'], multiple: false, active_when: null } },
+  video_stitch: { clips_from: { source_types: ['video_gen'], multiple: false, active_when: { field: 'clip_round_ids', empty: true } } },
 }
 type Catalog = StepCatalogItem[] | undefined
 function portSpecs(type: StepType, catalog: Catalog) {
   return catalog?.find(c => c.type === type)?.input_ports ?? LEGACY_PORTS[type]
 }
 // Only these fields pass through render_template in the workflow executor.
-const TEMPLATES: Partial<Record<StepType, string[]>> = {
+export const LEGACY_TEMPLATE_FIELDS: Partial<Record<StepType, string[]>> = {
   llm_script: ['instruction'], web_asset_fetch: ['url', 'search_query', 'instruction'],
   image_gen: ['prompt_template'], h3_prompt: ['instruction'],
 }
@@ -36,11 +38,13 @@ export const OUTPUT_LABEL: Record<StepType, string> = {
 export type Socket = { step: string; field: string; source?: string; slot?: number }
 export type InputSocket = Socket & { label: string; template?: boolean }
 
-export function activeFields(step: WfStep, catalog: Catalog) {
-  return Object.entries(portSpecs(step.type, catalog)).filter(([field]) => {
-    if (field === 'video_from' || field === 'extra_ref_sources') return step.config.workflow === 'ref2va'
-    if (field === 'clips_from') return !step.config.clip_round_ids?.length
-    return true
+export function activeFields({ type, config }: Pick<WfStep, 'type' | 'config'>, catalog: Catalog) {
+  return Object.entries(portSpecs(type, catalog)).filter(([field, spec]) => {
+    const condition = spec.active_when === undefined ? LEGACY_PORTS[type][field]?.active_when : spec.active_when
+    if (!condition) return true
+    const value = config[condition.field]
+    if ('equals' in condition) return value === condition.equals
+    return Array.isArray(value) ? value.length === 0 : !value
   })
 }
 
@@ -63,7 +67,7 @@ export function sockets(step: WfStep, steps: WfStep[], catalog: Catalog): InputS
     }
     inputs.push({ step: step.id, field, label, source: typeof value === 'string' && value || undefined })
   }
-  for (const field of catalog?.find(c => c.type === step.type)?.template_fields ?? TEMPLATES[step.type] ?? []) {
+  for (const field of catalog?.find(c => c.type === step.type)?.template_fields ?? LEGACY_TEMPLATE_FIELDS[step.type] ?? []) {
     const text = step.config[field]
     if (typeof text !== 'string') continue
     const sources = new Set(Array.from(text.matchAll(TEMPLATE), match => templateSource(match[1], step)))

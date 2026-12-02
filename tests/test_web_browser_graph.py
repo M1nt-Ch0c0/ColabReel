@@ -146,6 +146,77 @@ def test_touch_add_move_connect_and_delete_source():
         assert not driver.find_elements(By.CSS_SELECTOR, edge)
 
 
+def test_deactivating_ports_preserves_sources_across_browser_reload():
+    with signed_in_browser() as (rt, driver, url):
+        run = rt.workflows.create_run({"workflow": {"name": "条件端口", "steps": [
+            {"id": "ref-a", "type": "asset_input"},
+            {"id": "ref-b", "type": "asset_input"},
+            {"id": "still", "type": "image_gen"},
+            {"id": "clip", "type": "video_gen", "config": {"workflow": "t2va"}},
+            {"id": "follow", "type": "video_gen", "config": {
+                "workflow": "ref2va", "video_from": "clip", "keyframe_from": "still",
+                "extra_ref_sources": ["ref-b", "ref-a"],
+            }},
+            {"id": "cut", "type": "video_stitch", "config": {"clips_from": "follow"}},
+        ]}})
+        driver.get(url + "/?workflow=" + run["id"])
+        wait = WebDriverWait(driver, 12)
+
+        def sources(node, field):
+            return [wire.get_attribute("data-from") for wire in driver.find_elements(
+                By.CSS_SELECTOR, f'.graph-wires [data-to="{node}"][data-field="{field}"]')]
+
+        def config(node):
+            steps = rt.workflows.get_run(run["id"])["workflow"]["steps"]
+            return next(step["config"] for step in steps if step["id"] == node)
+
+        def set_mode(label):
+            choice = (By.XPATH, f"//li[.//*[@id='workflow-step-follow']]//*[@aria-label='视频工作流']/button[contains(.,'{label}')]")
+            if driver.find_element(By.ID, "workflow-step-follow").get_attribute("aria-expanded") != "true":
+                driver.find_element(By.ID, "workflow-step-follow").click()
+            wait.until(EC.element_to_be_clickable(choice)).send_keys(Keys.ENTER)
+
+        wait.until(lambda _: sources("follow", "video_from") == ["clip"])
+        assert sources("follow", "extra_ref_sources") == ["ref-b", "ref-a"]
+        set_mode("文生视频")
+        wait.until(lambda _: config("follow")["workflow"] == "t2va")
+        assert config("follow")["video_from"] == "clip"
+        assert config("follow")["extra_ref_sources"] == ["ref-b", "ref-a"]
+        assert sources("follow", "keyframe_from") == ["still"]
+        assert not driver.find_elements(By.CSS_SELECTOR, '[data-node="follow"][data-port="video_from"]')
+
+        cut = driver.find_element(By.ID, "workflow-step-cut")
+        cut.click()
+        clip_ids = (By.XPATH, "//li[.//*[@id='workflow-step-cut']]//label[span[normalize-space(.)='指定片段编号']]/input")
+        wait.until(EC.element_to_be_clickable(clip_ids)).send_keys("007")
+        wait.until(lambda _: config("cut")["clip_round_ids"] == ["007"])
+        assert config("cut")["clips_from"] == "follow"
+        assert not sources("cut", "clips_from")
+
+        driver.refresh()
+        wait.until(EC.element_to_be_clickable((By.ID, "workflow-step-follow")))
+        assert not sources("follow", "video_from")
+        set_mode("视频参考")
+        wait.until(lambda _: config("follow")["workflow"] == "ref2va")
+        assert sources("follow", "video_from") == ["clip"]
+        assert sources("follow", "extra_ref_sources") == ["ref-b", "ref-a"]
+
+        driver.find_element(By.ID, "workflow-step-cut").click()
+        wait.until(EC.element_to_be_clickable(clip_ids)).send_keys(SHORTCUT, "a", Keys.NULL, Keys.BACKSPACE)
+        wait.until(lambda _: config("cut")["clip_round_ids"] == [])
+        assert sources("cut", "clips_from") == ["follow"]
+
+        set_mode("文生视频")
+        wait.until(lambda _: config("follow")["workflow"] == "t2va")
+        driver.find_element(By.ID, "workflow-step-clip").click()
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//li[.//*[@id='workflow-step-clip']]//button[@aria-label='删除步骤']"))).send_keys(Keys.ENTER)
+        wait.until(lambda _: config("follow")["video_from"] == "")
+        set_mode("视频参考")
+        wait.until(lambda _: config("follow")["workflow"] == "ref2va")
+        assert not sources("follow", "video_from")
+        assert sources("follow", "extra_ref_sources") == ["ref-b", "ref-a"]
+
+
 def test_agent_editor_changes_graph_and_node_controls():
     with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
         run = rt.workflows.create_run({"workflow": {"name": "助理改图", "steps": [
@@ -233,3 +304,40 @@ def test_legacy_workflow_shows_held_endpoints_and_forward_sources():
             wait.until(lambda _: saved()["runtime_endpoint"] == "held-42" and saved()["ref_sources"] == ["character"])
             driver.find_element(By.CSS_SELECTOR, '[data-wfst-del="character"]').click()
             wait.until(lambda _: len(rt.workflows.get_run(run["id"])["workflow"]["steps"]) == 1 and saved()["ref_sources"] == [])
+
+
+def test_legacy_mode_and_manual_clips_keep_inactive_sources():
+    with signed_in_browser() as (rt, driver, url):
+        run = rt.workflows.create_run({"workflow": {"name": "旧版端口", "steps": [
+            {"id": "clip", "type": "video_gen", "config": {"workflow": "t2va"}},
+            {"id": "follow", "type": "video_gen", "config": {"workflow": "ref2va", "video_from": "clip"}},
+            {"id": "cut", "type": "video_stitch", "config": {"clips_from": "follow"}},
+        ]}})
+        driver.get(url + "/legacy")
+        wait = WebDriverWait(driver, 10)
+        wait.until(EC.element_to_be_clickable((By.ID, "wsWorkflow"))).click()
+
+        def field(name):
+            return (By.CSS_SELECTOR, f'[data-wfc="{name}"]')
+
+        def config(node):
+            return next(step["config"] for step in rt.workflows.get_run(run["id"])["workflow"]["steps"] if step["id"] == node)
+
+        mode = field("follow:workflow")
+        source = field("follow:video_from")
+        clips = field("cut:clips_from")
+        manual = field("cut:clip_round_ids:csv")
+        Select(wait.until(EC.element_to_be_clickable(mode))).select_by_value("t2va")
+        wait.until(EC.invisibility_of_element_located(source))
+        wait.until(lambda _: config("follow")["workflow"] == "t2va")
+        assert config("follow")["video_from"] == "clip"
+        Select(wait.until(EC.element_to_be_clickable(mode))).select_by_value("ref2va")
+        assert Select(wait.until(EC.element_to_be_clickable(source))).first_selected_option.get_property("value") == "clip"
+
+        wait.until(EC.element_to_be_clickable(manual)).send_keys("007", Keys.TAB)
+        wait.until(EC.invisibility_of_element_located(clips))
+        wait.until(lambda _: config("cut")["clip_round_ids"] == ["007"])
+        assert config("cut")["clips_from"] == "follow"
+        wait.until(EC.element_to_be_clickable(manual)).send_keys(SHORTCUT, "a", Keys.NULL, Keys.BACKSPACE, Keys.TAB)
+        assert Select(wait.until(EC.element_to_be_clickable(clips))).first_selected_option.get_property("value") == "follow"
+        wait.until(lambda _: config("cut")["clip_round_ids"] == [])

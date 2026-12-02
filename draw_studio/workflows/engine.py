@@ -24,8 +24,10 @@ from ..generation.parameters import normalize_job
 from ..generation.masked_edit import source_image
 from ..generation.video_reference import VIDEO_TASKS, probe_reference_video
 from . import video, web_assets
-from .definitions import BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, render_template, upgrade_stored_workflow
-from .graph import WorkflowGraph, input_values
+from .definitions import (
+    BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, render_template, upgrade_stored_workflow, without_run_assets,
+)
+from .graph import WorkflowGraph, active_port, input_values
 from .harness_errors import HarnessError
 from .prompt_rules import PromptConversation
 from .harness_store import SHOT_LISTS, HarnessStore, stamp_shots
@@ -97,7 +99,7 @@ class WorkflowEngine:
             data = json.loads(self.defs_path.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 saved = [d for d in data if isinstance(d, dict) and d.get("id") and d.get("steps")][:WORKFLOWS_MAX]
-                return [upgrade_stored_workflow(d) for d in saved]
+                return [without_run_assets(upgrade_stored_workflow(d)) for d in saved]
         except (OSError, json.JSONDecodeError):
             pass
         return []
@@ -129,7 +131,7 @@ class WorkflowEngine:
         return None
 
     def save_workflow(self, body: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        entry = normalize_workflow_def(body)
+        entry = without_run_assets(normalize_workflow_def(body))
         with self._lock:
             self._definitions = [
                 d for d in self._definitions if d.get("id") != entry["id"] and d.get("name") != entry["name"]
@@ -1222,7 +1224,7 @@ class WorkflowEngine:
         if workflow == "t2va":
             return []
         frames = [source_image(self.store, keyframe)] if keyframe else []
-        refs = self._collect_ref_blobs_from_sources(run, sources, scene_index=scene_index) if workflow == "ref2va" else []
+        refs = self._collect_ref_blobs_from_sources(run, sources, scene_index=scene_index) if sources else []
         if task == "motion" and sources and not refs:
             raise ValueError("所选上游步骤没有可用的人设图，请检查素材")
         # In motion transfer Picture 1 supplies identity. Put selected character assets before the keyframe.
@@ -1235,7 +1237,7 @@ class WorkflowEngine:
     def _upstream_video_shots(run: dict, step: dict) -> dict[int, dict]:
         cfg = step["config"]
         source = cfg.get("video_from")
-        if cfg.get("workflow") != "ref2va" or not source:
+        if not active_port("video_from", cfg) or not source:
             return {}
         for upstream in run["workflow"]["steps"]:
             if upstream["id"] != source:
@@ -1269,7 +1271,7 @@ class WorkflowEngine:
         num_frames = int(cfg.get("num_frames") or DEFAULTS["video"]["num_frames"])
         scenes_from = str(cfg.get("scenes_from") or "").strip()
         keyframe_from = str(cfg.get("keyframe_from") or "").strip()
-        extra_refs = cfg.get("extra_ref_sources") or []
+        extra_refs = (cfg.get("extra_ref_sources") or []) if active_port("extra_ref_sources", cfg) else []
         upstream = self._upstream_video_shots(run, step)
         checked_clips = set()
         tail_id = cfg.get("last_frame_round_id") if wf == "fl2va" else None
@@ -1354,6 +1356,7 @@ class WorkflowEngine:
         pr_items = ((run.get("step_states") or {}).get(str(cfg.get("prompts_from") or "")) or {}).get("output", {}).get("items") or []
         scenes = self._get_scenes(run, str(cfg.get("scenes_from") or "")) or pr_items or kf_items or list(upstream.values())
         extra_refs = cfg.get("extra_ref_sources") or []
+        use_extra_refs = active_port("extra_ref_sources", cfg)
 
         total = max(len(pr_items), len(kf_items), len(scenes), 1)
         items: list[dict[str, Any]] = []
@@ -1378,7 +1381,7 @@ class WorkflowEngine:
             reference = self._video_reference(cfg, upstream, sc_idx, pr)
             clip_id = reference.get("video_round_id")
             task = (reference.get("video_task") or "edit") if clip_id else None
-            sources = extra_refs or (reference.get("extra_ref_sources") if clip_id else [])
+            sources = (extra_refs or (reference.get("extra_ref_sources") if clip_id else [])) if use_extra_refs else []
             ref_blobs = self._video_images(run, wf, kf_rid, sources, sc_idx, task)
             tail_id = (cfg.get("last_frame_round_id") or pr.get("last_frame_round_id")) if wf == "fl2va" else None
             tail = source_image(self.store, tail_id) if tail_id else None
@@ -1433,14 +1436,12 @@ class WorkflowEngine:
 
     def _exec_video_stitch(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
         cfg = step["config"]
-        clip_rids: list[str] = []
-        manual = cfg.get("clip_round_ids") or []
-        if manual:
-            clip_rids = [str(r).strip() for r in manual if str(r).strip()]
-        else:
+        if active_port("clips_from", cfg):
             src_id = str(cfg.get("clips_from") or "").strip()
             src_out = ((run.get("step_states") or {}).get(src_id) or {}).get("output") or {}
             clip_rids = [str(r) for r in (src_out.get("round_ids") or [])]
+        else:
+            clip_rids = [str(r).strip() for r in cfg["clip_round_ids"] if str(r).strip()]
 
         clip_paths: list[Path] = []
         valid_rids: list[str] = []

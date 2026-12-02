@@ -71,6 +71,7 @@ class OperationList(BaseModel):
 class OperationApproval(BaseModel):
     grab: dict | None = None
     wait_for_gpu: bool = False
+    held_only: bool = False
 
 
 class RetryItems(OperationApproval):
@@ -450,13 +451,14 @@ class Operations:
             row = db.execute("SELECT operation_id FROM operation_items WHERE job_id=?", (job_id,)).fetchone()
         return self.get(row["operation_id"], scope=scope) if row else None
 
-    def approve(self, operation_id, *, grab=None, wait_for_gpu=False):
-        return self._submit(operation_id, grab=grab, wait_for_gpu=wait_for_gpu)
+    def approve(self, operation_id, *, grab=None, wait_for_gpu=False, held_only=False):
+        return self._submit(operation_id, grab=grab, wait_for_gpu=wait_for_gpu, held_only=held_only)
 
-    def retry(self, operation_id, item_keys=None, *, grab=None, wait_for_gpu=False):
-        return self._submit(operation_id, retry=True, item_keys=item_keys, grab=grab, wait_for_gpu=wait_for_gpu)
+    def retry(self, operation_id, item_keys=None, *, grab=None, wait_for_gpu=False, held_only=False):
+        return self._submit(operation_id, retry=True, item_keys=item_keys, grab=grab,
+                            wait_for_gpu=wait_for_gpu, held_only=held_only)
 
-    def _submit(self, operation_id, *, retry=False, item_keys=None, grab=None, wait_for_gpu=False):
+    def _submit(self, operation_id, *, retry=False, item_keys=None, grab=None, wait_for_gpu=False, held_only=False):
         studio = self.studio
         if grab is not None:
             try:
@@ -493,11 +495,14 @@ class Operations:
                     raise FileNotFoundError
             except OSError as exc:
                 raise HarnessError("media_invalid") from exc
-            held = [] if grab is not None or wait_for_gpu or studio._grabbing else self._held_gpus()
+            # Only legacy allocation uses the cached GPU name as a preference.
+            held = [] if held_only or grab is not None or wait_for_gpu or studio._grabbing else self._held_gpus()
             jobs = []
             for item in targets:
                 payload = dict(json.loads(item["frozen_input_json"]), operation_id=operation_id)
-                if held:
+                if held_only:
+                    payload["held_only"] = True
+                elif held:
                     preferred = payload.get("gpu")
                     pool = [preferred, *(g for g in held if g != preferred)] if preferred in held else list(held)
                     payload.update(gpu=pool[0], gpu_pool=pool)

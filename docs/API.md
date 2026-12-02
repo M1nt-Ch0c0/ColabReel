@@ -409,7 +409,9 @@ H="Authorization: Bearer $QP_TOKEN"
 
 ## 8. 工作流节点与执行
 
-`GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types` 和表示多输入的 `multiple`。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入填有序的 ID 数组，断开时写 `[]`。数组中的顺序决定参考图顺序。画布位置与步骤列表顺序均可自由调整。
+`GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types`、表示多输入的 `multiple` 和端口生效条件 `active_when`。`null` 表示始终生效，`{field, equals}` 判断配置字段是否匹配，`{field, empty: true}` 判断配置字段是否为空。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入填有序的 ID 数组，断开时写 `[]`。数组中的顺序决定参考图顺序。画布位置与步骤列表顺序均可自由调整。
+
+`POST /api/workflows` 保存模板时，服务端清空上传文件的 `asset_files`。旧模板读取时使用同一规则。从模板创建的新运行有自己的上传目录。图库作品 `round_ids` 和明确指定的 `runtime_endpoint` 可随模板复用。
 
 | 输入字段 | 接收节点 | 来源节点 |
 |---|---|---|
@@ -427,7 +429,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 就绪节点并行执行，消费者等待所有上游写入输出。各节点的实时状态在 `run.step_states`，多个节点同时运行时，兼容字段 `current_step_id` 返回其中一个节点。某个节点失败时，其下游保持等待，其他可执行分支可以完成。禁用的节点记为 `skipped`，仍依赖其输出的步骤需要先断开输入或重新启用来源。触发 `pause_after` 后，已开始的分支会先完成，再进入可编辑的暂停状态。继续会使用已提交的输出。重试指定节点会重跑该节点及其传递下游，`single_step=true` 只重跑指定节点。局部重跑要求所选范围以外的上游已完成。单独分支的执行遇到检查点或服务重启时，继续仍遵循原有范围。
 
-`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。
+`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。切换模式或临时指定手选片段时，暂停使用的连线仍存于配置。恢复相应模式或清空手选列表后，连线重新参与校验和调度。删除来源节点时也会清除暂停使用的连线。
 
 ## 创作助手接口
 
@@ -464,14 +466,18 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 | GET | `/agent/telemetry` | 返回 30 天内最近 20,000 条的脱敏聚合。 |
 | GET | `/agent/operations` | 通过 `scope_key` 筛选账本，`limit` 可选。回读每项的队列、进度与作品。 |
 | GET | `/agent/operations/{operation_id}` | 回读单个操作及其 `items`。 |
-| POST | `/agent/operations/{operation_id}/approve` | 确认后按冻结素材入队。可传与生成接口相同的 `wait_for_gpu` 和 `grab`。重复确认返回当前操作。算力未连接为 400 `colab_unauthed`，队列满为 409 `queue_full`。 |
-| POST | `/agent/operations/{operation_id}/retry-failed` | 仅重试失败项，可用 `item_keys` 指定子集，并传预提交参数。沿用冻结素材及种子，保留成功作品。 |
+| POST | `/agent/operations/{operation_id}/approve` | 确认后按冻结素材入队。可传 `held_only` 使用实时已持有的 GPU，或传 `wait_for_gpu` 和 `grab` 执行预提交。重复确认返回当前操作。算力未连接为 400 `colab_unauthed`，队列满为 409 `queue_full`。 |
+| POST | `/agent/operations/{operation_id}/retry-failed` | 仅重试失败项，可用 `item_keys` 指定子集，算力选项与批准接口相同。沿用冻结素材及种子，保留成功作品。 |
 | POST | `/agent/operations/{operation_id}/cancel` | 取消候选或关联排队与运行中任务。完成项保留。 |
 | GET | `/agent/operations/{operation_id}/refs/{slot}` | 读取操作冻结的参考图缩略图。 |
 | POST | `/agent/masks` | 传入图片 `source_id` 和 `strokes`。返回 201 与七天有效的 `mask_id`。笔刷大小与坐标归一化。 |
 | GET | `/agent/masks/{mask_id}` | 读取蒙版笔迹，供画笔编辑器恢复。 |
 
-`tool` 事件保留 `op` 并可带操作或创作台补丁。`done` 可返回 `proposals`、`run_updated`、`operations`、`composer_patch` 和 `mask_editor`。创作台用发起时的修订号校验参数补丁。
+`tool` 事件保留 `op` 并可带操作或创作台补丁。`done` 可返回 `proposals`、`run_updated`、`operations`、`composer_patch` 和 `mask_editor`。创作台用发起时的修订号校验参数补丁。聊天记录的 `operation_ids` 按本轮首次触及顺序列出操作，重复 ID 只出现一次。旧字段 `operation_id` 表示最后一次触及的操作。读取只有旧字段的历史时，服务端用该 ID 填充列表。
+
+新版工作台审批和重试会发送 `held_only: true`。实时列表为空时，普通提交按缺少已持有 GPU 处理。需要继续等卡或申请时使用显式的预提交操作。旧调用省略 `held_only` 时沿用原分配规则。回滚到旧镜像后，刷新已打开的工作台标签再批准或重试，使页面与后端使用同一版本。
+
+同一工作流可以关联多个助手会话。宿主直接调用工具时按会话绑定加载工作流。会话的 `scope` 是工作流 ID 时，以该作用域为准。使用运行 ID 作对话键的旧会话仍能访问对应的工作流。
 
 普通聊天的 `images` 按数组顺序传给宿主模型。新图使用 `{name, data_url}`，其中 `data_url` 是静态 PNG、JPEG 或 WebP 的 base64 数据 URL。每轮最多 4 张，单张最多 4 MiB、1600 万像素，原图合计最多 8 MiB。只发图片时可传空字符串 `message`。有会话编号时，成功事件和历史消息的 `attachments` 返回 `{id, name, size}`，其中 `size` 为原图字节数。同一会话重试可将这些引用原样放回 `images`。模型返回错误时，时间线上的 `error_code` 和附件可供重试。写作请求原有的 `images` 标签仍位于写作要求中。
 

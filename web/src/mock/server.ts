@@ -14,6 +14,7 @@ import type {
   ComposerPatch, ComposerPrompt, EditMask, GenerationCompute, GenerationResult, GrabOptions, MaskRecord, Operation, OperationItem,
 } from '../api/types'
 import { AGENT_COPY as C, STATIC_TOOLS, approxDuration, errorCopy, toolLabel, shotList } from '../features/workflow/agentCopy'
+import { activeFields, LEGACY_PORTS, LEGACY_TEMPLATE_FIELDS } from '../features/workflow/workflowGraph'
 
 const sec = () => Math.floor(Date.now() / 1000)
 const uid = (p: string) => p + Math.floor(Math.random() * 9000 + 1000).toString(36)
@@ -42,7 +43,7 @@ const OMNI = 'https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Qu
 const QWEN_TE = 'https://huggingface.co/Comfy-Org/Qwen-Image-2.1/blob/main/text_encoders/qwen3vl_8b_bf16.safetensors'
 const QWEN_VAE = 'https://huggingface.co/Comfy-Org/Qwen-Image-2.1/blob/main/vae/qwen_image_2.1_vae_bf16.safetensors'
 
-const STEP_CATALOG: StepCatalogItem[] = [
+const STEP_CATALOG = ([
   { type: 'asset_input', label: '视觉资产输入', icon: '🎭', category: '输入', hint: '绑定人设图、风格参考图或画廊历史作品，供后续步骤按需引用', default_config: { role: 'character', asset_files: [], round_ids: [], note: '上传角色人设图或从画廊挑选参考图' } },
   { type: 'llm_script', label: 'AI 脚本与分镜', icon: '📝', category: '规划', hint: '调用大模型撰写结构化分镜脚本', default_config: { scene_count: 3, output_format: 'storyboard', instruction: '请根据主题「{{topic}}」拆解为 {{scene_count}} 个连贯镜头。' } },
   { type: 'web_asset_fetch', label: '网页 Agent 找图', icon: '🌐', category: '检索', hint: '访问目标网页或公开图库检索参考图并下载', default_config: { url: '', search_query: '{{topic}}', scenes_from: '', instruction: '优先选择轮廓清晰、构图干净的参考图', max_images: 2 } },
@@ -50,7 +51,9 @@ const STEP_CATALOG: StepCatalogItem[] = [
   { type: 'h3_prompt', label: 'H3 多模态写视频词', icon: '✨', category: '提示词', hint: '看图把每个关键帧改写为音画同步视频提示词', default_config: { scenes_from: '', keyframe_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', num_frames: 124, instruction: '保持画面风格与角色外观一致，加入自然镜头运动与环境音。' } },
   { type: 'video_gen', label: '逐镜生成视频+音频', icon: '🎬', category: '视频', hint: '将每镜关键帧与提示词送入 MiniMax-H3 逐段生成', default_config: { scenes_from: '', keyframe_from: '', prompts_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', runtime_endpoint: '', loras: [], width: 1280, height: 768, num_frames: 124, steps: 30, cfg: 5.0, auto_offload: true } },
   { type: 'video_stitch', label: 'FFmpeg 剪辑合成', icon: '🎞️', category: '成片', hint: '统一分辨率与音轨，把全部片段合成为长视频', default_config: { clips_from: '', clip_round_ids: [], transition: 'fade', fade_s: 0.35, target_width: 1280, target_height: 768, fps: 24 } },
-]
+] satisfies StepCatalogItem[]).map(node => ({
+  ...node, input_ports: LEGACY_PORTS[node.type], template_fields: LEGACY_TEMPLATE_FIELDS[node.type] ?? [],
+}))
 const defCfg = (t: string) => STEP_CATALOG.find(s => s.type === t)!.default_config
 
 function step(id: string, type: WfStep['type'], name: string, pause: boolean, cfg: Record<string, unknown> = {}): WfStep {
@@ -305,6 +308,8 @@ function rememberMockLora(row: Lora) {
 let jobSequence = 0
 let grabSequence = 0
 let automaticGrab = false
+type DemoJobItem = { seed: number; error?: NonNullable<OperationItem['error_code']> }
+const demoJobErrors = new WeakMap<Job, NonNullable<DemoJobItem['error']>>()
 
 function startGrab(options: GrabOptions, automatic = false) {
   const { gpu_pool, poll_rounds, poll_all_proxies } = options
@@ -334,7 +339,7 @@ function stopGrab() {
   pump()
 }
 
-function enqueue(p: GeneratePayload) {
+function enqueue(p: GeneratePayload, demoItems: DemoJobItem[] = []) {
   if (!S.colab.authed) return err(400, '还没有连接 Google Colab，请先在设置里完成授权')
   const waiting = !p.runtime_endpoint && !p.workflow_run_id && (!!p.wait_for_gpu || !!p.grab || (!!S.grab && p.held_only))
   const heldOnly = !!(waiting || p.held_only || p.workflow_run_id || p.runtime_endpoint)
@@ -349,15 +354,18 @@ function enqueue(p: GeneratePayload) {
   const base = p.seed === -1 || p.seed == null ? Math.floor(Math.random() * 9_000_000) + 100_000 : p.seed
   const jobs: Job[] = []
   for (let i = 0; i < n; i++) {
+    const seed = demoItems[i]?.seed ?? base + i
     const j: Job = {
       id: 'j' + sec().toString().slice(-5) + String(++jobSequence).padStart(3, '0'),
       status: 'queued', mode: p.mode, model: p.model || (p.mode === 'video' ? 'MiniMax-H3' : 'qwen-2.1-bf16'),
       runtime_endpoint: p.runtime_endpoint || '', held_only: heldOnly,
-      workflow: p.workflow || null, gpu: p.gpu, width: p.width, height: p.height, steps: p.steps, seed: base + i,
+      workflow: p.workflow || null, gpu: p.gpu, width: p.width, height: p.height, steps: p.steps, seed,
       prompt: p.prompt, created_at: sec(), started_at: null, finished_at: null, stage: waiting ? 'waiting_for_gpu' : 'queued', progress: null,
       round_id: null, error: '',
     }
-    ;(j as Job & { _payload: GeneratePayload })._payload = { ...p, seed: base + i }
+    ;(j as Job & { _payload: GeneratePayload })._payload = { ...p, seed }
+    const demoError = demoItems[i]?.error
+    if (demoError) demoJobErrors.set(j, demoError)
     S.queue.push(j); jobs.push(publicJob(j))
   }
   log(`已入队 ${n} 个${p.mode === 'video' ? '视频' : '生图'}任务 · ${p.width}×${p.height} · ${p.gpu}`)
@@ -428,17 +436,24 @@ function advance(j: Job, i: number) {
   finish(j)
 }
 function finish(j: Job) {
-  const p = (j as Job & { _payload?: GeneratePayload })._payload
-  const r = addRound({
-    kind: j.mode, prompt: j.prompt, model: j.model, width: j.width, height: j.height, gpu: j.gpu, steps: j.steps,
-    cfg: p?.cfg, seed: j.seed, negative: p?.negative, workflow: j.workflow, num_frames: p?.num_frames,
-    loras: p?.loras, has_image: p?.has_image, chain: p?.chain, idea: p?.idea, engine: p?.engine,
-    comfy: p?.comfy, offload_mode: p?.offload_mode, auto_offload: p?.auto_offload, h3_precision: p?.h3_precision, video_task: p?.video_task,
-    duration_s: j.started_at ? sec() - j.started_at : undefined, media_duration_s: j.mode === 'video' ? Math.round(((p?.num_frames || 124) / 24) * 10) / 10 : undefined, job_id: j.id,
-  })
-  j.status = 'done'; j.stage = 'done'; j.round_id = r.id; j.finished_at = sec(); j.progress = { label: '完成', pct: 100, detail: '', rate: '' }
+  const error = demoJobErrors.get(j)
+  if (error) {
+    j.status = 'error'; j.stage = 'generating'; j.error = errorCopy(error).text; j.progress = null
+    log(`任务失败 · ${j.error}`)
+  } else {
+    const p = (j as Job & { _payload?: GeneratePayload })._payload
+    const r = addRound({
+      kind: j.mode, prompt: j.prompt, model: j.model, width: j.width, height: j.height, gpu: j.gpu, steps: j.steps,
+      cfg: p?.cfg, seed: j.seed, negative: p?.negative, workflow: j.workflow, num_frames: p?.num_frames,
+      loras: p?.loras, has_image: p?.has_image, chain: p?.chain, idea: p?.idea, engine: p?.engine,
+      comfy: p?.comfy, offload_mode: p?.offload_mode, auto_offload: p?.auto_offload, h3_precision: p?.h3_precision, video_task: p?.video_task,
+      duration_s: j.started_at ? sec() - j.started_at : undefined, media_duration_s: j.mode === 'video' ? Math.round(((p?.num_frames || 124) / 24) * 10) / 10 : undefined, job_id: j.id,
+    })
+    j.status = 'done'; j.stage = 'done'; j.round_id = r.id; j.progress = { label: '完成', pct: 100, detail: '', rate: '' }
+    log(`任务完成 · 作品 #${+r.id}`)
+  }
+  j.finished_at = sec()
   S.history.unshift(j); S.running = S.running.filter(r => r !== j)
-  log(`任务完成 · 作品 #${+r.id}`)
   pump()
 }
 
@@ -511,7 +526,6 @@ function wfLog(r: WfRun, msg: string) { r.logs.push(new Date().toLocaleTimeStrin
 
 function execStep(r: WfRun, st: WfStep): Record<string, unknown> {
   const cfg = st.config
-  const prev = (type: string) => r.workflow.steps.filter(s => s.type === type).map(s => r.step_states[s.id]?.output).find(Boolean)
   if (st.type === 'llm_script') {
     if (cfg.output_format === 'text') return { format: 'text', text: r.topic }
     const n = Math.max(1, Math.min(8, +cfg.scene_count || 3))
@@ -528,7 +542,7 @@ function execStep(r: WfRun, st: WfStep): Record<string, unknown> {
     return { source_url: cfg.url || '', search_query: cfg.search_query || r.topic, page_summary: '检索到构图清晰的参考图', images, count: images.length }
   }
   if (st.type === 'image_gen') {
-    const sc = (prev('llm_script')?.scenes as { title: string; keyframe_prompt: string }[]) || [{ title: '单帧', keyframe_prompt: r.topic }]
+    const sc = (r.step_states[cfg.scenes_from]?.output?.scenes as { title: string; keyframe_prompt: string }[]) || [{ title: '单帧', keyframe_prompt: r.topic }]
     const items = sc.slice(0, +cfg.max_scenes || 6).map((s, i) => {
       const round = addRound({ kind: 'image', prompt: s.keyframe_prompt || r.topic, model: String(cfg.model || 'qwen-2.1-bf16'), width: +cfg.width || 1280, height: +cfg.height || 768, gpu: String(cfg.gpu || 'A100'), steps: +cfg.steps || 35, cfg: +cfg.cfg || 5, seed: 1000 + i })
       return { round_id: round.id, title: s.title, scene_index: i + 1 }
@@ -537,10 +551,11 @@ function execStep(r: WfRun, st: WfStep): Record<string, unknown> {
   }
   if (st.type === 'h3_prompt' || st.type === 'video_gen') {
     const state = r.step_states
-    const source = cfg.workflow === 'ref2va' && cfg.video_from ? state[cfg.video_from] : null
+    const videoFrom = activeFields(st, STEP_CATALOG).some(([field]) => field === 'video_from') && cfg.video_from
+    const source = videoFrom ? state[videoFrom] : null
     const clips: { scene_index: number; round_id: string; title?: string }[] = source?.output.final_round_id
       ? [{ scene_index: 1, round_id: source.output.final_round_id }] : source?.output.items || []
-    if (cfg.workflow === 'ref2va' && cfg.video_from && (source?.status !== 'done' || !clips.length)) throw Error('上游步骤没有可用的视频产出')
+    if (videoFrom && (source?.status !== 'done' || !clips.length)) throw Error('上游步骤没有可用的视频产出')
     const prompts = state[cfg.prompts_from]?.output.items || []
     const keyframes = state[cfg.keyframe_from]?.output.items || []
     const scenes = state[cfg.scenes_from]?.output.scenes || []
@@ -567,10 +582,12 @@ function execStep(r: WfRun, st: WfStep): Record<string, unknown> {
     return { items, round_ids: items.map(it => it.round_id), count: items.length }
   }
   if (st.type === 'video_stitch') {
-    const clips = (prev('video_gen')?.items as { round_id: string }[]) || []
-    const ids = [...clips.map(c => c.round_id), ...((cfg.clip_round_ids as string[]) || [])]
+    const fromUpstream = activeFields(st, STEP_CATALOG).some(([field]) => field === 'clips_from')
+    const clips: string[] = fromUpstream ? r.step_states[cfg.clips_from]?.output?.round_ids ?? [] : cfg.clip_round_ids
+    const ids = clips.filter(id => S.rounds.some(round => round.id === id && round.kind === 'video'))
+    if (!ids.length) throw Error('没有找到可拼接的视频作品')
     const round = addRound({ kind: 'video', prompt: `[长视频工作流成片] ${r.topic || r.workflow.name}`, model: 'Workflow Studio · FFmpeg', width: +cfg.target_width || 1280, height: +cfg.target_height || 768, workflow: 'stitch', media_duration_s: ids.length * 5 })
-    return { final_round_id: round.id, source_rounds: ids, clip_count: ids.length || 1, duration_s: (ids.length || 1) * 5, transition: cfg.transition || 'fade', width: +cfg.target_width || 1280, height: +cfg.target_height || 768 }
+    return { final_round_id: round.id, source_rounds: ids, clip_count: ids.length, duration_s: ids.length * 5, transition: cfg.transition || 'fade', width: +cfg.target_width || 1280, height: +cfg.target_height || 768 }
   }
   return {}
 }
@@ -772,41 +789,19 @@ function submitMockOperation(op: Operation, items: OperationItem[], retry: boole
   if (!items.length) return ok(op)
   if (!S.colab.authed) return agentError(400, 'colab_unauthed')
   if (S.queue.length + items.length > 12) return agentError(409, 'queue_full')
-  if (compute.wait_for_gpu || compute.grab || S.grab) {
-    const p = { mode: op.kind, prompt: op.references[0]?.label || op.model, negative: '', loras: [], has_image: false,
-      gpu: compute.grab?.gpu_pool[0] ?? 'A100', gpu_pool: [], poll_rounds: 1, poll_all_proxies: false,
-      width: op.width, height: op.height, steps: 35, cfg: 5, seed: items[0].seq, count: items.length,
-      num_frames: op.num_frames ?? undefined, ...compute, wait_for_gpu: true }
-    const result = enqueue(p)
-    if (result.status !== 202) return agentError(result.status, 'invalid_argument')
-    const { jobs } = result.json as GenerationResult
-    items.forEach((item, index) => Object.assign(item, { job_id: jobs[index].id, state: 'queued', error_code: null }))
-    updateMockOperation(op)
-    return ok(structuredClone(op))
-  }
-  for (const item of items) {
-    const id = mockId('j', 24)
-    Object.assign(item, { job_id: id, state: 'queued', error_code: null })
-    setTimeout(() => {
-      if (item.job_id !== id || item.state !== 'queued') return
-      item.state = 'running'
-      updateMockOperation(op)
-    }, retry ? 100 : 320)
-    setTimeout(() => {
-      if (item.job_id !== id || item.state !== 'running') return
-      if (!retry && op.total >= 3 && item.seq > 2) {
-        item.state = 'failed'
-        item.error_code = item.seq % 2 ? 'media_invalid' : 'model_error'
-      } else {
-        const round = addRound({ kind: op.kind, model: op.model, width: op.width, height: op.height,
-          prompt: op.references[0]?.label ?? '', seed: item.seq })
-        item.state = 'done'
-        item.round_id = round.id
-        op.results = op.items.flatMap(row => row.round_id ? [{ id: row.round_id, thumb: S.urls[row.round_id], label: round.prompt }] : [])
-      }
-      updateMockOperation(op)
-    }, retry ? 480 : 850 + (item.seq - 1) * 1050)
-  }
+  const waiting = !!(compute.wait_for_gpu || compute.grab || S.grab)
+  const held = S.colab.sessions.find(s => GPUS.some(g => g.id === s.gpu))
+  const payload = { mode: op.kind, prompt: op.references[0]?.label || op.model, negative: '', loras: [], has_image: false,
+    gpu: compute.grab?.gpu_pool[0] ?? held?.gpu ?? 'A100', gpu_pool: [], poll_rounds: 1, poll_all_proxies: false,
+    width: op.width, height: op.height, steps: 35, cfg: 5, seed: items[0].seq, count: items.length,
+    num_frames: op.num_frames ?? undefined, ...compute, wait_for_gpu: waiting }
+  const demoItems: DemoJobItem[] = items.map(({ seq }) => ({ seed: seq,
+    error: !waiting && !retry && seq > 2 ? (seq % 2 ? 'media_invalid' : 'model_error') : undefined,
+  }))
+  const result = enqueue(payload, demoItems)
+  if (result.status !== 202) return agentError(result.status, result.status === 409 ? 'busy' : 'invalid_argument')
+  const { jobs } = result.json as GenerationResult
+  items.forEach((item, index) => Object.assign(item, { job_id: jobs[index].id, state: 'queued', error_code: null }))
   updateMockOperation(op)
   return ok(structuredClone({ ...op, needs_compute: !S.colab.authed }))
 }
@@ -820,6 +815,7 @@ function mockOperationRoute(method: string, id: string | undefined, action: stri
       if (!job || job.status === 'queued' || job.status === item.state) continue
       item.state = job.status === 'error' ? 'failed' : job.status
       item.round_id = job.round_id
+      if (item.state === 'failed') item.error_code = (job.started_at !== null ? demoJobErrors.get(job) : undefined) ?? 'internal_error'
       if (job.round_id) op.results.push({ id: job.round_id, thumb: S.urls[job.round_id], label: job.prompt })
       changed = true
     }
@@ -834,6 +830,7 @@ function mockOperationRoute(method: string, id: string | undefined, action: stri
   if (!op) return agentError(404, 'not_found')
   if (method === 'GET' && !action) return ok(view(op))
   if (method !== 'POST') return agentError(404, 'not_found')
+  view(op)
   if (action === 'approve') return submitMockOperation(op, op.items.filter(i => i.state === 'awaiting_approval'), false, body<GenerationCompute>(raw))
   if (action === 'retry-failed') {
     const { item_keys: keys, ...compute } = body<GenerationCompute & { item_keys?: string[] }>(raw)
@@ -841,7 +838,6 @@ function mockOperationRoute(method: string, id: string | undefined, action: stri
     return submitMockOperation(op, op.items.filter(i => i.state === 'failed' && (!keys || keys.includes(i.item_key))), true, compute)
   }
   if (action === 'cancel') {
-    view(op)
     for (const item of op.items) if (['awaiting_approval', 'queued', 'running', 'unknown'].includes(item.state)) {
       const job = [...S.queue, ...S.running].find(j => j.id === item.job_id)
       if (job) cancelJob(job)
@@ -1113,6 +1109,7 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
       const rows = conversations.get(id) ?? []
       const exchanges = (action === 'timeline' ? rows : rows.filter(row => row.state === 'done')).map(row => ({
         id: row.id, user: row.user, answer: row.answer, tools: row.tools, state: row.state, operation_id: row.operation_id,
+        operation_ids: row.operation_ids?.length ? row.operation_ids : row.operation_id ? [row.operation_id] : [],
         attachments: row.attachments ?? [],
         ...(action === 'timeline' ? { instructions: row.instructions, images: row.images, error_code: row.error_code } : {}),
         proposals: row.proposals?.flatMap(item => {
@@ -1240,7 +1237,8 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
       for (const [id, data] of files) savedFiles.set(id, data)
       chatImages.set(key, savedFiles)
       conversations.set(key, [...(conversations.get(key) ?? []).slice(-23),
-        { id: exchangeId, user: turn.message, answer, attachments, tools, state: 'done', proposals: cards, operation_id: operation?.operation_id }])
+        { id: exchangeId, user: turn.message, answer, attachments, tools, state: 'done', proposals: cards,
+          operation_id: operation?.operation_id, operation_ids: operation ? [operation.operation_id] : [] }])
       const effScope = scopeKey || key
       for (const s of mockSessions.values()) {
         if (s.scope === effScope) s.active = false
@@ -1717,7 +1715,9 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
     if (seg.length === 1 && method === 'POST') {
       const b = body<Partial<WfDef>>(raw)
       if (!b.name?.trim() || !b.steps?.length) return err(400, '模板需要名称和至少一个步骤')
-      const wf: WfDef = { ...b, id: 'wf_' + uid(''), builtin: false, name: b.name!, description: b.description || '', steps: b.steps! }
+      const steps = b.steps.map(step => step.config && typeof step.config === 'object' && 'asset_files' in step.config
+        ? { ...step, config: { ...step.config, asset_files: [] } } : step)
+      const wf: WfDef = { ...b, id: 'wf_' + uid(''), builtin: false, name: b.name, description: b.description || '', steps }
       S.wfCustom.unshift(wf); return ok({ ok: true, workflow: wf, custom: S.wfCustom })
     }
     if (seg[1] === 'runs') {

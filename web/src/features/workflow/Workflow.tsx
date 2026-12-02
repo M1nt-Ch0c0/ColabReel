@@ -141,18 +141,13 @@ type OutputShot = Partial<Record<ShotField, string>> & {
 }
 const outputKey = (id: string, field: ShotField) => id + ':' + field
 
-function templateSteps(steps: WfStep[]): WfStep[] {
-  // Uploaded filenames belong to a run. Gallery round IDs can be reused across runs.
-  return steps.map(s => s.type === 'asset_input' ? { ...s, config: { ...s.config, asset_files: [] } } : s)
-}
-
 /** 未落库的模板草稿：编辑主题和步骤，点运行时才创建运行记录 */
 function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: string) => void; selection: Selection }) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
-  const [wf, setWf] = useState(() => ({ ...tpl, steps: templateSteps(tpl.steps) }))
+  const [wf, setWf] = useState(tpl)
   const [files, setFiles] = useState<Record<string, File[]>>({})
   const [requestId] = useState(newRequestId)
   const attempted = useRef(false)
@@ -483,7 +478,7 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
         name,
         description: run.workflow.description,
         default_topic: topic,
-        steps: templateSteps(run.workflow.steps),
+        steps: run.workflow.steps,
         ...(run.workflow.variables ? { variables: run.workflow.variables } : {}),
       })
       toast('已存为模板', 'ok'); loadWf()

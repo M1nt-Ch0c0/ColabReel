@@ -399,15 +399,7 @@ def image_engine(body: dict) -> str:
     return "comfyui" if engine == "comfyui" else "diffusers"
 
 
-def normalize_job(body: dict) -> dict:
-    """Validate a /api/generate body. Raises ValueError with a user-facing message."""
-    mode = "video" if body.get("mode") == "video" else "image"
-    d = DEFAULTS[mode]
-    prompt = str(body.get("prompt") or "").strip()
-    if not prompt:
-        raise ValueError("提示词不能为空")
-    if len(prompt) > LIMITS["prompt_max"]:
-        raise ValueError(f"提示词超过 {LIMITS['prompt_max']} 字")
+def _gpu_pool(body: dict, *, default: str, fallback_error: str) -> list[str]:
     valid_gpus = {g["id"] for g in GPUS}
     raw_pool = body.get("gpu_pool")
     gpu_pool: list[str] = []
@@ -419,12 +411,23 @@ def normalize_job(body: dict) -> dict:
             if gid not in gpu_pool:
                 gpu_pool.append(gid)
     if gpu_pool:
-        gpu = gpu_pool[0]
-    else:
-        gpu = str(body.get("gpu") or DEFAULTS["gpu"]).upper().strip()
-        if gpu not in valid_gpus:
-            raise ValueError("不支持的 GPU 类型")
-        gpu_pool = [gpu]
+        return gpu_pool
+    gpu = str(body.get("gpu") or default).upper().strip()
+    if gpu not in valid_gpus:
+        raise ValueError(fallback_error)
+    return [gpu]
+
+
+def normalize_job(body: dict) -> dict:
+    """Validate a /api/generate body. Raises ValueError with a user-facing message."""
+    mode = "video" if body.get("mode") == "video" else "image"
+    d = DEFAULTS[mode]
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("提示词不能为空")
+    if len(prompt) > LIMITS["prompt_max"]:
+        raise ValueError(f"提示词超过 {LIMITS['prompt_max']} 字")
+    gpu_pool = _gpu_pool(body, default=DEFAULTS["gpu"], fallback_error="不支持的 GPU 类型")
 
     try:
         width = snap_size(as_int(body.get("width"), d["width"]) or d["width"])
@@ -449,7 +452,7 @@ def normalize_job(body: dict) -> dict:
 
     job: dict[str, Any] = {
         "mode": mode,
-        "gpu": gpu,
+        "gpu": gpu_pool[0],
         "gpu_pool": gpu_pool,
         "poll_rounds": poll_rounds,
         "poll_all_proxies": as_bool(body.get("poll_all_proxies", False), "poll_all_proxies"),
@@ -558,21 +561,7 @@ def normalize_idle_minutes(raw: Any) -> int:
 
 def normalize_grab(body: dict) -> dict:
     """Validate a settings grab-card request."""
-    valid_gpus = {g["id"] for g in GPUS}
-    raw_pool = body.get("gpu_pool")
-    gpu_pool: list[str] = []
-    if isinstance(raw_pool, list):
-        for item in raw_pool:
-            gid = str(item or "").upper().strip()
-            if gid not in valid_gpus:
-                raise ValueError(f"不支持的 GPU 类型：{gid}")
-            if gid not in gpu_pool:
-                gpu_pool.append(gid)
-    if not gpu_pool:
-        gpu = str(body.get("gpu") or "").upper().strip()
-        if gpu not in valid_gpus:
-            raise ValueError("请先选择要抢的 GPU")
-        gpu_pool = [gpu]
+    gpu_pool = _gpu_pool(body, default="", fallback_error="请先选择要抢的 GPU")
     try:
         poll_rounds = int(
             clamp(

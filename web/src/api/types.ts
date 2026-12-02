@@ -68,7 +68,8 @@ export interface Limits {
   prompt_max: number; negative_max: number; upload_max_mb: number; video_upload_max_mb: number; queue_max: number
 }
 
-export interface PortSpec { source_types: StepType[]; multiple: boolean }
+export type PortCondition = { field: string; equals: string } | { field: string; empty: true }
+export interface PortSpec { source_types: StepType[]; multiple: boolean; active_when?: PortCondition | null }
 export interface StepCatalogItem {
   type: StepType; label: string; icon: string; category: string; hint: string; default_config: Record<string, unknown>
   input_ports?: Record<string, PortSpec>; template_fields?: string[]
@@ -106,7 +107,7 @@ export interface Job {
 export interface ColabSession { name: string; gpu: string; shape: string; endpoint: string }
 export type ResourceReport = Wire['ResourceReport']
 export type GrabOptions = Omit<Wire['GrabResult'], 'ok'>
-export type GenerationCompute = { wait_for_gpu?: boolean; grab?: GrabOptions }
+export type GenerationCompute = Pick<Wire['OperationApproval'], 'held_only' | 'wait_for_gpu'> & { grab?: GrabOptions }
 export interface GpuHealth { status: 'ok' | 'unavailable' | 'error'; at: number; code?: number }
 export interface ColabStatus {
   authed: boolean; ok: boolean; email: string; balance: number | null; rate_per_hour: number | null
@@ -161,7 +162,7 @@ export interface CleanupResult { matched: string[]; count: number; bytes: number
 export interface GeneratePayload extends GenerationCompute {
   mode: Mode; prompt: string; negative: string; idea?: string
   gpu: string; gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean
-  runtime_endpoint?: string; held_only?: boolean; workflow_run_id?: string
+  runtime_endpoint?: string; workflow_run_id?: string
   width: number; height: number; steps: number; cfg: number; seed: number; count: number; loras: Lora[]
   has_image: boolean
   engine?: Engine; model?: string; chain?: boolean

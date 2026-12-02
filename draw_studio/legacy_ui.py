@@ -2682,11 +2682,28 @@ function stepCatalogFor(type){
 }
 function upstreamOptions(steps, curIdx, types, selectedVal){
   const sources = steps.filter((s, i) => i !== curIdx && (!types || types.includes(s.type)));
-  return '<option value="">（无 / 手动）</option>' + sources.map(s =>
+  const missing = selectedVal && !sources.some(s => s.id === selectedVal);
+  return '<option value="">（无 / 手动）</option>' +
+    (missing ? `<option selected value="${esc(selectedVal)}">${esc(selectedVal)} · 来源不可用</option>` : '') + sources.map(s =>
     `<option value="${esc(s.id)}" ${s.id === selectedVal ? 'selected' : ''}>${esc(s.name)} (${esc(s.id)})</option>`
   ).join('');
 }
 const workflowPorts = ['scenes_from','keyframe_from','prompts_from','clips_from','video_from','ref_sources','extra_ref_sources'];
+const legacyPortConditions = {
+  video_from:{field:'workflow', equals:'ref2va'},
+  extra_ref_sources:{field:'workflow', equals:'ref2va'},
+  clips_from:{field:'clip_round_ids', empty:true},
+};
+function workflowPortActive(step, field){
+  const ports = stepCatalogFor(step.type).input_ports;
+  if (ports && !(field in ports)) return false;
+  const activeWhen = ports?.[field]?.active_when;
+  const condition = activeWhen === undefined ? legacyPortConditions[field] : activeWhen;
+  if (!condition) return true;
+  const value = step.config[condition.field];
+  if ('equals' in condition) return value === condition.equals;
+  return Array.isArray(value) ? !value.length : !value;
+}
 function disconnectWorkflowSource(steps, source){
   const templates = {llm_script:['instruction'], web_asset_fetch:['url','search_query','instruction'],
     image_gen:['prompt_template'], h3_prompt:['instruction']};
@@ -2727,13 +2744,17 @@ function renderStepConfigHTML(step, idx, steps, run){
     };
     if (cfg.workflow === 'fl2va') return gallerySelect('image', 'last_frame_round_id', '尾帧');
     if (cfg.workflow !== 'ref2va') return '';
-    const refs = new Set(cfg.extra_ref_sources || []);
-    const sources = steps.filter(s => s.id !== step.id && ['asset_input','web_asset_fetch','image_gen'].includes(s.type));
-    const upstream = steps.some(s => s.id !== step.id && ['video_gen', 'video_stitch'].includes(s.type)) || cfg.video_from;
+    const imagesActive = workflowPortActive(step, 'extra_ref_sources');
+    const refs = new Set(imagesActive ? cfg.extra_ref_sources || [] : []);
+    const sources = imagesActive ? steps.filter(s => s.id !== step.id && ['asset_input','web_asset_fetch','image_gen'].includes(s.type)) : [];
+    for (const id of refs) if (!sources.some(s => s.id === id)) sources.push({id, name:id + ' · 来源不可用'});
+    const videoActive = workflowPortActive(step, 'video_from');
+    const videoFrom = videoActive && cfg.video_from;
+    const upstream = videoActive && (videoFrom || steps.some(s => s.id !== step.id && ['video_gen', 'video_stitch'].includes(s.type)));
     return `<div class="g2">${upstream ? `<label class="f">上游参考视频<select data-wfc="${sid}:video_from" ${dis}>
       ${upstreamOptions(steps, idx, ['video_gen', 'video_stitch'], cfg.video_from)}</select></label>` : ''}
-      ${cfg.video_from ? '' : gallerySelect('video', 'video_round_id', '参考视频')}
-      ${cfg.video_round_id || cfg.video_from ? `<label class="f">参考视频用途<select data-wfc="${sid}:video_task" ${dis}>
+      ${videoFrom ? '' : gallerySelect('video', 'video_round_id', '参考视频')}
+      ${cfg.video_round_id || videoFrom ? `<label class="f">参考视频用途<select data-wfc="${sid}:video_task" ${dis}>
         ${[['edit','翻修原片'],['continue','续拍下一段'],['motion','白模 + 人设']].map(([k,l]) => `<option value="${k}" ${k === (cfg.video_task || 'edit') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
       </div>${sources.length ? '<label class="f">上游参考图（按选择顺序）</label>' : ''}
       <div class="chips">${sources.map(s => `<label class="pchip ${refs.has(s.id)?'on':''}"><input type="checkbox" data-wfref="${sid}:${esc(s.id)}" ${refs.has(s.id)?'checked':''} ${dis}>${esc(s.name)}</label>`).join('')}</div>`;
@@ -2841,7 +2862,7 @@ function renderStepConfigHTML(step, idx, steps, run){
   if (step.type === 'video_stitch'){
     return `
       <div class="g3">
-        <div><label class="f" style="margin-top:0">片段来源</label><select data-wfc="${sid}:clips_from" ${dis}>${upstreamOptions(steps, idx, ['video_gen'], cfg.clips_from || '')}</select></div>
+        ${workflowPortActive(step, 'clips_from') ? `<div><label class="f" style="margin-top:0">片段来源</label><select data-wfc="${sid}:clips_from" ${dis}>${upstreamOptions(steps, idx, ['video_gen'], cfg.clips_from || '')}</select></div>` : ''}
         <div><label class="f" style="margin-top:0">转场</label><select data-wfc="${sid}:transition" ${dis}>
           <option value="fade" ${cfg.transition!=='cut'?'selected':''}>交叉淡入淡出</option>
           <option value="cut" ${cfg.transition==='cut'?'selected':''}>硬切</option>
@@ -3527,9 +3548,7 @@ function bind(){
         st.config[key] = val;
         saveWorkflowRunSoon();
         if (key === 'video_from' && val) st.config.video_round_id = '';
-        if (key === 'workflow' && val !== 'ref2va') { st.config.video_from = ''; st.config.extra_ref_sources = []; }
-        if (key === 'clip_round_ids' && val.length) st.config.clips_from = '';
-        if (key === 'workflow' || key === 'video_round_id' || key === 'video_from') renderWorkflowCanvas();
+        if (['workflow', 'video_round_id', 'video_from', 'clip_round_ids'].includes(key)) renderWorkflowCanvas();
       }
     }
   });

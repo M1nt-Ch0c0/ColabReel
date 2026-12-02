@@ -383,10 +383,16 @@ class StudioV3Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.wf.create_run({"workflow": {"name": "无效配置", "steps": [{"type": kind, "config": config}]}})
         # Direct API callers can still explicitly order candidates, independent of the editor's dropdown.
-        job = normalize_job({"prompt": "fixture", "gpu": "L4", "gpu_pool": ["A100", "H100"], "poll_all_proxies": "false"})
+        options = {"gpu": "L4", "gpu_pool": [" a100 ", "H100", "a100"], "poll_all_proxies": "false"}
+        job = normalize_job({"prompt": "fixture", **options})
+        grab = normalize_grab(options)
         self.assertEqual(job["gpu"], "A100")
+        self.assertEqual(job["gpu_pool"], grab["gpu_pool"])
+        self.assertEqual(grab["gpu_pool"], ["A100", "H100"])
+        self.assertEqual((job["poll_rounds"], grab["poll_rounds"]), (1, 2))
         self.assertIs(job["poll_all_proxies"], False)
-        self.assertIs(normalize_grab({"gpu_pool": ["L4"], "poll_all_proxies": "false"})["poll_all_proxies"], False)
+        self.assertIs(grab["poll_all_proxies"], False)
+        self.assertEqual(normalize_grab({"gpu": " l4 ", "gpu_pool": []})["gpu_pool"], ["L4"])
 
     def test_legacy_workflow_options_reach_worker(self):
         wf, _ = self.wf.save_workflow({"name": "旧版参数", "steps": [
