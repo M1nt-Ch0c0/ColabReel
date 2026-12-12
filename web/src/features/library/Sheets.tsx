@@ -1,3 +1,4 @@
+import { adjacentRound, galleryResults } from './gallery'
 // 作品库相关弹层：清理、回收站、灯箱、A/B 对比、挑选参考图。
 import { motion } from 'motion/react'
 import { ChevronLeft, ChevronRight, Download, Film, GitCompare, ImagePlus, RotateCcw, Star, Trash2, Wind, X } from 'lucide-react'
@@ -133,10 +134,14 @@ export function Lightbox() {
   const setViewing = useStore(s => s.setViewing)
   const [id, setId] = useState(String(args.id || ''))
   const r = rounds.find(x => x.id === id)
-  const i = rounds.findIndex(x => x.id === id)
-  const go = (d: number) => { if (!rounds.length) return; const n = rounds[(i + d + rounds.length) % rounds.length]; setId(n.id); setViewing(n.id) }
+  const filter = useStore(s => s.galleryFilter)
+  const results = galleryResults(rounds, filter)
+  const go = (d: number) => {
+    const next = adjacentRound(results, id, d)
+    if (next) { setId(next.id); setViewing(next.id) }
+  }
   useEffect(() => {
-    const k = (e: KeyboardEvent) => { if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1) }
+    const k = (e: KeyboardEvent) => { if (e.target instanceof HTMLVideoElement) return; if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1) }
     document.addEventListener('keydown', k); return () => document.removeEventListener('keydown', k)
   })
   if (!r) return null
@@ -152,8 +157,10 @@ export function Lightbox() {
           <a className="iconbtn" href={media.download(r.id)} download aria-label="下载"><Download size={16} /></a>
           <button className="iconbtn" onClick={close} aria-label="关闭"><X size={16} /></button>
         </div>
-        <button className="vnav l" onClick={() => go(-1)} aria-label="上一张"><ChevronLeft size={22} /></button>
-        <button className="vnav r" onClick={() => go(1)} aria-label="下一张"><ChevronRight size={22} /></button>
+        {results.some(item => item.id !== id) && <>
+          <button className="vnav l" onClick={() => go(-1)} aria-label="上一张"><ChevronLeft size={22} /></button>
+          <button className="vnav r" onClick={() => go(1)} aria-label="下一张"><ChevronRight size={22} /></button>
+        </>}
       </div>
     </Scrim>
   )
@@ -165,7 +172,7 @@ export function CompareSheet() {
   const rounds = useStore(s => s.rounds)
   const imgs = rounds.filter(r => r.kind === 'image')
   const [a, setA] = useState(String(args.a || args.id || imgs[0]?.id || ''))
-  const [b, setB] = useState(String(args.b || imgs.find(r => r.id !== (args.a || args.id))?.id || ''))
+  const [b, setB] = useState(String(args.b || imgs.find(r => r.id !== a)?.id || ''))
   const [pos, setPos] = useState(50)
   const box = useRef<HTMLDivElement>(null)
   const ra = imgs.find(r => r.id === a), rb = imgs.find(r => r.id === b)
@@ -173,20 +180,28 @@ export function CompareSheet() {
   return (
     <Modal title="A / B 对比" icon={<GitCompare size={16} />} onClose={close} wide>
       <div className="g2">
-        <select value={a} onChange={e => setA(e.target.value)}>{imgs.map(r => <option key={r.id} value={r.id}>A · {rid(r.id)} {r.prompt.slice(0, 24)}</option>)}</select>
-        <select value={b} onChange={e => setB(e.target.value)}>{imgs.map(r => <option key={r.id} value={r.id}>B · {rid(r.id)} {r.prompt.slice(0, 24)}</option>)}</select>
+        <select aria-label="对比图 A" value={a} onChange={e => setA(e.target.value)}>{imgs.map(r => <option key={r.id} value={r.id}>A · {rid(r.id)} {r.prompt.slice(0, 24)}</option>)}</select>
+        <select aria-label="对比图 B" value={b} onChange={e => setB(e.target.value)}>{imgs.map(r => <option key={r.id} value={r.id}>B · {rid(r.id)} {r.prompt.slice(0, 24)}</option>)}</select>
       </div>
       {ra && rb ? (
-        <div ref={box} className="compare" style={{ aspectRatio: `${ra.width || 1}/${ra.height || 1}` }}
+        <div ref={box} className="compare" role="slider" tabIndex={0}
+          aria-label="对比分隔线" aria-valuenow={Math.round(pos)} aria-valuemin={0} aria-valuemax={100}
+          onKeyDown={e => {
+            const values: Record<string, number> = { ArrowLeft: pos - 5, ArrowRight: pos + 5, Home: 0, End: 100 }
+            if (!Object.hasOwn(values, e.key)) return
+            e.preventDefault()
+            setPos(Math.min(100, Math.max(0, values[e.key])))
+          }}
+          style={{ aspectRatio: `${ra.width || 1}/${ra.height || 1}` }}
           onPointerDown={e => { (e.target as HTMLElement).setPointerCapture(e.pointerId); move(e.clientX) }}
           onPointerMove={e => { if (e.buttons) move(e.clientX) }}>
-          <img src={media.round(rb.id, rb.mtime)} alt="B" />
-          <img src={media.round(ra.id, ra.mtime)} alt="A" style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }} />
+          <img src={media.round(rb.id, rb.mtime)} alt="B" draggable={false} />
+          <img src={media.round(ra.id, ra.mtime)} alt="A" draggable={false} style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }} />
           <span className="cmp-line" style={{ left: `${pos}%` }}><i /></span>
           <span className="cmp-tag l">A</span><span className="cmp-tag r">B</span>
         </div>
       ) : <div className="empty"><b>至少需要两张图片</b></div>}
-      <p className="help">拖动画面里的分隔线查看细节差异。</p>
+      <p className="help">拖动分隔线或用左右方向键查看细节。</p>
     </Modal>
   )
 }

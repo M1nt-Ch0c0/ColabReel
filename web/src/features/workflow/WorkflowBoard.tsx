@@ -155,6 +155,7 @@ export function WorkflowBoard({ binding, change, selection, run, local, onAct, r
   function inspect(id: string) {
     const header = document.getElementById('workflow-step-' + id)
     if (!header) return
+    select(id)
     if (header.getAttribute('aria-expanded') !== 'true') header.click()
     header.scrollIntoView({ block: 'center' })
     header.focus({ preventScroll: true })
@@ -170,14 +171,14 @@ export function WorkflowBoard({ binding, change, selection, run, local, onAct, r
       <NodeFields step={step} run={run} disabled={disabled} local={local?.(step.id)} onAct={onAct}
         onChange={next => change({ ...wf, steps: wf.steps.map(s => s.id === step.id ? next : s) })} />
       {result && step.type !== 'asset_input' && Object.keys(result).length > 0 && <button type="button" className="graph-result" onClick={() => inspect(step.id)}>
-        {thumb && <img src={thumb} alt="" />}查看产出{result.scenes?.length ? ' · ' + result.scenes.length + ' 镜' : ''}<ChevronRight size={12} />
+        {thumb && <img src={thumb} alt="" />}{C.board.inspectResult}{result.scenes?.length ? ' · ' + result.scenes.length + ' 镜' : ''}<ChevronRight size={12} />
       </button>}
     </div>] as const
   }))
   return <>
     <section className="graph-shell glass" aria-label={C.board.title}>
       <header className="graph-heading">
-        <GitBranch size={16} /><h3>{C.board.title}</h3><span className="grow" />
+        <GitBranch size={16} /><h3 id="workflow-graph" tabIndex={-1}>{C.board.title}</h3><span className="grow" />
         <button className="graph-vars" aria-expanded={showVars} aria-controls={variablesId} onClick={() => setShowVars(value => !value)}>
           {C.board.variables}<span className="tabular">{Object.keys(wf.variables ?? {}).length}</span><ChevronDown size={13} />
         </button>

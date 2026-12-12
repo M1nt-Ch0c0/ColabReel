@@ -1,4 +1,4 @@
-// 程序化生成的示例图片：渐变 + 几何图形 + 噪点，不依赖外部资源。
+// 离线演示用分镜，按种子绘制天际线、远山和水面倒影。
 // 每张图带固定种子，刷新后保持一致，方便截图验收。
 
 function mulberry(seed: number) {
@@ -14,39 +14,54 @@ export function makeArt({ w, h, seed, label, video }: ArtOpts): string {
   c.width = Math.round(w * scale); c.height = Math.round(h * scale)
   const g = c.getContext('2d')!
   const rnd = mulberry(seed * 997 + 17)
-  const hue = Math.floor(rnd() * 360)
-  const hue2 = (hue + 40 + Math.floor(rnd() * 80)) % 360
-  const bg = g.createLinearGradient(0, 0, c.width, c.height)
-  bg.addColorStop(0, `hsl(${hue} 46% 42%)`)
-  bg.addColorStop(0.55, `hsl(${(hue + 18) % 360} 40% 30%)`)
-  bg.addColorStop(1, `hsl(${hue2} 38% 22%)`)
-  g.fillStyle = bg; g.fillRect(0, 0, c.width, c.height)
-
-  g.globalAlpha = 0.55
-  for (let i = 0; i < 3; i++) {
-    const cx = rnd() * c.width, cy = rnd() * c.height
-    const rad = g.createRadialGradient(cx, cy, 0, cx, cy, Math.max(c.width, c.height) * 0.6)
-    rad.addColorStop(0, `hsla(${(hue + i * 30) % 360} 70% 70% / .55)`)
-    rad.addColorStop(1, 'transparent')
-    g.fillStyle = rad; g.fillRect(0, 0, c.width, c.height)
-  }
-  g.globalAlpha = 1
-
-  g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = Math.max(2, c.width / 220)
-  const n = 4 + Math.floor(rnd() * 4)
-  for (let k = 0; k < n; k++) {
+  const { width, height } = c
+  const city = seed % 3 === 0
+  const hue = [222, 185, 345, 255, 207, 22][Math.abs(seed) % 6]
+  const skyline = height * (.58 + rnd() * .16)
+  const sun = width * (.25 + rnd() * .5)
+  const bg = g.createLinearGradient(0, 0, 0, height)
+  bg.addColorStop(0, `hsl(${hue} 52% 29%)`)
+  bg.addColorStop(.38, `hsl(${hue + 14} 63% 72%)`)
+  bg.addColorStop(.61, seed % 2 ? '#ffa989' : '#ffdfb2')
+  bg.addColorStop(1, `hsl(${hue} 48% 20%)`)
+  g.fillStyle = bg
+  g.fillRect(0, 0, width, height)
+  g.fillStyle = '#fff1c8'
+  g.beginPath()
+  g.arc(sun, skyline - height * .26, Math.min(width, height) * (.09 + rnd() * .1), 0, 2 * Math.PI)
+  g.fill()
+  for (let layer = 0; layer < 4; layer++) {
+    const ink = `hsla(${hue + layer * 3} 47% ${46 - layer * 11}% / ${.54 + .15 * layer})`
+    g.fillStyle = ink
     g.beginPath()
-    const x0 = rnd() * c.width * 0.3, y0 = rnd() * c.height
-    g.moveTo(x0, y0)
-    for (let s = 0; s < 3; s++) g.quadraticCurveTo(rnd() * c.width, rnd() * c.height, rnd() * c.width, rnd() * c.height)
-    g.stroke()
+    g.moveTo(0, skyline)
+    for (let x = 0; x < width; ) {
+      const span = width * (.012 + rnd() * .057)
+      const rise = Math.abs(x - sun) / width
+      const y = skyline - height * ((3 - layer) * .046 + (rise * .55 + .12) * (.3 + rnd() * .7))
+      g.lineTo(x, y)
+      if (city) {
+        g.lineTo(x + span, y)
+        g.fillStyle = '#ffedbe'
+        for (let i = 0; i < 14; i++) g.fillRect(x + rnd() * span, y + rnd() * (skyline - y), 2, 2)
+        g.fillStyle = ink
+      }
+      x += span
+    }
+    g.lineTo(width, skyline - height * .24)
+    g.lineTo(width, skyline)
+    g.fill()
   }
-  if (rnd() > 0.4) {
-    g.globalAlpha = 0.8
-    g.fillStyle = `hsla(${hue2} 30% 92% / .75)`
-    const bx = c.width * (0.15 + rnd() * 0.4), by = c.height * (0.25 + rnd() * 0.35)
-    g.beginPath(); g.ellipse(bx, by, c.width * 0.13, c.height * 0.22, rnd() * 0.4, 0, Math.PI * 2); g.fill()
-    g.globalAlpha = 1
+  g.save()
+  g.translate(0, skyline)
+  g.scale(1, -1)
+  g.globalAlpha = .58
+  g.drawImage(c, 0, 0, width, skyline, 0, -skyline, width, skyline)
+  g.restore()
+  for (let i = 0; i < 120; i++) {
+    const y = rnd() * (height - skyline)
+    g.fillStyle = i % 2 ? '#ffe29b8a' : '#fff0da'
+    g.fillRect(sun + (rnd() - .5) * (12 + y * .68), skyline + y, 1 + rnd() * 21, 1.3)
   }
   if (video) {
     g.fillStyle = 'rgba(0,0,0,.45)'; g.beginPath()

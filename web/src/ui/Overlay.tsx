@@ -1,4 +1,4 @@
-// 弹层、抽屉、确认框、轻提示。全部走 spring，reduced-motion 时退化为瞬间切换。
+// 弹层、抽屉、确认框、轻提示。抽屉跟随遮罩淡入，保持控件位置稳定。
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
 import { useEffect, useId, useState, type ReactNode } from 'react'
@@ -40,15 +40,12 @@ export function Modal({ title, icon, onClose, children, foot, wide }: { title: s
 }
 
 export function Drawer({ title, icon, onClose, children }: { title: string; icon?: ReactNode; onClose: () => void; children: ReactNode }) {
-  const reduce = useReducedMotion()
   return (
     <Scrim onClose={onClose} align="end">
-      <motion.aside className="drawer glass" role="dialog" aria-modal="true" aria-label={title}
-        initial={reduce ? false : { x: 40, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={reduce ? { opacity: 0 } : { x: 30, opacity: 0 }}
-        transition={reduce ? instant : spring}>
+      <aside className="drawer glass" role="dialog" aria-modal="true" aria-label={title}>
         <header className="mh"><span className="mh-ic">{icon}</span><h3>{title}</h3><span className="grow" /><button className="iconbtn" onClick={onClose} aria-label="关闭"><X size={16} /></button></header>
         <div className="mb">{children}</div>
-      </motion.aside>
+      </aside>
     </Scrim>
   )
 }

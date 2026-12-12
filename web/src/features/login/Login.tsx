@@ -1,15 +1,18 @@
-import { motion } from 'motion/react'
+import { Eye, EyeOff } from 'lucide-react'
+import scene from '../../assets/shot.svg'
+import './login.css'
 import { useState } from 'react'
 import { api } from '../../api/client'
 import { BrandMark, PRODUCT_NAME, PRODUCT_TAGLINE } from '../../ui/Brand'
 
 export function Login() {
+  const [visible, setVisible] = useState(false)
   const [pw, setPw] = useState('')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!pw) return
+    if (!pw || busy) return
     setBusy(true); setErr('')
     try {
       await api.login(pw)
@@ -23,16 +26,28 @@ export function Login() {
     setBusy(false)
   }
   return (
-    <div className="login">
-      <motion.form className="login-card glass" onSubmit={submit} initial={{ opacity: 0, y: 16, scale: .98 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ type: 'spring', stiffness: 260, damping: 26 }}>
-        <BrandMark large />
-        <h1>{PRODUCT_NAME}</h1>
-        <p className="dim">{PRODUCT_TAGLINE}</p>
-        <input type="password" autoFocus value={pw} onChange={e => setPw(e.target.value)} placeholder="访问密码" aria-label="访问密码" autoComplete="current-password" />
-        {err && <span className="bad-text">{err}</span>}
-        <button className="btn primary go" disabled={busy || !pw}>{busy ? <span className="spinner" /> : '进入'}</button>
-        {__MOCK__ && <small className="dim">mock 模式下任意密码都能进入</small>}
-      </motion.form>
-    </div>
+    <main className="login">
+      <div className="login-panel">
+        <div className="login-shot">
+          <img src={scene} alt="" />
+          <p>{PRODUCT_TAGLINE}</p>
+        </div>
+        <form className="login-card" onSubmit={submit}>
+          <BrandMark large />
+          <h1>{PRODUCT_NAME}</h1>
+          <label htmlFor="password">工作台访问密码</label>
+          <div className="login-password">
+            <input id="password" type={visible ? 'text' : 'password'} autoFocus value={pw}
+              onChange={e => setPw(e.target.value)} placeholder="访问密码" aria-label="访问密码" autoComplete="current-password" />
+            <button type="button" className="iconbtn" onClick={() => setVisible(!visible)} aria-label={visible ? '隐藏密码' : '显示密码'}>
+              {visible ? <EyeOff size={17} /> : <Eye size={17} />}
+            </button>
+          </div>
+          {err && <span className="bad-text" role="alert">{err}</span>}
+          <button className="btn primary go" disabled={busy || !pw}>{busy ? '正在登录…' : '进入工作台'}</button>
+          {__MOCK__ && <small className="dim">演示模式，输入任意密码即可体验。</small>}
+        </form>
+      </div>
+    </main>
   )
 }

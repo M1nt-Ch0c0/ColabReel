@@ -239,7 +239,7 @@ function status(since: number): Status {
 
 function config(): Config {
   return {
-    version: '4.0-mock', gpus: GPUS, image_models: MODELS, recent_models: S.recentModels,
+    version: '本地演示 · 样例素材', gpus: GPUS, image_models: MODELS, recent_models: S.recentModels,
     video_workflows: VIDEO_WF,
     video_offload_modes: [
       { id: 'auto', label: '自动', hint: '按任务规划卸载' },

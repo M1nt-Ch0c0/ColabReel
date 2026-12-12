@@ -1,6 +1,6 @@
 // 顶栏：品牌、工作台切换、算力状态、主题、日志、设置。
 import { AnimatePresence, motion } from 'motion/react'
-import { Clapperboard, Film, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
+import { Bot, Clapperboard, Cloud, Workflow, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
 import { useSyncExternalStore } from 'react'
 import { api } from '../api/client'
 import { isGrabbing, useStore } from '../store/store'
@@ -49,14 +49,16 @@ export function Topbar() {
   const bal = colab?.balance == null ? null : Number(colab.balance).toFixed(1)
 
   return (
-    <header className={cx('topbar glass', session && 'with-resources')}>
+    <header className={cx('topbar', session && 'with-resources')}>
       <div className="topbar-main">
-      <div className="brand"><BrandMark />{PRODUCT_NAME}<small title={cfg?.version}>{cfg?.version}</small></div>
+      <div className="brand"><BrandMark /><strong>{PRODUCT_NAME}</strong><small title={cfg?.version}>{cfg?.version}</small></div>
       <Seg ariaLabel="工作台" value={ws} onChange={v => setWs(v as Workspace)} options={[
-        { id: 'image', label: <span className="hide-sm">生图</span>, icon: <ImageIcon size={15} /> },
-        { id: 'video', label: <span className="hide-sm">视频</span>, icon: <Clapperboard size={15} /> },
-        { id: 'workflow', label: <span>工作流{(wfStatus === 'running' || wfStatus === 'paused') && <em className={cx('nav-badge', wfStatus === 'paused' && 'warn')} title={wfStatus === 'paused' ? '待审核' : '运行中'}>{wfStatus === 'paused' && '待审核 '}{wfDone}/{wfTotal}</em>}</span>, icon: <Film size={15} /> },
+        { id: 'image', label: <span>生图</span>, icon: <ImageIcon size={16} /> },
+        { id: 'video', label: <span>视频</span>, icon: <Clapperboard size={16} /> },
+        { id: 'workflow', label: <span>工作流{(wfStatus === 'running' || wfStatus === 'paused') && <em className={cx('nav-badge', wfStatus === 'paused' && 'warn')} title={wfStatus === 'paused' ? '待审核' : '运行中'}>{wfStatus === 'paused' && '待审核 '}{wfDone}/{wfTotal}</em>}</span>, icon: <Workflow size={17} /> },
       ]} />
+      </div>
+      <div className="compute-state">
       <button className="status-pill btn-pill" onClick={() => open('settings', { focus: 'compute' })}
         title={statusError || st?.error || '查看算力与抢卡进度'}>
         <i className={cx('dot', statusError ? 'warn' : PHASE_DOT[phase])} />
@@ -70,31 +72,31 @@ export function Topbar() {
         )}
       </AnimatePresence>
       </div>
-      {session ? <CardMonitor key={session.endpoint} session={session} sessions={held} select={selectMonitor} /> : <span className="grow" />}
+      {session ? <CardMonitor key={session.endpoint} session={session} sessions={held} select={selectMonitor} /> : null}
       <div className="topbar-actions">
       {dsh && (
-        <button className="status-pill btn-pill" onClick={() => open('settings', { focus: 'host' })}
+        <button className="status-pill btn-pill" aria-label={dsh.connected ? '助手端已连' : '连接助手端'} onClick={() => open('settings', { focus: 'host' })}
           title={dsh.connected ? '查看助手端连接与默认模型' : '在设置中连接本机助手端'}>
-          <i className={cx('dot', dsh.connected ? (dsh.routable ? 'ok' : 'warn') : 'warn')} />
-          <span className="hide-sm">{dsh.connected ? '助手端已连' : '连接助手端'}</span>
+          <Bot className="compact-icon" size={17} /><i className={cx('dot', dsh.connected ? (dsh.routable ? 'ok' : 'warn') : 'warn')} />
+          <span className="connection-label">{dsh.connected ? '助手端已连' : '连接助手端'}</span>
         </button>
       )}
       <button className="status-pill btn-pill" onClick={() => open('settings')} title="Colab 账号与算力">
-        <i className={cx('dot', !colab?.authed ? 'warn' : !colab.ok ? 'bad' : colab.any_running ? 'busy' : 'ok')} />
-        <span className="hide-sm">{!colab?.authed ? '连接 Colab' : !colab.ok ? 'Colab 异常' : colab.any_running ? `${colab.sessions.length} 台 · ${Number(colab.rate_per_hour || 0).toFixed(1)} CU/h` : `余额 ${bal ?? '?'} CU`}</span>
+        <Cloud className="compact-icon" size={17} /><i className={cx('dot', !colab?.authed ? 'warn' : !colab.ok ? 'bad' : colab.any_running ? 'busy' : 'ok')} />
+        <span className="connection-label">{!colab?.authed ? '连接 Colab' : !colab.ok ? 'Colab 异常' : colab.any_running ? `${colab.sessions.length} 台 · ${Number(colab.rate_per_hour || 0).toFixed(1)} CU/h` : `余额 ${bal ?? '?'} CU`}</span>
       </button>
       {ws !== 'workflow' && (
-        <button className={cx('status-pill btn-pill lib-toggle', libOpen && 'on')} onClick={() => setLibOpen(!libOpen)} title="作品库 (G)" aria-pressed={libOpen}>
-          <LayoutGrid size={14} /><span className="hide-sm">作品库</span><span className="tabular dim">{roundCount}</span>
+        <button className={cx('status-pill btn-pill lib-toggle', libOpen && 'on')} onClick={() => setLibOpen(!libOpen)} title="作品库 (G)" aria-label="作品库" aria-pressed={libOpen}>
+          <LayoutGrid size={16} /><span className="library-label">作品库</span><span className="tabular dim">{roundCount}</span>
         </button>
       )}
-      <button className="iconbtn" onClick={() => open('logs')} title="实时日志 (L)"><ScrollText size={16} />{logs.length > 0 && <span className="badge-dot" />}</button>
+      <button className="iconbtn" onClick={() => open('logs')} title="实时日志 (L)" aria-label="实时日志"><ScrollText size={17} />{logs.length > 0 && <span className="badge-dot" />}</button>
       <ThemeToggle />
-      <button className="iconbtn" onClick={() => open('settings')} title="设置"><Settings size={16} /></button>
+      <button className="iconbtn" onClick={() => open('settings')} title="设置"><Settings size={17} /></button>
       <button className="iconbtn" title="退出登录" onClick={async () => {
         try { await api.logout(); location.hash = 'login' }
         catch (e) { useStore.getState().toast(e instanceof Error ? e.message : '退出失败', 'err') }
-      }}><LogOut size={16} /></button>
+      }}><LogOut size={17} /></button>
       </div>
     </header>
   )
@@ -114,7 +116,7 @@ function ThemeToggle() {
   return (
     <button className="iconbtn" onClick={() => setTheme(isDark ? 'light' : 'dark')}
       title="切换亮色 / 暗色" aria-label={isDark ? '切换到亮色' : '切换到暗色'}>
-      {isDark ? <Sun size={16} /> : <Moon size={16} />}
+      {isDark ? <Sun size={17} /> : <Moon size={17} />}
     </button>
   )
 }

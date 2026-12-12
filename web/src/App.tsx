@@ -1,9 +1,10 @@
+import { adjacentRound, galleryResults } from './features/library/gallery'
 import { AnimatePresence, motion } from 'motion/react'
 import { X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { selectPollInterval, useStore } from './store/store'
 import { Topbar } from './ui/Topbar'
-import { ConfirmHost } from './ui/Overlay'
+import { ConfirmHost, useConfirm } from './ui/Overlay'
 import { Composer } from './features/studio/Composer'
 import { Stage } from './features/studio/Stage'
 import { Library } from './features/library/Library'
@@ -85,21 +86,21 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   usePasteUpload()
 
   if (bootError) return <div className="boot"><b>连不上服务</b><span className="dim">{bootError}</span><button className="btn" onClick={() => location.reload()}>重试</button></div>
-  if (!booted) return <div className="boot"><span className="spinner" /></div>
+  if (!booted) return <div className="boot" role="status"><span className="spinner" />正在打开工作台</div>
 
   return (
     <div className="app">
       <Topbar />
       <AnimatePresence mode="wait" initial={false}>
         <motion.main key={ws === 'workflow' ? 'wf' : 'studio'} className={cx('workspace', ws === 'workflow' && 'is-wf')}
-          initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.2 }}>
+          initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
           {ws === 'workflow' ? <WorkflowWorkspace /> : (
             <>
               <Composer />
               <Stage />
               <AnimatePresence initial={false}>
                 {libOpen && (
-                  <motion.aside key="lib" className="lib-dock glass" initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 24 }}
+                  <motion.aside key="lib" className="lib-dock" aria-label="作品库" initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 24 }}
                     transition={{ type: 'spring', stiffness: 380, damping: 34 }}>
                     <Library />
                   </motion.aside>
@@ -151,20 +152,25 @@ function useShortcuts() {
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
       const s = useStore.getState()
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { if (!s.sheet && s.workspace !== 'workflow') { e.preventDefault(); s.generate() } return }
-      if ((e.target as HTMLElement).matches('input,textarea,select') || s.sheet) return
-      const vis = s.rounds.filter(r => (!s.galleryFilter.kind || r.kind === s.galleryFilter.kind) && (!s.galleryFilter.starred || r.starred))
+      if (s.sheet || document.querySelector('.scrim:not([inert])') || useConfirm.getState().open || e.defaultPrevented || e.isComposing) return
+      if (e.target instanceof Element && e.target.closest('[contenteditable], .workflow-agent, [role="dialog"]')) return
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && s.workspace !== 'workflow') {
+        e.preventDefault()
+        if (s.status?.phase !== 'stopping') void s.generate()
+        return
+      }
+      if ((e.target as HTMLElement).matches('input,textarea,select,video') || e.altKey || e.metaKey || e.ctrlKey) return
+      const k = e.key.toLowerCase()
+      if (k === 'l') { s.openSheet('logs'); return }
+      if (s.workspace === 'workflow') return
       const cur = s.rounds.find(r => r.id === s.viewing)
       if (e.key === 'Escape') { if (s.selecting) useStore.setState({ selecting: false, selected: [] }); else s.setViewing(null); return }
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-        if (!vis.length) return
-        const i = vis.findIndex(r => r.id === s.viewing)
-        const d = e.key === 'ArrowLeft' ? -1 : 1
-        s.setViewing(vis[i < 0 ? 0 : (i + d + vis.length) % vis.length].id); return
+        const next = adjacentRound(galleryResults(s.rounds, s.galleryFilter), s.viewing, e.key === 'ArrowLeft' ? -1 : 1)
+        if (next) { e.preventDefault(); s.setViewing(next.id) }
+        return
       }
-      const k = e.key.toLowerCase()
-      if (k === 'l') { s.openSheet('logs'); return }
-      if (k === 'g' && s.workspace !== 'workflow') { s.setLibraryOpen(!s.libraryOpen); return }
+      if (k === 'g') { s.setLibraryOpen(!s.libraryOpen); return }
       if (!cur) return
       if (k === 's') { await api.star([cur.id], !cur.starred); s.loadRounds() }
       else if (k === 'f') s.openSheet('lightbox', { id: cur.id })

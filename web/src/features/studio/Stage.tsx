@@ -1,11 +1,14 @@
-// 舞台：当前作品、生成进度、任务队列。作品浮在玻璃面上，是整个界面的视觉中心。
+import scene from '../../assets/shot.svg'
+import { adjacentRound, galleryResults } from '../library/gallery'
+import { ImportMedia } from '../library/ImportMedia'
+import './stage.css'
 import { AnimatePresence, motion } from 'motion/react'
-import { Brush, ChevronLeft, ChevronRight, Copy, Crop, Download, Expand, Film, GitCompare, ImageIcon, RefreshCw, Scissors, Star, Trash2, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { Brush, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, Download, Expand, Film, Frame, Images, PenLine, GitCompare, ImageIcon, RefreshCw, Scissors, Star, Trash2, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, media } from '../../api/client'
 import { videoOffloadMode } from '../../api/types'
 import type { EditMask, Job, Round } from '../../api/types'
-import { ago, clock, cx, now, rid } from '../../lib/util'
+import { ago, clock, cx, now, ratio, rid } from '../../lib/util'
 import { comfyDraftFields, useStore } from '../../store/store'
 import { useConfirm, useTick } from '../../ui/Overlay'
 
@@ -21,36 +24,109 @@ export function Stage() {
   const job = status?.current
   useTick(1000)
 
-  const visible = rounds.filter(r => (!filter.kind || r.kind === filter.kind) && (!filter.starred || r.starred) && (!filter.q || `${r.prompt} ${r.id} ${r.model}`.toLowerCase().includes(filter.q.toLowerCase())))
-  const current = viewing ? rounds.find(r => r.id === viewing) || null : null
-  const idx = current ? visible.findIndex(r => r.id === current.id) : -1
-  const step = (d: number) => { if (!visible.length) return; const i = idx < 0 ? 0 : (idx + d + visible.length) % visible.length; setViewing(visible[i].id) }
+  const visible = useMemo(() => galleryResults(rounds, filter), [rounds, filter])
+  const current = rounds.find(r => r.id === viewing)
+  const step = (d: number) => {
+    const next = adjacentRound(visible, viewing, d)
+    if (next) setViewing(next.id)
+  }
+  const width = useStore(s => s.draft.width)
+  const height = useStore(s => s.draft.height)
+  const size = current || job || { width, height }
 
   return (
-    <section className="stage">
-      <div className="stage-frame glass">
+    <section id="preview" tabIndex={-1} className="stage" aria-label="作品预览">
+      <header className="stage-heading">
+        <Frame size={16} /><h2>{current ? `作品 ${rid(current.id)}` : job ? '生成进度' : '画面预览'}</h2>
+        <button className="stage-return mini-link" onClick={() => document.getElementById('studio-prompt')?.focus()}>返回提示词</button>
+        <span className="grow" />
+        {!!size.width && !!size.height && <span className="stage-size">{size.width} × {size.height}<span>{ratio(size.width, size.height)}</span></span>}
+        {current && <button className="iconbtn sm" onClick={() => setViewing(null)} title="收起" aria-label="收起作品"><X size={15} /></button>}
+      </header>
+      <div className="stage-frame">
         <AnimatePresence mode="wait">
-          {job && !current ? <Progress key="progress" job={job} /> : current ? <Viewer key={current.id} round={current} onStep={step} hasNav={visible.length > 1} /> : <EmptyStage key="empty" hasHistory={rounds.length > 0} />}
+          {job && !current ? <Progress key="progress" job={job} /> : current ? <Viewer key={current.id} round={current} onStep={step} hasNav={visible.some(r => r.id !== viewing)} /> : <EmptyStage key="empty" hasHistory={visible.length > 0} />}
         </AnimatePresence>
       </div>
       {job && current && <div className="stage-progress"><Progress job={job} compact /></div>}
       {status?.running.slice(1).map(other => <div className="stage-progress" key={other.id}><Progress job={other} compact /></div>)}
       <Queue />
-      {current && <ActionBar round={current} />}
+      {current && <ActionBar key={current.id} round={current} />}
       <FailedJobs />
+      {!!rounds.length && <Filmstrip results={visible} filtered={!!(filter.q || filter.kind || filter.starred)} />}
     </section>
   )
 }
 
 function EmptyStage({ hasHistory }: { hasHistory: boolean }) {
-  const setLibOpen = useStore(s => s.setLibraryOpen)
+  const video = useStore(s => s.workspace === 'video')
+  const focusPrompt = () => {
+    const prompt = document.getElementById('studio-prompt')
+    prompt?.focus({ preventScroll: true })
+    prompt?.scrollIntoView({ block: 'center' })
+  }
   return (
     <motion.div className="stage-empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-      <span className="stage-mark"><Film size={26} /></span>
-      <h3>{hasHistory ? '选一张作品，或直接生成新的' : '从左边开始'}</h3>
-      <p>{hasHistory ? '作品库里已有作品，点开缩略图即可在这里查看。' : '选好模型，填写提示词并提交，成品会留在作品库里。'}</p>
-      {hasHistory && <button className="btn sm" onClick={() => setLibOpen(true)}>打开作品库</button>}
+      <div className="sample-frame"><img src={scene} alt="" /></div>
+      <h3>{video ? '构思下一个镜头' : '从一句描述开始'}</h3>
+      <p>{hasHistory ? '选择下方作品继续编辑，或填写提示词生成新作品。' :
+        video ? '描述场景和动作，也可以导入素材来续拍。' : '填写提示词生成图片，或导入素材进行编辑。'}</p>
+      <div className="row">
+        <button className="btn" onClick={focusPrompt}><PenLine size={14} />写提示词</button>
+        <ImportMedia stage />
+      </div>
     </motion.div>
+  )
+}
+
+/** 限制同时挂载的缩略图数量，键盘导航时跟随选中的作品。 */
+function Filmstrip({ results, filtered }: { results: Round[]; filtered: boolean }) {
+  const viewing = useStore(s => s.viewing)
+  const setViewing = useStore(s => s.setViewing)
+  const setLibraryOpen = useStore(s => s.setLibraryOpen)
+  const open = useStore(s => s.libraryOpen)
+  const strip = useRef<HTMLDivElement>(null)
+  const index = results.findIndex(r => r.id === viewing)
+  const start = Math.max(0, Math.min(index - 12, results.length - 24))
+  useEffect(() => {
+    const rail = strip.current
+    if (!rail) return
+    const active = rail.querySelector<HTMLElement>('[aria-current="true"]')
+    if (!active) { rail.scrollLeft = 0; return }
+    const reveal = () => {
+      const left = active.offsetLeft - rail.scrollLeft
+      if (left < 0) rail.scrollLeft += left
+      else if (left + active.offsetWidth > rail.clientWidth) rail.scrollLeft += left + active.offsetWidth - rail.clientWidth
+    }
+    reveal()
+    const resize = new ResizeObserver(reveal)
+    resize.observe(rail)
+    return () => resize.disconnect()
+  }, [viewing, index, start])
+  return (
+    <section className="filmstrip" aria-label="底片带">
+      <div className="reel-heading">
+        <Images size={15} />
+        <h3>{filtered ? '筛选结果' : '最近作品'}</h3>
+        <span className="dim">{results.length}</span>
+        {filtered && <button className="mini-link" onClick={() => useStore.setState({ galleryFilter: { q: '', kind: '', starred: false } })}>清除筛选</button>}
+        <span className="grow" />
+        <button className="btn ghost sm" onClick={() => setLibraryOpen(!open)}>{open ? '收起作品库' : '打开作品库'}<ChevronRight size={14} /></button>
+      </div>
+      {!!results.length && <div className="reel-frames" ref={strip}>
+        {results.slice(start, start + 24).map(r => (
+          <button key={r.id} aria-current={r.id === viewing} onClick={() => setViewing(r.id)}
+            title={r.prompt} aria-label={`预览${r.kind === 'video' ? '视频' : '图片'} ${rid(r.id)}`}
+            draggable onDragStart={e => e.dataTransfer.setData('text/x-round', r.id)}>
+            {r.has_thumb || __MOCK__ || (r.kind === 'image' && r.bytes <= 512 * 1024)
+              ? <img loading="lazy" draggable={false} src={media.thumb(r)} alt="" />
+              : <i>{r.kind === 'video' ? <Film size={18} /> : <ImageIcon size={18} />}</i>}
+            <span>{r.kind === 'video' && <Film size={11} />}{rid(r.id)}</span>
+            {r.starred && <Star size={12} fill="currentColor" />}
+          </button>
+        ))}
+      </div>}
+    </section>
   )
 }
 
@@ -202,11 +278,7 @@ function ActionBar({ round }: { round: Round }) {
   const copy = async () => { try { await navigator.clipboard.writeText(round.prompt); toast('提示词已复制', 'ok') } catch { toast('复制失败', 'err') } }
 
   return (
-    <div className="actionbar glass">
-      <div className="ab-title">
-        <b>{rid(round.id)}</b>
-        <span className="dim">{round.kind === 'video' ? '视频' : '图片'} · {round.width}×{round.height} · {round.model} · {ago(round.created_at)}</span>
-      </div>
+    <div className="actionbar">
       <div className="ab-actions">
         <button className={cx('btn sm', round.starred && 'starred')} onClick={star} title="收藏 (S)"><Star size={14} />{round.starred ? '已收藏' : '收藏'}</button>
         {round.kind === 'image' && <button className="btn sm" onClick={() => asRef('first')}><ImageIcon size={14} />设为参考</button>}
@@ -223,21 +295,23 @@ function ActionBar({ round }: { round: Round }) {
         {round.workflow !== 'stitch' && !['import', 'frame', 'clip', 'crop'].includes(round.media_operation || '') && <button className="btn sm" onClick={reuse}><RefreshCw size={14} />复用参数</button>}
         <a className="btn sm" href={media.download(round.id)} download><Download size={14} />下载</a>
         <button className="btn sm danger" onClick={del}><Trash2 size={14} />删除</button>
-        <button className="btn sm ghost" onClick={() => setViewing(null)} title="收起"><X size={14} /></button>
       </div>
-      <div className="ab-prompt"><button className="iconbtn sm" onClick={copy} title="复制提示词"><Copy size={13} /></button><span>{round.prompt}</span></div>
-      <div className="ab-tags">
-        {round.seed != null && <span className="tag">seed {round.seed}</span>}
-        {round.steps != null && <span className="tag">{round.steps} 步</span>}
-        {round.cfg != null && <span className="tag">CFG {round.cfg}</span>}
-        {round.gpu && <span className="tag">{round.gpu}</span>}
-        {round.workflow && <span className="tag">{round.workflow}</span>}
-        {round.num_frames != null && <span className="tag">{round.num_frames} 帧</span>}
-        {round.media_duration_s != null && <span className="tag">片长 {+round.media_duration_s.toFixed(2)} 秒</span>}
-        {round.duration_s != null && round.workflow !== 'stitch' && <span className="tag">生成用时 {round.duration_s} 秒</span>}
-        {round.source_rounds?.map(id => <span key={id} className="tag">来源 {rid(id)}</span>)}
-        {(round.loras || []).map((l, i) => <span className="tag" key={i}>{l.repo_id.split('/').pop()} ×{l.scale}</span>)}
-      </div>
+      <details className="ab-info">
+        <summary><ChevronDown size={14} />作品信息<span>{round.model}</span><span>{ago(round.created_at)}</span></summary>
+        <div className="ab-prompt"><button className="iconbtn sm" onClick={copy} title="复制提示词"><Copy size={13} /></button><span>{round.prompt}</span></div>
+        <div className="ab-tags">
+          {round.seed != null && <span className="tag">seed {round.seed}</span>}
+          {round.steps != null && <span className="tag">{round.steps} 步</span>}
+          {round.cfg != null && <span className="tag">CFG {round.cfg}</span>}
+          {round.gpu && <span className="tag">{round.gpu}</span>}
+          {round.workflow && <span className="tag">{round.workflow}</span>}
+          {round.num_frames != null && <span className="tag">{round.num_frames} 帧</span>}
+          {round.media_duration_s != null && <span className="tag">片长 {+round.media_duration_s.toFixed(2)} 秒</span>}
+          {round.duration_s != null && round.workflow !== 'stitch' && <span className="tag">生成用时 {round.duration_s} 秒</span>}
+          {round.source_rounds?.map(id => <span key={id} className="tag">来源 {rid(id)}</span>)}
+          {(round.loras || []).map((l, i) => <span className="tag" key={i}>{l.repo_id.split('/').pop()} ×{l.scale}</span>)}
+        </div>
+      </details>
     </div>
   )
 }

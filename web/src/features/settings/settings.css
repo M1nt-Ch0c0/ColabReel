@@ -1,0 +1,176 @@
+/* 目录始终可见，表单在同一个滚动区域内。 */
+.drawer .mb:has(> .settings-nav),
+.drawer .mb:has(> .console-tools) {
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.settings-nav {
+  display: flex;
+  flex: none;
+  padding: 0 14px;
+  background: var(--shade);
+  border-bottom: 1px solid var(--line);
+}
+.settings-nav button {
+  flex: 1;
+  height: 42px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 550;
+}
+.settings-nav button:hover { color: var(--fg); }
+.settings-nav button:focus-visible { outline-offset: -3px; }
+.settings-nav button[aria-current] { color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
+.settings-scroll {
+  flex: 1;
+  position: relative;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-inline: 22px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.settings-group { outline: none; }
+.settings-group + .settings-group, .settings-group .sect + .sect { border-top: 1px solid var(--line); }
+.settings-group .sect { padding: 20px 0; gap: 11px; }
+.settings-group .sect h4 { margin: 0; font-size: 15px; gap: 8px; }
+.settings-group h4 svg { color: var(--muted); }
+.settings-group .row > .btn { flex-shrink: 0; }
+.settings-group .btn.primary { min-height: 36px; justify-content: center; }
+.settings-group .kv { grid-template-columns: minmax(6em, max-content) minmax(0, 1fr); gap: 7px 16px; }
+.settings-group .tag { white-space: normal; }
+.settings-group .help { margin: 0; font-size: 12.5px; color: var(--muted); }
+.settings-group details > .help { margin-top: 10px; }
+.settings-group .seg button { flex: 1; justify-content: center; }
+.settings-group code {
+  flex: 1;
+  color: var(--fg-soft);
+  background: var(--shade);
+  border-radius: var(--r-sm);
+  font: 12px/1.55 var(--mono);
+  padding: 7px 10px;
+  user-select: all;
+}
+.settings-group summary { cursor: pointer; color: var(--accent); font-weight: 550; }
+.settings-group details > .row { margin-top: 10px; }
+
+/* 列表左侧的数字表示后端实际尝试 GPU 的顺序。 */
+.sess-list { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.grab-feedback { display: flex; align-items: center; gap: 10px; padding: 12px; border-radius: var(--r); background: var(--accent-soft); }
+.grab-feedback.failed { background: var(--warn-soft); }
+.grab-feedback > div { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.grab-feedback span { color: var(--fg-soft); font-size: 12px; }
+.grab-heading { margin-top: 4px; }
+.grab-heading .dim { font-size: 12px; }
+.grab-list { border: 1px solid var(--line); border-radius: var(--r); }
+.grab-row { display: flex; align-items: center; }
+.grab-row + .grab-row { border-top: 1px solid var(--line); }
+.grab-row:first-child { border-radius: var(--r) var(--r) 0 0; }
+.grab-row:last-child { border-radius: 0 0 var(--r) var(--r); }
+.grab-choice {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 12px;
+  min-width: 0;
+  min-height: 50px;
+  padding: 8px 12px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+}
+.grab-choice:disabled { color: var(--muted); }
+.grab-choice:hover:not(:disabled) { background: var(--shade); }
+.grab-index {
+  flex: none;
+  display: grid;
+  width: 21px;
+  height: 21px;
+  place-items: center;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  font-size: 12px;
+  font-weight: 620;
+}
+.grab-row.on .grab-index { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.grab-choice .gpu-main { display: grid; gap: 1px 6px; grid-template-columns: 1fr auto; align-items: center; }
+.grab-choice .gpu-main b, .grab-choice .gpu-main small { grid-column: 1; white-space: normal; }
+.grab-choice .tag { grid-column: 2; grid-row: 1; }
+.grab-choice .tag + .tag { grid-row: 2; }
+.ord-btns { display: flex; gap: 2px; margin-right: 6px; }
+.ord-btns button {
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border-radius: var(--r-sm);
+  border: 0;
+  width: 32px;
+  height: 32px;
+}
+.ord-btns button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+.ord-btns button:disabled { opacity: .35; }
+.settings-group .grow-btn { flex: 1 0 auto; }
+.idle-times { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+.idle-times .chip { justify-content: center; padding: 0; height: 32px; }
+
+.proxy-list:empty { display: none; }
+.proxy-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 0; }
+.proxy-row + .proxy-row { border-top: 1px solid var(--line); }
+.proxy-main { display: grid; gap: 3px; flex: 1 1 210px; min-width: 0; }
+.proxy-acts { display: flex; gap: 3px; align-items: center; }
+.proxy-form { display: grid; gap: 12px; padding: 14px; border-radius: var(--r); background: var(--shade); }
+
+/* 实时日志和滚动控制分离，向上翻阅时保留当前位置。 */
+.console-tools, .console-tracker {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 16px;
+  font-size: 13px;
+}
+.console-tools .iconbtn { flex: none; }
+.console-tracker { justify-content: space-between; }
+.logbox.console-lines {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+  padding: 10px 0;
+  border-block: 1px solid var(--line);
+  border-radius: 0;
+  font: 12px/1.65 var(--mono);
+  word-break: normal;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.console-lines > div { padding: 5px 16px; }
+.console-lines > div + div { border-top: 1px solid var(--line); }
+.console-lines > .bad-text { background: var(--bad-soft); }
+.console-lines > .console-empty { padding-block: 32px; color: var(--muted); font: 14px/1.6 var(--font); text-align: center; }
+.console-lines:focus-visible { outline-offset: -2px; }
+
+@media (max-width: 500px) {
+  .settings-scroll { padding-inline: 14px; }
+  .settings-scroll :is(input, select), .console-tools input { font-size: 16px; }
+  .settings-nav { padding-inline: 4px; }
+  .settings-group .sect { padding-block: 16px; }
+  .settings-group .kv { grid-template-columns: max-content minmax(0, 1fr); }
+  .settings-group .btn.sm, .settings-group .chip, .settings-group summary { min-height: 36px; }
+  .settings-group summary { line-height: 36px; }
+  .settings-group .seg button { padding-inline: 6px; height: 36px; }
+  .idle-times { grid-template-columns: repeat(3, 1fr); }
+  .grab-choice { padding-inline: 9px; gap: 8px; }
+  .grab-choice .gpu-main { grid-template-columns: 1fr; justify-items: start; }
+  .grab-choice .tag, .grab-choice .tag + .tag { grid-area: auto; }
+  .ord-btns button { width: 37px; height: 40px; }
+  .proxy-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .proxy-acts { justify-content: flex-end; }
+  .console-tools, .console-tracker { padding: 8px 12px; }
+  .console-tools .iconbtn, .settings-group .iconbtn { width: 36px; height: 36px; }
+}

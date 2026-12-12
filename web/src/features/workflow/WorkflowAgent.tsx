@@ -1,6 +1,6 @@
 import {
   ArrowUpDown, Check, CircleAlert, ChevronRight, Eye, History,
-  MessageSquare, Minus, PanelRight, Play, SquarePen, Workflow, X,
+  MessageSquare, Minus, Sparkles, PanelRight, Play, SquarePen, Workflow, X,
 } from 'lucide-react'
 import { animate, AnimatePresence, motion, useMotionValue, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
@@ -77,7 +77,7 @@ const tabs = [{ id: 'chat', label: chat.tabs.chat }, { id: 'plugins', label: cha
 type Tab = typeof tabs[number]['id']
 type Dock = 'right' | 'float' | 'sheet'
 type Point = { x: number; y: number }
-const screenDock = (): Dock => innerWidth <= 760 ? 'sheet' : innerWidth < 1280 ? 'float' : 'right'
+const screenDock = (): Dock => innerWidth <= 760 ? 'sheet' : innerWidth <= 1280 ? 'float' : 'right'
 const version = ({ workflow, topic }: EditorSnapshot) =>
   JSON.stringify([topic, workflow.name, workflow.description, workflow.default_topic, workflow.variables ?? {}, workflow.steps])
 
@@ -612,7 +612,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (!element || screen === 'sheet' || (dock !== 'free' && !moveAnimation.current)) return
     const top = Number.parseFloat(getComputedStyle(element).getPropertyValue('--top')) || 0
     movePanel(screen === 'right'
-      ? { x: innerWidth - element.offsetWidth - 16, y: top + 18 }
+      ? { x: innerWidth - element.offsetWidth - 6, y: top + 10 }
       : { x: innerWidth - element.offsetWidth - 20, y: innerHeight - element.offsetHeight - 20 }, screen)
   }
 
@@ -1265,6 +1265,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     </AnimatePresence>
   )
 
+  const moveLabel = dock === 'sheet' ? sheetTop ? chat.moveDown : chat.moveUp : chat.moveAside
   return createPortal(<AnimatePresence initial={false}>
     {!open ? <motion.button key="launch" ref={launcher} className="agent-launch glass" aria-haspopup="dialog" aria-expanded={false}
       data-composer={binding.workspace}
@@ -1290,7 +1291,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           ref={historyBtn}
           type="button"
           className="iconbtn sm"
-          aria-label={chat.session.open}
+          aria-label={chat.session.open} title={chat.session.open}
           aria-expanded={drawerOpen}
           aria-controls={drawerId}
           data-open={drawerOpen ? '' : undefined}
@@ -1302,13 +1303,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         >
           <History size={16} />
         </button>
-        <button type="button" className="iconbtn sm" aria-label={chat.session.new} onClick={handleNewSessionClick}>
+        <button type="button" className="iconbtn sm" aria-label={chat.session.new} title={chat.session.new} onClick={handleNewSessionClick}>
           <SquarePen size={16} />
         </button>
-        <button type="button" className="iconbtn sm" aria-label={dock === 'sheet' ? sheetTop ? chat.moveDown : chat.moveUp : chat.moveAside} onClick={moveAside}>
+        <button type="button" className="iconbtn sm" aria-label={moveLabel} title={moveLabel} onClick={moveAside}>
           {dock === 'sheet' ? <ArrowUpDown size={16} /> : <PanelRight size={16} />}
         </button>
-        <button type="button" className="iconbtn sm" aria-label={chat.collapse} onClick={close}><Minus size={17} /></button>
+        <button type="button" className="iconbtn sm" aria-label={chat.collapse} title={chat.collapse} onClick={close}><Minus size={17} /></button>
       </header>
 
       <SessionHistoryDrawer
@@ -1420,9 +1421,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   />
                 ) : (
                   <div className="agent-empty">
-                    <h3>{emptyHeading}</h3>
+                    <h3><Sparkles size={17} />{emptyHeading}</h3>
                     {choices.map(item => <button type="button" key={item.label} disabled={locked || !!preview} onClick={() => fill(item.prompt)}>
-                      {item.label}<ChevronRight size={14} />
+                      <span>{item.label}</span><ChevronRight size={14} />
                     </button>)}
                   </div>
                 )

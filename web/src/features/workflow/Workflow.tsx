@@ -1,6 +1,6 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { ArrowDown, ArrowUp, ChevronDown, Pause, Play, Plus, RotateCcw, Save, Square, Trash2, WandSparkles, X } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, ArrowUpToLine, ChevronDown, ChevronRight, History, LayoutTemplate, Pause, Play, Plus, RotateCcw, Save, Square, Trash2, WandSparkles, X } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { api, ApiError, media } from '../../api/client'
 import type { Proposal, RunShotUpdate, RunStatus, ShotEdit, ShotField, StepState, WfDef, WfRun, WfStep } from '../../api/types'
 import { ago, cx, requestId as newRequestId, rid } from '../../lib/util'
@@ -12,7 +12,7 @@ import { AGENT_COPY as C, errorCopy, PROPOSAL_FIELD_LABELS, STEP_OUTPUT_COPY } f
 import { WorkflowProposal } from './ProposalCard'
 import { WorkflowBoard, useWorkflowSelection } from './WorkflowBoard'
 import { NodeFields, SourceFields } from './NodeFields'
-import { STEP_STATUS } from './NodeCanvas'
+import { NODE_ICONS, STEP_STATUS } from './NodeCanvas'
 import type { DraftFiles, RunAction } from './WorkflowAssets'
 import { newNode, removeNode } from './workflowGraph'
 import type { AgentBinding } from './WorkflowAgent'
@@ -37,9 +37,9 @@ export function WorkflowWorkspace() {
   const run = useStore(s => s.wfRun)
   const loadWf = useStore(s => s.loadWf)
   const setRun = useStore(s => s.setWfRun)
-  // 点模板只是本地草稿，点「运行」才真正建运行记录
+  // 模板在本地编辑，保存草稿或运行后才会写入记录。
   const [draft, setDraft] = useState<WfDef | null>(null)
-  const [library, setLibrary] = useState(true)
+  const [library, setLibrary] = useState(false)
   const selection = useWorkflowSelection()
   const opened = useRef(0)
   const openTpl = (d: WfDef, withAgent = false) => {
@@ -110,16 +110,34 @@ export function WorkflowWorkspace() {
   }, [activeId, activeStatus, run?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <div className="wf" data-library-open={library} data-has-editor={!!(draft || run)}>
+    <div className="wf" data-library-open={library}>
       <button className="wf-mobile-library btn sm ghost" aria-expanded={library} onClick={() => setLibrary(value => !value)}>
         <ChevronDown size={13} />{C.board.library}
       </button>
       <WfSidebar draft={draft} onOpen={openTpl} openRun={openRun} />
-      <div className="wf-main">
+      <div className="wf-main" key={run?.id ?? draft?.id ?? 'start'}>
         {!data ? <div className="empty"><span className="spinner" /></div>
           : run ? <RunCanvas key={run.id} run={run} openRun={openRun} selection={selection} />
           : draft ? <DraftCanvas key={opened.current} tpl={draft} openRun={openRun} selection={selection} /> : (
-            <div className="empty"><b>创建工作流</b><span>选一个模板，或用助手把想法编排成步骤。</span></div>
+            <section className="wf-start">
+              <h2>{C.board.create}</h2>
+              <p>{C.board.begin}</p>
+              {data.builtin.map(template => (
+                <button className="wf-example" key={template.id} onClick={() => openTpl(structuredClone(template))}>
+                  <span className="wf-example-title">{template.name}<ChevronRight size={16} /></span>
+                  <span className="wf-example-nodes">
+                    {template.steps.map(step => {
+                      const Icon = NODE_ICONS[step.type]
+                      return <span key={step.id} title={step.name}><Icon size={15} />{C.board.nodeTypes[step.type]}</span>
+                    })}
+                  </span>
+                </button>
+              ))}
+              <div className="row wrap wf-create">
+                <button className="btn" onClick={() => openTpl(blank())}><Plus size={15} />{C.board.blank}</button>
+                <button className="btn" onClick={() => openTpl(blank(), true)}><WandSparkles size={15} />{C.board.withAgent}</button>
+              </div>
+            </section>
           )}
       </div>
     </div>
@@ -141,7 +159,37 @@ type OutputShot = Partial<Record<ShotField, string>> & {
 }
 const outputKey = (id: string, field: ShotField) => id + ':' + field
 
-/** 未落库的模板草稿：编辑主题和步骤，点运行时才创建运行记录 */
+function blank(): WfDef {
+  return { id: '', builtin: false, name: '未命名工作流', description: '', steps: [] }
+}
+
+function WorkflowTopic({ value, onChange, disabled }: { value: string; onChange: (topic: string) => void; disabled?: boolean }) {
+  return <label className="wf-topic">
+    <span>{C.board.topic}</span>
+    <textarea rows={2} value={value} disabled={disabled} placeholder={C.board.topicHint} onChange={e => onChange(e.target.value)} />
+  </label>
+}
+
+function StepIcon({ type }: { type: WfStep['type'] }) {
+  const Icon = NODE_ICONS[type]
+  return <Icon size={14} />
+}
+
+function jumpToSection(id: 'workflow-graph' | 'workflow-details') {
+  const heading = document.getElementById(id)
+  heading?.focus({ preventScroll: true })
+  heading?.scrollIntoView({ block: 'start' })
+}
+
+function StepHeading() {
+  return <div className="wf-step-heading">
+    <h3 id="workflow-details" tabIndex={-1}>{C.board.details}</h3>
+    <button className="btn sm ghost" onClick={() => jumpToSection('workflow-graph')}>
+      <ArrowUpToLine size={14} />{C.board.back}
+    </button>
+  </div>
+}
+
 function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: string) => void; selection: Selection }) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
@@ -212,7 +260,7 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
           </button>
         </div>
         {wf.description && <p className="dim">{wf.description}</p>}
-        <textarea rows={2} value={topic} placeholder="写下这条流水线的主题，例如：雨夜霓虹街头的 3 镜头短片" onChange={e => setTopic(e.target.value)} />
+        <WorkflowTopic value={topic} onChange={setTopic} />
       </div>
       <WorkflowBoard selection={selection} change={setWf} local={local} remove={remove} binding={{
         editor: { workflow: wf, topic }, draftId: requestId, locked: starting, openRun,
@@ -221,7 +269,8 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
           setWf(next.workflow); setTopic(next.topic); return next
         }, run: () => void start(),
       }} />
-      <ul className="workflow-step-details" aria-label="节点详情与产出">
+      {!!wf.steps.length && <StepHeading />}
+      <ul className="workflow-step-details" aria-label={C.board.details}>
         {wf.steps.map((step, i) => (
           <StepCard key={step.id} draft={wf} step={step} idx={i} select={selection.select}
             local={local(step.id)}
@@ -232,10 +281,16 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
       </ul>
       <div className="add-step glass">
         <span className="lbl">添加步骤</span>
-        <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={wf.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><span>{c.icon}</span>{c.label}</button>)}</div>
+        <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={wf.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><StepIcon type={c.type} />{c.label}</button>)}</div>
       </div>
     </div>
   )
+}
+
+function activateRow(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
+  event.preventDefault()
+  event.currentTarget.click()
 }
 
 function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d: WfDef, withAgent?: boolean) => void; openRun: (id: string) => void }) {
@@ -246,9 +301,6 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
   const toast = useStore(s => s.toast)
   const ask = useConfirm(s => s.ask)
   if (!data) return <aside className="wf-side glass" />
-  const blank = (): WfDef => ({
-    id: '', builtin: false, name: '未命名工作流', description: '', steps: [],
-  })
   const delRun = async (id: string) => {
     if (!(await ask({ title: '删除这条运行记录？', body: '已生成的作品仍保留在作品库。', ok: '删除', danger: true }))) return
     try { await api.wf.deleteRun(id); if (run?.id === id) setRun(null); await loadWf() } catch (e) { toast(e instanceof Error ? e.message : '删除失败', 'err') }
@@ -258,27 +310,30 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
     await api.wf.deleteTemplate(id); loadWf()
   }
   return (
-    <aside className="wf-side glass">
-      {(!draft || run) && <button className="btn primary" onClick={() => onOpen(blank(), true)}><WandSparkles size={15} />用助手创建工作流</button>}
-      <div className="wf-side-h"><h2>模板</h2><span className={cx('tag', data.ffmpeg_available ? 'ok' : 'warn')}>FFmpeg {data.ffmpeg_available ? '就绪' : '未安装'}</span></div>
+    <aside className="wf-side glass" aria-label={C.board.library}>
+      <button className="btn" onClick={() => onOpen(blank())}><Plus size={15} />{C.board.blank}</button>
+      {(!draft || run) && <button className="btn ghost" onClick={() => onOpen(blank(), true)}><WandSparkles size={15} />{C.board.withAgent}</button>}
+      <div className="wf-side-h"><LayoutTemplate size={15} /><h2>模板</h2><span className={cx('tag', data.ffmpeg_available ? 'ok' : 'warn')}>FFmpeg {data.ffmpeg_available ? '就绪' : '未安装'}</span></div>
       <div className="wf-list">
         {[...data.builtin, ...data.custom].map(t => (
-          <div key={t.id} className={cx('wf-item', !run && draft?.id === t.id && 'on')} role="button" tabIndex={0} onClick={() => onOpen(structuredClone(t))} onKeyDown={e => { if (e.key === 'Enter') onOpen(structuredClone(t)) }}>
+          <div key={t.id} aria-current={!run && draft?.id === t.id} className="wf-item" role="button" tabIndex={0}
+            onClick={() => onOpen(structuredClone(t))} onKeyDown={activateRow}>
             <div className="wt"><b>{t.name}</b>{t.builtin ? <span className="tag">内置</span> : <button className="iconbtn sm" onClick={e => { e.stopPropagation(); delTpl(t.id) }} aria-label="删除模板"><X size={12} /></button>}</div>
-            <p>{t.description}</p>
-            <small className="dim">{t.steps.length} 步 · 点开后点运行</small>
+            {t.description && <p>{t.description}</p>}
+            <small className="dim">{t.steps.length} 步 {t.steps.some(s => s.enabled && s.pause_after) &&
+              <><Pause size={12} />{C.board.checkpoints(t.steps.filter(s => s.enabled && s.pause_after).length)}</>}</small>
           </div>
         ))}
-        <button className="btn sm ghost" onClick={() => onOpen(blank())}><Plus size={13} />空白工作流</button>
       </div>
-      <div className="wf-side-h"><h2>运行记录</h2><span className="dim">{data.runs.length}</span></div>
+      <div className="wf-side-h"><History size={15} /><h2>运行记录</h2><span className="dim">{data.runs.length}</span></div>
       <div className="wf-list">
-        {!data.runs.length && <span className="dim help">暂无</span>}
+        {!data.runs.length && <span className="dim help">{C.board.noRuns}</span>}
         {data.runs.map(r => (
-          <div key={r.id} className={cx('wf-item', run?.id === r.id && 'on')} role="button" tabIndex={0} onClick={() => openRun(r.id)} onKeyDown={e => { if (e.key === 'Enter') openRun(r.id) }}>
+          <div key={r.id} aria-current={run?.id === r.id} className="wf-item" role="button" tabIndex={0}
+            onClick={() => openRun(r.id)} onKeyDown={activateRow}>
             <div className="wt"><b>{r.workflow_name}</b><span className={cx('tag', RUN_TAG[r.status])}>{RUN_ZH[r.status]}</span>
               <button className="iconbtn sm" onClick={e => { e.stopPropagation(); delRun(r.id) }} aria-label="删除记录"><X size={12} /></button></div>
-            <p>{r.topic || '（未填主题）'}</p>
+            {r.topic && <p>{r.topic}</p>}
             <div className="mini-prog"><i style={{ width: `${r.total_steps ? r.done_steps / r.total_steps * 100 : 0}%` }} /></div>
             <small className="dim">{r.done_steps}/{r.total_steps} 步{r.final_round_id ? ` · 成片 ${rid(r.final_round_id)}` : ''} · {ago(r.updated_at)}</small>
           </div>
@@ -527,11 +582,15 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
             : run.status === 'paused' ? <button className="btn sm primary" onClick={() => act(() => api.wf.resume(run.id))}><Play size={13} />继续</button>
             : <button className="btn sm primary" onClick={() => act(() => api.wf.start(run.id), '开始执行')}><Play size={13} />{run.status === 'done' ? '重新运行' : '运行'}</button>}
         </div>
-        <p className="dim">{run.workflow.description}</p>
-        <textarea rows={2} value={topic} disabled={running} placeholder="写下这条流水线的主题，例如：雨夜霓虹街头的 3 镜头短片"
-          onChange={e => { setTopic(e.target.value); save({ topic: e.target.value }) }} />
-        <div className="run-prog"><i style={{ width: `${done / Math.max(1, run.workflow.steps.length) * 100}%` }} /></div>
-        {run.status === 'paused' && run.pause_reason && <div className="warnbox"><Pause size={14} />{run.pause_reason}</div>}
+        {run.workflow.description && <p className="dim">{run.workflow.description}</p>}
+        <WorkflowTopic value={topic} disabled={running} onChange={value => { setTopic(value); save({ topic: value }) }} />
+        <div className="run-prog" role="progressbar" aria-label={run.workflow.name} aria-valuenow={done} aria-valuemax={run.workflow.steps.length}><i style={{ width: `${done / Math.max(1, run.workflow.steps.length) * 100}%` }} /></div>
+        {run.status === 'paused' && run.pause_reason && <div className="warnbox wf-review">
+          <Pause size={14} /><span>{run.pause_reason}</span>
+          <button className="btn sm" onClick={() => jumpToSection('workflow-details')}>
+            {C.board.review}<ChevronRight size={13} />
+          </button>
+        </div>}
         {run.status === 'error' && run.error && <div className="warnbox bad">{run.error}</div>}
         {finalRid && <FinalCut id={finalRid} />}
         <AnimatePresence>{logOpen && <motion.pre className="logbox sm" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }}>{run.logs.join('\n')}</motion.pre>}</AnimatePresence>
@@ -541,7 +600,8 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
         editor: { workflow: run.workflow, topic }, runId: run.id, status: run.status, locked: acting,
         beforeSend: flush, apply: applyAgent, refresh: refreshAgent, openRun, run: runAgent, onShotUpdate: receiveOutput,
       }} />
-      <ul className="workflow-step-details" aria-label="节点详情与产出">
+      <StepHeading />
+      <ul className="workflow-step-details" aria-label={C.board.details}>
         {run.workflow.steps.map((s, i) => (
           <StepCard key={s.id} run={run} step={s} idx={i} state={run.step_states[s.id]} select={selection.select} onChange={st => setSteps(run.workflow.steps.map(x => x.id === s.id ? st : x))}
             onMove={d => { const a = [...run.workflow.steps]; const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; setSteps(a) }}
@@ -553,7 +613,7 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
       {!running && (
         <div className="add-step glass">
           <span className="lbl">添加步骤</span>
-          <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={run.workflow.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><span>{c.icon}</span>{c.label}</button>)}</div>
+          <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={run.workflow.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><StepIcon type={c.type} />{c.label}</button>)}</div>
         </div>
       )}
       {savingTpl && <NamePrompt title="存为模板" initial={run.workflow.name} onClose={() => setSavingTpl(false)} onSubmit={saveTpl} />}
@@ -583,7 +643,7 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
   draft?: { steps: WfStep[] }
   select: (id: string) => void
 }) {
-  const catIcon = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.icon)
+  const Icon = NODE_ICONS[step.type]
   const catLabel = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.label)
   const st = state?.status || 'pending'
   const [open, setOpen] = useState(st === 'error' || st === 'running' || run?.current_step_id === step.id)
@@ -598,7 +658,7 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
           onClick={() => { select(step.id); setOpen(value => !value) }} onKeyDown={event => {
             if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(step.id); setOpen(value => !value) }
           }}>
-          <span className="step-ic">{catIcon}</span>
+          <span className="node-icon"><Icon size={16} /></span>
           <div className="step-t"><b>{step.name}</b><small className="dim">{catLabel} · {step.id}{state?.progress ? ` · ${state.progress}` : ''}</small></div>
           <span className="grow" />
           {step.pause_after && <span className="tag">完成后暂停</span>}
