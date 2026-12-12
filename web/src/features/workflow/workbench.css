@@ -715,7 +715,6 @@ fieldset.node-fields:empty { display: none; }
   .graph-tools button { padding-inline: 2px; justify-content: center; }
   .graph-tools button:nth-last-child(3) { grid-column: span 2; }
   .step-h { gap: 6px; }
-  .step-out .scene-h { padding-right: 74px; }
   .step-h .tag { padding-inline: 4px; }
   .step-inner .row .btn { flex: none; }
   .graph-footer > span:not(.graph-selection) { white-space: normal; }
@@ -728,8 +727,11 @@ fieldset.node-fields:empty { display: none; }
   .graph-heading .graph-scale { padding-inline: 2px; }
   .graph-footer .btn { padding-inline: 5px; }
   .graph-footer { min-height: 36px; height: auto; gap: 4px; flex-wrap: wrap; }
-  .agent-launch { right: max(12px, env(safe-area-inset-right, 0px)); height: 44px; }
-  .agent-launch[data-composer] { bottom: calc(max(12px, env(safe-area-inset-bottom, 0px)) + 64px); }
+  .agent-launch {
+    right: calc(6px + env(safe-area-inset-right)); bottom: calc(5px + env(safe-area-inset-bottom));
+    height: 40px; padding: 0 9px; gap: 5px; border: 0; box-shadow: none;
+    color: var(--accent); background: var(--accent-soft);
+  }
   .workflow-agent[data-dock='sheet'] {
     left: 8px; right: 8px; bottom: max(8px, env(safe-area-inset-bottom, 0px));
     width: auto; height: min(68dvh, 560px);

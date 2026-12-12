@@ -80,6 +80,14 @@ def test_compact_workspace_preview_and_settings_navigation():
         assert driver.execute_script("return innerWidth === 320 && document.body.scrollWidth === 320")
         css(".preview-jump").click()
         wait.until(lambda d: d.execute_script("return document.activeElement.id === 'preview'"))
+        css(".reel-frames button").click()
+        css(".viewer img")
+        assert driver.execute_script("""
+            const editor = document.querySelector('.workspace')
+            const launcher = document.querySelector('.agent-launch')
+            return editor.getBoundingClientRect().bottom <= launcher.getBoundingClientRect().top &&
+                document.querySelector('.topbar-actions').scrollWidth <= innerWidth
+        """)
         css(".stage-return").click()
         assert driver.switch_to.active_element.get_attribute("id") == "studio-prompt"
         css('button[title="设置"]').click()
