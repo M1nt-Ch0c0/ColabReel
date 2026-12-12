@@ -278,12 +278,12 @@ fieldset.node-fields:empty { display: none; }
 }
 .agent-launch:hover { border-color: var(--accent); color: var(--accent); }
 .workflow-agent {
-  position: fixed; z-index: 31; width: var(--agent-w); height: min(560px, calc(100dvh - var(--top) - 48px));
+  position: fixed; z-index: 31; width: var(--agent-w); height: min(560px, calc(100dvh - var(--bar-bottom, var(--top)) - 48px));
   display: flex; flex-direction: column; overflow: hidden; color: var(--fg);
   background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-lg);
 }
 .workflow-agent[data-dock='right'] {
-  top: calc(var(--top) + 10px + env(safe-area-inset-top, 0px)); right: max(6px, env(safe-area-inset-right, 0px));
+  top: calc(var(--bar-bottom, var(--top)) + 10px); right: max(6px, env(safe-area-inset-right, 0px));
   bottom: max(10px, env(safe-area-inset-bottom, 0px)); height: auto;
 }
 .workflow-agent[data-dock='float'] {
@@ -295,7 +295,7 @@ fieldset.node-fields:empty { display: none; }
     padding-right: calc(var(--agent-w) + 12px);
   }
   .workflow-agent[data-dock='free'] {
-    height: calc(100dvh - var(--top) - 10px - env(safe-area-inset-top, 0px) - max(10px, env(safe-area-inset-bottom, 0px)));
+    height: calc(100dvh - var(--bar-bottom, var(--top)) - 10px - max(10px, env(safe-area-inset-bottom, 0px)));
   }
 }
 .agent-head { height: 52px; padding: 0 12px; flex: none; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); }

@@ -266,8 +266,8 @@ function IdleBox() {
   return (
     <section className="sect">
       <h4><Timer size={16} />空闲释放</h4>
-      <div className="idle-times">{IDLE.map(m => <button key={m} className={cx('chip', st.idle_minutes === m && 'on')} aria-pressed={st.idle_minutes === m} onClick={() => set(m)}>{m ? `${m} 分钟` : '一直持有'}</button>)}</div>
-      <p className="help">{st.idle_minutes === 0 ? '空闲时仍会计费，请在使用结束后手动释放实例。' : '没有任务时开始倒计时，到期自动释放实例。'}</p>
+      <div className="idle-times">{IDLE.map(m => <button key={m} className={cx('chip', st.idle_minutes === m && 'on')} aria-pressed={st.idle_minutes === m} aria-describedby={m === 0 ? 'idle-billing' : undefined} onClick={() => set(m)}>{m ? `${m} 分钟` : '一直持有'}</button>)}</div>
+      <p className="help" id="idle-billing">{st.idle_minutes !== 0 && '没有任务时开始倒计时，到期自动释放实例。'}选择「一直持有」后，空闲时仍会计费，需手动释放实例。</p>
     </section>
   )
 }

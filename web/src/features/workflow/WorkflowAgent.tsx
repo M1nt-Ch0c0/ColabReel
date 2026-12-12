@@ -610,7 +610,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   function resetDock() {
     const element = panel.current
     if (!element || screen === 'sheet' || (dock !== 'free' && !moveAnimation.current)) return
-    const top = Number.parseFloat(getComputedStyle(element).getPropertyValue('--top')) || 0
+    const top = Number.parseFloat(getComputedStyle(element).getPropertyValue('--bar-bottom')) || 0
     movePanel(screen === 'right'
       ? { x: innerWidth - element.offsetWidth - 6, y: top + 10 }
       : { x: innerWidth - element.offsetWidth - 20, y: innerHeight - element.offsetHeight - 20 }, screen)

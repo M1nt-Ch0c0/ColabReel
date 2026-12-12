@@ -89,3 +89,36 @@ def test_compact_workspace_preview_and_settings_navigation():
             const panel = document.querySelector('.settings-scroll')
             return panel.scrollTop > 0 && panel.scrollWidth <= panel.clientWidth + 1
         """)
+
+
+def test_docked_assistant_clears_the_monitor_and_open_library():
+    with chrome() as driver:
+        driver.set_window_size(1366, 850)
+        driver.get((Path(__file__).resolve().parents[1] / "web/dist-mock/index.html").as_uri())
+        wait = WebDriverWait(driver, 10)
+
+        def click(selector):
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, selector))).click()
+
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".topbar-resources")))
+        click(".agent-launch")
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".workflow-agent")))
+        click(".lib-toggle")
+        for width in (1366, 1551, 1281):
+            driver.set_window_size(width, 850)
+            wait.until(lambda d: d.execute_script("""
+                const agent = document.querySelector('.workflow-agent[data-dock=right]')
+                const dock = document.querySelector('.lib-dock')
+                if (!agent || !dock) return false
+                const bar = document.querySelector('.topbar').getBoundingClientRect()
+                const rect = agent.getBoundingClientRect()
+                return getComputedStyle(agent).transform === 'none' &&
+                    rect.top >= bar.bottom && rect.left >= dock.getBoundingClientRect().right &&
+                    dock.scrollWidth <= dock.clientWidth + 1
+            """))
+        click(".lib-head .dock-close")
+        click('button[title="设置"]')
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".settings-nav")))
+        idle = driver.find_element(By.CSS_SELECTOR, ".idle-times button[aria-describedby]")
+        assert idle.get_attribute("aria-pressed") == "false"
+        assert "仍会计费" in driver.find_element(By.ID, "idle-billing").text
