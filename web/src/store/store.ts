@@ -1,3 +1,4 @@
+import type { GalleryFilter } from '../features/library/gallery'
 // 全局状态。服务端数据以轮询为准，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError } from '../api/client'
@@ -73,7 +74,7 @@ interface Store {
   draftRevision: string
   sheet: SheetName; sheetArgs: Record<string, unknown>
   viewing: string | null
-  galleryFilter: { kind: '' | 'image' | 'video'; starred: boolean; q: string }
+  galleryFilter: GalleryFilter
   selected: string[]; selecting: boolean
   promptHist: string[]
   toasts: ToastItem[]

@@ -1,6 +1,9 @@
 // 创作台左侧：参数全部在这里，生成按钮钉在底部。
-import { useMemo, useRef, useState } from 'react'
-import { Dices, Film, ImagePlus, Lock, Minus, Plus, RefreshCw, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  Braces, Captions, Clapperboard, Cpu, Dices, Eye, Film, Frame, History, ImagePlus, Images, Layers,
+  Lock, Minus, Plus, RefreshCw, Save, SlidersHorizontal, Sparkles, Trash2, Wand2, X,
+} from 'lucide-react'
 import { api, media } from '../../api/client'
 import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
@@ -16,6 +19,7 @@ import type { Draft } from '../../store/store'
 import { WorkflowAgent } from '../workflow/WorkflowAgent'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
 import '../workflow/workbench.css'
+import './composer.css'
 
 const REF_TASKS: [Draft['videoTask'], string][] = [
   ['images', '参考图'], ['edit', '翻修原片'], ['continue', '续拍下一段'], ['motion', '白模 + 人设'],
@@ -59,6 +63,37 @@ export function Composer() {
   const [histOpen, setHistOpen] = useState(false)
   const [loraBlocked, setLoraBlocked] = useState(false)
   const hist = useStore(s => s.promptHist)
+  const paneRef = useRef<HTMLDivElement>(null)
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+  const modelRef = useRef<HTMLElement>(null)
+  const frameRef = useRef<HTMLElement>(null)
+  const model = video ? 'MiniMax-H3' : draft.engine === 'comfyui' ? draft.comfyTemplate :
+    cfg?.image_models.find(m => m.id === draft.model)?.label || draft.model || '选择模型'
+  const promptLimit = lim?.prompt_max ?? 12000
+
+  // 窄屏由整个工作区滚动；切换创作模式后让首屏回到本次输入。
+  useLayoutEffect(() => {
+    if (ws === 'workflow') return
+    paneRef.current?.scrollTo(0, 0)
+    paneRef.current?.closest('.workspace')?.scrollTo(0, 0)
+  }, [ws])
+
+  const addVariant = () => {
+    const example = '{日落|雨夜|清晨}'
+    if (draft.prompt.length + example.length > promptLimit) {
+      toast('提示词太长，请删减后再添加变体', 'err')
+      return
+    }
+    const prompt = draft.prompt + example
+    patch({ prompt })
+    promptRef.current?.focus()
+    requestAnimationFrame(() => {
+      const editor = promptRef.current
+      if (editor?.value === prompt && editor === document.activeElement) {
+        editor.setSelectionRange(draft.prompt.length + 1, prompt.length - 1)
+      }
+    })
+  }
 
   const busy = !!status?.current
   const grabbing = isGrabbing(status)
@@ -116,57 +151,74 @@ export function Composer() {
   }
 
   return (
-    <aside className="composer">
-      <div className="composer-scroll">
+    <aside className="composer" aria-label={video ? '视频创作' : '图像创作'}>
+      <div className="composer-scroll" ref={paneRef}>
         <PresetBar video={video} onSave={() => setSavingPreset(true)} />
 
-        {video ? <VideoMode /> : <section className="block">
-          <h2>引擎与模型</h2>
-          <ImageEngine />
-        </section>}
+        {video && <VideoMode ref={modelRef} />}
+
+        <section className="block prompt-block">
+          <div className="block-h">
+            <h2><Captions size={16} /><label htmlFor="studio-prompt">提示词</label></h2>
+            <button className="prompt-tool" aria-expanded={histOpen} onClick={() => setHistOpen(v => !v)}>
+              <History size={14} />历史
+            </button>
+          </div>
+          {histOpen && (
+            <div className="hist-pop">
+              {hist.length ? hist.map((h, i) => <button key={i} title={h} onClick={() => {
+                patch({ prompt: h }); setHistOpen(false); promptRef.current?.focus()
+              }}>{h.slice(0, 90)}</button>) : <span className="dim">提交生成后，最近用过的提示词会出现在这里。</span>}
+            </div>
+          )}
+          <div className="prompt-editor">
+            <textarea ref={promptRef} id="studio-prompt" rows={4} value={draft.prompt}
+              placeholder={video ? '写中文或英文提示词，描述动作、运镜和声音…' : '写中文或英文提示词，描述主体、环境和光线…'}
+              maxLength={promptLimit} onChange={e => patch({ prompt: e.target.value })} />
+            <div className="row between">
+              <button type="button" className="prompt-tool" onClick={addVariant} title="插入一组备选词，每次按种子随机选用一个">
+                <Braces size={14} />插入变体
+              </button>
+              <span className="counter">{draft.prompt.length} / {promptLimit}</span>
+            </div>
+          </div>
+          <details className="neg">
+            <summary>负面提示词</summary>
+            <textarea rows={3} aria-label="负面提示词" value={draft.negative} maxLength={lim?.negative_max}
+              placeholder="填写想避开的内容" onChange={e => patch({ negative: e.target.value })} />
+          </details>
+          <div className="idea-editor">
+            <textarea rows={2} aria-label="一句话想法" value={draft.idea} placeholder="写下想法，让助手扩写成提示词…"
+              onChange={e => patch({ idea: e.target.value })} />
+            <div className="rewrite-row">
+              <ModelPicker />
+              <button className="btn sm rewrite" onClick={rewrite} disabled={rewriting}>{rewriting ? <span className="spinner" /> : <Wand2 size={14} />}{rewriting ? '改写中' : 'AI 改写为提示词'}</button>
+            </div>
+          </div>
+        </section>
 
         {videoTask && <VideoRefBoard />}
         {(!video || draft.workflow !== 't2va') && <section className="block">
           {optionalImages ? <Toggle on={draft.videoUseImages} onChange={v => patch({ videoUseImages: v })}>附加参考图</Toggle>
-            : <h2>{mask ? '局部改图' : video && draft.workflow === 'fl2va' ? '首帧与尾帧' : videoTask === 'motion' ? '人设图' : '参考图'}</h2>}
+            : <h2><Images size={16} />{mask ? '局部改图' : video && draft.workflow === 'fl2va' ? '首帧与尾帧' : videoTask === 'motion' ? '人设图' : '参考图'}</h2>}
           {useImages && <RefBoard video={video} />}
         </section>}
 
-        <section className="block">
-          <div className="block-h"><h2>提示词</h2><span className="dim kbd-hint">⌘/Ctrl + Enter</span></div>
-          <Field label="一句话想法">
-            <textarea rows={2} value={draft.idea} placeholder="例如：雨夜霓虹街头，撑透明雨伞的人回头微笑" onChange={e => patch({ idea: e.target.value })} />
-          </Field>
-          <div className="rewrite-row">
-            <button className="btn rewrite" onClick={rewrite} disabled={rewriting}>{rewriting ? <span className="spinner" /> : <Wand2 size={14} />}{rewriting ? '改写中' : 'AI 改写为提示词'}</button>
-            <ModelPicker />
-          </div>
-          <Field label={<span>提示词<button type="button" className="mini-link" onClick={() => patch({ prompt: draft.prompt + '{日落|雨夜|清晨}' })} title="多张生成时按种子抽取不同变体">{'{a|b|c}'}</button><button type="button" className="mini-link" onClick={() => setHistOpen(v => !v)}>历史</button></span>}>
-            <textarea rows={4} value={draft.prompt} placeholder="写中文或英文提示词，支持 {日落|雨夜|清晨} 抽签" maxLength={lim?.prompt_max}
-              onChange={e => patch({ prompt: e.target.value })} />
-          </Field>
-          {histOpen && (
-            <div className="hist-pop">
-              {hist.length ? hist.map((h, i) => <button key={i} onClick={() => { patch({ prompt: h }); setHistOpen(false) }}>{h.slice(0, 90)}</button>) : <span className="dim">还没有历史记录</span>}
-            </div>
-          )}
-          <div className="counter">{draft.prompt.length} / {lim?.prompt_max ?? 12000}</div>
-          <details className="neg">
-            <summary>负面提示词</summary>
-            <textarea rows={2} value={draft.negative} maxLength={lim?.negative_max} onChange={e => patch({ negative: e.target.value })} />
-          </details>
-        </section>
+        {!video && <section className="block engine-block" ref={modelRef} tabIndex={-1}>
+          <h2><Layers size={16} />引擎与模型</h2>
+          <ImageEngine />
+        </section>}
 
-        <section className="block">
-          <div className="block-h"><h2>{mask ? '采样' : '画幅与采样'}</h2>{!mask && <span className="mp-badge">{mp(draft.width, draft.height)} MP · {ratio(draft.width, draft.height)}</span>}</div>
+        <section className="block" ref={frameRef} tabIndex={-1}>
+          <div className="block-h"><h2><Frame size={16} />{mask ? '采样' : '画幅与采样'}</h2>{!mask && <span className="mp-badge">{mp(draft.width, draft.height)} MP · {ratio(draft.width, draft.height)}</span>}</div>
           {!mask && <>
           <SizePresets video={video} width={draft.width} height={draft.height} change={(width, height) => patch({ width, height })} />
           <div className="wh">
-            <span>宽</span><Slider min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.width} onChange={v => patch({ width: v })} />
-            <span>高</span><Slider min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.height} onChange={v => patch({ height: v })} />
+            <span>宽</span><Slider label="宽度" min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.width} onChange={v => patch({ width: v })} />
+            <span>高</span><Slider label="高度" min={lim?.size_min ?? 512} max={lim?.size_max ?? 1536} step={lim?.size_step ?? 64} value={draft.height} onChange={v => patch({ height: v })} />
           </div>
-          <div className="row between">
-            <span className="help">推荐约 {video ? '0.98 MP（1280×768 档）' : '1.05 MP（1024×1024 档）'}</span>
+          <div className="row between wrap">
+            <span className="help">推荐 {video ? '0.98' : '1.05'} MP</span>
             <span className="row">
               <button className="btn sm ghost" onClick={() => patch({ width: draft.height, height: draft.width })}>交换宽高</button>
               <button className="btn sm" title="保持当前比例，把总像素对齐到推荐值" onClick={() => {
@@ -181,11 +233,11 @@ export function Composer() {
           </div>
           </>}
           <SamplingFields video={video} steps={draft.steps} cfg={draft.cfg} limits={lim} change={patch} />
-          <Field label="种子">
+          <Field label="种子" hint={draft.seed === '-1' || !draft.seed ? '每次随机' : undefined}>
             <div className="row">
-              <input type="number" value={draft.seed} placeholder="-1 随机" onChange={e => patch({ seed: e.target.value })} />
-              <button className="iconbtn" title="随机固定一个种子" onClick={() => patch({ seed: String(Math.floor(Math.random() * 9_000_000)) })}><Dices size={15} /></button>
-              <button className="iconbtn" title="用上一个作品的种子" onClick={() => { const s = useStore.getState().rounds[0]?.seed; if (s != null) patch({ seed: String(s) }); else toast('还没有作品', 'err') }}><Lock size={15} /></button>
+              <input type="number" value={draft.seed} aria-label="种子" placeholder="-1 随机" onChange={e => patch({ seed: e.target.value })} />
+              <button className="iconbtn" title="随机选一个种子并固定" onClick={() => patch({ seed: String(Math.floor(Math.random() * 9_000_000)) })}><Dices size={15} /></button>
+              <button className="iconbtn" title="沿用最新作品的种子" onClick={() => { const s = useStore.getState().rounds[0]?.seed; if (s != null) patch({ seed: String(s) }); else toast('还没有作品', 'err') }}><Lock size={15} /></button>
               <button className="iconbtn" title="恢复为随机" onClick={() => patch({ seed: '-1' })}><RefreshCw size={15} /></button>
             </div>
           </Field>
@@ -197,19 +249,37 @@ export function Composer() {
           value={draft.loras} onChange={loras => patch({ loras })} onBlockedChange={setLoraBlocked} />
 
         <section className="block">
-          <div className="block-h"><h2>算力</h2><button className="btn sm ghost" onClick={() => open('settings', { focus: 'compute' })}>{grabbing ? '查看进度' : '抢卡'}</button></div>
+          <div className="block-h"><h2><Cpu size={16} />算力</h2><button className="btn sm ghost" onClick={() => open('settings', { focus: 'compute' })}>{grabbing ? '查看进度' : '抢卡'}</button></div>
           <GpuPicker />
         </section>
       </div>
 
-      <div className="go-bar glass">
-        <div className="stepper" title="一次生成几张，种子依次 +1">
-          <button onClick={() => patch({ count: Math.max(1, draft.count - 1) })} disabled={draft.count <= 1}><Minus size={14} /></button>
-          <span>{draft.count}</span>
-          <button onClick={() => patch({ count: Math.min(lim?.count_max ?? 4, draft.count + 1) })} disabled={draft.count >= (lim?.count_max ?? 4)}><Plus size={14} /></button>
+      <footer className="go-bar">
+        <div className="draft-links">
+          <button title="编辑提示词" aria-label="编辑提示词" onClick={() => promptRef.current?.focus()}><Captions size={15} /></button>
+          <button className="draft-model" title={model} onClick={() => modelRef.current?.focus()}>
+            {video ? <Clapperboard size={13} /> : <Layers size={13} />}<span>{model}</span>
+          </button>
+          <button title="调整画幅与采样" onClick={() => frameRef.current?.focus()}>
+            <SlidersHorizontal size={13} />{mask ? '原图尺寸' : draft.width + ' × ' + draft.height}
+            <span>{draft.steps} 步</span>
+          </button>
         </div>
-        <button className="btn primary go" onClick={gen} disabled={loraBlocked || status?.phase === 'stopping'}><Sparkles size={16} />{submitLabel}</button>
-      </div>
+        <div className="row">
+          <div className="stepper" role="group" aria-label="生成数量" title="批量生成时，种子依次加 1">
+            <button aria-label="减少生成数量" onClick={() => patch({ count: Math.max(1, draft.count - 1) })} disabled={draft.count <= 1}><Minus size={14} /></button>
+            <span aria-live="polite">{draft.count}{video ? ' 段' : ' 张'}</span>
+            <button aria-label="增加生成数量" onClick={() => patch({ count: Math.min(lim?.count_max ?? 4, draft.count + 1) })} disabled={draft.count >= (lim?.count_max ?? 4)}><Plus size={14} /></button>
+          </div>
+          <button className="btn preview-jump" onClick={() => {
+            const stage = document.getElementById('preview')
+            stage?.focus({ preventScroll: true })
+            stage?.scrollIntoView({ block: 'start' })
+          }}><Eye size={16} />预览</button>
+          <button className="btn primary go" title="⌘ / Ctrl + Enter" aria-keyshortcuts="Meta+Enter Control+Enter"
+            onClick={gen} disabled={loraBlocked || status?.phase === 'stopping'}><Sparkles size={16} />{submitLabel}</button>
+        </div>
+      </footer>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
       <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
     </aside>
@@ -308,7 +378,7 @@ function PresetBar({ video, onSave }: { video: boolean; onSave: () => void }) {
         {(status?.studio_presets || []).filter(p => p.mode === mode).length > 0 && <optgroup label="我的预设">{(status?.studio_presets || []).filter(p => p.mode === mode).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>}
         <optgroup label="推荐">{(cfg?.studio_presets.builtin || []).filter(p => p.mode === mode).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>
       </select>
-      <button className="btn sm" onClick={onSave}><Save size={13} />存预设</button>
+      <button className="btn sm" onClick={onSave}><Save size={13} />保存预设</button>
       <PresetDelete presets={(status?.studio_presets || []).filter(p => p.mode === mode)} onDelete={del} />
     </div>
   )
@@ -347,8 +417,8 @@ function ImageEngine() {
         <>
           <Field label="生图模型">
             <div className="row">
-              <input type="text" list="model-suggest" value={draft.model} placeholder="内置名或 owner/repo" onChange={e => patch({ model: e.target.value })} />
-              <button className="btn sm" onClick={saveModel}>保存</button>
+              <input type="text" list="model-suggest" aria-label="生图模型" value={draft.model} placeholder="内置模型或 owner/repo" onChange={e => patch({ model: e.target.value })} />
+              <button className="btn sm" onClick={saveModel} title="添加到最近使用的生图模型">保存模型</button>
             </div>
           </Field>
           <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
@@ -362,10 +432,10 @@ function ImageEngine() {
             <div className="chips">{cfg.image_models.map(m => <button key={m.id} className={cx('chip', draft.model === m.id && 'on')} onClick={() => patch({ model: m.id })} title={m.hint}>{m.label}</button>)}</div>
           </details>
           {draft.model === 'qwen-2.1-q5' && (
-            <details className="fold" open><summary>自定义 GGUF 权重（留空用默认 Q5_K_M）</summary>
-              <div className="g2">
-                <input type="text" value={draft.ggufRepo} placeholder="仓库，默认 unsloth/Qwen-Image-2.1-GGUF" onChange={e => patch({ ggufRepo: e.target.value })} />
-                <input type="text" value={draft.ggufFile} placeholder="文件名，默认 qwen-image-2.1-Q5_K_M.gguf" onChange={e => patch({ ggufFile: e.target.value })} />
+            <details className="fold" open><summary>自定义 GGUF 权重（默认 Q5_K_M）</summary>
+              <div className="gguf-links">
+                <input type="text" aria-label="GGUF 仓库" value={draft.ggufRepo} placeholder="仓库，默认 unsloth/Qwen-Image-2.1-GGUF" onChange={e => patch({ ggufRepo: e.target.value })} />
+                <input type="text" aria-label="GGUF 文件名" value={draft.ggufFile} placeholder="文件名，默认 qwen-image-2.1-Q5_K_M.gguf" onChange={e => patch({ ggufFile: e.target.value })} />
               </div>
             </details>
           )}
@@ -410,14 +480,14 @@ function ComfyBox() {
   )
 }
 
-function VideoMode() {
+function VideoMode({ ref }: { ref: React.Ref<HTMLElement> }) {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
   return (
-    <section className="block video-mode" aria-labelledby="video-mode-title">
+    <section ref={ref} tabIndex={-1} className="block video-mode" aria-labelledby="video-mode-title">
       <header className="block-h">
-        <h2 id="video-mode-title">视频工作流</h2>
+        <h2 id="video-mode-title"><Clapperboard size={16} />视频工作流</h2>
         <small>MiniMax-H3 · 24 fps</small>
       </header>
       <VideoModes options={cfg?.video_workflows ?? []} value={draft.workflow} change={workflow => patch({ workflow })} />
@@ -434,8 +504,8 @@ function VideoMode() {
       </fieldset>}
 
       <FramePresets value={draft.frames} change={frames => patch({ frames })} hint={draft.workflow === 'ref2va' && draft.videoTask === 'continue'
-        ? '时长指新生成的下一段。原片和续拍片段会分别保存在作品库。'
-        : '帧数自动对齐到 17 × n + 5。'} />
+        ? '时长仅指续拍片段。原片和新片段分别保存到作品库。'
+        : '时长为近似值，帧数对齐到 17 × n + 5。'} />
     </section>
   )
 }
@@ -457,7 +527,7 @@ function VideoRefBoard() {
       const source = e.dataTransfer.getData('text/x-round') || e.dataTransfer.files[0]
       if (source && !busy) void update(source)
     }}>
-    <div className="block-h"><h2>{task === 'motion' ? '白模视频' : '参考视频'}</h2>
+    <div className="block-h"><h2><Film size={16} />{task === 'motion' ? '白模视频' : '参考视频'}</h2>
       {clip && <span className="dim">{clip.source.startsWith('round:') ? rid(clip.source.slice(6)) : '已上传'} · {+clip.duration_s.toFixed(2)} 秒</span>}
     </div>
     {clip && (__MOCK__ && clip.source.startsWith('round:')
@@ -545,9 +615,9 @@ function RefBoard({ video }: { video: boolean }) {
   return (
     <div onDragOver={e => e.preventDefault()}>
       {!video && (
-        <div className="row wrap">
+        <div className="row wrap ref-switches">
           <Toggle on={draft.useRef} onChange={v => patch({ useRef: v, chain: v ? false : draft.chain })}>用参考图改图</Toggle>
-          <Toggle on={draft.chain} onChange={v => patch({ chain: v, useRef: v ? false : draft.useRef })} title="自动取最新作品当参考图">接着改</Toggle>
+          <Toggle on={draft.chain} onChange={v => patch({ chain: v, useRef: v ? false : draft.useRef })} title="自动取最新作品当参考图">接着改上一张</Toggle>
         </div>
       )}
       <div className="ref-grid">
@@ -555,12 +625,12 @@ function RefBoard({ video }: { video: boolean }) {
           <figure key={it.id} className="ref-tile">
             <img src={media.ref(it.id, it.updated_at)} alt={character && i === 0 ? '人设图' : '参考图'} />
             {character && i === 0 && <figcaption className="tile-id">人设图</figcaption>}
-            <button className="ref-x" onClick={() => remove(it.id)} aria-label="移除"><X size={12} /></button>
+            <button className="ref-x" onClick={() => remove(it.id)} aria-label={`移除第 ${i + 1} 张参考图`}><X size={12} /></button>
           </figure>
         ))}
         {refs.items.length < refs.max && (video || !draft.chain) && (
           <button className="ref-add" onClick={() => { setSlot('first'); fileRef.current?.click() }} onDrop={e => onDrop(e, 'first')} onDragOver={e => e.preventDefault()}>
-            <ImagePlus size={16} /><span>{refs.items.length ? '再加一张' : character ? '上传人设图' : '上传、拖入或粘贴'}</span>
+            <ImagePlus size={16} /><span>{refs.items.length ? '再加一张' : character ? '上传人设图' : '上传、拖入或粘贴图片'}</span>
           </button>
         )}
       </div>
@@ -577,7 +647,7 @@ function RefBoard({ video }: { video: boolean }) {
           {character ? '从作品库追加参考图' : '从作品库挑选'}</button>}
         {!video && <button className="btn sm ghost" onClick={() => open('picker', { onPick: (r: { id: string }) => open('mask', { id: r.id }) })}>选图局部修改</button>}
         {refs.items.length > 0 && <button className="btn sm ghost" onClick={async () => { const r = await api.clearSlot('first'); const st = useStore.getState().status; if (st) useStore.setState({ status: { ...st, references: r.references } }); patch({ useRef: false }) }}>清空全部</button>}
-        <span className="dim">{refs.items.length}/{refs.max}</span>
+        <span className="ref-count">{refs.items.length} / {refs.max}</span>
       </div>
       <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={e => { if (e.target.files) upload(e.target.files, 'first', refs.items.length > 0); e.target.value = '' }} />
       {needs && !refs.first.set && <p className="help warn-text">{video && draft.videoTask === 'motion' ? '请添加一张人设图' : '当前设置需要参考图'}</p>}
@@ -591,17 +661,17 @@ function GpuPicker() {
   const cfg = useStore(s => s.cfg)
   const status = useStore(s => s.status)
   const open = useStore(s => s.openSheet)
-  if (!status?.colab.authed) return <p className="help">还没连接 Google Colab。<button className="mini-link" onClick={() => open('settings')}>去设置连接</button></p>
+  if (!status?.colab.authed) return <p className="help">请先连接 Google Colab。<button className="mini-link" onClick={() => open('settings')}>打开设置</button></p>
   const held = status.colab.sessions.filter(s => cfg?.gpus.some(g => g.id === s.gpu))
   if (status.phase === 'starting' && !status.current) return <p className="help" role="status">正在申请{status.grab?.gpu ? ' ' + status.grab.gpu : '算力'}…</p>
-  if (!status.colab.ok || status.colab.checked_at === 0) return <p className="help">持有的实例待确认。<button className="mini-link" onClick={() => open('settings', { focus: 'compute' })}>查看算力</button></p>
-  if (!held.length) return <p className="help">预提交会按设置里的顺序抢卡，抢到后自动生成。</p>
+  if (!status.colab.ok || status.colab.checked_at === 0) return <p className="help">可用实例尚未确认。<button className="mini-link" onClick={() => open('settings', { focus: 'compute' })}>查看算力</button></p>
+  if (!held.length) return <p className="help">预提交后按设置中的顺序申请 GPU，就绪后自动生成。</p>
   const current = draft.runtimeEndpoint || (held.find(s => s.gpu === draft.gpu) || held[0]).endpoint
   return (
     <div className="gpu-list">
       {held.map(s => <HeldSession key={s.endpoint} session={s} selected={s.endpoint === current}
         onSelect={() => patch({ gpu: s.gpu, runtimeEndpoint: s.endpoint })} />)}
-      <p className="help">{held.length > 1 ? '点选这次生成用哪张卡。要申请新卡，去设置里抢卡。' : '生成会直接复用这张卡。'}</p>
+      <p className="help">{held.length > 1 ? '选择本次生成用的 GPU。可在设置中申请新卡。' : '本次生成将复用这张卡。'}</p>
     </div>
   )
 }

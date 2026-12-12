@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 360" fill="none">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#8c84f1"/>
+      <stop offset=".57" stop-color="#e0bbf8"/>
+      <stop offset="1" stop-color="#ffd898"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#ffd1a1"/>
+      <stop offset=".34" stop-color="#b5a9fa"/>
+      <stop offset="1" stop-color="#756be0"/>
+    </linearGradient>
+    <g id="fir" fill="#26204e">
+      <path d="m0 0 7 28-3-2 8 21-5-2 9 22-6-2 10 22-19-4v13h-3V83l-18 5 11-23-6 3 8-22-5 2 8-22-3 2Z"/>
+    </g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h600v230H0z"/>
+  <circle cx="380" cy="145" r="65" fill="#fff0ce"/>
+  <path fill="#fff" opacity=".32" d="M0 91h117l32 8h52l21 5H0zm301 20h147l67-10h85v18H410zM86 135h182l-66-6h-85z"/>
+  <path fill="#b595db" d="m0 98 88 35 62-11 45 20 38-6 77 39 24 3 26 17 65-26 30-3 63-30 82-20v120H0Z"/>
+  <path fill="#8e76da" d="m0 72 62 37 27-1 46 32 33-1 55 35 30 10 34 23 80 17 71-42 27-3 40-32 17-1 78-50v143H0Z"/>
+  <path fill="#6459bd" d="m0 117 54 22 34 32 72 11 49 24 68 15 81 4 68-6 91-46 27-6 56-35v106H0Z"/>
+  <path fill="url(#water)" d="M0 228h600v132H0z"/>
+  <path stroke="#ffe1b7" stroke-width="3" d="M317 232h115m-88 7h63m-75 8h105m-87 8h43m-10 8h33m-76 11h61m-70 10h28m-8 12h63m-35 16h21"/>
+  <path fill="#443897" d="M600 168 492 211l-82 20 109 4-12 5 93 7zM0 175l175 42 30 15 84 8-122 4-8 7L0 275z"/>
+  <path d="m270 86 12 4 15-11m-62-15 10 4 9-8m53 8 8 2 10-7" stroke="#443575" stroke-width="3" stroke-linecap="round"/>
+  <path fill="#352f80" d="m0 209 93 39 103 11 55 18 65 9-188 8L0 320Zm600 1-64 33-68 20-28 9 97 3 63-12z"/>
+  <g fill="#342963">
+    <path d="M312 253h38l-9 6h-22z"/>
+    <path d="M334 211v40h-20z" fill="#fff5c9"/>
+    <path d="m337 227 10 24h-10z" fill="#ff9266"/>
+  </g>
+  <path fill="#26204e" d="m0 244 139 47 62 18 41 4 73 31 134-20 124-44 27-6v86H0Z"/>
+  <use href="#fir" transform="translate(24 120) scale(1.9)"/>
+  <use href="#fir" transform="translate(76 207) scale(.93)"/>
+  <use href="#fir" transform="translate(109 165) scale(1.5)"/>
+  <use href="#fir" transform="translate(146 236) scale(.87)"/>
+  <use href="#fir" transform="translate(173 256) scale(.66)"/>
+  <use href="#fir" transform="translate(193 275) scale(.54)"/>
+  <use href="#fir" transform="translate(504 256) scale(.69)"/>
+  <use href="#fir" transform="translate(541 213)"/>
+  <use href="#fir" transform="translate(572 174) scale(1.35)"/>
+  <use href="#fir" transform="translate(601 149) scale(1.6)"/>
+</svg>

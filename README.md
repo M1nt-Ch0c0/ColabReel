@@ -4,9 +4,9 @@
 
 ColabReel 是可自托管的开源图像与视频创作工作台。可以从一句提示词或一张参考图开始，在作品库里继续修改、取帧和续拍，再把多个镜头接成一段视频。工作台部署在你自己的电脑或服务器上，生成任务交给 Google Colab 的 GPU。
 
-![ColabReel 项目封面](docs/media/cover.webp)
+![ColabReel 创作台，左侧调整提示词，中间预览，右侧检索作品](docs/media/studio.webp)
 
-[看宣传片](docs/media/launch.mp4) · [快速开始](#快速开始) · [创作指南](docs/guide.md) · [部署与运维](docs/deployment.md) · [版本发布](https://github.com/M1nt-Ch0c0/colab-playground/releases)
+[看宣传片](docs/media/launch.mp4) · [快速开始](#快速开始) · [创作指南](docs/guide.md) · [部署与运维](docs/deployment.md) · [版本发布](https://github.com/M1nt-Ch0c0/ColabReel/releases)
 
 ## 在工作台里做什么
 
@@ -14,12 +14,17 @@ ColabReel 是可自托管的开源图像与视频创作工作台。可以从一�
 - **把已有镜头变成下一段。** 用首尾帧控制画面，用片尾续拍，或者把白模片段的动作和运镜作为参考，配上自己的人设图。
 - **把长任务拆成镜头。** 用工作流逐镜生成，在审核点挑选中间结果，再拼接成片。素材、生成参数和成品都能在作品库找回。
 
-![工作台演示：选中参考图，进入视频工作台，再从已有片段续拍](docs/media/workbench-demo.gif)
+![深色工作流画布，可定位节点并逐镜审核](docs/media/node-editor.webp)
+
+以上为本地演示，画面、GPU 和余额均为模拟数据。
+
+<details>
+<summary>早期版本演示和宣传片</summary>
+
+![工作台演示，选中参考图后进入视频工作台并续拍](docs/media/workbench-demo.gif)
 
 [高清 MP4](docs/media/workbench-demo.mp4)
 
-<details>
-<summary>查看界面截图和分镜审核演示</summary>
 
 ![工作台：生成、参考素材与结果预览](docs/media/workbench.webp)
 
@@ -30,8 +35,6 @@ ColabReel 是可自托管的开源图像与视频创作工作台。可以从一�
 [高清 MP4](docs/media/workflows-demo.mp4)
 
 </details>
-
-界面录自本地演示，使用样例素材，未连接 Colab GPU。
 
 ## 快速开始
 
@@ -54,7 +57,7 @@ chmod 600 secret.env
 uv run --python .venv app.py
 ```
 
-打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → Google Colab」完成授权。
+打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，登录后在「设置 → 账号 → Google Colab」完成授权。
 
 第一次可以先生成一张图，再从作品库选中它，试试「设为参考」；已有素材也可以直接导入。Windows 和 Docker 的配置见[部署与运维](docs/deployment.md)。
 
@@ -69,7 +72,7 @@ Colab GPU 的可用性、配额和费用由你的账号和套餐决定，不保�
 | 桌面版 | `dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin` | 打开 DeepSeek Harness Desktop |
 | 网页版 | `dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin` | 运行 `dsh web` |
 
-登录 ColabReel，在「设置 → 助手端连接与模型」复制后端地址和配对码。将两项粘贴到 DSH 的「设置 → ColabReel」，点「保存并连接」。回到工作台，点「刷新状态」即可确认连接。[完整配对步骤](docs/deployment.md#连接-deepseek-harness)
+登录 ColabReel，在「设置 → 助手 → 助手端连接与模型」复制后端地址和配对码。将两项粘贴到 DSH 的「设置 → ColabReel」，点「保存并连接」。回到工作台，点「刷新状态」即可确认连接。[完整配对步骤](docs/deployment.md#连接-deepseek-harness)
 
 ## 文档与贡献
 

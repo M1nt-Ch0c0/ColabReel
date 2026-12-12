@@ -1,0 +1,28 @@
+.login { height: 100%; overflow: auto; display: grid; justify-items: center; align-items: safe center; padding: 20px; }
+.login-panel {
+  width: min(910px, 100%); display: grid; grid-template-columns: 1fr 390px;
+  overflow: hidden; background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-xl); box-shadow: var(--shadow-lg);
+}
+.login-shot { position: relative; min-height: 430px; }
+.login-shot img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
+.login-shot p { position: absolute; bottom: 24px; left: 28px; margin: 0; color: white; font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
+.login-card { display: grid; align-content: center; padding: 44px; gap: 10px; }
+.login-card h1 { margin: 0 0 18px; font-size: 30px; font-weight: 725; letter-spacing: -.055em; }
+.login-card label { font-weight: 560; font-size: 13px; color: var(--fg-soft); }
+.login-password { position: relative; }
+.login-password input { font-size: 16px; height: 44px; padding: 10px 44px 10px 12px; }
+.login-password button { position: absolute; top: 5px; right: 5px; }
+.login-card .go { margin-top: 10px; height: 44px; }
+.brand-mark.lg { height: 42px; width: 42px; }
+@media (max-width: 740px) {
+  .login { padding: 12px; }
+  .login-panel { width: min(400px, 100%); grid-template-columns: minmax(0, 1fr); }
+  .login-shot { min-height: 0; height: clamp(110px, 25vh, 210px); }
+  .login-shot p { display: none; }
+  .login-card { grid-template-columns: auto 1fr; align-items: center; padding: 26px; }
+  .login-card h1 { margin: 0; font-size: 24px; }
+  .login-card label { margin-top: 12px; }
+  .login-card > :not(h1, img) { grid-column: 1 / -1; }
+  .brand-mark.lg { width: 32px; height: 32px; }
+}

@@ -1,4 +1,4 @@
-import { Clapperboard, Film, GripHorizontal, ImageIcon, Images, ScanSearch, Unplug, WandSparkles, X } from 'lucide-react'
+import { Clapperboard, Film, GripHorizontal, ImageIcon, Images, PanelsTopLeft, ScanSearch, Scissors, Unplug, WandSparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react'
 import type { StepCatalogItem, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
 import { cx } from '../../lib/util'
@@ -7,8 +7,8 @@ import { AGENT_COPY as C } from './agentCopy'
 import { wirePath } from './wirePath'
 import { accepts, coordinate, layout, newNode, NODE_WIDTH, OUTPUT_LABEL, setSource, sockets, type Point, type Socket } from './workflowGraph'
 
-const ICONS = { asset_input: Images, llm_script: Clapperboard, web_asset_fetch: ScanSearch, image_gen: ImageIcon,
-  h3_prompt: WandSparkles, video_gen: Film, video_stitch: Clapperboard }
+export const NODE_ICONS = { asset_input: Images, llm_script: Clapperboard, web_asset_fetch: ScanSearch, image_gen: ImageIcon,
+  h3_prompt: WandSparkles, video_gen: Film, video_stitch: Scissors }
 export const STEP_STATUS: Record<StepStatus, string> = { pending: '等待', running: '执行中', done: '完成', error: '失败', skipped: '跳过', canceled: '终止' }
 const HEADER = 48, ROW = 32
 const OFFSET: Record<string, Point> = { ArrowUp: { x: 0, y: -12 }, ArrowDown: { x: 0, y: 12 }, ArrowLeft: { x: -12, y: 0 }, ArrowRight: { x: 12, y: 0 } }
@@ -110,6 +110,19 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
     else if (selected && selected !== pickedHere.current && !gesture.current) reveal(selected)
     pickedHere.current = ''
   }, [selected]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 打开助手会缩窄画布，保持选中节点的标题在可视区内。
+  useLayoutEffect(() => {
+    if (!selected || !view.current) return
+    const viewport = view.current
+    let previousWidth = viewport.clientWidth
+    const observer = new ResizeObserver(() => {
+      if (!gesture.current && viewport.clientWidth < previousWidth) reveal(selected)
+      previousWidth = viewport.clientWidth
+    })
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [selected, scale]) // eslint-disable-line react-hooks/exhaustive-deps
 
   function positioned() {
     return wf.steps.map(s => s.position ? s : { ...s, position: points.get(s.id) })
@@ -240,9 +253,10 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
   return <div className="node-editor" onPointerMove={onMove} onPointerUp={e => end(e, true)}
     onPointerCancel={e => end(e, false)} onLostPointerCapture={e => end(e, false)}
     onKeyDown={e => { if (e.key === 'Escape') { setArmed(undefined); setPreview(undefined); gesture.current = null } }}>
-    <div className="graph-tools" role="group" aria-label="添加节点">
+    <div className="graph-tools" role="group" aria-label={C.board.add}>
+      <span>{C.board.add}</span>
       {catalog?.map(item => {
-        const Icon = ICONS[item.type]
+        const Icon = NODE_ICONS[item.type]
         return <button type="button" key={item.type} data-tool={item.type} disabled={disabled || wf.steps.length >= 16}
           title={item.hint + ' · 拖入画布或点击添加'} aria-label={'添加' + item.label}
           onPointerDown={e => start(e, { kind: 'tool', item })}
@@ -254,7 +268,7 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
     <div ref={view} className="graph-viewport" tabIndex={0} aria-label={C.board.canvas}
       onPointerDown={e => {
         if ((e.target as Element).closest('.graph-node')) return
-        if (e.pointerType === 'mouse') start(e, { kind: 'pan', origin: { x: e.currentTarget.scrollLeft, y: e.currentTarget.scrollTop } })
+        if (wf.steps.length && e.pointerType === 'mouse') start(e, { kind: 'pan', origin: { x: e.currentTarget.scrollLeft, y: e.currentTarget.scrollTop } })
       }}
       onClick={e => {
         if (!(e.target as Element).closest('.graph-node') && !suppressClick.current) { select(''); setArmed(undefined) }
@@ -275,7 +289,7 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
               ? wirePath(anchor(activeSocket), preview.point, [], activeSocket.step) : wirePath(preview.point, anchor(activeSocket), [])} />}
           </svg>
           {wf.steps.map(step => {
-            const point = drawn.get(step.id)!, input = inputs.get(step.id)!, Icon = ICONS[step.type]
+            const point = drawn.get(step.id)!, input = inputs.get(step.id)!, Icon = NODE_ICONS[step.type]
             const state = run?.step_states[step.id]
             return <article key={step.id} className={cx('graph-node', !step.enabled && 'off')} data-step-id={step.id}
               data-selected={step.id === selected} data-dragging={preview?.drag.kind === 'node' && preview.drag.id === step.id || undefined}
@@ -296,7 +310,7 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
                     requestAnimationFrame(() => reveal(step.id))
                   }
                 }}>
-                <Icon size={17} /><span className="graph-label"><b>{nodeName(step)}</b><small>{C.board.nodeTypes[step.type]} · {step.id}{(step.type === 'image_gen' || step.type === 'video_gen') && step.config.gpu && ' · ' + step.config.gpu}</small></span>
+                <span className="node-icon"><Icon size={16} /></span><span className="graph-label"><b title={step.name}>{nodeName(step)}</b><small>{C.board.nodeTypes[step.type]} · {step.id}{(step.type === 'image_gen' || step.type === 'video_gen') && step.config.gpu && ' · ' + step.config.gpu}</small></span>
                 {!step.enabled && <small>{C.board.nodeOff}</small>}
                 {state && <span className={'graph-state s-' + state.status}>{STEP_STATUS[state.status]}</span>}
                 <GripHorizontal size={15} />
@@ -317,10 +331,25 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
           })}
           {preview?.drag.kind === 'tool' && <div className="graph-drop" style={{ left: preview.point.x - 24, top: preview.point.y - HEADER / 2 }}>
             {preview.drag.item.label}</div>}
-          {!wf.steps.length && !preview && <p className="graph-empty">从上方拖入节点，或点选工具开始。</p>}
         </div>
       </div>
+      {!wf.steps.length && !preview && <div className="graph-empty">
+        <PanelsTopLeft size={28} /><b>{C.board.empty}</b><span>{C.board.emptyBody}</span>
+      </div>}
     </div>
+    {!!wf.steps.length && <nav className="node-index" aria-label={C.board.overview}>
+      <span>{C.board.overview}</span>
+      {wf.steps.map(step => {
+        const Icon = NODE_ICONS[step.type]
+        const status = run?.step_states[step.id]?.status
+        const name = nodeName(step)
+        return <button key={step.id} type="button" aria-label={C.board.navigate(name)} aria-pressed={selected === step.id}
+          title={name} data-status={status} onClick={() => { select(step.id); reveal(step.id, true) }}>
+          <Icon size={14} /><span>{wf.steps.some(s => s.id !== step.id && s.type === step.type) ? name : C.board.nodeTypes[step.type]}</span>
+          {status && <small>{STEP_STATUS[status]}</small>}
+        </button>
+      })}
+    </nav>}
     {activeSocket && <div className="graph-link-status" role="status">{activeSocket.field === 'output' ? '点选输入端口，或用方向键切换后按 Enter' : '点选输出端口，或用方向键切换后按 Enter'}
       <button type="button" className="btn sm ghost" onClick={() => { setArmed(undefined); setPreview(undefined) }}><X size={12} />取消连线</button></div>}
   </div>

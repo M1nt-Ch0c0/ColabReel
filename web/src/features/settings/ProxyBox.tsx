@@ -20,7 +20,7 @@ function RouteForm({ initial, done }: { initial: ProxyProfile | null; done: () =
   useLayoutEffect(() => {
     form.current?.scrollIntoView({ block: 'nearest' })
   }, [])
-  return <form ref={form} className="llm-form" onSubmit={async e => {
+  return <form ref={form} className="proxy-form" onSubmit={async e => {
     e.preventDefault()
     setSaving(true)
     try {
@@ -31,18 +31,24 @@ function RouteForm({ initial, done }: { initial: ProxyProfile | null; done: () =
     finally { setSaving(false) }
   }}>
     <label className="field"><span className="fl">线路名称</span>
-      <input id="proxy-label" type="text" placeholder="如：美西 / 欧洲" value={label} onChange={e => setLabel(e.target.value)} maxLength={80} required /></label>
-    <label className="field"><span className="fl">代理地址</span>
+      <input id="proxy-label" type="text" placeholder="例如「新加坡」" value={label} onChange={e => setLabel(e.target.value)} maxLength={80} required /></label>
+    <div className="field"><label className="fl" htmlFor="proxy-url">代理地址</label>
       <div className="row">
         <input id="proxy-url" type={masked ? 'password' : 'text'} autoComplete={masked ? 'new-password' : 'off'} spellCheck={false}
-          placeholder={initial ? '留空保留已保存的地址与凭据' : 'http://[user:pass@]host:port 或 socks5h://[user:pass@]host:port'}
+          placeholder={initial ? '留空沿用原地址与凭据' : 'socks5h://host:port'}
           value={url} onChange={e => setUrl(e.target.value)} required={!initial} />
         <button type="button" className="iconbtn sm" title={masked ? '显示代理地址' : '隐藏代理地址'}
           aria-label={masked ? '显示代理地址' : '隐藏代理地址'} onClick={() => setMasked(v => !v)}>
           {masked ? <Eye size={14} /> : <EyeOff size={14} />}
         </button>
       </div>
-      <small className="help">支持 http / https / socks5 / socks5h（推荐 socks5h:// 由代理端解析 DNS，避免本机 DNS 污染或 Clash Fake-IP 导致超时）；带密码请填 user:pass@host:port（密码含 @、#、?、: 等特殊字符需 URL 编码）。Docker 容器内不能填 127.0.0.1，请填宿主机网关地址（如 host.docker.internal 或网桥 IP）并允许代理局域网连接。</small></label>
+      <small className="help">支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H。选用 SOCKS5H 可让代理解析域名。</small>
+    </div>
+    <details>
+      <summary>带密码的地址与 Docker 配置</summary>
+      <p className="help">格式为 http://user:pass@host:port。密码里的 @、#、?、: 等特殊字符需做 URL 编码。</p>
+      <p className="help">要从容器连接宿主机代理，请填 host.docker.internal 或网桥 IP，并允许代理接受局域网连接。容器中的 127.0.0.1 指向容器本身。</p>
+    </details>
     <div className="row end">
       <button type="button" className="btn sm ghost" disabled={saving} onClick={done}>取消</button>
       <button className="btn sm primary" disabled={saving || !label.trim() || (!initial && !url.trim())}>保存线路</button>
@@ -74,18 +80,18 @@ export function ProxyBox() {
     if (!(await ask({ title: `删除「${p.label}」？`, body: '将删除这条线路保存的地址与凭据。', ok: '删除', danger: true }))) return
     await perform(async () => { applyState(await api.proxy.remove(p.id)); toast('线路已删除', 'ok') })
   }
-  return <section className="sect card" aria-label="出口线路">
-    <h4><Globe size={14} />出口线路</h4>
+  return <section className="sect" aria-label="出口线路">
+    <h4><Globe size={16} />出口线路</h4>
     {!px.active && <p className="help">当前使用系统网络。</p>}
-    <div className="llm-list">{px.profiles.map(p => {
+    <div className="proxy-list">{px.profiles.map(p => {
       const active = px.active === p.id
       const probe = px.last_test?.profile === p.id ? px.last_test : null
-      return <div key={p.id} className={cx('llm-row', active && 'on')}>
-        <div className="llm-main"><div className="row"><b>{p.label}</b>{active && <span className="tag run">使用中</span>}</div>
+      return <div key={p.id} className={cx('proxy-row', active && 'on')}>
+        <div className="proxy-main"><div className="row wrap"><b>{p.label}</b>{active && <span className="tag run">使用中</span>}</div>
           <small className="mono dim">{p.masked}</small>
           {probe && <small className={probe.ok ? 'dim' : 'bad-text'}>{probe.ok ? `${probe.loc} · ${probe.colo} · ${probe.ms}ms` : probe.error}</small>}
         </div>
-        <div className="llm-acts">
+        <div className="proxy-acts">
           {!active && <button className="btn sm ghost" disabled={busy} onClick={() => select(p.id)}>使用</button>}
           <button className="btn sm ghost" disabled={busy} onClick={() => test(p.id)}>测试</button>
           <button className="iconbtn sm" title="编辑线路" disabled={busy} onClick={() => setEditing(p)}><Pencil size={14}/></button>
