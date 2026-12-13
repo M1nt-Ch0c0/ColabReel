@@ -155,6 +155,11 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
   const pr = job.progress
   const pct = pr?.pct
   const idx = STAGES.findIndex(s => s[0] === job.stage)
+  const stageName = ([stage, label]: typeof STAGES[number]) => {
+    if (job.held_only && stage === 'provisioning') return '连接实例'
+    if (job.mode === 'video' && stage === 'generating') return '推理'
+    return label
+  }
   const cancel = async () => { try { await api.cancelJob(job.id); toast('已请求取消', 'ok') } catch (e) { toast(e instanceof Error ? e.message : '取消失败', 'err') } }
   const elapsed = job.started_at ? clock(now() - job.started_at) : ''
   return (
@@ -162,7 +167,7 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
       {!compact && <div className="progress-art"><span className="spinner lg" /></div>}
       <div className="progress-body">
         <div className="row between">
-          <b>{(job.held_only && job.stage === 'provisioning' ? '连接实例' : STAGES.find(s => s[0] === job.stage)?.[1]) || job.stage}{pr?.label ? ` · ${pr.label}` : ''}{pr?.detail ? ` ${pr.detail}` : ''}</b>
+          <b>{idx >= 0 ? stageName(STAGES[idx]) : job.stage}{pr?.label ? ` · ${pr.label}` : ''}{pr?.detail ? ` ${pr.detail}` : ''}</b>
           {job.runtime_endpoint && <span className="dim sess-endpoint">{job.gpu} · {job.runtime_endpoint}</span>}
           <span className="dim">{job.mode === 'video' ? `MiniMax-H3 ${job.workflow || ''}` : job.model} · {job.width}×{job.height} · seed {job.seed}</span>
           <span className="grow" />
@@ -170,7 +175,7 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
           <button className="btn sm danger" onClick={cancel}><X size={13} />取消</button>
         </div>
         <div className={cx('bar', pct == null && 'indet')}><i style={{ width: pct == null ? undefined : `${pct}%` }} /></div>
-        <div className="steps-line">{STAGES.map((s, i) => <span key={s[0]} className={cx(i < idx && 'done', i === idx && 'cur')}>{i === 0 && job.held_only ? '连接实例' : s[1]}</span>)}</div>
+        <div className="steps-line">{STAGES.map((s, i) => <span key={s[0]} className={cx(i < idx && 'done', i === idx && 'cur')}>{stageName(s)}</span>)}</div>
       </div>
     </motion.div>
   )

@@ -1,0 +1,68 @@
+{
+  "base": "bae774c2e583565acdae1444a836d8bc11d3ba27",
+  "python": "3.13.15",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "repeats": 12,
+  "loops": 30,
+  "variations": 2000,
+  "admitted": 818,
+  "rejected": 1182,
+  "median_batch_us_per_call": [
+    {
+      "case": "40G cold",
+      "candidates": 35,
+      "before_us": 228.49,
+      "after_us": 154.34,
+      "reduction_pct": 32.45
+    },
+    {
+      "case": "40G warm",
+      "candidates": 35,
+      "before_us": 228.82,
+      "after_us": 170.13,
+      "reduction_pct": 25.65
+    },
+    {
+      "case": "40G retry",
+      "candidates": 27,
+      "before_us": 218.92,
+      "after_us": 164.26,
+      "reduction_pct": 24.97
+    },
+    {
+      "case": "40G infeasible",
+      "candidates": 0,
+      "before_us": 97.68,
+      "after_us": 80.41,
+      "reduction_pct": 17.68
+    },
+    {
+      "case": "95G cold",
+      "candidates": 960,
+      "before_us": 3678.65,
+      "after_us": 2058.12,
+      "reduction_pct": 44.05
+    },
+    {
+      "case": "95G warm",
+      "candidates": 960,
+      "before_us": 3626.98,
+      "after_us": 2270.98,
+      "reduction_pct": 37.39
+    },
+    {
+      "case": "95G retry",
+      "candidates": 720,
+      "before_us": 2885.02,
+      "after_us": 1782.66,
+      "reduction_pct": 38.21
+    },
+    {
+      "case": "95G infeasible",
+      "candidates": 0,
+      "before_us": 497.18,
+      "after_us": 320.81,
+      "reduction_pct": 35.47
+    }
+  ]
+}

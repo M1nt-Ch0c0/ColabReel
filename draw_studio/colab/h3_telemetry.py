@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -33,6 +34,27 @@ def positive_residuals(stages, estimated):
         if role in estimated:
             result[role] = max(result.get(role, 0.), peak - estimated[role])
     return result
+
+
+def remaining_seconds(completed_ms, evaluations, elapsed_s, output_s):
+    """Worker ETA during denoise, using only the completed prefix of the live CUDA events."""
+    count = len(completed_ms)
+    if not 3 <= count < evaluations or not all(math.isfinite(ms) and ms > 0 for ms in completed_ms):
+        return None
+    # The first forward may include faults and weight setup. Never extrapolate it.
+    step = statistics.median(completed_ms[1:]) / 1000
+    # Host launch gaps and a partially executed step are indistinguishable here.
+    # Credit at most one in-flight step, not all time outside CUDA event pairs.
+    partial = min(step, max(0., elapsed_s - sum(completed_ms) / 1000))
+    return round((evaluations - count) * step - partial + output_s, 1)
+
+
+def eta_rate(event):
+    seconds = event.get("eta_remaining_s")
+    if type(seconds) not in (int, float) or not 0 < seconds < math.inf:
+        return ""
+    minutes, seconds = divmod(max(1, round(seconds)), 60)
+    return "推理约剩 " + (f"{minutes}分{seconds:02d}秒" if minutes else f"{seconds}秒")
 
 
 def linux_kib(path, names):
@@ -148,6 +170,10 @@ class Trace:
         self.step_total_s = None
         self.forwards_submitted = 0
         self.completed_events = []
+        self.completed_ms = []
+        self.evaluations = 0
+        self.output_s = 0.
+        self.stage_start = self.start
         self.done = {}
         self.thread = threading.Thread(target=self._watch, daemon=True)
 
@@ -160,6 +186,9 @@ class Trace:
             if event == "steps":
                 self.step_times = step_statistics(fields["device_ms"])
                 self.step_total_s = sum(fields["device_ms"]) / 1000
+            if event == "plan":
+                self.evaluations = fields["workload"]["evaluations"]
+                self.output_s = fields["costs"]["output"]
             if event == "shape" and self.shape_check and fields.get("rows"):
                 self.shape_check(fields["stage"], fields["rows"])
 
@@ -169,6 +198,21 @@ class Trace:
             reducer = min if key.endswith("_free") else max
             self.high[key] = reducer(self.high.get(key, value), value)
         return vals
+
+    def _progress(self):
+        # Read only events that have completed. No per-step synchronization on the inference thread.
+        while len(self.completed_ms) < len(self.completed_events):
+            start, end = self.completed_events[len(self.completed_ms)]
+            if not end.query():
+                break
+            self.completed_ms.append(round(start.elapsed_time(end), 2))
+        progress = dict(forwards_submitted=self.forwards_submitted, forwards_finished=len(self.completed_ms))
+        if self.name == "denoise.denoise":
+            eta = remaining_seconds(self.completed_ms, self.evaluations, time.monotonic() - self.stage_start,
+                                    self.output_s)
+            if eta is not None:
+                progress["eta_remaining_s"] = eta
+        return progress
 
     def _watch(self):
         last = time.monotonic()
@@ -182,8 +226,7 @@ class Trace:
                             if self.low_samples == 2:
                                 self.emit("host_pressure", stage=self.name, host_free=vals["host_free"], floor=self.host_floor)
                         if time.monotonic() - last >= 15:
-                            self.emit("heartbeat", stage=self.name, forwards_submitted=self.forwards_submitted,
-                                      forwards_finished=sum(ev.query() for ev in self.completed_events),
+                            self.emit("heartbeat", stage=self.name, **self._progress(),
                                       **{k: round(v, 3) for k, v in vals.items()})
                             last = time.monotonic()
             except (RuntimeError, OSError):
@@ -214,6 +257,7 @@ class Trace:
             if self.name is not None:
                 raise RuntimeError("overlapping H3 telemetry stages")
             self.name = name
+            self.stage_start = time.monotonic()
             self.high = {}
             if self.torch.cuda.is_available():
                 self.torch.cuda.reset_peak_memory_stats()
@@ -298,7 +342,7 @@ def trace_pipeline(pipe, trace, denoiser, layout=None):
 
         def end(_module, args, output):
             pairs[-1][1].record()
-            trace.completed_events.append(pairs[-1][1])
+            trace.completed_events.append(pairs[-1])
         handles.append(denoiser.register_forward_pre_hook(begin, with_kwargs=True))
         handles.append(denoiser.register_forward_hook(end))
     try:
@@ -410,6 +454,13 @@ def step_statistics(milliseconds):
     return result
 
 
+def _comparable_load(row, old, checkpoint):
+    # Ready and partially downloaded files can share the very same revision and
+    # shape bucket. A cold download is not evidence about a reload (or vice versa).
+    return (checkpoint == row.get("checkpoint") == "ready" and "previous_signature" in row
+            and row["previous_signature"] == old.get("signature"))
+
+
 def step_calibration(records, bucket, old, checkpoint=None):
     grouped = {}
     seen = set()
@@ -424,8 +475,7 @@ def step_calibration(records, bucket, old, checkpoint=None):
         stages = row.get("stage_seconds", {})
         warm = old.get("precision") == sig.split("/")[0]
         cache_match = row["cache"] == ("weights" if warm else "checkpoint")
-        if (cache_match and checkpoint == row.get("checkpoint") == "ready" and "previous_signature" in row
-                and row["previous_signature"] == old.get("signature") and "load" in stages):
+        if cache_match and _comparable_load(row, old, checkpoint) and "load" in stages:
             terms.setdefault("load", []).append(stages["load"])
         encode = sum(v for k, v in stages.items() if stage_role(k) == "encode")
         if any(stage_role(k) == "encode" for k in stages):
@@ -445,7 +495,7 @@ def step_calibration(records, bucket, old, checkpoint=None):
     return {sig: {k: statistics.median(v) for k, v in terms.items()} for sig, terms in grouped.items()}
 
 
-def calibration_for(records, bucket, old):
+def calibration_for(records, bucket, old, checkpoint=None):
     grouped = {}
     failed = set()
     seen = set()
@@ -468,13 +518,16 @@ def calibration_for(records, bucket, old):
         for s in samples:
             for role, value in s.get("excess_by_stage", {}).items():
                 by_role.setdefault(role, []).append(value)
-        stats[signature] = dict(seconds=statistics.median(s["seconds"] for s in samples),
+        # The whole-worker median includes loading. Filtering just the load term
+        # would reintroduce unrelated download / model transition times here.
+        # Keep the memory guard and measured transfer overlap even with no comparable times.
+        times = [s["seconds"] for s in samples if checkpoint is None or _comparable_load(s, old, checkpoint)]
+        stats[signature] = dict(seconds=statistics.median(times) if times else 0.,
                                 excess=residuals[min(len(residuals) - 1, int(len(residuals) * .95))],
                                 excess_by_stage={k: sorted(v)[min(len(v) - 1, int(.95 * len(v)))] for k, v in by_role.items()},
                                 overlap=statistics.median(s.get("overlap", 0.) for s in samples),
-                                range_s=[min(s["seconds"] for s in samples), max(s["seconds"] for s in samples)]
-                                if len(samples) >= 3 else None,
-                                count=len(samples))
+                                range_s=[min(times), max(times)] if len(times) >= 3 else None,
+                                count=len(times))
     return stats, failed
 
 
@@ -490,7 +543,7 @@ def summarize(path):
             except (ValueError, KeyError, TypeError):
                 continue
             if kind in ("device", "admission", "infeasible", "plan", "shadow_plan", "steps", "copy",
-                        "component_copy", "oom", "host_terminal", "host_pressure", "replan"):
+                        "component_copy", "oom", "promotion_oom", "host_terminal", "host_pressure", "replan"):
                 row[kind] = {k: v for k, v in ev.items() if k not in ("v", "attempt", "seq", "event")}
             if kind == "setup_cost":
                 row.setdefault("setup_costs", {})[ev["operation"]] = ev["seconds"]

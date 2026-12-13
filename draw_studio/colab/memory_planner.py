@@ -105,7 +105,7 @@ class Placement:
 
     @property
     def signature(self):
-        return "/".join(map(str, (self.precision, self.encoder, self.denoiser, self.keep, self.chunk)))
+        return f"{self.precision}/{self.encoder}/{self.denoiser}/{self.keep}/{self.chunk}"
 
 
 class PlanPlacement(Protocol):
@@ -132,22 +132,34 @@ def fastest_feasible(candidates, resources, *, reserve, previous=None, excluded=
     observations = observations or {}
     feasible = []
     for candidate in candidates:
-        signature = candidate.placement.signature
-        history = observations.get(signature, {})
-        by_stage = history.get("excess_by_stage", {})
-        corrected = max([candidate.gpu, *(v + by_stage.get(k, 0.) for k, v in candidate.stage_gib.items())])
-        if not by_stage:
-            corrected += history.get("excess", 0.)
-        if (signature not in excluded and corrected + reserve <= resources.gpu
+        if excluded and candidate.placement.signature in excluded:
+            continue
+        history = observations.get(candidate.placement.signature) if observations else None
+        corrected = candidate.gpu
+        if history and history.get("excess_by_stage"):
+            by_stage = history["excess_by_stage"]
+            for stage, value in candidate.stage_gib.items():
+                corrected = max(corrected, value + by_stage.get(stage, 0.))
+        else:
+            # Keep checking adapters whose aggregate peak may omit a stage.
+            for value in candidate.stage_gib.values():
+                if value > corrected:
+                    corrected = value
+            if history:
+                corrected += history.get("excess", 0.)
+        if (corrected + reserve <= resources.gpu
                 and candidate.ram <= resources.ram and candidate.disk * 1.06 <= resources.disk):
             feasible.append(candidate)
     if not feasible:
         return None, []
     feasible.sort(key=lambda c: (c.seconds, c.gpu))
     best = feasible[0]
+    if previous is None:
+        return best, feasible
     incumbent = next((c for c in feasible if c.placement.signature == previous), None)
     if incumbent:
-        known = set(measured_time) | set(observations)
+        # A memory residual survives unmatched load transitions, but it is not a timing sample.
+        known = set(measured_time) | {sig for sig, obs in observations.items() if obs.get("count", 0) > 0}
         optimistic_alternative = (previous in known and best.placement.signature not in known
                                   and best.transfer_gib >= incumbent.transfer_gib
                                   and best.disk_read_gib >= incumbent.disk_read_gib)
@@ -178,6 +190,20 @@ def placement_options(encoders, denoisers, usable, activation, fixed, block, cou
             yield encoder, denoiser, count if denoiser in ("resident", "full") else 0
 
 
+def _host_budget(em, dm, ew, dw, vae, block, room, convert_peak, mapped_origins):
+    """Within a precision the host footprint is independent of FFN chunk and resident block count."""
+    e_disk = ew if em == "disk" else 0.
+    d_disk = dw if dm == "disk" else 0.
+    disk = ((0. if "encoder" in mapped_origins else e_disk) +
+            (0. if "denoiser" in mapped_origins else d_disk))
+    cpu_weights = ew + dw + vae - e_disk - d_disk
+    pin = 0 if em in ("full", "resident") and dm in ("full", "resident") else max(2 * block, 2.)
+    # A disk-bound component must still fit during construction.
+    cold_load = max(e_disk, d_disk, cpu_weights)
+    ram = max(room + cpu_weights + pin, 3. + cold_load, room + convert_peak)
+    return ram, disk, e_disk, d_disk
+
+
 def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16", cached=None,
                 measured=None, capture=True, allow_partial=True, has_lora=False, retry=0,
                 rejected=(), feedback=None, block_count=50, safety_gib=0.0, resolved=None, step_samples=None,
@@ -203,6 +229,21 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
     step_samples = step_samples or {}
     prior = (cached or {}).get("precision")
     old = (cached or {}).get("signature")
+    grouped = "group_files" in ((cached or {}).get("disk_backing") or {}).values()
+    # Dense projections, SwiGLU and full attention share the same packed sequence across placements.
+    projection_flops = 2 * rows * (4 * 5376 * 7168 + 3 * 5376 * 14336)
+    attention_flops = 4 * rows * rows * 7168
+    base_step = .45 + block_count * (projection_flops / (hw.gemm_tflops * 1e12)
+                                    + attention_flops / (hw.attention_tflops * 1e12))
+    encode = 2. + (enc / 1000) ** 1.3
+    output = 1. + features["frames"] / 24
+    av = 4 + (shape.width * shape.height / (1280 * 768)) * 4.5 + features["media_gib"] * .6
+    chunks = []
+    for chunk in (0, 16384, 8192, 4096):
+        if (chunk and max(rows, enc) <= chunk) or (retry and not chunk and max(rows, enc) > 4096):
+            continue
+        step_compute = base_step * (1 + (.035 * (16384 / chunk) ** .45 if chunk else 0))
+        chunks.append((chunk, *h3_activation(enc, rows, chunk, capture), step_compute))
     hits = []
     failures = set()
     precisions = PRECISIONS[:-1] if precision == "auto_int8" else (precision,)
@@ -219,6 +260,11 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
         vae = sizes.get("vae", 5.8)
         block = sizes.get("block", dw * .975 / block_count)
         fixed = max(0., dw - block * block_count)
+        converting = prior != quality
+        convert_peak = max(ew + 62.1 if qe else 0.,
+                           dw + 61.7 + (ew if qe else 0.) if qd else 0.) if converting else 0.
+        cold_setup = (ew + dw + vae) / 2.0 + convert_peak * .35
+        host_budgets = {}
         encs = ("full", "cpu") if qe else ("full", "cpu", "disk")
         dens = ("full", "cpu") if qd else ("full", "cpu", "disk")
         if allow_partial and not qd and not has_lora:
@@ -233,14 +279,9 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
         elif mode == "auto":
             encs += ("resident",)
             dens += ("resident",)
-        for chunk in (0, 16384, 8192, 4096):
-            if (chunk and max(rows, enc) <= chunk) or (retry and not chunk and max(rows, enc) > 4096):
-                continue
-            ae, ad = h3_activation(enc, rows, chunk, capture)
+        for chunk, ae, ad, step_compute in chunks:
             ae += .55 if qe else 0.  # workspace for a dequantized matrix on fallback kernels
             ad += .55 if qd else 0.
-            # VAE bound is a prior for the released temporal/spatial tiling path.
-            av = 4 + (shape.width * shape.height / (1280 * 768)) * 4.5 + features["media_gib"] * .6
             for em, dm, keep in placement_options(encs, dens, usable, ad, fixed, block, block_count, has_lora):
                 resident = em == "resident"
                 gpu_e = ew if em in ("resident", "full") else max(3.6, ew * .09)
@@ -256,56 +297,42 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                 if gpu > usable:
                     failures.add("GPU 阶段峰值超预算")
                     continue
-                e_disk = ew if em == "disk" else 0.
-                d_disk = dw if dm == "disk" else 0.
-                disk = ((0. if "encoder" in hw.mapped_origins else e_disk) +
-                        (0. if "denoiser" in hw.mapped_origins else d_disk))
-                cpu_weights = ew + dw + vae - e_disk - d_disk
-                pin = 0 if em in ("full", "resident") and dm in ("full", "resident") else max(2 * block, 2.)
-                # Load disk-bound components first. A single component must fit while initially constructing it.
-                cold_load = max(ew if em == "disk" else 0., dw if dm == "disk" else 0., cpu_weights)
-                converting = prior != quality
-                convert_peak = max(ew + 62.1 if qe else 0.,
-                                   dw + 61.7 + (ew if qe else 0.) if qd else 0.) if converting else 0.
-                ram = max(room + cpu_weights + pin, 3. + cold_load, room + convert_peak)
+                pair = (em, dm)
+                if pair not in host_budgets:
+                    host_budgets[pair] = _host_budget(em, dm, ew, dw, vae, block, room, convert_peak, hw.mapped_origins)
+                ram, disk, e_disk, d_disk = host_budgets[pair]
                 if ram > hw.ram or disk * 1.06 > hw.disk:
                     failures.add("主存或落盘空间不足")
                     continue
                 pl = Placement(quality, em, dm, keep, chunk)
-                observation = feedback.get(pl.signature, {})
-                full_hit = resident and old == pl.signature
-                cold = prior != quality or ("group_files" in (cached or {}).get("disk_backing", {}).values() and old != pl.signature)
+                signature = pl.signature
+                observation = feedback.get(signature, {})
+                full_hit = resident and old == signature
+                cold = converting or (grouped and old != signature)
                 first_den = 0. if full_hit else dw
                 tail = (block_count - keep) * block if dm == "partial" else (
                     dw if dm in ("disk", "cpu") else 0.)
-                h2d = (0. if full_hit else ew + vae) + first_den + max(0, evaluations - 1) * tail
-                disk_read = (ew if em == "disk" else 0.) + (evaluations * dw if dm == "disk" else 0.)
-                # Calibrated coefficients use same device, shape bucket and signature only.
-                # Dense projections plus SwiGLU; full non-causal attention reads the packed sequence.
-                projection_flops = 2 * rows * (4 * 5376 * 7168 + 3 * 5376 * 14336)
-                attention_flops = 4 * rows * rows * 7168
-                base_step = .45 + block_count * (projection_flops / (hw.gemm_tflops * 1e12)
-                                                + attention_flops / (hw.attention_tflops * 1e12))
-                step_compute = base_step * (1 + (.035 * (16384 / chunk) ** .45 if chunk else 0))
+                h2d = (0. if full_hit else ew + vae) + first_den + (evaluations - 1) * tail
+                disk_read = e_disk + evaluations * d_disk
                 transfer_step = tail / hw.h2d + tail / hw.host_copy
                 hidden_step = min(tail / hw.h2d, step_compute) * max(0., min(observation.get("overlap", hw.overlap), .95))
-                setup = (ew + dw + vae) / 2.0 + convert_peak * .35 if cold else 0.
-                if old != pl.signature:
+                setup = cold_setup if cold else 0.
+                if old != signature:
                     setup += 1. + disk / hw.disk_read
                 swapped_first = min(first_den, tail)
                 first = (step_compute + (first_den - swapped_first) / hw.pageable_h2d
                          + swapped_first / hw.h2d + swapped_first / hw.host_copy
                          + d_disk / hw.disk_read + (block_count - keep) * .005)
                 steady = step_compute + transfer_step - hidden_step + d_disk / hw.disk_read + (block_count - keep) * .005
-                timed = step_samples.get(pl.signature, {})
+                timed = step_samples.get(signature, {})
                 # CUDA event envelopes include transfers and stream waits. Replace rather than add them.
                 first = timed.get("first", first)
                 steady = timed.get("steady", steady)
                 enc_cost = ew / hw.pageable_h2d if em in ("resident", "full") else ew / hw.h2d + ew / hw.host_copy
                 other_copy = (0. if full_hit else enc_cost + vae / hw.pageable_h2d) + e_disk / hw.disk_read
-                est = dict(load=timed.get("load", setup), encode=timed.get("encode", 2. + (enc / 1000) ** 1.3 + other_copy),
+                est = dict(load=timed.get("load", setup), encode=timed.get("encode", encode + other_copy),
                            first_denoise=first, remaining_denoise=(evaluations - 1) * steady,
-                           output=timed.get("output", 1. + features["frames"] / 24))
+                           output=timed.get("output", output))
                 seconds = sum(est.values())
                 if observation:
                     strength = min(.85, observation["count"] / (observation["count"] + 2))
@@ -317,11 +344,11 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
     if best is None:
         raise ValueError("H3 无可行计划：" + "、".join(sorted(failures) or ["已用尽允许的候选"]))
     result = asdict(best)
+    obs = feedback.get(best.placement.signature, {})
     result.update(signature=best.placement.signature, precision=best.placement.precision, features=features,
                   reserve=round(reserve, 3), candidate_count=len(feasible), capture=capture,
-                  resources=asdict(hw), mode=mode, estimate="calibrated" if best.placement.signature in feedback else "prior",
+                  resources=asdict(hw), mode=mode, estimate="calibrated" if obs.get("count") else "prior",
                   measured_step_terms=sorted(step_samples.get(best.placement.signature, {})))
-    obs = feedback.get(best.placement.signature, {})
     by_stage = obs.get("excess_by_stage", {})
     result["stage_upper_gib"] = {k: round(peak + reserve + (by_stage.get(k, 0.) if by_stage else obs.get("excess", 0.)), 3)
                                  for k, peak in best.stage_gib.items()}

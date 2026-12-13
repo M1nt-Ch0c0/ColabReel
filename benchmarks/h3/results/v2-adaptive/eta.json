@@ -1,0 +1,102 @@
+{
+  "attempts": 16,
+  "excluded": {
+    "not_success": 1,
+    "too_short": 8,
+    "no_eligible_heartbeat": 2
+  },
+  "covered": 5,
+  "heartbeats": 411,
+  "first_mae_s": {
+    "plan_s": 944.639,
+    "mean_s": 83.772,
+    "live_s": 6.207
+  },
+  "task_weighted_mae_s": {
+    "plan_s": 491.504,
+    "mean_s": 16.34,
+    "live_s": 6.279
+  },
+  "tasks": {
+    "R051.a1": {
+      "heartbeats": 86,
+      "first": {
+        "done": 3,
+        "at_s": 195.143,
+        "actual_s": 1305.671,
+        "plan_s": 2287.047052320585,
+        "mean_s": 1340.2722433333336,
+        "live_s": 1301.5
+      },
+      "mae_s": {
+        "plan_s": 510.664,
+        "mean_s": 6.298,
+        "live_s": 4.907
+      }
+    },
+    "R055.a1": {
+      "heartbeats": 69,
+      "first": {
+        "done": 3,
+        "at_s": 150.395,
+        "actual_s": 1060.082,
+        "plan_s": 1845.579353955076,
+        "mean_s": 1087.21547,
+        "live_s": 1048.9
+      },
+      "mae_s": {
+        "plan_s": 405.287,
+        "mean_s": 7.869,
+        "live_s": 10.355
+      }
+    },
+    "R056.a1": {
+      "heartbeats": 85,
+      "first": {
+        "done": 3,
+        "at_s": 195.158,
+        "actual_s": 1302.009,
+        "plan_s": 2282.7622605791416,
+        "mean_s": 1335.7475700000002,
+        "live_s": 1297.6
+      },
+      "mae_s": {
+        "plan_s": 512.416,
+        "mean_s": 5.979,
+        "live_s": 4.945
+      }
+    },
+    "R058.a1": {
+      "heartbeats": 86,
+      "first": {
+        "done": 3,
+        "at_s": 195.155,
+        "actual_s": 1305.691,
+        "plan_s": 2291.7094809609666,
+        "mean_s": 1319.6711100000002,
+        "live_s": 1299.8
+      },
+      "mae_s": {
+        "plan_s": 512.206,
+        "mean_s": 4.524,
+        "live_s": 5.911
+      }
+    },
+    "R060.a1": {
+      "heartbeats": 85,
+      "first": {
+        "done": 3,
+        "at_s": 240.836,
+        "actual_s": 1301.681,
+        "plan_s": 2291.231774880548,
+        "mean_s": 1611.0858033333334,
+        "live_s": 1296.3
+      },
+      "mae_s": {
+        "plan_s": 516.948,
+        "mean_s": 57.031,
+        "live_s": 5.279
+      }
+    }
+  }
+}

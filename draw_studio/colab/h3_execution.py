@@ -301,9 +301,18 @@ def quantized_components(pipe, workflow, precision, repo, dtype, token=None, bac
         pipe.update_components(**{name: model.requires_grad_(False)})
 
 
+def extra_blocks(free, reserved, peak_reserved, block, reserve, limit):
+    """Budget in bytes. Never count inactive allocator pages as spare device memory."""
+    if block <= 0 or limit <= 0:
+        return 0
+    # The most recent forward may already have released its working set.
+    room = free - max(0, peak_reserved - reserved) - reserve
+    return max(0, min(limit, int(room // (block * 1.1))))
+
+
 class BlockSwap:
     """One-block lookahead with exactly two reusable pinned/VRAM slots for dense immutable blocks."""
-    def __init__(self, model, keep, torch):
+    def __init__(self, model, keep, torch, *, reserve_gib=None, max_extra=8, peak_gib=None):
         self.model, self.keep, self.torch = model, keep, torch
         self.blocks = list(model.transformer_blocks)
         self.stream = torch.cuda.Stream()
@@ -315,6 +324,9 @@ class BlockSwap:
         self.active = False
         self.last_transfer = 0
         self.timing = None
+        self.reserve_gib = reserve_gib
+        self.peak_gib = peak_gib
+        self.max_extra = max_extra
 
     def enter(self):
         torch = self.torch
@@ -333,6 +345,11 @@ class BlockSwap:
         self.resident = [t for t in all_tensors if id(t) not in swapped]
         self.active = True
         self.passes = 0
+        self.promoted = self.high_keep = self.saved_bytes = 0
+        self.growth = []
+        self.shape = None
+        self.pressure = False
+        self.block_bytes = sum(t.numel() * t.element_size() for t in first)
         self.copy_events = []
         self.compute_events = []
         try:
@@ -348,8 +365,9 @@ class BlockSwap:
                 self.handles.append(b.register_forward_hook(self._after(i)))
             for block in self.blocks:
                 self.handles.append(block.register_forward_pre_hook(self._compute_begin))
-                self.handles.append(block.register_forward_hook(self._compute_end))
-            self.handles.append(self.model.register_forward_pre_hook(self._begin))
+                # Exclude CPU staging in _after from the compute envelope.
+                self.handles.append(block.register_forward_hook(self._compute_end, prepend=True))
+            self.handles.append(self.model.register_forward_pre_hook(self._begin, with_kwargs=True))
             self.epoch = self._event(torch.cuda.current_stream())
             self.stream.wait_stream(torch.cuda.current_stream())
             # The top-level pre-hook is installed during entry for an already active forward.
@@ -359,9 +377,51 @@ class BlockSwap:
             self.leave()
             raise
 
-    def _begin(self, module, args):
+    def _adjust(self, args, kwargs):
+        # The first invocation may already be in progress when enter() installs its hooks.
+        shape = tuple((x.shape, x.dtype) for x in (*args, *kwargs.values()) if self.torch.is_tensor(x))
+        changed = self.shape is not None and shape != self.shape
+        self.shape = shape
+        if self.passes < 2:
+            return
+        cuda = self.torch.cuda
+        reserve = int(self.reserve_gib * 1024 ** 3)
+        free, _ = cuda.mem_get_info()
+        peak_room = None if self.peak_gib is None else int(self.peak_gib * 1024 ** 3) - cuda.max_memory_allocated()
+        if changed or free < reserve or (self.promoted and peak_room is not None and peak_room < 0):
+            # A prefix of previously streamed blocks has GPU storage of its own.
+            # Drop it before starting another pass, retaining the two original swap slots.
+            self.pressure = True
+            for group in self.tensors[:self.promoted]:
+                for t in group:
+                    t.data = self.shadows[t]
+            self.promoted = 0
+            return
+        if self.passes != 2:
+            return
+        # A promotion may use overestimated activations, never increase the admitted peak.
+        if peak_room is not None:
+            free = min(free, reserve + peak_room)
+        count = extra_blocks(free, cuda.memory_reserved(), cuda.max_memory_reserved(), self.block_bytes,
+                             reserve, min(len(self.tensors) - 2, self.max_extra))
+        try:
+            for _ in range(count):
+                self.growth.append([self.torch.empty_like(t, device="cuda") for t in self.tensors[0]])
+                if cuda.mem_get_info()[0] < reserve:
+                    self.growth.clear()
+                    self.pressure = True
+                    break
+        except self.torch.OutOfMemoryError:
+            # Optional cache growth must not make an otherwise valid static plan fail.
+            self.growth.clear()
+            self.pressure = True
+
+    def _begin(self, module, args, kwargs):
         if not self.next_ready:
-            self._prefetch(0)
+            if self.reserve_gib is not None and not self.pressure and (self.passes <= 2 or self.promoted):
+                self._adjust(args, kwargs)
+            self.saved_bytes += self.promoted * self.block_bytes
+            self._prefetch(self.promoted)
             self.next_ready = True
 
     def _event(self, stream):
@@ -397,21 +457,33 @@ class BlockSwap:
 
     def _before(self, i):
         def before(module, args):
+            if i < self.promoted:
+                return
             slot = self.slots[i % 2]
             self.torch.cuda.current_stream().wait_event(slot["ready"])
             for t, gpu in zip(self.tensors[i], slot["gpu"]):
                 t.data = gpu
-            if i + 1 < len(self.tensors):
-                self._prefetch(i + 1)
         return before
 
     def _after(self, i):
         def after(module, args, output):
-            self.slots[i % 2]["consumed"] = self.torch.cuda.current_stream().record_event()
-            for t in self.tensors[i]:
-                t.data = self.shadows[t]
+            if i < self.promoted:
+                return
+            slot = self.slots[i % 2]
+            slot["consumed"] = self.torch.cuda.current_stream().record_event()
+            if self.growth:
+                # Keep the just-consumed weights in place. No extra H2D copy.
+                slot["gpu"] = self.growth.pop()
+                self.promoted += 1
+                self.high_keep = self.promoted
+            else:
+                for t in self.tensors[i]:
+                    t.data = self.shadows[t]
             if i + 1 == len(self.tensors):
                 self.next_ready = False
+            else:
+                # Submit this block's kernels before staging the next pageable CPU weights.
+                self._prefetch(i + 1)
         return after
 
     def leave(self):
@@ -426,13 +498,17 @@ class BlockSwap:
             total = sum(b - a for a, b in copies)
             overlap = sum(max(0., min(b, d) - max(a, c)) for a, b in copies for c, d in compute)
             self.timing = dict(copy_ms=round(total, 3), overlapped_ms=round(overlap, 3),
-                               overlap=min(1., overlap / total) if total > 0 else 0.)
+                               overlap=min(1., overlap / total) if total > 0 else 0.,
+                               peak_keep=self.keep + self.high_keep, extra_released=self.pressure and self.high_keep > 0,
+                               growth_blocked=self.pressure and not self.high_keep,
+                               saved_h2d_bytes=self.saved_bytes)
         for h in self.handles:
             h.remove()
         for t, cpu in self.shadows.items():
             t.data = cpu
         self.handles.clear()
         self.slots.clear()
+        self.growth.clear()
         self.shadows.clear()
         self.active = False
 

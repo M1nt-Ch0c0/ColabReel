@@ -112,6 +112,57 @@ def connected_fake_dsh(rt, extra=None):
 
 
 class BrowserTest(unittest.TestCase):
+    def test_h3_shows_worker_stages_and_discards_previous_attempt_eta(self):
+        with signed_in_browser() as (rt, driver, url):
+            entered, finish = threading.Event(), threading.Event()
+            callbacks = []
+            session = SimpleNamespace(endpoint="card-b", accelerator="A100", machine_shape="HIGH_RAM")
+
+            def execute(*args, **kwargs):
+                callbacks.append(kwargs["progress_cb"])
+                entered.set()
+                assert finish.wait(45)
+
+            def download(_session, remote, local):
+                if remote.endswith(".mp4"):
+                    mp4(local, audio=True)
+                else:
+                    local.write_bytes(png())
+
+            with patch.object(rt.colab, "has_credentials", return_value=True), \
+                 patch.object(rt.colab, "held_gpu_sessions", return_value={"card-b": session}), \
+                 patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code", side_effect=execute), \
+                 patch.object(rt.colab, "download_file", side_effect=download):
+                job = rt.studio.enqueue(normalize_job(dict(mode="video", workflow="t2va", prompt="A quiet hill.",
+                                                          held_only=True, runtime_endpoint="card-b")))[0]
+                try:
+                    self.assertTrue(entered.wait(6))
+                    def emit(seq, event, stage="", attempt="one", **kw):
+                        callbacks[0](dict(h3_event=dict(v=2, attempt=attempt, seq=seq, event=event, stage=stage, **kw)))
+
+                    emit(1, "stage_start", "load")
+                    callbacks[0](dict(label="weights", pct=100, detail="", rate=""))
+                    driver.get(url)
+                    wait = WebDriverWait(driver, 10)
+                    def stage(text):
+                        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, "#preview .progress-body"), text))
+                        return driver.find_element(By.CSS_SELECTOR, "#preview .progress-body").text
+                    self.assertNotIn("采样", stage("H3 加载模型"))
+                    emit(2, "plan", signature="bf16/disk/partial/8/0", workload={"evaluations": 39})
+                    emit(3, "stage_start", "text_encoder")
+                    stage("H3 编码提示词")
+                    emit(4, "heartbeat", "denoise.denoise", forwards_finished=3, eta_remaining_s=140)
+                    self.assertIn("3/39", stage("推理约剩 2分20秒"))
+                    emit(1, "stage_start", "probe", attempt="two")
+                    self.assertNotIn("推理约剩", stage("H3 评估资源"))
+                    emit(2, "stage_start", "decode.video", attempt="two")
+                    emit(4, "heartbeat", "denoise.denoise", forwards_finished=3, eta_remaining_s=140)
+                    emit(1, "stage_start", "probe", attempt="two")
+                    self.assertNotIn("3/39", stage("H3 解码音视频"))
+                finally:
+                    finish.set()
+                    rt.studio.wait_for_job(job["id"], timeout=10)
+
     def test_direct_dsh_edit_reaches_open_composer(self):
         scope = "cr_" + "d" * 32
         with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_, host):
