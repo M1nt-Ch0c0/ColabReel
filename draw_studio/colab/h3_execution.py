@@ -310,6 +310,27 @@ def extra_blocks(free, reserved, peak_reserved, block, reserve, limit):
     return max(0, min(limit, int(room // (block * 1.1))))
 
 
+def copy_overlap(epoch, transfers, kernels):
+    """Intervals on each stream are ordered and disjoint. Intersect them in linear time."""
+    def intervals(pairs):
+        return [(epoch.elapsed_time(a), epoch.elapsed_time(b)) for a, b in pairs]
+
+    copies, compute = intervals(transfers), intervals(kernels)
+    total = sum(b - a for a, b in copies)
+    overlap = 0.
+    i = j = 0
+    while i < len(copies) and j < len(compute):
+        a, b = copies[i]
+        c, d = compute[j]
+        overlap += max(0., min(b, d) - max(a, c))
+        if b <= d:
+            i += 1
+        else:
+            j += 1
+    return dict(copy_ms=round(total, 3), overlapped_ms=round(overlap, 3),
+                overlap=min(1., overlap / total) if total > 0 else 0.)
+
+
 class BlockSwap:
     """One-block lookahead with exactly two reusable pinned/VRAM slots for dense immutable blocks."""
     def __init__(self, model, keep, torch, *, reserve_gib=None, max_extra=8, peak_gib=None):
@@ -348,6 +369,7 @@ class BlockSwap:
         self.promoted = self.high_keep = self.saved_bytes = 0
         self.growth = []
         self.shape = None
+        self.first_overlap = None
         self.pressure = False
         self.block_bytes = sum(t.numel() * t.element_size() for t in first)
         self.copy_events = []
@@ -365,8 +387,7 @@ class BlockSwap:
                 self.handles.append(b.register_forward_hook(self._after(i)))
             for block in self.blocks:
                 self.handles.append(block.register_forward_pre_hook(self._compute_begin))
-                # Exclude CPU staging in _after from the compute envelope.
-                self.handles.append(block.register_forward_hook(self._compute_end, prepend=True))
+                self.handles.append(block.register_forward_hook(self._compute_end))
             self.handles.append(self.model.register_forward_pre_hook(self._begin, with_kwargs=True))
             self.epoch = self._event(torch.cuda.current_stream())
             self.stream.wait_stream(torch.cuda.current_stream())
@@ -404,6 +425,18 @@ class BlockSwap:
             free = min(free, reserve + peak_room)
         count = extra_blocks(free, cuda.memory_reserved(), cuda.max_memory_reserved(), self.block_bytes,
                              reserve, min(len(self.tensors) - 2, self.max_extra))
+        if not count:
+            return
+        # No forced device sync. At the third pass, the first pass should be complete.
+        # If transfers are already hidden by compute, keep the original headroom.
+        copies = self.copy_events[:len(self.tensors)]
+        kernels = self.compute_events[:len(self.blocks)]
+        if (len(copies) != len(self.tensors) or len(kernels) != len(self.blocks)
+                or not copies[-1][1].query() or not kernels[-1][1].query()):
+            return
+        self.first_overlap = copy_overlap(self.epoch, copies, kernels)["overlap"]
+        if self.first_overlap >= .95:
+            return
         try:
             for _ in range(count):
                 self.growth.append([self.torch.empty_like(t, device="cuda") for t in self.tensors[0]])
@@ -463,6 +496,8 @@ class BlockSwap:
             self.torch.cuda.current_stream().wait_event(slot["ready"])
             for t, gpu in zip(self.tensors[i], slot["gpu"]):
                 t.data = gpu
+            if i + 1 < len(self.tensors):
+                self._prefetch(i + 1)
         return before
 
     def _after(self, i):
@@ -481,9 +516,6 @@ class BlockSwap:
                     t.data = self.shadows[t]
             if i + 1 == len(self.tensors):
                 self.next_ready = False
-            else:
-                # Submit this block's kernels before staging the next pageable CPU weights.
-                self._prefetch(i + 1)
         return after
 
     def leave(self):
@@ -491,14 +523,8 @@ class BlockSwap:
             return
         self.torch.cuda.synchronize()
         if self.copy_events and self.compute_events:
-            def intervals(pairs):
-                return [(self.epoch.elapsed_time(a), self.epoch.elapsed_time(b)) for a, b in pairs]
-            copies = intervals(self.copy_events)
-            compute = intervals(self.compute_events)
-            total = sum(b - a for a, b in copies)
-            overlap = sum(max(0., min(b, d) - max(a, c)) for a, b in copies for c, d in compute)
-            self.timing = dict(copy_ms=round(total, 3), overlapped_ms=round(overlap, 3),
-                               overlap=min(1., overlap / total) if total > 0 else 0.,
+            self.timing = dict(copy_overlap(self.epoch, self.copy_events, self.compute_events),
+                               first_overlap=self.first_overlap,
                                peak_keep=self.keep + self.high_keep, extra_released=self.pressure and self.high_keep > 0,
                                growth_blocked=self.pressure and not self.high_keep,
                                saved_h2d_bytes=self.saved_bytes)

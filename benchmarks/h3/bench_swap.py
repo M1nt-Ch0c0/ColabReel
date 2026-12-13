@@ -68,21 +68,25 @@ def h3_case(args, rows, device):
     # Keep the production head width, both refiner blocks, three input modalities,
     # both output heads and the original mixed FP32/BF16 placement.
     width = args.width
-    with torch.device(device):
+    text_dim = 5120 if width == 5376 else width
+    # Full-width layers temporarily occupy twice as much storage before BF16 conversion.
+    with torch.device("cpu" if width == 5376 else device):
         model = MiniMaxH3Transformer3DModel(
             num_attention_heads=round(width / 96), attention_head_dim=128, hidden_size=width,
-            num_layers=args.blocks, ffn_dim=128 * round(width / 48), text_dim=width,
+            num_layers=args.blocks, ffn_dim=128 * round(width / 48), text_dim=text_dim,
             time_embed_hidden_dim=width, time_embed_dim=width // 2,
         ).eval().requires_grad_(False)
         for name, child in model.named_children():
             if name not in model._keep_in_fp32_modules:
                 child.bfloat16()
+    model.to(device)
+    with torch.device(device):
         text, audio = max(1, rows // 100), max(1, rows // 87)
         video = rows - text - audio
         idx = torch.arange(rows)
         tags = (idx >= video).long() + (idx >= video + text).long()
         common = dict(
-            encoder_hidden_states=torch.randn(1, text, width, dtype=torch.bfloat16),
+            encoder_hidden_states=torch.randn(1, text, text_dim, dtype=torch.bfloat16),
             timestep_indices=tags, token_tags=tags, return_dict=False,
             position_ids=torch.stack((idx // 960, idx // 40 % 24, idx % 40), dim=1),
             video_indices=idx[:video], text_indices=idx[video:video + text], audio_indices=idx[-audio:],

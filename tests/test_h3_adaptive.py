@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from draw_studio.colab.h3_execution import BlockSwap, extra_blocks
+from draw_studio.colab.h3_execution import BlockSwap, extra_blocks, copy_overlap
 from draw_studio.colab.h3_runner import run
 from draw_studio.colab.memory_planner import H3Shape, Resources, choose_plan
 
@@ -23,6 +23,9 @@ def test_extra_blocks_respects_reserved_high_water_and_buffer_margin():
 
 
 class Stream:
+    def query(self):
+        return True
+
     def wait_event(self, ev):
         assert ev is not None
 
@@ -52,7 +55,14 @@ class Model(nn.Module):
         return x
 
 
-@pytest.mark.parametrize("case", ["limited", "budget", "pressure", "shape", "oom", "exception", "no_room"])
+def test_copy_overlap_counts_boundaries_and_gaps():
+    epoch = SimpleNamespace(elapsed_time=lambda t: t)
+    measured = copy_overlap(epoch, [(0, 2), (3, 7), (8, 12)], [(0, 1), (2, 4), (5, 10)])
+    assert measured == dict(copy_ms=10, overlapped_ms=6, overlap=.6)
+
+
+@pytest.mark.parametrize("case", ["limited", "budget", "pressure", "shape", "oom", "exception", "no_room",
+                                  "hidden", "inflight"])
 @torch.inference_mode()
 def test_swaps_reuse_release_and_restore_cpu_storage(case, monkeypatch):
     model = Model()
@@ -74,6 +84,10 @@ def test_swaps_reuse_release_and_restore_cpu_storage(case, monkeypatch):
     fake = SimpleNamespace(cuda=cuda, empty_like=allocate, is_tensor=torch.is_tensor, OutOfMemoryError=torch.OutOfMemoryError)
     cap = 1. if case == "no_room" else 1. + block * 2.5 / GIB if case == "budget" else 8.
     swap = BlockSwap(model, 2, fake, reserve_gib=3.5, max_extra=3, peak_gib=cap)
+    if case == "inflight":
+        monkeypatch.setattr(Stream, "query", lambda self: False)
+    if case == "hidden":
+        monkeypatch.setattr("draw_studio.colab.h3_execution.copy_overlap", lambda *a: dict(overlap=.95))
     for _ in range(2):
         swap.last_transfer = 0
         free = 10 * GIB
@@ -88,7 +102,7 @@ def test_swaps_reuse_release_and_restore_cpu_storage(case, monkeypatch):
                     free = 3 * GIB
                 assert torch.equal(expected[i], model(x=x))
                 count = 2 if case == "budget" else 3
-                if i < 2 or case in ("oom", "no_room") or (i >= 5 and case in ("pressure", "shape")):
+                if i < 2 or case in ("oom", "no_room", "hidden", "inflight") or (i >= 5 and case in ("pressure", "shape")):
                     count = 0
                 assert swap.promoted == count
         finally:

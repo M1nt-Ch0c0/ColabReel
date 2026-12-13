@@ -37,12 +37,36 @@ python -m benchmarks.h3.replay_eta
 
 以上预测器使用同一输出成本和在途进度折算，前两项为回放对照，原界面没有实时 ETA。新估计的全时段误差比均值法下降 61.6%，R055 和 R058 的误差反而增大。五组均为 G4 整载去噪器，三组胜出。对首轮偏慢的 R060 收益最大，去掉这组后，余下四组均值法 6.17 秒，新方法 6.53 秒。样本量小，未覆盖 A100 或部分常驻，不能换算成推理加速。
 
+## RTX 4070 Ti 的 CUDA 对照
+
+2026-12-13，独占 RTX 4070 Ti，i5-13600KF，驱动 580.196.07，PyTorch 2.9.1+cu128，Diffusers 0.43.0，Python 3.12.3。每种工作量在一个进程内预热三条路径，再轮换三种实现的六种先后顺序，各跑一次。表中时间是六次各自的中位数，降幅是每对算出百分比后取中位数。正值表示耗时减少。稳态从第四次前向起算，避开观察和增驻过程。
+
+| H3 随机权重与输入 | 实际常驻 | 原版 → 新版总耗时 ms | 配对降幅 | 稳态降幅 | H2D 减少 | PyTorch 分配峰值 GiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [原始宽度 5376，4 层，4096 行，8 次](full-width.json.gz) | 1 → 2 | 2382.64 → 2176.06 | 8.69% | 16.82% | 18.99% | 5.952 → 7.155 |
+| [宽度 768，50 层，64 行，12 次](narrow.json.gz) | 8 → 11 | 884.89 → 859.01 | 2.91% | 4.04% | 5.26% | 0.300 → 0.377 |
+| [宽度 768，50 层，8192 行，12 次](compute.json.gz) | 8 → 8 | 4137.07 → 4130.84 | 0.04% | 0.01% | 0% | 0.606 → 0.606 |
+
+原始宽度保留 56 个注意力头、14336 维前馈层、5120 维文本输入和 2 层文本细化器，单块 1.2025 GiB。增加一块，从第四轮起少传一次，五轮共节省 6.012 GiB。六对总耗时降幅 7.83%–9.34%。50 层短序列节省 0.663 GiB，六对降幅 2.72%–3.00%。两组在中途调高预留后都回收了新增块。静态对照关闭增驻，保持原有上传量，以上两组总耗时降幅分别只有 0.27% 和 0.12%。
+
+长序列六次的首轮上传和计算重叠率为 97.4%–97.5%，均触发 95% 阈值，保持 8 块，峰值和字节数与原版相同，耗时差异可视为持平。开发时试过不检查重叠率直接增加 3 块，同一规格总耗时反而增加 0.15%。这条反例推动了阈值检查。保留原始预取顺序。
+
+这些工作量用于调试和复测，并非独立盲测。50 层缩宽与原宽减层分别考察调度和大块搬运，不能把两组收益相加。以 40 GiB 预算为例，若设备仅剩 4.20 GiB，扣去 3.50 GiB 预留不足以多放一个原宽块，执行器会保持静态方案。
+
+推理输出以全驻留为基准逐元素比较，任何不一致都会中止脚本。计数器统计显式发起的 H2D 张量字节，不含总线协议开销。档案保留各次样本、环境、预算、脚本和执行器 SHA-256。独立核对可复算配对降幅和传输字节，重新验证张量相等需要运行 CUDA 实验。
+
 ## CUDA 复现
 
 ```bash
 git show bae774c2:draw_studio/colab/h3_execution.py > /tmp/old-h3.py
-python benchmarks/h3/bench_swap.py --baseline /tmp/old-h3.py --model h3 --width 768 --blocks 50 --keep 8 --max-extra 3 --passes 12 --pairs 6 --rows 64 8192 --check-release --output swap.json
+export OMP_NUM_THREADS=6 MKL_NUM_THREADS=6 HF_HUB_OFFLINE=1
+python benchmarks/h3/bench_swap.py --baseline /tmp/old-h3.py --model h3 --width 768 --blocks 50 --keep 8 --max-extra 3 --passes 12 --pairs 6 --rows 64 --check-release --output narrow.json
+python benchmarks/h3/bench_swap.py --baseline /tmp/old-h3.py --model h3 --width 768 --blocks 50 --keep 8 --max-extra 3 --passes 12 --pairs 6 --rows 8192 --output compute.json
+python benchmarks/h3/bench_swap.py --baseline /tmp/old-h3.py --model h3 --width 5376 --blocks 4 --keep 1 --max-extra 1 --passes 8 --pairs 6 --rows 4096 --check-release --output full-width.json
+python -m benchmarks.h3.check_swap narrow.json compute.json full-width.json
 ```
+
+可用 `python -m benchmarks.h3.check_swap benchmarks/h3/results/v2-adaptive/*.json.gz` 在本次提交上离线检查三个档案。
 
 脚本构造 Diffusers MiniMaxH3Transformer3DModel，采用缩小维度和随机权重，对比同输入下原始交换、候选静态交换及自适应交换。每次前向检查视频、音频张量和全常驻输出完全相等，退出后检查 CPU 参数和缓冲区存储地址。计时从创建交换器到恢复权重，含上传、前向和清理。额外的预算收紧测试独立执行。
 
