@@ -1,0 +1,220 @@
+"""Previews use pinned, local HTTP metadata fixtures. The server never loads model tensors."""
+import pytest
+
+from draw_studio.generation import diffusion_estimate as preview
+from draw_studio.generation.diffusion_estimate import EstimateInput, estimate
+from test_lora_compat import SHA, hub
+
+
+QWEN = "Qwen/Qwen-Image-2.1"
+WAN = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+INDEX = "transformer/diffusion_pytorch_model.safetensors.index.json"
+SHARD1 = "transformer/diffusion_pytorch_model-00001-of-00002.safetensors"
+SHARD2 = SHARD1.replace("00001", "00002")
+VAE = "vae/diffusion_pytorch_model.safetensors"
+ENCODER = "text_encoder/model.safetensors"
+
+
+def pipeline(hub, repo=QWEN, video=False):
+    preview._CACHE.clear()
+    files = [INDEX, SHARD1, SHARD2, ENCODER, VAE, "model_index.json", "checkpoint.safetensors",
+             "text_encoder/model.fp16.safetensors", "vae_1_0/diffusion_pytorch_model.safetensors"]
+    files += ["text_encoder/config.json", "transformer/config.json", "vae/config.json"]
+    hub.repo(repo, files=files)
+    root = f"{repo}/resolve/{SHA}/"
+    hub.docs[root + "model_index.json"] = {
+        "_class_name": "WanPipeline" if video else "QwenImage21Pipeline",
+        "scheduler": ["diffusers", "ExampleScheduler"], "processor": [None, None],
+        "text_encoder": ["transformers", "ExampleEncoder"], "vae": ["diffusers", "ExampleVAE"],
+        "transformer": ["diffusers", "ExampleTransformer"],
+    }
+    hub.docs[root + "text_encoder/config.json"] = {"hidden_size": 4096}
+    hub.docs[root + INDEX] = {"weight_map": {"x": SHARD1.split("/")[1], "y": SHARD2.split("/")[1]}}
+    hub.docs[root + "transformer/config.json"] = {
+        "_class_name": "WanTransformer3DModel" if video else "QwenImage21Transformer2DModel",
+        "num_attention_heads": 16, "attention_head_dim": 64, "num_layers": 32,
+        "patch_size": [1, 2, 2] if video else 1,
+    }
+    hub.docs[root + "vae/config.json"] = (
+        {"_class_name": "AutoencoderKLWan", "temperal_downsample": [False, True, True]} if video
+        else {"scale_factor_spatial": 16, "scale_factor_temporal": 8})
+    for file, dtype in [(SHARD1, "F32"), (SHARD2, "BF16"), (ENCODER, "F16"), (VAE, "F32")]:
+        hub.headers[root + file] = {"__metadata__": {"format": "pt"},
+                                     ("y" if file == SHARD2 else "x"): {"dtype": dtype, "shape": [1024, 524288],
+                                           "data_offsets": [0, 2**31 if dtype == "F32" else 2**30]}}
+    return root
+
+
+def image(**kwargs):
+    return EstimateInput(**dict({"mode": "image", "model": "qwen-2.1-bf16", "width": 768, "height": 768}, **kwargs))
+
+
+def test_exact_files_shards_and_bf16_shape_estimate(hub):
+    pipeline(hub)
+    first = estimate(image())
+    assert first.components_gib == {"text_encoder": 1, "transformer": 2, "vae": 1}
+    assert first.weights_gib == 4 and first.resident_gib > first.component_gib > 2
+    assert first.revision == SHA and first.repo == QWEN
+    reads = [(name, part) for name, part in hub.calls if name.endswith(".safetensors")]
+    assert len(reads) == 8 and all(part and SHA in name for name, part in reads)
+    assert not any("fp16" in name or "checkpoint" in name or "vae_1_0" in name for name, _ in reads)
+    count = len(hub.calls)
+    large = estimate(image(width=1536))
+    assert len(hub.calls) == count and large.resident_gib > first.resident_gib
+    estimate(image(), "other-user")
+    assert len(hub.calls) > count
+
+
+@pytest.mark.parametrize("mode", ["missing", "range", "packed", "corrupt", "mismatched", "unsafe"])
+def test_incomplete_components_never_become_an_optimistic_peak(hub, mode):
+    root = pipeline(hub)
+    if mode == "missing":
+        hub.docs[f"api/models/{QWEN}/revision/main"]["siblings"].remove({"rfilename": SHARD2})
+    elif mode == "mismatched":
+        hub.docs[root + INDEX]["weight_map"]["unexpected"] = SHARD1.split("/")[1]
+    elif mode == "unsafe":
+        hub.docs[root + INDEX]["weight_map"]["x"] = "../bad.safetensors"
+    elif mode == "range":
+        hub.headers[root + SHARD2] = "ignores-range"
+    elif mode == "packed":
+        hub.headers[root + SHARD2]["y"]["dtype"] = "U8"
+    else:
+        hub.headers[root + SHARD2]["y"]["data_offsets"][1] -= 1
+    result = estimate(image())
+    assert result.weights_gib is result.resident_gib is result.component_gib is None
+    assert set(result.components_gib) == {"text_encoder", "vae"} and "transformer" in result.notes[0]
+
+
+def test_gguf_replaces_transformer_only(hub):
+    pipeline(hub)
+    hub.repo("demo/gguf", files=("chosen.gguf",))
+    hub.docs["api/models/demo/gguf/revision/main"]["siblings"][0]["size"] = 3 * 2**30
+    result = estimate(image(model="qwen-2.1-q5", gguf_repo="demo/gguf", gguf_file="chosen.gguf"))
+    assert result.weights_gib == 5 and result.components_gib["transformer"] == 3
+    assert not any("transformer/diffusion" in name for name, _ in hub.calls)
+    assert "chosen.gguf" in result.notes[0]
+
+
+def test_video_cost_scales_with_latent_frames_and_unknown_geometry_falls_back(hub):
+    root = pipeline(hub, WAN, True)
+    short = image(mode="video", model=WAN, frames=17)
+    a, b = estimate(short), estimate(short.model_copy(update={"frames": 81}))
+    assert a.weights_gib == b.weights_gib == 4 and a.resident_gib < b.resident_gib
+    assert b.resident_gib - b.component_gib == pytest.approx(2)
+    hub.docs[root + "vae/config.json"] = {}
+    preview._CACHE.clear()
+    unknown = estimate(short)
+    assert unknown.weights_gib == 4 and unknown.resident_gib is unknown.component_gib is None
+
+
+def test_invalid_input_and_language_models(hub):
+    preview._CACHE.clear()
+    for name in ("../evil", "https://example.org", "one/.."):
+        with pytest.raises(ValueError):
+            estimate(image(model=name))
+    assert not hub.calls
+    hub.repo("demo/llm", files=("model.safetensors", "config.json"))
+    with pytest.raises(ValueError, match="扩散管线"):
+        estimate(image(model="demo/llm"))
+    assert len(hub.calls) == 1
+
+
+def test_estimator_rejects_standalone_llm_even_if_named_transformer(hub):
+    root = pipeline(hub)
+    hub.docs[root + "model_index.json"]["transformer"] = ["transformers", "ExampleForCausalLM"]
+    with pytest.raises(ValueError, match="去噪器"):
+        estimate(image())
+    assert not any(part for _, part in hub.calls)
+
+
+def test_retry_after_range_failure_does_not_cache_partial_result(hub):
+    root = pipeline(hub)
+    encoder = hub.headers[root + ENCODER]
+    hub.headers[root + ENCODER] = "ignores-range"
+    assert estimate(image()).weights_gib is None
+    hub.headers[root + ENCODER] = encoder
+    assert estimate(image()).weights_gib == 4
+
+
+def test_sdxl_unet_and_second_encoder_are_counted_once(hub):
+    repo = "demo/sdxl"
+    root = pipeline(hub, repo)
+    index = hub.docs[root + "model_index.json"]
+    index["_class_name"] = "StableDiffusionXLPipeline"
+    del index["transformer"]
+    index.update(unet=["diffusers", "UNet2DConditionModel"], text_encoder_2=["transformers", "CLIPTextModel"])
+    hub.docs[root + "vae/config.json"] = {"block_out_channels": [128, 256, 512, 512]}
+    for name, filename in [("unet", "diffusion_pytorch_model"), ("text_encoder_2", "model")]:
+        file = f"{name}/{filename}.safetensors"
+        hub.docs[f"api/models/{repo}/revision/main"]["siblings"].extend(
+            {"rfilename": x} for x in [file, name + "/config.json"])
+        hub.headers[root + file] = hub.headers[root + ENCODER]
+        hub.docs[root + name + "/config.json"] = {"hidden_size": 768}
+    data = estimate(image(model=repo))
+    assert data.weights_gib == 4 and data.component_gib < data.resident_gib
+    assert data.components_gib == dict(unet=1, text_encoder=1, text_encoder_2=1, vae=1)
+
+
+def test_ltx_video_compression(hub):
+    root = pipeline(hub, WAN, True)
+    hub.docs[root + "vae/config.json"] = {
+        "_class_name": "AutoencoderKLLTXVideo", "patch_size": 4,
+        "spatio_temporal_scaling": [True, True, True, False],
+    }
+    hub.docs[root + "transformer/config.json"]["patch_size"] = 1
+    data = estimate(image(model=WAN, mode="video", width=1280, height=768, frames=81))
+    assert data.component_gib == pytest.approx(2 + 2 + (40 * 24 * 11 + 256) * 1024 * 2 * 16 * 2 / 2**30)
+
+
+def test_budget_is_optional_signed_and_does_not_require_another_lookup(hub):
+    pipeline(hub)
+    base = estimate(image())
+    assert base.scope == "image_stages" and base.resident_headroom_gib is None
+    count = len(hub.calls)
+    budget = (base.component_gib + base.resident_gib) / 2
+    result = estimate(image(available_gib=budget))
+    assert result.resident_headroom_gib == budget - base.resident_gib < 0
+    assert result.component_headroom_gib == budget - base.component_gib > 0
+    assert len(hub.calls) == count
+
+
+def test_ao_estimator_from_metadata_without_the_hub(hub):
+    from draw_studio.colab.diffusion_estimate import Metadata, estimate_from_metadata
+    model = Metadata(SHA, "WanPipeline", {"transformer": "denoise"}, {}, {"transformer": 2**30}, ())
+    params = image(mode="video", model=WAN, frames=81, available_gib=0)
+    result = estimate_from_metadata(params, WAN, model)
+    assert result.weights_gib == 1 and result.scope == "weights_only"
+    assert result.resident_headroom_gib is result.component_headroom_gib is None
+    assert not hub.calls
+
+
+def test_authenticated_backend_estimates_without_queue_or_gpu(hub, tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import requests
+    from draw_studio.application import create_app
+    from http_fixture import serving
+
+    pipeline(hub, WAN, True)
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=fixture\ntoken=fixture-token\n")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+    app = create_app(root=tmp_path)
+    with serving(app) as url, requests.Session() as client:
+        client.trust_env = False
+        endpoint = url + "/api/offload/estimate"
+        body = dict(model=WAN, mode="video", width=1280, height=768, frames=81, available_gib=24)
+        runtime = app.state.runtime
+        with patch.object(runtime.colab, "ensure_session") as acquire, patch.object(runtime.studio, "enqueue") as submit:
+            assert client.post(endpoint, json=body, timeout=5).status_code == 401
+            client.headers["Authorization"] = "Bearer fixture-token"
+            for invalid in ({"frames": None}, {"available_gib": -1}, {"mode": "llm"}, {"prompt": "unused"}):
+                assert client.post(endpoint, json=body | invalid, timeout=5).status_code == 400
+            assert not hub.calls
+            response = client.post(endpoint, json=body, timeout=5)
+            assert response.status_code == 200
+            data = response.json()
+            assert data["scope"] == "video_denoise" and data["weights_gib"] == 4
+            assert data["component_headroom_gib"] == 24 - data["component_gib"]
+            acquire.assert_not_called()
+            submit.assert_not_called()

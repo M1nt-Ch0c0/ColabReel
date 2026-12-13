@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, Response
 
 from draw_studio.application import create_app
 from draw_studio.colab import worker
-from draw_studio.generation import lora_compat as compat
+from draw_studio.generation import hub_metadata, lora_compat as compat
 from draw_studio.generation.catalog import COMFY_BUILTIN_PRESETS
 from draw_studio.generation.parameters import normalize_job, normalize_loras
 from draw_studio.workflows.creative_service import generation
@@ -70,7 +70,7 @@ def hub(monkeypatch):
         return Response(data[start:end + 1], status_code=206, headers={"Content-Range": f"bytes {start}-{end}/987654321"})
 
     with serving(app) as url:
-        monkeypatch.setattr(compat, "HUB", url)
+        monkeypatch.setattr(hub_metadata, "HUB", url)
         yield SimpleNamespace(repo=repo, docs=docs, headers=headers, calls=calls)
     for cache in (compat._repo_info, compat._adapter, compat._custom_target, compat._comfy_target):
         cache.cache_clear()
@@ -123,7 +123,7 @@ def test_metadata_ranges_target_family_and_mixed_repositories(hub):
     assert all(byte_range for path, byte_range in hub.calls if path.endswith(".safetensors"))
 
 
-@pytest.mark.parametrize("header", ["ignores-range", compat.MAX_HEADER + 1])
+@pytest.mark.parametrize("header", ["ignores-range", hub_metadata.MAX_HEADER + 1])
 def test_does_not_read_weight_if_ranges_unavailable_or_header_too_large(hub, header):
     hub.repo(head=header)
     result, = compat.inspect_loras({"loras": [ROW]}, "")
