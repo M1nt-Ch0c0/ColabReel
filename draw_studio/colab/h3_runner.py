@@ -204,6 +204,7 @@ class Attempt:
         self.resolved = resolved
         self.stage_limits = stage_limits
         self.plan = None
+        self.static_retry = False
         self.bucket = None
         self.checkpoint = self.previous_signature = None
 
@@ -289,7 +290,7 @@ class Attempt:
             self.bucket = self.step_bucket + "-" + str(shape.steps)
             local = cache.setdefault("h3_observations", [])
             records = [*self.job.get("_h3_history", []), *local]
-            history, past_failures = h3_telemetry.calibration_for(records, self.bucket, old)
+            history, past_failures = h3_telemetry.calibration_for(records, self.bucket, old, checkpoint)
             step_samples = h3_telemetry.step_calibration(records, self.step_bucket, old, checkpoint)
             lora_key = tuple((x.get("repo_id"), x.get("revision"), x.get("weight_name")) for x in loras)
             sizes = cache.setdefault("h3_sizes", {}).setdefault((shape.workflow, v.get("checkpoint_revision"), backend, lora_key), {})
@@ -309,7 +310,8 @@ class Attempt:
             failures = cache.setdefault("h3_failed", {}).setdefault(self.bucket, set()) | past_failures
             def select():
                 return memory_planner.choose_plan(shape, hw, mode=mode, precision=quality, cached=old,
-                    measured=headers | sizes, has_lora=bool(loras), retry=self.index, rejected=failures | self.rejected,
+                    measured=headers | sizes, has_lora=bool(loras), retry=0 if self.static_retry else self.index,
+                    rejected=failures | self.rejected,
                     feedback=history, allow_partial=cache["h3_partial_ok"], resolved=self.resolved,
                     step_samples=step_samples, stage_limits={k: v for k, v in self.stage_limits.items() if k != "ram"})
             try:
@@ -383,6 +385,13 @@ class Attempt:
             else:
                 plan["resident_weights"] = old.get("resident_weights", 0.)
             cache["plan"] = plan
+            # A warm layout can serve a different frame/step count. Refresh admission
+            # limits even if the placement signature itself did not change.
+            swap = cache["h3_layout"].swap
+            if swap is not None:
+                adaptive = mode == "auto" and not self.index and plan["features"]["evaluations"] >= 5
+                swap.reserve_gib = plan["reserve"] if adaptive else None
+                swap.peak_gib = plan["stage_gib"]["denoise"]
             plan["disk_backing"] = {}
             for name, role in (("text_encoder", "encoder"), (den, "denoiser")):
                 if plan["placement"][role] == "disk":
@@ -432,18 +441,28 @@ def run(worker, job, token):
     rejected = set()
     resolved = {}
     stage_limits = {}
+    static_retry = False
     for idx in range(3):
         error = None
         with h3_telemetry.Trace(torch, f"{root}-{idx}") as trace:
             attempt = Attempt(worker, job, trace, idx, rejected, resolved, stage_limits)
+            attempt.static_retry, static_retry = static_retry, False
             try:
                 worker._run_video_job(job, token, attempt=attempt)
             except (torch.OutOfMemoryError, ShapeReplan, h3_telemetry.HostPressure) as exc:
                 error = str(exc)
                 is_oom = isinstance(exc, torch.OutOfMemoryError)
                 host_pressure = isinstance(exc, h3_telemetry.HostPressure)
-                trace.emit("oom" if is_oom else "host_pressure" if host_pressure else "replan",
-                           stage=trace.last_failure, message=error[:350],
+                swap = getattr(worker._CACHE.get("h3_layout"), "swap", None)
+                # A speculative promotion may have consumed workspace. Do not blacklist
+                # the admitted static plan until it also fails without any promotion.
+                static_retry = (is_oom and idx == 0 and trace.last_failure == "denoise.denoise"
+                                and getattr(swap, "active", False) and bool(swap.promoted or swap.growth))
+                del swap  # Do not retain the previous CPU model across a retry.
+                event = "host_pressure" if host_pressure else "replan"
+                if is_oom:
+                    event = "promotion_oom" if static_retry else "oom"
+                trace.emit(event, stage=trace.last_failure, message=error[:350],
                            signature=attempt.plan and attempt.plan["signature"])
                 traceback.clear_frames(exc.__traceback__)
             else:
@@ -470,10 +489,11 @@ def run(worker, job, token):
             worker._clear_cache()
             kind = torch.OutOfMemoryError if is_oom else h3_telemetry.HostPressure if host_pressure else ShapeReplan
             raise kind(error)
-        rejected.add(attempt.plan["signature"])
+        if not static_retry:
+            rejected.add(attempt.plan["signature"])
         if host_pressure:
             stage_limits["ram"] = max(0., attempt.plan["ram"] - 2.)
-        if is_oom:
+        if is_oom and not static_retry:
             worker._CACHE["h3_failed"][attempt.bucket].add(attempt.plan["signature"])
             role = h3_telemetry.stage_role(trace.last_failure)
             memory_planner.reject_stage(rejected, stage_limits, attempt.plan["signature"], attempt.plan["stage_gib"],

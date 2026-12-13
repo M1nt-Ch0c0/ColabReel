@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
-from ..colab.h3_telemetry import append_event, calibration, stage_role, summarize
+from ..colab.h3_telemetry import append_event, calibration, eta_rate, summarize
 from ..errors import StateConflict
 from ..gallery import Store
 from ..llm import Providers, chat
@@ -46,6 +46,25 @@ from ..media import image_thumbnail
 
 if TYPE_CHECKING:
     from colab_cli.state import SessionState
+
+
+def _h3_progress(event, total):
+    """Show real worker boundaries. Percentages apply only to completed denoiser calls."""
+    if event["event"] not in ("stage_start", "heartbeat"):
+        return None
+    stage = event.get("stage") or ""
+    if stage == "denoise.denoise":
+        if not total:  # shadow execution or lost plan event
+            done = event.get("forwards_finished", 0)
+            return dict(label="H3 去噪", pct=None, detail=f"已完成 {done} 轮" if done else "", rate="")
+        done = min(total, event.get("forwards_finished", 0))
+        return dict(label="H3 去噪", pct=round(100 * done / total),
+                    detail=f"{done}/{total}", rate=eta_rate(event))
+    label = {"probe": "评估资源", "load": "加载模型", "media": "读取素材", "before_encode": "准备编码",
+             "text_encoder": "编码提示词", "vae_encoder": "编码素材", "denoise": "准备去噪",
+             "decode": "解码音视频", "export": "封装视频"}.get(stage.split(".")[0])
+    if label:
+        return dict(label="H3 " + label, pct=None, detail="", rate="")
 
 
 _MINOR_MARKERS = (
@@ -2272,6 +2291,7 @@ class Studio:
                 "colab_worker.run_job('/content/job.json')\n"
             )
             self.log(f"开始在 Colab GPU 上执行任务 {job['id']}（seed={p['seed']}）…")
+            progress_seq = {}
 
             def on_progress(info: dict) -> None:
                 if "h3_event" in info:
@@ -2279,19 +2299,32 @@ class Studio:
                         return
                     event = info["h3_event"]
                     self._record_memory(job, event)
-                    job["h3_attempt"] = event["attempt"]
+                    attempt = event["attempt"]
+                    # The kernel stream may replay output after reconnecting. Keep its
+                    # journal, but never replace a new attempt's progress with old events.
+                    if attempt in progress_seq:
+                        if job.get("h3_attempt") != attempt or event["seq"] <= progress_seq[attempt]:
+                            return
+                    else:
+                        job["h3_attempt"] = attempt
+                        job["h3_evaluations"] = 0
+                        job.pop("h3_plan", None)
+                        job.pop("h3_peak_gib", None)
+                        job["progress"] = None
+                    progress_seq[attempt] = event["seq"]
                     if event["event"] == "plan":
                         job["h3_plan"] = event["signature"]
                         job["h3_evaluations"] = event.get("workload", {}).get("evaluations", 0)
-                    if event["event"] == "heartbeat" and stage_role(event.get("stage")) == "denoise" and job.get("h3_evaluations"):
-                        total = job["h3_evaluations"]
-                        done = min(total, event.get("forwards_finished", 0))
-                        job["progress"] = dict(label="H3 去噪", pct=round(100 * done / total),
-                                               detail=f"{done}/{total}", rate="")
+                    progress = _h3_progress(event, job.get("h3_evaluations"))
+                    if progress:
+                        job["progress"] = progress
                     if event["event"] == "finish":
                         job["h3_peak_gib"] = event.get("gpu_peak")
+                    if event["event"] in ("finish", "oom", "promotion_oom", "replan", "host_pressure"):
+                        job["progress"] = None
                     return
-                job["progress"] = info
+                if not job.get("h3_attempt") or job["h3_attempt"].endswith("-shadow"):
+                    job["progress"] = info
 
             self.colab.execute_code(
                 session, runner_code, cancel_check=canceled, idle_timeout=0.0, progress_cb=on_progress

@@ -8,6 +8,8 @@ from draw_studio.colab.h3_telemetry import stage_role, summarize
 
 
 def outcome(attempt):
+    if "promotion_oom" in attempt:
+        return "promotion_oom"
     if "oom" in attempt:
         return "reported_oom"
     if attempt.get("host_terminal", {}).get("kernel_restart"):
