@@ -393,6 +393,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/colab/auth/complete` | `{"code":"4/0A…"}`，成功后返回 Colab 状态并自动唤醒待跑队列 |
 | POST | `/api/colab/auth/logout` | 删掉服务器上保存的 Colab 凭据 |
 | POST | `/api/colab/hf-token` | `{"token":"hf_…"}` 保存，空字符串表示清除。格式不对返回 400 |
+| POST | `/api/offload/estimate` | 按需调用 [Auto Offload V2 扩散模型显存估算](#auto-offload-v2-扩散模型显存估算)。仅读取仓库元数据，不申请 GPU 或创建生成任务。 |
 | POST | `/api/hf/list-loras` | `{"repo_id":"owner/repo","revision":"main"}` → `{"files":["a.safetensors",…]}`，省略分支使用 main |
 | POST | `/api/loras/check` | 提交 `mode`、`engine`、`model`、`comfy` 与 `loras`。`checks` 按挂载顺序返回 `repo_id`、`weight_name`、`revision`、`status` 和 `reason`。状态为 `compatible`、`mismatch` 或 `unknown` |
 | GET / POST | `/api/loras/recent` | 读取记录或保存一个 `{repo_id,weight_name,scale,revision?}` 挂载。返回 `recent_loras`，同一仓库、分支与文件更新强度并移到最前 |
@@ -486,3 +487,25 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 `studio_generation` 的提交操作按会话范围、工具动作和 `idempotency_key` 去重。同键同参数返回已有候选，同键异参返回工具错误 `invalid_argument`（进程内 ToolBridge 为 400，对外 `/agent/turn` 仍为 200 NDJSON 流中的失败 `tool` 事件）。批准前状态为 `awaiting_approval`。恢复时以预留任务编号向队列和作品核对，结果无法核实时显示 `unknown`，由账本保留记录。`studio_jobs` 的 `retry` 打开相应操作卡，用户可以确认重试单项或全部失败项。
 
 已有步骤输出接口 `POST /runs/{run_id}/steps/{step_id}/output` 接受 `shot_edits` 进行字段级版本校验。
+
+## Auto Offload V2 扩散模型显存估算
+
+经工作台身份验证后，调用 `POST /api/offload/estimate`。只有显式调用才读取 Hugging Face 元数据。查询不会创建任务、修改预设或改动现有模型的卸载策略。
+
+```json
+{
+  "model": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+  "mode": "video",
+  "width": 1280,
+  "height": 768,
+  "frames": 81,
+  "guidance": true,
+  "available_gib": 24
+}
+```
+
+- `model` 接受内置生图模型 ID 或 Hugging Face Diffusers 仓库名 `owner/repo`。`mode` 为 `image` 或 `video`，视频必须带 `frames`。宽高单位为像素。`guidance` 默认开启。选择 `qwen-2.1-q5` 时可指定 `gguf_repo` 和 `gguf_file`。
+- `repo`、`revision`、`pipeline` 标识本次模型和实际提交。AOv2 按权重索引核对组件、分片和张量名称，浮点参数按每个 2 字节折算。Q5 去噪器按选定 GGUF 的文件大小近似。独立语言模型、单文件仓库和 ComfyUI 工作流不在范围内。
+- `components_gib` 和 `weights_gib` 分别为组件权重和总量。`resident_gib` 按总权重加最大工作空间估算，`component_gib` 取逐一载入组件时权重与对应工作空间之和的最大值。若提供可用显存 `available_gib`，两个 `*_headroom_gib` 字段分别返回可用量减去预估值的差，负数表示缺口。未扣安全预留，不作为任务准入条件。
+- `scope=image_stages` 复用 AOv2 图片阶段估算。`scope=video_denoise` 只估视频去噪阶段，按时空压缩和分块后的网格估算中间张量，未计编码、视频解码与音频峰值。按单条、256 个文本词元和节省显存的注意力实现估算，不包含参考素材和 LoRA。输出不能保证实际可运行，也不表示增加了视频生成后端。
+- `scope=weights_only` 只列可确认的权重。缺少完整分片、无法确认模型几何或不支持特定张量精度时，相应总量、峰值和余量为 `null`，具体原因见 `notes`。完整元数据按仓库和凭据隔离缓存三分钟。每次最多处理 12 个组件和 48 个权重文件，每个 JSON 限 512 KiB，每个 safetensors 头限 2 MiB。

@@ -3,21 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-import json
 import re
 import time
 from urllib.parse import quote
 
-import requests
-from urllib3.exceptions import HTTPError as TransportError
-
 from .catalog import COMFY_BUILTIN_PRESETS
+from . import hub_metadata as hub
 from .parameters import image_engine, normalize_loras, parse_model_link, validate_image_model
 
 
-HUB = "https://huggingface.co"
-MAX_JSON = 512 * 1024
-MAX_HEADER = 2 * 1024 * 1024
 QWEN21 = "Qwen-Image 2.1"
 QWEN = "Qwen-Image"
 FLUX1 = "FLUX.1"
@@ -82,53 +76,6 @@ class Adapter:
     text_only: bool = False
 
 
-def _read(path, token, start=None, end=None):
-    """A range-ignoring mirror or an oversized header must not trigger a full download."""
-    headers = {"Accept-Encoding": "identity"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    params = None
-    if start is not None:
-        headers["Range"] = f"bytes={start}-{end}"
-        # Keep differently signed CDN range redirects out of the same HTTP cache entry.
-        params = {"range": f"{start}-{end}"}
-    try:
-        with requests.get(HUB + path, headers=headers, params=params, stream=True, timeout=(2, 4)) as r:
-            if start is not None:
-                if (r.status_code != 206 or r.headers.get("Content-Encoding", "identity") != "identity"
-                        or not re.fullmatch(rf"bytes {start}-{end}/\d+", r.headers.get("Content-Range", ""))):
-                    return None
-                data = r.raw.read(end - start + 1)
-                return data if len(data) == end - start + 1 else None
-            if r.status_code != 200:
-                return None
-            data = r.raw.read(MAX_JSON + 1, decode_content=True)
-            return data if len(data) <= MAX_JSON else None
-    except (requests.RequestException, TransportError, OSError, EOFError):
-        return None
-
-
-def _object(data):
-    try:
-        value = json.loads(data) if data else None
-        return value if isinstance(value, dict) else {}
-    except (ValueError, RecursionError, UnicodeError):
-        return {}
-
-
-def _file_url(repo, revision, file):
-    return f"/{quote(repo, safe='/')}/resolve/{quote(revision, safe='')}/{quote(file, safe='/')}"
-
-
-def _header(repo, revision, file, token):
-    path = _file_url(repo, revision, file)
-    prefix = _read(path, token, 0, 7)
-    size = int.from_bytes(prefix, "little") if prefix else 0
-    if 2 <= size <= MAX_HEADER:
-        return _object(_read(path, token, 8, 7 + size))
-    return {}
-
-
 def _family(base):
     value = base.lower().removesuffix("/lora")
     return MODELS.get(value, ("", None))[0] or DECLARATIONS.get(value, "") or ARCHITECTURES.get(base, "")
@@ -141,7 +88,7 @@ def _strings(value):
 
 @lru_cache(maxsize=64)
 def _repo_info(repo, revision, token, epoch):
-    return _object(_read(f"/api/models/{quote(repo, safe='/')}/revision/{quote(revision, safe='')}", token))
+    return hub.parse_object(hub.read(f"/api/models/{quote(repo, safe='/')}/revision/{quote(revision, safe='')}", token))
 
 
 def _files(info):
@@ -201,7 +148,7 @@ def _adapter(repo, revision, file, comfy, token, epoch):
         if not candidates:
             return Adapter("", pin, note="无法确认仓库中的默认权重文件")
         file = candidates[0]
-    head = _header(repo, pin, file, token) if file.endswith(".safetensors") else {}
+    head = hub.safetensors_header(repo, pin, file, token) if file.endswith(".safetensors") else {}
     meta = head.get("__metadata__") or {}
     bases = []
     if isinstance(meta, dict):
@@ -211,7 +158,7 @@ def _adapter(repo, revision, file, comfy, token, epoch):
     folder, _, name = file.rpartition("/")
     config = (folder + "/" if folder else "") + "adapter_config.json"
     if config in files and name in {"adapter_model.safetensors", "adapter_model.bin"}:
-        cfg = _object(_read(_file_url(repo, pin, config), token))
+        cfg = hub.parse_object(hub.read(hub.file_url(repo, pin, config), token))
         bases.extend(("adapter_config.base_model_name_or_path", s) for s in _strings(cfg.get("base_model_name_or_path")))
     # A repository card describes the repository as a whole. A multi-model collection
     # can contain unrelated files, so only use card evidence for a single weight.
@@ -224,7 +171,7 @@ def _adapter(repo, revision, file, comfy, token, epoch):
 
 @lru_cache(maxsize=64)
 def _custom_target(repo, rev, token, epoch):
-    cfg = _object(_read(_file_url(repo, rev, "transformer/config.json"), token))
+    cfg = hub.parse_object(hub.read(hub.file_url(repo, rev, "transformer/config.json"), token))
     family = ARCHITECTURES.get(str(cfg.get("_class_name")), "")
     width = cfg.get("hidden_size")
     if not width and all(type(cfg.get(k)) is int for k in ("num_attention_heads", "attention_head_dim")):
@@ -236,7 +183,7 @@ def _custom_target(repo, rev, token, epoch):
 def _comfy_target(repo, revision, file, token, epoch):
     if not file.endswith(".safetensors"):
         return Target()
-    head = _header(repo, revision, file, token)
+    head = hub.safetensors_header(repo, revision, file, token)
     metadata = head.get("__metadata__")
     if isinstance(metadata, dict):
         family = _family(str(metadata.get("modelspec.architecture", "")))

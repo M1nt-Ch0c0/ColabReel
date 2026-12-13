@@ -603,6 +603,37 @@ export interface components {
             /** Total Bytes */
             total_bytes: number | null;
         };
+        /** DiffusionEstimate */
+        DiffusionEstimate: {
+            /** Repo */
+            repo: string;
+            /** Revision */
+            revision: string;
+            /** Pipeline */
+            pipeline: string;
+            /** Components Gib */
+            components_gib: {
+                [key: string]: number;
+            };
+            /** Weights Gib */
+            weights_gib: number | null;
+            /** Resident Gib */
+            resident_gib: number | null;
+            /** Component Gib */
+            component_gib: number | null;
+            /**
+             * Scope
+             * @default weights_only
+             * @enum {string}
+             */
+            scope?: "weights_only" | "image_stages" | "video_denoise";
+            /** Resident Headroom Gib */
+            resident_headroom_gib?: number | null;
+            /** Component Headroom Gib */
+            component_headroom_gib?: number | null;
+            /** Notes */
+            notes: string[];
+        };
         /** DshCommandItem */
         DshCommandItem: {
             /** Name */
@@ -764,6 +795,39 @@ export interface components {
              * @default
              */
             error?: string;
+        };
+        /** EstimateInput */
+        EstimateInput: {
+            /** Model */
+            model: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "image" | "video";
+            /** Width */
+            width: number;
+            /** Height */
+            height: number;
+            /** Frames */
+            frames?: number | null;
+            /**
+             * Guidance
+             * @default true
+             */
+            guidance?: boolean;
+            /** Available Gib */
+            available_gib?: number | null;
+            /**
+             * Gguf Repo
+             * @default
+             */
+            gguf_repo?: string;
+            /**
+             * Gguf File
+             * @default
+             */
+            gguf_file?: string;
         };
         /** FrameRequest */
         FrameRequest: {

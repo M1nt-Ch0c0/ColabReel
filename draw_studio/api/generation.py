@@ -13,6 +13,7 @@ from ..generation.catalog import (
     COMFY_BUILTIN_PRESETS, COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
     DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
 )
+from ..generation.diffusion_estimate import DiffusionEstimate, EstimateInput, estimate
 from ..generation.parameters import normalize_grab, normalize_job, parse_model_link
 from ..logs import redact_secrets
 from ..workflows.definitions import STEP_CATALOG
@@ -205,6 +206,12 @@ def delete_comfy(preset_id: str, s: State) -> responses.ChangedComfyPresets:
     if not removed:
         raise HTTPException(404, "未找到该 ComfyUI 组合方案")
     return {"ok": True, "presets": items}
+
+
+@router.post("/offload/estimate")
+def estimate_offload(body: EstimateInput, s: State) -> DiffusionEstimate:
+    """Preview a diffusion repository without allocating a runtime or altering the job."""
+    return estimate(body, s.colab.get_hf_token(s.secret.get("hf_token") or ""))
 
 
 @router.post("/loras/check")
