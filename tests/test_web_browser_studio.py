@@ -252,7 +252,58 @@ def test_resizable_sidebars_and_diffusers_model_guide():
         assert dw1 >= dw0 + 80
         css('.drawer button[aria-label="关闭"]').click()
 
-        # 4. Mobile hides resize handles and keeps zero horizontal overflow.
+        # 4. Coordinated re-clamping when neighboring panels open and viewport-safe free assistant right-edge resize.
+        css(".lib-head .dock-close").click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lib-dock")))
+        driver.execute_script(
+            "localStorage.setItem('colabreel.panelWidths', JSON.stringify({composer: 640, library: 600}));"
+        )
+        driver.refresh()
+        composer = css(".composer")
+        wait.until(lambda d: d.execute_script(
+            "return Math.round(arguments[0].getBoundingClientRect().width) === 640", composer
+        ))
+        css(".lib-toggle").click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".lib-dock")))
+        wait.until(lambda d: d.execute_script("""
+            const stage = document.querySelector('.stage').getBoundingClientRect();
+            return stage.width >= 298 && document.documentElement.scrollWidth <= innerWidth;
+        """))
+
+        css(".agent-launch").click()
+        agent = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="right"]')))
+        wait.until(lambda d: d.execute_script("return getComputedStyle(arguments[0]).transform === 'none'", agent))
+        wait.until(lambda d: d.execute_script("""
+            const stage = document.querySelector('.stage').getBoundingClientRect();
+            const dock = document.querySelector('.lib-dock').getBoundingClientRect();
+            const panel = document.querySelector('.workflow-agent[data-dock="right"]').getBoundingClientRect();
+            return stage.width >= 298 && dock.right <= panel.left + 1 && document.documentElement.scrollWidth <= innerWidth;
+        """))
+
+        # Drag docked assistant slightly left into free mode near the right edge, then expand its right edge to max.
+        head = css(".workflow-agent .agent-head")
+        _drag_x(driver, head, -100)
+        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="free"]')))
+        right_handle = css('.workflow-agent [data-resize-edge="right"]')
+        _drag_x(driver, right_handle, 80)
+        assert driver.execute_script("""
+            const r = document.querySelector('.workflow-agent[data-dock="free"]').getBoundingClientRect();
+            return r.right <= innerWidth && r.left >= 0;
+        """)
+        css('.workflow-agent [data-resize-edge="right"]').send_keys(Keys.END)
+        assert driver.execute_script("""
+            const r = document.querySelector('.workflow-agent[data-dock="free"]').getBoundingClientRect();
+            return r.right <= innerWidth && r.left >= 0 && r.width <= innerWidth - r.left;
+        """)
+        css('.workflow-agent .agent-head button[aria-label="收起"]').click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".workflow-agent")))
+        css(".lib-head .dock-close").click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lib-dock")))
+        wait.until(lambda d: d.execute_script(
+            "return Math.round(document.querySelector('.composer').getBoundingClientRect().width) === 640"
+        ))
+
+        # 5. Mobile hides resize handles and keeps zero horizontal overflow.
         driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True,
         })

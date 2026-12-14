@@ -14,7 +14,7 @@ import { clamp, requestId } from '../../lib/util'
 import { applyAssistantComposerPatch, assistantComposerContext, useStore } from '../../store/store'
 import { expand, fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { Seg } from '../../ui/Overlay'
-import { ResizeHandle } from '../../ui/ResizeHandle'
+import { ResizeHandle, syncSavedPanelWidths } from '../../ui/ResizeHandle'
 import { AgentComposer } from './AgentComposer'
 import { ChatImages } from './ChatImages'
 import { ChatMarkdown } from './ChatMarkdown'
@@ -215,7 +215,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const moveAnimation = useRef<{ stop: () => void } | null>(null)
   const pendingJump = useRef<Point | null>(null)
   const drag = useRef<{ start: Point; translation: Point; moved: boolean } | null>(null)
-  const resizeStartX = useRef(0)
+  const resizeStart = useRef<{ x: number; right: number } | null>(null)
   const panel = useRef<HTMLElement>(null)
   const launcher = useRef<HTMLButtonElement>(null)
   const historyBtn = useRef<HTMLButtonElement>(null)
@@ -496,6 +496,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   useLayoutEffect(() => {
     if (open) setOrigin(launchRect.current ?? launcher.current?.getBoundingClientRect() ?? null)
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useLayoutEffect(() => {
+    syncSavedPanelWidths()
+  }, [open, dock])
 
   useEffect(() => {
     if (!open || tab !== 'chat' || drawerOpen) return
@@ -1347,7 +1351,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   )
 
   const moveLabel = dock === 'sheet' ? sheetTop ? chat.moveDown : chat.moveUp : chat.moveAside
-  return createPortal(<AnimatePresence initial={false}>
+  return createPortal(<AnimatePresence initial={false} onExitComplete={syncSavedPanelWidths}>
     {!open ? <motion.button key="launch" ref={launcher} className="agent-launch glass" aria-haspopup="dialog" aria-expanded={false}
       data-composer={binding.workspace}
       aria-label={busy ? chat.launcherBusy : unread ? chat.launcherUnread : undefined}
@@ -1370,15 +1374,37 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           edge="left"
           label={chat.resizeWidth}
           targetRef={panel}
-          onResizeStart={() => { resizeStartX.current = x.get() }}
-          onResize={(nextWidth, delta) => {
-            if (dock !== 'free') return
-            x.set(clamp(resizeStartX.current - delta, 8, Math.max(8, innerWidth - nextWidth - 8)))
+          getMaxWidth={dock === 'free'
+            ? () => Math.floor((resizeStart.current?.right ?? (x.get() + (panel.current?.offsetWidth ?? 370))) - 8)
+            : undefined}
+          onResizeStart={startWidth => {
+            const curX = x.get()
+            resizeStart.current = { x: curX, right: curX + startWidth }
           }}
+          onResize={nextWidth => {
+            if (dock !== 'free') return
+            const right = resizeStart.current?.right ?? (x.get() + nextWidth)
+            x.set(clamp(right - nextWidth, 8, Math.max(8, innerWidth - nextWidth - 8)))
+          }}
+          onResizeEnd={() => { resizeStart.current = null }}
         />
       )}
       {dock === 'free' && (
-        <ResizeHandle panel="agent" edge="right" label={chat.resizeWidth} targetRef={panel} />
+        <ResizeHandle
+          panel="agent"
+          edge="right"
+          label={chat.resizeWidth}
+          targetRef={panel}
+          getMaxWidth={() => Math.floor(innerWidth - 8 - x.get())}
+          onResizeStart={startWidth => {
+            const curX = x.get()
+            resizeStart.current = { x: curX, right: curX + startWidth }
+          }}
+          onResize={nextWidth => {
+            x.set(clamp(x.get(), 0, Math.max(0, innerWidth - nextWidth - 8)))
+          }}
+          onResizeEnd={() => { resizeStart.current = null }}
+        />
       )}
       <header className="agent-head" onPointerDown={dragStart} onPointerMove={dragMove} onPointerUp={dragEnd} onLostPointerCapture={dragEnd}
         onDoubleClick={event => { if (!(event.target as Element).closest('button')) resetDock() }}>
