@@ -41,8 +41,8 @@ def prune_profiles(root):
 def _compat_plugin() -> dict:
     return {
         "id": "colabreel",
-        "name": "colabreel-dsh-plugin",
-        "version": "1.0.0",
+        "name": "colabreel",
+        "version": "1.2.1",
         "description": "ColabReel 工作台会话的创作工具与提示词技能",
         "tool": TOOL,
         "installed": True,

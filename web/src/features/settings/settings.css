@@ -58,6 +58,7 @@
 }
 .settings-group summary { cursor: pointer; color: var(--accent); font-weight: 550; }
 .settings-group details > .row { margin-top: 10px; }
+.settings-group details > .row > span { flex-shrink: 0; min-width: 4.5em; }
 
 /* 列表左侧的数字表示后端实际尝试 GPU 的顺序。 */
 .sess-list { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }

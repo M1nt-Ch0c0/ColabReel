@@ -274,8 +274,9 @@ function IdleBox() {
   )
 }
 
-const INSTALL_DESKTOP_CMD = 'dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin'
-const INSTALL_WEB_CMD = 'dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin'
+const PLUGIN_PACKAGE = 'colabreel'
+const INSTALL_DESKTOP_CMD = 'dsh plugin --profile desktop add colabreel'
+const INSTALL_WEB_CMD = 'dsh plugin --profile web add colabreel'
 
 function DshConnectionStatus({ dsh, error }: { dsh: DshStatus | null; error: string }) {
   if (error) return <span className="tag bad">{error}</span>
@@ -413,18 +414,19 @@ function DshBox() {
       <details>
         <summary>安装与配对指引</summary>
         {[
-          ['desktop', '桌面端', INSTALL_DESKTOP_CMD],
-          ['web', '网页端', INSTALL_WEB_CMD],
-        ].map(([id, label, command]) => (
+          ['plugin', '添加插件', PLUGIN_PACKAGE, '插件名'],
+          ['desktop', '桌面端', INSTALL_DESKTOP_CMD, '桌面端安装命令'],
+          ['web', '网页端', INSTALL_WEB_CMD, '网页端安装命令'],
+        ].map(([id, label, command, copyLabel]) => (
           <div key={id} className="row">
             <span>{label}</span>
             <code data-user-content="">{command}</code>
-            <button type="button" className="btn sm ghost" aria-label={`复制${label}安装命令`} onClick={() => void copy(id, command, `${label}安装命令`)}>
+            <button type="button" className="btn sm ghost" aria-label={`复制${copyLabel}`} onClick={() => void copy(id, command, copyLabel)}>
               {copied === id ? <Check size={13} /> : <Copy size={13} />}复制
             </button>
           </div>
         ))}
-        <p className="help">选择对应的命令安装插件并启动助手端，在「设置 → ColabReel」粘贴后端地址与配对码，点击「保存并连接」。</p>
+        <p className="help">打开 DeepSeek Harness，在「插件 → 添加插件」填入 colabreel 安装（或运行上方对应命令安装并启动助手端），随后在「设置 → ColabReel」粘贴后端地址与配对码，点击「保存并连接」。</p>
       </details>
       <div className="row between wrap">
         <button type="button" className="btn sm ghost" disabled={rotating} onClick={() => void rotate()}>

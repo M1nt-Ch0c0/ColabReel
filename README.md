@@ -65,12 +65,13 @@ Colab GPU 的可用性、配额和费用由你的账号和套餐决定，不保�
 
 ### 连接 DeepSeek Harness
 
-要让浮窗助手和提示词改写使用 DeepSeek Harness（DSH）里的模型，在运行 DSH 的电脑上按客户端选一条命令安装桥接插件。[GitHub 插件仓库](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)
+要让浮窗助手和提示词改写使用 DeepSeek Harness（DSH）里的模型，在运行 DSH 的电脑上安装 `colabreel` 桥接插件。[npm 包](https://www.npmjs.com/package/colabreel) · [GitHub 插件仓库](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)
 
-| DSH 客户端 | 首次安装 | 安装后 |
+| 安装方式 | 操作 | 安装后 |
 | --- | --- | --- |
-| 桌面版 | `dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin` | 打开 DeepSeek Harness Desktop |
-| 网页版 | `dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin` | 运行 `dsh web` |
+| 界面安装（推荐） | 打开 DeepSeek Harness →「插件」→「添加插件」→ 输入 `colabreel` | 打开「设置 → ColabReel」配对 |
+| 桌面版 CLI | `dsh plugin --profile desktop add colabreel` | 打开 DeepSeek Harness Desktop |
+| 网页版 CLI | `dsh plugin --profile web add colabreel` | 运行 `dsh web` |
 
 登录 ColabReel，在「设置 → 助手 → 助手端连接与模型」复制后端地址和配对码。将两项粘贴到 DSH 的「设置 → ColabReel」，点「保存并连接」。回到工作台，点「刷新状态」即可确认连接。[完整配对步骤](docs/deployment.md#连接-deepseek-harness)
 

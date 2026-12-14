@@ -452,7 +452,7 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 | GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
 | POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |
 | POST | `/agent/sessions/{key}/activate` | 切换并激活同一上下文内的已有会话（生成中返回 409 `session_busy`）。 |
-| WS | `/agent/dsh/bridge` | 宿主机 `colabreel-dsh-plugin` 反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001）。 |
+| WS | `/agent/dsh/bridge` | 宿主机 `colabreel`（原 `colabreel-dsh-plugin`）反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001）。 |
 | GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、可用模型、插件、技能与命令清单）。预设排序的 `order` 是向下取整的整数。宿主提供小数排序时，`host_order` 保存原值。 |
 | POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `plugin_unavailable`。 |
 | POST | `/agent/dsh/token/rotate` | 轮换配对码、原子落盘并断开现有连接（4001），返回最新 `DshStatus`。 |
