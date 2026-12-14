@@ -369,7 +369,7 @@ function enqueue(p: GeneratePayload, demoItems: DemoJobItem[] = []) {
       runtime_endpoint: p.runtime_endpoint || '', held_only: heldOnly,
       workflow: p.workflow || null, gpu: p.gpu, width: p.width, height: p.height, steps: p.steps, seed,
       prompt: p.prompt, created_at: sec(), started_at: null, finished_at: null, stage: waiting ? 'waiting_for_gpu' : 'queued', progress: null,
-      round_id: null, error: '',
+      round_id: null, error: '', workflow_run_id: p.workflow_run_id ?? null, workflow_step_id: p.workflow_step_id ?? null,
     }
     ;(j as Job & { _payload: GeneratePayload })._payload = { ...p, seed }
     const demoError = demoItems[i]?.error

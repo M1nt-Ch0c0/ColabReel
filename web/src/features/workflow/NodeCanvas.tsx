@@ -13,14 +13,13 @@ export function formatJobProgress(progress?: Progress | null): string {
   return [head, progress.detail, progress.rate].filter(Boolean).join(' · ')
 }
 
-export function activeStepJob(step: WfStep, status?: Status | null) {
-  if (!status || (step.type !== 'image_gen' && step.type !== 'video_gen')) return null
+export function activeStepJob(step: WfStep, status?: Status | null, runId?: string | null) {
+  if (!status || !runId || (step.type !== 'image_gen' && step.type !== 'video_gen')) return null
   const mode = step.type === 'image_gen' ? 'image' : 'video'
   const jobs = status.running?.length ? status.running : (status.current ? [status.current] : [])
-  const ep = typeof step.config?.runtime_endpoint === 'string' ? step.config.runtime_endpoint.trim() : ''
-  return jobs.find(j => j.mode === mode && (!ep || j.runtime_endpoint === ep) && j.progress)
-    || jobs.find(j => j.mode === mode && j.progress)
-    || (status.current?.mode === mode ? status.current : null)
+  const matches = (j: typeof jobs[number]) =>
+    j.mode === mode && j.workflow_run_id === runId && j.workflow_step_id === step.id
+  return jobs.find(j => matches(j) && j.progress) || jobs.find(matches) || null
 }
 
 export const NODE_ICONS = { asset_input: Images, llm_script: Clapperboard, web_asset_fetch: ScanSearch, image_gen: ImageIcon,
@@ -411,7 +410,7 @@ export function NodeCanvas({ wf, change, scale, onScaleChange, fitSignal, autoFi
                 </div>)}
               </div>
               {(() => {
-                const jobProgress = state?.status === 'running' ? formatJobProgress(activeStepJob(step, appStatus)?.progress) : ''
+                const jobProgress = state?.status === 'running' ? formatJobProgress(activeStepJob(step, appStatus, run?.id)?.progress) : ''
                 const text = jobProgress || state?.progress
                 return text ? <small className="graph-progress">{text}</small> : null
               })()}

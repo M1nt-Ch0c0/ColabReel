@@ -608,7 +608,7 @@ function RunCanvas({ run, openRun, selection, carriedChat }: { run: WfRun; openR
   const activeStep = running
     ? run.workflow.steps.find(s => run.step_states[s.id]?.status === 'running' || run.current_step_id === s.id)
     : undefined
-  const activeJob = activeStep ? activeStepJob(activeStep, appStatus) : null
+  const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id) : null
   const activeProgressText = running
     ? (formatJobProgress(activeJob?.progress) || (activeStep ? run.step_states[activeStep.id]?.progress : '') || '')
     : ''
@@ -716,7 +716,7 @@ function StepCard({ run, step, idx, state, pausedTarget, expandSignal, onChange,
   const running = run?.status === 'running'
   const hasOut = state && Object.keys(state.output || {}).length > 0
   const steps = run?.workflow.steps || draft?.steps || []
-  const activeJob = st === 'running' ? activeStepJob(step, appStatus) : null
+  const activeJob = st === 'running' ? activeStepJob(step, appStatus, run?.id) : null
   const jobProgress = activeJob?.progress
   const jobProgressText = formatJobProgress(jobProgress)
   useEffect(() => {

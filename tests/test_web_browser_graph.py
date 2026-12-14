@@ -370,7 +370,9 @@ def test_markdown_tables_size_ratio_fit_and_mobile_clearance():
             ("img_hd", "1536 × 1024", "1152 × 768"),
         ]:
             header = wait.until(EC.element_to_be_clickable((By.ID, f"workflow-step-{step_id}")))
-            header.click()
+            if header.get_attribute("aria-expanded") != "true":
+                header.send_keys(Keys.ENTER)
+            wait.until(lambda _: header.get_attribute("aria-expanded") == "true")
             step_li = driver.find_element(By.XPATH, f"//li[.//*[@id='workflow-step-{step_id}']]")
             wait.until(lambda _: step_li.find_element(By.CSS_SELECTOR, f'[aria-label="画幅"] button[title="{expected_title}"]').get_attribute("aria-pressed") == "true")
             assert step_li.find_element(By.CSS_SELECTOR, f'[aria-label="画幅"] button[title="{unpressed_title}"]').get_attribute("aria-pressed") == "false"
@@ -467,42 +469,64 @@ def test_paused_auto_expand_live_progress_draft_auto_open_and_grab_status():
         assert "raw_json" not in driver.find_element(By.CSS_SELECTOR, ".agent-log").text
         driver.find_element(By.CSS_SELECTOR, ".agent-head > button:last-child").click()
 
-        # 2. ISS-007 & ISS-011: active grab state in Topbar + job progress inside running StepCard
+        # 2. ISS-007 & ISS-011: active grab state in Topbar + job progress scoped to matching (run_id, step_id)
         fake_report = {
             **rt.colab.status_report(),
             "grabbing": True, "grab_gpu": "A100", "grab_round": 1, "grab_rounds": 3, "grab_route": "direct",
         }
-        fake_job = {
+        other_job = {
+            "id": "j_other_1", "status": "running", "mode": "video", "engine": "diffusers", "comfy": None,
+            "model": "MiniMax-H3", "workflow": "fl2va", "gpu": "H100", "held_only": True, "runtime_endpoint": "ep-other",
+            "width": 1280, "height": 768, "steps": 24, "seed": 2, "prompt": "other",
+            "created_at": int(time.time()), "started_at": int(time.time()), "finished_at": None,
+            "stage": "generating", "progress": {"label": "H3 去噪", "pct": 99, "detail": "23/24", "rate": "9.9s/it"},
+            "round_id": None, "boot_s": None, "infer_s": None, "error": "", "retryable": False, "retried_as": None,
+            "workflow_run_id": "wr_unrelated", "workflow_step_id": "clips",
+        }
+        matching_job = {
             "id": "j_live_1", "status": "running", "mode": "video", "engine": "diffusers", "comfy": None,
-            "model": "MiniMax-H3", "workflow": "fl2va", "gpu": "A100", "held_only": True, "runtime_endpoint": "",
+            "model": "MiniMax-H3", "workflow": "fl2va", "gpu": "A100", "held_only": True, "runtime_endpoint": "ep-a100",
             "width": 1280, "height": 768, "steps": 24, "seed": 1, "prompt": "clip",
             "created_at": int(time.time()), "started_at": int(time.time()), "finished_at": None,
-            "stage": "generating", "progress": {"label": "H3 去噪", "pct": 71, "detail": "17/24", "rate": "1.2s/it"},
+            "stage": "generating", "progress": None,
             "round_id": None, "boot_s": None, "infer_s": None, "error": "", "retryable": False, "retried_as": None,
+            "workflow_run_id": rid, "workflow_step_id": "clips",
         }
         entered, release = threading.Event(), threading.Event()
         orig_run_step = rt.workflows._run_step
 
         def slow_video(run_obj, step_obj, *args, **kwargs):
             if step_obj["id"] == "clips":
+                rt.workflows._set_step_progress(rid, "clips", "正在生成视频片段 1/2")
                 entered.set()
                 assert release.wait(15)
                 return {"items": [], "round_ids": []}
             return orig_run_step(run_obj, step_obj, *args, **kwargs)
 
+        def snapshot_with_jobs():
+            return {
+                "phase": "generating", "error": "", "error_id": None, "active_gpu": "A100",
+                "idle_minutes": 10, "idle_deadline": None, "current": other_job, "running": [other_job, matching_job],
+                "queue": [], "history": [], "releasing_endpoints": [],
+            }
+
         with patch.object(rt.colab, "status_report", return_value=fake_report), \
-             patch.object(rt.studio, "snapshot", return_value={
-                 "phase": "generating", "error": "", "error_id": None, "active_gpu": "A100",
-                 "idle_minutes": 10, "idle_deadline": None, "current": fake_job, "running": [fake_job],
-                 "queue": [], "history": [], "releasing_endpoints": [],
-             }), \
+             patch.object(rt.studio, "snapshot", side_effect=snapshot_with_jobs), \
              patch.object(rt.workflows, "_run_step", side_effect=slow_video):
             try:
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".compute-state"), "正在抢卡 · A100 (1/3)"))
                 driver.find_element(By.XPATH, "//div[contains(@class,'run-head')]//button[contains(.,'继续')]").click()
                 assert entered.wait(8)
+                # While matching_job has progress=None, step retains its own state.progress and ignores other_job
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".step.s-running .step-live-progress"), "正在生成视频片段 1/2"))
+                assert "99%" not in driver.find_element(By.CSS_SELECTOR, ".run-title").text
+                assert "99%" not in driver.find_element(By.CSS_SELECTOR, ".step.s-running").text
+                assert "99%" not in driver.find_element(By.CSS_SELECTOR, '.graph-node[data-step-id="clips"]').text
+                # Once matching_job reports progress, UI surfaces its progress cleanly
+                matching_job["progress"] = {"label": "H3 去噪", "pct": 71, "detail": "17/24", "rate": "1.2s/it"}
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title"), "H3 去噪 71% · 17/24 · 1.2s/it"))
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".step.s-running .step-live-progress"), "H3 去噪 71% · 17/24 · 1.2s/it"))
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.graph-node[data-step-id="clips"] .graph-progress'), "H3 去噪 71% · 17/24 · 1.2s/it"))
             finally:
                 release.set()
         wait.until(lambda _: rt.workflows.get_run(rid)["status"] != "running")

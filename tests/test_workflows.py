@@ -1363,6 +1363,66 @@ class StudioV3Tests(unittest.TestCase):
         self.assertIn("***", after["step_states"]["web_refs"]["error"])
         self.assertIn("***", after["error"])
 
+    def test_image_and_video_gen_enqueue_include_workflow_run_and_step_ids(self) -> None:
+        run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {
+                "name": "Step Job Attribution",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 1}},
+                    {"id": "keyframes", "type": "image_gen", "config": {"scenes_from": "script"}},
+                    {
+                        "id": "h3_prompts",
+                        "type": "h3_prompt",
+                        "config": {"scenes_from": "script", "keyframe_from": "keyframes", "workflow": "i2va"},
+                    },
+                    {
+                        "id": "videos",
+                        "type": "video_gen",
+                        "config": {"workflow": "i2va", "prompts_from": "h3_prompts", "keyframe_from": "keyframes"},
+                    },
+                ],
+            },
+        })
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [
+                {
+                    "index": 1,
+                    "title": "Shot 1",
+                    "image_prompt": "harbor lantern",
+                    "video_prompt": "slow pan across glowing lantern",
+                }
+            ]
+        })
+
+        seen_payloads: list[dict] = []
+        orig_enqueue = self.studio.enqueue_with_refs
+
+        def spy_enqueue(payload, ref_blobs=None, last_ref=None):
+            seen_payloads.append(dict(payload))
+            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref)
+
+        with mock.patch.object(
+            self.studio,
+            "write_prompt_rich",
+            return_value={
+                "prompt": "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nSlow pan across glowing lantern.",
+                "format": "H3",
+                "images_used": 1,
+            },
+        ), mock.patch.object(self.studio, "enqueue_with_refs", side_effect=spy_enqueue):
+            self.wf.start_run(run["id"], from_step_id="keyframes")
+            done = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0].get("mode"), "image")
+        self.assertEqual(seen_payloads[0].get("workflow_run_id"), run["id"])
+        self.assertEqual(seen_payloads[0].get("workflow_step_id"), "keyframes")
+        self.assertEqual(seen_payloads[1].get("mode"), "video")
+        self.assertEqual(seen_payloads[1].get("workflow_run_id"), run["id"])
+        self.assertEqual(seen_payloads[1].get("workflow_step_id"), "videos")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(StudioV3Tests)

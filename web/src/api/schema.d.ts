@@ -1654,6 +1654,10 @@ export interface components {
             retryable: boolean;
             /** Retried As */
             retried_as: string | null;
+            /** Workflow Run Id */
+            workflow_run_id?: string | null;
+            /** Workflow Step Id */
+            workflow_step_id?: string | null;
         } & {
             [key: string]: unknown;
         };

@@ -102,6 +102,7 @@ export interface Job {
   created_at: number; started_at: number | null; finished_at: number | null
   stage: JobStage; progress: Progress | null; round_id: string | null; error: string
   retryable?: boolean; retried_as?: string | null
+  workflow_run_id?: string | null; workflow_step_id?: string | null
 }
 
 export interface ColabSession { name: string; gpu: string; shape: string; endpoint: string }
@@ -163,7 +164,7 @@ export interface CleanupResult { matched: string[]; count: number; bytes: number
 export interface GeneratePayload extends GenerationCompute {
   mode: Mode; prompt: string; negative: string; idea?: string
   gpu: string; gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean
-  runtime_endpoint?: string; workflow_run_id?: string
+  runtime_endpoint?: string; workflow_run_id?: string; workflow_step_id?: string
   width: number; height: number; steps: number; cfg: number; seed: number; count: number; loras: Lora[]
   has_image: boolean
   engine?: Engine; model?: string; chain?: boolean

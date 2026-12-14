@@ -142,6 +142,13 @@ def _held_only(payload: dict) -> bool:
     return bool(payload.get("held_only") or payload.get("workflow_run_id") or payload.get("runtime_endpoint"))
 
 
+def _opt_str_id(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 class Studio:
     """Owns the job queue (persisted to disk) and the Colab runtime lifecycle."""
 
@@ -657,6 +664,8 @@ class Studio:
                 job: dict[str, Any] = {
                     "id": jid,
                     "payload": item["payload"],
+                    "workflow_run_id": _opt_str_id(item.get("workflow_run_id") if item.get("workflow_run_id") is not None else item["payload"].get("workflow_run_id")),
+                    "workflow_step_id": _opt_str_id(item.get("workflow_step_id") if item.get("workflow_step_id") is not None else item["payload"].get("workflow_step_id")),
                     "status": "queued",
                     "stage": "waiting_for_gpu" if item["payload"].get("wait_for_gpu") else "queued",
                     "created_at": int(item.get("created_at") or time.time()),
@@ -1579,6 +1588,8 @@ class Studio:
             "error": job.get("error", ""),
             "retryable": _can_retry(job),
             "retried_as": job.get("retried_as"),
+            "workflow_run_id": _opt_str_id(job.get("workflow_run_id") if job.get("workflow_run_id") is not None else p.get("workflow_run_id")),
+            "workflow_step_id": _opt_str_id(job.get("workflow_step_id") if job.get("workflow_step_id") is not None else p.get("workflow_step_id")),
         }
 
     # ── queue API ─────────────────────────────────────────────────────
@@ -1719,9 +1730,21 @@ class Studio:
                 if expanded_prompt != orig_prompt:
                     p["prompt_template"] = orig_prompt
                     p["prompt"] = expanded_prompt[: LIMITS["prompt_max"]]
+                wf_run_id = _opt_str_id(p.get("workflow_run_id"))
+                wf_step_id = _opt_str_id(p.get("workflow_step_id"))
+                if wf_run_id is not None:
+                    p["workflow_run_id"] = wf_run_id
+                else:
+                    p.pop("workflow_run_id", None)
+                if wf_step_id is not None:
+                    p["workflow_step_id"] = wf_step_id
+                else:
+                    p.pop("workflow_step_id", None)
                 job = {
                     "id": jid,
                     "payload": p,
+                    "workflow_run_id": wf_run_id,
+                    "workflow_step_id": wf_step_id,
                     "first_ref": first_ref,
                     "ref_blobs": list(ref_blobs),
                     "last_ref": last_ref,

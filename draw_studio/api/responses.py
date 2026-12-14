@@ -68,6 +68,8 @@ class QueueJob(OpenRecord):
     error: str
     retryable: bool
     retried_as: str | None
+    workflow_run_id: NotRequired[str | None]
+    workflow_step_id: NotRequired[str | None]
 
 
 class GenerationResult(TypedDict):
