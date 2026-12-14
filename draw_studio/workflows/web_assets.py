@@ -46,7 +46,12 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     return False
 
 
-def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
+def validate_public_url(
+    raw_url: str,
+    *,
+    resolve_dns: bool = True,
+    allow_remote_dns_gaierror: bool = False,
+) -> str:
     """Validate that a URL is public HTTP(S) and does not point to internal/private networks."""
     url = str(raw_url or "").strip()
     if not url or len(url) > 2048 or any(ch in url for ch in ("\r", "\n", "\t")):
@@ -85,8 +90,12 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
+            if allow_remote_dns_gaierror:
+                return url
             raise ValueError(f"无法解析域名 {host}：{exc}") from exc
         if not infos:
+            if allow_remote_dns_gaierror:
+                return url
             raise ValueError(f"域名 {host} 无有效解析记录")
         for info in infos:
             addr = info[4][0]
@@ -95,9 +104,12 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     return url
 
 
-def _uses_outbound_proxy(url: str) -> bool:
+def _outbound_proxy_scheme(url: str) -> str:
     proxies = requests.utils.get_environ_proxies(url)
-    return bool(requests.utils.select_proxy(url, proxies))
+    proxy = requests.utils.select_proxy(url, proxies)
+    if not proxy:
+        return ""
+    return urllib.parse.urlsplit(str(proxy)).scheme.lower()
 
 
 def fetch_public_bytes(url: str, *, max_bytes: int, timeout: int = 25, accept: str = "*/*") -> tuple[bytes, str, str]:
@@ -111,9 +123,12 @@ def fetch_public_bytes(url: str, *, max_bytes: int, timeout: int = 25, accept: s
         with requests.Session() as session:
             session.trust_env = True
             for _ in range(MAX_WEB_REDIRECTS + 1):
-                clean = validate_public_url(current_url, resolve_dns=False)
-                if not _uses_outbound_proxy(clean):
-                    clean = validate_public_url(clean, resolve_dns=True)
+                proxy_scheme = _outbound_proxy_scheme(current_url)
+                clean = validate_public_url(
+                    current_url,
+                    resolve_dns=True,
+                    allow_remote_dns_gaierror=proxy_scheme in {"socks5h", "socks4a"},
+                )
                 with session.get(clean, headers=headers, timeout=req_timeout, allow_redirects=False, stream=True) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         location = resp.headers.get("Location")
@@ -122,8 +137,13 @@ def fetch_public_bytes(url: str, *, max_bytes: int, timeout: int = 25, accept: s
                         current_url = urllib.parse.urljoin(clean, location)
                         continue
                     resp.raise_for_status()
-                    final_url = resp.url or clean
-                    validate_public_url(final_url, resolve_dns=False)
+                    final_url = str(resp.url or clean)
+                    final_proxy_scheme = _outbound_proxy_scheme(final_url)
+                    validate_public_url(
+                        final_url,
+                        resolve_dns=True,
+                        allow_remote_dns_gaierror=final_proxy_scheme in {"socks5h", "socks4a"},
+                    )
                     ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     chunks: list[bytes] = []
                     total = 0

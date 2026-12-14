@@ -991,11 +991,10 @@ class StudioV3Tests(unittest.TestCase):
 
         def fake_getaddrinfo(host, port, *args, **kwargs):
             if host == "public.example.test":
-                # Simulate Clash Fake-IP (198.18.0.0/15) returned locally for socks5://
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.42", int(port or 80)))]
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 80)))]
             return real_getaddrinfo(host, port, *args, **kwargs)
 
-        # 1. socks5:// with Fake-IP local DNS + redirect following
+        # 1. socks5:// with local public DNS + redirect following
         with mock.patch.dict(os.environ, {
             "HTTP_PROXY": f"socks5://127.0.0.1:{socks_port}",
             "HTTPS_PROXY": f"socks5://127.0.0.1:{socks_port}",
@@ -1009,7 +1008,7 @@ class StudioV3Tests(unittest.TestCase):
             self.assertEqual(data, png_bytes)
             self.assertEqual(ctype, "image/png")
             self.assertTrue(final_url.endswith("/final.png"))
-            self.assertTrue(any(atyp == 1 and host == "198.18.0.42" for atyp, host, _ in socks_requests))
+            self.assertTrue(any(atyp == 1 and host == "93.184.216.34" for atyp, host, _ in socks_requests))
 
             with self.assertRaisesRegex(ValueError, "安全拦截"):
                 web_assets.fetch_public_bytes(f"http://public.example.test:{http_port}/redirect-ssrf", max_bytes=1024 * 1024)
@@ -1213,16 +1212,103 @@ class StudioV3Tests(unittest.TestCase):
             redirect_resp = mock.MagicMock()
             redirect_resp.status_code = 302
             redirect_resp.headers = {"Location": "http://0x7f000001/secret.png"}
-            redirect_resp.close = mock.MagicMock()
+            redirect_resp.__enter__.return_value = redirect_resp
+            redirect_resp.__exit__.return_value = False
 
             fake_session = mock.MagicMock()
             fake_session.get.return_value = redirect_resp
             fake_session.__enter__.return_value = fake_session
             fake_session.__exit__.return_value = False
 
-            with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
-                with self.assertRaises(ValueError):
-                    web_assets.fetch_public_bytes("https://example.com/start.png", max_bytes=1024)
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                    with self.assertRaises(ValueError):
+                        web_assets.fetch_public_bytes("https://example.com/start.png", max_bytes=1024)
+            self.assertEqual(fake_session.get.call_count, 1)
+
+    def test_web_asset_proxy_still_validates_dns_for_private_and_loopback_hosts(self) -> None:
+        import os
+        import socket
+        from draw_studio.workflows import web_assets
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if host == "private-loopback.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port or 443)))]
+            if host == "private-rfc1918.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", int(port or 443)))]
+            if host == "public-redirect.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+            raise socket.gaierror(f"unresolved {host}")
+
+        for proxy_url in ("socks5://127.0.0.1:1080", "http://127.0.0.1:8080", "socks5h://127.0.0.1:1080"):
+            with self.subTest(proxy_url=proxy_url):
+                env = {
+                    "HTTP_PROXY": proxy_url,
+                    "HTTPS_PROXY": proxy_url,
+                    "ALL_PROXY": proxy_url,
+                    "NO_PROXY": "",
+                    "no_proxy": "",
+                }
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    for target in ("https://private-loopback.example/a.png", "https://private-rfc1918.example/a.png"):
+                        fake_session = mock.MagicMock()
+                        fake_session.__enter__.return_value = fake_session
+                        fake_session.__exit__.return_value = False
+                        with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                            with self.assertRaisesRegex(ValueError, "安全拦截"):
+                                web_assets.fetch_public_bytes(target, max_bytes=1024)
+                        fake_session.get.assert_not_called()
+
+                    # Redirect to private/loopback host must also be rejected before opening redirected URL
+                    for redirect_target in ("https://private-loopback.example/secret.png", "https://private-rfc1918.example/secret.png"):
+                        redirect_resp = mock.MagicMock()
+                        redirect_resp.status_code = 302
+                        redirect_resp.headers = {"Location": redirect_target}
+                        redirect_resp.__enter__.return_value = redirect_resp
+                        redirect_resp.__exit__.return_value = False
+
+                        fake_session = mock.MagicMock()
+                        fake_session.get.return_value = redirect_resp
+                        fake_session.__enter__.return_value = fake_session
+                        fake_session.__exit__.return_value = False
+                        with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                            with self.assertRaisesRegex(ValueError, "安全拦截"):
+                                web_assets.fetch_public_bytes("https://public-redirect.example/start.png", max_bytes=1024)
+                        self.assertEqual(fake_session.get.call_count, 1)
+
+        # gaierror fails closed for http/socks5 proxies, but proceeds for remote-DNS socks5h/socks4a
+        for proxy_url in ("http://127.0.0.1:8080", "socks5://127.0.0.1:1080"):
+            env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                fake_session = mock.MagicMock()
+                fake_session.__enter__.return_value = fake_session
+                fake_session.__exit__.return_value = False
+                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                    with self.assertRaisesRegex(ValueError, "无法解析域名"):
+                        web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
+                fake_session.get.assert_not_called()
+
+        for proxy_url in ("socks5h://127.0.0.1:1080", "socks4a://127.0.0.1:1080"):
+            env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                ok_resp = mock.MagicMock()
+                ok_resp.status_code = 200
+                ok_resp.url = "https://unresolved-remote.example/img.png"
+                ok_resp.headers = {"Content-Type": "image/png"}
+                ok_resp.iter_content.return_value = [b"pngbytes"]
+                ok_resp.__enter__.return_value = ok_resp
+                ok_resp.__exit__.return_value = False
+
+                fake_session = mock.MagicMock()
+                fake_session.get.return_value = ok_resp
+                fake_session.__enter__.return_value = fake_session
+                fake_session.__exit__.return_value = False
+                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                    data, ctype, final_url = web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
+                self.assertEqual(data, b"pngbytes")
+                self.assertEqual(ctype, "image/png")
+                self.assertEqual(final_url, "https://unresolved-remote.example/img.png")
+                self.assertEqual(fake_session.get.call_count, 1)
 
     def test_fetch_public_bytes_and_workflow_logs_redact_secrets(self) -> None:
         import requests
