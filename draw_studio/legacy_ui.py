@@ -434,6 +434,11 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 .bar i{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:6px;transition:width .4s}
 .bar.indet i{width:35%!important;animation:indet 1.4s ease-in-out infinite}
 @keyframes indet{0%{left:-35%}100%{left:100%}}
+@media(prefers-reduced-motion:reduce){
+  .sp,.dot.busy{animation:none!important}
+  .sp{border-color:color-mix(in srgb,var(--accent) 45%,var(--line2));border-style:dashed}
+  .bar.indet i{animation:none!important;left:0!important;width:100%!important;background:repeating-linear-gradient(-45deg,var(--accent-soft) 0 8px,color-mix(in srgb,var(--accent) 48%,transparent) 8px 16px)}
+}
 .steps-line{display:flex;gap:6px;margin-top:10px;font-size:11.5px;color:var(--dim);flex-wrap:wrap}
 .steps-line span{display:inline-flex;align-items:center;gap:5px}
 .steps-line span.done{color:var(--ok)}.steps-line span.cur{color:var(--accent);font-weight:650}
@@ -669,21 +674,18 @@ _BODY = r"""
             <button type="button" id="engComfy">ComfyUI</button>
           </div>
           <div id="diffusersBox">
-            <label class="f">生图模型</label>
+            <label class="f">生图模型 <span class="hint">HF 仓库 ID / 链接 / 内置名</span></label>
             <div class="row">
-              <input type="text" id="imageModel" data-p list="modelSuggest" placeholder="填内置名或 owner/repo，如 black-forest-labs/FLUX.1-dev">
+              <input type="text" id="imageModel" data-p list="modelSuggest" placeholder="owner/repo、HF 仓库链接或内置简称">
               <button class="btn sm" id="saveModelBtn" title="保存到最近使用">保存</button>
             </div>
             <datalist id="modelSuggest"></datalist>
+            <div class="help">填 Hugging Face 仓库 ID（owner/repo，如 black-forest-labs/FLUX.1-dev）、仓库链接，或内置简称（qwen-2.1-bf16 / qwen-2.1-q5 / flux2-dev）；整套参数可在顶部「参数预设」一键切换。</div>
             <div class="help" id="modelHint"></div>
             <div id="recentModelsWrap" class="mgroup hide">
               <div class="mgroup-lbl">最近使用</div>
               <div class="chips" id="recentModelChips"></div>
             </div>
-            <details class="subfold">
-              <summary><span>内置预设</span><i data-i="right" class="chev"></i></summary>
-              <div class="chips" id="presetModelChips"></div>
-            </details>
             <details id="ggufWrap" class="subfold hide">
               <summary><span>自定义 GGUF 权重（选填，留空默认 Q5_K_M）</span><i data-i="right" class="chev"></i></summary>
               <div class="g2">
@@ -1399,19 +1401,18 @@ function renderModelOptions(){
     const p = presets.find(x => x.id === id);
     return `<option value="${esc(id)}">${p ? esc(p.label) : esc(id)}</option>`;
   }).join('');
-  $('#presetModelChips').innerHTML = presets.map(m =>
-    `<button type="button" class="pchip ${cur===m.id?'on':''}" data-model="${esc(m.id)}" title="${esc(m.id + ' — ' + m.hint)}">${esc(modelShortLabel(m.id))}</button>`
-  ).join('');
   const rWrap = $('#recentModelsWrap');
   rWrap.classList.toggle('hide', !recents.length);
   $('#recentModelChips').innerHTML = recents.map(id =>
     `<button type="button" class="pchip ${cur===id?'on':''}" data-model="${esc(id)}" title="${esc(id)}"><span>${esc(modelShortLabel(id))}</span><span class="rm" data-rm-model="${esc(id)}" title="从最近使用移除">×</span></button>`
   ).join('');
   const preset = presets.find(x => x.id === cur);
-  if (preset) $('#modelHint').textContent = preset.hint;
-  else if (/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(cur)) $('#modelHint').textContent = '自定义 HF 模型：将通过 Diffusers 自动加载（受限模型需在设置里配 HF Token）';
-  else if (!cur) $('#modelHint').textContent = '留空默认使用 Qwen-Image-2.1 · BF16';
-  else $('#modelHint').textContent = '格式应为内置名或 Hugging Face 仓库 ID（owner/repo）';
+  if (preset) $('#modelHint').textContent = preset.label + '：' + preset.hint;
+  else if (/^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(\/(tree|files)\/.*)?\/?$/i.test(cur)) $('#modelHint').textContent = '已识别为 Hugging Face 仓库链接，提交时自动规范为 owner/repo（受限模型需在设置里配 HF Token）';
+  else if (/^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\/.*\/(blob|resolve|raw)\//i.test(cur)) $('#modelHint').textContent = '这是单个权重文件链接；Diffusers 需要仓库 ID（owner/repo），单文件权重请切到 ComfyUI';
+  else if (/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(cur)) $('#modelHint').textContent = '自定义 Hugging Face 仓库：将通过 Diffusers 自动加载（受限模型需在设置里配 HF Token）';
+  else if (!cur) $('#modelHint').textContent = '留空默认使用 qwen-2.1-bf16（Qwen-Image-2.1 · BF16）';
+  else $('#modelHint').textContent = '格式应为内置简称、Hugging Face 仓库 ID（owner/repo）或仓库链接';
   $('#ggufWrap').classList.toggle('hide', S.mode === 'video' || cur !== 'qwen-2.1-q5');
 }
 function ownedSessions(){
@@ -3779,7 +3780,6 @@ function bind(){
     saveSoon();
   };
   $('#recentModelChips').onclick = onModelChipClick;
-  $('#presetModelChips').onclick = onModelChipClick;
   $('#engDiffusers').onclick = () => setEngine('diffusers');
   $('#engComfy').onclick = () => setEngine('comfyui');
   ['comfyDiff','comfyTe','comfyVae'].forEach(id => $('#'+id).addEventListener('input', updateComfyLinkPreviews));

@@ -5,6 +5,7 @@ import { useEffect, useId, useState, type ReactNode } from 'react'
 import { create } from 'zustand'
 import { cx } from '../lib/util'
 import { fade, instant, spring } from './motion'
+import { ResizeHandle } from './ResizeHandle'
 
 export function Scrim({ onClose, children, align = 'center' }: { onClose: () => void; children: ReactNode; align?: 'center' | 'end' }) {
   const reduce = useReducedMotion()
@@ -43,6 +44,7 @@ export function Drawer({ title, icon, onClose, children }: { title: string; icon
   return (
     <Scrim onClose={onClose} align="end">
       <aside className="drawer glass" role="dialog" aria-modal="true" aria-label={title}>
+        <ResizeHandle panel="drawer" edge="left" label={`调整${title}抽屉宽度`} />
         <header className="mh"><span className="mh-ic">{icon}</span><h3>{title}</h3><span className="grow" /><button className="iconbtn" onClick={onClose} aria-label="关闭"><X size={16} /></button></header>
         <div className="mb">{children}</div>
       </aside>

@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import { selectPollInterval, useStore } from './store/store'
 import { Topbar } from './ui/Topbar'
 import { ConfirmHost, useConfirm } from './ui/Overlay'
+import { ResizeHandle, useResizablePanelsSync } from './ui/ResizeHandle'
 import { Composer } from './features/studio/Composer'
 import { Stage } from './features/studio/Stage'
 import { Library } from './features/library/Library'
@@ -82,6 +83,7 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
     schedule()
     return () => { active = false; clearTimeout(timer) }
   }, [booted, pollInterval])
+  useResizablePanelsSync()
   useShortcuts()
   usePasteUpload()
 
@@ -102,6 +104,7 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
                 {libOpen && (
                   <motion.aside key="lib" className="lib-dock" aria-label="作品库" initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 24 }}
                     transition={{ type: 'spring', stiffness: 380, damping: 34 }}>
+                    <ResizeHandle panel="library" edge="left" label="调整作品库侧边栏宽度" />
                     <Library />
                   </motion.aside>
                 )}

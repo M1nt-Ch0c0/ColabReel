@@ -67,6 +67,8 @@ img, video { max-width: 100%; display: block; }
 ::-webkit-scrollbar-track { background: transparent; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  .spinner, .dot.busy { animation: none !important; }
+  .spinner { border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); border-style: dashed; }
 }
 
 .glass { background: var(--surface); border: 1px solid var(--line); }
@@ -151,7 +153,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px
 /* ── 弹层 ── */
 .scrim { position: fixed; inset: 0; z-index: 40; background: #11122b66; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
 .modal { width: min(640px, 100%); max-height: min(90dvh, 900px); border-radius: var(--r-xl); display: flex; flex-direction: column; overflow: hidden; }
-.drawer { width: min(540px, 100%); height: 100%; margin-left: auto; border-radius: var(--r-xl) 0 0 var(--r-xl); display: flex; flex-direction: column; overflow: hidden; }
+.drawer { position: relative; width: min(var(--drawer-w, 540px), 100%); height: 100%; margin-left: auto; border-radius: var(--r-xl) 0 0 var(--r-xl); display: flex; flex-direction: column; overflow: hidden; }
 .mh { display: flex; align-items: center; gap: 10px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
 .mh h3 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
 .mb { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
@@ -180,7 +182,32 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
 .confirm-body, .modal .mh h3, .progress .sess-endpoint { overflow-wrap: anywhere; }
 .btn.solid-danger { background: #b53144; color: white; border-color: transparent; }
 .btn.solid-danger:hover { background: #972636; }
+
+/* ── 可调宽侧边栏拖柄 ── */
+:root[data-resizing='true'], :root[data-resizing='true'] * { cursor: col-resize !important; user-select: none !important; }
+.resize-handle {
+  position: absolute; top: 0; bottom: 0; width: 10px; z-index: 6;
+  cursor: col-resize; touch-action: none; user-select: none;
+}
+.resize-handle::after {
+  content: ''; position: absolute; top: 0; bottom: 0; width: 3px; border-radius: 99px;
+  background: transparent; transition: background .15s var(--ease);
+}
+.resize-right { right: -5px; }
+.resize-right::after { left: 4px; }
+.resize-left { left: -5px; }
+.resize-left::after { right: 4px; }
+.lib-dock > .resize-left, .drawer > .resize-left, .workflow-agent > .resize-left { left: 0; width: 8px; }
+.lib-dock > .resize-left::after, .drawer > .resize-left::after, .workflow-agent > .resize-left::after { left: 0; right: auto; }
+.workflow-agent > .resize-right { right: 0; width: 8px; }
+.workflow-agent > .resize-right::after { right: 0; left: auto; }
+.resize-handle:hover::after, .resize-handle[data-dragging='true']::after, .resize-handle:focus-visible::after {
+  background: var(--accent);
+}
+.resize-handle:focus-visible { outline: none; }
+
 @media (max-width: 760px) {
+  .resize-handle { display: none; }
   .hide-sm { display: none !important; }
   .g3 { grid-template-columns: 1fr 1fr; }
   .scrim { padding-inline: 8px; }

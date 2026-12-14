@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ComfyPreset, Lora, WfRun, WfStep } from '../../api/types'
 import { videoOffloadMode } from '../../api/types'
 import { cx, rid } from '../../lib/util'
+import { describeDiffusersModel, DIFFUSERS_MODEL_PLACEHOLDER, DIFFUSERS_NODE_GUIDE } from '../../lib/modelHint'
 import { comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { Field, Slider } from '../../ui/Overlay'
 import { ComfyFields } from '../../ui/ComfyFields'
@@ -48,14 +49,18 @@ function ImageModel({ config, patch }: FieldProps) {
   const applyPreset = (p: ComfyPreset) => patch({
     comfy: comfyPayload(comfyDraftFields(p)), width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, loras: p.loras,
   })
+  const feedback = describeDiffusersModel(String(config.model ?? ''), cfg?.image_models)
   return <>
     <Options label="生图引擎" value={config.engine || 'diffusers'} choices={[['diffusers', 'Diffusers'], ['comfyui', 'ComfyUI']]}
       change={engine => patch({ engine })} />
-    {config.engine !== 'comfyui' ? <Field label="生图模型">
-      <input type="text" list={listId} value={config.model ?? ''} placeholder="内置模型或 owner/repo" onChange={e => patch({ model: e.target.value })} />
-      <datalist id={listId}>{cfg?.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-        {recent?.map(m => <option key={m} value={m} />)}</datalist>
-    </Field> : <>
+    {config.engine !== 'comfyui' ? <>
+      <Field label="生图模型" hint="HF 仓库 ID / 链接 / 内置名">
+        <input type="text" list={listId} value={config.model ?? ''} placeholder={DIFFUSERS_MODEL_PLACEHOLDER} onChange={e => patch({ model: e.target.value })} />
+        <datalist id={listId}>{cfg?.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+          {recent?.map(m => <option key={m} value={m} />)}</datalist>
+      </Field>
+      <p className={cx('help', feedback.warn && 'warn-text')}>{feedback.warn ? feedback.text : DIFFUSERS_NODE_GUIDE}</p>
+    </> : <>
       <Field label="组合方案"><select value="" onChange={e => {
         const p = [...(saved || []), ...(cfg?.comfy.builtin_presets || [])].find(item => item.id === e.target.value)
         if (p) applyPreset(p)

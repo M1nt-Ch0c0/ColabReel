@@ -319,10 +319,12 @@ export const AGENT_COPY = {
     hint: '拖动标题移动节点，拖动或依次点击两个端口连线。',
     emptyHint: '也可以打开助手，根据创作主题编排步骤。',
     library: '模板与运行记录',
+    resizeLibrary: '调整工作流侧边栏宽度',
     saveDraft: '保存草稿',
     editNode: '步骤详情',
     askAgent: '问助手',
     refs: '参考图',
+    allAssets: '全部素材',
     refAlt: (stepName: string) => `${stepName} 的参考图`,
   },
 
@@ -360,6 +362,7 @@ export const AGENT_COPY = {
     moveUp: '移到上方',
     moveDown: '移到下方',
     collapse: '收起',
+    resizeWidth: '调整助手面板宽度',
     tabs: { aria: '助手视图', chat: '对话', plugins: '插件' },
     context: {
       aria: '当前对象',

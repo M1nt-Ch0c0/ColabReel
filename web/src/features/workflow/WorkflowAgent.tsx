@@ -14,6 +14,7 @@ import { clamp, requestId } from '../../lib/util'
 import { applyAssistantComposerPatch, assistantComposerContext, useStore } from '../../store/store'
 import { expand, fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { Seg } from '../../ui/Overlay'
+import { ResizeHandle } from '../../ui/ResizeHandle'
 import { AgentComposer } from './AgentComposer'
 import { ChatImages } from './ChatImages'
 import { ChatMarkdown } from './ChatMarkdown'
@@ -214,6 +215,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const moveAnimation = useRef<{ stop: () => void } | null>(null)
   const pendingJump = useRef<Point | null>(null)
   const drag = useRef<{ start: Point; translation: Point; moved: boolean } | null>(null)
+  const resizeStartX = useRef(0)
   const panel = useRef<HTMLElement>(null)
   const launcher = useRef<HTMLButtonElement>(null)
   const historyBtn = useRef<HTMLButtonElement>(null)
@@ -644,7 +646,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }
 
   function dragStart(event: PointerEvent<HTMLElement>) {
-    if (screen === 'sheet' || event.button !== 0 || (event.target as Element).closest('button')) return
+    if (screen === 'sheet' || event.button !== 0 || (event.target as Element).closest('button, [role="separator"]')) return
     setSlashOpen(false)
     setModelOpen(false)
     moveAnimation.current?.stop()
@@ -1362,6 +1364,22 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       exit={reduce ? undefined : dock === 'sheet' ? { y: 16 } : { scale: .96 }}
       transition={panelTransition}
       onKeyDown={handlePanelKeyDown}>
+      {dock !== 'sheet' && (
+        <ResizeHandle
+          panel="agent"
+          edge="left"
+          label={chat.resizeWidth}
+          targetRef={panel}
+          onResizeStart={() => { resizeStartX.current = x.get() }}
+          onResize={(nextWidth, delta) => {
+            if (dock !== 'free') return
+            x.set(clamp(resizeStartX.current - delta, 8, Math.max(8, innerWidth - nextWidth - 8)))
+          }}
+        />
+      )}
+      {dock === 'free' && (
+        <ResizeHandle panel="agent" edge="right" label={chat.resizeWidth} targetRef={panel} />
+      )}
       <header className="agent-head" onPointerDown={dragStart} onPointerMove={dragMove} onPointerUp={dragEnd} onLostPointerCapture={dragEnd}
         onDoubleClick={event => { if (!(event.target as Element).closest('button')) resetDock() }}>
         <h2 id={titleId}>{chat.title}</h2>

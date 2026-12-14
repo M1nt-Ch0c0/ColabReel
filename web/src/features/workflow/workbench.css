@@ -4,11 +4,14 @@
 .wf { display: grid; grid-template-columns: var(--wf-rail) minmax(0, 1fr); min-height: 0; min-width: 0; width: 100%; }
 .wf-mobile-library { display: none; }
 .wf .wf-side {
-  min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 16px 12px;
+  position: relative; min-height: 0; display: flex; flex-direction: column;
   border-width: 0 1px 0 0;
 }
-.wf-side > .btn { min-height: 34px; justify-content: center; }
-.wf-side > .btn.ghost, .wf-item[aria-current='true'] b { color: var(--accent); }
+.wf-side-scroll {
+  flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 16px 12px;
+}
+.wf-side-scroll > .btn { min-height: 34px; justify-content: center; }
+.wf-side-scroll > .btn.ghost, .wf-item[aria-current='true'] b { color: var(--accent); }
 .wf-side-h { display: flex; align-items: center; gap: 7px; margin-top: 8px; padding: 14px 6px 2px; border-top: 1px solid var(--line); }
 .wf-side-h h2 { margin: 0 auto 0 0; font-size: 13px; font-weight: 650; }
 .wf-side-h .dim { font-size: 12px; }
@@ -242,11 +245,15 @@ fieldset.node-fields:empty { display: none; }
 .agent-context span, .agent-context b, .package-heading b, .agent-package p {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap;
 }
-.graph-refs { display: flex; gap: 8px; padding: 8px 12px; overflow-x: auto; border-top: 1px solid var(--line); }
+.graph-refs { display: flex; align-items: center; gap: 8px; padding: 8px 20px; overflow-x: auto; border-top: 1px solid var(--line); }
+.graph-refs-label { flex: none; font-size: 12px; font-weight: 600; color: var(--fg-soft); white-space: nowrap; }
 .graph-refs button {
-  flex: 0 0 72px; height: 48px; padding: 0; border: 0; border-radius: var(--r-sm); overflow: hidden; background: var(--shade-2);
+  flex: 0 0 72px; height: 48px; padding: 0; border: 2px solid transparent; border-radius: var(--r-sm); overflow: hidden; background: var(--shade-2);
+  transition: border-color .18s var(--ease), box-shadow .18s var(--ease);
 }
-.graph-refs button:focus-visible { outline-offset: -3px; }
+.graph-refs button:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
+.graph-refs button[aria-pressed='true'] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.graph-refs button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .graph-refs img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .graph-footer { min-height: 38px; padding: 4px 20px; border-top: 1px solid var(--line); color: var(--fg-soft); font-size: 12.5px; }
 .graph-selection { flex: 1; font-weight: 600; color: var(--fg); }
@@ -716,7 +723,7 @@ fieldset.node-fields:empty { display: none; }
   .wf { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .wf[data-library-open='true'] { grid-template-rows: auto auto minmax(0, 1fr); }
   .wf .wf-side { display: none; max-height: min(34dvh, 320px); border-width: 1px 0; }
-  .wf-step-heading, .step-h, .run .run-head, .run .add-step, .graph-heading, .graph-tools, .node-index, .graph-footer, .step-inner { padding-inline: 12px; }
+  .wf-step-heading, .step-h, .run .run-head, .run .add-step, .graph-heading, .graph-tools, .node-index, .graph-refs, .graph-footer, .step-inner { padding-inline: 12px; }
   .run-title { width: 100%; }
   .run-head > .row { gap: 5px; }
   .wf-topic { display: grid; gap: 6px; }

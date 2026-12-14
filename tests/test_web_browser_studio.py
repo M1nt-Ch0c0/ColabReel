@@ -1,12 +1,15 @@
 """Studio navigation and keyboard scope, with local media and no Colab connection."""
 from pathlib import Path
+import time
 from unittest.mock import patch
 
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.actions.action_builder import ActionBuilder
+from selenium.webdriver.common.actions.pointer_input import PointerInput
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from tests.http_fixture import png
 from tests.test_web_browser import SHORTCUT, chrome, signed_in_browser
@@ -130,3 +133,130 @@ def test_docked_assistant_clears_the_monitor_and_open_library():
         idle = driver.find_element(By.CSS_SELECTOR, ".idle-times button[aria-describedby]")
         assert idle.get_attribute("aria-pressed") == "false"
         assert "仍会计费" in driver.find_element(By.ID, "idle-billing").text
+
+
+def _drag_x(driver, element, dx):
+    rect = driver.execute_script(
+        "const r = arguments[0].getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2];",
+        element,
+    )
+    sx, sy = int(rect[0]), int(rect[1])
+    actions = ActionBuilder(driver, mouse=PointerInput("mouse", "resize-mouse"), duration=100)
+    p = actions.pointer_action
+    p.move_to_location(sx, sy)
+    p.pointer_down()
+    p.move_to_location(sx + dx, sy)
+    p.pointer_up()
+    actions.perform()
+
+
+def test_reduced_motion_disables_spinner_and_indeterminate_bar_loops():
+    with signed_in_browser() as (rt, driver, url):
+        driver.execute_cdp_cmd("Emulation.setEmulatedMedia", {
+            "features": [{"name": "prefers-reduced-motion", "value": "reduce"}],
+        })
+        running_job = {
+            "id": "j_rm_1", "status": "running", "mode": "image", "engine": "diffusers", "comfy": None,
+            "model": "qwen-2.1-bf16", "workflow": None, "gpu": "A100", "held_only": True, "runtime_endpoint": "ep-rm",
+            "width": 768, "height": 1152, "steps": 35, "seed": 42, "prompt": "reduced motion test",
+            "created_at": int(time.time()), "started_at": int(time.time()), "finished_at": None,
+            "stage": "generating", "progress": None,
+            "round_id": None, "boot_s": None, "infer_s": None, "error": "", "retryable": False, "retried_as": None,
+        }
+        snap = lambda: {
+            "phase": "generating", "error": "", "error_id": None, "active_gpu": "A100",
+            "idle_minutes": 10, "idle_deadline": None, "current": running_job, "running": [running_job],
+            "queue": [], "history": [], "releasing_endpoints": [],
+        }
+        with patch.object(rt.studio, "snapshot", side_effect=snap):
+            driver.get(url)
+            wait = WebDriverWait(driver, 10)
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".progress .spinner")))
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".progress .bar.indet i")))
+            state = driver.execute_script("""
+                const sp = document.querySelector('.progress .spinner');
+                const bar = document.querySelector('.progress .bar.indet');
+                const fill = bar.querySelector('i');
+                return {
+                    spAnimName: getComputedStyle(sp).animationName,
+                    spAnims: sp.getAnimations().length,
+                    fillAnimName: getComputedStyle(fill).animationName,
+                    fillAnims: fill.getAnimations().length,
+                    fillRatio: fill.getBoundingClientRect().width / bar.getBoundingClientRect().width,
+                };
+            """)
+            assert state["spAnimName"] == "none" and state["spAnims"] == 0
+            assert state["fillAnimName"] == "none" and state["fillAnims"] == 0
+            assert state["fillRatio"] >= 0.95
+
+            running_job["progress"] = {"label": "采样", "pct": 64, "detail": "22/35", "rate": ""}
+            wait.until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".progress .bar.indet"))
+            pct_width = driver.execute_script("return document.querySelector('.progress .bar i').style.width")
+            assert pct_width == "64%"
+
+
+def test_resizable_sidebars_and_diffusers_model_guide():
+    with signed_in_browser() as (rt, driver, url):
+        driver.set_window_size(1440, 960)
+        driver.get(url)
+        wait = WebDriverWait(driver, 10)
+        css = lambda selector: wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
+
+        # 1. Diffusers section has no built-in preset fold, explains model input format, and top PresetBar has Q5 preset.
+        engine_block = css(".engine-block")
+        assert "内置预设" not in engine_block.text
+        assert "Hugging Face" in engine_block.text and "owner/repo" in engine_block.text
+        preset_sel = Select(css('select[aria-label="参数预设"]'))
+        preset_sel.select_by_value("builtin:img-q5-portrait")
+        model_input = css('input[list="model-suggest"]')
+        assert model_input.get_property("value") == "qwen-2.1-q5"
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".gguf-links")))
+
+        model_input.clear()
+        model_input.send_keys("https://huggingface.co/black-forest-labs/FLUX.1-dev")
+        wait.until(lambda _: "已识别为 Hugging Face 仓库 black-forest-labs/FLUX.1-dev" in engine_block.text)
+
+        model_input.clear()
+        model_input.send_keys("https://huggingface.co/owner/repo/blob/main/weights.safetensors")
+        wait.until(lambda _: "ComfyUI" in css(".engine-block .warn-text").text)
+
+        # 2. Resizable Composer sidebar persists across reload and resets on double click.
+        composer = css(".composer")
+        w0 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", composer)
+        handle = css('[data-resize-panel="composer"]')
+        _drag_x(driver, handle, 90)
+        w1 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", composer)
+        assert w1 >= w0 + 70
+        driver.refresh()
+        composer = css(".composer")
+        w_reload = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", composer)
+        assert abs(w_reload - w1) <= 2
+
+        ActionChains(driver).double_click(css('[data-resize-panel="composer"]')).perform()
+        wait.until(lambda d: abs(d.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", composer) - w0) <= 4)
+
+        # 3. Resizable Library dock and Settings drawer via drag / keyboard.
+        css(".lib-toggle").click()
+        lib = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".lib-dock")))
+        lw0 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", lib)
+        lib_handle = css('[data-resize-panel="library"]')
+        lib_handle.send_keys(Keys.SHIFT, Keys.ARROW_LEFT)
+        lw1 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", lib)
+        assert lw1 >= lw0 + 40
+
+        css('button[title="设置"]').click()
+        drawer = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".drawer")))
+        dw0 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", drawer)
+        _drag_x(driver, css('[data-resize-panel="drawer"]'), -100)
+        dw1 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", drawer)
+        assert dw1 >= dw0 + 80
+        css('.drawer button[aria-label="关闭"]').click()
+
+        # 4. Mobile hides resize handles and keeps zero horizontal overflow.
+        driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True,
+        })
+        wait.until(lambda d: d.execute_script(
+            "return getComputedStyle(document.querySelector('[data-resize-panel=\"composer\"]')).display === 'none' && "
+            "document.documentElement.scrollWidth <= innerWidth"
+        ))

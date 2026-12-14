@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT))
 
 from draw_studio.colab import worker
 from draw_studio.gallery import Store
-from draw_studio.generation.parameters import normalize_job, parse_model_link
+from draw_studio.generation.catalog import STUDIO_BUILTIN_PRESETS
+from draw_studio.generation.parameters import normalize_job, parse_model_link, validate_image_model
 from draw_studio.generation.studio import Studio
 from draw_studio.logs import LogBuffer
 
@@ -70,6 +71,31 @@ def test_parse_model_link():
             raise AssertionError(f"Expected ValueError for {bad!r}")
         except ValueError:
             pass
+
+
+def test_validate_image_model_and_studio_presets():
+    assert validate_image_model("") == "qwen-2.1-bf16"
+    assert validate_image_model("qwen-2.1-bf16") == "qwen-2.1-bf16"
+    assert validate_image_model("qwen-2.1-q5") == "qwen-2.1-q5"
+    assert validate_image_model("flux2-dev") == "flux2-dev"
+    assert validate_image_model("black-forest-labs/FLUX.1-dev") == "black-forest-labs/FLUX.1-dev"
+    assert validate_image_model("https://huggingface.co/black-forest-labs/FLUX.1-dev") == "black-forest-labs/FLUX.1-dev"
+    assert validate_image_model("https://hf.co/Qwen/Qwen-Image-2.1/tree/main") == "Qwen/Qwen-Image-2.1"
+
+    for bad, fragment in [
+        ("https://huggingface.co/owner/repo/blob/main/model.safetensors", "ComfyUI"),
+        ("https://huggingface.co/owner/repo/resolve/main/model.gguf", "ComfyUI"),
+        ("https://example.com/owner/repo", "huggingface.co"),
+        ("not-a-valid-model", "owner/repo"),
+    ]:
+        try:
+            validate_image_model(bad)
+            raise AssertionError(f"Expected ValueError for {bad!r}")
+        except ValueError as exc:
+            assert fragment in str(exc), f"Expected {fragment!r} in {exc!r}"
+
+    preset_models = {p.get("model") for p in STUDIO_BUILTIN_PRESETS if p.get("mode") == "image"}
+    assert {"qwen-2.1-bf16", "qwen-2.1-q5", "flux2-dev"}.issubset(preset_models)
 
 
 def test_normalize_job_comfy_and_loras():
