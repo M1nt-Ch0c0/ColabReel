@@ -252,11 +252,11 @@ def test_resizable_sidebars_and_diffusers_model_guide():
         assert dw1 >= dw0 + 80
         css('.drawer button[aria-label="关闭"]').click()
 
-        # 4. Coordinated re-clamping when neighboring panels open and viewport-safe free assistant right-edge resize.
+        # 4. Coordinated re-clamping when neighboring panels open, undock width restore clamping, and viewport-safe right-edge resize.
         css(".lib-head .dock-close").click()
         wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lib-dock")))
         driver.execute_script(
-            "localStorage.setItem('colabreel.panelWidths', JSON.stringify({composer: 640, library: 600}));"
+            "localStorage.setItem('colabreel.panelWidths', JSON.stringify({composer: 640, library: 600, agent: 680}));"
         )
         driver.refresh()
         composer = css(".composer")
@@ -277,15 +277,21 @@ def test_resizable_sidebars_and_diffusers_model_guide():
             const stage = document.querySelector('.stage').getBoundingClientRect();
             const dock = document.querySelector('.lib-dock').getBoundingClientRect();
             const panel = document.querySelector('.workflow-agent[data-dock="right"]').getBoundingClientRect();
-            return stage.width >= 298 && dock.right <= panel.left + 1 && document.documentElement.scrollWidth <= innerWidth;
+            return stage.width >= 298 && panel.width < 680 && dock.right <= panel.left + 1 && document.documentElement.scrollWidth <= innerWidth;
         """))
 
-        # Drag docked assistant slightly left into free mode near the right edge, then expand its right edge to max.
+        # Drag docked assistant slightly left into free mode: restoring saved 680px width must keep panel inside viewport.
         head = css(".workflow-agent .agent-head")
         _drag_x(driver, head, -100)
         wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="free"]')))
-        right_handle = css('.workflow-agent [data-resize-edge="right"]')
-        _drag_x(driver, right_handle, 80)
+        wait.until(lambda d: d.execute_script("""
+            const r = document.querySelector('.workflow-agent[data-dock="free"]').getBoundingClientRect();
+            return Math.round(r.width) === 680 && r.right <= innerWidth && r.left >= 0;
+        """))
+        # Shrink free width then expand its right edge near the right side of the viewport; must stay on-screen.
+        _drag_x(driver, css('.workflow-agent [data-resize-edge="right"]'), -200)
+        _drag_x(driver, css(".workflow-agent .agent-head"), 120)
+        _drag_x(driver, css('.workflow-agent [data-resize-edge="right"]'), 60)
         assert driver.execute_script("""
             const r = document.querySelector('.workflow-agent[data-dock="free"]').getBoundingClientRect();
             return r.right <= innerWidth && r.left >= 0;

@@ -497,10 +497,6 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (open) setOrigin(launchRect.current ?? launcher.current?.getBoundingClientRect() ?? null)
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  useLayoutEffect(() => {
-    syncSavedPanelWidths()
-  }, [open, dock])
-
   useEffect(() => {
     if (!open || tab !== 'chat' || drawerOpen) return
     nearBottom.current = true
@@ -590,6 +586,28 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     x.jump(target.x)
     y.jump(target.y)
   }, [free, x, y])
+
+  useLayoutEffect(() => {
+    syncSavedPanelWidths()
+    const element = panel.current
+    if (!open || dock !== 'free' || !element) return
+    const bounded = inside(element, { x: x.get(), y: y.get() })
+    if (bounded.x !== x.get()) x.jump(bounded.x)
+    if (bounded.y !== y.get()) y.jump(bounded.y)
+  }, [open, dock, x, y])
+
+  useEffect(() => {
+    const element = panel.current
+    if (!open || dock !== 'free' || !element) return
+    const observer = new ResizeObserver(() => {
+      if (drag.current || moveAnimation.current) return
+      const bounded = inside(element, { x: x.get(), y: y.get() })
+      if (bounded.x !== x.get()) x.jump(bounded.x)
+      if (bounded.y !== y.get()) y.jump(bounded.y)
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [open, dock, x, y])
 
   function movePanel(point: Point, targetDock: 'free' | Dock) {
     const element = panel.current
