@@ -346,16 +346,35 @@ def normalize_comfy_config(raw: Any, top: dict | None = None) -> dict[str, Any]:
     }
 
 
+_HF_HOSTS = frozenset({"huggingface.co", "www.huggingface.co", "hf.co"})
+
+
 def validate_image_model(raw: Any) -> str:
-    """Validate a built-in image model ID or a Hugging Face repo ID (owner/repo)."""
-    model = str(raw or "").strip().strip("/")
+    """Validate a built-in image model ID, Hugging Face repo ID (`owner/repo`), or HF repo URL."""
+    model = str(raw or "").strip()
+    if not model:
+        return DEFAULTS["image"]["model"]
+    if model.startswith(("http://", "https://")):
+        parsed = urlsplit(model)
+        host = (parsed.hostname or "").lower()
+        if host not in _HF_HOSTS:
+            raise ValueError("Diffusers 生图模型请填 Hugging Face 仓库 ID（owner/repo）或 huggingface.co 仓库链接")
+        parts = [unquote(p) for p in parsed.path.split("/") if p]
+        if len(parts) >= 3 and parts[2] in {"blob", "resolve", "raw"}:
+            raise ValueError("Diffusers 请填模型仓库 ID（owner/repo），单个权重文件链接请切到 ComfyUI 引擎")
+        if len(parts) >= 2 and (len(parts) == 2 or parts[2] in {"tree", "files"}):
+            candidate = f"{parts[0]}/{parts[1]}"
+            if len(candidate) <= 160 and REPO_RE.fullmatch(candidate):
+                return candidate
+        raise ValueError("Hugging Face 模型链接应指向仓库主页（如 https://huggingface.co/owner/repo）")
+    model = model.strip("/")
     if not model:
         return DEFAULTS["image"]["model"]
     if model in {m["id"] for m in IMAGE_MODELS}:
         return model
     if len(model) <= 160 and REPO_RE.fullmatch(model):
         return model
-    raise ValueError("生图模型应填写内置名或 Hugging Face 仓库 ID（格式：owner/repo）")
+    raise ValueError("生图模型应填写内置简称、Hugging Face 仓库 ID（owner/repo）或仓库链接")
 
 
 def boolean_input(value: Any) -> Any:

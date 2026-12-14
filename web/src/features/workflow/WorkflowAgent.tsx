@@ -14,6 +14,7 @@ import { clamp, requestId } from '../../lib/util'
 import { applyAssistantComposerPatch, assistantComposerContext, useStore } from '../../store/store'
 import { expand, fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { Seg } from '../../ui/Overlay'
+import { ResizeHandle, syncSavedPanelWidths } from '../../ui/ResizeHandle'
 import { AgentComposer } from './AgentComposer'
 import { ChatImages } from './ChatImages'
 import { ChatMarkdown } from './ChatMarkdown'
@@ -214,6 +215,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const moveAnimation = useRef<{ stop: () => void } | null>(null)
   const pendingJump = useRef<Point | null>(null)
   const drag = useRef<{ start: Point; translation: Point; moved: boolean } | null>(null)
+  const resizeStart = useRef<{ x: number; right: number } | null>(null)
   const panel = useRef<HTMLElement>(null)
   const launcher = useRef<HTMLButtonElement>(null)
   const historyBtn = useRef<HTMLButtonElement>(null)
@@ -585,6 +587,28 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     y.jump(target.y)
   }, [free, x, y])
 
+  useLayoutEffect(() => {
+    syncSavedPanelWidths()
+    const element = panel.current
+    if (!open || dock !== 'free' || !element) return
+    const bounded = inside(element, { x: x.get(), y: y.get() })
+    if (bounded.x !== x.get()) x.jump(bounded.x)
+    if (bounded.y !== y.get()) y.jump(bounded.y)
+  }, [open, dock, x, y])
+
+  useEffect(() => {
+    const element = panel.current
+    if (!open || dock !== 'free' || !element) return
+    const observer = new ResizeObserver(() => {
+      if (drag.current || moveAnimation.current) return
+      const bounded = inside(element, { x: x.get(), y: y.get() })
+      if (bounded.x !== x.get()) x.jump(bounded.x)
+      if (bounded.y !== y.get()) y.jump(bounded.y)
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [open, dock, x, y])
+
   function movePanel(point: Point, targetDock: 'free' | Dock) {
     const element = panel.current
     if (!element) return
@@ -644,7 +668,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }
 
   function dragStart(event: PointerEvent<HTMLElement>) {
-    if (screen === 'sheet' || event.button !== 0 || (event.target as Element).closest('button')) return
+    if (screen === 'sheet' || event.button !== 0 || (event.target as Element).closest('button, [role="separator"]')) return
     setSlashOpen(false)
     setModelOpen(false)
     moveAnimation.current?.stop()
@@ -1345,7 +1369,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   )
 
   const moveLabel = dock === 'sheet' ? sheetTop ? chat.moveDown : chat.moveUp : chat.moveAside
-  return createPortal(<AnimatePresence initial={false}>
+  return createPortal(<AnimatePresence initial={false} onExitComplete={syncSavedPanelWidths}>
     {!open ? <motion.button key="launch" ref={launcher} className="agent-launch glass" aria-haspopup="dialog" aria-expanded={false}
       data-composer={binding.workspace}
       aria-label={busy ? chat.launcherBusy : unread ? chat.launcherUnread : undefined}
@@ -1362,6 +1386,44 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       exit={reduce ? undefined : dock === 'sheet' ? { y: 16 } : { scale: .96 }}
       transition={panelTransition}
       onKeyDown={handlePanelKeyDown}>
+      {dock !== 'sheet' && (
+        <ResizeHandle
+          panel="agent"
+          edge="left"
+          label={chat.resizeWidth}
+          targetRef={panel}
+          getMaxWidth={dock === 'free'
+            ? () => Math.floor((resizeStart.current?.right ?? (x.get() + (panel.current?.offsetWidth ?? 370))) - 8)
+            : undefined}
+          onResizeStart={startWidth => {
+            const curX = x.get()
+            resizeStart.current = { x: curX, right: curX + startWidth }
+          }}
+          onResize={nextWidth => {
+            if (dock !== 'free') return
+            const right = resizeStart.current?.right ?? (x.get() + nextWidth)
+            x.set(clamp(right - nextWidth, 8, Math.max(8, innerWidth - nextWidth - 8)))
+          }}
+          onResizeEnd={() => { resizeStart.current = null }}
+        />
+      )}
+      {dock === 'free' && (
+        <ResizeHandle
+          panel="agent"
+          edge="right"
+          label={chat.resizeWidth}
+          targetRef={panel}
+          getMaxWidth={() => Math.floor(innerWidth - 8 - x.get())}
+          onResizeStart={startWidth => {
+            const curX = x.get()
+            resizeStart.current = { x: curX, right: curX + startWidth }
+          }}
+          onResize={nextWidth => {
+            x.set(clamp(x.get(), 0, Math.max(0, innerWidth - nextWidth - 8)))
+          }}
+          onResizeEnd={() => { resizeStart.current = null }}
+        />
+      )}
       <header className="agent-head" onPointerDown={dragStart} onPointerMove={dragMove} onPointerUp={dragEnd} onLostPointerCapture={dragEnd}
         onDoubleClick={event => { if (!(event.target as Element).closest('button')) resetDock() }}>
         <h2 id={titleId}>{chat.title}</h2>

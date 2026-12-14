@@ -191,11 +191,19 @@ export function WorkflowBoard({ binding, change, selection, run, local, onAct, r
         autoFitKey={run?.id || binding.draftId || wf.id || 'draft'}
         disabled={disabled} selected={current?.id || ''} select={select} inspect={inspect}
         run={run} fields={nodeFields} />
-      {refs.length > 0 && <div className="graph-refs" aria-label={C.board.refs}>
-        {refs.map(({ step, src }, index) => <button key={step.id + ':' + index}
-          aria-label={C.board.refAlt(nodeName(step))} onClick={() => select(step.id)}>
-          <img src={src} alt="" />
-        </button>)}
+      {refs.length > 0 && <div className="graph-refs" role="group" aria-label={C.board.allAssets}>
+        <span className="graph-refs-label">{C.board.allAssets}</span>
+        {refs.map(({ step, src }, index) => {
+          const active = current?.id === step.id
+          return <button key={step.id + ':' + index} type="button"
+            className={active ? 'on' : undefined}
+            data-step-id={step.id}
+            aria-pressed={active}
+            aria-label={C.board.refAlt(nodeName(step))}
+            onClick={() => select(step.id)}>
+            <img src={src} alt="" />
+          </button>
+        })}
       </div>}
       <footer className="graph-footer">
         {current ? <>

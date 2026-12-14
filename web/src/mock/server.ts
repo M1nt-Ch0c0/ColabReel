@@ -105,6 +105,7 @@ const STUDIO_BUILTIN: StudioPreset[] = [
   { id: 'builtin:img-portrait-qwen', builtin: true, name: '写实人像 2:3 · Qwen BF16', mode: 'image', gpu: 'A100', width: 768, height: 1152, steps: 35, cfg: 5, model: 'qwen-2.1-bf16' },
   { id: 'builtin:img-cinematic-169', builtin: true, name: '电影分镜 16:9 · 关键帧', mode: 'image', gpu: 'A100', width: 1344, height: 768, steps: 35, cfg: 5, model: 'qwen-2.1-bf16' },
   { id: 'builtin:img-hd-portrait', builtin: true, name: '高清精绘 2:3 · 1024×1536', mode: 'image', gpu: 'H100', width: 1024, height: 1536, steps: 40, cfg: 5, model: 'qwen-2.1-bf16' },
+  { id: 'builtin:img-q5-portrait', builtin: true, name: '轻量人像 2:3 · Qwen Q5 GGUF', mode: 'image', gpu: 'L4', width: 768, height: 1152, steps: 35, cfg: 5, model: 'qwen-2.1-q5' },
   { id: 'builtin:img-flux2-square', builtin: true, name: 'FLUX.2 [dev] · 1:1 精绘', mode: 'image', gpu: 'H100', width: 1024, height: 1024, steps: 28, cfg: 3.5, model: 'flux2-dev' },
   { id: 'builtin:vid-h3-fl2va-5s', builtin: true, name: 'H3 首帧动态 · 5.2s 电影感', mode: 'video', gpu: 'H100', width: 1280, height: 768, steps: 30, cfg: 5, workflow: 'fl2va', num_frames: 124, offload_mode: 'auto' },
   { id: 'builtin:vid-h3-ref2va-7s', builtin: true, name: 'H3 多图角色参考 · 7.5s', mode: 'video', gpu: 'H100', width: 1280, height: 768, steps: 30, cfg: 5, workflow: 'ref2va', num_frames: 175, offload_mode: 'auto' },

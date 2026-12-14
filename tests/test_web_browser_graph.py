@@ -550,3 +550,71 @@ def test_paused_auto_expand_live_progress_draft_auto_open_and_grab_status():
         wait.until(lambda d: "workflow=wr_" in d.current_url and d.current_url.split("workflow=")[1].split("&")[0] not in (rid, new_rid))
         second_rid = driver.current_url.split("workflow=")[1].split("&")[0]
         assert rt.workflows.get_run(second_rid)["topic"] == "第二份草稿"
+
+
+def test_graph_refs_label_selection_highlight_and_resizable_workflow_panels():
+    from tests.http_fixture import png
+
+    with signed_in_browser() as (rt, driver, url):
+        src = rt.root / "ref.png"
+        src.write_bytes(png(color="blue"))
+        r1 = rt.store.save(src, "image", {"prompt": "char a", "width": 128, "height": 128})
+        src.write_bytes(png(color="green"))
+        r2 = rt.store.save(src, "image", {"prompt": "char b", "width": 128, "height": 128})
+
+        run = rt.workflows.create_run({"workflow": {"name": "素材栏与侧栏宽度", "steps": [
+            {"id": "char_a", "name": "人设图 A", "type": "asset_input", "position": {"x": 24, "y": 24},
+             "config": {"role": "character", "round_ids": [r1]}},
+            {"id": "char_b", "name": "人设图 B", "type": "asset_input", "position": {"x": 24, "y": 220},
+             "config": {"role": "scene", "round_ids": [r2]}},
+            {"id": "draw", "name": "关键帧生图", "type": "image_gen", "position": {"x": 380, "y": 80},
+             "config": {"ref_sources": ["char_a", "char_b"], "scenes_from": ""}},
+        ]}})
+        driver.set_window_size(1440, 960)
+        driver.get(url + "/?workflow=" + run["id"])
+        wait = WebDriverWait(driver, 12)
+        css = lambda selector: wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
+
+        # 1. Issue #16: .graph-refs shows 「全部素材」 label and highlights thumbnails matching selected asset_input node.
+        refs_bar = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".graph-refs")))
+        assert refs_bar.find_element(By.CSS_SELECTOR, ".graph-refs-label").text == "全部素材"
+        thumbs = refs_bar.find_elements(By.TAG_NAME, "button")
+        assert len(thumbs) == 2
+        assert all(t.text == "" for t in thumbs)
+        assert [t.get_attribute("aria-pressed") for t in thumbs] == ["false", "false"]
+
+        css('.graph-node[data-step-id="char_a"] .graph-handle').click()
+        wait.until(lambda _: css('.graph-refs button[data-step-id="char_a"]').get_attribute("aria-pressed") == "true")
+        assert css('.graph-refs button[data-step-id="char_b"]').get_attribute("aria-pressed") == "false"
+
+        css('.graph-refs button[data-step-id="char_b"]').click()
+        wait.until(lambda _: css('.graph-node[data-step-id="char_b"]').get_attribute("data-selected") == "true")
+        assert css('.graph-refs button[data-step-id="char_b"]').get_attribute("aria-pressed") == "true"
+        assert css('.graph-refs button[data-step-id="char_a"]').get_attribute("aria-pressed") == "false"
+
+        css('.graph-node[data-step-id="draw"] .graph-handle').click()
+        wait.until(lambda _: css('.graph-node[data-step-id="draw"]').get_attribute("data-selected") == "true")
+        assert [t.get_attribute("aria-pressed") for t in driver.find_elements(By.CSS_SELECTOR, ".graph-refs button")] == ["false", "false"]
+
+        # 2. Resizable workflow rail (.wf-side) + docked assistant panel (.workflow-agent).
+        wf_side = css(".wf-side")
+        sw0 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", wf_side)
+        rail_handle = css('[data-resize-panel="wfRail"]')
+        sx, sy = center(driver, rail_handle)
+        drag(driver, (sx, sy), (sx + 80, sy))
+        sw1 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", wf_side)
+        assert sw1 >= sw0 + 60
+        launch_w = driver.execute_script("return Math.round(document.querySelector('.agent-launch').getBoundingClientRect().width)")
+        assert abs(launch_w - (sw1 - 24)) <= 4
+
+        css(".agent-launch").click()
+        agent = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="right"]')))
+        wait.until(lambda d: d.execute_script("return getComputedStyle(arguments[0]).transform === 'none'", agent))
+        aw0 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", agent)
+        agent_handle = css('[data-resize-panel="agent"]')
+        ax, ay = center(driver, agent_handle)
+        drag(driver, (ax, ay), (ax - 90, ay))
+        aw1 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", agent)
+        assert aw1 >= aw0 + 70
+        wf_pad = driver.execute_script("return Math.round(parseFloat(getComputedStyle(document.querySelector('.wf')).paddingRight))")
+        assert wf_pad >= aw1 + 10

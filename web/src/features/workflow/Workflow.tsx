@@ -6,6 +6,7 @@ import type { Proposal, RunShotUpdate, RunStatus, SavedAgentExchange, ShotEdit, 
 import { ago, cx, requestId as newRequestId, rid } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Toggle, useConfirm } from '../../ui/Overlay'
+import { ResizeHandle } from '../../ui/ResizeHandle'
 import { NamePrompt } from '../../ui/NamePrompt'
 import { expand, instant } from '../../ui/motion'
 import { AGENT_COPY as C, errorCopy, PROPOSAL_FIELD_LABELS, STEP_OUTPUT_COPY } from './agentCopy'
@@ -347,34 +348,37 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
   }
   return (
     <aside className="wf-side glass" aria-label={C.board.library}>
-      <button className="btn" onClick={() => onOpen(blank())}><Plus size={15} />{C.board.blank}</button>
-      {(!draft || run) && <button className="btn ghost" onClick={() => onOpen(blank(), true)}><WandSparkles size={15} />{C.board.withAgent}</button>}
-      <div className="wf-side-h"><LayoutTemplate size={15} /><h2>模板</h2><span className={cx('tag', data.ffmpeg_available ? 'ok' : 'warn')}>FFmpeg {data.ffmpeg_available ? '就绪' : '未安装'}</span></div>
-      <div className="wf-list">
-        {[...data.builtin, ...data.custom].map(t => (
-          <div key={t.id} aria-current={!run && draft?.id === t.id} className="wf-item" role="button" tabIndex={0}
-            onClick={() => onOpen(structuredClone(t))} onKeyDown={activateRow}>
-            <div className="wt"><b>{t.name}</b>{t.builtin ? <span className="tag">内置</span> : <button className="iconbtn sm" onClick={e => { e.stopPropagation(); delTpl(t.id) }} aria-label="删除模板"><X size={12} /></button>}</div>
-            {t.description && <p>{t.description}</p>}
-            <small className="dim">{t.steps.length} 步 {t.steps.some(s => s.enabled && s.pause_after) &&
-              <><Pause size={12} />{C.board.checkpoints(t.steps.filter(s => s.enabled && s.pause_after).length)}</>}</small>
-          </div>
-        ))}
+      <div className="wf-side-scroll">
+        <button className="btn" onClick={() => onOpen(blank())}><Plus size={15} />{C.board.blank}</button>
+        {(!draft || run) && <button className="btn ghost" onClick={() => onOpen(blank(), true)}><WandSparkles size={15} />{C.board.withAgent}</button>}
+        <div className="wf-side-h"><LayoutTemplate size={15} /><h2>模板</h2><span className={cx('tag', data.ffmpeg_available ? 'ok' : 'warn')}>FFmpeg {data.ffmpeg_available ? '就绪' : '未安装'}</span></div>
+        <div className="wf-list">
+          {[...data.builtin, ...data.custom].map(t => (
+            <div key={t.id} aria-current={!run && draft?.id === t.id} className="wf-item" role="button" tabIndex={0}
+              onClick={() => onOpen(structuredClone(t))} onKeyDown={activateRow}>
+              <div className="wt"><b>{t.name}</b>{t.builtin ? <span className="tag">内置</span> : <button className="iconbtn sm" onClick={e => { e.stopPropagation(); delTpl(t.id) }} aria-label="删除模板"><X size={12} /></button>}</div>
+              {t.description && <p>{t.description}</p>}
+              <small className="dim">{t.steps.length} 步 {t.steps.some(s => s.enabled && s.pause_after) &&
+                <><Pause size={12} />{C.board.checkpoints(t.steps.filter(s => s.enabled && s.pause_after).length)}</>}</small>
+            </div>
+          ))}
+        </div>
+        <div className="wf-side-h"><History size={15} /><h2>运行记录</h2><span className="dim">{data.runs.length}</span></div>
+        <div className="wf-list">
+          {!data.runs.length && <span className="dim help">{C.board.noRuns}</span>}
+          {data.runs.map(r => (
+            <div key={r.id} aria-current={run?.id === r.id} className="wf-item" role="button" tabIndex={0}
+              onClick={() => openRun(r.id)} onKeyDown={activateRow}>
+              <div className="wt"><b>{r.workflow_name}</b><span className={cx('tag', RUN_TAG[r.status])}>{RUN_ZH[r.status]}</span>
+                <button className="iconbtn sm" onClick={e => { e.stopPropagation(); delRun(r.id) }} aria-label="删除记录"><X size={12} /></button></div>
+              {r.topic && <p>{r.topic}</p>}
+              <div className="mini-prog"><i style={{ width: `${r.total_steps ? r.done_steps / r.total_steps * 100 : 0}%` }} /></div>
+              <small className="dim">{r.done_steps}/{r.total_steps} 步{r.final_round_id ? ` · 成片 ${rid(r.final_round_id)}` : ''} · {ago(r.updated_at)}</small>
+            </div>
+          ))}
+        </div>
       </div>
-      <div className="wf-side-h"><History size={15} /><h2>运行记录</h2><span className="dim">{data.runs.length}</span></div>
-      <div className="wf-list">
-        {!data.runs.length && <span className="dim help">{C.board.noRuns}</span>}
-        {data.runs.map(r => (
-          <div key={r.id} aria-current={run?.id === r.id} className="wf-item" role="button" tabIndex={0}
-            onClick={() => openRun(r.id)} onKeyDown={activateRow}>
-            <div className="wt"><b>{r.workflow_name}</b><span className={cx('tag', RUN_TAG[r.status])}>{RUN_ZH[r.status]}</span>
-              <button className="iconbtn sm" onClick={e => { e.stopPropagation(); delRun(r.id) }} aria-label="删除记录"><X size={12} /></button></div>
-            {r.topic && <p>{r.topic}</p>}
-            <div className="mini-prog"><i style={{ width: `${r.total_steps ? r.done_steps / r.total_steps * 100 : 0}%` }} /></div>
-            <small className="dim">{r.done_steps}/{r.total_steps} 步{r.final_round_id ? ` · 成片 ${rid(r.final_round_id)}` : ''} · {ago(r.updated_at)}</small>
-          </div>
-        ))}
-      </div>
+      <ResizeHandle panel="wfRail" edge="right" label={C.board.resizeLibrary} />
     </aside>
   )
 }

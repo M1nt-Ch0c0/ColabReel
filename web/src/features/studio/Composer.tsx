@@ -7,8 +7,10 @@ import {
 import { api, media } from '../../api/client'
 import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
+import { describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER } from '../../lib/modelHint'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
+import { ResizeHandle } from '../../ui/ResizeHandle'
 import { HeldSession } from '../../ui/HeldSession'
 import { ComfyFields } from '../../ui/ComfyFields'
 import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
@@ -282,6 +284,7 @@ export function Composer() {
       </footer>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
       <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
+      <ResizeHandle panel="composer" edge="right" label="调整创作参数侧边栏宽度" />
     </aside>
   )
 }
@@ -410,27 +413,26 @@ function ImageEngine() {
     const r = await api.recentModels.remove(m)
     if (status) useStore.setState({ status: { ...status, recent_models: r.recent_models } })
   }
+  const feedback = describeDiffusersModel(draft.model, cfg.image_models)
   return (
     <>
       <Seg ariaLabel="生图引擎" value={draft.engine} onChange={v => patch({ engine: v })} options={[{ id: 'diffusers', label: 'Diffusers' }, { id: 'comfyui', label: 'ComfyUI' }]} />
       {draft.engine === 'diffusers' ? (
         <>
-          <Field label="生图模型">
+          <Field label="生图模型" hint="HF 仓库 ID / 链接 / 内置名">
             <div className="row">
-              <input type="text" list="model-suggest" aria-label="生图模型" value={draft.model} placeholder="内置模型或 owner/repo" onChange={e => patch({ model: e.target.value })} />
+              <input type="text" list="model-suggest" aria-label="生图模型" value={draft.model} placeholder={DIFFUSERS_MODEL_PLACEHOLDER} onChange={e => patch({ model: e.target.value })} />
               <button className="btn sm" onClick={saveModel} title="添加到最近使用的生图模型">保存模型</button>
             </div>
           </Field>
           <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
-          <p className="help">{cfg.image_models.find(m => m.id === draft.model)?.hint || '支持 Hugging Face Diffusers 模型仓库'}</p>
+          <p className="help">{DIFFUSERS_MODEL_GUIDE}</p>
+          <p className={cx('help', feedback.warn && 'warn-text')}>{feedback.text}</p>
           {(status?.recent_models || []).length > 0 && (
             <div className="chips">{status!.recent_models.map(m => (
               <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" onClick={() => removeModel(m)} aria-label="移除"><X size={11} /></button></span>
             ))}</div>
           )}
-          <details className="fold"><summary>内置预设</summary>
-            <div className="chips">{cfg.image_models.map(m => <button key={m.id} className={cx('chip', draft.model === m.id && 'on')} onClick={() => patch({ model: m.id })} title={m.hint}>{m.label}</button>)}</div>
-          </details>
           {draft.model === 'qwen-2.1-q5' && (
             <details className="fold" open><summary>自定义 GGUF 权重（默认 Q5_K_M）</summary>
               <div className="gguf-links">

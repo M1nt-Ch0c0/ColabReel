@@ -35,17 +35,17 @@
 .compact-icon { display: none; }
 .workspace {
   flex: 1; min-height: 0; display: grid;
-  grid-template-columns: clamp(350px, 26vw, 396px) minmax(0, 1fr);
+  grid-template-columns: var(--composer-w, clamp(350px, 26vw, 396px)) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
-  grid-auto-flow: column; grid-auto-columns: clamp(302px, 22vw, 368px);
+  grid-auto-flow: column; grid-auto-columns: var(--library-w, clamp(302px, 22vw, 368px));
 }
 .workspace.is-wf { grid-template-columns: minmax(0, 1fr); }
 body:has(.workflow-agent[data-dock='right']) .workspace:not(.is-wf) {
   padding-right: calc(var(--agent-w) + 12px);
-  grid-template-columns: clamp(320px, 24vw, 396px) minmax(0, 1fr);
-  grid-auto-columns: clamp(268px, 20vw, 360px);
+  grid-template-columns: var(--composer-w, clamp(320px, 24vw, 396px)) minmax(0, 1fr);
+  grid-auto-columns: var(--library-w, clamp(268px, 20vw, 360px));
 }
-.lib-dock { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--surface); border-left: 1px solid var(--line); }
+.lib-dock { position: relative; display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--surface); border-left: 1px solid var(--line); }
 @media (max-width: 1620px) {
   .topbar { padding-inline: 14px; column-gap: 8px; }
   .topbar-main { gap: 12px; }
@@ -56,11 +56,11 @@ body:has(.workflow-agent[data-dock='right']) .workspace:not(.is-wf) {
 }
 @media (max-width: 1439px) {
   .topbar .topbar-resources { order: 1; flex: 1 1 100%; min-width: 0; border: 0; border-top: 1px solid var(--line); padding: 4px 0; }
-  .workspace { grid-template-columns: 350px minmax(0, 1fr); }
+  .workspace { grid-template-columns: var(--composer-w, 350px) minmax(0, 1fr); }
 }
 @media (max-width: 1180px) {
-  .lib-dock { position: absolute; inset: 0 0 0 auto; z-index: 32; width: min(380px, 100%); box-shadow: var(--shadow-lg); }
-  .workspace { grid-template-columns: 336px minmax(0, 1fr); }
+  .lib-dock { position: absolute; inset: 0 0 0 auto; z-index: 32; width: min(var(--library-w, 380px), 100%); box-shadow: var(--shadow-lg); }
+  .workspace { grid-template-columns: var(--composer-w, 336px) minmax(0, 1fr); }
   .workspace:not(.is-wf) { position: relative; }
   .connection-label { display: none; }
   .compact-icon { display: block; }

@@ -315,8 +315,9 @@ section.graph-shell.glass                       圆角 var(--r-lg)，overflow hi
 │        ├─ span.graph-node-type   lucide 图标(13) + C.board.nodeTypes[type] + 运行状态 .dot + 序号(.tabular，右对齐)
 │        ├─ b                      步骤名（去掉序号前缀，1 行省略）
 │        └─ span.graph-node-meta   C.board.nodeDetail.*（1 行）
-├─ div.graph-refs                               有参考图时才渲染
-│  └─ button × ≤8  aria=C.board.refAlt(stepName) > img
+├─ div.graph-refs                               有参考图时才渲染，role=group aria=C.board.allAssets
+│  ├─ span.graph-refs-label  C.board.allAssets  12px / 600，--fg-soft
+│  └─ button × ≤8  aria-pressed=是否属于当前选中节点  aria=C.board.refAlt(stepName) > img
 └─ footer.graph-footer                          高 36px
    ├─ 有选中：span.graph-selection(节点名) + button C.board.editNode + button C.board.askAgent
    └─ 无选中：span C.board.hint 或 C.board.emptyHint
@@ -327,7 +328,7 @@ section.graph-shell.glass                       圆角 var(--r-lg)，overflow hi
 - 节点：166×68，`border-radius: var(--r-sm)`，`background: var(--glass-solid)`，`border: 1px solid var(--line-strong)`。类型行 11.5px `--fg-soft`；标题 13.5px / 620 `--fg`；元信息 11.5px `--fg-soft`。停用节点 `opacity: .55` 且边框 `dashed`，aria-label 末尾追加 `C.board.nodeOff`。
 - 端口圆点（`::before/::after`）：`border: 1.5px solid var(--muted); background: var(--glass-solid)`，选中时边框 `--accent`。
 - 运行状态点：`pending` 不显示；`running` → `.dot.busy`；`done` → `.dot.ok`；`error` → `.dot.bad`。
-- 参考图条：缩略图 72×48，`border-radius: var(--r-sm)`，`background: var(--shade-2)`，**不叠文字**，不加 `title`。
+- 参考图条：左侧轻量标签 `C.board.allAssets` 标明为全部素材汇总；缩略图 72×48，`border-radius: var(--r-sm)`，`background: var(--shade-2)`，**不叠文字**，不加 `title`；所属 `asset_input` 节点被选中时显示 `--accent` 描边与 `0 0 0 2px var(--accent-soft)` 外环（同步 `aria-pressed`）。
 
 变量面板：
 
