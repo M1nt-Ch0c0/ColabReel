@@ -23,10 +23,10 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
 from ..colab.h3_telemetry import append_event, calibration, eta_rate, summarize
-from ..errors import StateConflict
+from ..errors import LlmError, StateConflict
 from ..gallery import Store
 from ..llm import Providers, chat
-from ..logs import LogBuffer
+from ..logs import LogBuffer, redact_secrets
 from ..proxy import ProxyProfiles
 from ..workflows.prompt_rules import PromptConversation, build_rewrite_prompt, load_h3_guide
 from .catalog import (
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from colab_cli.state import SessionState
 
 
-def _h3_progress(event, total):
+def _h3_progress(event, total, denoise_start_s=None):
     """Show real worker boundaries. Percentages apply only to completed denoiser calls."""
     if event["event"] not in ("stage_start", "heartbeat"):
         return None
@@ -56,10 +56,24 @@ def _h3_progress(event, total):
     if stage == "denoise.denoise":
         if not total:  # shadow execution or lost plan event
             done = event.get("forwards_finished", 0)
-            return dict(label="H3 去噪", pct=None, detail=f"已完成 {done} 轮" if done else "", rate="")
+            step_s = event.get("step_s")
+            rate = ""
+            if type(step_s) in (int, float) and 0 < step_s < float("inf"):
+                rate = f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}step/s"
+            return dict(label="H3 去噪", pct=None, detail=f"已完成 {done} 轮" if done else "", rate=rate)
         done = min(total, event.get("forwards_finished", 0))
+        step_s = event.get("step_s")
+        if (type(step_s) not in (int, float) or step_s <= 0) and done > 0 and denoise_start_s is not None:
+            elapsed_s = event.get("elapsed_s")
+            if type(elapsed_s) in (int, float) and elapsed_s > denoise_start_s:
+                step_s = (elapsed_s - denoise_start_s) / done
+        step_rate = ""
+        if type(step_s) in (int, float) and 0 < step_s < float("inf"):
+            step_rate = f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}step/s"
+        eta = eta_rate(event)
+        rate = f"{step_rate} · {eta}" if (step_rate and eta) else (step_rate or eta)
         return dict(label="H3 去噪", pct=round(100 * done / total),
-                    detail=f"{done}/{total}", rate=eta_rate(event))
+                    detail=f"{done}/{total}", rate=rate)
     label = {"probe": "评估资源", "load": "加载模型", "media": "读取素材", "before_encode": "准备编码",
              "text_encoder": "编码提示词", "vae_encoder": "编码素材", "denoise": "准备去噪",
              "decode": "解码音视频", "export": "封装视频"}.get(stage.split(".")[0])
@@ -128,6 +142,13 @@ def _held_only(payload: dict) -> bool:
     return bool(payload.get("held_only") or payload.get("workflow_run_id") or payload.get("runtime_endpoint"))
 
 
+def _opt_str_id(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 class Studio:
     """Owns the job queue (persisted to disk) and the Colab runtime lifecycle."""
 
@@ -171,6 +192,7 @@ class Studio:
         self._recent_loras: list[dict] = []
         self._comfy_presets: list[dict] = []
         self._studio_presets: list[dict] = []
+        self._remote_ref_cache: dict[tuple[str, str], set[str]] = {}
         self.dsh = None
         self.prompt_turn = None
         self.proxies = ProxyProfiles(root, secret, self.queue_state_path, on_change=self._proxy_changed, log=log)
@@ -642,6 +664,8 @@ class Studio:
                 job: dict[str, Any] = {
                     "id": jid,
                     "payload": item["payload"],
+                    "workflow_run_id": _opt_str_id(item.get("workflow_run_id") if item.get("workflow_run_id") is not None else item["payload"].get("workflow_run_id")),
+                    "workflow_step_id": _opt_str_id(item.get("workflow_step_id") if item.get("workflow_step_id") is not None else item["payload"].get("workflow_step_id")),
                     "status": "queued",
                     "stage": "waiting_for_gpu" if item["payload"].get("wait_for_gpu") else "queued",
                     "created_at": int(item.get("created_at") or time.time()),
@@ -1211,42 +1235,137 @@ class Studio:
                     return self._resolve_dsh_selection(res_sel)
             raise
 
+    @staticmethod
+    def _vision_fallback_error(exc: Exception, *, fallback_provider: Any = None, fallback_model: str = "",
+                               fallback_exc: Exception | None = None) -> Exception:
+        safe_exc = redact_secrets(str(exc))
+        if fallback_exc is not None:
+            pname = getattr(fallback_provider, "name", "") or "本地改写模型"
+            safe_fb = redact_secrets(str(fallback_exc))
+            msg = f"DSH 视觉模型失败（{safe_exc}），回退模型 {pname} / {fallback_model} 也失败（{safe_fb}）"
+            if isinstance(fallback_exc, LlmError):
+                return LlmError(fallback_exc.status, msg)
+            if hasattr(fallback_exc, "code") and hasattr(fallback_exc, "status"):
+                return type(fallback_exc)(fallback_exc.code, status=fallback_exc.status, message=msg,
+                                          details=getattr(fallback_exc, "details", {}))
+            return RuntimeError(msg)
+        msg = f"DSH 视觉模型无法处理附带图片的请求（{safe_exc}），且未配置可用的本地改写模型作为回退"
+        if hasattr(exc, "code") and hasattr(exc, "status"):
+            return type(exc)(exc.code, status=exc.status, message=msg,
+                             details={**getattr(exc, "details", {}), "vision_fallback": "unconfigured"})
+        if isinstance(exc, LlmError):
+            return LlmError(exc.status, msg)
+        return RuntimeError(msg)
+
+    def _build_vision_messages(self, messages: list[dict], images: list[tuple[str, bytes]]) -> list[dict]:
+        if not images or not messages:
+            return messages
+        copied = [dict(m) for m in messages]
+        last = copied[-1]
+        if isinstance(last.get("content"), str):
+            parts: list[dict[str, Any]] = [{"type": "text", "text": last["content"]}]
+            for label, blob in images:
+                parts.extend([{"type": "text", "text": f"{label}:"},
+                              {"type": "image_url", "image_url": {"url": self._encode_vision_image(blob)}}])
+            last["content"] = parts
+        return copied
+
     def _write_in_chat(self, conversation, guide, user, images, provider, model, use_dsh,
                        *, temperature, max_tokens, timeout):
-        def direct(history):
-            content = user
-            if images:
-                content = [{"type": "text", "text": user}]
-                for label, blob in images:
-                    content.extend([{"type": "text", "text": f"{label}:"},
-                                    {"type": "image_url", "image_url": {"url": self._encode_vision_image(blob)}}])
-            messages = [{"role": "system", "content": guide},
-                        *({"role": m["role"], "content": m["text"]} for m in history),
-                        {"role": "user", "content": content}]
-            return chat(provider, model, messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+        def make_direct(target_provider, target_model):
+            def direct(history):
+                content = user
+                if images:
+                    content = [{"type": "text", "text": user}]
+                    for label, blob in images:
+                        content.extend([{"type": "text", "text": f"{label}:"},
+                                        {"type": "image_url", "image_url": {"url": self._encode_vision_image(blob)}}])
+                messages = [{"role": "system", "content": guide},
+                            *({"role": m["role"], "content": m["text"]} for m in history),
+                            {"role": "user", "content": content}]
+                return chat(target_provider, target_model, messages,
+                            temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+            return direct
 
         if self.prompt_turn is None:
             # Standalone Studio instances have no assistant or conversation store.
-            return direct([]), model
+            if provider is None:
+                provider, model = self.llm.resolve()
+            return make_direct(provider, model)([]), model
         native_provider = None
-        if provider is not None and self.dsh.connected:
+        if provider is not None and self.dsh is not None and self.dsh.connected:
             status = self.dsh.status(wait=False)
             route = f"studio-{provider.id}"
             if route in status.get("routable_providers", ()):
                 native_provider = route
-        return self.prompt_turn(conversation, guide, user, images, model, timeout=timeout,
-                                direct=None if use_dsh or native_provider else direct, native_provider=native_provider)
+        direct_fn = None if (use_dsh or native_provider) else make_direct(provider, model)
+        try:
+            return self.prompt_turn(conversation, guide, user, images, model, timeout=timeout,
+                                    direct=direct_fn, native_provider=native_provider)
+        except Exception as exc:
+            cancelled = (
+                (conversation.cancel is not None and conversation.cancel.is_set())
+                or getattr(exc, "code", None) == "turn_stopped"
+            )
+            if not images or direct_fn is not None or cancelled or getattr(exc, "code", None) == "busy":
+                raise
+            fb_provider, fb_model = provider, model
+            if fb_provider is None:
+                try:
+                    fb_provider, fb_model = self.llm.resolve()
+                except ValueError as cfg_exc:
+                    raise self._vision_fallback_error(exc) from cfg_exc
+            self.log(f"DSH 多模态改写失败（{exc}），自动回退到改写模型 {fb_provider.name} / {fb_model}")
+            try:
+                return self.prompt_turn(conversation, guide, user, images, fb_model, timeout=timeout,
+                                        direct=make_direct(fb_provider, fb_model), native_provider=None)
+            except Exception as fb_exc:
+                if (conversation.cancel is not None and conversation.cancel.is_set()) or getattr(fb_exc, "code", None) == "turn_stopped":
+                    raise
+                raise self._vision_fallback_error(
+                    exc, fallback_provider=fb_provider, fallback_model=fb_model, fallback_exc=fb_exc
+                ) from fb_exc
 
     def call_llm(self, messages: list[dict], *, temperature: float = 0.4,
-                 max_tokens: int = 8192, timeout: int = 180, conversation: PromptConversation | None = None) -> tuple[str, str]:
+                 max_tokens: int = 8192, timeout: int = 180,
+                 conversation: PromptConversation | None = None,
+                 images: list[tuple[str, bytes]] = ()) -> tuple[str, str]:
         provider, model, use_dsh = self._resolve_llm_target(ensure_dsh_on_fallback=False)
+        img_list = list(images or ())
         if conversation is not None:
-            return self._write_in_chat(conversation, messages[0]["content"], messages[1]["content"], [],
+            sys_txt = messages[0]["content"] if messages else ""
+            user_txt = messages[1]["content"] if len(messages) > 1 else ""
+            return self._write_in_chat(conversation, sys_txt, user_txt, img_list,
                                        provider, model, use_dsh, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+        has_images = bool(img_list) or any(
+            isinstance(m.get("content"), list)
+            and any(isinstance(part, dict) and part.get("type") == "image_url" for part in m["content"])
+            for m in messages
+        )
         if use_dsh:
-            res = self.dsh.complete_llm(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
-            return res["text"], res["model"]
-        return chat(provider, model, messages, temperature=temperature,
+            try:
+                kw: dict[str, Any] = {"temperature": temperature, "max_tokens": max_tokens, "timeout": timeout}
+                if img_list:
+                    kw["images"] = img_list
+                res = self.dsh.complete_llm(messages, **kw)
+                return res["text"], res["model"]
+            except Exception as exc:
+                if not has_images or getattr(exc, "code", None) in {"turn_stopped", "busy"}:
+                    raise
+                try:
+                    fb_provider, fb_model = self.llm.resolve()
+                except ValueError as cfg_exc:
+                    raise self._vision_fallback_error(exc) from cfg_exc
+                self.log(f"DSH 多模态调用失败（{exc}），自动回退到改写模型 {fb_provider.name} / {fb_model}")
+                fb_messages = self._build_vision_messages(messages, img_list)
+                try:
+                    return chat(fb_provider, fb_model, fb_messages, temperature=temperature,
+                                max_tokens=max_tokens, timeout=timeout), fb_model
+                except Exception as fb_exc:
+                    raise self._vision_fallback_error(
+                        exc, fallback_provider=fb_provider, fallback_model=fb_model, fallback_exc=fb_exc
+                    ) from fb_exc
+        return chat(provider, model, self._build_vision_messages(messages, img_list), temperature=temperature,
                     max_tokens=max_tokens, timeout=timeout), model
 
     @staticmethod
@@ -1260,6 +1379,16 @@ class Studio:
             raise RuntimeError("不能改写涉及未成年人的性内容")
         if not content or self._rewrite_refused(content):
             raise RuntimeError("模型没有返回可用的提示词")
+        # Guard required English MiniMax-H3 alignment headers and normalize localized I2VA headers if emitted.
+        if "integrated_multimodal_description:" in content and not content.startswith(
+            ("For the target video,", "How the reference pictures align with the target video")
+        ):
+            content = re.sub(
+                r"^[^\n]*对于目标视频[，,]\s*在视频的\s*0(?:\.00)?\s*秒处[，,]\s*<Picture 1>[^\n]*(?:完全参考|被参考)[。.]?\s*",
+                "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n",
+                content,
+                count=1,
+            )
         return content[: LIMITS["prompt_max"]]
 
     def write_prompt_rich(
@@ -1459,6 +1588,8 @@ class Studio:
             "error": job.get("error", ""),
             "retryable": _can_retry(job),
             "retried_as": job.get("retried_as"),
+            "workflow_run_id": _opt_str_id(job.get("workflow_run_id") if job.get("workflow_run_id") is not None else p.get("workflow_run_id")),
+            "workflow_step_id": _opt_str_id(job.get("workflow_step_id") if job.get("workflow_step_id") is not None else p.get("workflow_step_id")),
         }
 
     # ── queue API ─────────────────────────────────────────────────────
@@ -1599,9 +1730,21 @@ class Studio:
                 if expanded_prompt != orig_prompt:
                     p["prompt_template"] = orig_prompt
                     p["prompt"] = expanded_prompt[: LIMITS["prompt_max"]]
+                wf_run_id = _opt_str_id(p.get("workflow_run_id"))
+                wf_step_id = _opt_str_id(p.get("workflow_step_id"))
+                if wf_run_id is not None:
+                    p["workflow_run_id"] = wf_run_id
+                else:
+                    p.pop("workflow_run_id", None)
+                if wf_step_id is not None:
+                    p["workflow_step_id"] = wf_step_id
+                else:
+                    p.pop("workflow_step_id", None)
                 job = {
                     "id": jid,
                     "payload": p,
+                    "workflow_run_id": wf_run_id,
+                    "workflow_step_id": wf_step_id,
                     "first_ref": first_ref,
                     "ref_blobs": list(ref_blobs),
                     "last_ref": last_ref,
@@ -1846,6 +1989,8 @@ class Studio:
             try:
                 released, remaining = self.colab.release_endpoint(endpoint)
                 with self._work:
+                    for k in [key for key in self._remote_ref_cache if key[0] == endpoint]:
+                        self._remote_ref_cache.pop(k, None)
                     self.active_gpu = ", ".join(remaining)
                     if not self._running and not self._releasing_all:
                         self.set_phase("ready" if remaining else "idle")
@@ -1884,6 +2029,7 @@ class Studio:
             with self._release_lock:
                 released = self.colab.release_all()
             with self._lock:
+                self._remote_ref_cache.clear()
                 self.active_gpu = ""
                 self.set_phase("idle")
             if released:
@@ -2028,9 +2174,13 @@ class Studio:
             return session
 
     def _record_grab_attempt(self, gpu: str, round_number: int, route: str) -> None:
+        rounds = 0
         with self._lock:
             if self.phase == "starting" and self._grab_progress is not None:
                 self._grab_progress.update(gpu=gpu, round=round_number, route=route)
+                rounds = int(self._grab_progress.get("rounds") or 0)
+        if rounds and hasattr(self.colab, "set_grab_state"):
+            self.colab.set_grab_state(grabbing=True, gpu=gpu, round=round_number, rounds=rounds, route=route)
 
     def grab_card(self, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
         """Assign a runtime from Settings, including for tasks already waiting on a GPU."""
@@ -2048,6 +2198,8 @@ class Studio:
         self._grabbing = True
         self._grab_canceled = False
         self._grab_progress = {"gpu": gpu_pool[0], "round": 0, "rounds": poll_rounds, "route": ""}
+        if hasattr(self.colab, "set_grab_state"):
+            self.colab.set_grab_state(grabbing=True, gpu=gpu_pool[0], round=0, rounds=poll_rounds, route="")
         self.phase = "starting"
         self.error = ""
         self.cancel_idle()
@@ -2136,6 +2288,8 @@ class Studio:
                     self._grab_plan = None
                     self._save_state_locked()
                 self._grabbing = False
+                if hasattr(self.colab, "set_grab_state"):
+                    self.colab.set_grab_state(grabbing=False)
                 self._wake_runner_locked()
 
     def _legacy_job_session(self, p: dict, cancel_check: Callable[[], bool]):
@@ -2237,29 +2391,60 @@ class Studio:
                 scale = max(p["width"], p["height"]) / max(cw, ch)
                 remote.update(width=snap_size(round(cw * scale)), height=snap_size(round(ch * scale)))
                 remote.pop("edit_mask", None)
+            runtime_key = (str(getattr(session, "endpoint", "") or ""), str(getattr(session, "url", "") or ""))
+            remote_cached = self.colab.remote_cached_refs(session) if hasattr(self.colab, "remote_cached_refs") else None
+            if isinstance(remote_cached, set):
+                with self._lock:
+                    self._remote_ref_cache[runtime_key] = set(remote_cached)
+                known_hashes = remote_cached
+            else:
+                with self._lock:
+                    known_hashes = set(self._remote_ref_cache.get(runtime_key, ()))
+            uploaded_hashes: set[str] = set()
             if remote.get("has_image") and refs_to_upload:
-                total_kb = sum(len(b) for b in refs_to_upload) // 1024
-                if len(refs_to_upload) == 1:
-                    self.log(f"上传参考图 / 首帧（{total_kb} KB）…")
-                else:
-                    self.log(f"上传 {len(refs_to_upload)} 张参考图（合计 {total_kb} KB）…")
-                f0 = tmpdir / "reference.bin"
-                f0.write_bytes(refs_to_upload[0])
-                upload(f0, "content/reference.bin")
-                for idx, blob in enumerate(refs_to_upload):
-                    fi = tmpdir / f"reference_{idx}.bin"
-                    fi.write_bytes(blob)
-                    upload(fi, f"content/reference_{idx}.bin")
+                ref_hashes = [hashlib.sha256(b).hexdigest() for b in refs_to_upload]
+                remote["ref_hashes"] = ref_hashes
                 remote["ref_count"] = len(refs_to_upload)
+                to_upload: list[tuple[int, bytes, str]] = []
+                for idx, (blob, h) in enumerate(zip(refs_to_upload, ref_hashes)):
+                    if h in known_hashes or h in uploaded_hashes:
+                        continue
+                    uploaded_hashes.add(h)
+                    to_upload.append((idx, blob, h))
+                if to_upload:
+                    upload_kb = sum(len(b) for _, b, _ in to_upload) // 1024
+                    if len(to_upload) < len(refs_to_upload):
+                        cached_n = len(refs_to_upload) - len(to_upload)
+                        self.log(f"命中远程参考图缓存 {cached_n} 张，仅上传 {len(to_upload)} 张新参考图（{upload_kb} KB）…")
+                    elif len(refs_to_upload) == 1:
+                        self.log(f"上传参考图 / 首帧（{upload_kb} KB）…")
+                    else:
+                        self.log(f"上传 {len(refs_to_upload)} 张参考图（合计 {upload_kb} KB）…")
+                    for idx, blob, _h in to_upload:
+                        if idx == 0:
+                            f0 = tmpdir / "reference.bin"
+                            f0.write_bytes(blob)
+                            upload(f0, "content/reference.bin")
+                        fi = tmpdir / f"reference_{idx}.bin"
+                        fi.write_bytes(blob)
+                        upload(fi, f"content/reference_{idx}.bin")
+                else:
+                    self.log(f"命中远程参考图缓存，复用 {len(refs_to_upload)} 张已上传参考图（跳过上传）")
             else:
                 remote["has_image"] = False
                 remote["ref_count"] = 0
             last = job.get("last_ref")
             if remote.get("has_last_image") and last:
-                f = tmpdir / "last_frame.bin"
-                f.write_bytes(last)
-                self.log(f"上传尾帧图（{len(last) // 1024} KB）…")
-                upload(f, "content/last_frame.bin")
+                last_h = hashlib.sha256(last).hexdigest()
+                remote["last_ref_hash"] = last_h
+                if last_h in known_hashes or last_h in uploaded_hashes:
+                    self.log("命中远程参考图缓存，复用已上传尾帧图（跳过上传）")
+                else:
+                    uploaded_hashes.add(last_h)
+                    f = tmpdir / "last_frame.bin"
+                    f.write_bytes(last)
+                    self.log(f"上传尾帧图（{len(last) // 1024} KB）…")
+                    upload(f, "content/last_frame.bin")
             else:
                 remote["has_last_image"] = False
             if p.get("video_task"):
@@ -2292,6 +2477,7 @@ class Studio:
             )
             self.log(f"开始在 Colab GPU 上执行任务 {job['id']}（seed={p['seed']}）…")
             progress_seq = {}
+            denoise_state = {"start_s": None}
 
             def on_progress(info: dict) -> None:
                 if "h3_event" in info:
@@ -2311,11 +2497,14 @@ class Studio:
                         job.pop("h3_plan", None)
                         job.pop("h3_peak_gib", None)
                         job["progress"] = None
+                        denoise_state["start_s"] = None
                     progress_seq[attempt] = event["seq"]
                     if event["event"] == "plan":
                         job["h3_plan"] = event["signature"]
                         job["h3_evaluations"] = event.get("workload", {}).get("evaluations", 0)
-                    progress = _h3_progress(event, job.get("h3_evaluations"))
+                    if event["event"] == "stage_start" and event.get("stage") == "denoise.denoise":
+                        denoise_state["start_s"] = event.get("elapsed_s")
+                    progress = _h3_progress(event, job.get("h3_evaluations"), denoise_state["start_s"])
                     if progress:
                         job["progress"] = progress
                     if event["event"] == "finish":
@@ -2324,11 +2513,17 @@ class Studio:
                         job["progress"] = None
                     return
                 if not job.get("h3_attempt") or job["h3_attempt"].endswith("-shadow"):
+                    cur = job.get("progress")
+                    if isinstance(cur, dict) and cur.get("label") == "图像去噪" and not info.get("label"):
+                        return
                     job["progress"] = info
 
             self.colab.execute_code(
                 session, runner_code, cancel_check=canceled, idle_timeout=0.0, progress_cb=on_progress
             )
+            if uploaded_hashes:
+                with self._lock:
+                    self._remote_ref_cache.setdefault(runtime_key, set()).update(uploaded_hashes)
             if canceled():
                 raise RuntimeError("任务已取消")
             t_infer_end = time.time()

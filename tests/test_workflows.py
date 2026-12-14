@@ -878,6 +878,551 @@ class StudioV3Tests(unittest.TestCase):
             "none",
         )
 
+    # ── 9. ISS-001: SOCKS5/SOCKS5H Proxy & Run Log Visibility ─────────
+
+    def test_web_asset_fetch_supports_socks5_and_socks5h_proxies(self) -> None:
+        import http.server
+        import os
+        import select
+        import socket
+        import threading
+
+        png_bytes = make_png(192, 192, (40, 180, 220))
+
+        class _ImgHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redirect-safe":
+                    self.send_response(302)
+                    self.send_header("Location", "/final.png")
+                    self.end_headers()
+                    return
+                if self.path == "/redirect-ssrf":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:80/secret")
+                    self.end_headers()
+                    return
+                if self.path == "/too-big":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.end_headers()
+                    self.wfile.write(b"x" * 2048)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.end_headers()
+                self.wfile.write(png_bytes)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ImgHandler)
+        http_port = httpd.server_address[1]
+        http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        http_thread.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        socks_requests: list[tuple[int, str, int]] = []
+        stop_socks = threading.Event()
+        socks_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        socks_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        socks_srv.bind(("127.0.0.1", 0))
+        socks_srv.listen(8)
+        socks_srv.settimeout(0.2)
+        socks_port = socks_srv.getsockname()[1]
+
+        def handle_socks(conn: socket.socket):
+            upstream = None
+            try:
+                head = conn.recv(2)
+                if len(head) < 2 or head[0] != 5:
+                    return
+                nmethods = head[1]
+                conn.recv(nmethods)
+                conn.sendall(b"\x05\x00")
+                req = conn.recv(4)
+                if len(req) < 4 or req[1] != 1:
+                    return
+                atyp = req[3]
+                if atyp == 1:
+                    host = socket.inet_ntoa(conn.recv(4))
+                elif atyp == 3:
+                    ln = conn.recv(1)[0]
+                    host = conn.recv(ln).decode("utf-8")
+                else:
+                    return
+                port = struct.unpack(">H", conn.recv(2))[0]
+                socks_requests.append((atyp, host, port))
+                upstream = socket.create_connection(("127.0.0.1", http_port), timeout=5)
+                conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack(">H", port))
+                sockets = [conn, upstream]
+                while not stop_socks.is_set():
+                    r, _, _ = select.select(sockets, [], [], 0.2)
+                    if not r:
+                        continue
+                    for s in r:
+                        data = s.recv(65536)
+                        if not data:
+                            return
+                        (upstream if s is conn else conn).sendall(data)
+            except OSError:
+                pass
+            finally:
+                if upstream is not None:
+                    upstream.close()
+                conn.close()
+
+        def socks_loop():
+            while not stop_socks.is_set():
+                try:
+                    c, _ = socks_srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=handle_socks, args=(c,), daemon=True).start()
+
+        threading.Thread(target=socks_loop, daemon=True).start()
+        self.addCleanup(stop_socks.set)
+        self.addCleanup(socks_srv.close)
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if host == "public.example.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 80)))]
+            return real_getaddrinfo(host, port, *args, **kwargs)
+
+        # 1. socks5:// with local public DNS + redirect following
+        with mock.patch.dict(os.environ, {
+            "HTTP_PROXY": f"socks5://127.0.0.1:{socks_port}",
+            "HTTPS_PROXY": f"socks5://127.0.0.1:{socks_port}",
+            "ALL_PROXY": f"socks5://127.0.0.1:{socks_port}",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            data, ctype, final_url = web_assets.fetch_public_bytes(
+                f"http://public.example.test:{http_port}/redirect-safe", max_bytes=1024 * 1024, timeout=5
+            )
+            self.assertEqual(data, png_bytes)
+            self.assertEqual(ctype, "image/png")
+            self.assertTrue(final_url.endswith("/final.png"))
+            self.assertTrue(any(atyp == 1 and host == "93.184.216.34" for atyp, host, _ in socks_requests))
+
+            with self.assertRaisesRegex(ValueError, "安全拦截"):
+                web_assets.fetch_public_bytes(f"http://public.example.test:{http_port}/redirect-ssrf", max_bytes=1024 * 1024)
+
+            with self.assertRaisesRegex(ValueError, "超过限制"):
+                web_assets.fetch_public_bytes(f"http://public.example.test:{http_port}/too-big", max_bytes=1024)
+
+        def no_remote_domain_dns(host, port, *args, **kwargs):
+            if host == "public.example.test":
+                raise socket.gaierror("no local DNS")
+            return real_getaddrinfo(host, port, *args, **kwargs)
+
+        # 2. socks5h:// sends domain (ATYP=3) directly to proxy without local DNS
+        socks_requests.clear()
+        with mock.patch.dict(os.environ, {
+            "HTTP_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "HTTPS_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "ALL_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }), mock.patch("socket.getaddrinfo", side_effect=no_remote_domain_dns):
+            data, ctype, _ = web_assets.fetch_public_bytes(
+                f"http://public.example.test:{http_port}/final.png", max_bytes=1024 * 1024, timeout=5
+            )
+            self.assertEqual(data, png_bytes)
+            self.assertEqual(ctype, "image/png")
+            self.assertTrue(any(atyp == 3 and host == "public.example.test" for atyp, host, _ in socks_requests))
+
+    # ── 10. ISS-001 & ISS-003: Run Logs, Scene Tagging & H3 Header ────
+
+    def test_web_asset_fetch_logs_failures_and_tags_scene_index(self) -> None:
+        # Built-in 3-scene template keeps max_images=3 aligned with scene_count=3
+        tpl = self.wf.get_workflow("builtin:agent-long-video")
+        self.assertIsNotNone(tpl)
+        web_step = next(s for s in tpl["steps"] if s["id"] == "web_refs")
+        self.assertEqual(web_step["config"]["max_images"], 3)
+
+        # A. Search failures are surfaced in run["logs"] and step error
+        err_run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {
+                "name": "Search fail log",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                    {"id": "web_refs", "type": "web_asset_fetch", "config": {"scenes_from": "script", "max_images": 2}},
+                ],
+            },
+        })
+        self.wf.update_step_output(err_run["id"], "script", {
+            "scenes": [
+                {"index": 1, "title": "S1", "search_query": "harbor lantern"},
+                {"index": 2, "title": "S2", "search_query": "harbor sunset"},
+            ]
+        })
+        with mock.patch.object(web_assets, "search_wikimedia_images", side_effect=ConnectionError("socks5 proxy reset")):
+            self.wf.start_run(err_run["id"])
+            failed = self._wait_run_not_running(err_run["id"])
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("socks5 proxy reset", failed["step_states"]["web_refs"]["error"])
+        self.assertTrue(any("socks5 proxy reset" in line for line in failed["logs"]), failed["logs"])
+
+        # B. Per-scene web_asset_fetch tags scene_index so character_assets stays 图2 (ref_count=2, not 3!)
+        ok_run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {
+                "name": "Per-scene web refs",
+                "steps": [
+                    {"id": "character_assets", "type": "asset_input", "config": {}},
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                    {"id": "web_refs", "type": "web_asset_fetch", "config": {"scenes_from": "script", "max_images": 2}},
+                    {"id": "keyframes", "type": "image_gen", "config": {
+                        "scenes_from": "script", "ref_sources": ["web_refs", "character_assets"],
+                    }},
+                ],
+            },
+        })
+        char_png = make_png(256, 256, (10, 200, 120))
+        self.wf.upload_asset(ok_run["id"], char_png, step_id="character_assets", label="char")
+        self.wf.update_step_output(ok_run["id"], "script", {
+            "scenes": [
+                {"index": 1, "title": "S1", "search_query": "harbor lantern", "keyframe_prompt": "图1参考图，图2人设"},
+                {"index": 2, "title": "S2", "search_query": "harbor sunset", "keyframe_prompt": "图1夕阳，图2人设"},
+            ]
+        })
+        img_s1 = make_png(256, 256, (250, 10, 10))
+        img_s2 = make_png(256, 256, (10, 10, 250))
+
+        def fake_search(q: str, limit: int = 10):
+            if "lantern" in q:
+                return [{"url": "https://commons.example/s1_a.png", "alt": "lantern", "page_url": "https://commons.example/1"}]
+            return [{"url": "https://commons.example/s2_a.png", "alt": "sunset", "page_url": "https://commons.example/2"}]
+
+        def fake_fetch(url: str, **kwargs):
+            return (img_s1 if "s1_" in url else img_s2), "image/png", url
+
+        seen_refs: list[list[bytes]] = []
+        orig_enqueue = self.studio.enqueue_with_refs
+
+        def spy_enqueue(payload, ref_blobs=None, last_ref=None):
+            seen_refs.append(list(ref_blobs or []))
+            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref)
+
+        with mock.patch.object(web_assets, "search_wikimedia_images", side_effect=fake_search), \
+             mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch), \
+             mock.patch.object(self.studio, "enqueue_with_refs", side_effect=spy_enqueue):
+            self.wf.start_run(ok_run["id"])
+            done = self._wait_run_not_running(ok_run["id"])
+
+        self.assertEqual(done["status"], "done", done["error"])
+        imgs = done["step_states"]["web_refs"]["output"]["images"]
+        self.assertEqual([im.get("scene_index") for im in imgs], [1, 2])
+        self.assertEqual([it["ref_count"] for it in done["step_states"]["keyframes"]["output"]["items"]], [2, 2])
+        self.assertEqual(seen_refs[0], [img_s1, char_png])
+        self.assertEqual(seen_refs[1], [img_s2, char_png])
+
+    def test_h3_prompt_normalizes_chinese_alignment_headers(self) -> None:
+        from draw_studio.workflows.prompt_rules import build_rewrite_prompt, normalize_h3_prompt
+
+        sys_p, _, _ = build_rewrite_prompt("雨夜灯笼", mode="video", workflow="fl2va", num_frames=124, eff_refs=1)
+        self.assertIn("NEVER translate the alignment header line into Chinese", sys_p)
+
+        # Localized Chinese I2VA headers observed in R1A
+        bad_i2va = (
+            "<Picture 1> 是视频在 0.00 秒处的首帧，完整参考其画面。\n"
+            "对于目标视频，在视频的 0.00 秒处，<Picture 1>（出自 [Shot 1]）被完全参考。\n\n"
+            "integrated_multimodal_description: [Shot 1] Live-action, cinematic harbor.\n"
+            "overall_soundscape: Gentle waves.\n"
+            "non_diegetic_music: Sparse piano."
+        )
+        norm_i2va = normalize_h3_prompt(bad_i2va, workflow="fl2va", num_frames=124, has_first_image=True, has_last_image=False)
+        self.assertTrue(
+            norm_i2va.startswith("For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nintegrated_multimodal_description:"),
+            norm_i2va,
+        )
+
+        # Valid English header is preserved verbatim
+        self.assertEqual(
+            normalize_h3_prompt(norm_i2va, workflow="fl2va", num_frames=124, has_first_image=True, has_last_image=False),
+            norm_i2va,
+        )
+
+        # FL2VA localized Chinese header normalizes with duration formatted to 2 decimals
+        bad_fl2va = "参考图与目标视频对齐：首帧 0.00 秒，尾帧 5.38 秒。\n\nintegrated_multimodal_description: [Shot 1] Morph smoothly."
+        norm_fl2va = normalize_h3_prompt(bad_fl2va, workflow="fl2va", num_frames=124, has_first_image=True, has_last_image=True)
+        self.assertTrue(
+            norm_fl2va.startswith("How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark"),
+            norm_fl2va,
+        )
+
+        # Plain text without H3 structure is untouched
+        self.assertEqual(normalize_h3_prompt("The camera tracks low.", workflow="fl2va", has_first_image=True), "The camera tracks low.")
+
+        # _exec_h3_prompt applies normalize_h3_prompt to model output
+        kf_id = self.store.save(self.tmp / "kf.png" if (self.tmp / "kf.png").exists() else (lambda p: (p.write_bytes(make_png()), p)[1])(self.tmp / "kf.png"), "image", {})
+        run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {
+                "name": "H3 header norm",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 1}},
+                    {"id": "keyframes", "type": "image_gen"},
+                    {"id": "h3_prompts", "type": "h3_prompt", "config": {"scenes_from": "script", "keyframe_from": "keyframes", "workflow": "fl2va"}},
+                ],
+            },
+        })
+        self.wf.update_step_output(run["id"], "script", {"scenes": [{"index": 1, "title": "Shot 1", "video_prompt": "推镜头"}]})
+        self.wf.update_step_output(run["id"], "keyframes", {"items": [{"scene_index": 1, "round_id": kf_id}], "round_ids": [kf_id]})
+        with mock.patch.object(self.studio, "write_prompt_rich", return_value={"prompt": bad_i2va, "format": "H3", "images_used": 1}):
+            self.wf.start_run(run["id"], from_step_id="h3_prompts", single_step=True)
+            done = self._wait_run_not_running(run["id"])
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertTrue(
+            done["step_states"]["h3_prompts"]["output"]["items"][0]["video_prompt"].startswith(
+                "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+            )
+        )
+
+    def test_web_asset_ssrf_blocks_non_canonical_ipv4_cgnat_and_creds_under_proxy(self) -> None:
+        import os
+        from draw_studio.workflows import web_assets
+
+        blocked_urls = [
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://0/",
+            "http://100.64.0.1/",
+            "http://[::ffff:100.64.0.1]/",
+            "https://user:pass@example.com/image.png",
+        ]
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5h://127.0.0.1:1080", "HTTP_PROXY": "socks5h://127.0.0.1:1080"}, clear=False):
+            for bad_url in blocked_urls:
+                with self.subTest(bad_url=bad_url):
+                    with self.assertRaises(ValueError):
+                        web_assets.validate_public_url(bad_url, resolve_dns=False)
+                    with self.assertRaises(ValueError):
+                        web_assets.fetch_public_bytes(bad_url, max_bytes=1024)
+
+            # Also verify redirect hops to non-canonical IPv4 are blocked even under active proxy.
+            redirect_resp = mock.MagicMock()
+            redirect_resp.status_code = 302
+            redirect_resp.headers = {"Location": "http://0x7f000001/secret.png"}
+            redirect_resp.__enter__.return_value = redirect_resp
+            redirect_resp.__exit__.return_value = False
+
+            fake_session = mock.MagicMock()
+            fake_session.get.return_value = redirect_resp
+            fake_session.__enter__.return_value = fake_session
+            fake_session.__exit__.return_value = False
+
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                    with self.assertRaises(ValueError):
+                        web_assets.fetch_public_bytes("https://example.com/start.png", max_bytes=1024)
+            self.assertEqual(fake_session.get.call_count, 1)
+
+    def test_web_asset_proxy_still_validates_dns_for_private_and_loopback_hosts(self) -> None:
+        import os
+        import socket
+        from draw_studio.workflows import web_assets
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if host == "private-loopback.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port or 443)))]
+            if host == "private-rfc1918.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", int(port or 443)))]
+            if host == "public-redirect.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+            raise socket.gaierror(f"unresolved {host}")
+
+        for proxy_url in ("socks5://127.0.0.1:1080", "http://127.0.0.1:8080", "socks5h://127.0.0.1:1080"):
+            with self.subTest(proxy_url=proxy_url):
+                env = {
+                    "HTTP_PROXY": proxy_url,
+                    "HTTPS_PROXY": proxy_url,
+                    "ALL_PROXY": proxy_url,
+                    "NO_PROXY": "",
+                    "no_proxy": "",
+                }
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    for target in ("https://private-loopback.example/a.png", "https://private-rfc1918.example/a.png"):
+                        fake_session = mock.MagicMock()
+                        fake_session.__enter__.return_value = fake_session
+                        fake_session.__exit__.return_value = False
+                        with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                            with self.assertRaisesRegex(ValueError, "安全拦截"):
+                                web_assets.fetch_public_bytes(target, max_bytes=1024)
+                        fake_session.get.assert_not_called()
+
+                    # Redirect to private/loopback host must also be rejected before opening redirected URL
+                    for redirect_target in ("https://private-loopback.example/secret.png", "https://private-rfc1918.example/secret.png"):
+                        redirect_resp = mock.MagicMock()
+                        redirect_resp.status_code = 302
+                        redirect_resp.headers = {"Location": redirect_target}
+                        redirect_resp.__enter__.return_value = redirect_resp
+                        redirect_resp.__exit__.return_value = False
+
+                        fake_session = mock.MagicMock()
+                        fake_session.get.return_value = redirect_resp
+                        fake_session.__enter__.return_value = fake_session
+                        fake_session.__exit__.return_value = False
+                        with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                            with self.assertRaisesRegex(ValueError, "安全拦截"):
+                                web_assets.fetch_public_bytes("https://public-redirect.example/start.png", max_bytes=1024)
+                        self.assertEqual(fake_session.get.call_count, 1)
+
+        # gaierror fails closed for http/socks5 proxies, but proceeds for remote-DNS socks5h/socks4a
+        for proxy_url in ("http://127.0.0.1:8080", "socks5://127.0.0.1:1080"):
+            env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                fake_session = mock.MagicMock()
+                fake_session.__enter__.return_value = fake_session
+                fake_session.__exit__.return_value = False
+                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                    with self.assertRaisesRegex(ValueError, "无法解析域名"):
+                        web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
+                fake_session.get.assert_not_called()
+
+        for proxy_url in ("socks5h://127.0.0.1:1080", "socks4a://127.0.0.1:1080"):
+            env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                ok_resp = mock.MagicMock()
+                ok_resp.status_code = 200
+                ok_resp.url = "https://unresolved-remote.example/img.png"
+                ok_resp.headers = {"Content-Type": "image/png"}
+                ok_resp.iter_content.return_value = [b"pngbytes"]
+                ok_resp.__enter__.return_value = ok_resp
+                ok_resp.__exit__.return_value = False
+
+                fake_session = mock.MagicMock()
+                fake_session.get.return_value = ok_resp
+                fake_session.__enter__.return_value = fake_session
+                fake_session.__exit__.return_value = False
+                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                    data, ctype, final_url = web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
+                self.assertEqual(data, b"pngbytes")
+                self.assertEqual(ctype, "image/png")
+                self.assertEqual(final_url, "https://unresolved-remote.example/img.png")
+                self.assertEqual(fake_session.get.call_count, 1)
+
+    def test_fetch_public_bytes_and_workflow_logs_redact_secrets(self) -> None:
+        import requests
+        from draw_studio.workflows import web_assets
+
+        raw_err = (
+            "SOCKSHTTPConnectionPool failed via socks5h://alice:supersecret@proxy.internal:1080 "
+            "for https://cdn.example.com/img.png?token=tok_secret_999&api_key=ak_secret_111 "
+            "with hf_secret1234567890"
+        )
+        fake_session = mock.MagicMock()
+        fake_session.get.side_effect = requests.RequestException(raw_err)
+        fake_session.__enter__.return_value = fake_session
+        fake_session.__exit__.return_value = False
+
+        with mock.patch.object(web_assets, "validate_public_url", side_effect=lambda u, **_kw: u):
+            with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
+                with self.assertRaises(RuntimeError) as ctx:
+                    web_assets.fetch_public_bytes("https://cdn.example.com/img.png", max_bytes=1024)
+
+        msg = str(ctx.exception)
+        self.assertNotIn("supersecret", msg)
+        self.assertNotIn("tok_secret_999", msg)
+        self.assertNotIn("ak_secret_111", msg)
+        self.assertNotIn("hf_secret1234567890", msg)
+        self.assertIn("***", msg)
+
+        run = self.wf.create_run({
+            "topic": "redaction",
+            "workflow": {
+                "name": "Redaction Test",
+                "steps": [
+                    {"id": "web_refs", "type": "web_asset_fetch", "config": {"queries": ["mountain lake"], "strict": True}},
+                ],
+            },
+        })
+        leaked = (
+            "fetch failed via socks5://bob:topsecret@127.0.0.1:1080 "
+            "https://example.com/a?access_token=secret_acc_42 hf_abcdefghijklmnop"
+        )
+        with mock.patch("draw_studio.workflows.web_assets.search_wikimedia_images", side_effect=RuntimeError(leaked)):
+            self.wf.start_run(run["id"], from_step_id="web_refs", single_step=True)
+            after = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(after["status"], "error")
+        combined_logs = "\n".join(after["logs"])
+        for secret in ("topsecret", "secret_acc_42", "hf_abcdefghijklmnop"):
+            self.assertNotIn(secret, combined_logs)
+            self.assertNotIn(secret, after["step_states"]["web_refs"]["error"])
+            self.assertNotIn(secret, after["error"])
+        self.assertIn("***", combined_logs)
+        self.assertIn("***", after["step_states"]["web_refs"]["error"])
+        self.assertIn("***", after["error"])
+
+    def test_image_and_video_gen_enqueue_include_workflow_run_and_step_ids(self) -> None:
+        run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {
+                "name": "Step Job Attribution",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 1}},
+                    {"id": "keyframes", "type": "image_gen", "config": {"scenes_from": "script"}},
+                    {
+                        "id": "h3_prompts",
+                        "type": "h3_prompt",
+                        "config": {"scenes_from": "script", "keyframe_from": "keyframes", "workflow": "i2va"},
+                    },
+                    {
+                        "id": "videos",
+                        "type": "video_gen",
+                        "config": {"workflow": "i2va", "prompts_from": "h3_prompts", "keyframe_from": "keyframes"},
+                    },
+                ],
+            },
+        })
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [
+                {
+                    "index": 1,
+                    "title": "Shot 1",
+                    "image_prompt": "harbor lantern",
+                    "video_prompt": "slow pan across glowing lantern",
+                }
+            ]
+        })
+
+        seen_payloads: list[dict] = []
+        orig_enqueue = self.studio.enqueue_with_refs
+
+        def spy_enqueue(payload, ref_blobs=None, last_ref=None):
+            seen_payloads.append(dict(payload))
+            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref)
+
+        with mock.patch.object(
+            self.studio,
+            "write_prompt_rich",
+            return_value={
+                "prompt": "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nSlow pan across glowing lantern.",
+                "format": "H3",
+                "images_used": 1,
+            },
+        ), mock.patch.object(self.studio, "enqueue_with_refs", side_effect=spy_enqueue):
+            self.wf.start_run(run["id"], from_step_id="keyframes")
+            done = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0].get("mode"), "image")
+        self.assertEqual(seen_payloads[0].get("workflow_run_id"), run["id"])
+        self.assertEqual(seen_payloads[0].get("workflow_step_id"), "keyframes")
+        self.assertEqual(seen_payloads[1].get("mode"), "video")
+        self.assertEqual(seen_payloads[1].get("workflow_run_id"), run["id"])
+        self.assertEqual(seen_payloads[1].get("workflow_step_id"), "videos")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(StudioV3Tests)

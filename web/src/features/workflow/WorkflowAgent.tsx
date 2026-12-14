@@ -7,7 +7,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Keyb
 import { createPortal } from 'react-dom'
 import { api, ApiError, promptChatEvent } from '../../api/client'
 import type {
-  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, ChatImage, AgentQuestionBatch,
+  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, ChatImage, ChatImageRef, AgentQuestionBatch,
   EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange,
 } from '../../api/types'
 import { clamp, requestId } from '../../lib/util'
@@ -48,7 +48,8 @@ export interface AgentBinding {
   apply: (next: EditorSnapshot, revision: string | null) => Promise<EditorSnapshot>
   refresh?: () => Promise<EditorSnapshot | void>
   onShotUpdate?: (update: RunShotUpdate, output?: Record<string, unknown>) => void
-  openRun: (id: string) => void
+  openRun: (id: string, handoff?: { fromKey: string; exchanges: SavedAgentExchange[] }) => void
+  carriedChat?: { fromKey: string; exchanges: SavedAgentExchange[] } | null
   run: (request: AgentRunRequest) => void
 }
 
@@ -101,7 +102,7 @@ function savedProposals(saved: Proposal[] | undefined, local: Proposal[] | undef
 function turnHistory(rows: readonly Exchange[]) {
   const items: { role: 'user' | 'assistant'; text: string }[] = []
   for (const row of rows) {
-    if (row.state !== 'done') continue
+    if (row.state !== 'done' || row.background) continue
     const user = row.user.trim().slice(0, 3000)
     if (user) items.push({ role: 'user', text: user })
     const answer = row.answer.trim().slice(0, 3000)
@@ -139,12 +140,13 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
     ])]
     if (own && (own.state === 'stale' || own.state === 'error' || own.state === 'stopped' ||
         (own.fresh && (own.state === 'working' || row.state === 'working')))) {
-      ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals, operation_ids })
+      ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals, operation_ids, created_run_id: own.created_run_id ?? row.created_run_id })
     } else {
       ordered.push({
         ...row,
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
         applied: own?.applied, action: own?.action, version: own?.version, proposals,
+        created_run_id: own?.created_run_id ?? row.created_run_id,
         dismissedProposalIds: own?.dismissedProposalIds,
         questions: own?.questions,
         operation_ids,
@@ -218,6 +220,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const launchRect = useRef<DOMRect | null>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
   const log = useRef<HTMLDivElement>(null)
+  const logContent = useRef<HTMLDivElement>(null)
   const nearBottom = useRef(true)
   const immediateScroll = useRef(false)
   const latest = useRef(binding)
@@ -302,7 +305,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     }
     void api.wf.sessions({ scope: scopeKey, limit: 30 }).then(res => {
       if (!alive) return
-      const activeSession = res.sessions.find(s => s.scope === scopeKey && s.active)
+      const activeSession = res.sessions.find(s => s.scope === scopeKey && s.active && !s.background)
       const resolvedKey = activeSession?.key || scopeKey
       if (resolvedKey !== activeKeyRef.current) {
         switchActiveSession(resolvedKey)
@@ -403,11 +406,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     async function load() {
       try {
         const { exchanges: saved, writing } = await api.wf.conversation(activeKey)
-        pending = !!writing || saved.some(row => row.state === 'working')
+        const visibleSaved = saved.filter(row => !row.background)
+        pending = !!writing || visibleSaved.some(row => row.state === 'working')
         failed = false
         if (active) {
-          setExchanges(current => mergeHistory(saved, current))
-          const newlyLinked = saved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
+          setExchanges(current => mergeHistory(visibleSaved, current))
+          const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
           for (const id of newlyLinked) seenOperations.add(id)
           if (newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))) {
             setSyncNonce(n => n + 1)
@@ -494,13 +498,36 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   useEffect(() => {
     if (!open || tab !== 'chat' || drawerOpen) return
     nearBottom.current = true
+    immediateScroll.current = true
     setJump(false)
     setUnread(false)
     if (log.current) log.current.scrollTop = log.current.scrollHeight
+    const raf = requestAnimationFrame(() => {
+      if (log.current && nearBottom.current) {
+        log.current.scrollTop = log.current.scrollHeight
+        setJump(false)
+      }
+    })
     if (matchMedia('(pointer: fine)').matches && !preview && connected) {
       composer.current?.focus({ preventScroll: true })
     }
+    return () => cancelAnimationFrame(raf)
   }, [open, tab, drawerOpen]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const content = logContent.current
+    const element = log.current
+    if (!open || tab !== 'chat' || drawerOpen || !content || !element) return
+    const observer = new ResizeObserver(() => {
+      if (nearBottom.current) {
+        element.scrollTop = element.scrollHeight
+        setJump(false)
+      }
+    })
+    observer.observe(content)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [open, tab, drawerOpen, activeKey, preview])
 
   useLayoutEffect(() => {
     const element = log.current
@@ -509,7 +536,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       element.scrollTop = element.scrollHeight
       nearBottom.current = true
       setJump(false)
-      if (exchanges.length > 0 || operations.length > 0 || preview || helpNote) {
+      if (exchanges.length > 0 || operations.length > 0 || preview || helpNote || binding.carriedChat?.exchanges.length) {
         immediateScroll.current = false
       }
       return
@@ -517,7 +544,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (nearBottom.current) {
       element.scrollTo({ top: element.scrollHeight, behavior: reduce ? 'auto' : 'smooth' })
     }
-  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce])
+  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce, binding.carriedChat])
 
   function openPanel() {
     launchRect.current = launcher.current?.getBoundingClientRect() ?? null
@@ -701,7 +728,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         conversation_key: targetKey || undefined,
         command: command ?? undefined,
         images: images.length ? images.map(image => 'id' in image ? image : { name: image.name, data_url: image.data_url }) : undefined,
-        history: turnHistory(exchangeRef.current),
+        history: turnHistory([
+          ...(activeKey === scopeKey && base.carriedChat?.exchanges.length
+            ? base.carriedChat.exchanges.filter(c => !exchangeRef.current.some(r => r.id === c.id)).map(c => ({ ...c, fresh: false }))
+            : []),
+          ...exchangeRef.current,
+        ]),
         workspace: base.workspace, composer_scope: base.composerScope,
         composer: base.workspace ? assistantComposerContext() : undefined,
         composer_client: base.workspace ? composerClient : undefined,
@@ -717,7 +749,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           if (event.attachments?.length) amend(id, { attachments: event.attachments })
           if (event.run_updated?.length) for (const update of event.run_updated) latest.current.onShotUpdate?.(update)
           if (event.refresh_run) needsRunRefresh = true
-          if (event.refresh_library) needsLibraryRefresh = true
+          if (event.refresh_library || event.created_run_id) needsLibraryRefresh = true
+          if (event.created_run_id) amend(id, { created_run_id: event.created_run_id })
         }
         if (event.type === 'question') {
           setExchanges(rows => rows.map(row => row.id === id ? { ...row,
@@ -733,10 +766,14 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           if (event.operations?.length) rememberOperations(event.operations)
           if (event.run_updated?.length) for (const update of event.run_updated) latest.current.onShotUpdate?.(update)
           if (event.refresh_run) needsRunRefresh = true
-          if (event.refresh_library) needsLibraryRefresh = true
+          if (event.refresh_library || event.created_run_id) {
+            needsLibraryRefresh = true
+            void useStore.getState().loadWf()
+          }
           const {
             type: _, operations: _operations, composer_patch: _patch,
             run_updated: _runUpdated, refresh_run: _refreshRun, refresh_library: _refreshLibrary,
+            created_run_id: createdRunId, open_run_id: _openRunId,
             ...tool
           } = event
           const touched = event.operations?.map(operation => operation.operation_id) ?? []
@@ -744,7 +781,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             if (row.id !== id) return row
             const index = tool.call_id ? row.tools.findIndex(item => item.call_id === tool.call_id) : -1
             const tools = index < 0 ? [...row.tools, tool] : row.tools.map((item, i) => i === index ? tool : item)
-            return { ...row, tools, operation_ids: [...new Set([...exchangeOperationIds(row), ...touched])] }
+            return {
+              ...row,
+              tools,
+              operation_ids: [...new Set([...exchangeOperationIds(row), ...touched])],
+              ...(createdRunId ? { created_run_id: createdRunId } : {}),
+            }
           }))
         }
       })
@@ -758,13 +800,20 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       for (const update of updates) latest.current.onShotUpdate?.(update)
       const touched = done.operations?.map(operation => operation.operation_id) ?? []
       if (done.operations?.length) rememberOperations(done.operations)
+      const createdRunId = done.created_run_id ?? undefined
+      const openRunId = done.open_run_id || (!base.runId && !base.workspace ? createdRunId : undefined)
       setExchanges(rows => rows.map(row => row.id === id
         ? { ...row, answer: done.message, attachments: done.attachments ?? row.attachments,
+            created_run_id: createdRunId ?? row.created_run_id,
             proposals: savedProposals(proposals, row.proposals), operation_ids: [...new Set([...touched, ...exchangeOperationIds(row)])] } : row))
-      if (done.refresh_library) {
-        void useStore.getState().loadWf()
+      if (done.refresh_library || createdRunId) {
+        const wfPromise = useStore.getState().loadWf()
         void useStore.getState().loadRounds()
         void useStore.getState().refresh()
+        if (openRunId) {
+          await wfPromise
+          controller.signal.throwIfAborted()
+        }
       }
       let composerUpdated = false
       if (done.composer_patch) {
@@ -774,10 +823,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         } catch (err) {
           toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
         }
+        controller.signal.throwIfAborted()
       }
       if (done.mask_editor && !useStore.getState().sheet) {
         const store = useStore.getState()
         await store.loadRounds()
+        controller.signal.throwIfAborted()
         if (!useStore.getState().sheet) store.openSheet('mask', { id: done.mask_editor.source_id, maskId: done.mask_editor.mask_id })
       }
       const refresh = async () => done.refresh_run ? (await latest.current.refresh?.().catch(() => undefined)) : undefined
@@ -786,13 +837,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         const current = latest.current
         if (current.locked || version(current.editor) !== original || current.status !== base.status) {
           await refresh()
+          controller.signal.throwIfAborted()
           amend(id, { state: 'stale' })
           return
         }
         if (done.editor) next = await current.apply(done.editor, done.base_revision)
+        controller.signal.throwIfAborted()
       }
       if (!done.editor) {
         const refreshed = await refresh()
+        controller.signal.throwIfAborted()
         if (refreshed) next = refreshed
       }
       const stepChanged = next.workflow.steps.find(item => item.type === 'llm_script' &&
@@ -803,7 +857,26 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const applied = previous && stepChanged
         ? chat.applied.sceneCount(previous.config.scene_count, stepChanged.config.scene_count)
         : done.editor ? chat.applied.workflow : numbers.length ? chat.applied.shots(numbers) : composerUpdated ? C.toast.applied : undefined
-      amend(id, { state: 'done', applied, action: done.run_request, version: version(next) })
+      amend(id, { state: 'done', applied, action: done.run_request, version: version(next), ...(createdRunId ? { created_run_id: createdRunId } : {}) })
+      if (openRunId && !base.runId && !base.workspace) {
+        controller.signal.throwIfAborted()
+        const refAttachments = (items?: ChatImage[]): ChatImageRef[] | undefined =>
+          items?.filter((item): item is ChatImageRef => 'id' in item)
+        const handoffRows: SavedAgentExchange[] = exchangeRef.current.map(row => row.id === id ? {
+          ...row,
+          state: 'done' as const,
+          answer: done.message,
+          attachments: refAttachments(done.attachments ?? row.attachments),
+          proposals: savedProposals(proposals, row.proposals),
+          operation_ids: [...new Set([...touched, ...exchangeOperationIds(row)])],
+          created_run_id: createdRunId ?? row.created_run_id,
+        } : {
+          ...row,
+          state: row.state === 'stale' ? 'done' as const : row.state,
+          attachments: refAttachments(row.attachments),
+        })
+        latest.current.openRun(openRunId, { fromKey: targetKey, exchanges: handoffRows })
+      }
     } catch (failure) {
       const error = failure instanceof ApiError ? failure : undefined
       if (needsLibraryRefresh) {
@@ -1175,7 +1248,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const choices = !binding.workspace && (inventory?.running ?? true) ? [...suggestions.slice(0, 2), chat.suggestions.timing] : suggestions
   const emptyHeading = binding.workspace ? chat.empty[binding.workspace] : step ? chat.empty.step : chat.empty.workflow
   const activeVersion = version(binding.editor)
-  const displayExchanges = preview ? preview.exchanges : exchanges
+  const carriedRows: Exchange[] = !preview && activeKey === scopeKey && binding.carriedChat?.exchanges.length
+    ? binding.carriedChat.exchanges
+        .filter(c => !c.background && !exchanges.some(row => row.id === c.id))
+        .map(c => ({ ...c, fresh: false }))
+    : []
+  const displayExchanges = preview ? preview.exchanges : [...carriedRows, ...exchanges]
+  const carriedIdSet = new Set(carriedRows.map(row => row.id))
   const displayOperations = preview ? preview.operations : operations
   const operationsById = new Map(displayOperations.map(operation => [operation.operation_id, operation]))
   const operationOwners = new Map(displayExchanges.flatMap(item => exchangeOperationIds(item).map(id => [id, item.id] as const)))
@@ -1408,10 +1487,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
               transition={reduce ? instant : quick}
               onScroll={event => {
                 const element = event.currentTarget
-                nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight <= 48
-                setJump(!nearBottom.current)
+                const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight <= 48
+                nearBottom.current = atBottom
+                setJump(!atBottom && element.scrollHeight > element.clientHeight + 24)
               }}
             >
+              <div ref={logContent} className="agent-log-inner">
               {!displayExchanges.length && !displayOperations.length && (
                 !preview && dsh !== null && !connected ? (
                   <AgentConnectGuide
@@ -1450,7 +1531,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     transition={panelTransition}
                   >
-                    <ChatImages session={preview?.session.key ?? activeKey} entries={(item.attachments ?? []).map((image, index) =>
+                    <ChatImages session={preview?.session.key ?? (carriedIdSet.has(item.id) && binding.carriedChat?.fromKey ? binding.carriedChat.fromKey : activeKey)} entries={(item.attachments ?? []).map((image, index) =>
                       ({ key: String(index), image, name: image.name, size: image.size }))} />
                     {cmdParts ? <span style={{ whiteSpace: 'pre-wrap' }}><span className="agent-cmd">{cmdParts.cmd}</span>{cmdParts.rest}</span>
                       : <ChatMarkdown text={item.user} />}
@@ -1501,6 +1582,14 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     {!preview && !item.instructions && <button type="button" className="mini-link" disabled={locked || busy || !connected}
                       onClick={() => errorAction('retry', item)}>{ERROR_ACTION_LABELS.retry}</button>}
                   </span>}
+                  {item.created_run_id && item.created_run_id !== binding.runId && !preview && (
+                    <button type="button" className="btn sm" disabled={locked} onClick={() => binding.openRun(item.created_run_id!)}>
+                      <Workflow size={13} />{chat.openDraft}
+                    </button>
+                  )}
+                  {item.created_run_id && item.created_run_id === binding.runId && !item.applied && !preview && (
+                    <span className="tag ok agent-applied"><Check size={12} />{chat.draftOpened}</span>
+                  )}
                   {action && item.version === activeVersion && (!action.step_id || target) && binding.status !== 'running' &&
                     <button type="button" className="btn sm" disabled={busy || locked} onClick={() => {
                       binding.run(action)
@@ -1535,6 +1624,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   <p className="agent-note-foot">{chat.note.shortcutLine}</p>
                 </div>
               )}
+              </div>
             </motion.div>
             <AnimatePresence>
               {jump && <motion.button type="button" className="chip agent-jump" initial={reduce ? false : { opacity: 0, y: 6 }}

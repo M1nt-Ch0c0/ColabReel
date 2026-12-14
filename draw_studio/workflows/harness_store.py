@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     message_count INTEGER NOT NULL DEFAULT 0,
     preview TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 0,
+    background INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -160,6 +161,9 @@ class HarnessStore:
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
+            cols = {row["name"] for row in self.db.execute("PRAGMA table_info(agent_sessions)")}
+            if "background" not in cols:
+                self.db.execute("ALTER TABLE agent_sessions ADD COLUMN background INTEGER NOT NULL DEFAULT 0")
         except BaseException:
             self.db.close()
             raise
@@ -350,6 +354,7 @@ class HarnessStore:
             "message_count": int(row["message_count"] or 0),
             "preview": row["preview"] or "",
             "active": bool(row["active"]),
+            "background": bool(row["background"]) if "background" in row.keys() else False,
             "running": False,
             "run_id": row["run_id"],
             "active_operations": 0,
@@ -393,6 +398,23 @@ class HarnessStore:
                        (scope, scope, workspace, run_id, now, now))
             return scope
 
+    def background_session(self, scope: str, workspace: str, run_id: str | None, title: str = "") -> str:
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT key FROM agent_sessions WHERE scope=? AND background=1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                (scope,),
+            ).fetchone()
+            if row:
+                return row["key"]
+        return self.create_session(
+            scope=scope,
+            workspace=workspace,
+            run_id=run_id,
+            title=title or "后台步骤记录",
+            activate=False,
+            background=True,
+        )["key"]
+
     def create_session(
         self,
         *,
@@ -402,6 +424,7 @@ class HarnessStore:
         title: str = "",
         preferred_key: str | None = None,
         activate: bool = True,
+        background: bool = False,
     ) -> dict:
         ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
@@ -412,17 +435,17 @@ class HarnessStore:
             ).fetchone()[0]
             if preferred_key:
                 key = preferred_key
-            elif existing_for_scope == 0:
+            elif existing_for_scope == 0 and not background:
                 key = scope
             else:
                 key = f"as_{secrets.token_hex(16)}"
             if activate:
                 db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (scope,))
             db.execute(
-                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, 0, '', ?, ?, ?)
+                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?)
                    ON CONFLICT(key) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at""",
-                (key, scope, (title or "")[:80], ws, run_id, 1 if activate else 0, now, now),
+                (key, scope, (title or "")[:80], ws, run_id, 1 if activate else 0, 1 if background else 0, now, now),
             )
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)
@@ -470,6 +493,7 @@ class HarnessStore:
         preview: str | None = None,
         increment_count: bool = False,
         activate: bool = True,
+        background: bool = False,
     ) -> dict:
         ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
@@ -482,9 +506,9 @@ class HarnessStore:
                 clean_title = (title or "").strip()[:48]
                 clean_preview = re.sub(r"\s+", " ", (preview or "")).strip()[:80]
                 db.execute(
-                    """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (key, scope, clean_title, ws, run_id, 1 if increment_count else 0, clean_preview, 1 if activate else 0, now, now),
+                    """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, scope, clean_title, ws, run_id, 1 if increment_count else 0, clean_preview, 1 if activate else 0, 1 if background else 0, now, now),
                 )
             else:
                 new_title = existing["title"] or ((title or "").strip()[:48])

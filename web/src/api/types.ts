@@ -102,6 +102,7 @@ export interface Job {
   created_at: number; started_at: number | null; finished_at: number | null
   stage: JobStage; progress: Progress | null; round_id: string | null; error: string
   retryable?: boolean; retried_as?: string | null
+  workflow_run_id?: string | null; workflow_step_id?: string | null
 }
 
 export interface ColabSession { name: string; gpu: string; shape: string; endpoint: string }
@@ -114,6 +115,7 @@ export interface ColabStatus {
   checked_at?: number
   sessions: ColabSession[]; any_running: boolean; eligible_gpus: string[]; eligible_tpus: string[]
   gpu_health: Record<string, GpuHealth>; hf_token_set: boolean; refreshing: boolean; error: string
+  grabbing?: boolean; grab_gpu?: string | null; grab_round?: number | null; grab_rounds?: number | null; grab_route?: string | null
 }
 export type ProxyProfile = Wire['ProxyInfo']
 export type ProxyProfileBody = Wire['ProfileInput']
@@ -162,7 +164,7 @@ export interface CleanupResult { matched: string[]; count: number; bytes: number
 export interface GeneratePayload extends GenerationCompute {
   mode: Mode; prompt: string; negative: string; idea?: string
   gpu: string; gpu_pool: string[]; poll_rounds: number; poll_all_proxies: boolean
-  runtime_endpoint?: string; workflow_run_id?: string
+  runtime_endpoint?: string; workflow_run_id?: string; workflow_step_id?: string
   width: number; height: number; steps: number; cfg: number; seed: number; count: number; loras: Lora[]
   has_image: boolean
   engine?: Engine; model?: string; chain?: boolean
@@ -239,15 +241,16 @@ export type AgentEvent =
   | { type: 'started'; model: string }
   | { type: 'session'; state?: 'new' | 'reused' | 'resumed'; process_id?: number; key?: string; title?: string }
   | ({ type: 'tool'; operations?: Operation[]; composer_patch?: ComposerPatch; run_updated?: RunShotUpdate[];
-      refresh_run?: boolean; refresh_library?: boolean } & AgentTool)
+      refresh_run?: boolean; refresh_library?: boolean; created_run_id?: string | null; open_run_id?: string | null } & AgentTool)
   | { type: 'heartbeat' }
   | ({ type: 'question' } & AgentQuestionBatch)
   | { type: 'question_resolved'; request_id: string; outcome: 'answered' | 'cancelled'; answers?: AgentQuestionAnswer[] }
   | { type: 'text_delta'; text: string }
   | { type: 'error'; code: AgentErrorCode; message: string; reason?: 'session_archived' | 'session_blocked'; attachments?: ChatImageRef[]; run_updated?: RunShotUpdate[];
-      refresh_run?: boolean; refresh_library?: boolean }
+      refresh_run?: boolean; refresh_library?: boolean; created_run_id?: string | null; open_run_id?: string | null }
   | { type: 'done'; message: string; editor: EditorSnapshot | null; run_request: AgentRunRequest | null; base_revision: string | null;
       proposals?: Proposal[]; run_updated?: RunShotUpdate[]; refresh_run?: boolean; refresh_library?: boolean;
+      created_run_id?: string | null; open_run_id?: string | null;
       operations?: Operation[]; composer_patch?: ComposerPatch | null; mask_editor?: MaskEditorHint | null; attachments?: ChatImageRef[] }
 export interface StepState { status: StepStatus; started_at: number | null; finished_at: number | null; progress: string; output: Record<string, any>; error: string }
 export interface WfRun {

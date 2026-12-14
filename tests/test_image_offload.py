@@ -335,3 +335,89 @@ def test_real_diffusers_pipeline_without_a_model_adapter(monkeypatch):
     state = worker._CACHE["plan"]
     assert image.size == (32, 32) and state["mode"] == "resident"
     assert {"text_encoder", "unet", "vae"} <= state["stage_peaks_gib"].keys()
+
+
+def test_qwen_3_refs_on_40gb_prefers_component_over_group_cpu():
+    shape = planner.ImageShape(1280, 768, ((1280, 778), (1280, 853), (768, 768)), 400, 28, True)
+    hw = Resources(39.1, 83.5, 100)
+    planned = planner.choose(shape, hw, PROFILE)
+    assert planned.placement.mode == "component"
+    assert planned.placement.variant == "kv-0"
+    assert planned.gpu + max(2.5, hw.gpu * .08) <= hw.gpu
+
+
+def test_image_job_emits_step_progress_via_callback(tmp_path, monkeypatch, capsys):
+    import json as _json
+
+    monkeypatch.setattr(worker, "_CACHE", dict(key=None, pipe=None, plan=None, manager=None, loras=[]))
+    monkeypatch.setattr(planner, "_resources", lambda *args: Resources(39.1, 83.5, 100))
+    monkeypatch.setattr(planner, "describe_component", lambda name, module: PROFILE.components[name])
+    monkeypatch.setattr(planner, "_apply", lambda pipe, profile, mode: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    generator = torch.Generator
+    monkeypatch.setattr(torch, "Generator", lambda device: generator("cpu"))
+    monkeypatch.setattr(worker, "_save_thumb", lambda image: None)
+    out_file = tmp_path / "generated.png"
+    orig_path = worker.Path
+    monkeypatch.setattr(worker, "Path", lambda p: out_file if p == "/content/generated.png" else orig_path(p))
+
+    class StepPipe:
+        model_cpu_offload_seq = "text_encoder->transformer->vae"
+        enable_model_cpu_offload = lambda self: None
+
+        def __init__(self):
+            self.text_encoder = torch.nn.Identity()
+            self.transformer = torch.nn.Identity()
+            self.vae = torch.nn.Module()
+            self.vae.encoder, self.vae.decoder = torch.nn.Identity(), torch.nn.Identity()
+
+        def __call__(self, *, prompt, width, height, num_inference_steps, generator,
+                     negative_prompt=" ", true_cfg_scale=5.0, callback_on_step_end=None, **_kw):
+            assert callable(callback_on_step_end)
+            state = {"latents": torch.zeros(1)}
+            for i in range(num_inference_steps):
+                state = callback_on_step_end(self, i, i, state)
+                assert "latents" in state
+            return SimpleNamespace(images=[Image.new("RGB", (width, height))])
+
+    monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: StepPipe())
+    worker._run_image_job(dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=4, cfg=5.0, prompt="test"), None)
+    out = capsys.readouterr().out
+    events = [_json.loads(line[12:]) for line in out.splitlines() if line.startswith("IMGPROGRESS ")]
+    assert len(events) == 4
+    assert [e["pct"] for e in events] == [25, 50, 75, 100]
+    assert [e["detail"] for e in events] == ["1/4", "2/4", "3/4", "4/4"]
+    assert all(e["label"] == "图像去噪" and ("s/step" in e["rate"] or "step/s" in e["rate"]) for e in events)
+
+
+def test_worker_caches_and_reuses_ref_hashes(tmp_path, monkeypatch):
+    import hashlib
+
+    content_dir = tmp_path / "content"
+    content_dir.mkdir()
+    ref_cache = content_dir / "ref_cache"
+    monkeypatch.setattr(worker, "REF_CACHE_DIR", ref_cache)
+    orig_path = worker.Path
+    monkeypatch.setattr(worker, "Path", lambda p: content_dir / p[len("/content/"):] if str(p).startswith("/content/") else orig_path(p))
+
+    blob0 = b"ref-image-0-bytes"
+    blob_last = b"last-frame-bytes"
+    h0 = hashlib.sha256(blob0).hexdigest()
+    h_last = hashlib.sha256(blob_last).hexdigest()
+    (content_dir / "reference_0.bin").write_bytes(blob0)
+    (content_dir / "last_frame.bin").write_bytes(blob_last)
+
+    job = {"has_image": True, "ref_count": 1, "ref_hashes": [h0], "has_last_image": True, "last_ref_hash": h_last}
+    paths1 = worker._load_ref_paths(job)
+    last1 = worker._load_last_ref_path(job)
+    assert paths1 == [ref_cache / f"{h0}.bin"] and paths1[0].read_bytes() == blob0
+    assert last1 == ref_cache / f"{h_last}.bin" and last1.read_bytes() == blob_last
+
+    # Remove per-job uploads; second job must still resolve via /content/ref_cache/<sha256>.bin.
+    (content_dir / "reference_0.bin").unlink()
+    (content_dir / "last_frame.bin").unlink()
+    paths2 = worker._load_ref_paths(job)
+    last2 = worker._load_last_ref_path(job)
+    assert paths2 == [ref_cache / f"{h0}.bin"] and paths2[0].read_bytes() == blob0
+    assert last2 == ref_cache / f"{h_last}.bin" and last2.read_bytes() == blob_last

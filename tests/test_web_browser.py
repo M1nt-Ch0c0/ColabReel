@@ -858,7 +858,8 @@ class BrowserTest(unittest.TestCase):
 
                 def open_step(name):
                     row = wait.until(EC.presence_of_element_located((By.XPATH, f"//li[.//b[normalize-space(.)='{name}']]")))
-                    row.find_element(By.CSS_SELECTOR, ".step-h").click()
+                    if row.find_element(By.CSS_SELECTOR, ".step-h").get_attribute("aria-expanded") != "true":
+                        row.find_element(By.CSS_SELECTOR, ".step-h").click()
                     def expanded(d):
                         panels = row.find_elements(By.CSS_SELECTOR, ".step-b")
                         return panels and d.execute_script("""
@@ -1234,7 +1235,8 @@ class BrowserTest(unittest.TestCase):
 
                 def open_step(name):
                     row = wait.until(EC.presence_of_element_located((By.XPATH, f"//li[.//b[normalize-space(.)='{name}']]")))
-                    row.find_element(By.CSS_SELECTOR, ".step-h").click()
+                    if row.find_element(By.CSS_SELECTOR, ".step-h").get_attribute("aria-expanded") != "true":
+                        row.find_element(By.CSS_SELECTOR, ".step-h").click()
                     def expanded(d):
                         panels = row.find_elements(By.CSS_SELECTOR, ".step-b")
                         return panels and d.execute_script("""
@@ -1708,7 +1710,9 @@ class BrowserTest(unittest.TestCase):
                 driver.get(f"{url}/?workflow={rid}")
                 wait = WebDriverWait(driver, 12)
                 row = wait.until(EC.presence_of_element_located((By.XPATH, "//li[.//b[normalize-space(.)='分镜脚本']]")))
-                row.find_element(By.CSS_SELECTOR, ".step-h").click()
+                step_h = row.find_element(By.CSS_SELECTOR, ".step-h")
+                if step_h.get_attribute("aria-expanded") != "true":
+                    step_h.click()
                 field = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, 'textarea[aria-label="关键帧提示词"]')))
                 self.assertEqual(field.get_property("value"), "old prompt")
 

@@ -52,6 +52,8 @@ export interface components {
             operation_ids?: string[];
             /** Attachments */
             attachments?: components["schemas"]["ChatImageRef"][];
+            /** Created Run Id */
+            created_run_id?: string | null;
             /**
              * State
              * @constant
@@ -152,6 +154,11 @@ export interface components {
              * @default false
              */
             active?: boolean;
+            /**
+             * Background
+             * @default false
+             */
+            background?: boolean;
             /**
              * Running
              * @default false
@@ -385,6 +392,16 @@ export interface components {
             refreshing: boolean;
             /** Error */
             error: string;
+            /** Grabbing */
+            grabbing?: boolean;
+            /** Grab Gpu */
+            grab_gpu?: string | null;
+            /** Grab Round */
+            grab_round?: number | null;
+            /** Grab Rounds */
+            grab_rounds?: number | null;
+            /** Grab Route */
+            grab_route?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -1637,6 +1654,10 @@ export interface components {
             retryable: boolean;
             /** Retried As */
             retried_as: string | null;
+            /** Workflow Run Id */
+            workflow_run_id?: string | null;
+            /** Workflow Step Id */
+            workflow_step_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -2236,6 +2257,8 @@ export interface components {
             operation_ids?: string[];
             /** Attachments */
             attachments?: components["schemas"]["ChatImageRef"][];
+            /** Created Run Id */
+            created_run_id?: string | null;
             /**
              * State
              * @enum {string}
@@ -2247,6 +2270,13 @@ export interface components {
             images?: string[];
             /** Error Code */
             error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
+            /** Step Id */
+            step_id?: string | null;
+            /**
+             * Background
+             * @default false
+             */
+            background?: boolean;
         };
         /** TokenState */
         TokenState: {

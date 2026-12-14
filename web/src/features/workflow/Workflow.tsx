@@ -2,7 +2,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ArrowDown, ArrowUp, ArrowUpToLine, ChevronDown, ChevronRight, History, LayoutTemplate, Pause, Play, Plus, RotateCcw, Save, Square, Trash2, WandSparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { api, ApiError, media } from '../../api/client'
-import type { Proposal, RunShotUpdate, RunStatus, ShotEdit, ShotField, StepState, WfDef, WfRun, WfStep } from '../../api/types'
+import type { Proposal, RunShotUpdate, RunStatus, SavedAgentExchange, ShotEdit, ShotField, StepState, WfDef, WfRun, WfStep } from '../../api/types'
 import { ago, cx, requestId as newRequestId, rid } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { Toggle, useConfirm } from '../../ui/Overlay'
@@ -12,7 +12,7 @@ import { AGENT_COPY as C, errorCopy, PROPOSAL_FIELD_LABELS, STEP_OUTPUT_COPY } f
 import { WorkflowProposal } from './ProposalCard'
 import { WorkflowBoard, useWorkflowSelection } from './WorkflowBoard'
 import { NodeFields, SourceFields } from './NodeFields'
-import { NODE_ICONS, STEP_STATUS } from './NodeCanvas'
+import { activeStepJob, formatJobProgress, NODE_ICONS, STEP_STATUS } from './NodeCanvas'
 import type { DraftFiles, RunAction } from './WorkflowAssets'
 import { newNode, removeNode } from './workflowGraph'
 import type { AgentBinding } from './WorkflowAgent'
@@ -32,6 +32,37 @@ function workflowLink(runId = '', selected = '') {
   if (url.href !== location.href) history.replaceState(history.state, '', url)
 }
 
+type CarriedChat = { fromKey: string; exchanges: SavedAgentExchange[] }
+
+function pausedReviewStepId(run?: WfRun): string | null {
+  if (!run || run.status !== 'paused') return null
+  const steps = run.workflow.steps
+  const byReason = steps.find(s =>
+    run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`)
+  )
+  if (byReason) return byReason.id
+  const pauseDone = steps.filter(s => s.pause_after && run.step_states[s.id]?.status === 'done')
+  if (pauseDone.length) {
+    return pauseDone.reduce((best, s) => {
+      const tBest = run.step_states[best.id]?.finished_at ?? 0
+      const tCur = run.step_states[s.id]?.finished_at ?? 0
+      return tCur >= tBest ? s : best
+    }).id
+  }
+  const hasPending = steps.some(s => run.step_states[s.id]?.status === 'pending')
+  if (hasPending) {
+    const doneSteps = steps.filter(s => run.step_states[s.id]?.status === 'done')
+    if (doneSteps.length) {
+      return doneSteps.reduce((best, s) => {
+        const tBest = run.step_states[best.id]?.finished_at ?? 0
+        const tCur = run.step_states[s.id]?.finished_at ?? 0
+        return tCur >= tBest ? s : best
+      }).id
+    }
+  }
+  return null
+}
+
 export function WorkflowWorkspace() {
   const data = useStore(s => s.wfData)
   const run = useStore(s => s.wfRun)
@@ -40,27 +71,32 @@ export function WorkflowWorkspace() {
   // 模板在本地编辑，保存草稿或运行后才会写入记录。
   const [draft, setDraft] = useState<WfDef | null>(null)
   const [library, setLibrary] = useState(false)
+  const [carriedChat, setCarriedChat] = useState<(CarriedChat & { runId: string }) | null>(null)
   const selection = useWorkflowSelection()
   const opened = useRef(0)
   const openTpl = (d: WfDef, withAgent = false) => {
     opened.current++
     selection.select('')
     selection.setAgentOpen(withAgent)
+    setCarriedChat(null)
     setRun(null); setDraft(d); setLibrary(false); workflowLink()
   }
   const activeStatus = useStore(s => s.status?.workflow_active?.status)
   const activeId = useStore(s => s.status?.workflow_active?.id)
   const toast = useStore(s => s.toast)
 
-  const openRun = async (id: string) => {
+  const openRun = async (id: string, handoff?: CarriedChat) => {
     const version = ++opened.current
     try {
       const r = await api.wf.run(id)
       if (opened.current === version) {
         const params = new URLSearchParams(location.search)
         const idToSelect = params.get('workflow') === id ? params.get('node') || '' : ''
-        selection.select(r.run.workflow.steps.some(s => s.id === idToSelect) ? idToSelect : '')
+        const selectedId = r.run.workflow.steps.some(s => s.id === idToSelect) ? idToSelect : ''
+        selection.select(selectedId)
+        setCarriedChat(handoff ? { runId: r.run.id, ...handoff } : null)
         setDraft(null); setRun(r.run); setLibrary(false)
+        workflowLink(r.run.id, selectedId)
       }
     } catch (e) { toast(e instanceof Error ? e.message : '打开记录失败', 'err') }
   }
@@ -117,7 +153,7 @@ export function WorkflowWorkspace() {
       <WfSidebar draft={draft} onOpen={openTpl} openRun={openRun} />
       <div className="wf-main" key={run?.id ?? draft?.id ?? 'start'}>
         {!data ? <div className="empty"><span className="spinner" /></div>
-          : run ? <RunCanvas key={run.id} run={run} openRun={openRun} selection={selection} />
+          : run ? <RunCanvas key={run.id} run={run} openRun={openRun} selection={selection} carriedChat={carriedChat?.runId === run.id ? carriedChat : null} />
           : draft ? <DraftCanvas key={opened.current} tpl={draft} openRun={openRun} selection={selection} /> : (
             <section className="wf-start">
               <h2>{C.board.create}</h2>
@@ -190,7 +226,7 @@ function StepHeading() {
   </div>
 }
 
-function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: string) => void; selection: Selection }) {
+function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: string, handoff?: CarriedChat) => void; selection: Selection }) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
   const loadWf = useStore(s => s.loadWf)
@@ -293,7 +329,7 @@ function activateRow(event: KeyboardEvent<HTMLDivElement>) {
   event.currentTarget.click()
 }
 
-function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d: WfDef, withAgent?: boolean) => void; openRun: (id: string) => void }) {
+function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d: WfDef, withAgent?: boolean) => void; openRun: (id: string, handoff?: CarriedChat) => void }) {
   const data = useStore(s => s.wfData)
   const run = useStore(s => s.wfRun)
   const setRun = useStore(s => s.setWfRun)
@@ -343,14 +379,16 @@ function WfSidebar({ draft, onOpen, openRun }: { draft: WfDef | null; onOpen: (d
   )
 }
 
-function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: string) => void; selection: Selection }) {
+function RunCanvas({ run, openRun, selection, carriedChat }: { run: WfRun; openRun: (id: string, handoff?: CarriedChat) => void; selection: Selection; carriedChat?: CarriedChat | null }) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
+  const appStatus = useStore(s => s.status)
   const [topic, setTopic] = useState(run.topic)
   const [savingTpl, setSavingTpl] = useState(false)
   const [logOpen, setLogOpen] = useState(false)
+  const [reviewExpandSeq, setReviewExpandSeq] = useState(0)
   const timer = useRef(0)
   const pending = useRef(new Map<string, () => Promise<unknown>>())
   const writing = useRef<Promise<boolean> | null>(null)
@@ -566,12 +604,25 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
       : run.status === 'paused' ? api.wf.resume(run.id)
         : api.wf.start(run.id))
   const finalRid = [...run.workflow.steps].reverse().map(s => run.step_states[s.id]?.output?.final_round_id).find(Boolean) as string | undefined
+  const reviewStepId = pausedReviewStepId(run)
+  const activeStep = running
+    ? run.workflow.steps.find(s => run.step_states[s.id]?.status === 'running' || run.current_step_id === s.id)
+    : undefined
+  const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id) : null
+  const activeProgressText = running
+    ? (formatJobProgress(activeJob?.progress) || (activeStep ? run.step_states[activeStep.id]?.progress : '') || '')
+    : ''
 
   return (
     <div className="run" inert={acting}>
       <div className="run-head glass">
         <div className="row between">
-          <div className="run-title"><h2>{run.workflow.name}</h2><span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span><span className="dim tabular">{done}/{run.workflow.steps.length} 步</span></div>
+          <div className="run-title">
+            <h2>{run.workflow.name}</h2>
+            <span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span>
+            <span className="dim tabular">{done}/{run.workflow.steps.length} 步</span>
+            {activeProgressText && <span className="tag run tabular" title={activeProgressText}>{activeProgressText}</span>}
+          </div>
           <span className="grow" />
           {configSave !== 'saved' && !running && <button className="btn sm ghost" disabled={configSave === 'saving'} onClick={() => void flush()}>
             <Save size={13} />{configSave === 'saving' ? '正在保存' : configSave === 'error' ? '重新保存' : '保存修改'}
@@ -587,7 +638,19 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
         <div className="run-prog" role="progressbar" aria-label={run.workflow.name} aria-valuenow={done} aria-valuemax={run.workflow.steps.length}><i style={{ width: `${done / Math.max(1, run.workflow.steps.length) * 100}%` }} /></div>
         {run.status === 'paused' && run.pause_reason && <div className="warnbox wf-review">
           <Pause size={14} /><span>{run.pause_reason}</span>
-          <button className="btn sm" onClick={() => jumpToSection('workflow-details')}>
+          <button className="btn sm" onClick={() => {
+            if (reviewStepId) {
+              selection.select(reviewStepId)
+              setReviewExpandSeq(v => v + 1)
+              const el = document.getElementById('workflow-step-' + reviewStepId)
+              if (el) {
+                el.focus({ preventScroll: true })
+                el.scrollIntoView({ block: 'start' })
+                return
+              }
+            }
+            jumpToSection('workflow-details')
+          }}>
             {C.board.review}<ChevronRight size={13} />
           </button>
         </div>}
@@ -598,12 +661,14 @@ function RunCanvas({ run, openRun, selection }: { run: WfRun; openRun: (id: stri
 
       <WorkflowBoard selection={selection} run={run} onAct={act} remove={remove} change={workflow => save({ workflow })} binding={{
         editor: { workflow: run.workflow, topic }, runId: run.id, status: run.status, locked: acting,
-        beforeSend: flush, apply: applyAgent, refresh: refreshAgent, openRun, run: runAgent, onShotUpdate: receiveOutput,
+        beforeSend: flush, apply: applyAgent, refresh: refreshAgent, openRun, carriedChat, run: runAgent, onShotUpdate: receiveOutput,
       }} />
       <StepHeading />
       <ul className="workflow-step-details" aria-label={C.board.details}>
         {run.workflow.steps.map((s, i) => (
-          <StepCard key={s.id} run={run} step={s} idx={i} state={run.step_states[s.id]} select={selection.select} onChange={st => setSteps(run.workflow.steps.map(x => x.id === s.id ? st : x))}
+          <StepCard key={s.id} run={run} step={s} idx={i} state={run.step_states[s.id]}
+            pausedTarget={reviewStepId === s.id} expandSignal={reviewExpandSeq}
+            select={selection.select} onChange={st => setSteps(run.workflow.steps.map(x => x.id === s.id ? st : x))}
             onMove={d => { const a = [...run.workflow.steps]; const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; setSteps(a) }}
             onRemove={() => remove(s.id)}
             onAct={act} outputEditor={{ change: editOutput, flush, receive: receiveOutput,
@@ -636,8 +701,8 @@ function FinalCut({ id }: { id: string }) {
   )
 }
 
-function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, outputEditor, draft, local, select }: {
-  run?: WfRun; step: WfStep; idx: number; state?: StepState
+function StepCard({ run, step, idx, state, pausedTarget, expandSignal, onChange, onMove, onRemove, onAct, outputEditor, draft, local, select }: {
+  run?: WfRun; step: WfStep; idx: number; state?: StepState; pausedTarget?: boolean; expandSignal?: number
   onChange: (s: WfStep) => void; onMove: (d: number) => void; onRemove: () => void
   onAct?: RunAction; outputEditor?: OutputEditor; local?: DraftFiles
   draft?: { steps: WfStep[] }
@@ -645,12 +710,21 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
 }) {
   const Icon = NODE_ICONS[step.type]
   const catLabel = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.label)
+  const appStatus = useStore(s => s.status)
   const st = state?.status || 'pending'
-  const [open, setOpen] = useState(st === 'error' || st === 'running' || run?.current_step_id === step.id)
+  const [open, setOpen] = useState(st === 'error' || st === 'running' || run?.current_step_id === step.id || !!pausedTarget)
   const running = run?.status === 'running'
   const hasOut = state && Object.keys(state.output || {}).length > 0
   const steps = run?.workflow.steps || draft?.steps || []
-  useEffect(() => { if (st === 'running' || run?.current_step_id === step.id) setOpen(true) }, [st, run?.current_step_id, step.id])
+  const activeJob = st === 'running' ? activeStepJob(step, appStatus, run?.id) : null
+  const jobProgress = activeJob?.progress
+  const jobProgressText = formatJobProgress(jobProgress)
+  useEffect(() => {
+    if (st === 'running' || st === 'error' || run?.current_step_id === step.id || pausedTarget) setOpen(true)
+  }, [st, run?.current_step_id, step.id, pausedTarget])
+  useEffect(() => {
+    if (expandSignal && pausedTarget) setOpen(true)
+  }, [expandSignal, pausedTarget])
   return (
     <motion.li layout="position" className={cx('step', `s-${st}`, !step.enabled && 'off')}>
       <div className="step-card glass">
@@ -659,7 +733,7 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
             if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(step.id); setOpen(value => !value) }
           }}>
           <span className="node-icon"><Icon size={16} /></span>
-          <div className="step-t"><b>{step.name}</b><small className="dim">{catLabel} · {step.id}{state?.progress ? ` · ${state.progress}` : ''}</small></div>
+          <div className="step-t"><b>{step.name}</b><small className="dim">{catLabel} · {step.id}{state?.progress ? ` · ${state.progress}` : ''}{jobProgressText ? ` · ${jobProgressText}` : ''}</small></div>
           <span className="grow" />
           {step.pause_after && <span className="tag">完成后暂停</span>}
           <span className={cx('tag', st === 'done' ? 'ok' : st === 'running' ? 'run' : st === 'error' ? 'bad' : '')}>{STEP_STATUS[st]}</span>
@@ -670,6 +744,17 @@ function StepCard({ run, step, idx, state, onChange, onMove, onRemove, onAct, ou
             <motion.div className="step-b" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22 }}>
               <div className="step-inner">
                 {state?.error && <div className="warnbox bad">{state.error}</div>}
+                {st === 'running' && (jobProgress || state?.progress) && (
+                  <div className="step-live-progress" role="status">
+                    <div className="row between">
+                      <span>{jobProgressText || state?.progress}</span>
+                      {activeJob?.gpu && <span className="dim tabular">{activeJob.gpu}</span>}
+                    </div>
+                    <div className={cx('bar', jobProgress?.pct == null && 'indet')}>
+                      <i style={{ width: jobProgress?.pct == null ? undefined : `${jobProgress.pct}%` }} />
+                    </div>
+                  </div>
+                )}
                 <div className="row wrap" inert={running}>
                   <input type="text" className="step-name" value={step.name} disabled={running} onChange={e => onChange({ ...step, name: e.target.value })} aria-label="步骤名" />
                   <Toggle on={step.enabled} onChange={v => onChange({ ...step, enabled: v })}>启用</Toggle>

@@ -16,6 +16,7 @@ from google.auth.exceptions import GoogleAuthError
 from pydantic import BaseModel
 
 TTL_SECONDS = 5
+BUSY_GRACE_SECONDS = 25.0
 TIMEOUT = (3, 5)
 KernelState = Literal["not_started", "idle", "busy", "starting", "unknown"]
 
@@ -111,10 +112,13 @@ class _Sampler:
         self.lock = threading.Lock()
         self.expires = 0.0
         self.last: ResourceReading | None = None
+        self.last_online: ResourceReading | None = None
+        self.last_online_at: float = 0.0
 
     def read(self, proxy: RuntimeProxyInfo) -> ResourceReading:
         with self.lock:
-            if self.last is not None and time.monotonic() < self.expires:
+            now_mono = time.monotonic()
+            if self.last is not None and now_mono < self.expires:
                 return self.last
             code, resources = _read_json(proxy, "/api/colab/resources")
             resources = resources if isinstance(resources, dict) else {}
@@ -130,6 +134,7 @@ class _Sampler:
             )
             sampled_at = int(time.time()) if measured else (self.last.sampled_at if self.last else None)
             _, kernels = _read_json(proxy, "/api/kernels")
+            kernel = _kernel_state(kernels)
             if measured:
                 status = "online"
             elif code in (401, 403):
@@ -138,11 +143,26 @@ class _Sampler:
                 status = "metrics_unavailable"
             else:
                 status = "unreachable"
-            self.last = ResourceReading(
-                status=status, kernel=_kernel_state(kernels), sampled_at=sampled_at, gpus=gpus, ram_total_bytes=total,
+            reading = ResourceReading(
+                status=status, kernel=kernel, sampled_at=sampled_at, gpus=gpus, ram_total_bytes=total,
                 ram_used_bytes=total - free if total is not None and free is not None and free <= total else None,
             )
-            self.expires = time.monotonic() + TTL_SECONDS
+            after_mono = time.monotonic()
+            if measured:
+                self.last_online = reading
+                self.last_online_at = after_mono
+            elif (
+                kernel == "busy"
+                and status in ("metrics_unavailable", "unreachable")
+                and self.last_online is not None
+                and (after_mono - self.last_online_at) <= BUSY_GRACE_SECONDS
+            ):
+                reading = self.last_online.model_copy(update={"kernel": "busy"})
+            elif status == "access_denied" or kernel != "busy":
+                self.last_online = None
+                self.last_online_at = 0.0
+            self.last = reading
+            self.expires = after_mono + TTL_SECONDS
             return self.last
 
 

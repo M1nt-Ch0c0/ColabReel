@@ -104,6 +104,12 @@ def host_disconnected_error() -> HarnessError:
     return HarnessError("plugin_unavailable", message="助手端还没连上", details={"reason": "host_disconnected"})
 
 
+def model_error(message: str | None = None, *, reason: str | None = None, status: int | None = None) -> HarnessError:
+    clean = str(message or "").strip() or None
+    details = {"reason": reason} if reason else {}
+    return HarnessError("model_error", status=status, message=clean, details=details)
+
+
 def is_agent_path(path: str) -> bool:
     return path.startswith("/api/workflows/agent/") or bool(re.fullmatch(
         r"/api/workflows/runs/[^/]+/(?:shots|steps/[^/]+/shots/rewrite)", path.rstrip("/"),

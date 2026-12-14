@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import type { ColabSession, ResourceReport } from '../../api/types'
 import './card-monitor.css'
 
 const POLL_MS = 5000
 const WINDOW_SECONDS = 120
+const BUSY_TELEMETRY_GRACE_MS = 30_000
 type Reading = NonNullable<ResourceReport['reading']>
 type Sample = { at: number; gap: boolean; gpu: number | null; vram: number | null; ram: number | null }
 
@@ -12,8 +13,10 @@ function useResources(endpoint: string) {
   const [report, setReport] = useState<ResourceReport>()
   const [failed, setFailed] = useState(false)
   const [samples, setSamples] = useState<Sample[]>([])
+  const lastOnlineRef = useRef<{ reading: Reading; at: number } | null>(null)
 
   useEffect(() => {
+    lastOnlineRef.current = null
     let controller: AbortController | null = null
     let timer: number
     let disposed = false
@@ -30,13 +33,19 @@ function useResources(endpoint: string) {
         setFailed(false)
         const reading = data.reading
         if (reading?.status === 'online' && reading.sampled_at != null) {
+          lastOnlineRef.current = { reading, at: Date.now() }
           const current = { at: reading.sampled_at, gap, gpu: gpuUsage(reading),
             vram: percent(vram(reading)), ram: percent(ram(reading)) }
           gap = false
           setSamples(previous => previous.at(-1)?.at === current.at ? previous : [
             ...previous.filter(s => s.at >= current.at - WINDOW_SECONDS && s.at < current.at), current,
           ])
-        } else gap = true
+        } else {
+          if (data.state === 'released' || data.state === 'not_connected' || reading?.status === 'access_denied') {
+            lastOnlineRef.current = null
+          }
+          gap = true
+        }
       } catch {
         if (!request.signal.aborted) { gap = true; setFailed(true) }
       } finally {
@@ -74,7 +83,7 @@ function useResources(endpoint: string) {
       window.removeEventListener('pageshow', resume)
     }
   }, [endpoint])
-  return { report, failed, samples }
+  return { report, failed, samples, lastOnline: lastOnlineRef.current }
 }
 
 const kernelLabels: Record<Reading['kernel'], string> = {
@@ -142,11 +151,15 @@ function HistoryLine({ samples, metric }: { samples: Sample[]; metric: 'gpu' | '
 export function CardMonitor({ session, sessions, select }: {
   session: ColabSession; sessions: ColabSession[]; select: (endpoint: string) => void
 }) {
-  const { report, failed, samples } = useResources(session.endpoint)
+  const { report, failed, samples, lastOnline } = useResources(session.endpoint)
   const reading = failed ? undefined : report?.reading ?? undefined
-  const current = reading?.status === 'online' ? reading : undefined
+  const busyMiss = reading?.status === 'metrics_unavailable' && (reading.kernel === 'busy' || !!report?.job_stage)
+  const heldFresh = lastOnline != null && Date.now() - lastOnline.at <= BUSY_TELEMETRY_GRACE_MS
+    && (busyMiss || (failed && report?.state === 'held'))
+  const current = reading?.status === 'online' ? reading : heldFresh ? lastOnline.reading : undefined
   const utilization = current ? gpuUsage(current) : null
-  const activity = failed ? '采样连接中断'
+  const activity = heldFresh ? (report?.job_stage && stageLabels[report.job_stage] || kernelLabels[reading?.kernel ?? 'busy'])
+    : failed ? '采样连接中断'
     : report?.state === 'released' ? '实例已释放'
     : report?.state === 'inventory_unavailable' ? '暂无法确认实例'
     : report?.state === 'not_connected' ? 'Colab 未连接'

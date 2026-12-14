@@ -74,6 +74,8 @@
 .step .chev.up { transform: rotate(180deg); }
 .step-b { overflow: hidden; }
 .step-inner { padding: 6px 20px 20px; display: flex; flex-direction: column; gap: 14px; }
+.step-live-progress { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--r-sm); background: var(--shade); font-size: 12.5px; }
+.step-live-progress .bar { width: 100%; }
 .step-name { max-width: 280px; font-weight: 600; }
 .step-out { display: flex; flex-direction: column; gap: 10px; padding: 12px; background: var(--shade); }
 .scenes { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
@@ -97,15 +99,16 @@
 .graph-heading h3, .wf-step-heading h3 { scroll-margin-block: 14px; }
 .graph-heading h3 { color: var(--fg); margin: 0; font-size: 13.5px; font-weight: 600; text-wrap: nowrap; }
 .graph-heading > svg, .graph-handle svg { flex: none; }
-.graph-vars, .graph-scale {
+.graph-vars, .graph-scale, .graph-fit {
   border: 0; background: transparent; color: var(--fg-soft); border-radius: var(--r-sm);
   height: 28px; padding: 0 8px; display: inline-flex; align-items: center; gap: 6px;
   font-size: 13px; font-weight: 600; text-wrap: nowrap;
 }
-.graph-vars:hover, .graph-scale:hover, .graph-vars[aria-expanded='true'] { background: var(--shade); }
+.graph-vars:hover, .graph-scale:hover, .graph-fit:hover:not(:disabled), .graph-vars[aria-expanded='true'] { background: var(--shade); }
+.graph-fit:disabled { opacity: .45; cursor: not-allowed; }
 .graph-vars svg { transition: transform .2s var(--ease); }
 .graph-vars[aria-expanded='true'] svg { transform: rotate(180deg); }
-.graph-zoom { display: flex; align-items: center; padding-left: 4px; border-left: 1px solid var(--line); }
+.graph-zoom { display: flex; align-items: center; gap: 2px; padding-left: 4px; border-left: 1px solid var(--line); }
 .graph-scale { min-width: 48px; justify-content: center; }
 .graph-viewport {
   height: clamp(360px, 54dvh, 660px); overflow: auto; position: relative; overscroll-behavior: contain; overflow-anchor: none;
@@ -289,6 +292,10 @@ fieldset.node-fields:empty { display: none; }
 .workflow-agent[data-dock='float'] {
   right: max(20px, env(safe-area-inset-right, 0px)); bottom: max(20px, env(safe-area-inset-bottom, 0px));
 }
+.workflow-agent[data-dock='sheet'] {
+  left: 8px; right: 8px; bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  width: auto; height: min(68dvh, 560px);
+}
 .workflow-agent[data-dock='free'] { left: 0; top: 0; right: auto; bottom: auto; }
 @media (min-width: 1280px) {
   body:has(.workflow-agent[data-dock='right']) .wf {
@@ -312,7 +319,8 @@ fieldset.node-fields:empty { display: none; }
 .agent-context b { color: var(--fg); font-weight: 600; }
 .agent-context button { margin-left: auto; }
 .agent-history { position: relative; }
-.agent-log { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px; overflow-anchor: none; }
+.agent-log { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 14px 48px; overflow-anchor: none; }
+.agent-log-inner { display: flex; flex-direction: column; min-width: 0; }
 .agent-empty { padding: 8px 2px; }
 .agent-empty h3 { display: flex; gap: 8px; align-items: center; font-size: 16px; font-weight: 620; margin: 0 0 14px; }
 .agent-empty svg { color: var(--accent); }
@@ -342,6 +350,12 @@ fieldset.node-fields:empty { display: none; }
 .agent-markdown code { padding: 1px 4px; border-radius: 4px; background: var(--shade-2); font: .92em var(--mono); }
 .agent-markdown pre { max-width: 100%; overflow-x: auto; padding: 8px 10px; border-radius: var(--r-sm); background: var(--shade); white-space: pre; }
 .agent-markdown pre code { padding: 0; background: transparent; overflow-wrap: normal; }
+.agent-table-wrap { max-width: 100%; overflow-x: auto; margin: .55em 0; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); }
+.agent-markdown table { width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.45; }
+.agent-markdown th, .agent-markdown td { padding: 6px 9px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.agent-markdown th { background: var(--shade); font-weight: 620; color: var(--fg); white-space: nowrap; }
+.agent-markdown tr:last-child td { border-bottom: 0; }
+.agent-markdown td + td, .agent-markdown th + th { border-left: 1px solid var(--line); }
 .agent-images { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .agent-user > .agent-images { margin-bottom: 5px; }
 .agent-compose-box > .agent-images { padding: 8px 10px 0; }
@@ -389,7 +403,7 @@ fieldset.node-fields:empty { display: none; }
 .agent-links button:disabled, .agent-empty button:disabled { opacity: .45; cursor: not-allowed; }
 .agent-head button[data-open] { background: var(--shade-2); }
 .agent-user[data-command] .agent-cmd { font-family: var(--mono); font-size: 12.5px; font-weight: 600; color: var(--accent); }
-.agent-jump { position: absolute; bottom: 8px; right: 14px; background: var(--glass-solid); }
+.agent-jump { position: absolute; bottom: 8px; right: 14px; z-index: 2; background: var(--glass-solid); box-shadow: var(--shadow); }
 .agent-compose {
   position: relative; display: flex; flex-direction: column; gap: 6px; flex: none;
   padding: 8px 12px 12px; border-top: 1px solid var(--line);
@@ -708,7 +722,11 @@ fieldset.node-fields:empty { display: none; }
   .wf-topic { display: grid; gap: 6px; }
   .wf-topic textarea { font-size: 16px; }
   .wf[data-library-open='false'] .wf-create { display: flex; }
-  .wf-start { padding-inline: 16px; margin-top: 4px; }
+  .wf-start { padding-inline: 16px; padding-bottom: calc(var(--tools-bottom, 56px) + 28px); margin-top: 4px; }
+  .wf-main { scroll-padding-bottom: calc(var(--tools-bottom, 56px) + 24px); }
+  .wf-main > .run { padding-bottom: calc(var(--tools-bottom, 56px) + 48px); }
+  .graph-fit span { display: none; }
+  .graph-fit { padding-inline: 0; justify-content: center; }
   .wf .wf-mobile-library[aria-expanded='false'] svg { transform: rotate(-90deg); }
   .graph-tools > span { display: none; }
   .graph-tools { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }

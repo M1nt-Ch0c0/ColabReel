@@ -1373,3 +1373,88 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(err["code"], "turn_timeout")
         self.assertEqual(err["run_updated"][0]["changes"][0]["value"], "v3")
         self.assertTrue(err["refresh_run"])
+
+    def test_background_step_prompt_turns_isolated_from_active_assistant_chat(self):
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime) as (_, host):
+            run = runtime.workflows.create_run({
+                "topic": "海边灯塔",
+                "workflow": {
+                    "name": "隔离测试",
+                    "steps": [
+                        {"id": "script", "type": "llm_script", "config": {"scene_count": 1}},
+                        {"id": "h3", "type": "h3_prompt", "config": {"scenes_from": "script", "workflow": "t2va"}},
+                    ],
+                },
+            })
+            rid = run["id"]
+
+            # 1. User has an interactive Assistant turn on rid first
+            ed = EditorTools(runtime, {"topic": run["topic"], "workflow": run["workflow"]},
+                             run_id=rid, scope=rid, workspace="workflow")
+
+            async def send_chat(message: str):
+                return [ev async for ev in copilot.turn_events(ed, message, None, rid)]
+
+            chat_events = asyncio.run(send_chat("帮我看看流程"))
+            self.assertEqual(chat_events[-1]["type"], "done", chat_events[-1])
+            self.assertEqual(len(copilot.recent_exchanges(self.root, rid)), 1)
+            host_len_before = len(host.session_history[rid])
+
+            # 2. Workflow runs background llm_script and h3_prompt steps (parallel_step=True)
+            runtime.workflows.start_run(rid)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                cur = runtime.workflows.get_run(rid)
+                if cur["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(cur["status"], "done", cur["error"])
+
+            # Interactive chat session and its DSH host history remain untouched!
+            interactive_rows = copilot.recent_exchanges(self.root, rid)
+            self.assertEqual(len(interactive_rows), 1)
+            self.assertEqual(interactive_rows[0]["user"], "帮我看看流程")
+            self.assertEqual(len(host.session_history[rid]), host_len_before)
+
+            # Background turns are stored in an isolated non-active background session
+            sessions = runtime.harness_store.list_sessions(scope=rid)
+            active_sess = next(s for s in sessions if s["key"] == rid)
+            bg_sess = next(s for s in sessions if s["background"])
+            self.assertTrue(active_sess["active"])
+            self.assertFalse(active_sess["background"])
+            self.assertFalse(bg_sess["active"])
+            self.assertNotEqual(bg_sess["key"], rid)
+
+            bg_rows = copilot.recent_exchanges(self.root, bg_sess["key"])
+            self.assertEqual(len(bg_rows), 2)
+            self.assertTrue(all(r.get("background") is True for r in bg_rows))
+            self.assertEqual([r.get("step_id") for r in bg_rows], ["script", "h3"])
+
+            # _history and _direct_history skip any background-tagged rows
+            self.assertEqual(copilot._history(bg_rows), [])
+            self.assertEqual(copilot._direct_history(bg_rows), [])
+
+    def test_turn_events_emits_created_run_id_and_open_run_id_on_create_draft(self):
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime):
+            ed = EditorTools(
+                runtime,
+                {"topic": "海边灯塔", "workflow": {"name": "未命名工作流", "steps": [step("s1", "llm_script")]}},
+                run_id=None,
+                scope=KEY,
+                workspace="workflow",
+            )
+            req_id = "d" * 32
+            msg = 'USE_CREATIVE_TOOL ' + json.dumps(["studio_create_draft", {"request_id": req_id}])
+
+            async def run_draft_turn():
+                return [ev async for ev in copilot.turn_events(ed, msg, None, KEY)]
+
+            events = asyncio.run(run_draft_turn())
+            done = events[-1]
+            self.assertEqual(done["type"], "done", done)
+            expected_rid = "wr_" + req_id
+            self.assertEqual(done["created_run_id"], expected_rid)
+            self.assertEqual(done["open_run_id"], expected_rid)
+            self.assertTrue(done["refresh_library"])
+            saved_row = copilot.recent_exchanges(self.root, KEY)[-1]
+            self.assertEqual(saved_row["created_run_id"], expected_rid)

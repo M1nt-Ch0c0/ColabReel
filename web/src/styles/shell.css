@@ -107,7 +107,8 @@ body:has(.workflow-agent[data-dock='right']) .workspace:not(.is-wf) {
   .topbar-actions .iconbtn { width: 36px; }
   .topbar .topbar-actions .btn-pill:not(.lib-toggle) { padding-inline: 3px; gap: 2px; }
   .topbar-actions .btn-pill { padding-inline: 6px; }
-  .nav-badge { position: absolute; right: 0; bottom: -12px; font-size: 10px; }
+  .nav-badge { position: static; margin-left: 4px; padding: 1px 5px; border-radius: 99px; font-size: 10px; line-height: 1.25; background: var(--accent-soft); }
+  .nav-badge.warn { background: var(--warn-soft); }
   .status-pill.idle { font-size: 11px; }
 }
 @media (max-width: 370px) {

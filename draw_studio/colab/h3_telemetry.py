@@ -226,7 +226,15 @@ class Trace:
                             if self.low_samples == 2:
                                 self.emit("host_pressure", stage=self.name, host_free=vals["host_free"], floor=self.host_floor)
                         if time.monotonic() - last >= 15:
-                            self.emit("heartbeat", stage=self.name, **self._progress(),
+                            prog = self._progress()
+                            if self.name == "denoise.denoise" and self.completed_ms:
+                                valid_ms = [
+                                    ms for ms in (self.completed_ms[1:] or self.completed_ms)
+                                    if math.isfinite(ms) and ms > 0
+                                ]
+                                if valid_ms:
+                                    prog["step_s"] = round(statistics.median(valid_ms) / 1000, 3)
+                            self.emit("heartbeat", stage=self.name, **prog,
                                       **{k: round(v, 3) for k, v in vals.items()})
                             last = time.monotonic()
             except (RuntimeError, OSError):

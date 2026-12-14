@@ -6,16 +6,24 @@ import ipaddress
 import json
 import re
 import socket
-import urllib.error
 import urllib.parse
-import urllib.request
 from html.parser import HTMLParser
 
+import requests
+
 from .. import __version__
+from ..logs import redact_secrets
 
 
 MAX_WEB_HTML_BYTES = 2 * 1024 * 1024
 MAX_WEB_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_WEB_REDIRECTS = 8
+_EXTRA_PROXY_CRED_RE = re.compile(r"(socks4a?://)[^/\s?#]+@", re.IGNORECASE)
+
+
+def _sanitize_error(text: str) -> str:
+    cleaned = redact_secrets(str(text or ""))
+    return _EXTRA_PROXY_CRED_RE.sub(r"\1***@", cleaned)
 
 
 def _is_forbidden_ip(ip_str: str) -> bool:
@@ -23,14 +31,27 @@ def _is_forbidden_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str.strip("[]"))
     except ValueError:
         return True
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-        return True
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return _is_forbidden_ip(str(ip.ipv4_mapped))
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return True
     return False
 
 
-def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
+def validate_public_url(
+    raw_url: str,
+    *,
+    resolve_dns: bool = True,
+    allow_remote_dns_gaierror: bool = False,
+) -> str:
     """Validate that a URL is public HTTP(S) and does not point to internal/private networks."""
     url = str(raw_url or "").strip()
     if not url or len(url) > 2048 or any(ch in url for ch in ("\r", "\n", "\t")):
@@ -38,25 +59,43 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError("仅支持 http:// 或 https:// 公开链接")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("安全拦截：禁止在 URL 中嵌入用户名或密码")
     host = parsed.hostname.lower().strip(".")
     if host in {"localhost", "localhost.localdomain", "host.docker.internal", "gateway.docker.internal"} or host.endswith(
         (".local", ".internal", ".localhost")
     ):
         raise ValueError(f"安全拦截：禁止访问本地或内网地址 ({host})")
-    # Check if host is a literal IP
+    # Check if host is a canonical IPv4/IPv6 or non-canonical IPv4 (decimal, hex, octal, shorthand)
+    bare_host = host.strip("[]")
     try:
-        ipaddress.ip_address(host.strip("[]"))
+        ipaddress.ip_address(bare_host)
         is_literal_ip = True
     except ValueError:
         is_literal_ip = False
-    if is_literal_ip and _is_forbidden_ip(host):
+    if not is_literal_ip:
+        try:
+            canonical_ipv4 = socket.inet_ntoa(socket.inet_aton(bare_host))
+        except OSError:
+            canonical_ipv4 = None
+        if canonical_ipv4 is not None:
+            if _is_forbidden_ip(canonical_ipv4):
+                raise ValueError(f"安全拦截：禁止访问内网/回环 IP ({host})")
+            if canonical_ipv4 != bare_host:
+                raise ValueError(f"安全拦截：禁止使用非标准 IP 地址 ({host})")
+            is_literal_ip = True
+    if is_literal_ip and _is_forbidden_ip(bare_host):
         raise ValueError(f"安全拦截：禁止访问内网/回环 IP ({host})")
     if resolve_dns:
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
+            if allow_remote_dns_gaierror:
+                return url
             raise ValueError(f"无法解析域名 {host}：{exc}") from exc
         if not infos:
+            if allow_remote_dns_gaierror:
+                return url
             raise ValueError(f"域名 {host} 无有效解析记录")
         for info in infos:
             addr = info[4][0]
@@ -65,38 +104,60 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     return url
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        joined = urllib.parse.urljoin(req.full_url, newurl)
-        validate_public_url(joined, resolve_dns=True)
-        return super().redirect_request(req, fp, code, msg, headers, joined)
+def _outbound_proxy_scheme(url: str) -> str:
+    proxies = requests.utils.get_environ_proxies(url)
+    proxy = requests.utils.select_proxy(url, proxies)
+    if not proxy:
+        return ""
+    return urllib.parse.urlsplit(str(proxy)).scheme.lower()
 
 
 def fetch_public_bytes(url: str, *, max_bytes: int, timeout: int = 25, accept: str = "*/*") -> tuple[bytes, str, str]:
-    clean = validate_public_url(url, resolve_dns=True)
-    req = urllib.request.Request(
-        clean,
-        headers={
-            "User-Agent": f"DrawStudio/{__version__}",
-            "Accept": accept,
-        },
-    )
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
-    with opener.open(req, timeout=timeout) as resp:
-        final_url = resp.geturl()
-        validate_public_url(final_url, resolve_dns=False)
-        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"远端文件超过限制（>{max_bytes // 1048576} MB）")
-            chunks.append(chunk)
-    return b"".join(chunks), ctype, final_url
+    current_url = url
+    headers = {
+        "User-Agent": f"DrawStudio/{__version__}",
+        "Accept": accept,
+    }
+    req_timeout = (min(10.0, float(timeout)), float(timeout))
+    try:
+        with requests.Session() as session:
+            session.trust_env = True
+            for _ in range(MAX_WEB_REDIRECTS + 1):
+                proxy_scheme = _outbound_proxy_scheme(current_url)
+                clean = validate_public_url(
+                    current_url,
+                    resolve_dns=True,
+                    allow_remote_dns_gaierror=proxy_scheme in {"socks5h", "socks4a"},
+                )
+                with session.get(clean, headers=headers, timeout=req_timeout, allow_redirects=False, stream=True) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("Location")
+                        if not location:
+                            resp.raise_for_status()
+                        current_url = urllib.parse.urljoin(clean, location)
+                        continue
+                    resp.raise_for_status()
+                    final_url = str(resp.url or clean)
+                    final_proxy_scheme = _outbound_proxy_scheme(final_url)
+                    validate_public_url(
+                        final_url,
+                        resolve_dns=True,
+                        allow_remote_dns_gaierror=final_proxy_scheme in {"socks5h", "socks4a"},
+                    )
+                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"远端文件超过限制（>{max_bytes // 1048576} MB）")
+                        chunks.append(chunk)
+                    return b"".join(chunks), ctype, final_url
+    except requests.RequestException as exc:
+        raise RuntimeError(_sanitize_error(str(exc))[:300]) from exc
+    raise ValueError("远端链接重定向次数过多")
 
 
 def image_extension(data: bytes) -> str | None:

@@ -299,6 +299,7 @@ export const AGENT_COPY = {
     zoomIn: '放大',
     zoomOut: '缩小',
     zoomReset: '恢复 100%',
+    zoomFit: '适应画布',
     zoomValue: (scale: number) => `${Math.round(scale * 100)}%`,
     selectNode: (name: string) => `选择节点 ${name}`,
     nodeOff: '已停用',
@@ -545,6 +546,8 @@ export const AGENT_COPY = {
       dismiss: '不用了',
     },
     unsaved: '修改尚未保存，请先保存再重试',
+    openDraft: '打开草稿',
+    draftOpened: '已打开草稿',
   },
 
   plugins: {

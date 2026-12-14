@@ -1840,6 +1840,33 @@ class WebTests(unittest.TestCase):
                 self.assertFalse(res_local["ok"])
                 self.assertIn("127.0.0.1", res_local["error"])
 
+    def test_queue_job_exposes_optional_workflow_identifiers(self):
+        from draw_studio.generation.parameters import normalize_job
+
+        with patch.object(self.s.colab, "has_credentials", return_value=True), \
+             patch.object(self.s.studio, "_start_runner_locked", return_value=False):
+            wf_payload = normalize_job({
+                "prompt": "workflow shot",
+                "workflow_run_id": "  wr_1234abcd  ",
+            })
+            wf_payload["workflow_step_id"] = "  keyframes  "
+            wf_job = self.s.studio.enqueue_with_refs(wf_payload, [png()])[0]
+
+            standalone_job = self.s.studio.enqueue_with_refs(normalize_job({"prompt": "studio solo"}), [png()])[0]
+
+            status = self.req("GET", "/api/status").json()
+            by_id = {j["id"]: j for j in status["queue"]}
+
+        self.assertEqual(wf_job["workflow_run_id"], "wr_1234abcd")
+        self.assertEqual(wf_job["workflow_step_id"], "keyframes")
+        self.assertEqual(by_id[wf_job["id"]]["workflow_run_id"], "wr_1234abcd")
+        self.assertEqual(by_id[wf_job["id"]]["workflow_step_id"], "keyframes")
+
+        self.assertIsNone(standalone_job["workflow_run_id"])
+        self.assertIsNone(standalone_job["workflow_step_id"])
+        self.assertIsNone(by_id[standalone_job["id"]]["workflow_run_id"])
+        self.assertIsNone(by_id[standalone_job["id"]]["workflow_step_id"])
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

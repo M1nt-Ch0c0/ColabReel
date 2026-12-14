@@ -57,7 +57,9 @@ export function Topbar() {
   const phase = st?.phase === 'ready' && !held.length ? 'idle' : st?.phase || 'idle'
   const uncertain = colab?.authed && (!colab.ok || colab.checked_at === 0)
   const label = grabbing ? '正在抢卡' : grabFailed ? '抢卡失败' : waiting ? '等待算力' : phase === 'idle' && uncertain ? '算力待确认' : PHASE_TEXT[phase]
-  const card = grabbing || grabFailed ? st?.grab?.gpu : null
+  const card = grabbing ? (st?.grab?.gpu || colab?.grab_gpu || null) : grabFailed ? st?.grab?.gpu : null
+  const grabRound = grabbing ? (st?.grab?.round || colab?.grab_round || 0) : 0
+  const grabRounds = grabbing ? (st?.grab?.rounds || colab?.grab_rounds || 0) : 0
   const showIdle = !!held.length && !st?.current && !grabbing && phase !== 'stopping' && !statusError
   const holding = showIdle && st?.idle_minutes === 0
   const countdown = showIdle && st?.idle_deadline ? st.idle_deadline - now() : null
@@ -76,8 +78,8 @@ export function Topbar() {
       <div className="compute-state">
         <button className="status-pill btn-pill" onClick={() => open('settings', { focus: 'compute' })}
           title={statusError || st?.error || '查看算力与抢卡进度'}>
-          <i className={cx('dot', statusError ? 'warn' : PHASE_DOT[phase])} />
-          <span>{statusError ? '连接中断' : label}{!statusError && card ? ` · ${card}` : ''}</span>
+          <i className={cx('dot', statusError ? 'warn' : grabbing ? 'busy' : PHASE_DOT[phase])} />
+          <span>{statusError ? '连接中断' : label}{!statusError && card ? ` · ${card}` : ''}{!statusError && grabbing && grabRound > 0 && grabRounds > 0 ? ` (${grabRound}/${grabRounds})` : ''}</span>
         </button>
         <AnimatePresence>
           {(holding || countdown != null) && (
@@ -97,8 +99,8 @@ export function Topbar() {
           </button>
         )}
         <button className="status-pill btn-pill" onClick={() => open('settings')} title="Colab 账号与算力">
-          <Cloud className="compact-icon" size={17} /><i className={cx('dot', !colab?.authed ? 'warn' : !colab.ok ? 'bad' : colab.any_running ? 'busy' : 'ok')} />
-          <span className="connection-label">{!colab?.authed ? '连接 Colab' : !colab.ok ? 'Colab 异常' : colab.any_running ? `${colab.sessions.length} 台 · ${Number(colab.rate_per_hour || 0).toFixed(1)} CU/h` : `余额 ${bal ?? '?'} CU`}</span>
+          <Cloud className="compact-icon" size={17} /><i className={cx('dot', !colab?.authed ? 'warn' : !colab.ok ? 'bad' : colab.grabbing || colab.any_running ? 'busy' : 'ok')} />
+          <span className="connection-label">{!colab?.authed ? '连接 Colab' : !colab.ok ? 'Colab 异常' : colab.grabbing ? `抢卡中${colab.grab_gpu ? ' ' + colab.grab_gpu : ''}` : colab.any_running ? `${colab.sessions.length} 台 · ${Number(colab.rate_per_hour || 0).toFixed(1)} CU/h` : `余额 ${bal ?? '?'} CU`}</span>
         </button>
         {ws !== 'workflow' && (
           <button className={cx('status-pill btn-pill lib-toggle', libOpen && 'on')} onClick={() => setLibOpen(!libOpen)} title="作品库 (G)" aria-label="作品库" aria-pressed={libOpen}>

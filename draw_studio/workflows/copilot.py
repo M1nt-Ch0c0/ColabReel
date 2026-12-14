@@ -56,17 +56,22 @@ def _remember(root, key, exchange):
 
 
 def _history(rows):
-    return [msg for row in rows if row["state"] == "done"
+    return [msg for row in rows if row["state"] == "done" and not row.get("background")
             for msg in ({"role": "user", "text": row["user"][:3000]},
                         {"role": "assistant", "text": row["answer"][:3000]}) if msg["text"].strip()][-12:]
 
 
 def _direct_history(rows):
     # Native DSH already owns past native turns. Only forward subsequent Studio-provider exchanges.
+    rows = [row for row in rows if not row.get("background")]
     start = len(rows)
     while start and (rows[start - 1].get("direct") or rows[start - 1]["state"] != "done"):
         start -= 1
     return _history(rows[start:])
+
+
+def _has_interactive_exchanges(root, key: str) -> bool:
+    return any(not row.get("background") and "instructions" not in row for row in recent_exchanges(root, key))
 
 
 @cache
@@ -205,12 +210,26 @@ def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple
 def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeout, direct=None, native_provider=None):
     """Submit a writing request to the selected conversation and keep its answer for the caller."""
     store = runtime.harness_store
-    key = conversation.key or store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
+    if conversation.key:
+        key = conversation.key
+    else:
+        key = store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
+        if conversation.parallel_step and (
+            _has_interactive_exchanges(runtime.root, key)
+            or runtime.harness_sessions.is_turn_active(key)
+        ):
+            key = store.background_session(
+                conversation.scope, conversation.workspace, conversation.run_id, conversation.title
+            )
     turn_id = secrets.token_hex(16)
     cancel = threading.Event() if conversation.cancel is None else conversation.cancel
     text = f"{conversation.title}\n\n{user}"
     row = {"id": turn_id, "user": text, "instructions": guide, "images": [label for label, _ in images],
            "answer": "", "tools": [], "state": "working"}
+    if conversation.parallel_step:
+        row["background"] = True
+        if conversation.step_id:
+            row["step_id"] = conversation.step_id
     if conversation.proposal_id:
         row["proposal_ids"] = [conversation.proposal_id]
     if direct:
@@ -223,11 +242,12 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         # A native chat accepts one turn at a time. Keep simultaneous node turns in
         # separate chats under the same run without changing the selected chat.
         key = store.create_session(scope=conversation.scope, workspace=conversation.workspace,
-                                   run_id=conversation.run_id, title=conversation.title, activate=False)["key"]
+                                   run_id=conversation.run_id, title=conversation.title,
+                                   activate=False, background=True)["key"]
         runtime.harness_sessions.register_turn(key, turn_id, cancel, row)
     conversation.key = key
     try:
-        rows = recent_exchanges(runtime.root, key)
+        rows = [] if conversation.parallel_step else recent_exchanges(runtime.root, key)
         prior = _history(rows)
         if cancel.is_set():
             raise HarnessError("turn_stopped", status=409)
@@ -250,20 +270,39 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         if cancel.is_set():
             raise HarnessError("turn_stopped", status=409)
         if not isinstance(answer, str) or not answer.strip():
-            raise HarnessError("model_error", message="助手没有返回提示词")
+            raise HarnessError(
+                "model_error",
+                message="模型没有返回有效内容（可能不支持图片附件）" if images else "助手没有返回提示词",
+            )
         finished = {**row, "answer": answer, "state": "done"}
         return answer, model
     except Exception as exc:
         stopped = cancel.is_set() or isinstance(exc, HarnessError) and exc.code == "turn_stopped"
         finished = {**row, "state": "stopped" if stopped else "error", "answer": str(exc)}
+        if isinstance(exc, HarnessError):
+            finished["error_code"] = exc.code
         if isinstance(exc, HarnessError) and exc.code == "turn_stopped":
             raise HarnessError("turn_stopped", status=409) from exc
         raise
     finally:
         try:
             _remember(runtime.root, key, finished)
-            store.touch_session(key, scope=conversation.scope, workspace=conversation.workspace, run_id=conversation.run_id,
-                                title=conversation.title, preview=finished["answer"], increment_count=True, activate=False)
+            preview = (
+                f"步骤「{conversation.title or conversation.step_id}」已完成"
+                if conversation.parallel_step and finished["state"] == "done"
+                else finished["answer"]
+            )
+            store.touch_session(
+                key,
+                scope=conversation.scope,
+                workspace=conversation.workspace,
+                run_id=conversation.run_id,
+                title=conversation.title,
+                preview=preview,
+                increment_count=True,
+                activate=False,
+                background=bool(conversation.parallel_step and key != conversation.scope),
+            )
         finally:
             runtime.harness_sessions.clear_turn(key)
 
@@ -378,6 +417,8 @@ async def turn_events(
             proposals = [store.public_proposal(p) for pid in proposal_ids if store and (p := store.get_proposal(pid))]
             record_operations()
             operations = [runtime.operations.get(oid) for oid in row["operation_ids"]]
+            created_run_id = getattr(editor, "created_run_id", None)
+            open_run_id = created_run_id if created_run_id and created_run_id != editor.run_id else None
             result = {
                 "type": "done",
                 "message": answer,
@@ -388,6 +429,8 @@ async def turn_events(
                 "run_updated": editor.run_updates,
                 "refresh_run": editor.refresh_run,
                 "refresh_library": editor.refresh_library,
+                "created_run_id": created_run_id,
+                "open_run_id": open_run_id,
                 "editor": editor.editor if editor.editor != editor.original else None,
                 "run_request": editor.final_run_request(),
                 "base_revision": editor.revision or base_revision,
@@ -408,6 +451,8 @@ async def turn_events(
                         row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
                     record_operations()
                     row["proposal_ids"] = list(dict.fromkeys(editor.proposal_ids))[-2:]
+                    if getattr(editor, "created_run_id", None):
+                        row["created_run_id"] = editor.created_run_id
                     try:
                         _remember(runtime.root, conversation_key, row)
                         if row.get("attachments"):
@@ -433,6 +478,10 @@ async def turn_events(
                 result["refresh_run"] = True
             if editor.refresh_library:
                 result["refresh_library"] = True
+            if getattr(editor, "created_run_id", None):
+                result["created_run_id"] = editor.created_run_id
+                if editor.created_run_id != editor.run_id:
+                    result["open_run_id"] = editor.created_run_id
         if metrics is not None:
             metrics.finish(result.get("code"))
         emit(result)

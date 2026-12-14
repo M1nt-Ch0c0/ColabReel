@@ -23,6 +23,7 @@ from urllib.parse import urljoin
 from fastapi import WebSocket, WebSocketDisconnect
 
 from ..errors import LlmError
+from ..logs import redact_secrets
 from .agent_bridge import ToolBridge, tool_event
 from .agent_tools import TOOL_LABELS, TOOLS
 from .harness_errors import HarnessError, host_disconnected_error
@@ -122,20 +123,37 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _turn_error(code: str) -> HarnessError:
+def _turn_error(code: str, message: str | None = None, *, has_images: bool = False) -> HarnessError:
+    clean_msg = redact_secrets(str(message or "")).strip()[:400] or None
     if code == "host_disconnected":
         return host_disconnected_error()
     if code == "question_expired":
         return HarnessError("revision_conflict", message="这个问题已结束，请查看最新回复", details={"reason": code})
     if code in {"session_archived", "session_blocked"}:
-        message = ("这段对话已在 DSH 中归档，请取消归档或新建对话" if code == "session_archived"
-                   else "DSH 已阻止这段对话继续，请到 DSH 查看会话状态")
-        return HarnessError("model_error", status=409, message=message, details={"reason": code})
+        default_msg = ("这段对话已在 DSH 中归档，请取消归档或新建对话" if code == "session_archived"
+                       else "DSH 已阻止这段对话继续，请到 DSH 查看会话状态")
+        return HarnessError("model_error", status=409, message=default_msg, details={"reason": code})
     if code == "turn_blocked":
-        return HarnessError("model_error", status=409, message="DSH 阻止了这轮对话", details={"reason": code})
+        return HarnessError("model_error", status=409, message=clean_msg or "DSH 阻止了这轮对话", details={"reason": code})
     if code in {"busy", "invalid_argument", "internal_error", "model_unconfigured", "turn_stopped", "turn_timeout"}:
-        return HarnessError(code)  # type: ignore[arg-type]
-    return HarnessError("model_error")
+        details = {"reason": clean_msg} if clean_msg and code == "invalid_argument" else None
+        return HarnessError(code, message=clean_msg, details=details)  # type: ignore[arg-type]
+    details: dict[str, object] = {}
+    if code and code != "model_error":
+        details["reason"] = code
+    elif has_images:
+        details["reason"] = "attachment_rejected"
+    if clean_msg:
+        return HarnessError("model_error", message=clean_msg, details=details)
+    if code and code != "model_error":
+        return HarnessError("model_error", message=f"模型请求失败（{code}）", details=details)
+    if has_images:
+        return HarnessError(
+            "model_error",
+            message="当前模型未回应或不支持图片附件，请切换支持视觉的模型或在设置中配置兜底视觉模型",
+            details=details,
+        )
+    return HarnessError("model_error", details=details)
 
 
 class DshBridge:
@@ -586,11 +604,12 @@ class DshBridge:
         if not res.get("ok"):
             code = str(res.get("code") or "")
             status = int(res.get("status") or 500)
+            msg = redact_secrets(str(res.get("error") or res.get("message") or "")).strip()[:400] or None
             if code == "model_unconfigured" or status == 400 and code == "model_unconfigured":
-                raise HarnessError("model_unconfigured")
+                raise HarnessError("model_unconfigured", message=msg)
             if status == 400 or code == "invalid_argument":
-                raise HarnessError("invalid_argument")
-            raise HarnessError("model_error")
+                raise HarnessError("invalid_argument", message=msg)
+            raise HarnessError("model_error", message=msg)
         data = res.get("data")
         if isinstance(data, dict):
             with self._lock:
@@ -626,7 +645,8 @@ class DshBridge:
             code = str(res.get("code") or "")
             if code == "model_unconfigured":
                 raise HarnessError("model_unconfigured")
-            raise LlmError(502, str(res.get("error") or "助手端模型调用失败"))
+            msg = redact_secrets(str(res.get("error") or res.get("message") or "")).strip()[:400]
+            raise LlmError(502, msg or "助手端模型调用失败")
         data = res.get("data")
         if not isinstance(data, dict):
             raise LlmError(502, "助手端返回格式异常")
@@ -748,9 +768,8 @@ class DshBridge:
                                 res = fut.result()
                                 if not res.get("ok"):
                                     code = str(res.get("code") or "model_error")
-                                    if code == "invalid_argument":
-                                        raise HarnessError("invalid_argument")
-                                    raise _turn_error(code)
+                                    msg = res.get("error") or res.get("message")
+                                    raise _turn_error(code, msg, has_images=bool(images))
                                 return answer
                         continue
 
@@ -811,7 +830,8 @@ class DshBridge:
                         continue
                     elif kind == "error":
                         code = str(ev.get("code") or "model_error")
-                        raise _turn_error(code)
+                        msg = ev.get("message") or ev.get("error") or ev.get("reason")
+                        raise _turn_error(code, msg, has_images=bool(images))
         except HarnessError:
             raise
         except Exception as exc:

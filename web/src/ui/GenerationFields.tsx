@@ -9,12 +9,21 @@ const FRAMES: [number, string][] = [[124, '5 秒'], [175, '7 秒'], [243, '10 �
 export function SizePresets({ video, width, height, change }: {
   video: boolean; width: number; height: number; change: (width: number, height: number) => void
 }) {
+  const presets = video ? VIDEO_SIZES : IMAGE_SIZES
+  const exactIndex = presets.findIndex(([, w, h]) => width === w && height === h)
+  const ratioIndex = exactIndex < 0 && width > 0 && height > 0
+    ? presets.findIndex(([label, w, h]) => !label.includes('高清') && !label.includes('预览') && width * h === height * w)
+    : -1
+  const activeIndex = exactIndex >= 0 ? exactIndex : ratioIndex
   return <div className="chips" role="group" aria-label="画幅">
-    {(video ? VIDEO_SIZES : IMAGE_SIZES).map(([label, w, h]) => <button key={label} type="button"
-      className={cx('chip', width === w && height === h && 'on')} aria-pressed={width === w && height === h}
-      title={w + ' × ' + h} onClick={() => change(w, h)}>
-      <i className="ar" style={{ width: Math.round(w / Math.max(w, h) * 13), height: Math.round(h / Math.max(w, h) * 13) }} />{label}
-    </button>)}
+    {presets.map(([label, w, h], idx) => {
+      const on = idx === activeIndex
+      return <button key={label} type="button"
+        className={cx('chip', on && 'on')} aria-pressed={on}
+        title={w + ' × ' + h} onClick={() => change(w, h)}>
+        <i className="ar" style={{ width: Math.round(w / Math.max(w, h) * 13), height: Math.round(h / Math.max(w, h) * 13) }} />{label}
+      </button>
+    })}
   </div>
 }
 

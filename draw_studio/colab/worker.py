@@ -45,6 +45,7 @@ COMFY_PORT = 8188
 COMFY_BASE_URL = f"http://127.0.0.1:{COMFY_PORT}"
 MODELS_DIR = Path("/content/models")
 LORAS_DIR = Path("/content/loras")
+REF_CACHE_DIR = Path("/content/ref_cache")
 
 if "_CACHE" not in globals():
     _CACHE: dict[str, Any] = {
@@ -1073,22 +1074,63 @@ def _read_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
     return pipe
 
 
+def _valid_sha256_hex(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    return s if re.fullmatch(r"[0-9a-f]{64}", s) else ""
+
+
+def _cache_ref_blob(src: Path, expected_hash: str) -> Path:
+    REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = REF_CACHE_DIR / f"{expected_hash}.bin"
+    if not cached.is_file() or cached.stat().st_size == 0:
+        tmp = cached.with_suffix(f".bin.{os.getpid()}.tmp")
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, cached)
+    return cached
+
+
 def _load_ref_paths(job: dict) -> list[Path]:
     if not job.get("has_image"):
         return []
     paths: list[Path] = []
-    ref_count = int(job.get("ref_count") or 0)
+    ref_hashes = job.get("ref_hashes") if isinstance(job.get("ref_hashes"), list) else []
+    ref_count = int(job.get("ref_count") or len(ref_hashes) or 0)
     if ref_count > 0:
         for idx in range(ref_count):
+            h = _valid_sha256_hex(ref_hashes[idx]) if idx < len(ref_hashes) else ""
+            if h:
+                cached = REF_CACHE_DIR / f"{h}.bin"
+                if cached.is_file() and cached.stat().st_size > 0:
+                    paths.append(cached)
+                    continue
             p = Path(f"/content/reference_{idx}.bin")
+            if not p.is_file() and idx == 0:
+                legacy = Path("/content/reference.bin")
+                if legacy.is_file():
+                    p = legacy
             if not p.is_file():
                 raise RuntimeError(f"缺少任务指定的参考图 #{idx + 1}，请重新提交素材")
-            paths.append(p)
-    if not paths:
-        legacy = Path("/content/reference.bin")
-        if legacy.exists():
-            paths.append(legacy)
+            if h and hashlib.sha256(p.read_bytes()).hexdigest() == h:
+                paths.append(_cache_ref_blob(p, h))
+            else:
+                paths.append(p)
+        return paths
+    legacy = Path("/content/reference.bin")
+    if legacy.exists():
+        paths.append(legacy)
     return paths
+
+
+def _load_last_ref_path(job: dict) -> Path:
+    h = _valid_sha256_hex(job.get("last_ref_hash"))
+    if h:
+        cached = REF_CACHE_DIR / f"{h}.bin"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached
+    last_path = Path("/content/last_frame.bin")
+    if h and last_path.is_file() and hashlib.sha256(last_path.read_bytes()).hexdigest() == h:
+        return _cache_ref_blob(last_path, h)
+    return last_path
 
 
 def _run_image_job(job: dict, hf_token: str | None) -> None:
@@ -1126,7 +1168,47 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             "generator": torch.Generator(device="cuda").manual_seed(seed),
         }
         kwargs.update(adapter.inputs(params, has_var_kw, refs, w, h, cfg, negative, variant))
-        return pipe(**kwargs).images[0]
+        step_state = {"last_t": time.monotonic(), "dts": []}
+
+        def on_step_end(*cb_args, **cb_kwargs):
+            if len(cb_args) >= 4:
+                step_idx, ret = cb_args[1], cb_args[3]
+            elif len(cb_args) == 3:
+                step_idx, ret = cb_args[0], cb_args[2]
+            else:
+                step_idx = cb_kwargs.get("step", cb_kwargs.get("step_index", 0))
+                ret = cb_kwargs.get("callback_kwargs", {})
+            now = time.monotonic()
+            dt = max(0.001, now - step_state["last_t"])
+            step_state["last_t"] = now
+            step_state["dts"].append(dt)
+            try:
+                done = max(1, min(steps, int(step_idx) + 1))
+            except (TypeError, ValueError):
+                done = len(step_state["dts"])
+            pct = max(0, min(100, round(100 * done / max(1, steps))))
+            dts = step_state["dts"]
+            sample_dts = dts[1:] if len(dts) > 1 else dts
+            avg_s = sum(sample_dts) / len(sample_dts)
+            rate_str = f"{avg_s:.1f}s/step" if avg_s >= 1.0 else f"{1.0 / max(0.001, avg_s):.2f}step/s"
+            payload = {
+                "label": "图像去噪",
+                "pct": pct,
+                "detail": f"{done}/{steps}",
+                "rate": rate_str,
+            }
+            print("IMGPROGRESS " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
+            return ret if isinstance(ret, dict) else {}
+
+        if "callback_on_step_end" in params or has_var_kw:
+            kwargs["callback_on_step_end"] = on_step_end
+        try:
+            return pipe(**kwargs).images[0]
+        except TypeError as exc:
+            if "callback_on_step_end" in kwargs and "callback_on_step_end" in str(exc):
+                kwargs.pop("callback_on_step_end", None)
+                return pipe(**kwargs).images[0]
+            raise
 
     torch.cuda.reset_peak_memory_stats()
     planner = _worker_module("image_offload")
@@ -1479,7 +1561,7 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt=None, baseline_tr
             raise RuntimeError("Ref2VA 任务缺少指定的参考视频")
         if len(ref_paths) != int(job.get("ref_count") or 0):
             raise RuntimeError("Ref2VA 任务缺少指定的参考图")
-    last_path = Path("/content/last_frame.bin")
+    last_path = _load_last_ref_path(job)
     has_first = bool(ref_paths)
     has_last = bool(job.get("has_last_image")) and last_path.exists()
 

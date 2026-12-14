@@ -68,6 +68,8 @@ class QueueJob(OpenRecord):
     error: str
     retryable: bool
     retried_as: str | None
+    workflow_run_id: NotRequired[str | None]
+    workflow_step_id: NotRequired[str | None]
 
 
 class GenerationResult(TypedDict):
@@ -306,6 +308,11 @@ class ColabStatus(OpenRecord):
     hf_token_set: bool
     refreshing: bool
     error: str
+    grabbing: NotRequired[bool]
+    grab_gpu: NotRequired[str | None]
+    grab_round: NotRequired[int | None]
+    grab_rounds: NotRequired[int | None]
+    grab_route: NotRequired[str | None]
 
 
 class AuthorizationURL(TypedDict):

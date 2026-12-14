@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from threading import Event
 
 from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
@@ -10,6 +11,76 @@ from ..generation.parameters import clamp
 from ..generation.video_reference import VIDEO_TASKS
 
 H3_SKILL_DIR = Path(__file__).resolve().parent / "prompts" / "h3"
+
+_I2VA_HEADER_RE = re.compile(
+    r"^For the target video, at 0\.00 seconds into the target video, <Picture 1> \(from \[Shot \d+\]\) is fully referenced\.?$"
+)
+_FL2VA_HEADER_RE = re.compile(
+    r"^How the reference pictures align with the target video\s*[—-]\s*"
+    r"Picture 1 \(from \[?Shot \d+\]?\) aligns with the 0\.00-second mark of the target video;\s*"
+    r"Picture 2 \(from \[?Shot \d+\]?\) aligns with the \d+\.\d{2}-second mark of the target video\.?$",
+    re.IGNORECASE,
+)
+_L2VA_HEADER_RE = re.compile(
+    r"^How the reference pictures align with the target video\s*[—-]\s*"
+    r"<?Picture 1>?\s*\(from \[?Shot \d+\]?\) aligns with the \d+\.\d{2}-second mark of the target video\.?$",
+    re.IGNORECASE,
+)
+_LOCALIZED_ALIGN_PREFIX_RE = re.compile(
+    r"^(?:[^\n]*?(?:对于目标视频|被完全参考|是视频在\s*0\.00\s*秒|参考图(?:片)?与目标视频|对齐(?:到|至).*?秒处)[^\n]*(?:\r?\n|$))+"
+)
+
+
+def _h3_timing(num_frames: int) -> tuple[int, float]:
+    frames = int(clamp(num_frames or DEFAULTS["video"]["num_frames"], LIMITS["frames_min"], LIMITS["frames_max"]))
+    frames += (5 - frames) % 17
+    return frames, round(frames / 24.0, 2)
+
+
+def normalize_h3_prompt(
+    raw: str,
+    *,
+    workflow: str = "fl2va",
+    num_frames: int = 124,
+    has_first_image: bool = True,
+    has_last_image: bool = False,
+) -> str:
+    """Ensure MiniMax-H3 I2VA/FL2VA/L2VA outputs use the required verbatim English alignment header."""
+    text = str(raw or "").strip()
+    if not text or workflow != "fl2va" or (not has_first_image and not has_last_image):
+        return text
+
+    _, duration_s = _h3_timing(num_frames)
+    if has_first_image and has_last_image:
+        header = (
+            "How the reference pictures align with the target video — "
+            f"Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; "
+            f"Picture 2 (from Shot 1) aligns with the {duration_s:.2f}-second mark of the target video."
+        )
+        valid_re = _FL2VA_HEADER_RE
+    elif has_last_image:
+        header = (
+            "How the reference pictures align with the target video — "
+            f"<Picture 1> (from [Shot 1]) aligns with the {duration_s:.2f}-second mark of the target video."
+        )
+        valid_re = _L2VA_HEADER_RE
+    else:
+        header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+        valid_re = _I2VA_HEADER_RE
+
+    body_match = re.search(r"(?:^|\n)\s*(integrated_multimodal_description\s*:)", text, re.IGNORECASE)
+    if body_match:
+        preamble = text[: body_match.start()].strip()
+        body = text[body_match.start() :].lstrip("\r\n ")
+        if preamble and valid_re.fullmatch(preamble):
+            return f"{preamble}\n\n{body}"
+        return f"{header}\n\n{body}"
+
+    prefix_match = _LOCALIZED_ALIGN_PREFIX_RE.match(text)
+    if prefix_match:
+        rest = text[prefix_match.end() :].lstrip("\r\n ")
+        return f"{header}\n\n{rest}" if rest else header
+    return text
 
 
 @dataclass
@@ -66,9 +137,7 @@ def build_rewrite_prompt(
 ) -> tuple[str, str, str]:
     """Build `(system_prompt, user_text, format_label)` for Studio prompt rewriting."""
     wf = workflow if workflow in {row["id"] for row in VIDEO_WORKFLOWS} else "t2va"
-    frames = int(clamp(num_frames or DEFAULTS["video"]["num_frames"], LIMITS["frames_min"], LIMITS["frames_max"]))
-    frames += (5 - frames) % 17
-    duration_s = round(frames / 24.0, 2)
+    frames, duration_s = _h3_timing(num_frames)
 
     if mode == "video":
         if wf == "ref2va":
@@ -142,7 +211,7 @@ def build_rewrite_prompt(
                 "  integrated_multimodal_description: [Shot 1] ...\n"
                 "  overall_soundscape: ...\n"
                 "  non_diegetic_music: ...\n"
-                "- Write in English (preserve original language only inside <d>[Language] ...</d> dialogue/lyrics and quoted on-screen text).\n"
+                "- Write EVERYTHING (including the alignment header line and all section headers/descriptions) verbatim in English, even if the user request is in Chinese (preserve original language only inside <d>[Language] ...</d> dialogue/lyrics and quoted on-screen text). NEVER translate the alignment header line into Chinese.\n"
                 "- When keyframe image(s) are attached, ground the visual style, appearance, clothing, lighting, and spatial layout accurately in those images.\n"
                 "- Do NOT output explanations, markdown code fences, extra headings, or negative prompts."
             )

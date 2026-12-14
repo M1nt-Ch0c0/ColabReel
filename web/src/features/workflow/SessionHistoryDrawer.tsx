@@ -64,7 +64,7 @@ export function SessionHistoryDrawer({
   }, [confirmDeleteKey])
 
   const filtered = useMemo(() => {
-    const list = sessions ?? []
+    const list = (sessions ?? []).filter(s => !s.background)
     const byScope = filterScope === 'here' ? list.filter(s => s.scope === scopeKey) : list
     const q = search.trim().toLowerCase()
     if (!q) return byScope

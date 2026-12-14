@@ -380,7 +380,7 @@ export function selectPollInterval({ status }: Store) {
 }
 
 export function isGrabbing(status: Status | null) {
-  return status?.phase === 'starting' && !status.current
+  return !!status?.colab.grabbing || (status?.phase === 'starting' && !status.current)
 }
 
 export function needsGpuGrab({ status, cfg }: Pick<Store, 'status' | 'cfg'>) {

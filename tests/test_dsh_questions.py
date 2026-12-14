@@ -101,3 +101,27 @@ class DshQuestionTests(unittest.TestCase):
                 future.result(timeout=5)
             self.assertIn(raised.exception.code, ("host_disconnected", "plugin_unavailable"))
             self.assertFalse(self.rt.dsh._questions)
+
+    def test_error_messages_propagate_from_stream_and_rpc_and_image_rejections(self):
+        from draw_studio.workflows.dsh_daemon import _turn_error
+
+        # 1. Stream error event propagates actionable message (instead of generic "模型这次没有回应")
+        response = self.request("turn", {"message": "MODEL_FAIL", "workspace": "image", "composer_scope": self.key})
+        final = [json.loads(line) for line in response.iter_lines()][-1]
+        self.assertEqual(final["code"], "model_error")
+        self.assertEqual(final["message"], "Model request failed")
+
+        # 2. _turn_error preserves explicit message, redacts secrets, and explains attachment rejection when empty
+        secret_err = _turn_error("model_error", "vision unsupported sk-secret123?token=abc")
+        self.assertEqual(secret_err.code, "model_error")
+        self.assertIn("vision unsupported", secret_err.message)
+        self.assertNotIn("abc", secret_err.message)
+
+        attach_err = _turn_error("model_error", None, has_images=True)
+        self.assertEqual(attach_err.code, "model_error")
+        self.assertIn("图片附件", attach_err.message)
+
+        coded_err = _turn_error("attachment_unsupported", None, has_images=True)
+        self.assertEqual(coded_err.code, "model_error")
+        self.assertIn("attachment_unsupported", coded_err.message)
+        self.assertEqual(coded_err.details.get("reason"), "attachment_unsupported")
