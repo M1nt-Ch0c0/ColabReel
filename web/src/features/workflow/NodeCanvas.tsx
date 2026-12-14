@@ -1,11 +1,27 @@
 import { Clapperboard, Film, GripHorizontal, ImageIcon, Images, PanelsTopLeft, ScanSearch, Scissors, Unplug, WandSparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react'
-import type { StepCatalogItem, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
-import { cx } from '../../lib/util'
+import type { Progress, Status, StepCatalogItem, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
+import { clamp, cx } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
 import { wirePath } from './wirePath'
 import { accepts, coordinate, layout, newNode, NODE_WIDTH, OUTPUT_LABEL, setSource, sockets, type Point, type Socket } from './workflowGraph'
+
+export function formatJobProgress(progress?: Progress | null): string {
+  if (!progress) return ''
+  const head = [progress.label, progress.pct != null ? `${Math.round(progress.pct)}%` : ''].filter(Boolean).join(' ')
+  return [head, progress.detail, progress.rate].filter(Boolean).join(' · ')
+}
+
+export function activeStepJob(step: WfStep, status?: Status | null) {
+  if (!status || (step.type !== 'image_gen' && step.type !== 'video_gen')) return null
+  const mode = step.type === 'image_gen' ? 'image' : 'video'
+  const jobs = status.running?.length ? status.running : (status.current ? [status.current] : [])
+  const ep = typeof step.config?.runtime_endpoint === 'string' ? step.config.runtime_endpoint.trim() : ''
+  return jobs.find(j => j.mode === mode && (!ep || j.runtime_endpoint === ep) && j.progress)
+    || jobs.find(j => j.mode === mode && j.progress)
+    || (status.current?.mode === mode ? status.current : null)
+}
 
 export const NODE_ICONS = { asset_input: Images, llm_script: Clapperboard, web_asset_fetch: ScanSearch, image_gen: ImageIcon,
   h3_prompt: WandSparkles, video_gen: Film, video_stitch: Scissors }
@@ -27,14 +43,21 @@ function hitSocket(x: number, y: number): Socket | undefined {
     slot: el.dataset.slot === undefined ? undefined : Number(el.dataset.slot) }
 }
 
-export function NodeCanvas({ wf, change, scale, disabled, selected, select, inspect, run, fields }: {
-  wf: WfDef; change: (wf: WfDef) => void; scale: number; disabled: boolean; selected: string; select: (id: string) => void
+export function NodeCanvas({ wf, change, scale, onScaleChange, fitSignal, autoFitKey, disabled, selected, select, inspect, run, fields }: {
+  wf: WfDef; change: (wf: WfDef) => void; scale: number; onScaleChange?: (scale: number) => void
+  fitSignal?: number; autoFitKey?: string
+  disabled: boolean; selected: string; select: (id: string) => void
   inspect: (id: string) => void; run?: WfRun; fields: Map<string, ReactNode>
 }) {
   const catalog = useStore(s => s.wfData?.step_catalog), toast = useStore(s => s.toast)
+  const appStatus = useStore(s => s.status)
   const view = useRef<HTMLDivElement>(null), plane = useRef<HTMLDivElement>(null)
   const gesture = useRef<Gesture | null>(null), suppressClick = useRef(false)
   const scrollFrame = useRef(0), pointer = useRef<Point | null>(null)
+  const pendingCenter = useRef<{ cx: number; cy: number } | null>(null)
+  const autoFittedKey = useRef('')
+  const prevFitSignal = useRef(fitSignal ?? 0)
+  const [centerSeq, setCenterSeq] = useState(0)
   const [preview, setPreview] = useState<Preview>()
   const [armed, setArmed] = useState<Socket>()
   const [heights, setHeights] = useState(new Map<string, number>())
@@ -73,6 +96,68 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
   }))
   const width = Math.max(680, ...Array.from(drawn.values(), p => p.x + NODE_WIDTH + 160))
   const height = Math.max(360, ...Array.from(drawn, ([id, p]) => p.y + (heights.get(id) ?? 280) + 100))
+
+  function fitToCanvas(minScale = 0.25, onlyIfOverflow = false) {
+    const box = view.current
+    if (!box) return
+    if (!wf.steps.length) {
+      if (!onlyIfOverflow) {
+        onScaleChange?.(1)
+        box.scrollTo({ left: 0, top: 0, behavior: 'auto' })
+      }
+      return
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const step of wf.steps) {
+      const p = drawn.get(step.id)
+      if (!p) continue
+      const h = heights.get(step.id) ?? 280
+      if (p.x < minX) minX = p.x
+      if (p.y < minY) minY = p.y
+      if (p.x + NODE_WIDTH > maxX) maxX = p.x + NODE_WIDTH
+      if (p.y + h > maxY) maxY = p.y + h
+    }
+    if (!Number.isFinite(minX)) return
+    const vw = box.clientWidth, vh = box.clientHeight
+    if (!(vw >= 80 && vh >= 80)) return
+    const contentW = Math.max(1, maxX - minX)
+    const contentH = Math.max(1, maxY - minY)
+    if (onlyIfOverflow && contentW <= vw - 32 && contentH <= vh - 32) return
+    const pad = 24
+    const raw = Math.min((vw - pad * 2) / contentW, (vh - pad * 2) / contentH, 1)
+    const nextScale = clamp(Math.floor(raw * 100) / 100, minScale, 1)
+    pendingCenter.current = { cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 }
+    setCenterSeq(v => v + 1)
+    onScaleChange?.(nextScale)
+  }
+
+  useLayoutEffect(() => {
+    const target = pendingCenter.current
+    const box = view.current
+    if (!target || !box) return
+    pendingCenter.current = null
+    box.scrollTo({
+      left: Math.max(0, target.cx * scale - box.clientWidth / 2),
+      top: Math.max(0, target.cy * scale - box.clientHeight / 2),
+      behavior: 'auto',
+    })
+  }, [scale, centerSeq])
+
+  useLayoutEffect(() => {
+    const next = fitSignal ?? 0
+    if (next > prevFitSignal.current) {
+      prevFitSignal.current = next
+      fitToCanvas(0.2)
+    }
+  })
+
+  useLayoutEffect(() => {
+    if (!autoFitKey || autoFittedKey.current === autoFitKey) return
+    if (wf.steps.length < 4 || selected) return
+    if (!wf.steps.every(s => heights.has(s.id))) return
+    autoFittedKey.current = autoFitKey
+    fitToCanvas(0.45, true)
+  }, [autoFitKey, wf.steps, heights, selected]) // eslint-disable-line react-hooks/exhaustive-deps
   const anchor = (socket: Socket) => {
     const p = drawn.get(socket.step)!
     const out = socket.field === 'output'
@@ -325,7 +410,11 @@ export function NodeCanvas({ wf, change, scale, disabled, selected, select, insp
                     <Unplug size={12} /></button>}
                 </div>)}
               </div>
-              {state?.progress && <small className="graph-progress">{state.progress}</small>}
+              {(() => {
+                const jobProgress = state?.status === 'running' ? formatJobProgress(activeStepJob(step, appStatus)?.progress) : ''
+                const text = jobProgress || state?.progress
+                return text ? <small className="graph-progress">{text}</small> : null
+              })()}
               {fields.get(step.id)}
             </article>
           })}

@@ -114,6 +114,7 @@ export interface ColabStatus {
   checked_at?: number
   sessions: ColabSession[]; any_running: boolean; eligible_gpus: string[]; eligible_tpus: string[]
   gpu_health: Record<string, GpuHealth>; hf_token_set: boolean; refreshing: boolean; error: string
+  grabbing?: boolean; grab_gpu?: string | null; grab_round?: number | null; grab_rounds?: number | null; grab_route?: string | null
 }
 export type ProxyProfile = Wire['ProxyInfo']
 export type ProxyProfileBody = Wire['ProfileInput']
@@ -239,15 +240,16 @@ export type AgentEvent =
   | { type: 'started'; model: string }
   | { type: 'session'; state?: 'new' | 'reused' | 'resumed'; process_id?: number; key?: string; title?: string }
   | ({ type: 'tool'; operations?: Operation[]; composer_patch?: ComposerPatch; run_updated?: RunShotUpdate[];
-      refresh_run?: boolean; refresh_library?: boolean } & AgentTool)
+      refresh_run?: boolean; refresh_library?: boolean; created_run_id?: string | null; open_run_id?: string | null } & AgentTool)
   | { type: 'heartbeat' }
   | ({ type: 'question' } & AgentQuestionBatch)
   | { type: 'question_resolved'; request_id: string; outcome: 'answered' | 'cancelled'; answers?: AgentQuestionAnswer[] }
   | { type: 'text_delta'; text: string }
   | { type: 'error'; code: AgentErrorCode; message: string; reason?: 'session_archived' | 'session_blocked'; attachments?: ChatImageRef[]; run_updated?: RunShotUpdate[];
-      refresh_run?: boolean; refresh_library?: boolean }
+      refresh_run?: boolean; refresh_library?: boolean; created_run_id?: string | null; open_run_id?: string | null }
   | { type: 'done'; message: string; editor: EditorSnapshot | null; run_request: AgentRunRequest | null; base_revision: string | null;
       proposals?: Proposal[]; run_updated?: RunShotUpdate[]; refresh_run?: boolean; refresh_library?: boolean;
+      created_run_id?: string | null; open_run_id?: string | null;
       operations?: Operation[]; composer_patch?: ComposerPatch | null; mask_editor?: MaskEditorHint | null; attachments?: ChatImageRef[] }
 export interface StepState { status: StepStatus; started_at: number | null; finished_at: number | null; progress: string; output: Record<string, any>; error: string }
 export interface WfRun {

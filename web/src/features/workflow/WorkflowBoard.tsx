@@ -1,9 +1,9 @@
-import { ChevronDown, ChevronRight, CircleAlert, Copy, GitBranch, MessageSquare, Minus, Pencil, Play, Plus, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronRight, CircleAlert, Copy, GitBranch, Maximize2, MessageSquare, Minus, Pencil, Play, Plus, Trash2 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useState } from 'react'
-import { api, media, showPromptChat } from '../../api/client'
+import { api, media } from '../../api/client'
 import type { WfDef, WfRun } from '../../api/types'
-import { copyText } from '../../lib/util'
+import { clamp, copyText } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { expand, instant } from '../../ui/motion'
 import { AGENT_COPY as C } from './agentCopy'
@@ -120,14 +120,6 @@ export function WorkflowBoard({ binding, change, selection, run, local, onAct, r
   local?: (id: string) => DraftFiles; onAct?: RunAction; remove: (id: string) => void
 }) {
   const wf = binding.editor.workflow
-  const executing = wf.steps.find(step => (step.type === 'llm_script' || step.type === 'h3_prompt') &&
-    (run?.step_states[step.id]?.status === 'running' || run?.current_step_id === step.id))
-  useEffect(() => {
-    if (run?.id && (executing?.type === 'llm_script' || executing?.type === 'h3_prompt')) {
-      showPromptChat(run.id)
-      return () => { showPromptChat(run.id, true) }
-    }
-  }, [run?.id, executing?.id, executing?.type])
   const disabled = !!binding.locked || binding.status === 'running'
   const { selected, select, ask } = selection
   const current = wf.steps.find(step => step.id === selected)
@@ -138,6 +130,7 @@ export function WorkflowBoard({ binding, change, selection, run, local, onAct, r
     shots.some(row => row?.shot_id === selection.shot?.id) ? selection.shot : undefined
   const [showVars, setShowVars] = useState(false)
   const [scale, setScale] = useState(1)
+  const [fitSignal, setFitSignal] = useState(0)
   const variablesId = useId()
   const rounds = useStore(s => s.rounds)
   const refs = wf.steps.filter(step => step.type === 'asset_input').flatMap(step => {
@@ -183,15 +176,20 @@ export function WorkflowBoard({ binding, change, selection, run, local, onAct, r
           {C.board.variables}<span className="tabular">{Object.keys(wf.variables ?? {}).length}</span><ChevronDown size={13} />
         </button>
         <div className="graph-zoom">
-          <button className="iconbtn sm" aria-label={C.board.zoomOut} disabled={scale <= .5} onClick={() => setScale(value => value - .25)}><Minus size={14} /></button>
+          <button className="iconbtn sm" aria-label={C.board.zoomOut} disabled={scale <= .25} onClick={() => setScale(value => clamp(Math.round((value - .25) * 100) / 100, .25, 1.5))}><Minus size={14} /></button>
           <button className="graph-scale tabular" aria-label={C.board.zoomReset} onClick={() => setScale(1)}>{C.board.zoomValue(scale)}</button>
-          <button className="iconbtn sm" aria-label={C.board.zoomIn} disabled={scale >= 1.5} onClick={() => setScale(value => value + .25)}><Plus size={14} /></button>
+          <button className="iconbtn sm" aria-label={C.board.zoomIn} disabled={scale >= 1.5} onClick={() => setScale(value => clamp(Math.round((value + .25) * 100) / 100, .25, 1.5))}><Plus size={14} /></button>
+          <button className="graph-fit" aria-label={C.board.zoomFit} title={C.board.zoomFit} disabled={!wf.steps.length} onClick={() => setFitSignal(v => v + 1)}>
+            <Maximize2 size={13} /><span>{C.board.zoomFit}</span>
+          </button>
         </div>
       </header>
       <AnimatePresence initial={false}>
         {showVars && <Variables key="variables" id={variablesId} workflow={wf} change={change} disabled={disabled} />}
       </AnimatePresence>
-      <NodeCanvas wf={wf} change={change} scale={scale} disabled={disabled} selected={current?.id || ''} select={select} inspect={inspect}
+      <NodeCanvas wf={wf} change={change} scale={scale} onScaleChange={setScale} fitSignal={fitSignal}
+        autoFitKey={run?.id || binding.draftId || wf.id || 'draft'}
+        disabled={disabled} selected={current?.id || ''} select={select} inspect={inspect}
         run={run} fields={nodeFields} />
       {refs.length > 0 && <div className="graph-refs" aria-label={C.board.refs}>
         {refs.map(({ step, src }, index) => <button key={step.id + ':' + index}

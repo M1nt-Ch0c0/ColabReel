@@ -152,7 +152,9 @@ function GrabBox() {
   const c = st.colab
   const lim = cfg.limits
   const grabbing = submitting || isGrabbing(st)
-  const progress = st.phase === 'starting' ? st.grab : null
+  const progress = st.phase === 'starting' ? st.grab
+    : c.grabbing ? { gpu: c.grab_gpu || '', round: c.grab_round || 0, rounds: c.grab_rounds || 0, route: c.grab_route || '' }
+    : null
   const failed = !submitting && st.phase === 'error' && st.grab
   const waiting = st.queue.filter(job => job.stage === 'waiting_for_gpu').length
   const selectedGpus = cfg.gpus.filter(g => savedPool.includes(g.id))

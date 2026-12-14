@@ -1,6 +1,7 @@
 """Real pointer, keyboard and touch editing against the production workflow API."""
 import json
 import threading
+import time
 from unittest.mock import patch
 
 from selenium.webdriver.common.actions.action_builder import ActionBuilder
@@ -341,3 +342,187 @@ def test_legacy_mode_and_manual_clips_keep_inactive_sources():
         wait.until(EC.element_to_be_clickable(manual)).send_keys(SHORTCUT, "a", Keys.NULL, Keys.BACKSPACE, Keys.TAB)
         assert Select(wait.until(EC.element_to_be_clickable(clips))).first_selected_option.get_property("value") == "follow"
         wait.until(lambda _: config("cut")["clip_round_ids"] == [])
+
+
+def test_markdown_tables_size_ratio_fit_and_mobile_clearance():
+    async def table_reply(payload, emit):
+        text = (
+            "已整理分镜表：\n\n"
+            "| 镜头 | 景别 | 时长 |\n"
+            "|---|---|---|\n"
+            "| 1 | **远景** | 5s |\n"
+            "| 2 | 特写 | 5s |\n\n"
+            "```text\n| raw | pipe |\n|---|---|\n```\n"
+        )
+        await emit({"type": "text_delta", "text": text})
+        return text
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=table_reply):
+        # 1. SizePresets ratio highlight: 768x512 -> 3:2; 1536x1024 -> 3:2 高清 only
+        run = rt.workflows.create_run({"workflow": {"name": "画幅与画布", "steps": [
+            {"id": "img_ratio", "name": "比例图", "type": "image_gen", "config": {"width": 768, "height": 512}},
+            {"id": "img_hd", "name": "高清图", "type": "image_gen", "config": {"width": 1536, "height": 1024}},
+        ]}})
+        driver.get(f"{url}/?workflow={run['id']}")
+        wait = WebDriverWait(driver, 12)
+        for step_id, expected_title, unpressed_title in [
+            ("img_ratio", "1152 × 768", "1536 × 1024"),
+            ("img_hd", "1536 × 1024", "1152 × 768"),
+        ]:
+            header = wait.until(EC.element_to_be_clickable((By.ID, f"workflow-step-{step_id}")))
+            header.click()
+            step_li = driver.find_element(By.XPATH, f"//li[.//*[@id='workflow-step-{step_id}']]")
+            wait.until(lambda _: step_li.find_element(By.CSS_SELECTOR, f'[aria-label="画幅"] button[title="{expected_title}"]').get_attribute("aria-pressed") == "true")
+            assert step_li.find_element(By.CSS_SELECTOR, f'[aria-label="画幅"] button[title="{unpressed_title}"]').get_attribute("aria-pressed") == "false"
+
+        # 2. NodeCanvas Fit button & 7-node auto-fit at 1440x1000
+        driver.find_element(By.XPATH, "//aside[contains(@class,'wf-side')]//b[normalize-space(.)='长视频 Agent 流水线']").click()
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".graph-node")) == 7)
+        wait.until(lambda d: int(d.find_element(By.CSS_SELECTOR, ".graph-scale").text.rstrip("%")) < 100)
+        driver.find_element(By.CSS_SELECTOR, ".graph-scale").click()
+        wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".graph-scale").text == "100%")
+        driver.find_element(By.CSS_SELECTOR, 'button[aria-label="适应画布"]').click()
+        wait.until(lambda d: int(d.find_element(By.CSS_SELECTOR, ".graph-scale").text.rstrip("%")) < 100)
+        assert driver.execute_script("""
+            const v = document.querySelector('.graph-viewport').getBoundingClientRect();
+            return Array.from(document.querySelectorAll('.graph-node')).every(n => {
+                const r = n.getBoundingClientRect();
+                return r.left >= v.left - 2 && r.right <= v.right + 2 && r.top >= v.top - 2 && r.bottom <= v.bottom + 2;
+            });
+        """)
+
+        # 3. ChatMarkdown table rendering + code block preservation
+        driver.find_element(By.CSS_SELECTOR, ".agent-launch").click()
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("请列个分镜表", Keys.ENTER)
+        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".agent-markdown table tbody tr")))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        ths = driver.find_elements(By.CSS_SELECTOR, ".agent-markdown table thead th")
+        assert [th.get_attribute("textContent") for th in ths] == ["镜头", "景别", "时长"]
+        assert [th.text for th in ths] == ["镜头", "景别", "时长"], driver.find_element(By.CSS_SELECTOR, ".agent-markdown").get_attribute("outerHTML")
+        assert driver.find_element(By.CSS_SELECTOR, ".agent-markdown table tbody td strong").text == "远景"
+        assert "| raw | pipe |" in driver.find_element(By.CSS_SELECTOR, ".agent-markdown pre code").text
+
+        # 4. Mobile bottom clearance & Topbar 待审核 pill at 390x844
+        paused = rt.workflows.create_run({"topic": "移动端", "workflow": {"name": "移动端审核", "steps": [
+            {"id": "s1", "name": "步骤一", "type": "llm_script", "pause_after": True},
+            {"id": "s2", "name": "步骤二", "type": "image_gen", "config": {"scenes_from": "s1"}},
+            {"id": "s3", "name": "步骤三", "type": "video_gen", "config": {"scenes_from": "s1", "keyframe_from": "s2"}},
+        ]}})
+        with patch.object(rt.workflows, "_run_step", return_value={"scenes": [{"title": "S1", "keyframe_prompt": "p1"}]}):
+            rt.workflows.start_run(paused["id"])
+            wait.until(lambda _: rt.workflows.get_run(paused["id"])["status"] == "paused")
+        driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+        driver.get(f"{url}/?workflow={paused['id']}")
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".nav-badge.warn"), "待审核"))
+        assert driver.execute_script("""
+            const bar = document.querySelector('.topbar');
+            const badge = document.querySelector('.nav-badge.warn').getBoundingClientRect();
+            const bg = document.querySelector('.topbar .seg-bg').getBoundingClientRect();
+            const wfMain = document.querySelector('.wf-main');
+            wfMain.scrollTop = wfMain.scrollHeight;
+            const actions = document.querySelector('.topbar-actions').getBoundingClientRect();
+            const lastBlock = document.querySelector('.wf-main > .run > :last-child').getBoundingClientRect();
+            return bar.scrollWidth <= bar.clientWidth + 1 && badge.bottom <= bg.top + 1 && lastBlock.bottom <= actions.top + 1;
+        """)
+        # Verify mobile assistant sheet opens scrolled to bottom without spurious 回到最新
+        driver.find_element(By.CSS_SELECTOR, ".agent-launch").click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="sheet"] .agent-log')))
+        assert not driver.find_elements(By.CSS_SELECTOR, ".agent-jump")
+
+
+def test_paused_auto_expand_live_progress_draft_auto_open_and_grab_status():
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+        # 1. ISS-005 & ISS-008: paused run auto-expands review step & filters background exchanges
+        run = rt.workflows.create_run({"topic": "自动展开", "workflow": {"name": "审核与进度", "steps": [
+            {"id": "script", "name": "分镜脚本", "type": "llm_script", "pause_after": True},
+            {"id": "clips", "name": "生成片段", "type": "video_gen", "config": {"scenes_from": "script"}},
+        ]}})
+        rid = run["id"]
+        with patch.object(rt.workflows, "_run_step", return_value={"scenes": [{"title": "S1", "keyframe_prompt": "initial cue"}]}):
+            rt.workflows.start_run(rid)
+            WebDriverWait(driver, 10).until(lambda _: rt.workflows.get_run(rid)["status"] == "paused")
+
+        # Seed a background exchange in the run's conversation to verify frontend filtering
+        from draw_studio.workflows.copilot import _remember
+        _remember(rt.root, rid, {
+            "id": "bg_turn_1", "user": "内部步骤", "answer": '{"raw_json": true}',
+            "tools": [], "state": "done", "background": True, "step_id": "script",
+        })
+
+        driver.get(f"{url}/?workflow={rid}")
+        wait = WebDriverWait(driver, 12)
+        script_hdr = wait.until(EC.presence_of_element_located((By.ID, "workflow-step-script")))
+        assert script_hdr.get_attribute("aria-expanded") == "true"
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, 'textarea[aria-label="关键帧提示词"]')))
+        # Collapse then click 检查步骤与产出 -> re-expands
+        script_hdr.click()
+        wait.until(lambda _: script_hdr.get_attribute("aria-expanded") == "false")
+        driver.find_element(By.CSS_SELECTOR, ".wf-review button").click()
+        wait.until(lambda _: script_hdr.get_attribute("aria-expanded") == "true")
+
+        # Verify background exchange is filtered from interactive assistant chat
+        driver.find_element(By.CSS_SELECTOR, ".agent-launch").click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-empty")))
+        assert "raw_json" not in driver.find_element(By.CSS_SELECTOR, ".agent-log").text
+        driver.find_element(By.CSS_SELECTOR, ".agent-head > button:last-child").click()
+
+        # 2. ISS-007 & ISS-011: active grab state in Topbar + job progress inside running StepCard
+        fake_report = {
+            **rt.colab.status_report(),
+            "grabbing": True, "grab_gpu": "A100", "grab_round": 1, "grab_rounds": 3, "grab_route": "direct",
+        }
+        fake_job = {
+            "id": "j_live_1", "status": "running", "mode": "video", "engine": "diffusers", "comfy": None,
+            "model": "MiniMax-H3", "workflow": "fl2va", "gpu": "A100", "held_only": True, "runtime_endpoint": "",
+            "width": 1280, "height": 768, "steps": 24, "seed": 1, "prompt": "clip",
+            "created_at": int(time.time()), "started_at": int(time.time()), "finished_at": None,
+            "stage": "generating", "progress": {"label": "H3 去噪", "pct": 71, "detail": "17/24", "rate": "1.2s/it"},
+            "round_id": None, "boot_s": None, "infer_s": None, "error": "", "retryable": False, "retried_as": None,
+        }
+        entered, release = threading.Event(), threading.Event()
+        orig_run_step = rt.workflows._run_step
+
+        def slow_video(run_obj, step_obj, *args, **kwargs):
+            if step_obj["id"] == "clips":
+                entered.set()
+                assert release.wait(15)
+                return {"items": [], "round_ids": []}
+            return orig_run_step(run_obj, step_obj, *args, **kwargs)
+
+        with patch.object(rt.colab, "status_report", return_value=fake_report), \
+             patch.object(rt.studio, "snapshot", return_value={
+                 "phase": "generating", "error": "", "error_id": None, "active_gpu": "A100",
+                 "idle_minutes": 10, "idle_deadline": None, "current": fake_job, "running": [fake_job],
+                 "queue": [], "history": [], "releasing_endpoints": [],
+             }), \
+             patch.object(rt.workflows, "_run_step", side_effect=slow_video):
+            try:
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".compute-state"), "正在抢卡 · A100 (1/3)"))
+                driver.find_element(By.XPATH, "//div[contains(@class,'run-head')]//button[contains(.,'继续')]").click()
+                assert entered.wait(8)
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title"), "H3 去噪 71% · 17/24 · 1.2s/it"))
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".step.s-running .step-live-progress"), "H3 去噪 71% · 17/24 · 1.2s/it"))
+            finally:
+                release.set()
+        wait.until(lambda _: rt.workflows.get_run(rid)["status"] != "running")
+
+        # 3. ISS-006: studio_create_draft from DraftCanvas auto-opens new wr_* run & preserves chat
+        driver.find_element(By.XPATH, "//aside[contains(@class,'wf-side')]//button[contains(.,'用助手创建工作流')]").click()
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        payload = {"template_id": "builtin:storyboard-short", "topic": "雨夜街角三镜"}
+        box.send_keys("USE_CREATIVE_TOOL " + json.dumps(["studio_create_draft", payload]), Keys.ENTER)
+        wait.until(lambda d: "workflow=wr_" in d.current_url and d.current_url.split("workflow=")[1].split("&")[0] != rid)
+        new_rid = driver.current_url.split("workflow=")[1].split("&")[0]
+        assert rt.workflows.get_run(new_rid)["topic"] == "雨夜街角三镜"
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "USE_CREATIVE_TOOL"))
+        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".agent-log .agent-applied")))
+
+        # From an existing RunCanvas, studio_create_draft renders a one-click 打开草稿 button
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("USE_CREATIVE_TOOL " + json.dumps(["studio_create_draft", {"template_id": "builtin:multi-shot-concept", "topic": "第二份草稿"}]), Keys.ENTER)
+        open_btn = wait.until(EC.element_to_be_clickable((By.XPATH, "//div[contains(@class,'agent-log')]//button[normalize-space(.)='打开草稿']")))
+        open_btn.click()
+        wait.until(lambda d: "workflow=wr_" in d.current_url and d.current_url.split("workflow=")[1].split("&")[0] not in (rid, new_rid))
+        second_rid = driver.current_url.split("workflow=")[1].split("&")[0]
+        assert rt.workflows.get_run(second_rid)["topic"] == "第二份草稿"

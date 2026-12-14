@@ -155,6 +155,7 @@ const S: State = {
     any_running: true, eligible_gpus: ['A100', 'H100', 'G4', 'L4', 'T4'], eligible_tpus: [],
     gpu_health: { A100: { status: 'ok', at: sec() - 240 }, H100: { status: 'unavailable', at: sec() - 900, code: 503 } },
     hf_token_set: true, refreshing: false, error: '',
+    grabbing: false, grab_gpu: null, grab_round: 0, grab_rounds: 0, grab_route: '',
   },
   proxy: {
     active: 'primary',
@@ -317,12 +318,18 @@ function startGrab(options: GrabOptions, automatic = false) {
   const attempt = ++grabSequence
   automaticGrab = automatic
   S.phase = 'starting'; S.error = ''; S.idleDeadline = null
-  S.grab = { gpu: target, round: 1, rounds: poll_rounds || 1,
-    route: S.proxy.profiles.find(profile => profile.id === S.proxy.active)?.label || '' }
+  const route = S.proxy.profiles.find(profile => profile.id === S.proxy.active)?.label || ''
+  S.grab = { gpu: target, round: 1, rounds: poll_rounds || 1, route }
+  S.colab.grabbing = true
+  S.colab.grab_gpu = target
+  S.colab.grab_round = 1
+  S.colab.grab_rounds = poll_rounds || 1
+  S.colab.grab_route = route
   log(`开始抢卡：${gpu_pool.join(' → ')} · ${poll_rounds || 1} 轮${poll_all_proxies ? ' · 全部代理' : ''}`)
   setTimeout(() => {
     if (attempt !== grabSequence) return
     S.grab = null
+    S.colab.grabbing = false; S.colab.grab_gpu = null; S.colab.grab_round = 0; S.colab.grab_rounds = 0; S.colab.grab_route = ''
     S.colab.sessions = [{ name: `colab-${target.toLowerCase()}-${uid('')}`, gpu: target, shape: 'HIGH_RAM', endpoint: `https://colab.example/${target.toLowerCase()}` }]
     S.colab.any_running = true; S.colab.rate_per_hour = target === 'H100' ? 6.4 : target === 'T4' ? 1.1 : 3.2
     S.colab.gpu_health[target] = { status: 'ok', at: sec() }
@@ -333,9 +340,10 @@ function startGrab(options: GrabOptions, automatic = false) {
 }
 
 function stopGrab() {
-  if (!S.grab) return
+  if (!S.grab && !S.colab.grabbing) return
   ++grabSequence
   S.grab = null
+  S.colab.grabbing = false; S.colab.grab_gpu = null; S.colab.grab_round = 0; S.colab.grab_rounds = 0; S.colab.grab_route = ''
   pump()
 }
 
@@ -610,7 +618,7 @@ function driveRun(r: WfRun, fromId?: string, single = false) {
       try {
         ss.output = stampOutput(r, st, execStep(r, st)); ss.status = 'done'; ss.finished_at = sec(); ss.progress = ''
         if (st.type === 'llm_script' || st.type === 'h3_prompt') {
-          rememberWriting(r.id, 'workflow', st.name, JSON.stringify(ss.output, null, 2))
+          rememberWriting(r.id, 'workflow', st.name, JSON.stringify(ss.output, null, 2), [], writingKey(r.id)!, { background: true, step_id: st.id })
         }
         wfLog(r, `步骤「${st.name}」完成`)
       } catch (e) {
@@ -736,13 +744,15 @@ function writingKey(scope: string, requested?: string | null) {
   return [...mockSessions.values()].find(s => s.scope === scope && s.active)?.key ?? scope
 }
 
-function rememberWriting(scope: string, workspace: AgentSession['workspace'], user: string, answer: string, cards: Proposal[] = [], key = writingKey(scope)!) {
+function rememberWriting(scope: string, workspace: AgentSession['workspace'], user: string, answer: string, cards: Proposal[] = [], key = writingKey(scope)!, opts?: { background?: boolean; step_id?: string }) {
   const previous = mockSessions.get(key)
+  const bg = !!opts?.background
   mockSessions.set(key, { key, scope, title: previous?.title || user.slice(0, 48), workspace, active: previous?.active ?? true, running: false,
     updated_at: new Date().toISOString(), preview: answer.slice(0, 80), message_count: (previous?.message_count ?? 0) + 1,
-    run_id: workspace === 'workflow' ? scope : null, active_operations: 0 })
+    run_id: workspace === 'workflow' ? scope : null, active_operations: 0, background: previous?.background ?? false })
   conversations.set(key, [...(conversations.get(key) ?? []).slice(-23), { id: mockId('', 32), user, answer,
-    state: 'done', tools: [], proposals: cards, instructions: '根据当前创作要求给出完整成稿。' }])
+    state: 'done', tools: [], proposals: cards, instructions: '根据当前创作要求给出完整成稿。',
+    ...(bg ? { background: true, step_id: opts?.step_id ?? null } : {}) }])
   void persistChat(scope, key)
 }
 const proposals = new Map<string, Proposal>()
@@ -1111,7 +1121,8 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
         id: row.id, user: row.user, answer: row.answer, tools: row.tools, state: row.state, operation_id: row.operation_id,
         operation_ids: row.operation_ids?.length ? row.operation_ids : row.operation_id ? [row.operation_id] : [],
         attachments: row.attachments ?? [],
-        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images, error_code: row.error_code } : {}),
+        created_run_id: row.created_run_id ?? null,
+        ...(action === 'timeline' ? { instructions: row.instructions, images: row.images, error_code: row.error_code, step_id: row.step_id ?? null, background: !!row.background } : {}),
         proposals: row.proposals?.flatMap(item => {
           const proposal = proposals.get(item.proposal_id)
           return proposal ? [proposalView(proposal)] : []
@@ -1183,9 +1194,19 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
     let operation: Operation | undefined
     let composerPatch: ComposerPatch | undefined
     let op: string | undefined
+    let createdRunId: string | undefined
+    let openRunId: string | undefined
+    let refreshLibrary = false
     if (changed) {
       answer = C.agent.applied.sceneCount(script.config.scene_count ?? 3, targetCount)
       script.config.scene_count = targetCount
+    } else if (!turn.run_id && (!turn.workspace || turn.workspace === 'workflow') && (/studio_create_draft/.test(turn.message) || /创建草稿|保存草稿|新建草稿/.test(turn.message))) {
+      name = 'studio_create_draft'
+      const savedRun = makeRun(workflow.steps.length ? workflow : BUILTIN_WF[0], topic || workflow.default_topic || '')
+      createdRunId = savedRun.id
+      openRunId = savedRun.id
+      refreshLibrary = true
+      answer = `已为你保存工作流草稿 **${savedRun.workflow.name}**（${savedRun.id}）。`
     } else if (/生成|出图/.test(turn.message)) {
       operation = makeOperation(key || mockId('once-', 24), turn)
       name = 'studio_generation'
@@ -1238,6 +1259,7 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
       chatImages.set(key, savedFiles)
       conversations.set(key, [...(conversations.get(key) ?? []).slice(-23),
         { id: exchangeId, user: turn.message, answer, attachments, tools, state: 'done', proposals: cards,
+          ...(createdRunId ? { created_run_id: createdRunId } : {}),
           operation_id: operation?.operation_id, operation_ids: operation ? [operation.operation_id] : [] }])
       const effScope = scopeKey || key
       for (const s of mockSessions.values()) {
@@ -1263,11 +1285,14 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
       { type: 'started', model: mockDshStatus.default_model?.model || 'mock' },
       ...tools.map(row => ({ type: 'tool' as const, ...row, ok: null })),
       ...tools.map(row => ({ type: 'tool' as const, ...row,
+        ...(createdRunId ? { created_run_id: createdRunId, open_run_id: openRunId, refresh_library: true } : {}),
         ...(operation ? { operations: [structuredClone(operation)] } : {}), ...(composerPatch ? { composer_patch: composerPatch } : {}) })),
       ...(key ? [{ type: 'session' as const, key, title: mockSessions.get(key)?.title || '' }] : []),
       { type: 'text_delta', text: answer },
       { type: 'done', message: answer, editor: changed ? { topic, workflow } : null,
         ...(key && attachments.length ? { attachments } : {}),
+        ...(createdRunId ? { created_run_id: createdRunId, open_run_id: openRunId } : {}),
+        ...(refreshLibrary ? { refresh_library: true } : {}),
         run_request: changed && run && script ? { step_id: script.id, single_step: true } : null,
         base_revision: run ? mockRevision(run) : null, proposals: cards, operations: operation ? [structuredClone(operation)] : [], composer_patch: composerPatch },
     ] satisfies AgentEvent[])
