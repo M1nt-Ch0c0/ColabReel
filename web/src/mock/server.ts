@@ -659,8 +659,8 @@ const agentInventory: AgentPlugins = {
   builtin_tools: Object.fromEntries([...STATIC_TOOLS, timingTool].map(name => [name, toolLabel(name)])),
   plugin: {
     id: 'colabreel',
-    name: 'colabreel-dsh-plugin',
-    version: '1.0.0',
+    name: 'colabreel',
+    version: '1.2.1',
     description: 'ColabReel 工作台会话的创作工具与提示词技能',
     tool: timingTool,
     installed: true,
@@ -670,7 +670,7 @@ const agentInventory: AgentPlugins = {
   running: true,
   preset: 'standard',
   plugins: [
-    { name: 'colabreel-dsh-plugin', title: 'ColabReel Bridge', version: '1.0.0', description: '为工作台会话提供创作工具与提示词技能', enabled: true, installed: true, official: false, removable: true },
+    { name: 'colabreel', title: 'ColabReel Bridge', version: '1.2.1', description: '为工作台会话提供创作工具与提示词技能', enabled: true, installed: true, official: false, removable: true },
   ],
   skills: [
     { name: 'h3-prompt-writing', description: 'MiniMax H3 视频提示词写作规范', source: 'colabreel' },

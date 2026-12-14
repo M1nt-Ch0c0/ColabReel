@@ -323,7 +323,7 @@ def agent_plugin_list(s: State):
 
 @router.post("/agent/plugins/{package}", response_model=AgentInventory, deprecated=True)
 def agent_plugin_action(package: str, body: PluginAction, s: State):
-    if package not in {"colabreel-dsh-plugin", agent_plugins.TOOL}:
+    if package not in {"colabreel", "colabreel-dsh-plugin", agent_plugins.TOOL}:
         raise HarnessError("invalid_argument")
     raise HarnessError("plugin_unavailable")
 

@@ -23,24 +23,24 @@ uv run --python .venv app.py
 
 ## 连接 DeepSeek Harness
 
-在运行 DeepSeek Harness（DSH）的机器上，给平时使用的客户端安装桥接插件。插件让 ColabReel 使用该客户端配置的模型、插件、Skills 和 MCP 服务。[GitHub 插件仓库](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)
+在运行 DeepSeek Harness（DSH）的机器上，给平时使用的客户端安装 `colabreel` 桥接插件。插件让 ColabReel 使用该客户端配置的模型、插件、Skills 和 MCP 服务。[npm 包](https://www.npmjs.com/package/colabreel) · [GitHub 插件仓库](https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin)
 
-### 桌面版（desktop）
+### 界面安装（推荐）
 
-在 DeepSeek Harness Desktop 的「插件（Plugins）」页从 GitHub 安装 `github:M1nt-Ch0c0/colabreel-dsh-plugin`，也可以在终端运行以下命令。
+打开 DeepSeek Harness（桌面端或已启动的 `dsh web` 网页端），进入左侧「插件（Plugins）」页，点击右上角「添加插件」，直接输入 `colabreel` 并安装。
+
+### 命令行安装
+
+桌面版（`desktop`）：
 
 ```bash
-dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin
+dsh plugin --profile desktop add colabreel
 ```
 
-安装后打开桌面应用。
-
-### 网页版（web）
-
-在终端安装插件并启动网页版。
+网页版（`web`）：
 
 ```bash
-dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin
+dsh plugin --profile web add colabreel
 dsh web
 ```
 

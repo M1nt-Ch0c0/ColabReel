@@ -583,6 +583,7 @@ class WebTests(unittest.TestCase):
              "revision_conflict", {"current_revision": editor_revision(run)}),
             (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "plugin_unavailable", {"reason": "host_disconnected"}),
             (prefix + "/plugins/unknown", {"action": "install"}, 400, "invalid_argument", {}),
+            (prefix + "/plugins/colabreel", {"action": "enable"}, 409, "plugin_unavailable", {}),
             (prefix + "/plugins/colabreel-dsh-plugin", {"action": "enable"}, 409, "plugin_unavailable", {}),
         ]
         for path, payload, status, code, details in cases:
