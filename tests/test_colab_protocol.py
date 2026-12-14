@@ -736,3 +736,199 @@ def test_release_failure_retains_only_the_affected_endpoint_for_retry(tmp_path):
         cloud.unassign.side_effect = None
         backend.discard_acquired_session(_make_session())
         cloud.unassign.assert_called_with("gpu-ep")
+
+
+def test_studio_vision_fallback_and_clean_rewrite(tmp_path, monkeypatch):
+    from draw_studio.errors import LlmError
+    from draw_studio.generation.studio import Studio
+    from draw_studio.gallery import Store
+    from draw_studio.logs import LogBuffer
+    from draw_studio.workflows.harness_errors import HarnessError
+    from draw_studio.workflows.prompt_rules import PromptConversation
+
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    backend = client.ColabBackend(tmp_path, log)
+    studio = Studio(tmp_path, {}, backend, store, log, 600)
+
+    # 1. clean_rewrite preserves English MiniMax-H3 alignment headers (including inside fences)
+    # and normalizes localized Chinese I2VA alignment headers.
+    en_i2va = (
+        "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
+        "integrated_multimodal_description: [Shot 1] Rainy harbor.\n"
+        "overall_soundscape: Gentle rain.\n"
+        "non_diegetic_music: Soft piano."
+    )
+    assert studio.clean_rewrite(f"```text\n{en_i2va}\n```") == en_i2va
+    zh_i2va = (
+        "对于目标视频，在视频的 0.00 秒处，<Picture 1>（出自 [Shot 1]）被完全参考。\n\n"
+        "integrated_multimodal_description: [Shot 1] Rainy harbor.\n"
+        "overall_soundscape: Gentle rain.\n"
+        "non_diegetic_music: Soft piano."
+    )
+    assert studio.clean_rewrite(zh_i2va) == en_i2va
+
+    # 2. DSH rejects vision turn -> without configured self.llm, clear error is raised.
+    class FakeDsh:
+        connected = True
+
+        def status(self, wait=False):
+            return {"routable": True, "default_model": {"provider": "ollma", "model": "kimi-k3.1-pro"}, "routable_providers": []}
+
+        def complete_llm(self, *args, **kwargs):
+            raise HarnessError("model_error", message="image input not supported")
+
+    studio.dsh = FakeDsh()
+    calls = []
+
+    def fake_prompt_turn(conv, guide, user, images, model, *, timeout, direct=None, native_provider=None):
+        calls.append((model, direct is not None, len(images)))
+        if direct is None:
+            raise HarnessError("model_error", message="model rejected image attachment")
+        return direct([]), model
+
+    studio.prompt_turn = fake_prompt_turn
+    sample_img = [("图1", png())]
+    with pytest.raises(HarnessError, match="未配置可用的本地改写模型作为回退"):
+        studio.write_prompt_rich("看图写提示词", override_images=sample_img)
+
+    # 3. With self.llm configured, DSH vision failure falls back automatically to self.llm.
+    studio.llm.save(kind="openai", name="VisionFallback", base_url_value="http://127.0.0.1:9999/v1",
+                    api_key="sk-test", models=["gpt-4o-mini"])
+    with patch("draw_studio.generation.studio.chat", return_value=en_i2va) as chat_mock:
+        res = studio.write_prompt_rich("看图写提示词", mode="video", workflow="fl2va", override_images=sample_img)
+    assert res["prompt"] == en_i2va
+    assert res["model"] == "gpt-4o-mini"
+    assert calls[-2:] == [("kimi-k3.1-pro", False, 1), ("gpt-4o-mini", True, 1)]
+    assert chat_mock.call_count == 1
+
+    # call_llm with images also falls back from DSH complete_llm to self.llm.
+    with patch("draw_studio.generation.studio.chat", return_value="fallback vision ok") as chat_mock2:
+        out_txt, out_model = studio.call_llm(
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "describe"}],
+            images=sample_img,
+        )
+    assert (out_txt, out_model) == ("fallback vision ok", "gpt-4o-mini")
+    assert chat_mock2.call_count == 1
+
+    # 4. If both DSH and fallback fail, clear combined error is propagated with secrets redacted.
+    with patch("draw_studio.generation.studio.chat", side_effect=LlmError(502, "proxy https://user:secretpass@proxy.invalid failed")):
+        with pytest.raises(LlmError) as fb_err:
+            studio.write_prompt_rich("看图写提示词", override_images=sample_img)
+    assert "回退模型 VisionFallback / gpt-4o-mini 也失败" in str(fb_err.value)
+    assert "secretpass" not in str(fb_err.value) and "https://***@proxy.invalid" in str(fb_err.value)
+
+    # 5. Cancelled / turn_stopped turn must NOT fall back.
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+
+    def stopped_turn(*args, **kwargs):
+        raise HarnessError("turn_stopped")
+
+    studio.prompt_turn = stopped_turn
+    with pytest.raises(HarnessError) as exc_info:
+        studio.write_prompt_rich("cancel", override_images=sample_img,
+                                 conversation=PromptConversation("cr_" + "0" * 32, "image", "t", cancel=cancel_ev))
+    assert exc_info.value.code == "turn_stopped"
+
+
+def test_grab_status_exposed_in_colab_status_report(tmp_path):
+    from draw_studio.generation.studio import Studio
+    from draw_studio.gallery import Store
+    from draw_studio.logs import LogBuffer
+
+    log = LogBuffer()
+    backend = client.ColabBackend(tmp_path, log)
+    backend.token_path.write_text("{}", encoding="utf-8")
+    studio = Studio(tmp_path, {}, backend, Store(tmp_path / "out", log), log, 600)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_ensure(**kwargs):
+        on_attempt = kwargs.get("on_attempt")
+        if on_attempt:
+            on_attempt("A100", 2, "sg")
+        entered.set()
+        assert release.wait(3)
+        return _make_session()
+
+    with patch.object(backend, "ensure_session", side_effect=fake_ensure), \
+         patch.object(backend, "_fetch_status_sync", return_value={**backend._unauthed_report(), "authed": True, "ok": True}):
+        idle_rep = backend.status_report(force=True, blocking=True)
+        assert idle_rep["grabbing"] is False and idle_rep["grab_gpu"] is None
+        studio.grab_card(["A100", "H100"], 3, False)
+        assert entered.wait(3)
+        active_rep = backend.status_report(blocking=False)
+        assert active_rep["grabbing"] is True
+        assert active_rep["grab_gpu"] == "A100"
+        assert active_rep["grab_round"] == 2
+        assert active_rep["grab_rounds"] == 3
+        assert active_rep["grab_route"] == "sg"
+        release.set()
+        deadline = threading.Event()
+        while studio._grabbing and not deadline.is_set():
+            deadline.wait(0.02)
+        done_rep = backend.status_report(blocking=False)
+        assert done_rep["grabbing"] is False and done_rep["grab_gpu"] is None
+
+
+def test_consecutive_jobs_reuse_ref_cache_and_report_step_progress(tmp_path, monkeypatch):
+    from draw_studio.generation.parameters import normalize_job
+    from draw_studio.generation.studio import Studio, _h3_progress
+    from draw_studio.gallery import Store
+    from draw_studio.logs import LogBuffer
+
+    log = LogBuffer()
+    backend = client.ColabBackend(tmp_path, log)
+    studio = Studio(tmp_path, {}, backend, Store(tmp_path / "out", log), log, 600)
+    sess = _make_session()
+    img_a = png((32, 32), "red")
+    img_b = png((32, 32), "blue")
+    studio.set_ref("first", img_a, "upload")
+    studio.add_ref(img_b, "upload")
+
+    uploads_per_job: list[list[str]] = []
+    job_configs: list[dict] = []
+    observed_progress: list[dict | None] = []
+    cur_uploads: list[str] = []
+
+    def fake_upload(s, local, remote):
+        cur_uploads.append(remote)
+        if remote == "content/job.json":
+            job_configs.append(json.loads(local.read_text(encoding="utf-8")))
+
+    def fake_execute(s, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+        uploads_per_job.append(list(cur_uploads))
+        cur_uploads.clear()
+        if progress_cb:
+            progress_cb({"label": "图像去噪", "pct": 50, "detail": "2/4", "rate": "1.5s/step"})
+            observed_progress.append(studio.snapshot()["current"]["progress"])
+            # Unlabeled native tqdm must not clobber callback_on_step_end's labeled progress.
+            progress_cb({"label": "", "pct": 50, "detail": "2/4", "rate": "1.5s/it"})
+            observed_progress.append(studio.snapshot()["current"]["progress"])
+
+    with patch.object(backend, "has_credentials", return_value=True), \
+         patch.object(backend, "ensure_session", return_value=sess), \
+         patch.object(backend, "remote_cached_refs", return_value=None), \
+         patch.object(backend, "upload_file", side_effect=fake_upload), \
+         patch.object(backend, "execute_code", side_effect=fake_execute), \
+         patch.object(backend, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+        j1 = studio.enqueue(normalize_job({"prompt": "shot 1", "has_image": True, "idle_minutes": 0}))[0]
+        assert studio.wait_for_job(j1["id"], timeout=5)["status"] == "done"
+        j2 = studio.enqueue(normalize_job({"prompt": "shot 2", "has_image": True, "idle_minutes": 0}))[0]
+        assert studio.wait_for_job(j2["id"], timeout=5)["status"] == "done"
+
+    assert "content/reference_0.bin" in uploads_per_job[0]
+    assert "content/reference_1.bin" in uploads_per_job[0]
+    assert not any("reference" in path for path in uploads_per_job[1]), uploads_per_job[1]
+    assert job_configs[0]["ref_hashes"] == job_configs[1]["ref_hashes"] and len(job_configs[0]["ref_hashes"]) == 2
+    assert observed_progress[0] == {"label": "图像去噪", "pct": 50, "detail": "2/4", "rate": "1.5s/step"}
+    assert observed_progress[1] == observed_progress[0]
+
+    # Verify H3 denoise progress emits s/step rate when step_s or elapsed_s is present.
+    h3_prog = _h3_progress(
+        {"event": "heartbeat", "stage": "denoise.denoise", "forwards_finished": 2, "step_s": 115.4, "eta_remaining_s": 2308},
+        24,
+    )
+    assert h3_prog == {"label": "H3 去噪", "pct": 8, "detail": "2/24", "rate": "115.4s/step · 推理约剩 38分28秒"}

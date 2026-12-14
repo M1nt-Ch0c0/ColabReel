@@ -23,13 +23,14 @@ from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
 from ..generation.parameters import normalize_job
 from ..generation.masked_edit import source_image
 from ..generation.video_reference import VIDEO_TASKS, probe_reference_video
+from ..logs import redact_secrets
 from . import video, web_assets
 from .definitions import (
     BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, render_template, upgrade_stored_workflow, without_run_assets,
 )
 from .graph import WorkflowGraph, active_port, input_values
 from .harness_errors import HarnessError
-from .prompt_rules import PromptConversation
+from .prompt_rules import PromptConversation, normalize_h3_prompt
 from .harness_store import SHOT_LISTS, HarnessStore, stamp_shots
 
 
@@ -694,13 +695,23 @@ class WorkflowEngine:
     # ── execution loop ────────────────────────────────────────────────
 
     def _append_log_locked(self, run: dict[str, Any], msg: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')}  {msg}"
+        clean_msg = redact_secrets(str(msg))
+        line = f"{time.strftime('%H:%M:%S')}  {clean_msg}"
         logs = run.setdefault("logs", [])
         run["log_count"] = run.get("log_count", len(logs)) + 1
         logs.append(line)
         if len(logs) > 200:
             del logs[:-200]
-        self.log(f"[WF {run['id']}] {msg}")
+        self.log(f"[WF {run['id']}] {clean_msg}")
+
+    def _append_run_log(self, run: dict[str, Any], msg: str) -> None:
+        with self._lock:
+            live = self._read_run_locked(run["id"], sync_shots=False)
+            if live is not None:
+                self._append_log_locked(live, msg)
+                self._write_run_locked(live, touch=False)
+            else:
+                self._append_log_locked(run, msg)
 
     def _set_step_progress(self, run_id: str, step_id: str, text: str) -> None:
         with self._lock:
@@ -708,7 +719,7 @@ class WorkflowEngine:
             if not run:
                 return
             ss = run["step_states"].setdefault(step_id, {})
-            ss["progress"] = text
+            ss["progress"] = redact_secrets(str(text))
             self._write_run_locked(run)
 
     def _record_step_result(self, run: dict, step: dict, task: Future) -> None:
@@ -720,8 +731,9 @@ class WorkflowEngine:
             if self._cancel_event.is_set() or "终止" in str(exc) or "取消" in str(exc):
                 self._cancel_event.set()
             else:
-                state.update(status="error", error=str(exc)[:500], progress="执行失败")
-                self._append_log_locked(run, f"步骤「{step['name']}」失败：{exc}")
+                err_text = redact_secrets(str(exc))[:500]
+                state.update(status="error", error=err_text, progress="执行失败")
+                self._append_log_locked(run, f"步骤「{step['name']}」失败：{err_text}")
                 return
         if self._cancel_event.is_set():
             state.update(status="canceled", progress="已终止", error="")
@@ -753,6 +765,7 @@ class WorkflowEngine:
             status, message = "done", "工作流全部步骤执行完成！"
         else:
             status, message = "paused", run["pause_reason"] or "所选步骤已完成，可继续执行剩余步骤"
+        message = redact_secrets(message)
         run.update(status=status, error=message if status == "error" else "",
                    pause_reason=message if status == "paused" else "", current_step_id=None)
         self._append_log_locked(run, message)
@@ -858,7 +871,12 @@ class WorkflowEngine:
                 imgs = out.get("images") or []
                 if scene_index is not None:
                     matched = [im for im in imgs if im.get("scene_index") == scene_index]
-                    pick = matched or imgs
+                    if matched:
+                        pick = matched
+                    elif imgs and any(im.get("scene_index") is not None for im in imgs):
+                        pick = [imgs[(scene_index - 1) % len(imgs)]]
+                    else:
+                        pick = imgs
                 else:
                     pick = imgs
                 for im in pick:
@@ -1018,8 +1036,9 @@ class WorkflowEngine:
         max_images = max(1, min(6, int(cfg.get("max_images") or 2)))
         scenes_from = str(cfg.get("scenes_from") or "").strip()
 
-        candidates: list[dict[str, str]] = []
+        candidates: list[dict[str, Any]] = []
         page_summary = ""
+        search_failures: list[str] = []
 
         if direct_url:
             self._set_step_progress(run["id"], step["id"], f"正在抓取网页：{direct_url[:60]}…")
@@ -1035,36 +1054,68 @@ class WorkflowEngine:
                     img["page_url"] = final_url
                     candidates.append(img)
         else:
-            queries: list[str] = []
-            if scenes_from:
-                for sc in self._get_scenes(run, scenes_from):
-                    q = str(sc.get("search_query") or "").strip()
-                    if q and q not in queries:
-                        queries.append(q)
-            if search_query and search_query not in queries:
-                queries.append(search_query)
-            if not queries:
-                queries = [str(run.get("topic") or "architecture studio reference")]
-            for q in queries[:3]:
-                if self._cancel_event.is_set():
-                    raise RuntimeError("已取消")
-                self._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{q[:50]}…")
-                try:
-                    found = web_assets.search_wikimedia_images(q, limit=10)
-                    candidates.extend(found)
-                except Exception as exc:
-                    self.log(f"[WF {run['id']}] 检索 '{q}' 警告：{exc}")
+            scene_list = self._get_scenes(run, scenes_from) if scenes_from else []
+            if scene_list:
+                query_cache: dict[str, list[dict[str, str]]] = {}
+                for pos, sc in enumerate(scene_list[:6], start=1):
+                    if self._cancel_event.is_set():
+                        raise RuntimeError("已取消")
+                    sc_idx = int(sc.get("index") or pos)
+                    q = str(sc.get("search_query") or "").strip() or search_query or str(run.get("topic") or "architecture studio reference")
+                    if q not in query_cache:
+                        self._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索第 {sc_idx} 镜图库：{q[:45]}…")
+                        try:
+                            query_cache[q] = web_assets.search_wikimedia_images(q, limit=10)
+                        except Exception as exc:
+                            query_cache[q] = []
+                            detail = redact_secrets(f"第 {sc_idx} 镜检索「{q[:40]}」失败：{exc}")
+                            search_failures.append(detail)
+                            self._append_run_log(run, detail)
+                    for cand in query_cache[q]:
+                        candidates.append({**cand, "scene_index": sc_idx})
+                if not candidates and search_query and search_query not in query_cache:
+                    self._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{search_query[:50]}…")
+                    try:
+                        for cand in web_assets.search_wikimedia_images(search_query, limit=10):
+                            candidates.append({**cand, "scene_index": int(scene_list[0].get("index") or 1)})
+                    except Exception as exc:
+                        detail = redact_secrets(f"兜底检索「{search_query[:40]}」失败：{exc}")
+                        search_failures.append(detail)
+                        self._append_run_log(run, detail)
+            else:
+                queries: list[str] = []
+                if search_query:
+                    queries.append(search_query)
+                if not queries:
+                    queries = [str(run.get("topic") or "architecture studio reference")]
+                for q in queries[:3]:
+                    if self._cancel_event.is_set():
+                        raise RuntimeError("已取消")
+                    self._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{q[:50]}…")
+                    try:
+                        found = web_assets.search_wikimedia_images(q, limit=10)
+                        candidates.extend(found)
+                    except Exception as exc:
+                        detail = redact_secrets(f"检索「{q[:40]}」失败：{exc}")
+                        search_failures.append(detail)
+                        self._append_run_log(run, detail)
 
         if not candidates:
+            if search_failures:
+                raise RuntimeError(
+                    f"未从目标网页或检索词找到可用图片（{'；'.join(search_failures[:3])}），请更换网页链接、修改关键词，或暂停后手动上传参考图"
+                )
             raise RuntimeError("未从目标网页或检索词找到可用图片，请更换网页链接、修改关键词，或暂停后手动上传参考图")
 
         # Rank candidates with the selected model; keep source order if ranking fails.
-        chosen: list[dict[str, str]] = []
+        chosen: list[dict[str, Any]] = []
         if len(candidates) > max_images:
             self._set_step_progress(run["id"], step["id"], f"AI 正在从 {len(candidates)} 张候选图中筛选最佳参考图…")
             try:
                 cand_lines = [
-                    f"{i}. url={c['url']} | alt={c.get('alt', '')[:120]}"
+                    f"{i}. "
+                    + (f"[第 {c['scene_index']} 镜] " if c.get("scene_index") is not None else "")
+                    + f"url={c['url']} | alt={c.get('alt', '')[:120]}"
                     for i, c in enumerate(candidates[:25])
                 ]
                 prompt = (
@@ -1073,7 +1124,7 @@ class WorkflowEngine:
                     + (f"页面摘要：{page_summary[:600]}\n" if page_summary else "")
                     + "候选图片列表：\n"
                     + "\n".join(cand_lines)
-                    + f"\n\n请选出最契合的 {max_images} 张图片，只输出 JSON：{{\"selected\": [0, 1], \"reason\": \"简短理由\"}}"
+                    + f"\n\n请选出最契合的 {max_images} 张图片（如有多个镜头请尽量每镜均匀覆盖），只输出 JSON：{{\"selected\": [0, 1], \"reason\": \"简短理由\"}}"
                 )
                 raw_sel, _ = self.studio.call_llm(
                     [
@@ -1090,17 +1141,29 @@ class WorkflowEngine:
                     if isinstance(i, int) and 0 <= i < len(candidates) and candidates[i] not in chosen:
                         chosen.append(candidates[i])
             except Exception as exc:
-                self.log(f"[WF {run['id']}] LLM 选图降级为顺序选取：{exc}")
+                self._append_run_log(run, f"LLM 选图降级为顺序选取：{exc}")
 
         for c in candidates:
-            if len(chosen) >= max_images * 2:
-                break
             if c not in chosen:
                 chosen.append(c)
 
+        # When candidates carry scene_index tags, interleave round-robin per scene so each scene gets its own ref.
+        if any(c.get("scene_index") is not None for c in chosen):
+            buckets: dict[int | None, list[dict[str, Any]]] = {}
+            for c in chosen:
+                buckets.setdefault(c.get("scene_index"), []).append(c)
+            ordered: list[dict[str, Any]] = []
+            while any(buckets.values()):
+                for sc_key in list(buckets):
+                    bucket = buckets[sc_key]
+                    if bucket:
+                        ordered.append(bucket.pop(0))
+            chosen = ordered
+
         saved: list[dict[str, Any]] = []
+        download_failures: list[str] = []
         adir = self._assets_dir(run["id"])
-        for idx, cand in enumerate(chosen):
+        for idx, cand in enumerate(chosen[: max(len(chosen), max_images * 2)]):
             if len(saved) >= max_images:
                 break
             if self._cancel_event.is_set():
@@ -1112,6 +1175,8 @@ class WorkflowEngine:
                 )
                 ext = web_assets.image_extension(img_bytes)
                 if not ext:
+                    download_failures.append("非支持的图片格式")
+                    self._append_run_log(run, f"跳过非图片候选：{cand['url'][:80]}")
                     continue
                 fname = f"web_{step['id']}_{int(time.time() * 1000) % 100000000:08d}_{idx}{ext}"
                 dest = adir / fname
@@ -1120,8 +1185,10 @@ class WorkflowEngine:
                 # Skip tiny icons
                 if (w and w < 128) or (h and h < 128):
                     dest.unlink(missing_ok=True)
+                    download_failures.append(f"尺寸过小 ({w}x{h})")
+                    self._append_run_log(run, f"跳过过小图片 ({w}x{h})：{cand['url'][:80]}")
                     continue
-                saved.append({
+                entry: dict[str, Any] = {
                     "filename": fname,
                     "source_url": final_img_url,
                     "page_url": cand.get("page_url") or direct_url,
@@ -1129,11 +1196,20 @@ class WorkflowEngine:
                     "bytes": len(img_bytes),
                     "width": w,
                     "height": h,
-                })
+                }
+                if cand.get("scene_index") is not None:
+                    entry["scene_index"] = cand["scene_index"]
+                saved.append(entry)
             except Exception as exc:
-                self.log(f"[WF {run['id']}] 跳过无效图片 {cand['url'][:80]}：{exc}")
+                clean_exc = redact_secrets(str(exc))
+                download_failures.append(clean_exc)
+                self._append_run_log(run, f"跳过无效图片 {cand['url'][:80]}：{clean_exc}")
 
         if not saved:
+            if download_failures:
+                raise RuntimeError(
+                    f"候选图片全部下载或校验失败（{download_failures[-1][:160]}），请换一个公开网页 URL 或手动上传参考图"
+                )
             raise RuntimeError("候选图片全部下载或校验失败，请换一个公开网页 URL 或手动上传参考图")
 
         return {
@@ -1331,13 +1407,20 @@ class WorkflowEngine:
                 **({"video_task": task} if task else {}),
                 **({"has_last_image": True} if tail else {}),
             )
+            prompt_text = normalize_h3_prompt(
+                res["prompt"],
+                workflow=wf,
+                num_frames=num_frames,
+                has_first_image=bool(image_blobs),
+                has_last_image=bool(tail),
+            )
             items.append({
                 "scene_index": sc_idx,
                 "title": sc.get("title") or f"镜头 {sc_idx}",
                 "keyframe_round_id": kf_rid,
                 **({"video_round_id": clip_id, "video_task": task, "extra_ref_sources": extra_refs} if clip_id else {}),
                 **({"last_frame_round_id": tail_id} if tail else {}),
-                "video_prompt": res["prompt"],
+                "video_prompt": prompt_text,
                 "format": res.get("format") or "",
                 "images_used": res.get("images_used") or 0,
             })
@@ -1403,8 +1486,8 @@ class WorkflowEngine:
                 "auto_offload": cfg.get("auto_offload", True),
                 "offload_mode": cfg.get("offload_mode"),
                 "h3_precision": cfg.get("h3_precision", "bf16"),
-                "gpu": cfg.get("gpu") or "H100",
-                "gpu_pool": cfg.get("gpu_pool") or [cfg.get("gpu") or "H100"],
+                "gpu": cfg.get("gpu") or DEFAULTS["gpu"],
+                "gpu_pool": cfg.get("gpu_pool") or [cfg.get("gpu") or DEFAULTS["gpu"]],
                 "poll_rounds": cfg.get("poll_rounds") or 2,
                 "poll_all_proxies": cfg.get("poll_all_proxies", False),
                 "loras": cfg.get("loras") or [],

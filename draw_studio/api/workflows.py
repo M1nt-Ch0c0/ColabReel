@@ -98,6 +98,7 @@ class ExchangeContent(BaseModel):
     operation_id: str | None = None
     operation_ids: list[str] = Field(default_factory=list)
     attachments: list[ChatImageRef] = Field(default_factory=list)
+    created_run_id: str | None = None
 
 
 class AgentExchange(ExchangeContent):
@@ -113,6 +114,8 @@ class TimelineExchange(ExchangeContent):
     instructions: str | None = None
     images: list[str] = Field(default_factory=list)
     error_code: AgentErrorCode | None = None
+    step_id: str | None = None
+    background: bool = False
 
 
 class ConversationTimeline(BaseModel):
@@ -234,6 +237,7 @@ class AgentSession(BaseModel):
     message_count: int = 0
     preview: str = ""
     active: bool = False
+    background: bool = False
     running: bool = False
     run_id: str | None = None
     active_operations: int = 0

@@ -231,36 +231,43 @@ def choose(shape, hw, profile, *, excluded=(), limits=None, observations=None, a
     if profile.sequential:
         modes.append(("sequential", total, 0., max(traffic, total * passes) * 1.5))
     reserve = max(2.5, hw.gpu * .08)
-    for variant in profile.variants:
-        candidates = []
-        workload = profile.adapter.stages(shape, profile, variant)
-        for mode, host, spool, transfer in modes:
-            stages = {}
-            for s in workload:
-                component = comps[s.component]
-                if mode == "resident":
-                    weights = total
-                elif mode == "component":
-                    active = profile.resident.union((s.component,), s.overlap)
-                    weights = sum(comps[n].size for n in active if n in comps)
-                elif mode == "sequential":
-                    # Charge the full size of opaque components. Only claim savings
-                    # for weights that we have actually found a way to subdivide.
-                    weights = (sum(comps[n].size for n in profile.sequential_resident if n in comps)
-                               + (0. if s.component in profile.sequential_resident else component.working))
-                else:
-                    weights = fixed + (component.working if component.group else 0.)
-                stages[s.name] = s.activation + weights
-            peak = max(stages.values())
-            if any(stages.get(name, peak) >= ceiling for name, ceiling in (limits or {}).items()):
-                continue
-            seconds = transfer / hw.h2d + spool * (2 + shape.guidance) / hw.disk_read
-            host_room = 2. + sum(w * h for w, h in shape.refs) * 4 / GIB
-            candidates.append(Candidate(ImagePlacement(mode, variant), peak, host + host_room, spool, seconds,
-                                        transfer, spool, stages, {}))
-        best, _ = fastest_feasible(candidates, hw, reserve=reserve, excluded=excluded, observations=observations)
-        if best is not None:
-            return best
+    workloads = {variant: profile.adapter.stages(shape, profile, variant) for variant in profile.variants}
+    # Prefer whole-module placements (resident / component) across variants before
+    # falling back to per-block / sequential CPU-GPU streaming (which transfers ~10-25x more data).
+    for allowed_modes in (frozenset(("resident", "component")), frozenset(("group_cpu", "group_disk", "sequential"))):
+        tier_modes = [row for row in modes if row[0] in allowed_modes]
+        if not tier_modes:
+            continue
+        for variant in profile.variants:
+            candidates = []
+            workload = workloads[variant]
+            for mode, host, spool, transfer in tier_modes:
+                stages = {}
+                for s in workload:
+                    component = comps[s.component]
+                    if mode == "resident":
+                        weights = total
+                    elif mode == "component":
+                        active = profile.resident.union((s.component,), s.overlap)
+                        weights = sum(comps[n].size for n in active if n in comps)
+                    elif mode == "sequential":
+                        # Charge the full size of opaque components. Only claim savings
+                        # for weights that we have actually found a way to subdivide.
+                        weights = (sum(comps[n].size for n in profile.sequential_resident if n in comps)
+                                   + (0. if s.component in profile.sequential_resident else component.working))
+                    else:
+                        weights = fixed + (component.working if component.group else 0.)
+                    stages[s.name] = s.activation + weights
+                peak = max(stages.values())
+                if any(stages.get(name, peak) >= ceiling for name, ceiling in (limits or {}).items()):
+                    continue
+                seconds = transfer / hw.h2d + spool * (2 + shape.guidance) / hw.disk_read
+                host_room = 2. + sum(w * h for w, h in shape.refs) * 4 / GIB
+                candidates.append(Candidate(ImagePlacement(mode, variant), peak, host + host_room, spool, seconds,
+                                            transfer, spool, stages, {}))
+            best, _ = fastest_feasible(candidates, hw, reserve=reserve, excluded=excluded, observations=observations)
+            if best is not None:
+                return best
     raise NoImagePlan(f"原画幅 {shape.width}×{shape.height}（{len(shape.refs)} 张参考图）无可行显存方案，"
                       f"可用 GPU {hw.gpu:.1f} GiB、主存 {hw.ram:.1f} GiB、磁盘 {hw.disk:.1f} GiB")
 

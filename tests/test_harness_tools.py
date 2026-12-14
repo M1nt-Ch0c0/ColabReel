@@ -610,3 +610,46 @@ class HarnessToolTests(unittest.TestCase):
         cancel.set()
         self.assert_code("turn_stopped", lambda: tools.call("studio_read_context", {}, cancel=cancel))
         self.assertEqual(tools.calls, [])
+
+    def test_video_gen_aligns_with_held_gpu_endpoint_and_hides_infra_fields(self):
+        from draw_studio.workflows.agent_bridge import ToolBridge
+        from draw_studio.workflows.definitions import BUILTIN_WORKFLOWS, STEP_CATALOG
+
+        video_cat = next(s for s in STEP_CATALOG if s["type"] == "video_gen")
+        self.assertEqual(video_cat["default_config"]["gpu"], "A100")
+        self.assertEqual(video_cat["default_config"]["gpu_pool"][0], "A100")
+        for tpl in BUILTIN_WORKFLOWS:
+            for st in tpl["steps"]:
+                if st["type"] == "video_gen":
+                    self.assertEqual(st["config"]["gpu"], "A100")
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            report = {"sessions": [{"endpoint": "ep-a100", "gpu": "A100"}]}
+            with patch.object(runtime.colab, "status_report", return_value=report):
+                tools = EditorTools(runtime, {"topic": "Harbor", "workflow": {"name": "Draft", "steps": []}})
+                self.edit(tools, operation("add_step", step_id="vid", step_type="video_gen",
+                                           config={"runtime_endpoint": "ep-a100", "workflow": "t2va"}))
+                # Internal config aligns gpu/gpu_pool with held A100 endpoint instead of stale H100
+                self.assertEqual(self.config(tools, "vid")["gpu"], "A100")
+                self.assertEqual(self.config(tools, "vid")["gpu_pool"], ["A100"])
+
+                # studio_read_workflow and /context never expose INFRA_CONFIG_FIELDS to the Assistant
+                read_wf = tools.call("studio_read_workflow", {})
+                self.assertFalse({"gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "auto_fallback"}
+                                 & read_wf["steps"][0]["config"].keys())
+                self.assertFalse({"gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "auto_fallback"}
+                                 & tools.context()["steps"][0]["config"].keys())
+
+                # studio_create_draft aligns held GPUs and exposes created_run_id / open_run_id (ISS-006)
+                emitted = []
+                bridge = ToolBridge(runtime=runtime)
+                with bridge.bind(tools, emitted.append, threading.Event()):
+                    created = bridge.handle("/tool", {"name": "studio_create_draft", "args": {"request_id": "e" * 32}})
+                self.assertEqual(created["run_id"], "wr_" + "e" * 32)
+                self.assertEqual(created["created_run_id"], "wr_" + "e" * 32)
+                self.assertEqual(created["open_run_id"], "wr_" + "e" * 32)
+                tool_done = next(ev for ev in emitted if ev["type"] == "tool" and ev["ok"] is True)
+                self.assertEqual(tool_done["created_run_id"], "wr_" + "e" * 32)
+                self.assertEqual(tool_done["open_run_id"], "wr_" + "e" * 32)
+                persisted = runtime.workflows.get_run(created["run_id"])
+                self.assertEqual(persisted["workflow"]["steps"][0]["config"]["gpu"], "A100")

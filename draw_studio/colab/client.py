@@ -228,6 +228,45 @@ class ColabBackend:
         self._resource_monitor = ResourceMonitor()
         self._gpu_health_lock = threading.Lock()
         self._gpu_health: dict[str, dict[str, Any]] = {}
+        self._grab_lock = threading.Lock()
+        self._grab_state: dict[str, Any] = {
+            "grabbing": False,
+            "grab_gpu": None,
+            "grab_round": 0,
+            "grab_rounds": 0,
+            "grab_route": "",
+        }
+
+    def set_grab_state(
+        self,
+        *,
+        grabbing: bool,
+        gpu: str = "",
+        round: int = 0,
+        rounds: int = 0,
+        route: str = "",
+    ) -> None:
+        with self._grab_lock:
+            if grabbing:
+                self._grab_state = {
+                    "grabbing": True,
+                    "grab_gpu": str(gpu) if gpu else None,
+                    "grab_round": int(round),
+                    "grab_rounds": int(rounds),
+                    "grab_route": str(route or ""),
+                }
+            else:
+                self._grab_state = {
+                    "grabbing": False,
+                    "grab_gpu": None,
+                    "grab_round": 0,
+                    "grab_rounds": 0,
+                    "grab_route": "",
+                }
+
+    def _grab_snapshot(self) -> dict[str, Any]:
+        with self._grab_lock:
+            return dict(self._grab_state)
 
     def _record_gpu_health(self, gpu_key: str, status: str, code: int = 200, msg: str = "") -> None:
         with self._gpu_health_lock:
@@ -414,6 +453,7 @@ class ColabBackend:
             "any_running": False,
             "hf_token_set": bool(self.get_hf_token()),
             "refreshing": False,
+            **self._grab_snapshot(),
         }
 
     @staticmethod
@@ -485,6 +525,7 @@ class ColabBackend:
                 "any_running": bool(rows),
                 "hf_token_set": bool(self.get_hf_token()),
                 "refreshing": False,
+                **self._grab_snapshot(),
             }
         except Exception as exc:
             report = {
@@ -502,6 +543,7 @@ class ColabBackend:
                 "any_running": False,
                 "hf_token_set": bool(self.get_hf_token()),
                 "refreshing": False,
+                **self._grab_snapshot(),
             }
         finally:
             _close_client(client)
@@ -547,6 +589,7 @@ class ColabBackend:
             out["hf_token_set"] = bool(self.get_hf_token())
             out["gpu_health"] = self.gpu_health_snapshot()
             out["refreshing"] = in_flight
+            out.update(self._grab_snapshot())
             return out
 
         if not blocking and not force:
@@ -556,6 +599,7 @@ class ColabBackend:
                 out["hf_token_set"] = bool(self.get_hf_token())
                 out["gpu_health"] = self.gpu_health_snapshot()
                 out["refreshing"] = True
+                out.update(self._grab_snapshot())
                 return out
             return {
                 "authed": True,
@@ -573,10 +617,12 @@ class ColabBackend:
                 "any_running": False,
                 "hf_token_set": bool(self.get_hf_token()),
                 "refreshing": True,
+                **self._grab_snapshot(),
             }
 
         rep = self._fetch_status_sync()
         rep["gpu_health"] = self.gpu_health_snapshot()
+        rep.update(self._grab_snapshot())
         return rep
 
     # ── Session Lifecycle ─────────────────────────────────────────────
@@ -1014,6 +1060,31 @@ class ColabBackend:
             base_delay=1.2,
         )
 
+    def remote_cached_refs(self, session: SessionState) -> set[str] | None:
+        """List sha256 ref hashes already cached under /content/ref_cache on the live runtime."""
+        if not getattr(session, "url", None) or not getattr(session, "token", None):
+            return None
+        try:
+            session = self.refresh_session(session)
+            listing = ContentsClient(session).list_dir("content/ref_cache")
+        except FileNotFoundError:
+            return set()
+        except Exception:
+            return None
+        content = listing.get("content") if isinstance(listing, dict) else None
+        if not isinstance(content, list):
+            return set()
+        hashes: set[str] = set()
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if name.endswith(".bin"):
+                stem = name[:-4].lower()
+                if len(stem) == 64 and all(c in "0123456789abcdef" for c in stem):
+                    hashes.add(stem)
+        return hashes
+
     def download_file(self, session: SessionState, remote: str, local: Path) -> None:
         session = self.refresh_session(session)
         local.parent.mkdir(parents=True, exist_ok=True)
@@ -1232,6 +1303,23 @@ class ColabBackend:
                             progress_cb({"h3_event": event})
                         if event["event"] in ("plan", "oom", "finish"):
                             self.log(f"H3 {event['event']} · {event.get('signature') or event.get('status') or event.get('stage')}")
+                        return
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            if clean.startswith("IMGPROGRESS ") and len(clean) <= 4096:
+                try:
+                    pinfo = json.loads(clean[12:])
+                    if isinstance(pinfo, dict) and "pct" in pinfo:
+                        if progress_cb:
+                            try:
+                                progress_cb({
+                                    "label": str(pinfo.get("label") or "")[:80],
+                                    "pct": pinfo.get("pct"),
+                                    "detail": str(pinfo.get("detail") or "")[:80],
+                                    "rate": str(pinfo.get("rate") or "")[:60],
+                                })
+                            except Exception:
+                                pass
                         return
                 except (ValueError, TypeError, AttributeError):
                     pass

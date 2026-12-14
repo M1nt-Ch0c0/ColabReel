@@ -209,6 +209,7 @@ class ToolBridge:
             prev_updates = len(editor.run_updates)
             prev_refresh_run = editor.refresh_run
             prev_refresh_library = editor.refresh_library
+            prev_created_run_id = getattr(editor, "created_run_id", None)
             try:
                 if missing_composer and name == "studio_generation" and isinstance(args, dict) and args.get("op") == "edit_composer":
                     raise invalid_argument("此会话尚未同步创作台草稿", "composer", hint="在图片或视频创作台打开此会话")
@@ -238,6 +239,11 @@ class ToolBridge:
                     updates["refresh_run"] = True
                 if editor.refresh_library and not prev_refresh_library:
                     updates["refresh_library"] = True
+                created_run_id = getattr(editor, "created_run_id", None)
+                if created_run_id and created_run_id != prev_created_run_id:
+                    updates["created_run_id"] = created_run_id
+                    if created_run_id != editor.run_id:
+                        updates["open_run_id"] = created_run_id
                 ok = True
                 return value
             except HarnessError as exc:

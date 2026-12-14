@@ -424,7 +424,8 @@ def shadow(worker, job, token):
         try:
             refs = worker._load_ref_paths(job)
             video = Path("/content/reference_video.mp4") if job.get("video_reference_id") or job.get("video_round_id") else None
-            shape = shape_for(job, refs, video, Path("/content/last_frame.bin"))
+            last_path = worker._load_last_ref_path(job) if hasattr(worker, "_load_last_ref_path") else Path("/content/last_frame.bin")
+            shape = shape_for(job, refs, video, last_path)
             snap = h3_telemetry.sample(torch)
             resources = memory_planner.Resources(snap["gpu_free"], snap["host_free"],
                                                   shutil.disk_usage(tempfile.gettempdir()).free / 1024 ** 3)

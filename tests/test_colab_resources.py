@@ -192,3 +192,29 @@ def test_discards_inflight_sample_after_logout_or_release(monitor):
                 m.cloud.resume.set()
             result = pending.result(3)
             assert result["state"] == ("not_connected" if logout else "released") and result["reading"] is None
+
+
+def test_busy_kernel_retains_last_good_metrics_within_grace_window(monitor):
+    m = monitor
+    first = m.read("west")["reading"]
+    assert first["status"] == "online" and first["kernel"] == "busy"
+    assert first["sampled_at"] == 2500 and first["ram_total_bytes"] == 16 << 30
+    assert len(first["gpus"]) == 1
+
+    # Simulate a transient timeout on /api/colab/resources while kernel remains busy.
+    m.clock.monotonic.return_value += 6
+    m.clock.time.return_value += 6
+    m.cloud.resources["west"] = Response(status_code=504)
+    during_grace = m.read("west")["reading"]
+    assert during_grace["status"] == "online" and during_grace["kernel"] == "busy"
+    assert during_grace["sampled_at"] == 2500
+    assert during_grace["ram_total_bytes"] == 16 << 30
+    assert during_grace["gpus"] == first["gpus"]
+
+    # After the bounded grace window expires, drop to metrics_unavailable.
+    m.clock.monotonic.return_value += resources.BUSY_GRACE_SECONDS
+    m.clock.time.return_value += int(resources.BUSY_GRACE_SECONDS)
+    expired = m.read("west")["reading"]
+    assert expired["status"] == "metrics_unavailable" and expired["kernel"] == "busy"
+    assert expired["sampled_at"] == 2500
+    assert expired["gpus"] == [] and expired["ram_total_bytes"] is None

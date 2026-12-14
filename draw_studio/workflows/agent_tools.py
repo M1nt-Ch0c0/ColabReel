@@ -363,6 +363,7 @@ class EditorTools:
         self.run_updates: list[dict] = []
         self.refresh_run = False
         self.refresh_library = False
+        self.created_run_id: str | None = None
         self.cancel = None
         self.writing_only = False
         self.model = ""
@@ -381,12 +382,53 @@ class EditorTools:
     def _view(self, run):
         return run if run is not None and self.editor == self.original else self.editor
 
+    def _held_gpu_sessions(self) -> list[dict[str, str]]:
+        colab = getattr(self.runtime, "colab", None)
+        if colab is None or not callable(getattr(colab, "status_report", None)):
+            return []
+        try:
+            sessions = colab.status_report(blocking=False).get("sessions") or []
+        except Exception:
+            return []
+        return [
+            {"endpoint": str(s["endpoint"]), "gpu": str(s["gpu"]).strip().upper()}
+            for s in sessions
+            if s.get("endpoint") and str(s.get("gpu") or "").strip().upper() in GPU_IDS
+        ]
+
+    def _align_held_gpus(self, steps: list[dict], touched_ids: set[str] | None = None) -> None:
+        held = self._held_gpu_sessions()
+        if not held:
+            return
+        by_endpoint = {item["endpoint"]: item["gpu"] for item in held}
+        held_gpus = list(dict.fromkeys(item["gpu"] for item in held))
+        for step in steps:
+            if step.get("type") not in ("image_gen", "video_gen"):
+                continue
+            if touched_ids is not None and step.get("id") not in touched_ids:
+                continue
+            cfg = step.get("config")
+            if not isinstance(cfg, dict):
+                continue
+            endpoint = str(cfg.get("runtime_endpoint") or "").strip()
+            if endpoint and endpoint in by_endpoint:
+                gpu = by_endpoint[endpoint]
+                cfg["gpu"] = gpu
+                cfg["gpu_pool"] = [gpu]
+            elif not endpoint:
+                cfg["gpu"] = held_gpus[0]
+                cfg["gpu_pool"] = held_gpus
+
     def _context(self, run):
         states = (run or {}).get("step_states", {})
         stages = {key: {"status": state.get("status"), "error": str(state.get("error") or "")[:500]}
                   for key, state in states.items()}
         output = states.get(self.selected, {}).get("output")
-        return {**copy.deepcopy(editor_value(self._view(run))), "selected_step": self.selected,
+        view = copy.deepcopy(editor_value(self._view(run)))
+        for step in view["steps"]:
+            if isinstance(step.get("config"), dict):
+                step["config"] = {k: v for k, v in step["config"].items() if k not in INFRA_CONFIG_FIELDS}
+        return {**view, "selected_step": self.selected,
                 "selected_shot": self.selected_shot, "revision": editor_revision(run or self.editor),
                 "selected_output": json.dumps(output, ensure_ascii=False)[:4000] if output else "",
                 "status": (run or {}).get("status", "draft"), "step_states": stages}
@@ -469,6 +511,12 @@ class EditorTools:
             if wf["steps"]:
                 normalized = normalize_workflow_def({**wf, "id": ""}, validate_graph=False)
                 wf["steps"] = normalized["steps"]
+                touched_gpu_steps = {
+                    op["step_id"].strip()
+                    for op in ops
+                    if op.get("op") in ("add_step", "update_step") and isinstance(op.get("step_id"), str)
+                }
+                self._align_held_gpus(wf["steps"], touched_ids=touched_gpu_steps)
                 # An old draft can be repaired in stages. Never introduce a broken wire
                 # or explicitly write one back, even if it was already present.
                 old_issues = WorkflowGraph(self.editor["workflow"]["steps"]).issues
@@ -508,9 +556,7 @@ class EditorTools:
             refs = runtime.studio.refs_report()
             compute = {}
             if self.workspace == "workflow":
-                sessions = runtime.colab.status_report(blocking=False).get("sessions", [])
-                compute["held_gpus"] = [{"endpoint": s["endpoint"], "gpu": s["gpu"]} for s in sessions
-                                        if s.get("endpoint") and s.get("gpu") in GPU_IDS]
+                compute["held_gpus"] = self._held_gpu_sessions()
             view = self._view(run)
             selected = next((step for step in view["workflow"]["steps"] if step["id"] == self.selected), None)
             return {**compute, "workspace": self.workspace, "run_id": self.run_id,
@@ -570,8 +616,10 @@ class EditorTools:
                 wid = _text(args["template_id"], "模板", 80)
                 if not (definition := engine.get_workflow(wid)):
                     raise HarnessError("not_found")
+                self._align_held_gpus(definition["steps"])
             elif "definition" in args:
                 definition = _new_definition(args["definition"])
+                self._align_held_gpus(definition["steps"])
             else:
                 definition = self.editor["workflow"]
             if not definition.get("steps"):
@@ -580,7 +628,14 @@ class EditorTools:
                                    else definition.get("default_topic", "")), "主题", 2000, empty=True)
             saved = engine.create_run({"workflow": without_run_assets(definition), "topic": topic, "request_id": request_id})
             self.refresh_library = True
-            return {"run_id": saved["id"], "name": saved["workflow"]["name"], "status": saved["status"]}
+            self.created_run_id = saved["id"]
+            return {
+                "run_id": saved["id"],
+                "created_run_id": saved["id"],
+                "open_run_id": saved["id"],
+                "name": saved["workflow"]["name"],
+                "status": saved["status"],
+            }
         if name == "studio_validate_workflow":
             self._require_workflow()
             return self._validate(self._view(run)["workflow"])

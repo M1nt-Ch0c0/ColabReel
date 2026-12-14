@@ -306,6 +306,11 @@ class ColabStatus(OpenRecord):
     hf_token_set: bool
     refreshing: bool
     error: str
+    grabbing: NotRequired[bool]
+    grab_gpu: NotRequired[str | None]
+    grab_round: NotRequired[int | None]
+    grab_rounds: NotRequired[int | None]
+    grab_route: NotRequired[str | None]
 
 
 class AuthorizationURL(TypedDict):
