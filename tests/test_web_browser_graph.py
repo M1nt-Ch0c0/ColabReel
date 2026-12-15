@@ -284,64 +284,35 @@ def test_builtin_wires_route_around_unrelated_card():
         """, wire, obstacle))
 
 
-def test_legacy_workflow_shows_held_endpoints_and_forward_sources():
+def test_workflow_shows_held_endpoints_and_forward_sources():
     with signed_in_browser() as (rt, driver, url):
-        run = rt.workflows.create_run({"workflow": {"name": "旧版选卡", "steps": [
+        run = rt.workflows.create_run({"workflow": {"name": "工作流选卡", "steps": [
             {"id": "image", "type": "image_gen", "config": {"runtime_endpoint": "retired", "ref_sources": [], "scenes_from": ""}},
             {"id": "character", "type": "asset_input"},
         ]}})
         report = rt.colab.status_report()
         report["sessions"] = [{"name": "external", "endpoint": "held-42", "gpu": "G4", "shape": "", "variant": "GPU"}]
         with patch.object(rt.colab, "status_report", return_value=report):
-            driver.get(url + "/legacy")
-            wait = WebDriverWait(driver, 10)
-            wait.until(EC.element_to_be_clickable((By.ID, "wsWorkflow"))).click()
-            select = Select(wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '[data-wfc="image:runtime_endpoint"]'))))
+            driver.get(f"{url}/?workflow={run['id']}&node=image")
+            wait = WebDriverWait(driver, 12)
+            image_card = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.graph-node[data-step-id="image"]')))
+            select = Select(image_card.find_element(By.XPATH, ".//label[span[normalize-space(.)='运行 GPU']]/select"))
             assert select.first_selected_option.get_property("value") == "retired"
             assert {o.get_property("value") for o in select.options} == {"", "retired", "held-42"}
             select.select_by_value("held-42")
-            driver.find_element(By.CSS_SELECTOR, 'label:has([data-wfref="image:character"])').click()
             saved = lambda: rt.workflows.get_run(run["id"])["workflow"]["steps"][0]["config"]
-            wait.until(lambda _: saved()["runtime_endpoint"] == "held-42" and saved()["ref_sources"] == ["character"])
-            driver.find_element(By.CSS_SELECTOR, '[data-wfst-del="character"]').click()
+            wait.until(lambda _: saved()["runtime_endpoint"] == "held-42")
+
+            # Wire forward asset_input into image.ref_sources on the node canvas and delete it.
+            out_port = driver.find_element(By.CSS_SELECTOR, '[data-node="character"][data-port="output"] i')
+            in_port = driver.find_element(By.CSS_SELECTOR, '[data-node="image"][data-port="ref_sources"] i')
+            drag(driver, center(driver, out_port), center(driver, in_port))
+            wait.until(lambda _: saved()["ref_sources"] == ["character"])
+            driver.find_element(By.ID, "workflow-step-character").click()
+            wait.until(EC.element_to_be_clickable((
+                By.XPATH, "//li[.//*[@id='workflow-step-character']]//button[@aria-label='删除步骤']"
+            ))).send_keys(Keys.ENTER)
             wait.until(lambda _: len(rt.workflows.get_run(run["id"])["workflow"]["steps"]) == 1 and saved()["ref_sources"] == [])
-
-
-def test_legacy_mode_and_manual_clips_keep_inactive_sources():
-    with signed_in_browser() as (rt, driver, url):
-        run = rt.workflows.create_run({"workflow": {"name": "旧版端口", "steps": [
-            {"id": "clip", "type": "video_gen", "config": {"workflow": "t2va"}},
-            {"id": "follow", "type": "video_gen", "config": {"workflow": "ref2va", "video_from": "clip"}},
-            {"id": "cut", "type": "video_stitch", "config": {"clips_from": "follow"}},
-        ]}})
-        driver.get(url + "/legacy")
-        wait = WebDriverWait(driver, 10)
-        wait.until(EC.element_to_be_clickable((By.ID, "wsWorkflow"))).click()
-
-        def field(name):
-            return (By.CSS_SELECTOR, f'[data-wfc="{name}"]')
-
-        def config(node):
-            return next(step["config"] for step in rt.workflows.get_run(run["id"])["workflow"]["steps"] if step["id"] == node)
-
-        mode = field("follow:workflow")
-        source = field("follow:video_from")
-        clips = field("cut:clips_from")
-        manual = field("cut:clip_round_ids:csv")
-        Select(wait.until(EC.element_to_be_clickable(mode))).select_by_value("t2va")
-        wait.until(EC.invisibility_of_element_located(source))
-        wait.until(lambda _: config("follow")["workflow"] == "t2va")
-        assert config("follow")["video_from"] == "clip"
-        Select(wait.until(EC.element_to_be_clickable(mode))).select_by_value("ref2va")
-        assert Select(wait.until(EC.element_to_be_clickable(source))).first_selected_option.get_property("value") == "clip"
-
-        wait.until(EC.element_to_be_clickable(manual)).send_keys("007", Keys.TAB)
-        wait.until(EC.invisibility_of_element_located(clips))
-        wait.until(lambda _: config("cut")["clip_round_ids"] == ["007"])
-        assert config("cut")["clips_from"] == "follow"
-        wait.until(EC.element_to_be_clickable(manual)).send_keys(SHORTCUT, "a", Keys.NULL, Keys.BACKSPACE, Keys.TAB)
-        assert Select(wait.until(EC.element_to_be_clickable(clips))).first_selected_option.get_property("value") == "follow"
-        wait.until(lambda _: config("cut")["clip_round_ids"] == [])
 
 
 def test_markdown_tables_size_ratio_fit_and_mobile_clearance():

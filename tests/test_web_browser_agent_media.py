@@ -15,7 +15,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from draw_studio.generation.parameters import normalize_job
 from draw_studio.workflows.copilot import _remember
-from test_web_browser import chrome, signed_in_browser
+from test_web_browser import chrome, mock_bundle_path, signed_in_browser
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import png
 
@@ -45,8 +45,8 @@ def test_clipboard_retry_stream_and_saved_chat():
         calls.append(payload)
         if len(calls) <= 2:
             raise RuntimeError("retry fixture")
-        await emit({"type": "tool_call", "name": "studio_shot_timing", "call_id": "timing", "args": {}})
-        await emit({"type": "tool_result", "name": "studio_shot_timing", "call_id": "timing", "ok": True})
+        await emit({"type": "tool_call", "name": "studio_read_workflow", "call_id": "inspect", "args": {}})
+        await emit({"type": "tool_result", "name": "studio_read_workflow", "call_id": "inspect", "ok": True})
         for chunk in (answer[:14], answer[14:]):
             await emit({"type": "text_delta", "text": chunk})
         await asyncio.to_thread(release.wait, 20)
@@ -125,7 +125,7 @@ def test_clipboard_retry_stream_and_saved_chat():
 
 
 def test_offline_mock_image_only_turn_reloads():
-    page = Path(__file__).resolve().parents[1] / "web/dist-mock/index.html"
+    page = mock_bundle_path()
     with chrome() as driver:
         driver.get(page.as_uri() + "?assistant=open")
         wait = WebDriverWait(driver, 12)

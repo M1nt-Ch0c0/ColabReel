@@ -4,8 +4,8 @@ import unittest
 from contextlib import chdir
 from pathlib import Path
 
-from ci_scope import classify_paths, is_doc_or_meta, select_checks
-from run_tests import _ShardPlugin, parse_shard
+from ci_scope import ML_PATHS, classify_paths, is_doc_or_meta, is_ml_path, select_checks
+from run_tests import ML_TESTS, _ShardPlugin, parse_shard
 
 
 class ProductScopeTests(unittest.TestCase):
@@ -13,6 +13,7 @@ class ProductScopeTests(unittest.TestCase):
         for path in [
             "README.md",
             "CONTRIBUTING.md",
+            "AGENTS.md",
             "docs/harness/overview.md",
             ".agents/install.sh",
             ".github/pull_request_template.md",
@@ -36,23 +37,102 @@ class ProductScopeTests(unittest.TestCase):
             {"run_build": True, "run_core": True, "run_ml": False, "run_image": False, "run_browser": False},
         )
 
+    def test_core_tests_and_non_torch_h3_tests_run_core_only(self):
+        for path in [
+            "tests/test_workflows.py",
+            "tests/test_web_api.py",
+            "tests/test_architecture_guards.py",
+            "tests/test_h3_calibration.py",
+            "tests/test_h3_search.py",
+        ]:
+            with self.subTest(path=path):
+                self.assertFalse(is_ml_path(path))
+                self.assertEqual(
+                    classify_paths([path]),
+                    {"run_build": False, "run_core": True, "run_ml": False, "run_image": False, "run_browser": False},
+                )
+
+    def test_contract_fixtures_run_build_and_core(self):
+        for path in ["tests/harness_fixture.py", "tests/http_fixture.py"]:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    classify_paths([path]),
+                    {"run_build": True, "run_core": True, "run_ml": False, "run_image": False, "run_browser": False},
+                )
+
     def test_backend_changes_skip_ml_browser_and_image(self):
         self.assertEqual(
             classify_paths(["draw_studio/api/workflows.py", "tests/test_workflows.py"]),
             {"run_build": True, "run_core": True, "run_ml": False, "run_image": False, "run_browser": False},
         )
 
-    def test_ml_and_image_paths_trigger_their_targeted_jobs(self):
-        self.assertEqual(
-            classify_paths(["draw_studio/colab/h3_runner.py"]),
-            {"run_build": True, "run_core": True, "run_ml": True, "run_image": False, "run_browser": False},
-        )
+    def test_ml_production_paths_and_dedicated_ml_tests(self):
+        for path in [
+            "draw_studio/colab/worker.py",
+            "draw_studio/colab/worker_loras.py",
+            "draw_studio/colab/worker_comfy.py",
+            "draw_studio/colab/qwen_image.py",
+            "draw_studio/colab/model_registry.py",
+            "draw_studio/colab/h3_runner.py",
+            "draw_studio/colab/image_offload.py",
+            "draw_studio/colab/memory_planner.py",
+            "draw_studio/colab/diffusion_estimate.py",
+            "draw_studio/generation/diffusion_estimate.py",
+        ]:
+            with self.subTest(path=path):
+                self.assertTrue(is_ml_path(path))
+                self.assertEqual(
+                    classify_paths([path]),
+                    {"run_build": True, "run_core": True, "run_ml": True, "run_image": False, "run_browser": False},
+                )
+
+        self.assertTrue(set(ML_TESTS).issubset(ML_PATHS))
+        for path in ML_TESTS:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    classify_paths([path]),
+                    {"run_build": False, "run_core": False, "run_ml": True, "run_image": False, "run_browser": False},
+                )
+
+    def test_requirements_and_image_paths_trigger_targeted_jobs(self):
         self.assertEqual(
             classify_paths(["Dockerfile"]),
             {"run_build": False, "run_core": False, "run_ml": False, "run_image": True, "run_browser": False},
         )
         self.assertEqual(
-            classify_paths(["requirements.txt"]),
+            classify_paths([".dockerignore", "deploy/service.yml"]),
+            {"run_build": False, "run_core": False, "run_ml": False, "run_image": True, "run_browser": False},
+        )
+        self.assertEqual(
+            classify_paths(["requirements-ci-light.txt"]),
+            {"run_build": False, "run_core": True, "run_ml": True, "run_image": False, "run_browser": False},
+        )
+        self.assertEqual(
+            classify_paths(["requirements-ci.txt"]),
+            {"run_build": False, "run_core": False, "run_ml": True, "run_image": False, "run_browser": False},
+        )
+        self.assertEqual(
+            classify_paths(["requirements-ci-browser.txt"]),
+            {"run_build": False, "run_core": False, "run_ml": False, "run_image": False, "run_browser": False},
+        )
+        for full in ["requirements.txt", "app.py", ".github/workflows/quality.yml"]:
+            with self.subTest(path=full):
+                self.assertEqual(
+                    classify_paths([full]),
+                    {"run_build": True, "run_core": True, "run_ml": True, "run_image": True, "run_browser": False},
+                )
+
+    def test_mixed_changes_and_empty_paths(self):
+        self.assertEqual(
+            classify_paths(["tests/test_workflows.py", "Dockerfile"]),
+            {"run_build": False, "run_core": True, "run_ml": False, "run_image": True, "run_browser": False},
+        )
+        self.assertEqual(
+            classify_paths(["web/src/App.tsx", "tests/test_h3_adaptive.py"]),
+            {"run_build": True, "run_core": False, "run_ml": True, "run_image": False, "run_browser": False},
+        )
+        self.assertEqual(
+            classify_paths([]),
             {"run_build": True, "run_core": True, "run_ml": True, "run_image": True, "run_browser": False},
         )
 
@@ -66,6 +146,10 @@ class ProductScopeTests(unittest.TestCase):
         # Reusable workflow called from build-and-deploy on tag push sees event="push" + include_browser=True
         self.assertEqual(
             select_checks("push", include_browser=True, ref="refs/tags/v0.11.0"),
+            {"run_build": True, "run_core": True, "run_ml": True, "run_image": True, "run_browser": True},
+        )
+        self.assertEqual(
+            select_checks("push", include_browser=False, ref="refs/tags/v0.11.0"),
             {"run_build": True, "run_core": True, "run_ml": True, "run_image": True, "run_browser": True},
         )
         self.assertEqual(
@@ -111,6 +195,15 @@ class ProductScopeTests(unittest.TestCase):
             flags = select_checks("pull_request", base)
             self.assertTrue(flags["run_build"] and flags["run_core"] and flags["run_image"])
             self.assertFalse(flags["run_browser"])
+
+            base = git("rev-parse", "HEAD")
+            Path("docs/example.md").unlink()
+            git("add", "-A")
+            git("commit", "-qm", "delete doc")
+            self.assertEqual(
+                select_checks("pull_request", base),
+                {"run_build": False, "run_core": False, "run_ml": False, "run_image": False, "run_browser": False},
+            )
 
             base = git("rev-parse", "HEAD")
             Path("tests").mkdir()

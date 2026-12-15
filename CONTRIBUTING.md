@@ -36,12 +36,13 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 `Product quality` 按改动路径自动选择检查项：
 
-- **仅文档/元数据**（`README.md`、`CONTRIBUTING.md`、`docs/**/*.md`、`.agents/`、PR 模板与 ruleset）：仅做差异空白检查。
-- **仅前端**（`web/`）：构建生产与 mock 产物、执行 `npm run api:check` 与 `verify_contracts.py`（若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行后端单测）。
-- **后端与单测**（`draw_studio/`、`tests/`）：并行运行前端构建/契约与 2 分片的轻量核心测试 `core`（无需安装 PyTorch）。
-- **H3 / 显存卸载相关**（`draw_studio/colab/h3*`、`image_offload.py`、`requirements-ci.txt` 等）：额外运行 `ml` 测试套件。
-- **镜像与部署相关**（`Dockerfile`、`requirements.txt`、`app.py`、`deploy/` 等）：额外运行 Docker 镜像构建与持久化卷冒烟测试。
-- **Selenium 浏览器测试（`browser`）**：不在普通 PR 或 `push main` 上运行，仅在发版（`v*` tag / `Build, Push to GCP Artifact Registry & Deploy`）时按 4 分片并行执行，或在 Actions 中手动触发 `Product quality` 并勾选 `include_browser` 时运行。修改 `tests/test_web_browser*.py` 的 PR 会自动做语法检查。
+- **仅文档/元数据**（`README.md`、`CONTRIBUTING.md`、`AGENTS.md`、`docs/**/*.md`、`.agents/`、PR 模板与 ruleset）：仅做差异空白检查。
+- **仅前端**（`web/`）：构建生产与 mock 产物、执行 `npm run api:check`、`npm run catalog:check` 与 `verify_contracts.py`（含真实 `web/dist` 与 `web/dist-mock` 产物检查；若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行 `core`）。
+- **仅核心单测**（普通 `tests/*.py`，不含契约 fixture 与专用 ML 测试）：仅运行 2 分片轻量 `core`（包含 `<1.5s` 架构守卫 `tests/test_architecture_guards.py`，无需等待前端构建，也无需安装 PyTorch 或 Selenium）。
+- **后端生产代码**（`draw_studio/`、`tests/harness_fixture.py`、`tests/http_fixture.py`）：`build` 与 2 分片 `core` 并行执行（`core` 使用合成静态目录，不依赖 `build` 产物）。
+- **H3 / 显存卸载 / Colab Worker 相关**（`draw_studio/colab/{worker,worker_*,qwen_image,model_registry,h3*,image_offload,memory_planner,diffusion_estimate}.py`、`requirements-ci.txt` 及专用 ML 测试）：额外运行 `ml` 测试套件（专用 ML 测试仅跑 `ml`）。
+- **镜像与部署相关**（`Dockerfile`、`requirements.txt`、`app.py`、`deploy/` 等）：额外运行 Docker 镜像构建与持久化卷冒烟测试（确认运行时镜像无 `node`/`npm`/`pnpm` 且包含 `ffmpeg`/`ffprobe`）。
+- **Selenium 浏览器测试（`browser`）**：不在普通 PR 或 `push main` 上运行，仅在发版（`v*` tag / `Build, Push to GCP Artifact Registry & Deploy`）时按 4 分片并行执行，或在 Actions 中手动触发 `Product quality` 并勾选 `include_browser` 时运行；使用独立的 `requirements-ci-browser.txt`。修改 `tests/test_web_browser*.py` 的 PR 会自动做语法检查。
 
 ## 本地开发入口
 
@@ -62,22 +63,28 @@ Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件
 
 ```bash
 uv pip install --python .venv -r requirements-ci-light.txt
+PYTHON=.venv/bin/python npm --prefix web run api:check
+PYTHON=.venv/bin/python npm --prefix web run catalog:check
 npm --prefix web ci
-npm --prefix web run api:check
 npm --prefix web run build
 npm --prefix web run build:mock
-python .github/scripts/verify_contracts.py
-python .github/scripts/run_tests.py core
+.venv/bin/python .github/scripts/verify_contracts.py
+.venv/bin/python -m pytest -q tests/test_architecture_guards.py
+.venv/bin/python .github/scripts/run_tests.py core
 ```
 
-按需运行 H3/卸载 ML 测试（需安装 `requirements-ci.txt`）或浏览器测试（发版门禁项，支持 `--shard K/N`）：
+按需运行 H3/卸载 ML 测试（需安装 `requirements-ci.txt`）或浏览器测试（需安装 `requirements-ci-browser.txt`，发版门禁项，支持 `--shard K/N`）：
 
 ```bash
 uv pip install --python .venv -r requirements-ci.txt
-python .github/scripts/run_tests.py ml
-python .github/scripts/run_tests.py browser
+.venv/bin/python .github/scripts/run_tests.py ml
+
+uv pip install --python .venv -r requirements-ci-browser.txt
+.venv/bin/python .github/scripts/run_tests.py browser
 ```
 
-`core` 收集全部非浏览器、非 ML 的产品与 CI 脚本单测，仅依赖 `requirements-ci-light.txt` 与 `ffmpeg/ffprobe`。`ml` 运行 H3 与 `image_offload` 的 CPU/PyTorch 测试。`browser` 收集 `tests/test_web_browser*.py`，用生产构建连接本地 FastAPI 并检查可离线打开的 mock 页面，可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，意外跳过、失败和取消都会阻止检查通过。
+`core` 收集全部非浏览器、非 ML 的产品、架构守卫与 CI 脚本单测，仅依赖 `requirements-ci-light.txt` 与 `ffmpeg/ffprobe`，不依赖构建后的 `web/dist`。`ml` 运行 H3 与 `image_offload` 的 CPU/PyTorch 测试。`browser` 收集 `tests/test_web_browser*.py`，依赖 `requirements-ci-browser.txt` 与最新构建的 `web/dist`、`web/dist-mock`，可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，意外跳过、失败和取消都会阻止检查通过。
 
-本地可用 `docker build --build-arg BUILD_ID=local -t colabreel:ci .` 和 `python .github/scripts/image_smoke.py colabreel:ci local` 检查实际镜像。测试创建临时数据卷，断开外网，以镜像默认用户启动两次，并验证预设能跨容器保存。
+工程契约、锁顺序、环境隔离与代码生成规则见根目录 [AGENTS.md](AGENTS.md)。
+
+本地可用 `docker build --build-arg BUILD_ID=local --build-arg RELEASE_VERSION=dev -t colabreel:ci .` 和 `python3 .github/scripts/image_smoke.py colabreel:ci local dev` 检查实际镜像。测试创建临时数据卷，断开外网，以镜像默认用户（UID 1000）启动两次，校验运行时镜像无 Node/npm/pnpm、有 FFmpeg/ffprobe、统一错误信封与跨容器预设持久化。

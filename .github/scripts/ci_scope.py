@@ -2,28 +2,36 @@
 import os
 import py_compile
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from run_tests import ML_TESTS
 
 ZERO_SHA = "0" * 40
 META_FILES = {
     "README.md",
     "CONTRIBUTING.md",
+    "AGENTS.md",
     "LICENSE",
     ".gitignore",
     ".github/pull_request_template.md",
 }
 ML_PATHS = {
     "requirements-ci.txt",
+    "draw_studio/colab/worker.py",
+    "draw_studio/colab/qwen_image.py",
+    "draw_studio/colab/model_registry.py",
     "draw_studio/colab/image_offload.py",
     "draw_studio/colab/memory_planner.py",
     "draw_studio/colab/diffusion_estimate.py",
     "draw_studio/generation/diffusion_estimate.py",
-    "tests/test_h3_adaptive.py",
-    "tests/test_h3_planner.py",
-    "tests/test_image_offload.py",
-    "tests/test_h3_calibration.py",
-    "tests/test_h3_search.py",
+    *ML_TESTS,
 }
+ML_TEST_SET = set(ML_TESTS)
 IMAGE_PATHS = {
     "Dockerfile",
     ".dockerignore",
@@ -67,7 +75,11 @@ def is_browser_test(path: str) -> bool:
 
 
 def is_ml_path(path: str) -> bool:
-    return path in ML_PATHS or path.startswith("draw_studio/colab/h3")
+    return (
+        path in ML_PATHS
+        or path.startswith("draw_studio/colab/h3")
+        or path.startswith("draw_studio/colab/worker_")
+    )
 
 
 def is_image_path(path: str) -> bool:
@@ -91,7 +103,7 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
 
     for path in paths:
         parts = PurePosixPath(path).parts
-        if is_doc_or_meta(path) or is_browser_test(path):
+        if is_doc_or_meta(path) or is_browser_test(path) or path == "requirements-ci-browser.txt":
             continue
         if path in UPSTREAM_PATHS:
             run_core = True
@@ -113,6 +125,7 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
             run_ml = True
         elif path == "requirements-ci-light.txt":
             run_core = True
+            run_ml = True
         elif path in {"requirements.txt", "app.py"}:
             run_build = True
             run_core = True
@@ -120,7 +133,10 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
             run_image = True
         elif is_image_path(path):
             run_image = True
+        elif path in ML_TEST_SET:
+            run_ml = True
         elif is_ml_path(path):
+            run_build = True
             run_core = True
             run_ml = True
         elif parts[:1] == ("tests",):
@@ -133,9 +149,6 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
         else:
             run_build = True
             run_core = True
-
-    if run_core:
-        run_build = True
 
     return {
         "run_build": run_build,

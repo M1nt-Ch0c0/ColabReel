@@ -39,12 +39,7 @@ if (( ${#packages[@]} )); then
   fi
 fi
 
-# 2. Ensure pnpm is available (required by .github/scripts/run_tests.py).
-if ! PATH="$HOME/.local/bin:$PATH" command -v pnpm >/dev/null 2>&1; then
-  npm install --global --prefix "$HOME/.local" --no-audit --no-fund pnpm@10.32.1
-fi
-
-# 3. Ensure a matching ChromeDriver is installed for headless browser tests on Linux x86_64.
+# 2. Ensure a matching ChromeDriver is installed for headless browser tests on Linux x86_64.
 if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
   chrome_bin="$(command -v google-chrome || command -v chromium || true)"
   if [[ -n "$chrome_bin" ]] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
@@ -84,7 +79,7 @@ PY
   fi
 fi
 
-# 4. Create the Python 3.13 virtual environment and install CI/dev dependencies.
+# 3. Create the Python 3.13 virtual environment and install CI/dev dependencies (core, ML, browser).
 if ! PATH="$HOME/.local/bin:$PATH" command -v uv >/dev/null 2>&1; then
   if command -v pipx >/dev/null 2>&1; then
     pipx install uv
@@ -95,15 +90,15 @@ if ! PATH="$HOME/.local/bin:$PATH" command -v uv >/dev/null 2>&1; then
 fi
 export PATH="$HOME/.local/bin:$PATH"
 uv venv --python 3.13 --allow-existing .venv
-uv pip install --python .venv -r requirements-ci.txt
+uv pip install --python .venv -r requirements-ci.txt -r requirements-ci-browser.txt
 export PATH="$HOME/.local/bin:$REPO_ROOT/.venv/bin:$PATH"
 
-# 5. Install frontend dependencies and build both production and mock bundles.
+# 4. Install frontend dependencies and build both production and mock bundles.
 npm --prefix web ci --no-audit --no-fund
 npm --prefix web run build
 npm --prefix web run build:mock
 
-# 6. Persist PATH updates in ~/.bashrc for non-interactive shells.
+# 5. Persist PATH updates in ~/.bashrc for non-interactive shells.
 # Keep existing shell guards and interactive setup intact.
 venv_bin="$(printf '%q' "$REPO_ROOT/.venv/bin")"
 python3 - "$HOME/.bashrc" "$venv_bin" <<'PY'

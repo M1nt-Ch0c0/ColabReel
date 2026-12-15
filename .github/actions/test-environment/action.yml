@@ -16,7 +16,7 @@ runs:
         cache: pip
         cache-dependency-path: |
           requirements.txt
-          ${{ inputs.requirements == 'requirements-ci.txt' && 'requirements-ci-light.txt' || inputs.requirements }}
+          ${{ (inputs.requirements == 'requirements-ci.txt' || inputs.requirements == 'requirements-ci-browser.txt') && 'requirements-ci-light.txt' || inputs.requirements }}
           ${{ inputs.requirements }}
     - if: inputs.setup-node == 'true'
       uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6

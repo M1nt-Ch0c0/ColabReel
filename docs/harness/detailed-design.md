@@ -8,8 +8,8 @@
 |---|---|---|
 | Web 编辑器 | `Workflow.tsx` 管理模板预览和运行草稿，`WorkflowAgent.tsx` 消费 NDJSON、提交已验证的编辑。主干 `MediaEditor.tsx` 持有裁框、笔刷与播放头。 | `EditorContext` 从当前选择生成对象 ID 与版本。按钮和浮窗共用提案面板、候选字段写回及任务详情。 |
 | FastAPI | 主干按 generation、library、workflows、llm、proxies 分组，`HttpBoundary` 验证登录和请求体。 | Agent 适配器拿到已认证上下文后调用同进程应用服务。耗时动作交给现有队列或持久操作执行器。 |
-| dsh 会话 | 分支 `copilot.py` 管理进程、native session、桥接与事件，`agent_plugins.py` 管理 Studio 专用 profile。 | 会话键和用户/项目授权分离。记录 profile 指纹、包版本、恢复原因和资源占用。 |
-| 工具执行 | `dsh_tools.mjs` 注册结构化工具，`ToolBridge` 在回环地址认证进程，`EditorTools` 每轮处理当前快照。 | Domain registry 维护 schema 和执行函数。先校验作用域、版本及授权，再派发到 owner，统一投影结果。 |
+| 助手会话与桥接 | `dsh_daemon.py`（`DshBridge`）维护反向 WebSocket 隧道与 RPC 转发，`copilot.py`（`HarnessSessions`）维护 `TurnLease`、流式回合与 `recent.json`，`harness_paths.py` 提供私有目录权限辅助。 | 并发删除通过 `begin_delete` 拦截（409 `session_busy`），同步 WS RPC 在事件循环线程上快速失败。 |
+| 工具执行 | `hello_ack` 下发 `tools_payload()`（26 个已注册工具），`ToolBridge`（`agent_bridge.py`）绑定本轮快照，`EditorTools`（`agent_tools.py`）校验并派发领域服务。 | 所有错误统一投影为 `ErrorEnvelope`；创作台草稿补丁通过 `composer_sessions.py` 做租约校验。 |
 | 工作流和生成 | `WorkflowEngine` 顺序执行及保存节点产出。`Studio` 管理生成、冻结引用、队列与 GPU。 | 分镜写回、幂等提交和运行日志延用各层的锁。Agent 不能仅凭某一轮文本回答改变任务状态。 |
 | 素材、模型和线路 | `Store` 保存媒体、缩略图、元数据及回收站。`Providers` 采用 SQLite，代理服务维护脱敏配置。 | 文件由服务端解析为媒体句柄，模型只看到与意图相关的字段。SecretStr、Cookie 和代理认证信息在宿主边界内处理。 |
 
@@ -62,7 +62,7 @@ stateDiagram-v2
 ```
 
 - **进程复用。** 分支在 SDK 初始化时启动受信桥接插件，登记控制端口与真实 PID。工具桥随进程存活，编辑器、选择和调用计数随 turn 绑定/解除。相同会话串行，不同工作流独立进程。深度休眠后原生历史可恢复，插件 JS 对象、打开的连接和后台计时器需要重新初始化。
-- **容量与重载。** 原型最多四个活动实例，无固定空闲超时，只在容量压力下回收空闲实例。provider、model、密钥、生效出口代理或显式切换的插件版本变化时下一轮重建。插件安装与卸载目标发布到**版本化 profile 目录**，活跃进程继续锚定原目录以保住插件内存、避免 `pnpm` 原地改写正在使用的 `node_modules`，新会话或用户显式重载时再切到新版本。目标增加 `background_lease` 描述持续任务、保留额度和过期方式，界面显示“可挂起/需常驻/待重载”。
+- **连接与并发隔离。** 服务端通过 `DshBridge` 接受宿主机 `colabreel` 扩展的反向 WebSocket 长连接（配对码存于 `$QP_ROOT/private/dsh-bridge.json`，权限 `0600`），不再在服务端维护本地 `dsh` 子进程或包管理器 profile 目录。每条对话轮次在启动工作线程前同步登记 `TurnLease`，同一会话并发回合返回 409 `busy`，删除进行中的运行或会话返回 409 `session_busy`，并且 `turn_events()` 通过 `asyncio.to_thread` 隔离同步 SQLite 写操作，杜绝事件循环阻塞。
 - **轮次隔离。** 订阅后提交 `session_prompt`，用返回的 message ID 识别本轮 inbox receipt，过滤其他会话与上轮晚到的 idle。取消态仅在确认本轮已接纳或经停止通道确认后才允许复用进程，避免晚到 idle 放行未结束的后台轮次。每一轮重新提供当前选择，空闲桥拒绝编辑器写入；后台插件若要长期操作，应申请独立、具名的后台作业授权。
 - **停止。** 用户停的是指定 turn。`POST …/conversations/{key}/stop` 用本轮 ID 校验，桥接插件调用 native `agent.cancel({kind:"user"})`。Python 桥与 JS 停止端点需共同区分「已请求取消 / 已空闲 / 无法确认」三种状态，避免仅因 agent 缺席或状态码差异误杀进程。超时且无法确认停止时放弃该传输，下轮走 native 恢复；恢复失败时需区分日志缺失、损坏和占用，保留损坏日志现场以便抢救历史。已提交引擎队列的任务仍有自己的取消命令。
 - **客户端断开。** 当前分支在流断开时取消正在生成的对话轮，收起面板、轮间刷新不销毁会话。目标支持明确的后台编排模式，获准的长操作进入持久任务，由客户端之后监听。普通聊天不应在后台继续提交未经授权的昂贵动作。
@@ -112,7 +112,7 @@ stateDiagram-v2
 | 整理、预设、生成与队列（4） | `studio_library_actions`、`studio_presets`、`studio_generation`、`studio_jobs` | 收藏/软删回收站恢复（不含永久清除）、预设、独立创作台参数与审批制生成提交、队列查看/按 ID 取消/重试。 |
 | 明确排除（不进 Harness） | Colab 抢/释/OAuth/HF Token、空闲超时、服务商/代理管理、永久删除/批量空间清理 | 归属设置页与作品库运维弹层，模型不持有相关工具。 |
 
-- **模型窗口与输出预算（`copilot.py` 三处参数联动）。** [copilot.py](../../draw_studio/workflows/copilot.py) 的 `_budgets()` 支持按 provider 属性或环境变量覆盖三处参数，默认放宽为 `contextWindow=128000`（`QP_HARNESS_CONTEXT_WINDOW`）、`maxTokens=8192`（`QP_HARNESS_MODEL_MAX_TOKENS`）与 `max_tokens=4096`（`QP_HARNESS_MAX_TOKENS`），且三者依次互相约束。由于 `deepseek-harness-sdk 0.2.2rc2` 仅在 `initialize` 时传入 `maxTokens`、`session_prompt()` 尚无逐轮覆盖参数，常驻会话在初始化时一次性选足输出预算，大批量操作按镜头分批，避免为切换预算重启进程而丢失插件内存。
+- **模型选择与轮次超时。** 模型列表、默认模型和窗口预算由已连接的宿主机助手端上报并管理，工作台通过 `GET /api/workflows/agent/dsh` 和 `POST /api/workflows/agent/dsh/model` 展示和切换默认模型；提问等待期间通过 `TurnDeadline` 暂停普通轮次超时，回答或取消后恢复计时。
 - **本地 Telemetry 与对照评测驱动拆分。** 25–30 是起测规模，不设硬上限。定版前应在同一目标 DeepSeek 部署、同一授权能力集上对照评测「两跳发现 / 77 项平铺 / ~28 项静态归并」三组（20–50 条真实导演话术），评估最终正确写回率、错误声称做不到率、选错对象或副作用率、轮数、首字延迟和 `prompt_cache_hit_tokens`。上线后依靠 `tool_telemetry` 聚合各 `tool/op` 的校验失败率、同轮失败后重试修正率与提案拒绝/撤销率：若某个 `op` 持续错选或填参困难，则将该高频意图提升为独立顶层工具。
 - **多服务商能力探测。** OpenAI 兼容、Anthropic、Gemini 的普通聊天探测不能证明具体模型能正确调用工具。用一个只读工具做启动探测并按 provider/model/能力版本缓存；模型仅支持文本时保留原有一键改写。现有测试覆盖 OpenAI 兼容本机模型，另外两种原生工具回合须在目标服务商上验证。
 
@@ -190,11 +190,11 @@ sequenceDiagram
 |---|---|---|
 | 宿主身份 | 主干为单机单用户型，Cookie/Bearer 保护 `/api/*`。请求传来的 run_id 可定位运行。 | 多用户版按已登录主体授权项目和资源。工具不能自行指定他人主体，缓存按主体分区。 |
 | 工具桥 | 每进程 loopback 私有令牌，Python→原生停止通道与 JS→编辑器工具通道分开。每轮绑定最新草稿。 | 限制请求体、超时、调用次数、返回体和域。`tool_telemetry` 与 trace 只保留脱敏摘要。插件内部读上下文走专用只读路径，不污染用户工具事件和调用额度。针对后台插件以独立租约绑定最小能力。 |
-| 插件包 | 可信本地包经 dsh 官方 CLI 和 pnpm 加入持久 profile，分支只提供一个示例。SDK 自带进程与宿主 pnpm 是不同依赖。 | 锁定包版本及哈希，列出文件/网络/模型/算力权限，安装前检查依赖的 Cordis 服务与平台。安装/卸载发布到**版本化 profile 目录**，活跃进程锚定旧目录不丢内存，失败回退上个已验证目录与 lockfile。 |
-| SDK 版本与升级 | `requirements.txt` 暂锁 `deepseek-harness-sdk==0.2.2rc2`（因 `0.x` 预发布阶段 `pip` 需显式指定且内部事件/CLI 仍在演进）。 | **不死锁版本，保持受控跟进。** 将内部事件名、Cordis `agents.cancel`、patch 结构和 `resolve_bundled_launch_args` 严格收口在 `copilot.py`、`dsh_tools.mjs`、`agent_plugins.py` 适配层。每次 bump 版本走 PR 并过真实 `dsh` 多轮回归、插件安装测试与容器冒烟；待上游发布稳定正式版后放宽为 `~=` 兼容区间，并逐步用官方公开 API 替换内部绕行实现。 |
-| 模型凭据 | 原型以私有进程环境传入所选模型凭据，禁用部分通用 shell/文件工具。 | 受信插件共享同一进程信任边界。外部包启用前拆出受限执行宿主。密钥经代理调用或短时令牌，不下发长期管理凭据。确认“看不见 shell 工具”不足以隔离 Node 插件。 |
-| 成本、网络、管理 | provider 变更、代理切换、抢卡/释放和账号断开具有全局影响。 | 单次 provider 覆盖与全局 active 分开。禁止模型读回密钥、OAuth code 和 Cookie。工具可引导用户到设置表单，再读取成功/取消状态。 |
-| 部署 | 当前预览用本机 SDK runtime、pnpm 和本地模型。Studio 为单 worker，FFmpeg 在宿主执行，Colab 另有 worker。 | 在目标 Linux/CPU 架构验证 wheel、pnpm、离线包、可写私有目录、关机子进程回收、流式代理缓冲。升级期间保留旧协议，模型/显卡不可达时仍可编辑和查询。 |
+| 扩展边界 | 宿主机助手端自行管理插件、技能、命令与模型凭据，通过反向 WebSocket 上报只读摘要；服务端已移除本地插件安装逻辑（`agent_plugins.py` 与 `/api/workflows/agent/plugins*`）。 | 服务端仅维护 26 个受控创作工具与 `GET/PATCH /api/workflows/agent/settings` 行为开关，保持最小信任面。 |
+| 桥接协议演进 | 反向 WebSocket 帧协议（`hello`/`probe`/`hello_ack`/`ping`/`pong`/`status_update`/`stream`/`response`/`rpc_to_studio`/`rpc_from_studio`/`rpc_cancel`/`request`/`cancel`/`question`/`question_resolved`）保持向后兼容。 | 协议变更需同步更新集成模拟夹具 `tests/harness_fixture.py` 与真实/模拟契约检查 `verify_contracts.py`。 |
+| 模型凭据 | 模型密钥与服务商配置留在宿主机助手端或独立加密 SQLite（`private/llm.sqlite3`，`0600`），工具上下文与日志不回显任何凭据。 | 宿主机代理请求按请求传入显式 `RouteSnapshot`，严禁修改进程级 `os.environ`。 |
+| 成本、网络、管理 | provider 变更、代理切换、抢卡/释放和账号断开具有全局影响。 | 单次 provider 覆盖与全局 active 分开。禁止模型读回密钥、OAuth code 和 Cookie。 |
+| 部署 | `Dockerfile` 构建阶段用 Node 22 编译 `web/dist`，最终 Python 3.13 运行时镜像仅含 Python 依赖、FFmpeg/ffprobe 与静态前端产物（不含 Node 或包管理器）。Studio 为单 worker，独占 `.studio.lock`。 | 容器冒烟脚本 `image_smoke.py` 在断网隔离卷下校验 UID 1000、FFmpeg 存在、Node 工具链缺席、统一 `ErrorEnvelope` 与跨重启持久化。 |
 
 ## 8. 高难项、验证与合入顺序
 

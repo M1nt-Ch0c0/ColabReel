@@ -12,7 +12,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from tests.http_fixture import png
-from tests.test_web_browser import SHORTCUT, chrome, signed_in_browser
+from tests.test_web_browser import SHORTCUT, chrome, mock_bundle_path, signed_in_browser
 
 
 def test_filmstrip_gallery_and_lightbox_share_the_same_results():
@@ -69,10 +69,11 @@ def test_save_preset_shortcut_never_generates():
 
 
 def test_compact_workspace_preview_and_settings_navigation():
+    demo = mock_bundle_path()
     with chrome() as driver:
         driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": 320, "height": 710, "deviceScaleFactor": 1, "mobile": True})
-        driver.get((Path(__file__).resolve().parents[1] / "web/dist-mock/index.html").as_uri())
+        driver.get(demo.as_uri())
         wait = WebDriverWait(driver, 10)
 
         def css(selector):
@@ -103,9 +104,10 @@ def test_compact_workspace_preview_and_settings_navigation():
 
 
 def test_docked_assistant_clears_the_monitor_and_open_library():
+    demo = mock_bundle_path()
     with chrome() as driver:
         driver.set_window_size(1366, 850)
-        driver.get((Path(__file__).resolve().parents[1] / "web/dist-mock/index.html").as_uri())
+        driver.get(demo.as_uri())
         wait = WebDriverWait(driver, 10)
 
         def click(selector):

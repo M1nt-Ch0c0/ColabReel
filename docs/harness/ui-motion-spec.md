@@ -1,6 +1,6 @@
 # ColabReel 助手界面：视觉、动效与文案硬规格
 
-适用范围：`WorkflowBoard`、`WorkflowAgent`、`AgentPlugins`、`ProposalCard`、`ConflictBar`、`OperationCard`，以及 `Workflow.tsx` 里 `StepOutput` 的内联「AI 改写」。文案唯一来源是 [`web/src/features/workflow/agentCopy.ts`](../../web/src/features/workflow/agentCopy.ts)。
+适用范围：`WorkflowBoard`、`WorkflowAgent`、`AgentSettingsPanel`、`ProposalCard`、`ConflictBar`、`OperationCard`（含 `agent/*` 拆分子组件），以及 `Workflow.tsx` 里 `StepOutput` 的内联「AI 改写」。文案唯一来源是 [`web/src/features/workflow/agentCopy.ts`](../../web/src/features/workflow/agentCopy.ts)。
 
 本文每一条都是硬约束。实现与本文冲突时以本文为准；本文没写到的地方，按 `app.css` 文件头的方向处理：macOS 风格创作工作台，冷蓝中性色，单一电光青 `--accent`，液态玻璃，克制。
 
@@ -41,8 +41,8 @@
 ```bash
 rg -n '#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|\b(white|black)\b' web/src/features/workflow/workbench.css
 rg -n 'box-shadow' web/src/features/workflow/workbench.css | rg -v 'var\(--shadow|var\(--glass-hi\)|0 0 0 [123]px var\(--accent-soft\)'
-rg -n "title=\{?['\"\`]" web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentPlugins,ProposalCard,ConflictBar,OperationCard}.tsx
-rg -n '[一-鿿]' web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentPlugins,ProposalCard,ConflictBar,OperationCard}.tsx | rg -v ':\s*(//|/\*|\*|\{/\*)'
+rg -n "title=\{?['\"\`]" web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentSettingsPanel,ProposalCard,ConflictBar,OperationCard}.tsx
+rg -n '[一-鿿]' web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentSettingsPanel,ProposalCard,ConflictBar,OperationCard}.tsx | rg -v ':\s*(//|/\*|\*|\{/\*)'
 ```
 
 最后一条：组件文件里除注释外不得出现中文字面量，所有用户可见中文从 `agentCopy.ts` 取。`Workflow.tsx` 里本次新增或改动的 `StepOutput` 代码同样遵守。
@@ -392,7 +392,7 @@ motion.section.workflow-agent.glass[data-dock][role=dialog][aria-modal=false][ar
 │  └─ form.agent-compose
 │     ├─ textarea rows=2  aria=C.agent.composer.aria  placeholder=C.agent.composer.placeholder(Step)
 │     └─ button.agent-send  aria=C.agent.composer.send(ArrowUp) | C.agent.composer.stop(Square)
-└─ 插件 Tab：AgentPlugins
+└─ 设置 Tab：AgentSettingsPanel
 ```
 
 一轮对话：
@@ -421,10 +421,9 @@ div.agent-exchange
 - 工具徽章的标签由前端 `toolLabel(event.name, event.op)` 计算，**不使用服务端下发的 `label`**。后端 `tool` 事件需带 `op` 字段。
 - 停止：`state === 'stopped'` 显示一行 `C.agent.status.stopped`（`--fg-soft`），不按错误样式显示。
 - 删除：`agent-runtime`（`dsh · 已启动`、`title="dsh PID …"`、`DeepSeek Harness`）整块删除，不留替代；`session` 事件不在界面上体现。
-- `TIMING_REQUEST` 改为 `C.agent.suggestions.timing.prompt`；`tryTiming` 不得清空输入框里的草稿（`send(text)` 只在发送的是输入框内容时才 `setInput('')`）。
 - 宿主 `.run` 处于 `inert` 时，浮窗同步禁用输入与发送（Portal 不受 `inert` 影响，需要显式传入锁定状态）。
 
-上限：标题栏 1 行，含 1 个 Seg 切换（对话 / 插件）、1 个连接与模型状态胶囊及历史/新对话/移侧/收起控制按钮；上下文 1 行；空态 1 个标题 + 3 条建议（或离线接入引导 `.agent-connect`）；每轮徽章 4 个、标签 1 个、链接 2 个、运行按钮 1 个。
+上限：标题栏 1 行，含 1 个 Seg 切换（对话 / 设置）、1 个连接与模型状态胶囊及历史/新对话/移侧/收起控制按钮；上下文 1 行；空态 1 个标题 + 3 条建议（或离线接入引导 `.agent-connect`）；每轮徽章 4 个、标签 1 个、链接 2 个、运行按钮 1 个。
 
 建议条目的选取（按顺序取前 3 条）：
 
@@ -434,35 +433,23 @@ div.agent-exchange
 | 选中 `llm_script` | `sceneCount(当前为 5 时取 3，否则取 5)`、`polish`、`step` |
 | 选中 `h3_prompt` | `polish`、`step` |
 | 选中其他节点 | `step` |
-| 计时插件已启用 | 在列表末尾追加 `timing`（仍不超过 3 条，挤掉最后一条） |
 
-### 3.3 `AgentPlugins`
+### 3.3 `AgentSettingsPanel`（原插件 Tab 演进，斜杠命令 `/settings`）
 
 ```
 div.agent-plugins
+├─ article.agent-package.agent-setting-card       自动执行设置（auto_confirm / auto_confirm_held_only）
 ├─ 读取中：span.agent-working  .spinner + C.plugins.loading
 ├─ 读取失败：div.agent-error  CircleAlert + C.plugins.loadFailed + button.mini-link C.plugins.retry
-├─ article.agent-package × n                     背景 var(--shade)，圆角 var(--r)，内边距 12px
-│  ├─ div.package-heading
-│  │  ├─ span.package-icon  Timer(20)            36×36，圆角 var(--r-sm)，背景 var(--accent-soft)，图标 --accent
-│  │  ├─ b  PLUGIN_COPY[id]?.name ?? 服务端 name  13.5px / 620
-│  │  ├─ span.grow
-│  │  └─ 已安装：span.tag(.ok)  C.plugins.state.enabled | disabled
-│  ├─ p  PLUGIN_COPY[id]?.description            1 行省略，--fg-soft
-│  └─ div.package-actions
-│     ├─ 未安装：button.btn.sm.primary  Download + C.plugins.install（进行中 .spinner + C.plugins.installing）
-│     └─ 已安装：
-│        ├─ 已启用：button.btn.sm.primary  Play + C.plugins.tryTiming
-│        ├─ button.btn.sm  C.plugins.enable | C.plugins.disable
-│        └─ button.iconbtn.sm  aria=C.plugins.removeAria(name)  Trash2   右对齐
-└─ details.agent-builtins                        默认折叠
-   ├─ summary  ChevronRight + C.plugins.builtins + 数量(.tabular)
-   └─ ul（两列网格） > li × n  toolLabel(id)      只显示中文标签
+├─ article.agent-package                          宿主机连接状态（桌面端/网页端、已连接标签、可选外部链接）
+├─ details.agent-builtins                         已上报技能列表（skills）
+├─ details.agent-builtins                         可用斜杠命令（commands）
+└─ details.agent-builtins                         内置能力列表（toolLabel(id)，只显示中文标签）
 ```
 
-上限：每个插件 1 行标题 + 1 行描述 + 最多 2 个文字按钮和 1 个图标按钮。
+上限：保留实时 `AgentSettings`（`auto_confirm` / `auto_confirm_held_only`）开关与宿主连接/技能/命令/内置能力只读视图，不再提供旧版服务端插件安装/卸载按钮或计时示例按钮。
 
-删除：`Studio · v{version}`；内置工具列表里的 `<code>{id}</code>`；插件操作的错误原文（统一 `errorCopy(code)`）。安装、启用、停用、卸载成功后用 `C.toast.plugin*` 提示。
+删除：`Studio · v{version}`；内置工具列表里的 `<code>{id}</code>`；错误原文统一走 `errorCopy(code)`。
 
 ### 3.4 `ProposalCard`（浮窗与 `StepOutput` 共用）
 
@@ -692,9 +679,6 @@ div.step-out
 | `title="选择素材节点 · …"` + 缩略图叠提示词 | 删除；aria 为「关键帧 的参考图」 | `board.refAlt` |
 | `Studio · v1.0.0` | 删除 | — |
 | 内置工作流工具 + `<code>studio_read_workflow</code>` | 内置能力，只列中文标签 | `plugins.builtins` |
-| 按分镜数量和视频帧数估算剪辑前片长。 | 按镜头数和帧数算出片长 | `PLUGIN_COPY` |
-| 试算片长 | 算片长 | `plugins.tryTiming` |
-| 请调用镜头计时尺工具 studio_shot_timing，按当前分镜数量和视频帧数估算剪辑前片长。 | 算一下现在的片长 | `agent.suggestions.timing.prompt` |
 | `{label}失败`（可见文字） | 只用图标表达，aria 读「{label}失败」 | `agent.tools.failedAria` |
 
 ### 4.4 错误码
@@ -829,7 +813,7 @@ Codex 用 Chrome `--headless=new` + CDP 采集，交回截图、动效帧、扫�
 | `web/src/ui/motion.ts` | 新建，§2.1 |
 | `web/src/ui/Overlay.tsx` | 从 `motion.ts` 导入参数；`Seg` 支持 reduced motion |
 | `web/src/features/workflow/workbench.css` | 按 §1、§3 重写，删除 §1.2 列出的写法，加入 `--agent-w` 与 `data-dock` 规则 |
-| `WorkflowBoard.tsx`、`WorkflowAgent.tsx`、`AgentPlugins.tsx` | 按 §3.1–3.3 改造，文案改用 `agentCopy.ts` |
+| `WorkflowBoard.tsx`、`WorkflowAgent.tsx`、`AgentSettingsPanel.tsx` | 按 §3.1–3.3 改造，文案改用 `agentCopy.ts` |
 | `ProposalCard.tsx`、`ConflictBar.tsx`、`OperationCard.tsx` | 新建，按 §3.4–3.6 |
 | `Workflow.tsx` | `StepOutput` 按 §3.7 接入内联 AI 改写 |
 | `draw_studio/workflows/copilot.py` | `SYSTEM` 加入 §4.5 的语调段与范例；`tool` 事件带 `op` |

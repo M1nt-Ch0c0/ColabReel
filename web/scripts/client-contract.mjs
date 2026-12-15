@@ -7,6 +7,23 @@ const nativeFetch = globalThis.fetch
 const origin = new URL(process.argv[2])
 assert.equal(origin.hostname, '127.0.0.1')
 
+function assertErrorEnvelope(error, status, code) {
+  assert.equal(error.status, status)
+  assert.equal(error.code, code)
+  assert.equal(typeof error.message, 'string')
+  assert.ok(error.message.length > 0)
+  assert.ok(error.details && typeof error.details === 'object' && !Array.isArray(error.details))
+  return true
+}
+
+function assertRawEnvelope(body, code) {
+  assert.deepEqual(Object.keys(body).sort(), ['code', 'details', 'error'])
+  assert.equal(typeof body.error, 'string')
+  assert.ok(body.error.length > 0)
+  assert.equal(body.code, code)
+  assert.ok(body.details && typeof body.details === 'object' && !Array.isArray(body.details))
+}
+
 async function checkClient(mock) {
   const vite = await createServer({
     configFile: false, appType: 'custom', define: { __MOCK__: JSON.stringify(mock) },
@@ -29,8 +46,35 @@ async function checkClient(mock) {
         if (res.headers.has('Set-Cookie')) cookie = res.headers.get('Set-Cookie').split(';')[0]
         return res
       }
+      const unauth = await nativeFetch(new URL('/api/config', origin))
+      assert.equal(unauth.status, 401)
+      assertRawEnvelope(await unauth.json(), 'unauthorized')
     }
+    assert.equal('plugins' in api.wf, false)
     assert.equal((await api.login('contract-fixture')).ok, true)
+    if (!mock) {
+      for (const retired of ['/legacy', '/login', '/logout']) {
+        const res = await fetch(retired, { redirect: 'manual' })
+        assert.equal(res.status, 404)
+      }
+      const pluginsRes = await fetch('/api/workflows/agent/plugins')
+      assert.equal(pluginsRes.status, 404)
+      assertRawEnvelope(await pluginsRes.json(), 'not_found')
+      const badPreset = await fetch('/api/presets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'invalid' }),
+      })
+      assert.equal(badPreset.status, 400)
+      assertRawEnvelope(await badPreset.json(), 'invalid_argument')
+    }
+    const initialSettings = await api.wf.agentSettings()
+    assert.equal(typeof initialSettings.auto_confirm, 'boolean')
+    assert.equal(typeof initialSettings.auto_confirm_held_only, 'boolean')
+    const updatedSettings = await api.wf.updateAgentSettings({ auto_confirm: true, auto_confirm_held_only: false })
+    assert.equal(updatedSettings.auto_confirm, true)
+    assert.equal(updatedSettings.auto_confirm_held_only, false)
+    await api.wf.updateAgentSettings(initialSettings)
     assert.ok(Array.isArray((await api.rounds()).rounds))
     const catalog = (await api.wf.list()).step_catalog
     const port = (type, field) => catalog.find(node => node.type === type).input_ports[field]
@@ -63,7 +107,7 @@ async function checkClient(mock) {
     assert.equal((await api.wf.createRun(payload)).run.id, run.id)
     assert.equal((await api.wf.run(run.id)).run.topic, payload.topic)
     await assert.rejects(api.wf.update(run.id, { topic: 'conflict', if_revision: 'outdated' }),
-      error => error.status === 409 && error.code === 'revision_conflict' && !!error.details?.current_revision)
+      error => assertErrorEnvelope(error, 409, 'revision_conflict') && !!error.details?.current_revision)
     assert.equal((await api.wf.run(run.id)).run.topic, payload.topic)
     const events = []
     const turn_id = randomUUID().replaceAll('-', '')
@@ -91,13 +135,13 @@ async function checkClient(mock) {
     assert.equal(fetched.headers.get('content-type'), 'image/png')
     assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), Buffer.from(png, 'base64'))
     assert.deepEqual((await imageTurn([ref])).attachments, [ref])
-    await assert.rejects(imageTurn([ref], { conversation_key: 'as_' + request_id }), e => e.code === 'media_invalid')
-    await assert.rejects(imageTurn([{ ...image, data_url: 'data:image/png;base64,AAAA' }]), e => e.code === 'media_invalid')
-    await assert.rejects(imageTurn(Array(5).fill(image)), e => e.code === 'invalid_argument')
+    await assert.rejects(imageTurn([ref], { conversation_key: 'as_' + request_id }), e => assertErrorEnvelope(e, 400, 'media_invalid'))
+    await assert.rejects(imageTurn([{ ...image, data_url: 'data:image/png;base64,AAAA' }]), e => assertErrorEnvelope(e, 400, 'media_invalid'))
+    await assert.rejects(imageTurn(Array(5).fill(image)), e => assertErrorEnvelope(e, 400, 'invalid_argument'))
     await assert.rejects(api.wf.answerQuestion(run.id, {
       turn_id, request_id: 'expired-question', answers: [{ id: 'style', selected: [] }],
-    }), error => error.status === 409 && error.code === 'revision_conflict' && error.details?.reason === 'question_expired')
-    await assert.rejects(api.wf.retryOperation('op_' + request_id.slice(0, 24)), error => error.status === 404 && error.code === 'not_found')
+    }), error => assertErrorEnvelope(error, 409, 'revision_conflict') && error.details?.reason === 'question_expired')
+    await assert.rejects(api.wf.retryOperation('op_' + request_id.slice(0, 24)), error => assertErrorEnvelope(error, 404, 'not_found'))
     const stageOperation = async idempotency_key => {
       const turn = await api.wf.agentTurn({ run_id: run.id, topic: run.topic, workflow: run.workflow,
         message: 'USE_CREATIVE_TOOL ' + JSON.stringify(['studio_generation', {
@@ -148,7 +192,7 @@ async function checkClient(mock) {
       await api.wf.cancelOperation(operationId)
     }
     await api.wf.deleteRun(run.id)
-    await assert.rejects(api.wf.run(run.id), error => error.status === 404)
+    await assert.rejects(api.wf.run(run.id), error => assertErrorEnvelope(error, 404, 'not_found'))
     console.log((mock ? 'Vite mock' : 'FastAPI') + ': client contract passed')
   } finally {
     globalThis.fetch = nativeFetch

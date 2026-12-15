@@ -1,0 +1,2 @@
+-r requirements-ci-light.txt
+selenium==4.54.0

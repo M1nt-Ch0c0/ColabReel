@@ -11,7 +11,7 @@
 
 ## 实验口径
 
-- 远端为 CPA 已持有的 G4，NVIDIA RTX PRO 6000 Blackwell Server Edition，GPU 约 95 GiB、VM 主存 176.88 GiB。实验按业务队列串行。未中断先前运行的作业。运行版本记录为 PyTorch 2.14.1+cu130、Diffusers 0.44.0.dev0（08d5de30）、Transformers 5.24.1、Accelerate 1.16.0。H3 快照为 12253298adb81e36757eabebb81d2ba1c0cc70cc。
+- 远端为实验实例已持有的 G4，NVIDIA RTX PRO 6000 Blackwell Server Edition，GPU 约 95 GiB、VM 主存 176.88 GiB。实验按业务队列串行。未中断先前运行的作业。运行版本记录为 PyTorch 2.14.1+cu130、Diffusers 0.44.0.dev0（08d5de30）、Transformers 5.24.1、Accelerate 1.16.0。H3 快照为 12253298adb81e36757eabebb81d2ba1c0cc70cc。
 - 对照的原生 worker 使用 Diffusers 组件或分组卸载。v2 以受控单次入口运行冻结的实验源码，记录文件 SHA 和恢复结果。模型精度、尺寸、有效帧、素材顺序、提示词摘要、seed 及 sigma 共同决定配对是否有效。页缓存热度未受控的运行单独标注。
 - `duration_s` 从业务开始处理到文件可取，排队另计。worker 内加载包含在 `infer_s` 中。外部板卡/主存为 Colab 资源 API 的定期采样，采样峰值是实际峰值下界。PyTorch 分配峰值只计 allocator。时间均为北京时间。
 - 原 345 帧参考片 #033 的 SHA 与队列快照一致。单图历史对照 #046 的原始参考图从 VM 输入快照找回并核实。四图事故可追溯到其中两份原图。另两张使用同尺寸的真实替图，故四图长测属于同形状回归。原始私有清单保留素材哈希和替代规则。
@@ -284,7 +284,7 @@ print(plan["signature"], plan["stage_gib"], plan["ram"], plan["disk"])
 
 从 MMGP 子进程开始到完成固定本地权重检查为 105.517 s，其中包括导入、输入检查和权重核验。私有实验入口全程为 151.203 s。这批准备工作和全新子进程的启动条件与 v2 不同。MMGP 的去噪前向确实更短，本组只有一次前向，尚未覆盖其根据首轮测量动态增驻后续块的收益。MMGP 把 PyTorch 的峰值查询重绑定到其 VMM 统计。整卡外部采样又有时间间隔，32.797 GiB 只是这 18 个样本中的最大值。[MMGP 源码及接口](https://github.com/deepbeepmeep/WanGP/blob/4f8d5edd93eca2d4f0474d9c21fa913c8ced3fa4/mmgp/README.md#L129)
 
-公开的六参考图 Ref2VA 成对视频使用同一 seed，改变去噪器，编码器始终 INT8。独立 CPU 复核公开的 720p 样本，帧数均为 124。把 RGB 长边统一为 384 后，平均绝对差 10.48/255，PSNR 21.28 dB。两声道同步时窗幅度谱余弦约 0.896/0.895。这些数据说明输出有变化，不能换算成画质降低百分比。720p 的 251/299 s 是作者环境中的运行时间。它们不计入 CPA 测量。[公开并排视频](https://dominikabest.github.io/minimax-h3-quality-comparison/) · [作者的原始设置](https://github.com/DominikaBest/minimax-h3-quality-comparison/blob/deeecc14f7ceffd1e446b41da7cdb3541cffb996/results.json)
+公开的六参考图 Ref2VA 成对视频使用同一 seed，改变去噪器，编码器始终 INT8。独立 CPU 复核公开的 720p 样本，帧数均为 124。把 RGB 长边统一为 384 后，平均绝对差 10.48/255，PSNR 21.28 dB。两声道同步时窗幅度谱余弦约 0.896/0.895。这些数据说明输出有变化，不能换算成画质降低百分比。720p 的 251/299 s 是作者环境中的运行时间。它们不计入本次实机测量。[公开并排视频](https://dominikabest.github.io/minimax-h3-quality-comparison/) · [作者的原始设置](https://github.com/DominikaBest/minimax-h3-quality-comparison/blob/deeecc14f7ceffd1e446b41da7cdb3541cffb996/results.json)
 
 WanGP 已包含 H3 的部分驻留和实测追加常驻块。完整 BF16 重打包文件约 115.1 GiB，盘点时已分配的 Colab G4 运行时盘上剩余空间约 96.9 GiB。其参考图几何、随机噪声生成位置和采样器网格也可能有差异。同等规格输出的运行观察与严格同轨迹算法对照应分别报告。已有 FlexGen、ComfyUI 与 MMGP 等先例，单凭量化、卸载或选择速度最快的可行计划，不能推出新颖性或普遍领先。[WanGP H3 实现](https://github.com/deepbeepmeep/WanGP/blob/4f8d5edd93eca2d4f0474d9c21fa913c8ced3fa4/models/minimax_h3/pipeline.py)
 
@@ -324,7 +324,7 @@ CPU 独立解码确认两份视频均为 1280 × 768、124 帧、24 fps、32 kHz
 
 规划器、H3 执行器、Jupyter 输送、服务端归档、工作台和工作流的精度入口都位于分支 `codex/h3-memory-planner`。同源精度对照使用提交 `d40b442`，五文件摘要为 `3883df30dc11496618b75fe411754bbacf0f2b07eba1c9ff5160fe6db330ce01`。提交 `37a1db0` 增加加载前头部估算，提交 `99472b9` 再修正加载和同步等待计时。后者的五文件摘要为 `80cccfff7375213bb5c809c02365d386ea5ff08113503bee19abb7f46d8a4baf`。048/049 的 `d6accdf4` 和长编辑的 `cf8396a9` 是更早的冻结版本。每个实验单独保留源码回执，阶段峰值与拷贝计数按当次版本解释。
 
-G4 实验版本的本地产品测试通过 180 项及 77 个子测试，另有 14 项 CI 脚本测试通过。真实浏览器检查工作台、工作流均将「仅编码器 INT8」随任务提交，旧任务默认 BF16。HTTP/Jupyter 协议测试覆盖长事件拆包、重复送达、成功入库和内核中断。受控故障测试在去噪阶段注入 OOM，验证 runner 清理旧状态、使用同一任务 seed 切换到更低峰值的另一方案，并只用成功尝试校准耗时。前端 API 类型一致性检查、正式构建、mock 构建均通过。CPA 使用隔离实验入口，默认在线 worker 与环境的发布状态单独管理。
+G4 实验版本的本地产品测试通过 180 项及 77 个子测试，另有 14 项 CI 脚本测试通过。真实浏览器检查工作台、工作流均将「仅编码器 INT8」随任务提交，旧任务默认 BF16。HTTP/Jupyter 协议测试覆盖长事件拆包、重复送达、成功入库和内核中断。受控故障测试在去噪阶段注入 OOM，验证 runner 清理旧状态、使用同一任务 seed 切换到更低峰值的另一方案，并只用成功尝试校准耗时。前端 API 类型一致性检查、正式构建、mock 构建均通过。实验环境使用隔离入口，线上生产 worker 与发布状态单独管理。
 
 [复验命令与五文件哈希算法](../benchmarks/h3/README.md) · [逐次尝试和峰值误差](../benchmarks/h3/audit_plans.py) · [独立音视频核验](../benchmarks/h3/compare_outputs.py)
 

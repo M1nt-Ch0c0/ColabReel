@@ -36,7 +36,7 @@ p* = argmin T(p)
 
 ## 现场证据
 
-以下是 CPA 现有部署的日志和作品元数据，时间为北京时间。执行端是远程 Colab VM。采集窗口为 11 月 30 日 16:55 至 12 月 1 日 02:31，生产 worker 的 SHA-256 前缀为 `d3505899deef`。
+以下是线上生产部署的日志和作品元数据，时间为北京时间。执行端是远程 Colab VM。采集窗口为 11 月 30 日 16:55 至 12 月 1 日 02:31，生产 worker 的 SHA-256 前缀为 `d3505899deef`。
 
 | Ref2VA 输入与实际策略 | 观测 | 能用于判断什么 |
 | --- | --- | --- |
@@ -190,7 +190,7 @@ BF16 落盘可以复用本地不可变 safetensors。核对键名、形状、dty
 1. 在昂贵加载前探测素材、硬件与缓存。优先从 checkpoint 索引得到权重字节和组件能力。设备读数和元数据设采集时间，阶段切入前复核可用量。
 2. 用环境与输入桶加放置签名联合标识一次决策。桶包含工作流、设备与软件修订、量化后端、素材形状区间和 LoRA 上下文。签名明确给出精度、编码器与去噪器放置、常驻层数和 FFN 分块。权重缓存标识与任务几何分开，同型后续 seed 可复用已载状态。冷热切换耗时进入预计值。
 3. OOM 时记录发生阶段、失败申请、allocator 与主存水位。退出异常作用域，释放失败引用、在途缓冲和钩子，恢复随机数及 scheduler/latent 状态，再尝试满足主存和质量约束的下一方案。限制尝试次数，签名不重复。取消立即结束。Kernel 消失由外部主机关闭该次 attempt，已送达的事件独立保留。无法恢复磁盘真实权重或插件状态时按冷重载估价。
-4. 生产路径采用版本化事件。主机在 Jupyter stream 的常规日志截断之前按标识符解析。每条含作业、尝试、事件序号、阶段、单调耗时和单位。按 attempt + seq 去重。包含 plan、stage_start/end、定期水位、step 摘要、failure、finish。记录实际 GPU allocated/reserved、驱动 free、进程 RSS/高水位与可用主存、硬限额和可用的 oom_kill 增量。锁页计数缺失记 null，不能拿 0 替代。精细 copy events 和强同步只在受控 benchmark 启用。
+4. 生产路径采用版本化 JSONL 事件（`out/telemetry/h3/<job_id>.jsonl`）。主机在 Jupyter stream 的常规日志截断之前按标识符解析。每条事件含 `attempt`、`seq`、单调耗时 `t_s` 与 `event` 类型，按 `(attempt, seq)` 去重。事件集合覆盖 `device`、`admission`、`infeasible`、`plan`、`stage_start`/`stage_end`、`sample`、`steps`、`copy`/`component_copy`、`oom`/`promotion_oom`、`host_pressure`、`replan`、`finish` 与主机终态 `host_terminal`。采样字段以 GiB 为单位记录 `allocated`/`reserved`、`gpu_free`/`gpu_total`、进程 `rss`/`rss_lifetime_peak`/`vm_locked`、`host_free`/`host_total`、`cgroup_free`、可用时的 `oom_kill` 计数以及 `pinned_owned`/`pinned_active`（不可获取时直接省略或记为缺失，不拿 `0` 替代）。精细拷贝事件和强同步只在受控 benchmark 启用。
 5. 持久化预测区间、选取/拒绝原因、计划版本、实际阶段和冷热标记。成功作品关联 job/attempt。失败没有作品 ID 也保存。日志只存技术量和不含内容的素材形状。原图、视频、提示词和凭据留在原有受控存储中。
 6. 按版本、工作流、阶段、输入区间校准 `实际峰值 − 预测值` 的正残差，以桶内经验高分位修正该阶段。当前没有匹配记录时回到解析先验和固定余量。去噪首步与稳态可在同形状、不同前向次数间复用。跨相邻形状共享误差模型需要用留出样本检验。明确报告的 OOM 排除同桶失败签名。断联单独记为截尾样本，保留最后一次水位。外部进程争用单列。
 
