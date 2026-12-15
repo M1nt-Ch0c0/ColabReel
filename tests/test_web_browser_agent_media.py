@@ -270,6 +270,8 @@ def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile()
         expected_leading = [["", ["512×640"]], ["", ["768×960"]], ["", ["512×512"]]]
         expected_recent = [[f"第 {n} 轮问题", []] for n in range(1, 25)]
         wait.until(lambda _: layout() == expected_leading + expected_recent)
+        cancel_notes = [el.text.strip() for el in driver.find_elements(By.CSS_SELECTOR, ".op-card[data-state='canceled'] .op-cancel-note")]
+        assert cancel_notes == ["已手动取消"]
 
         # Mobile sheet must land at the latest exchange, with old settled cards scrolled above the fold.
         wait.until(lambda _: driver.execute_script("""

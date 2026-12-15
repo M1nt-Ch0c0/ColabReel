@@ -105,7 +105,8 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
         disabled={locked} onClick={onRefresh}><RefreshCw size={13} /></button>}
     </header>
     <p className="op-meta"><span data-user-content>{operation.model}</span>{' · '}{sizeLabel(operation.width, operation.height)}
-      {operation.num_frames ? ` · ${framesLabel(operation.num_frames)}` : ''}{cancelNote ? ` · ${cancelNote}` : ''}</p>
+      {operation.num_frames ? ` · ${framesLabel(operation.num_frames)}` : ''}</p>
+    {cancelNote && <p className="op-cancel-note">{cancelNote}</p>}
     {media.length > 0 && <div className="proposal-refs" aria-label={operation.results.length ? copy.view : C.proposal.refsAria(media.length)}>
       {media.slice(0, 4).map((ref, i) => <motion.img key={ref.id} src={ref.thumb} alt={C.proposal.refAlt(ref.label || C.board.refs)}
         data-user-content initial={reduce || !operation.results.length || !animateEntry ? false : { opacity: 0, scale: .96 }}

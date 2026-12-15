@@ -818,6 +818,7 @@ fieldset.node-fields:empty { display: none; }
 .op-h .tag { flex: none; }
 .op-h .spinner, .op-item .spinner { width: 12px; height: 12px; }
 .op-meta { margin: 6px 0 0; color: var(--fg-soft); font-size: 12.5px; line-height: 20px; }
+.op-cancel-note { margin: 4px 0 0; color: var(--fg-soft); font-size: 12.5px; line-height: 18px; }
 .op-card .proposal-refs, .op-progress, .op-f { margin-top: 8px; }
 .op-progress { color: var(--fg-soft); font-size: 12.5px; }
 .op-progress .bar { flex: 1; min-width: 0; }
