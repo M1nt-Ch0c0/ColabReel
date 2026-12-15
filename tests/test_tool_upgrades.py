@@ -1038,6 +1038,62 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertEqual(ctx2.exception.code, "revision_conflict")
             self.assertEqual(runtime.workflows.get_run(fresh_rid)["status"], "draft")
 
+    def test_rewrite_shot_preserves_uploaded_asset_input_keyframe(self):
+        from draw_studio.workflows.shot_service import RewriteInput, prepare_rewrite, read_shots, rewrite_materials
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            wf = normalize_workflow_def({
+                "name": "Uploaded Asset Shot Rewrite",
+                "steps": [
+                    {"id": "assets", "type": "asset_input", "name": "上传图", "config": {"asset_files": ["hero.png"]}},
+                    {"id": "prompt", "type": "h3_prompt", "name": "提示词", "config": {
+                        "keyframe_from": "assets",
+                        "workflow": "fl2va",
+                    }},
+                ],
+            })
+            run = runtime.workflows.create_run({"workflow": wf, "topic": "Warm lamp light room"})
+            rid = run["id"]
+            assets_dir = runtime.workflows._assets_dir(rid)
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            hero_bytes = make_png((48, 32), (210, 120, 60))
+            (assets_dir / "hero.png").write_bytes(hero_bytes)
+
+            def fake_write_prompt_rich(brief, **_kw):
+                return {"prompt": "Static medium shot of the warm-lit room.", "format": "plain", "images_used": 1}
+
+            with patch.object(runtime.studio, "write_prompt_rich", side_effect=fake_write_prompt_rich):
+                asset_out = runtime.workflows._exec_asset_input(runtime.workflows.get_run(rid), wf["steps"][0])
+                runtime.workflows.update_step_output(rid, "assets", asset_out)
+                prompt_out = runtime.workflows._exec_h3_prompt(runtime.workflows.get_run(rid), wf["steps"][1])
+                runtime.workflows.update_step_output(rid, "prompt", prompt_out)
+
+            shots = read_shots(runtime, rid, "prompt")
+            self.assertEqual(len(shots), 1)
+            self.assertIsNone(shots[0]["keyframe_round_id"])
+            self.assertEqual(shots[0]["keyframe_asset_file"], "hero.png")
+
+            proposal, jobs = prepare_rewrite(
+                runtime,
+                RewriteInput(shot_ids=[shots[0]["shot_id"]], instruction="Add a gentle camera push-in"),
+                scope=rid,
+                run_id=rid,
+                step_id="prompt",
+            )
+            self.assertEqual(len(jobs), 1)
+            _brief, params = jobs[0]
+            self.assertTrue(params["has_image"])
+            self.assertEqual(params["ref_count"], 1)
+            self.assertEqual(params["override_images"], [("<Picture 1> (First Frame at 0.00s)", hero_bytes)])
+            self.assertEqual(len(proposal["references_used"]), 1)
+            self.assertEqual(proposal["references_used"][0]["id"], "asset:hero.png")
+            self.assertIn(f"api/workflows/runs/{rid}/assets/hero.png?thumb=1", proposal["references_used"][0]["thumb"])
+
+            materials = rewrite_materials(jobs)
+            self.assertEqual(len(materials["images"]), 1)
+            self.assertIn("Active mode: I2VA", materials["tasks"][0]["guide"])
+            self.assertIn("<Picture 1> (from [Shot 1]) is fully referenced", materials["tasks"][0]["guide"])
+
 
 if __name__ == "__main__":
     unittest.main()

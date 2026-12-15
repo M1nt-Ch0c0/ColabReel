@@ -2017,6 +2017,8 @@ export interface components {
             };
             /** Keyframe Round Id */
             keyframe_round_id: string | null;
+            /** Keyframe Asset File */
+            keyframe_asset_file?: string | null;
             /** Clip Round Id */
             clip_round_id: string | null;
         };
