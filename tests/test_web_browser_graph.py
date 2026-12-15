@@ -618,3 +618,79 @@ def test_graph_refs_label_selection_highlight_and_resizable_workflow_panels():
         assert aw1 >= aw0 + 70
         wf_pad = driver.execute_script("return Math.round(parseFloat(getComputedStyle(document.querySelector('.wf')).paddingRight))")
         assert wf_pad >= aw1 + 10
+
+
+def test_markdown_tables_edge_cases_and_mobile_layout():
+    async def rich_table_reply(payload, emit):
+        text = (
+            "使用 ```inline``` 标记不影响后续表格：\n\n"
+            "| 段 | 时长 | `mode | opt` | 画面说明 | 状态 |\n"
+            "| :--- | : --- : | --- | --- | ---: |\n"
+            "| seg1 | 14.375s | `fast | quality` | 1. 宿舍夜灯开启<br>2. 尾帧定格 `<br>` 保留 | 已完成 |\n"
+            "| seg6 | > 5s | a \\| b | -<br/>--- | - |\n\n"
+            "| 参数 | 说明 |\n"
+            "| --- | --- |\n"
+            "| fps | 输出视频帧率，默认 24fps，与 stitch 阶段保持一致 |\n\n"
+            "> | 项目 | 结果 |\n"
+            "> | --- | --- |\n"
+            "> | 衔接 | 正常 |\n"
+        )
+        await emit({"type": "text_delta", "text": text})
+        return text
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=rich_table_reply):
+        run = rt.workflows.create_run({"workflow": {"name": "表格渲染验证", "steps": [
+            {"id": "s1", "name": "步骤一", "type": "llm_script"},
+        ]}})
+        driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+        driver.get(f"{url}/?workflow={run['id']}")
+        wait = WebDriverWait(driver, 12)
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("给我看完整表格", Keys.ENTER)
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".agent-markdown table")) == 3)
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+
+        result = driver.execute_script("""
+            const tables = Array.from(document.querySelectorAll('.agent-markdown table'));
+            const t0 = tables[0];
+            const t1 = tables[1];
+            const t2 = tables[2];
+            const wrap0 = t0.closest('.agent-table-wrap');
+            const wrap1 = t1.closest('.agent-table-wrap');
+            const log = document.querySelector('.agent-log');
+            const headers0 = Array.from(t0.querySelectorAll('thead th')).map(el => el.textContent);
+            const row0 = Array.from(t0.querySelectorAll('tbody tr:nth-child(1) td'));
+            const row1 = Array.from(t0.querySelectorAll('tbody tr:nth-child(2) td'));
+            return {
+                headers0,
+                row0Texts: row0.map(el => el.textContent),
+                row0Codes: row0.map(el => Array.from(el.querySelectorAll('code')).map(c => c.textContent)),
+                row0Breaks: row0[3].querySelectorAll('br').length,
+                row1Texts: row1.map(el => el.textContent),
+                row1Breaks: row1[3].querySelectorAll('br').length,
+                blockTagsInCells: t0.querySelectorAll('td ul, td ol, td blockquote, td hr, td h1, td h2, td pre').length,
+                seg1Rect: { w: Math.round(row0[0].getBoundingClientRect().width), h: Math.round(row0[0].getBoundingClientRect().height) },
+                durRect: { w: Math.round(row0[1].getBoundingClientRect().width), h: Math.round(row0[1].getBoundingClientRect().height) },
+                wrap0Scrolls: wrap0.scrollWidth > wrap0.clientWidth,
+                wrap1Fits: wrap1.scrollWidth <= wrap1.clientWidth + 1,
+                logNoHorizontalOverflow: log.scrollWidth <= log.clientWidth + 1,
+                quotedTableExists: !!t2.closest('blockquote'),
+                quotedCells: Array.from(t2.querySelectorAll('tbody td')).map(el => el.textContent),
+            };
+        """)
+        assert result["headers0"] == ["段", "时长", "mode | opt", "画面说明", "状态"], result
+        assert result["row0Codes"][2] == ["fast | quality"], result
+        assert result["row0Codes"][3] == ["<br>"], result
+        assert result["row0Breaks"] == 1, result
+        assert result["row1Texts"] == ["seg6", "> 5s", "a | b", "----", "-"], result
+        assert result["row1Breaks"] == 1, result
+        assert result["blockTagsInCells"] == 0, result
+        # Short cells must stay readable on a single line rather than crushing vertically
+        assert result["seg1Rect"]["w"] >= 40, result
+        assert result["durRect"]["w"] >= 58, result
+        assert result["wrap0Scrolls"], result
+        assert result["wrap1Fits"], result
+        assert result["logNoHorizontalOverflow"], result
+        assert result["quotedTableExists"], result
+        assert result["quotedCells"] == ["衔接", "正常"], result

@@ -28,7 +28,7 @@ import {
 } from './agentCopy'
 import { ConflictBar } from './ConflictBar'
 import { ModelPicker } from './ModelPicker'
-import { OperationCard, operationActive, operationReconciling } from './OperationCard'
+import { OperationCard, operationActive, operationNeedsAttention, operationReconciling } from './OperationCard'
 import { publishProposalStatus, WorkflowProposal } from './ProposalCard'
 import { SessionHistoryDrawer, type PendingAction } from './SessionHistoryDrawer'
 import { buildCommands, matchModel, type SlashCommand } from './slashCommands'
@@ -54,7 +54,7 @@ export interface AgentBinding {
   run: (request: AgentRunRequest) => void
 }
 
-interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments'> {
+interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments' | 'questions'> {
   state: 'working' | 'done' | 'error' | 'stopped' | 'stale'
   attachments?: ChatImage[]
   fresh?: boolean
@@ -73,6 +73,15 @@ interface PreviewState {
   hadNewReply: boolean
 }
 
+interface DetachedTurn {
+  key: string
+  original: string
+  baseEditor: EditorSnapshot
+  status?: RunStatus
+  runId?: string
+  workspace?: 'image' | 'video'
+}
+
 const chat = C.agent
 const RECONCILE_BACKOFF = [1500, 3000, 6000, 12000] as const
 const tabs = [{ id: 'chat', label: chat.tabs.chat }, { id: 'plugins', label: chat.tabs.plugins }] as const
@@ -82,6 +91,15 @@ type Point = { x: number; y: number }
 const screenDock = (): Dock => innerWidth <= 760 ? 'sheet' : innerWidth <= 1280 ? 'float' : 'right'
 const version = ({ workflow, topic }: EditorSnapshot) =>
   JSON.stringify([topic, workflow.name, workflow.description, workflow.default_topic, workflow.variables ?? {}, workflow.steps])
+
+function sceneCountLabel(baseEditor: EditorSnapshot, next: EditorSnapshot) {
+  const stepChanged = next.workflow.steps.find(item => item.type === 'llm_script' &&
+    baseEditor.workflow.steps.some(previous => previous.id === item.id && previous.config.scene_count !== item.config.scene_count))
+  const previous = baseEditor.workflow.steps.find(item => item.id === stepChanged?.id)
+  return previous && stepChanged
+    ? chat.applied.sceneCount(previous.config.scene_count, stepChanged.config.scene_count)
+    : undefined
+}
 
 function exchangeOperationIds(exchange: Pick<SavedAgentExchange, 'operation_ids' | 'operation_id'>) {
   if (exchange.operation_ids?.length) return exchange.operation_ids
@@ -112,7 +130,7 @@ function turnHistory(rows: readonly Exchange[]) {
   return items.slice(-12)
 }
 
-function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchange[] {
+function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], writing = false): Exchange[] {
   const savedIds = new Set(saved.map(row => row.id))
   const firstSaved = current.findIndex(row => savedIds.has(row.id))
   const local = new Map(current.map(row => [row.id, row]))
@@ -125,6 +143,12 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
         before.set(row.id, pending)
         pending = []
       }
+    } else if (!row.fresh && row.state === 'working' && !writing) {
+      pending.push({
+        ...row,
+        state: 'error',
+        questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' as const }),
+      })
     } else if (!(saved.length >= 24 && (firstSaved < 0 || index < firstSaved) && row.state === 'done')) {
       pending.push(row)
     }
@@ -139,9 +163,23 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
     const operation_ids = [...new Set([
       ...(row.operation_ids ?? []), ...(own ? exchangeOperationIds(own) : []), ...exchangeOperationIds(row),
     ])]
-    if (own && (own.state === 'stale' || own.state === 'error' || own.state === 'stopped' ||
+    const questions = row.questions?.length
+      ? row.questions
+      : row.state === 'working'
+        ? own?.questions
+        : own?.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' as const })
+    if (own && (own.state === 'stale' ||
+        (own.state === 'error' && row.state === 'error') ||
+        (own.state === 'stopped' && row.state === 'stopped') ||
         (own.fresh && (own.state === 'working' || row.state === 'working')))) {
-      ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals, operation_ids, created_run_id: own.created_run_id ?? row.created_run_id })
+      ordered.push({
+        ...own,
+        attachments: row.attachments?.length ? row.attachments : own.attachments,
+        proposals,
+        operation_ids,
+        created_run_id: own.created_run_id ?? row.created_run_id,
+        questions: (own.fresh && own.state === 'working') ? own.questions : (questions ?? own.questions),
+      })
     } else {
       ordered.push({
         ...row,
@@ -149,7 +187,7 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
         applied: own?.applied, action: own?.action, version: own?.version, proposals,
         created_run_id: own?.created_run_id ?? row.created_run_id,
         dismissedProposalIds: own?.dismissedProposalIds,
-        questions: own?.questions,
+        questions,
         operation_ids,
       })
     }
@@ -180,11 +218,17 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const openAfterScope = useRef<{ scope: string; key: string } | null>(null)
 
   const [exchanges, setExchanges] = useState<Exchange[]>([])
+  const [conversationLoadedKey, setConversationLoadedKey] = useState('')
   const exchangeRef = useRef(exchanges)
   exchangeRef.current = exchanges
   const [operations, setOperations] = useState<Operation[]>([])
   const operationRef = useRef<Operation[]>([])
   const operationVersion = useRef(0)
+  const pinnedBottomIds = useRef(new Set<string>())
+  const detachedTurns = useRef(new Map<string, DetachedTurn>())
+  const handledRemoteEditors = useRef(new Set<string>())
+  const conversationReady = !!preview || !scopeKey || !activeKey
+    || conversationLoadedKey === activeKey || exchanges.length > 0
   const [input, setInput] = useState('')
   const [sending, setBusy] = useState(false)
   const writing = exchanges.find(row => row.state === 'working')
@@ -259,9 +303,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       drafts.current.set(activeKeyRef.current, inputRef.current)
     }
     setExchanges([])
+    setConversationLoadedKey('')
     setOperations([])
     operationRef.current = []
     operationVersion.current++
+    pinnedBottomIds.current.clear()
     setPreview(null)
     setClearConfirm(false)
     setHelpNote(false)
@@ -279,19 +325,28 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       if (prevScopeRef.current) drafts.current.set(activeKeyRef.current, inputRef.current)
       prevScopeRef.current = scopeKey
       setExchanges([])
+      setConversationLoadedKey('')
       setOperations([])
       operationRef.current = []
       operationVersion.current++
+      pinnedBottomIds.current.clear()
+      detachedTurns.current.clear()
+      handledRemoteEditors.current.clear()
       setPreview(null)
       setPending(null)
       pendingConfirmed.current = false
       setClearConfirm(false)
       setHelpNote(false)
+      immediateScroll.current = true
       setActiveKey(scopeKey)
       setInput(drafts.current.get(scopeKey) ?? '')
     }
     if (!scopeKey) {
       setResolvedScope('')
+      setConversationLoadedKey('')
+      pinnedBottomIds.current.clear()
+      detachedTurns.current.clear()
+      handledRemoteEditors.current.clear()
       return
     }
     let alive = true
@@ -421,36 +476,173 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     return () => window.removeEventListener(promptChatEvent, show)
   }, [scopeKey, resolvedScope, setOpen])
 
+  const trackingDetached = !sending && (
+    exchanges.some(row => row.state === 'working' && !row.fresh)
+    || detachedTurns.current.size > 0
+  )
+
   useEffect(() => {
-    if (!open || !activeKey || resolvedScope !== scopeKey) return
+    if (!busy && stopping) setStopping(false)
+  }, [busy, stopping])
+
+  useEffect(() => {
+    if ((!open && !trackingDetached) || !activeKey || resolvedScope !== scopeKey) return
     let active = true
     let timer = 0
+    let inFlight = false
+    let queued = false
+    let initialized = false
     let pending = exchangeRef.current.some(row => row.state === 'working')
+    let wasWriting = pending
     let failed = false
     const seenOperations = new Set<string>()
+    const seenDone = new Set<string>()
+
+    function schedule() {
+      if (!active) return
+      clearTimeout(timer)
+      if (watchPrompts || pending) {
+        timer = window.setTimeout(() => void load(), 1200)
+      } else if (open && document.visibilityState === 'visible') {
+        timer = window.setTimeout(() => void load(), 4000)
+      }
+    }
+
     async function load() {
+      if (!active) return
+      if (inFlight) {
+        queued = true
+        return
+      }
+      inFlight = true
+      clearTimeout(timer)
       try {
+        const hadDetachedWorking = exchangeRef.current.some(row => row.state === 'working' && !row.fresh)
+        const alreadyDoneLocal = new Set(exchangeRef.current.filter(row => row.state === 'done').map(row => row.id))
         const { exchanges: saved, writing } = await api.wf.conversation(activeKey)
         const visibleSaved = saved.filter(row => !row.background)
         pending = !!writing || visibleSaved.some(row => row.state === 'working')
         failed = false
         if (active) {
-          setExchanges(current => mergeHistory(visibleSaved, current))
+          const resolvedDetached: Array<{ row: SavedAgentExchange; handoff: DetachedTurn }> = []
+          for (const row of visibleSaved) {
+            const handoff = detachedTurns.current.get(row.id)
+            if (handoff && handoff.key === activeKey && row.state !== 'working') {
+              detachedTurns.current.delete(row.id)
+              resolvedDetached.push({ row, handoff })
+            }
+          }
+          if (!writing) {
+            for (const [turnId, handoff] of [...detachedTurns.current.entries()]) {
+              if (handoff.key === activeKey && !visibleSaved.some(row => row.id === turnId)) {
+                detachedTurns.current.delete(turnId)
+              }
+            }
+          }
+          setExchanges(current => {
+            const next = mergeHistory(visibleSaved, current, !!writing)
+            return JSON.stringify(next) === JSON.stringify(current) ? current : next
+          })
+          setConversationLoadedKey(activeKey)
+          for (const { row, handoff } of resolvedDetached) {
+            if (row.state !== 'done' || (!row.editor && !row.run_request)) continue
+            if (handledRemoteEditors.current.has(row.id)) continue
+            if (handoff.runId || handoff.workspace) continue
+            handledRemoteEditors.current.add(row.id)
+            const current = latest.current
+            if (current.runId || current.workspace || activeKeyRef.current !== handoff.key) continue
+            if (current.locked || version(current.editor) !== handoff.original || current.status !== handoff.status) {
+              amend(row.id, { state: 'stale' })
+              continue
+            }
+            const next = row.editor ? await current.apply(row.editor, null) : current.editor
+            if (activeKeyRef.current === handoff.key) {
+              amend(row.id, {
+                applied: row.editor ? (sceneCountLabel(handoff.baseEditor, next) ?? chat.applied.workflow) : undefined,
+                action: row.run_request ?? undefined,
+                version: version(next),
+              })
+            }
+          }
           const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
           for (const id of newlyLinked) seenOperations.add(id)
-          if (newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))) {
+          const needsOpsSync = newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))
+          const completedIds = visibleSaved.filter(row => row.state === 'done').map(row => row.id)
+          const newlyCompleted = initialized
+            ? completedIds.filter(id => !seenDone.has(id) && !alreadyDoneLocal.has(id))
+            : []
+          for (const id of completedIds) seenDone.add(id)
+          const remoteFinished = (hadDetachedWorking && !pending)
+            || resolvedDetached.some(({ row }) => row.state === 'done')
+            || (initialized && ((wasWriting && !pending) || newlyCompleted.length > 0))
+          initialized = true
+          wasWriting = pending
+          if (needsOpsSync || (remoteFinished && !request.current)) {
             setSyncNonce(n => n + 1)
+          }
+          if (remoteFinished && !request.current) {
+            void useStore.getState().loadWf()
+            void useStore.getState().loadRounds()
+            void useStore.getState().refresh()
+            if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
+            if (shown.current.preview) setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
+            if (shown.current.drawerOpen) void sessionsHook.reload()
+            const refreshed = await latest.current.refresh?.().catch(() => undefined)
+            if (refreshed) {
+              for (const { row, handoff } of resolvedDetached) {
+                if (row.state === 'done' && handoff.runId && activeKeyRef.current === handoff.key) {
+                  const applied = version(refreshed) !== handoff.original
+                    ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? chat.applied.workflow)
+                    : undefined
+                  if (applied || row.run_request) {
+                    amend(row.id, {
+                      ...(applied ? { applied } : {}),
+                      ...(row.run_request ? { action: row.run_request } : {}),
+                      version: version(refreshed),
+                    })
+                  }
+                }
+              }
+            }
           }
         }
       } catch {
-        if (active && !failed) toast(C.toast.historyFailed, 'err')
+        if (active) {
+          setConversationLoadedKey(activeKey)
+          if (!failed && document.visibilityState === 'visible') toast(C.toast.historyFailed, 'err')
+        }
         failed = true
+      } finally {
+        inFlight = false
+        if (active) {
+          if (queued) {
+            queued = false
+            void load()
+          } else {
+            schedule()
+          }
+        }
       }
-      if (active && (watchPrompts || pending)) timer = window.setTimeout(load, 1200)
     }
+
+    function resume() {
+      if (!active || document.visibilityState === 'hidden') return
+      if (open) setSyncNonce(n => n + 1)
+      void load()
+    }
+
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('pageshow', resume)
+    window.addEventListener('online', resume)
     void load()
-    return () => { active = false; clearTimeout(timer) }
-  }, [activeKey, scopeKey, resolvedScope, open, chatRevision, watchPrompts, toast])
+    return () => {
+      active = false
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('pageshow', resume)
+      window.removeEventListener('online', resume)
+    }
+  }, [activeKey, scopeKey, resolvedScope, open, trackingDetached, chatRevision, watchPrompts, toast]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 面板打开且离线时轮询连接状态：4 秒 × 3 次，之后 15 秒一次；连上或关闭后停止
   useEffect(() => {
@@ -556,7 +748,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   useLayoutEffect(() => {
     const element = log.current
-    if (!open || tab !== 'chat' || drawerOpen || !element) return
+    if (!open || tab !== 'chat' || drawerOpen || !element || !conversationReady) return
     if (immediateScroll.current) {
       element.scrollTop = element.scrollHeight
       nearBottom.current = true
@@ -569,16 +761,18 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (nearBottom.current) {
       element.scrollTo({ top: element.scrollHeight, behavior: reduce ? 'auto' : 'smooth' })
     }
-  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce, binding.carriedChat])
+  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce, binding.carriedChat, conversationReady])
 
   function openPanel() {
     launchRect.current = launcher.current?.getBoundingClientRect() ?? null
+    immediateScroll.current = true
     setOpen(true)
     setUnread(false)
   }
 
   function close() {
     setOrigin(launchRect.current)
+    pinnedBottomIds.current.clear()
     setExchanges(rows => rows.map(row => row.fresh ? { ...row, fresh: false } : row))
     setSlashOpen(false)
     setModelOpen(false)
@@ -756,10 +950,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       setInput('')
       chatImages.clear(targetKey)
     }
+    for (const opId of [...pinnedBottomIds.current]) {
+      const op = operationRef.current.find(item => item.operation_id === opId)
+      if (!op || !operationNeedsAttention(op)) pinnedBottomIds.current.delete(opId)
+    }
     setExchanges(rows => [...rows, { id, user: message, answer: '', state: 'working', attachments: images, tools: [], fresh: true }])
     let original: string | undefined
+    let baseSnapshot: Pick<DetachedTurn, 'baseEditor' | 'status' | 'runId' | 'workspace'> | undefined
     let needsRunRefresh = false
     let needsLibraryRefresh = false
+    let detached = false
     try {
       if (latest.current.beforeSend && !(await latest.current.beforeSend())) {
         amend(id, { state: 'error', error: { code: 'busy', unsaved: true } })
@@ -769,6 +969,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const base = latest.current
       if (base.locked) throw new ApiError(409, '', 'busy')
       original = version(base.editor)
+      baseSnapshot = { baseEditor: base.editor, status: base.status, runId: base.runId, workspace: base.workspace }
       const done = await api.wf.agentTurn({
         ...base.editor, selected_step: selected, selected_shot: selectedShot?.id,
         run_id: base.runId, draft_id: base.draftId, turn_id: id, message,
@@ -865,7 +1066,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       let composerUpdated = false
       if (done.composer_patch) {
         try {
-          composerUpdated = await applyAssistantComposerPatch(done.composer_patch)
+          composerUpdated = await applyAssistantComposerPatch(done.composer_patch, done.composer_patch_revision ?? undefined)
           if (!composerUpdated) toast(C.conflict.changed, 'err')
         } catch (err) {
           toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
@@ -881,6 +1082,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const refresh = async () => done.refresh_run ? (await latest.current.refresh?.().catch(() => undefined)) : undefined
       let next = base.editor
       if (done.editor || done.run_request) {
+        handledRemoteEditors.current.add(id)
         const current = latest.current
         if (current.locked || version(current.editor) !== original || current.status !== base.status) {
           await refresh()
@@ -896,14 +1098,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         controller.signal.throwIfAborted()
         if (refreshed) next = refreshed
       }
-      const stepChanged = next.workflow.steps.find(item => item.type === 'llm_script' &&
-        base.editor.workflow.steps.some(previous => previous.id === item.id && previous.config.scene_count !== item.config.scene_count))
-      const previous = base.editor.workflow.steps.find(item => item.id === stepChanged?.id)
       const numbers = [...new Set(updates.filter(update => update.run_id === base.runId)
         .flatMap(update => update.changes.map(change => change.n)))].sort((a, b) => a - b)
-      const applied = previous && stepChanged
-        ? chat.applied.sceneCount(previous.config.scene_count, stepChanged.config.scene_count)
-        : done.editor ? chat.applied.workflow : numbers.length ? chat.applied.shots(numbers) : composerUpdated ? C.toast.applied : undefined
+      const applied = sceneCountLabel(base.editor, next)
+        ?? ((done.editor || (done.refresh_run && version(next) !== original))
+          ? chat.applied.workflow
+          : numbers.length ? chat.applied.shots(numbers) : composerUpdated ? C.toast.applied : undefined)
       amend(id, { state: 'done', applied, action: done.run_request, version: version(next), ...(createdRunId ? { created_run_id: createdRunId } : {}) })
       if (openRunId && !base.runId && !base.workspace) {
         controller.signal.throwIfAborted()
@@ -926,6 +1126,44 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       }
     } catch (failure) {
       const error = failure instanceof ApiError ? failure : undefined
+      const streamInterrupted = !controller.signal.aborted && (!(failure instanceof ApiError) || failure.status === 0)
+      if (streamInterrupted && targetKey) {
+        let handoff = active.started || document.visibilityState === 'hidden'
+        let fetchedTimeline: { exchanges: SavedAgentExchange[]; writing?: boolean } | null = null
+        if (!handoff) {
+          try {
+            const timeline = await api.wf.conversation(targetKey)
+            const visibleSaved = timeline.exchanges.filter(row => !row.background)
+            if (timeline.writing || visibleSaved.some(row => row.id === id)) {
+              handoff = true
+              fetchedTimeline = timeline
+            }
+          } catch {
+            if (document.visibilityState === 'hidden') handoff = true
+          }
+        }
+        if (handoff) {
+          detached = true
+          if (activeKeyRef.current === targetKey) {
+            if (original !== undefined && baseSnapshot) {
+              detachedTurns.current.set(id, { key: targetKey, original, ...baseSnapshot })
+            }
+            if (fetchedTimeline) {
+              const visibleSaved = fetchedTimeline.exchanges.filter(row => !row.background)
+              setExchanges(current => mergeHistory(
+                visibleSaved,
+                current.map(row => row.id === id ? { ...row, fresh: false } : row),
+                !!fetchedTimeline.writing,
+              ))
+            } else {
+              amend(id, { fresh: false })
+            }
+            setChatRevision(v => v + 1)
+            setSyncNonce(n => n + 1)
+          }
+          return
+        }
+      }
       if (needsLibraryRefresh) {
         void useStore.getState().loadWf()
         void useStore.getState().loadRounds()
@@ -947,18 +1185,22 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         } })
       }
     } finally {
-      setExchanges(rows => rows.map(row => row.id === id ? { ...row,
-        questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' }),
-      } : row))
-      request.current = null
+      if (!detached) {
+        setExchanges(rows => rows.map(row => row.id === id ? { ...row,
+          questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' }),
+        } : row))
+      }
+      if (request.current === active) request.current = null
       setBusy(false)
       setStopping(false)
-      if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
-      if (shown.current.preview) {
-        setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
-      }
-      if (shown.current.drawerOpen) {
-        void sessionsHook.reload()
+      if (!detached) {
+        if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
+        if (shown.current.preview) {
+          setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
+        }
+        if (shown.current.drawerOpen) {
+          void sessionsHook.reload()
+        }
       }
     }
   }
@@ -966,16 +1208,24 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   async function stop() {
     const active = request.current
     if (!active && writing) {
-      try { await api.wf.stopTurn(activeKey, writing.id) }
-      catch (err) { toast(err instanceof Error ? err.message : '停止改写失败', 'err') }
+      if (stopping) return
+      setStopping(true)
+      try {
+        const res = await api.wf.stopTurn(activeKey, writing.id)
+        if (!res.stopped) setStopping(false)
+        setChatRevision(v => v + 1)
+      } catch (err) {
+        setStopping(false)
+        toast(err instanceof Error ? err.message : '停止失败', 'err')
+      }
       return
     }
     if (!active || stopping) return
     setStopping(true)
-    if (active.key && active.started) {
+    if (active.key) {
       try {
         if ((await api.wf.stopTurn(active.key, active.id)).stopped) return
-      } catch { /* A disconnected stream is cancelled by the server. */ }
+      } catch { /* Fall through to local abort. */ }
     }
     active.controller.abort()
   }
@@ -1098,7 +1348,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       ])
       setPreview({
         session: s,
-        exchanges: saved.map(row => ({
+        exchanges: saved.filter(row => !row.background).map(row => ({
           ...row,
           tools: row.tools.filter(t => typeof t.name === 'string'),
           proposals: row.proposals,
@@ -1305,6 +1555,30 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const displayOperations = preview ? preview.operations : operations
   const operationsById = new Map(displayOperations.map(operation => [operation.operation_id, operation]))
   const operationOwners = new Map(displayExchanges.flatMap(item => exchangeOperationIds(item).map(id => [id, item.id] as const)))
+  const unownedOperations = conversationReady
+    ? displayOperations.filter(op => !operationOwners.has(op.operation_id)).slice().reverse()
+    : []
+  const isTrailingUnowned = (op: Operation) =>
+    operationNeedsAttention(op) || (!preview && pinnedBottomIds.current.has(op.operation_id))
+  const leadingUnownedOperations = unownedOperations.filter(op => !isTrailingUnowned(op))
+  const trailingUnownedOperations = unownedOperations.filter(isTrailingUnowned)
+
+  useEffect(() => {
+    if (!open) {
+      pinnedBottomIds.current.clear()
+      return
+    }
+    if (preview || !conversationReady) return
+    const owners = new Set(displayExchanges.flatMap(item => exchangeOperationIds(item)))
+    for (const op of operations) {
+      if (owners.has(op.operation_id)) {
+        pinnedBottomIds.current.delete(op.operation_id)
+      } else if (operationNeedsAttention(op)) {
+        pinnedBottomIds.current.add(op.operation_id)
+      }
+    }
+  }, [open, preview, conversationReady, operations, exchanges, binding.carriedChat, activeKey, scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const panelTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
 
   const composerDisabled = locked || !!preview || !connected
@@ -1372,7 +1646,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           </div>
         </motion.div>
       )}
-      {!connected && dsh !== null && (displayExchanges.length > 0 || displayOperations.length > 0) && !preview && (
+      {!connected && dsh !== null && conversationReady && (displayExchanges.length > 0 || displayOperations.length > 0) && !preview && (
         <motion.div
           key="offline-bar"
           className="agent-offline"
@@ -1587,7 +1861,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
               }}
             >
               <div ref={logContent} className="agent-log-inner">
-              {!displayExchanges.length && !displayOperations.length && (
+              {conversationReady && !displayExchanges.length && !displayOperations.length && (
                 !preview && dsh !== null && !connected ? (
                   <AgentConnectGuide
                     onOpenSettings={openHostSettings}
@@ -1603,6 +1877,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   </div>
                 )
               )}
+              {leadingUnownedOperations.map(op =>
+                <div className="agent-exchange" key={op.operation_id}>
+                  <OperationCard operation={op} update={next => rememberOperations([next])} animateEntry={false} disabled={!!preview || locked || !connected}
+                    reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />
+                </div>)}
               {displayExchanges.map(item => {
                 const fresh = item.fresh && !reduce && !preview
                 const info = errorCopy(item.error?.code ?? item.error_code)
@@ -1694,7 +1973,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     </button>}
                 </div>
               })}
-              {displayOperations.filter(op => !operationOwners.has(op.operation_id)).slice().reverse().map(op =>
+              {trailingUnownedOperations.map(op =>
                 <div className="agent-exchange" key={op.operation_id}>
                   <OperationCard operation={op} update={next => rememberOperations([next])} animateEntry={false} disabled={!!preview || locked || !connected}
                     reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />

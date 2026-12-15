@@ -341,10 +341,10 @@ fieldset.node-fields:empty { display: none; }
 .agent-exchange + .agent-exchange { margin-top: 16px; }
 .agent-user, .agent-answer { margin: 0; color: var(--fg); font-size: 13.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .agent-user {
-  align-self: flex-end; max-width: 88%; padding: 8px 12px; background: var(--accent-soft); border-radius: var(--r) var(--r) 2px var(--r);
+  align-self: flex-end; max-width: 88%; min-width: 0; padding: 8px 12px; background: var(--accent-soft); border-radius: var(--r) var(--r) 2px var(--r);
 }
-.agent-answer { max-width: 100%; }
-.agent-markdown { min-width: 0; max-width: 100%; overflow-x: auto; overflow-wrap: anywhere; }
+.agent-answer { width: 100%; max-width: 100%; min-width: 0; }
+.agent-markdown { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .agent-markdown :where(p, ol, ul, pre, blockquote, h1, h2, h3, h4, h5, h6, hr) { margin: .55em 0; }
 .agent-markdown > :first-child { margin-top: 0; }
 .agent-markdown > :last-child { margin-bottom: 0; }
@@ -357,11 +357,25 @@ fieldset.node-fields:empty { display: none; }
 .agent-markdown code { padding: 1px 4px; border-radius: 4px; background: var(--shade-2); font: .92em var(--mono); }
 .agent-markdown pre { max-width: 100%; overflow-x: auto; padding: 8px 10px; border-radius: var(--r-sm); background: var(--shade); white-space: pre; }
 .agent-markdown pre code { padding: 0; background: transparent; overflow-wrap: normal; }
-.agent-table-wrap { max-width: 100%; overflow-x: auto; margin: .55em 0; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); }
-.agent-markdown table { width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.45; }
-.agent-markdown th, .agent-markdown td { padding: 6px 9px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
-.agent-markdown th { background: var(--shade); font-weight: 620; color: var(--fg); white-space: nowrap; }
+.agent-table-wrap {
+  width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain;
+  margin: .55em 0; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface);
+}
+.agent-markdown table {
+  width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0;
+  font-size: 12.5px; line-height: 1.5; overflow-wrap: break-word; word-break: normal;
+}
+.agent-markdown table[data-cols='1'], .agent-markdown table[data-cols='2'] { width: 100%; }
+.agent-markdown th, .agent-markdown td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.agent-markdown th { background: var(--shade); font-weight: 620; color: var(--fg); white-space: normal; }
+.agent-markdown table[data-cols='2'] th:first-child { white-space: nowrap; }
+.agent-markdown table[data-cols='2'] td:first-child { min-width: 64px; }
+.agent-table-cell { max-width: clamp(160px, 60vw, 260px); overflow-wrap: break-word; word-break: normal; }
+.agent-markdown table[data-cols='1'] .agent-table-cell,
+.agent-markdown table[data-cols='2'] .agent-table-cell { max-width: none; }
+.agent-table-cell code { overflow-wrap: anywhere; }
 .agent-markdown tr:last-child td { border-bottom: 0; }
+.agent-markdown table:not(:has(tbody)) thead th { border-bottom: 0; }
 .agent-markdown td + td, .agent-markdown th + th { border-left: 1px solid var(--line); }
 .agent-images { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .agent-user > .agent-images { margin-bottom: 5px; }

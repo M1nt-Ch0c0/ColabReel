@@ -15,8 +15,9 @@ from functools import cache
 from pathlib import Path
 
 from . import agent_plugins
-from .agent_tools import EditorTools
+from .agent_tools import EditorTools, editor_revision
 from .chat_images import prune_images, save_images
+from .composer_sessions import stage_composer
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
 
@@ -322,16 +323,43 @@ async def turn_events(
     loop = asyncio.get_running_loop()
     queue = asyncio.Queue()
     cancel, disconnected = threading.Event(), threading.Event()
+    composer_lock = threading.Lock()
+    composer_ready = False
+    composer_staged = False
+
+    def stage_composer_if_needed(*, from_worker=False):
+        nonlocal composer_ready, composer_staged
+        store = getattr(editor.runtime, "harness_store", None)
+        if not (conversation_key and editor.composer_patch and store is not None):
+            return None
+        with composer_lock:
+            if from_worker:
+                composer_ready = True
+                if composer_staged or not (getattr(editor, "composer_client", "") or disconnected.is_set()):
+                    return None
+            else:
+                if composer_staged or not composer_ready:
+                    return None
+            composer_staged = True
+        try:
+            return stage_composer(store, conversation_key, editor.composer_patch)
+        except Exception as exc:
+            editor.runtime.log(f"后台同步创作台修改失败 ({type(exc).__name__})")
+            return None
 
     def emit(event):
         if not disconnected.is_set():
             try:
                 loop.call_soon_threadsafe(queue.put_nowait, event)
             except RuntimeError:
-                cancel.set()
+                disconnected.set()
+                if not conversation_key:
+                    cancel.set()
 
     def worker():
         tools_used = []
+        live_tools = []
+        live_questions = []
         runtime = editor.runtime
         exchange_id = turn_id or secrets.token_hex(16)
         session_key = conversation_key or ("once-" + secrets.token_hex(16))
@@ -346,11 +374,25 @@ async def turn_events(
             # Preserve the last touch separately for older timeline readers.
             row["operation_id"] = touched[-1] if touched else None
 
+        def publish_snapshot():
+            if not conversation_key:
+                return
+            record_operations()
+            snapshot = {
+                **row,
+                "tools": [dict(tool) for tool in live_tools],
+                "operation_ids": list(row.get("operation_ids", ())),
+                "proposal_ids": list(dict.fromkeys(editor.proposal_ids))[-2:],
+                "questions": [dict(batch) for batch in live_questions],
+            }
+            if getattr(editor, "created_run_id", None):
+                snapshot["created_run_id"] = editor.created_run_id
+            runtime.harness_sessions.publish_exchange(session_key, snapshot)
+
         try:
             dsh_provider, dsh_model, display_model, secrets_tuple = _resolve_model_for_turn(runtime)
             editor.model = display_model
             metrics = TurnTelemetry(runtime, exchange_id, editor.scope, display_model, secrets=secrets_tuple)
-            emit({"type": "started", "model": display_model})
 
             if editor.run_id:
                 if not runtime.workflows.get_run(editor.run_id):
@@ -364,24 +406,46 @@ async def turn_events(
                 if images:
                     save_images(runtime.root, conversation_key, images)
                     row["attachments"] = [ref.model_dump() for ref, _ in images]
-                runtime.harness_sessions.publish_exchange(session_key, row.copy())
+                publish_snapshot()
+            emit({"type": "started", "model": display_model})
 
             def publish(event):
-                if event["type"] == "text_delta":
+                event_type = event["type"]
+                if event_type == "text_delta":
                     row["answer"] += event["text"]
-                if event["type"] == "session" and event.get("model"):
+                if event_type == "session" and event.get("model"):
                     editor.model = event["model"]
-                if event["type"] in ("tool", "_usage"):
+                if event_type in ("tool", "_usage"):
                     metrics.observe(event)
-                    if event["type"] == "_usage":
+                    if event_type == "_usage":
                         return
+                    entry = {k: event[k] for k in ("name", "op", "ok", "call_id", "code") if k in event}
+                    call_id = entry.get("call_id")
+                    index = next((i for i, item in enumerate(live_tools) if call_id and item.get("call_id") == call_id), -1)
+                    if index < 0:
+                        live_tools.append(entry)
+                    else:
+                        live_tools[index] = entry
                     if event["ok"] is not None:
                         tools_used.append({k: event[k] for k in ("name", "op", "ok") if k in event})
+                if event_type == "question":
+                    req_id = event.get("request_id")
+                    batch = {k: event[k] for k in ("request_id", "questions") if k in event}
+                    live_questions[:] = [q for q in live_questions if q.get("request_id") != req_id] + [batch]
+                if event_type == "question_resolved":
+                    req_id = event.get("request_id")
+                    live_questions[:] = [
+                        {**q, "outcome": event.get("outcome"), "answers": event.get("answers")}
+                        if q.get("request_id") == req_id else q
+                        for q in live_questions
+                    ]
                 operations_changed = bool(event.get("operations"))
                 if operations_changed:
                     record_operations()
-                if conversation_key and (event["type"] == "text_delta" or operations_changed):
-                    runtime.harness_sessions.publish_exchange(session_key, row.copy())
+                if conversation_key and (
+                    event_type in ("text_delta", "tool", "question", "question_resolved") or operations_changed
+                ):
+                    publish_snapshot()
                 emit({key: value for key, value in event.items() if key != "_proposal_id"})
 
             rows = recent_exchanges(runtime.root, conversation_key) if conversation_key else []
@@ -419,21 +483,37 @@ async def turn_events(
             operations = [runtime.operations.get(oid) for oid in row["operation_ids"]]
             created_run_id = getattr(editor, "created_run_id", None)
             open_run_id = created_run_id if created_run_id and created_run_id != editor.run_id else None
+            # Persist workflow edits and stage composer patches before publishing completion so
+            # returning clients or other devices never lose edits regardless of disconnect timing.
+            saved_run = None
+            if conversation_key and editor.run_id and editor.editor != editor.original:
+                config_update = {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]}
+                if (rev := editor.revision or base_revision) is not None:
+                    config_update["if_revision"] = rev
+                try:
+                    saved_run = runtime.workflows.update_run_config(editor.run_id, config_update)
+                except HarnessError as exc:
+                    if exc.code != "revision_conflict":
+                        runtime.log(f"保存工作流修改跳过 ({exc.code})")
+                except Exception as exc:
+                    runtime.log(f"保存工作流修改跳过 ({type(exc).__name__})")
+            composer_patch_revision = stage_composer_if_needed(from_worker=True)
             result = {
                 "type": "done",
                 "message": answer,
                 "proposals": proposals,
                 "operations": operations,
                 "composer_patch": editor.composer_patch,
+                **({"composer_patch_revision": composer_patch_revision} if composer_patch_revision else {}),
                 "mask_editor": editor.mask_editor,
                 "run_updated": editor.run_updates,
-                "refresh_run": editor.refresh_run,
-                "refresh_library": editor.refresh_library,
+                "refresh_run": editor.refresh_run or saved_run is not None,
+                "refresh_library": editor.refresh_library or saved_run is not None,
                 "created_run_id": created_run_id,
                 "open_run_id": open_run_id,
-                "editor": editor.editor if editor.editor != editor.original else None,
+                "editor": None if saved_run is not None else (editor.editor if editor.editor != editor.original else None),
                 "run_request": editor.final_run_request(),
-                "base_revision": editor.revision or base_revision,
+                "base_revision": editor_revision(saved_run) if saved_run is not None else (editor.revision or base_revision),
             }
         except HarnessError as exc:
             result = exc.event()
@@ -447,10 +527,19 @@ async def turn_events(
                 if conversation_key:
                     if result["type"] == "done":
                         row.update(state="done", answer=result["message"])
+                        if not editor.run_id and editor.workspace == "workflow" and result.get("editor") is not None:
+                            row["editor"] = result["editor"]
+                        if result.get("run_request") is not None:
+                            row["run_request"] = result["run_request"]
                     else:
                         row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
                     record_operations()
                     row["proposal_ids"] = list(dict.fromkeys(editor.proposal_ids))[-2:]
+                    if live_questions:
+                        row["questions"] = [
+                            dict(batch) if batch.get("outcome") else {**batch, "outcome": "cancelled"}
+                            for batch in live_questions
+                        ]
                     if getattr(editor, "created_run_id", None):
                         row["created_run_id"] = editor.created_run_id
                     try:
@@ -487,7 +576,7 @@ async def turn_events(
         emit(result)
 
     threading.Thread(target=worker, name="studio-dsh", daemon=True).start()
-    finished = False
+    done_sent = False
     try:
         while True:
             try:
@@ -497,10 +586,11 @@ async def turn_events(
                 continue
             yield event
             if event["type"] in ("error", "done"):
-                finished = True
+                done_sent = event["type"] == "done"
                 break
     finally:
         disconnected.set()
-        cancel.set()
-        if not finished and conversation_key and getattr(editor.runtime, "dsh", None) is not None:
-            editor.runtime.dsh.stop_turn(conversation_key)
+        if not done_sent:
+            stage_composer_if_needed(from_worker=False)
+        if not conversation_key:
+            cancel.set()

@@ -13,6 +13,8 @@ const tones: Record<Operation['state'], string> = {
 }
 export const operationActive = (state: Operation['state']) => state === 'queued' || state === 'running'
 export const operationReconciling = (op: Operation) => op.state === 'unknown' || op.items.some(item => item.state === 'unknown')
+export const operationNeedsAttention = (op: Operation) =>
+  op.state === 'awaiting_approval' || operationActive(op.state) || operationReconciling(op)
 
 export function OperationCard({ operation, update, disabled, animateEntry = true, reconciling = true, onRefresh }: {
   operation: Operation; update: (op: Operation) => void; disabled?: boolean; animateEntry?: boolean
