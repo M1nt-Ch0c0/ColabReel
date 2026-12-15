@@ -3216,7 +3216,7 @@ export interface components {
              */
             gguf_file?: string;
             /** Workflow */
-            workflow?: ("t2v" | "i2v" | "flf2v" | "ref2va") | null;
+            workflow?: ("t2va" | "fl2va" | "ref2va" | "t2v" | "i2v" | "flf2v") | null;
         };
         /** FrameRequest */
         FrameRequest: {
