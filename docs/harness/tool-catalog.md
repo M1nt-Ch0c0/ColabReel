@@ -1,6 +1,6 @@
 # ColabReel 助手工具目录（26 个已注册工具）
 
-本文档与后端唯一事实源 [`draw_studio/workflows/agent_tools.py`](../../draw_studio/workflows/agent_tools.py)（`TOOLS`）严格对齐。
+本文档与后端唯一事实源 [`draw_studio/workflows/tool_schema.py`](../../draw_studio/workflows/tool_schema.py)（`TOOLS`，经 [`draw_studio/workflows/agent_tools.py`](../../draw_studio/workflows/agent_tools.py) 导出）严格对齐。
 
 - **交付方式**：宿主机 `colabreel` 插件通过反向 WebSocket 隧道 `WS /api/workflows/agent/dsh/bridge` 连接 ColabReel，服务端在 `hello_ack` 帧中通过 `tools_payload()` 动态下发全部 26 个工具的 JSON Schema；不再依赖本地 `dsh` 子进程、`pnpm` 安装器或已退役的旧插件端点。
 - **能力边界**：助手只负责画布与创作台内的创作与编排动作。运维与基础设施能力（Colab 抢卡/释放/OAuth/HF Token、空闲超时、LLM 服务商密钥 CRUD、出口代理 CRUD、永久清除与批量空间清理）留在设置页和作品库弹窗，不向模型暴露。

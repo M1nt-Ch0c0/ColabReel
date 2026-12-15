@@ -12,8 +12,8 @@
 |---|---|
 | 认证 | 二选一：① 浏览器 Cookie `qp_auth`（通过 `POST /api/login` 获取）；② 请求头 `Authorization: Bearer <token>`，token 来自 `secret.env` 的 `token` 字段 |
 | 请求体 | 图片和参考视频上传直接发送媒体二进制，其余 JSON 接口均使用强类型请求模型（`Content-Type: application/json`，拒绝未知字段与 NaN/Inf） |
-| 成功 | `200`，异步任务（生成/工作流启动）返回 `202`，创建蒙版返回 `201`，媒体缓存命中返回 `304` |
-| 失败 | 所有 `/api/*` 非 2xx JSON 响应统一返回 `ErrorEnvelope`：`{"error": "安全可读的中文说明", "code": "stable_error_code", "details": {}}`（OpenAPI 中单一注册 `#/components/schemas/ErrorEnvelope`，无 HTTP `422` 响应）。常见状态码：`400` 参数错误（`invalid_argument` / `media_invalid` / `model_unconfigured` / `colab_unauthed`），`401` 未登录（`unauthorized`），`404` 不存在（`not_found`），`409` 冲突（`state_conflict` / `revision_conflict` / `shot_conflict` / `busy` / `session_busy` / `running_locked` / `draft_already_saved` / `host_disconnected` / `queue_full`），`410` 已停用（`gone`），`413` 请求体超过上限（`payload_too_large`，`details.limit_bytes`；参考视频/视频导入 64 MB，图片 12 MB，其余 16 MB），`416` Range 无效（`range_not_satisfiable`），`429` 登录限流（`rate_limited`，`details.retry_after_s`），`502` 上游失败（`upstream_error` / `model_error`），`503` 服务不可用（`service_unavailable`），`504` 回合超时（`turn_timeout`） |
+| 成功 | `200`，异步任务（生成/工作流启动）返回 `202`，创建工作流运行记录或蒙版返回 `201`，媒体缓存命中返回 `304` |
+| 失败 | 所有 `/api/*` 非 2xx JSON 响应统一返回 `ErrorEnvelope`：`{"error": "安全可读的中文说明", "code": "stable_error_code", "details": {}}`（OpenAPI 中单一注册 `#/components/schemas/ErrorEnvelope`，无 HTTP `422` 响应）。常见状态码：`400` 参数错误（`invalid_argument` / `media_invalid` / `model_unconfigured` / `colab_unauthed`），`401` 未登录（`unauthorized`），`404` 不存在（`not_found`），`409` 冲突（`state_conflict` / `revision_conflict` / `shot_conflict` / `busy` / `session_busy` / `running_locked` / `draft_already_saved` / `host_disconnected` / `queue_full`），`410` 已停用（`gone`），`413` 请求体超过上限（`payload_too_large`，`details.limit_bytes`；HTTP 中间件对 `/api/video-reference` 与 `/api/rounds/import` 放宽至 64 MiB、其余写接口上限 16 MiB；`/api/reference` 单图超 12 MiB 返回 `413 payload_too_large`，工作流运行图片 `/api/workflows/runs/{run_id}/assets` 在 12–16 MiB 区间由业务校验返回 `400 invalid_argument`、超 16 MiB 返回 `413 payload_too_large`），`416` Range 无效（`range_not_satisfiable`），`429` 登录限流（`rate_limited`，`details.retry_after_s`），`502` 上游失败（`upstream_error` / `model_error`），`503` 服务不可用（`service_unavailable`），`504` 回合超时（`turn_timeout`） |
 | 作品编号 | `id` 是 3–7 位数字字符串，比如 `"007"`。编号只增不减，删掉的编号**不会再用**，所以媒体地址可以长期缓存 |
 | 时间 | 都是 Unix 秒 |
 
@@ -36,7 +36,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/login` | JSON `{"password":"…"}`，成功设置 `qp_auth` Cookie（`HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000`）并返回 `{"ok":true}`。密码错返回 401 `unauthorized`，同一 IP 10 分钟失败 8 次返回 429 `rate_limited` |
 | POST | `/api/logout` | 清除 `qp_auth` Cookie，返回 `{"ok":true}` |
 
-> 旧版 HTML 兼容入口 `/legacy`、`/login`、`/logout` 以及旧插件接口 `/api/workflows/agent/plugins*` 均已永久移除，统一返回 HTTP 404。
+> 旧版 HTML 兼容入口 `/legacy`、`/login`、`/logout` 已永久移除，统一返回 HTTP 404；旧插件接口 `/api/workflows/agent/plugins*` 亦已永久移除，经 `/api/*` 鉴权中间件拦截，未登录返回 HTTP 401 `unauthorized`，已登录返回 HTTP 404 `not_found`。
 
 ---
 
@@ -128,7 +128,7 @@ H="Authorization: Bearer $QP_TOKEN"
 - `POST /api/models/recent` body `{"model": "owner/repo"}` → 校验并置顶保存，返回 `{"ok": true, "recent_models": [...]}`
 - `DELETE /api/models/recent` body `{"model": "owner/repo"}`（或 `?model=...`）→ 移除该项，返回 `{"ok": true, "recent_models": [...]}`
 
-### `GET / POST / DELETE /api/comfy/presets` 与 `POST /api/comfy/parse-link`
+### `GET / POST /api/comfy/presets`、`DELETE /api/comfy/presets/{preset_id}` 与 `POST /api/comfy/parse-link`
 
 管理 ComfyUI 三件套组合方案与解析 Hugging Face 文件链接：
 
@@ -248,7 +248,9 @@ H="Authorization: Bearer $QP_TOKEN"
 | `video_reference_id` | 第 6 节返回的 `references.video.id`，仅 `ref2va` 可用。可以只传视频，也可用 `has_image: true` 附加当前参考图 |
 | `video_task` | 已传视频时，`edit` 翻修原片（默认），`continue` 从片尾生成下一段，`motion` 用白模提供动作与运镜。`motion` 会一并读取当前人设图 |
 | `num_frames` | 120–345 帧，24 fps。实际帧数向上对齐 `17*n+5`，最长 345 帧（约 14.4 秒） |
-| `auto_offload` | 默认 true，开启 CPU offload |
+| `offload_mode` | 显存卸载策略：`auto`（默认，H3 v2 自动规划）/ `component` / `group` / `none`，显式指定时优先于 `auto_offload` |
+| `h3_precision` | H3 权重精度：`bf16`（默认）/ `int8_encoder` / `int8_denoiser` / `int8_both` / `auto_int8` |
+| `auto_offload` | 兼容布尔开关，默认 true（当省略 `offload_mode` 时，`true` 映射到 `auto`，`false` 映射到 `none`） |
 | `has_last_image` | 只有 `fl2va` 有效，用当前设置的尾帧 |
 
 任务入队时，参考图和视频会写入 `out/queue_refs/`。队列恢复后继续使用提交时的素材。如果提交的 `video_reference_id` 已被替换，接口返回 `409`。
@@ -435,7 +437,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/workflows` | 保存自定义模板（自动清空运行局部 `asset_files`，保留 `round_ids` 与 `runtime_endpoint`） |
 | DELETE | `/api/workflows/{workflow_id}` | 删除自定义模板 |
 | GET | `/api/workflows/runs` | 列出工作流运行记录与草稿 |
-| POST | `/api/workflows/runs` | 按 `request_id` 幂等创建运行草稿或从模板新建运行 |
+| POST | `/api/workflows/runs` | 按 `request_id` 幂等创建运行草稿或从模板新建运行（返回 `201`） |
 | GET | `/api/workflows/runs/{run_id}` | 读取运行详情（含 `editor_revision`、`step_states`、`assets`、`logs`） |
 | PATCH | `/api/workflows/runs/{run_id}` | 按 `if_revision` 条件更新主题或工作流定义（冲突 409 `revision_conflict`，运行中 409 `running_locked`） |
 | DELETE | `/api/workflows/runs/{run_id}` | 删除运行及关联会话/提案/操作（若存在活跃助手回合返回 409 `session_busy`） |
@@ -444,7 +446,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/workflows/runs/{run_id}/cancel` | 取消运行中的工作流 |
 | POST | `/api/workflows/runs/{run_id}/steps/{step_id}/retry` | 重试指定步骤及其下游（`single_step: true` 仅重跑该步） |
 | PATCH / POST | `/api/workflows/runs/{run_id}/steps/{step_id}/output` | 人工编辑步骤输出（支持 `output` 补丁或带字段版本校验的 `shot_edits`，两者互斥） |
-| POST | `/api/workflows/runs/{run_id}/assets` | 上传运行内图片素材（PNG/JPEG/WebP，≤12 MB） |
+| POST | `/api/workflows/runs/{run_id}/assets` | 上传运行内图片素材（PNG/JPEG/WebP，≤12 MiB；12–16 MiB 返回 `400 invalid_argument`，超过 16 MiB 返回 `413 payload_too_large`） |
 | GET / DELETE | `/api/workflows/runs/{run_id}/assets/{filename}` | 读取原图或 `?thumb=1` 缩略图，或删除素材 |
 
 `GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types`、表示多输入的 `multiple` 和端口生效条件 `active_when`。`null` 表示始终生效，`{field, equals}` 判断配置字段是否匹配，`{field, empty: true}` 判断配置字段是否为空。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入（`ref_sources`、`extra_ref_sources`、`clips_from`）填有序的 ID 数组，断开时写 `[]`（旧记录中的标量 `clips_from` 读取时仍兼容）。数组中的顺序决定参考图/片段顺序。画布位置与步骤列表顺序均可自由调整。
@@ -455,7 +457,7 @@ H="Authorization: Bearer $QP_TOKEN"
 |---|---|---|
 | `scenes_from` | 网页找图、生图、H3 提示词、生视频 | `llm_script` |
 | `ref_sources` | 生图 | `asset_input`、`web_asset_fetch`、`image_gen` |
-| `keyframe_from` | H3 提示词、生视频 | `image_gen` |
+| `keyframe_from` | H3 提示词、生视频 | `image_gen`、`asset_input` |
 | `extra_ref_sources` | H3 提示词、生视频 | `asset_input`、`web_asset_fetch`、`image_gen` |
 | `prompts_from` | 生视频 | `h3_prompt` |
 | `video_from` | H3 提示词、生视频 | `video_gen`、`video_stitch` |

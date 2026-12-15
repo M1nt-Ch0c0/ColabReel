@@ -1,11 +1,21 @@
+import ast
 import subprocess
 import tempfile
 import unittest
 from contextlib import chdir
 from pathlib import Path
 
-from ci_scope import ML_PATHS, classify_paths, is_doc_or_meta, is_ml_path, select_checks
-from run_tests import ML_TESTS, _ShardPlugin, parse_shard
+from ci_scope import (
+    ML_PATHS,
+    check_doc_and_packaging_redlines,
+    classify_paths,
+    is_doc_or_meta,
+    is_ml_path,
+    select_checks,
+    validate_lightweight_inputs,
+)
+from run_tests import ML_TESTS, ROOT, _ShardPlugin, parse_shard, suite_selection
+from verify_contracts import parse_html_assets, verify_mock_bundle_html
 
 
 class ProductScopeTests(unittest.TestCase):
@@ -15,6 +25,8 @@ class ProductScopeTests(unittest.TestCase):
             "CONTRIBUTING.md",
             "AGENTS.md",
             "docs/harness/overview.md",
+            "benchmarks/h3/README.md",
+            "benchmarks/h3/results/v2-adaptive/README.md",
             ".agents/install.sh",
             ".github/pull_request_template.md",
             ".github/rulesets/main-pr-policy.json",
@@ -25,6 +37,12 @@ class ProductScopeTests(unittest.TestCase):
                     classify_paths([path]),
                     {"run_build": False, "run_core": False, "run_ml": False, "run_image": False, "run_browser": False},
                 )
+        # Executable benchmark scripts/evidence still run build + core.
+        self.assertFalse(is_doc_or_meta("benchmarks/h3/calibrate.py"))
+        self.assertEqual(
+            classify_paths(["benchmarks/h3/calibrate.py"]),
+            {"run_build": True, "run_core": True, "run_ml": False, "run_image": False, "run_browser": False},
+        )
 
     def test_frontend_only_runs_build_without_core_ml_or_image(self):
         self.assertEqual(
@@ -68,6 +86,7 @@ class ProductScopeTests(unittest.TestCase):
 
     def test_ml_production_paths_and_dedicated_ml_tests(self):
         for path in [
+            "draw_studio/colab/__init__.py",
             "draw_studio/colab/worker.py",
             "draw_studio/colab/worker_loras.py",
             "draw_studio/colab/worker_comfy.py",
@@ -78,6 +97,7 @@ class ProductScopeTests(unittest.TestCase):
             "draw_studio/colab/memory_planner.py",
             "draw_studio/colab/diffusion_estimate.py",
             "draw_studio/generation/diffusion_estimate.py",
+            "draw_studio/generation/worker_bundle.py",
         ]:
             with self.subTest(path=path):
                 self.assertTrue(is_ml_path(path))
@@ -155,6 +175,14 @@ class ProductScopeTests(unittest.TestCase):
         self.assertEqual(
             select_checks("workflow_call", include_browser=True),
             {"run_build": True, "run_core": True, "run_ml": True, "run_image": True, "run_browser": True},
+        )
+        self.assertEqual(
+            select_checks("workflow_call", include_browser=True, skip_image=True),
+            {"run_build": True, "run_core": True, "run_ml": True, "run_image": False, "run_browser": True},
+        )
+        self.assertEqual(
+            select_checks("push", include_browser=True, ref="refs/tags/v0.11.0", skip_image=True),
+            {"run_build": True, "run_core": True, "run_ml": True, "run_image": False, "run_browser": True},
         )
         self.assertEqual(
             select_checks("workflow_dispatch", include_browser=False),
@@ -244,3 +272,121 @@ class ProductScopeTests(unittest.TestCase):
             seen.extend(item.nodeid for item in items)
             self.assertEqual(len(items) + len(cfg.hook.deselected), len(nodeids))
         self.assertEqual(sorted(seen), sorted(nodeids))
+
+    def test_core_suite_excludes_all_torch_and_selenium_tests(self):
+        self.assertIn("tests/test_worker_bundle.py", ML_TESTS)
+        selection = suite_selection("core")
+        for ml_test in ML_TESTS:
+            self.assertIn(f"--ignore={ml_test}", selection)
+
+        heavy_pkgs = {"torch", "safetensors", "selenium"}
+        ml_set = set(ML_TESTS)
+        for test_file in sorted((ROOT / "tests").glob("test_*.py")):
+            rel = test_file.relative_to(ROOT).as_posix()
+            if rel in ml_set or test_file.name.startswith("test_web_browser"):
+                continue
+            tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+            imported: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.split(".", 1)[0] in heavy_pkgs:
+                            imported.append(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module.split(".", 1)[0] in heavy_pkgs:
+                        imported.append(node.module)
+            with self.subTest(test=rel):
+                self.assertEqual(imported, [], f"Core test {rel} must not import ML/browser packages")
+
+    def test_lightweight_doc_packaging_and_deploy_validations_pass_on_repo(self):
+        repo_paths = [
+            "Dockerfile",
+            "docker-compose.yml",
+            "deploy/colab-playground.service",
+            "requirements-ci-browser.txt",
+            ".agents/install.sh",
+            ".github/scripts/image_smoke.py",
+            ".github/workflows/quality.yml",
+            ".github/workflows/build-and-deploy.yml",
+            "docs/harness/tool-catalog.md",
+            "docs/harness/overview.md",
+            "benchmarks/h3/README.md",
+            *(p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "tests").glob("test_web_browser*.py"))),
+        ]
+        validate_lightweight_inputs(repo_paths, root=ROOT)
+
+    def test_lightweight_validators_reject_regressions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "harness").mkdir(parents=True)
+            (root / "draw_studio" / "workflows").mkdir(parents=True)
+            (root / "tests").mkdir()
+            (root / "deploy").mkdir()
+            (root / ".github" / "workflows").mkdir(parents=True)
+
+            # 1. Standalone CPA in docs/benchmarks
+            (root / "docs" / "note.md").write_text("Deploy to CPA now\n", encoding="utf-8")
+            self.assertTrue(check_doc_and_packaging_redlines(["docs/note.md"], root=root))
+
+            # 2. Ghost tool in docs
+            (root / "docs" / "ghost.md").write_text("Use studio_shot_timing\n", encoding="utf-8")
+            self.assertTrue(check_doc_and_packaging_redlines(["docs/ghost.md"], root=root))
+
+            # 3. Tool catalog drift (missing tool or unknown tool)
+            (root / "draw_studio" / "workflows" / "tool_schema.py").write_text(
+                'TOOLS = {"studio_alpha": (), "studio_beta": ()}\n', encoding="utf-8"
+            )
+            (root / "docs" / "harness" / "tool-catalog.md").write_text("`studio_alpha`\n", encoding="utf-8")
+            errs = check_doc_and_packaging_redlines(["docs/harness/tool-catalog.md"], root=root)
+            self.assertTrue(any("omits registered tools" in e for e in errs))
+
+            # 4. Dead pnpm in Dockerfile
+            (root / "Dockerfile").write_text("FROM python:3.13\nRUN pnpm install\n", encoding="utf-8")
+            self.assertTrue(check_doc_and_packaging_redlines(["Dockerfile"], root=root))
+
+            # 5. Missing imported symbol in browser test
+            (root / "tests" / "http_fixture.py").write_text("def png(): pass\n", encoding="utf-8")
+            (root / "tests" / "test_web_browser_bad_import.py").write_text(
+                "from tests.http_fixture import nonexistent_helper\n", encoding="utf-8"
+            )
+            with self.assertRaises(RuntimeError):
+                validate_lightweight_inputs(["tests/test_web_browser_bad_import.py"], root=root)
+
+            # 6. Broken requirements-ci-browser.txt referencing missing file
+            (root / "requirements-ci-browser.txt").write_text("-r missing.txt\nselenium==4.54.0\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                validate_lightweight_inputs(["requirements-ci-browser.txt"], root=root)
+
+            # 7. Broken workflow YAML & systemd unit
+            (root / ".github" / "workflows" / "bad.yml").write_text("name: broken\njobs: {}\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                validate_lightweight_inputs([".github/workflows/bad.yml"], root=root)
+            (root / "deploy" / "bad.service").write_text("[Unit]\nDescription=x\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                validate_lightweight_inputs(["deploy/bad.service"], root=root)
+
+    def test_verify_mock_bundle_html_rejects_broken_singlefile_variants(self):
+        valid = (
+            '<!doctype html><html><head><script>theme()</script></head>'
+            '<body><div id="root"></div><script type="module">console.log("app")</script></body></html>'
+        )
+        verify_mock_bundle_html(valid)
+        assets = parse_html_assets(
+            '<div id="root"></div><script src="/assets/a.js"></script>'
+            '<link rel="stylesheet" href="assets/b.css">'
+            '<link rel="modulepreload" href="./assets/c.js">'
+        )
+        self.assertEqual(assets.external_scripts, ["/assets/a.js"])
+        self.assertEqual(assets.stylesheet_links, ["assets/b.css"])
+        self.assertEqual(assets.modulepreload_links, ["./assets/c.js"])
+
+        for bad in (
+            '<div id="root"></div><script src="/assets/missing.js"></script>',
+            '<div id="root"></div><script type="module">1</script><link rel="stylesheet" href="/assets/x.css">',
+            '<div id="root"></div><script type="module">1</script><link rel="modulepreload" href="assets/c.js">',
+            '<div id="root"></div><script>themeOnly()</script>',
+            '<div id="root"></div><script type="application/json">{}</script>',
+            '<script type="module">console.log(1)</script>',
+        ):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                verify_mock_bundle_html(bad)

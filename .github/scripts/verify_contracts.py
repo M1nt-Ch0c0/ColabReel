@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import http.client
 import os
-import re
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urljoin, urlparse
@@ -21,7 +22,72 @@ from draw_studio.application import create_app
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import serving
 
-ASSET_LINK_RE = re.compile(r"""(?:src|href)=["'](\./assets/[^"']+\.(?:js|css))["']""")
+
+@dataclass
+class HTMLAssets:
+    has_root: bool = False
+    external_scripts: list[str] = field(default_factory=list)
+    inline_scripts: list[tuple[str, str]] = field(default_factory=list)
+    stylesheet_links: list[str] = field(default_factory=list)
+    modulepreload_links: list[str] = field(default_factory=list)
+
+
+class _AssetHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.assets = HTMLAssets()
+        self._inline_script_type: str | None = None
+        self._inline_buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_low = tag.lower()
+        attr_map = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        if attr_map.get("id") == "root":
+            self.assets.has_root = True
+        if tag_low == "script":
+            if "src" in attr_map:
+                self.assets.external_scripts.append(attr_map["src"].strip())
+            else:
+                self._inline_script_type = attr_map.get("type", "").strip().lower()
+                self._inline_buf = []
+        elif tag_low == "link":
+            rels = set(attr_map.get("rel", "").lower().split())
+            href = attr_map.get("href", "").strip()
+            if "stylesheet" in rels:
+                self.assets.stylesheet_links.append(href)
+            if "modulepreload" in rels:
+                self.assets.modulepreload_links.append(href)
+
+    def handle_data(self, data: str) -> None:
+        if self._inline_script_type is not None:
+            self._inline_buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._inline_script_type is not None:
+            self.assets.inline_scripts.append((self._inline_script_type, "".join(self._inline_buf)))
+            self._inline_script_type = None
+            self._inline_buf = []
+
+
+def parse_html_assets(html_text: str) -> HTMLAssets:
+    parser = _AssetHTMLParser()
+    parser.feed(html_text)
+    parser.close()
+    return parser.assets
+
+
+def verify_mock_bundle_html(mock_html: str) -> None:
+    assert mock_html.strip(), "Empty mock bundle HTML"
+    mock = parse_html_assets(mock_html)
+    assert mock.has_root, "Mock index.html missing #root"
+    unresolved = [*mock.external_scripts, *mock.stylesheet_links, *mock.modulepreload_links]
+    assert not unresolved, f"Mock single-file bundle has unresolved external asset references: {unresolved}"
+    executable_module_scripts = [
+        body for script_type, body in mock.inline_scripts if script_type == "module" and body.strip()
+    ]
+    assert executable_module_scripts, (
+        "Mock single-file bundle missing executable inline module application script (<script type='module'>)"
+    )
 
 
 def verify_built_web_assets(url: str, dist: Path | None = None, dist_mock: Path | None = None) -> None:
@@ -36,23 +102,31 @@ def verify_built_web_assets(url: str, dist: Path | None = None, dist_mock: Path 
     assert res.status_code == 200, f"GET / returned {res.status_code}"
     assert "text/html" in res.headers.get("content-type", ""), res.headers
     assert "no-store" in res.headers.get("cache-control", ""), res.headers
-    assert 'id="root"' in res.text, "Production index.html missing #root"
 
-    refs = sorted(set(ASSET_LINK_RE.findall(res.text)))
-    js_refs = [ref for ref in refs if ref.endswith(".js")]
-    css_refs = [ref for ref in refs if ref.endswith(".css")]
+    prod = parse_html_assets(res.text)
+    assert prod.has_root, "Production index.html missing #root"
+
+    js_refs = sorted({ref for ref in (*prod.external_scripts, *prod.modulepreload_links) if ref})
+    css_refs = sorted({ref for ref in prod.stylesheet_links if ref})
     assert js_refs, f"No local JS assets referenced in {index_path}"
     assert css_refs, f"No local CSS assets referenced in {index_path}"
 
-    for ref in refs:
+    for ref in js_refs:
+        assert not urlparse(ref).scheme, f"Unexpected external JS URL in production bundle: {ref}"
         asset = requests.get(urljoin(url + "/", ref), timeout=5)
         assert asset.status_code == 200, f"{ref} returned {asset.status_code}"
         assert asset.content, f"{ref} returned empty body"
         ctype = asset.headers.get("content-type", "")
-        if ref.endswith(".js"):
-            assert "javascript" in ctype, f"{ref} unexpected content-type: {ctype}"
-        else:
-            assert "css" in ctype, f"{ref} unexpected content-type: {ctype}"
+        assert "javascript" in ctype, f"{ref} unexpected content-type: {ctype}"
+        assert "immutable" in asset.headers.get("cache-control", ""), f"{ref} missing immutable Cache-Control"
+
+    for ref in css_refs:
+        assert not urlparse(ref).scheme, f"Unexpected external CSS URL in production bundle: {ref}"
+        asset = requests.get(urljoin(url + "/", ref), timeout=5)
+        assert asset.status_code == 200, f"{ref} returned {asset.status_code}"
+        assert asset.content, f"{ref} returned empty body"
+        ctype = asset.headers.get("content-type", "")
+        assert "css" in ctype, f"{ref} unexpected content-type: {ctype}"
         assert "immutable" in asset.headers.get("cache-control", ""), f"{ref} missing immutable Cache-Control"
 
     assert requests.get(url + "/assets/missing-12345678.js", timeout=5).status_code == 404
@@ -74,11 +148,7 @@ def verify_built_web_assets(url: str, dist: Path | None = None, dist_mock: Path 
     mock_index = mock_dir / "index.html"
     if not mock_index.is_file():
         raise RuntimeError(f"Missing built mock bundle: {mock_index}. Run `npm --prefix web run build:mock`.")
-    mock_html = mock_index.read_text(encoding="utf-8")
-    assert mock_html.strip(), f"Empty mock bundle: {mock_index}"
-    assert 'id="root"' in mock_html, "Mock index.html missing #root"
-    unresolved = ASSET_LINK_RE.findall(mock_html)
-    assert not unresolved, f"Mock single-file bundle has unresolved local asset references: {unresolved}"
+    verify_mock_bundle_html(mock_index.read_text(encoding="utf-8"))
     print(f"Built web bundles verified ({len(js_refs)} js, {len(css_refs)} css, single-file mock ok)", flush=True)
 
 

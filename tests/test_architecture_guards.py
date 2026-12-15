@@ -120,6 +120,27 @@ def _iter_body_params(dependant):
         yield from _iter_body_params(sub)
 
 
+def _iter_pydantic_models(ann: Any):
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        if args:
+            yield from _iter_pydantic_models(args[0])
+        return
+    if origin in (Union, types.UnionType):
+        for arg in get_args(ann):
+            if arg is not type(None):
+                yield from _iter_pydantic_models(arg)
+        return
+    if origin in (list, tuple, set, frozenset):
+        for arg in get_args(ann):
+            if arg is not Ellipsis:
+                yield from _iter_pydantic_models(arg)
+        return
+    if isinstance(ann, type) and issubclass(ann, BaseModel):
+        yield ann
+
+
 def _is_bare_dict_annotation(ann: Any) -> bool:
     if ann is Any or ann is object or ann is dict:
         return True
@@ -186,11 +207,20 @@ def test_a01_api_request_models(architecture):
             continue
         for field in _iter_body_params(ctx.dependant):
             ann = field.field_info.annotation
+            methods = ",".join(sorted(orig.methods or ()))
             if _is_bare_dict_annotation(ann):
                 violations.append(
-                    f"A01 {','.join(sorted(orig.methods or ())) } {ctx.path} "
+                    f"A01 {methods} {ctx.path} "
                     f"param={field.name!r}: bare/untyped body annotation {ann!r}"
                 )
+            for model_cls in _iter_pydantic_models(ann):
+                extra = model_cls.model_config.get("extra")
+                if extra != "forbid":
+                    violations.append(
+                        f"A01 {methods} {ctx.path} param={field.name!r} "
+                        f"model={model_cls.__module__}.{model_cls.__name__}: "
+                        f"must set ConfigDict(extra='forbid'), got extra={extra!r}"
+                    )
 
     openapi = architecture["openapi"]
     for path, methods in openapi.get("paths", {}).items():
@@ -257,13 +287,17 @@ def test_a02_openapi_wire_contract(architecture):
                 )
             for status_code, resp in responses.items():
                 if status_code.isdigit() and int(status_code) >= 400:
-                    app_json = resp.get("content", {}).get("application/json", {})
-                    if app_json:
-                        ref = app_json.get("schema", {}).get("$ref")
-                        if ref != "#/components/schemas/ErrorEnvelope":
-                            violations.append(
-                                f"A02 {verb.upper()} {path} {status_code}: JSON error must $ref ErrorEnvelope, got {ref!r}"
-                            )
+                    ref = (
+                        resp.get("content", {})
+                        .get("application/json", {})
+                        .get("schema", {})
+                        .get("$ref")
+                    )
+                    if ref != "#/components/schemas/ErrorEnvelope":
+                        violations.append(
+                            f"A02 {verb.upper()} {path} {status_code}: declared error response must include "
+                            f"application/json $ref ErrorEnvelope, got {ref!r}"
+                        )
 
     schema_dts = WEB_SRC / "api" / "schema.d.ts"
     generated_ops = _parse_schema_paths(schema_dts)
@@ -330,12 +364,20 @@ def test_a03_retired_surface_absent(architecture):
             )
 
     tool_catalog = DOCS_DIR / "harness" / "tool-catalog.md"
-    if tool_catalog.is_file():
+    if not tool_catalog.is_file():
+        violations.append("A03 missing docs/harness/tool-catalog.md")
+    else:
         cat_text = tool_catalog.read_text(encoding="utf-8")
-        unknown_doc = sorted({m.group(0) for m in tool_name_re.finditer(cat_text)} - registered_tools)
+        doc_tools = {m.group(0) for m in tool_name_re.finditer(cat_text)}
+        unknown_doc = sorted(doc_tools - registered_tools)
+        missing_doc = sorted(registered_tools - doc_tools)
         if unknown_doc:
             violations.append(
                 f"A03 docs/harness/tool-catalog.md documents unregistered tools: {unknown_doc[:15]}"
+            )
+        if missing_doc:
+            violations.append(
+                f"A03 docs/harness/tool-catalog.md omits registered tools: {missing_doc[:15]}"
             )
 
     assert not violations, "\n".join(violations)
@@ -356,124 +398,258 @@ def _str_const(node: ast.AST) -> str | None:
     return None
 
 
+def _dict_sets_key_to(node: ast.AST, key: str, value: str) -> bool:
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if k is not None and _str_const(k) == key and _str_const(v) == value:
+                return True
+    return False
+
+
+class _EnvMutationVisitor(ast.NodeVisitor):
+    MUTATING_METHODS = frozenset({
+        "pop",
+        "popitem",
+        "clear",
+        "update",
+        "setdefault",
+        "__setitem__",
+        "__delitem__",
+        "__ior__",
+    })
+    REMOTE_POLICY_FUNCS = frozenset({"ensure_comfy_env", "_apply_hf_env_policy"})
+
+    def __init__(self, rel: str, *, remote_worker: bool):
+        self.rel = rel
+        self.remote_worker = remote_worker
+        self.os_aliases: set[str] = set()
+        self.env_aliases: set[str] = set()
+        self.putenv_aliases: set[str] = set()
+        self.policy_func_stack: list[str] = []
+        self.violations: list[str] = []
+
+    def _is_env_expr(self, expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in self.env_aliases:
+            return True
+        return (
+            isinstance(expr, ast.Attribute)
+            and expr.attr in {"environ", "environb"}
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in self.os_aliases
+        )
+
+    def _visit_scope(self, node: ast.AST, *, policy_func_name: str | None = None) -> None:
+        prev_os = self.os_aliases
+        prev_env = self.env_aliases
+        prev_put = self.putenv_aliases
+        self.os_aliases = set(prev_os)
+        self.env_aliases = set(prev_env)
+        self.putenv_aliases = set(prev_put)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                self.os_aliases.discard(arg.arg)
+                self.env_aliases.discard(arg.arg)
+                self.putenv_aliases.discard(arg.arg)
+            if args.vararg:
+                self.os_aliases.discard(args.vararg.arg)
+                self.env_aliases.discard(args.vararg.arg)
+                self.putenv_aliases.discard(args.vararg.arg)
+            if args.kwarg:
+                self.os_aliases.discard(args.kwarg.arg)
+                self.env_aliases.discard(args.kwarg.arg)
+                self.putenv_aliases.discard(args.kwarg.arg)
+        if policy_func_name:
+            self.policy_func_stack.append(policy_func_name)
+        try:
+            self.generic_visit(node)
+        finally:
+            if policy_func_name:
+                self.policy_func_stack.pop()
+            self.os_aliases = prev_os
+            self.env_aliases = prev_env
+            self.putenv_aliases = prev_put
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        policy_name = node.name if (self.remote_worker and node.name in self.REMOTE_POLICY_FUNCS) else None
+        self._visit_scope(node, policy_func_name=policy_name)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+        self._visit_scope(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef):
+        self._visit_scope(node)
+
+    def visit_Lambda(self, node: ast.Lambda):
+        self._visit_scope(node)
+
+    def visit_Import(self, node: ast.Import):
+        for alias in node.names:
+            local = alias.asname or alias.name.split(".", 1)[0]
+            if alias.name == "os":
+                self.os_aliases.add(local)
+                self.env_aliases.discard(local)
+                self.putenv_aliases.discard(local)
+            else:
+                self.os_aliases.discard(local)
+                self.env_aliases.discard(local)
+                self.putenv_aliases.discard(local)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+        if node.module == "os":
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name in {"environ", "environb"}:
+                    self.env_aliases.add(local)
+                    self.os_aliases.discard(local)
+                    self.putenv_aliases.discard(local)
+                elif alias.name in {"putenv", "unsetenv"}:
+                    self.putenv_aliases.add(local)
+                    self.os_aliases.discard(local)
+                    self.env_aliases.discard(local)
+        elif node.module == "requests.utils":
+            for alias in node.names:
+                if alias.name == "should_bypass_proxies":
+                    self.violations.append(
+                        f"A04 {self.rel}:{node.lineno} imports requests.utils.should_bypass_proxies "
+                        "(mutates os.environ internally in requests 2.34+)"
+                    )
+
+    def _bind_name(self, name: str, value: ast.AST | None) -> None:
+        if value is not None and self._is_env_expr(value):
+            self.env_aliases.add(name)
+            self.os_aliases.discard(name)
+            self.putenv_aliases.discard(name)
+        else:
+            self.env_aliases.discard(name)
+
+    def _check_policy_set(self, lineno: int, key_node: ast.AST | None, val_node: ast.AST | None) -> None:
+        if (
+            self.policy_func_stack
+            and key_node is not None
+            and val_node is not None
+            and _str_const(key_node) == "HF_XET_HIGH_PERFORMANCE"
+            and _str_const(val_node) == "1"
+        ):
+            self.violations.append(
+                f"A04 {self.rel}:{lineno} {self.policy_func_stack[-1]} sets HF_XET_HIGH_PERFORMANCE='1'"
+            )
+
+    def visit_Assign(self, node: ast.Assign):
+        self.visit(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self._bind_name(target.id, node.value)
+            elif isinstance(target, ast.Subscript) and self._is_env_expr(target.value):
+                if self.remote_worker:
+                    self._check_policy_set(node.lineno, target.slice, node.value)
+                else:
+                    self.violations.append(
+                        f"A04 {self.rel}:{node.lineno} mutates process os.environ via subscript assignment"
+                    )
+            else:
+                self.visit(target)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign):
+        if node.value is not None:
+            self.visit(node.value)
+        target = node.target
+        if isinstance(target, ast.Name):
+            self._bind_name(target.id, node.value)
+        elif isinstance(target, ast.Subscript) and self._is_env_expr(target.value):
+            if self.remote_worker:
+                self._check_policy_set(node.lineno, target.slice, node.value)
+            else:
+                self.violations.append(
+                    f"A04 {self.rel}:{node.lineno} mutates process os.environ via annotated subscript assignment"
+                )
+        else:
+            self.visit(target)
+
+    def visit_AugAssign(self, node: ast.AugAssign):
+        self.visit(node.value)
+        target = node.target
+        if isinstance(target, ast.Subscript) and self._is_env_expr(target.value):
+            if self.remote_worker:
+                self._check_policy_set(node.lineno, target.slice, node.value)
+            else:
+                self.violations.append(
+                    f"A04 {self.rel}:{node.lineno} mutates process os.environ via subscript augmented assignment"
+                )
+        elif self._is_env_expr(target):
+            if self.remote_worker:
+                if self.policy_func_stack and _dict_sets_key_to(node.value, "HF_XET_HIGH_PERFORMANCE", "1"):
+                    self.violations.append(
+                        f"A04 {self.rel}:{node.lineno} {self.policy_func_stack[-1]} sets HF_XET_HIGH_PERFORMANCE='1'"
+                    )
+            else:
+                self.violations.append(
+                    f"A04 {self.rel}:{node.lineno} mutates process os.environ via augmented assignment"
+                )
+        else:
+            self.visit(target)
+
+    def visit_Delete(self, node: ast.Delete):
+        if not self.remote_worker:
+            for target in node.targets:
+                if isinstance(target, ast.Subscript) and self._is_env_expr(target.value):
+                    self.violations.append(
+                        f"A04 {self.rel}:{node.lineno} deletes from process os.environ"
+                    )
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call):
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            if self._is_env_expr(func.value) and func.attr in self.MUTATING_METHODS:
+                if self.remote_worker:
+                    if self.policy_func_stack:
+                        if func.attr == "setdefault" and len(node.args) >= 2:
+                            self._check_policy_set(node.lineno, node.args[0], node.args[1])
+                        elif func.attr == "update":
+                            for arg in node.args[:1]:
+                                if _dict_sets_key_to(arg, "HF_XET_HIGH_PERFORMANCE", "1"):
+                                    self.violations.append(
+                                        f"A04 {self.rel}:{node.lineno} {self.policy_func_stack[-1]} "
+                                        "sets HF_XET_HIGH_PERFORMANCE='1'"
+                                    )
+                            for kw in node.keywords:
+                                if kw.arg == "HF_XET_HIGH_PERFORMANCE" and _str_const(kw.value) == "1":
+                                    self.violations.append(
+                                        f"A04 {self.rel}:{node.lineno} {self.policy_func_stack[-1]} "
+                                        "sets HF_XET_HIGH_PERFORMANCE='1'"
+                                    )
+                else:
+                    self.violations.append(
+                        f"A04 {self.rel}:{node.lineno} mutates process os.environ via .{func.attr}()"
+                    )
+            elif (
+                not self.remote_worker
+                and isinstance(func.value, ast.Name)
+                and func.value.id in self.os_aliases
+                and func.attr in {"putenv", "unsetenv"}
+            ):
+                self.violations.append(
+                    f"A04 {self.rel}:{node.lineno} mutates process environment via os.{func.attr}()"
+                )
+            elif not self.remote_worker and func.attr == "should_bypass_proxies":
+                self.violations.append(
+                    f"A04 {self.rel}:{node.lineno} calls should_bypass_proxies() (mutates os.environ)"
+                )
+        elif not self.remote_worker and isinstance(func, ast.Name) and func.id in self.putenv_aliases:
+            self.violations.append(
+                f"A04 {self.rel}:{node.lineno} mutates process environment via {func.id}()"
+            )
+        self.generic_visit(node)
+
+
 def test_a04_no_process_environment_mutation(architecture):
     violations: list[str] = []
-    mutating_methods = {"pop", "popitem", "clear", "update", "setdefault"}
-
-    for path, nodes in architecture["py_nodes"].items():
+    for path, tree in architecture["py_trees"].items():
         rel = path.relative_to(ROOT).as_posix()
-        os_aliases = {"os"}
-        env_aliases: set[str] = set()
-        putenv_aliases: set[str] = set()
-
-        for node in nodes:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "os":
-                        os_aliases.add(alias.asname or "os")
-            elif isinstance(node, ast.ImportFrom) and node.module == "os":
-                for alias in node.names:
-                    local = alias.asname or alias.name
-                    if alias.name in {"environ", "environb"}:
-                        env_aliases.add(local)
-                    elif alias.name in {"putenv", "unsetenv"}:
-                        putenv_aliases.add(local)
-            elif isinstance(node, ast.ImportFrom) and node.module == "requests.utils":
-                for alias in node.names:
-                    if alias.name == "should_bypass_proxies":
-                        violations.append(
-                            f"A04 {rel}:{node.lineno} imports requests.utils.should_bypass_proxies "
-                            "(mutates os.environ internally in requests 2.34+)"
-                        )
-
-        def is_env_expr(expr: ast.AST) -> bool:
-            if isinstance(expr, ast.Name) and expr.id in env_aliases:
-                return True
-            if (
-                isinstance(expr, ast.Attribute)
-                and expr.attr in {"environ", "environb"}
-                and isinstance(expr.value, ast.Name)
-                and expr.value.id in os_aliases
-            ):
-                return True
-            return False
-
-        # Collect simple local aliases like `env = os.environ`
-        for node in nodes:
-            if isinstance(node, ast.Assign) and is_env_expr(node.value):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        env_aliases.add(target.id)
-
-        if _is_remote_worker_file(rel):
-            # Remote Colab worker may configure kernel env vars, EXCEPT ensure_comfy_env
-            # must never set HF_XET_HIGH_PERFORMANCE="1" (breaks ensure_env 429 isolation).
-            for node in nodes:
-                if isinstance(node, ast.FunctionDef) and node.name == "ensure_comfy_env":
-                    for sub in ast.walk(node):
-                        if isinstance(sub, ast.Assign):
-                            for target in sub.targets:
-                                if (
-                                    isinstance(target, ast.Subscript)
-                                    and is_env_expr(target.value)
-                                    and _str_const(target.slice) == "HF_XET_HIGH_PERFORMANCE"
-                                    and _str_const(sub.value) == "1"
-                                ):
-                                    violations.append(
-                                        f"A04 {rel}:{sub.lineno} ensure_comfy_env sets HF_XET_HIGH_PERFORMANCE='1'"
-                                    )
-                        elif (
-                            isinstance(sub, ast.Call)
-                            and isinstance(sub.func, ast.Attribute)
-                            and is_env_expr(sub.func.value)
-                            and sub.func.attr == "setdefault"
-                            and len(sub.args) >= 2
-                            and _str_const(sub.args[0]) == "HF_XET_HIGH_PERFORMANCE"
-                            and _str_const(sub.args[1]) == "1"
-                        ):
-                            violations.append(
-                                f"A04 {rel}:{sub.lineno} ensure_comfy_env sets HF_XET_HIGH_PERFORMANCE='1'"
-                            )
-            continue
-
-        # Host code: forbid ALL os.environ mutations and requests.utils.should_bypass_proxies calls.
-        for node in nodes:
-            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    if isinstance(target, ast.Subscript) and is_env_expr(target.value):
-                        violations.append(
-                            f"A04 {rel}:{node.lineno} mutates process os.environ via subscript assignment"
-                        )
-            elif isinstance(node, ast.Delete):
-                for target in node.targets:
-                    if isinstance(target, ast.Subscript) and is_env_expr(target.value):
-                        violations.append(
-                            f"A04 {rel}:{node.lineno} deletes from process os.environ"
-                        )
-            elif isinstance(node, ast.Call):
-                func = node.func
-                if isinstance(func, ast.Attribute):
-                    if is_env_expr(func.value) and func.attr in mutating_methods:
-                        violations.append(
-                            f"A04 {rel}:{node.lineno} mutates process os.environ via .{func.attr}()"
-                        )
-                    elif (
-                        isinstance(func.value, ast.Name)
-                        and func.value.id in os_aliases
-                        and func.attr in {"putenv", "unsetenv"}
-                    ):
-                        violations.append(
-                            f"A04 {rel}:{node.lineno} mutates process environment via os.{func.attr}()"
-                        )
-                    elif func.attr == "should_bypass_proxies":
-                        violations.append(
-                            f"A04 {rel}:{node.lineno} calls should_bypass_proxies() (mutates os.environ)"
-                        )
-                elif isinstance(func, ast.Name) and func.id in putenv_aliases:
-                    violations.append(
-                        f"A04 {rel}:{node.lineno} mutates process environment via {func.id}()"
-                    )
+        visitor = _EnvMutationVisitor(rel, remote_worker=_is_remote_worker_file(rel))
+        visitor.visit(tree)
+        violations.extend(visitor.violations)
 
     assert not violations, "\n".join(violations)
 
@@ -483,7 +659,7 @@ def test_a04_no_process_environment_mutation(architecture):
 # ---------------------------------------------------------------------------
 def test_a05_no_localized_control_flow(architecture):
     violations: list[str] = []
-    py_markers = ("终止", "取消", "服务重启", "任务已取消")
+    py_markers = ("终止", "取消", "服务重启", "任务已取消", "图像去噪")
 
     for path, nodes in architecture["py_nodes"].items():
         rel = path.relative_to(ROOT).as_posix()
@@ -536,43 +712,47 @@ def _extract_banned_internal_terms(agent_copy_text: str) -> list[str]:
     ]
 
 
+def _mask_js_strings(code_no_comments: str) -> str:
+    return _JS_STRING_RE.sub(lambda m: "\n" * m.group(0).count("\n"), code_no_comments)
+
+
 def test_a06_safe_rendering_and_copy(architecture):
     violations: list[str] = []
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
 
     for path, cleaned in architecture["web_cleaned"].items():
         rel = path.relative_to(ROOT).as_posix()
-        for m in re.finditer(r"\bdangerouslySetInnerHTML\b", cleaned):
+        code_only = _mask_js_strings(cleaned)
+        for m in re.finditer(r"\bdangerouslySetInnerHTML\b", code_only):
             violations.append(
-                f"A06 {rel}:{_line_no(cleaned, m.start())} forbids dangerouslySetInnerHTML"
+                f"A06 {rel}:{_line_no(code_only, m.start())} forbids dangerouslySetInnerHTML"
             )
 
     agent_copy_path = WEB_SRC / "features" / "workflow" / "agentCopy.ts"
     agent_copy_src = architecture["web_sources"][agent_copy_path]
     banned_terms = _extract_banned_internal_terms(agent_copy_src)
-    # Focus on internal-contract terms that must never leak into Chinese UI copy
+    # Focus on internal-contract terms that must never leak into visible UI copy
     # (short tokens like 'pid' or 'API' are checked with word boundaries when ASCII).
     term_patterns = [
         (term, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])") if term.isascii() and term.isalnum() else re.compile(re.escape(term)))
         for term in banned_terms
     ]
 
-    # Strip the banned-term definition block itself from agentCopy.ts before scanning visible copy
+    # Strip non-copy type/registry/banned-term definition blocks from agentCopy.ts before scanning ALL copy literals
+    # (including pure-ASCII literals such as `'DSH'` or `'Harness'`).
     cleaned_copy = architecture["web_cleaned"][agent_copy_path]
-    def_block = re.search(
+    for mask_pat in (
         r"export const BANNED_PHRASES\b.*?export function findBannedTerms\b",
-        cleaned_copy,
-        flags=re.S,
-    )
-    if def_block:
-        cleaned_copy = (
-            cleaned_copy[: def_block.start()]
-            + "\n" * cleaned_copy[def_block.start() : def_block.end()].count("\n")
-            + cleaned_copy[def_block.end() :]
+        r"export const STATIC_TOOLS\s*=\s*\[.*?\]\s*as const",
+        r"(?m)^export type\s+[A-Za-z0-9_]+\s*=[^\n]*$",
+    ):
+        cleaned_copy = re.sub(
+            mask_pat,
+            lambda m: "\n" * m.group(0).count("\n"),
+            cleaned_copy,
+            flags=re.S,
         )
     for lineno, literal in _extract_ts_string_literals(cleaned_copy):
-        if not cjk_re.search(literal):
-            continue
         # Remove template interpolation `${...}` before checking visible copy text
         visible = re.sub(r"\$\{[^}]*\}", "", literal)
         for term, pat in term_patterns:
@@ -581,7 +761,13 @@ def test_a06_safe_rendering_and_copy(architecture):
                     f"A06 web/src/features/workflow/agentCopy.ts:{lineno} leaks banned term {term!r} in {visible!r}"
                 )
 
-    # Scan workflow feature modules (excluding agentCopy.ts) for banned internal terms in visible Chinese copy
+    # Scan workflow feature modules (excluding agentCopy.ts) for banned internal terms in visible copy
+    jsx_text_re = re.compile(r">([^<>{}\n]+)<")
+    high_signal_ascii_terms = [
+        (term, pat)
+        for term, pat in term_patterns
+        if term in {"DSH", "dsh", "Harness", "harness", "pnpm", "studio_", "NDJSON", "idempotency", "node_modules"}
+    ]
     for path, cleaned in architecture["web_cleaned"].items():
         if path == agent_copy_path:
             continue
@@ -597,6 +783,16 @@ def test_a06_safe_rendering_and_copy(architecture):
                     violations.append(
                         f"A06 {rel}:{lineno} leaks banned term {term!r} in {visible!r}"
                     )
+        if path.suffix == ".tsx":
+            for m in jsx_text_re.finditer(cleaned):
+                text_chunk = m.group(1).strip()
+                if not text_chunk:
+                    continue
+                for term, pat in high_signal_ascii_terms:
+                    if pat.search(text_chunk):
+                        violations.append(
+                            f"A06 {rel}:{_line_no(cleaned, m.start(1))} JSX text leaks banned term {term!r} in {text_chunk!r}"
+                        )
 
     assert not violations, "\n".join(violations)
 
@@ -629,11 +825,12 @@ def test_a07_workbench_motion_spec(architecture):
 
     app_css = architecture["web_sources"][WEB_SRC / "styles" / "app.css"]
     motion_ts = architecture["web_sources"][WEB_SRC / "ui" / "motion.ts"]
+    expected_ease = (0.32, 0.72, 0.0, 1.0)
     css_ease = _parse_cubic_bezier(app_css)
     js_ease = _parse_motion_ease(motion_ts)
-    if css_ease is None or js_ease is None or css_ease != js_ease:
+    if css_ease != expected_ease or js_ease != expected_ease:
         violations.append(
-            f"A07 easing drift: app.css --ease={css_ease} != motion.ts EASE={js_ease}"
+            f"A07 easing drift: expected {expected_ease}, got app.css --ease={css_ease}, motion.ts EASE={js_ease}"
         )
 
     wb_css_path = WEB_SRC / "features" / "workflow" / "workbench.css"
@@ -641,6 +838,7 @@ def test_a07_workbench_motion_spec(architecture):
 
     # Parse CSS declarations inside rule blocks so property names (like `white-space`) are separated from values.
     bare_color_re = re.compile(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|\b(?:white|black)\b", flags=re.I)
+    important_re = re.compile(r"!\s*important\b", flags=re.I)
     allowed_shadow_part = re.compile(
         r"^(?:none|var\(--shadow(?:-lg)?\)|inset\s+0\s+1px\s+0\s+var\(--glass-hi\)|0\s+0\s+0\s+[123]px\s+var\(--accent-soft\))$"
     )
@@ -650,12 +848,23 @@ def test_a07_workbench_motion_spec(architecture):
         prop = m.group(1).strip().lower()
         val = " ".join(m.group(2).strip().split())
         lineno = _line_no(wb_css, m.start(1))
-        if "!important" in val.lower():
+        if important_re.search(val):
             violations.append(f"A07 workbench.css:{lineno} forbids !important ({prop}: {val})")
         if bare_color_re.search(val):
             violations.append(
                 f"A07 workbench.css:{lineno} bare color literal in `{prop}: {val}` (use CSS token)"
             )
+        if prop == "font-size":
+            px_m = re.match(r"^([0-9.]+)px$", val.lower())
+            if px_m and float(px_m.group(1)) < 11.5:
+                violations.append(
+                    f"A07 workbench.css:{lineno} font-size `{val}` is below spec minimum 11.5px"
+                )
+            rem_m = re.match(r"^([0-9.]+)rem$", val.lower())
+            if rem_m and float(rem_m.group(1)) * 16.0 < 11.5:
+                violations.append(
+                    f"A07 workbench.css:{lineno} font-size `{val}` is below spec minimum 11.5px"
+                )
         if prop == "box-shadow":
             # Split top-level commas (outside var(...))
             parts: list[str] = []
@@ -679,18 +888,6 @@ def test_a07_workbench_motion_spec(architecture):
                         f"A07 workbench.css:{lineno} disallowed box-shadow value: `{part}`"
                     )
 
-    # Enforce >=11.5px on .graph-label small and .node-fields figcaption per spec §1.4 & §3.3
-    for selector_pat, label in (
-        (r"\.graph-label\s+small[^{]*\{([^}]*)\}", ".graph-label small"),
-        (r"\.node-fields\s+figcaption[^{]*\{([^}]*)\}", ".node-fields figcaption"),
-    ):
-        for blk in re.finditer(selector_pat, wb_css):
-            fs = re.search(r"font-size\s*:\s*([0-9.]+)px", blk.group(1))
-            if fs and float(fs.group(1)) < 11.5:
-                violations.append(
-                    f"A07 workbench.css:{_line_no(wb_css, blk.start())} {label} font-size {fs.group(1)}px < 11.5px"
-                )
-
     # Spec components: zero inline Chinese outside comments, zero literal tooltip `title="..."`
     wf_dir = WEB_SRC / "features" / "workflow"
     spec_files = [
@@ -702,12 +899,14 @@ def test_a07_workbench_motion_spec(architecture):
             "ProposalCard.tsx",
             "ConflictBar.tsx",
             "OperationCard.tsx",
+            "workspace/StepOutput.tsx",
         )
         if (wf_dir / name).is_file()
     ]
     agent_subdir = wf_dir / "agent"
     if agent_subdir.is_dir():
         spec_files.extend(sorted(agent_subdir.glob("*.tsx")))
+        spec_files.extend(sorted(agent_subdir.glob("*.ts")))
 
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
     literal_title_re = re.compile(r"""\btitle=\s*(?:\{\s*)?['"`]""")
@@ -732,6 +931,33 @@ def test_a07_workbench_motion_spec(architecture):
 # ---------------------------------------------------------------------------
 # A08 — Single HF Parser Ownership
 # ---------------------------------------------------------------------------
+_RE_PATTERN_FUNCS = frozenset({
+    "compile",
+    "match",
+    "search",
+    "fullmatch",
+    "sub",
+    "subn",
+    "split",
+    "findall",
+    "finditer",
+})
+
+
+def _resolve_str_expr(expr: ast.AST, str_bindings: dict[str, str]) -> str | None:
+    direct = _str_const(expr)
+    if direct is not None:
+        return direct
+    if isinstance(expr, ast.Name):
+        return str_bindings.get(expr.id)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _resolve_str_expr(expr.left, str_bindings)
+        right = _resolve_str_expr(expr.right, str_bindings)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
 def test_a08_hf_parser_ownership(architecture):
     violations: list[str] = []
 
@@ -739,27 +965,63 @@ def test_a08_hf_parser_ownership(architecture):
     hf_host_pat = re.compile(r"huggingface\\?\.co|hf\\?\.co|hf-mirror\\?\.com")
     for path, nodes in architecture["py_nodes"].items():
         rel = path.relative_to(ROOT).as_posix()
-        if rel in {
-            "draw_studio/generation/hf_links.py",
-            "draw_studio/generation/catalog.py",
-            "draw_studio/generation/hub_metadata.py",
-            "draw_studio/colab/model_registry.py",
-        }:
+        if rel == "draw_studio/generation/hf_links.py":
             continue
+        re_aliases: set[str] = set()
+        re_fn_aliases: set[str] = set()
+        str_bindings: dict[str, str] = {}
         for node in nodes:
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {
-                "compile", "match", "search", "fullmatch"
-            }:
-                for arg in node.args[:1]:
-                    val = _str_const(arg)
-                    if val and hf_host_pat.search(val):
-                        violations.append(
-                            f"A08 {rel}:{node.lineno} defines HF regex outside draw_studio/generation/hf_links.py"
-                        )
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "re":
+                        re_aliases.add(alias.asname or "re")
+            elif isinstance(node, ast.ImportFrom) and node.module == "re":
+                for alias in node.names:
+                    if alias.name in _RE_PATTERN_FUNCS:
+                        re_fn_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Assign):
+                val = _str_const(node.value)
+                if val is not None:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            str_bindings[target.id] = val
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                val = _str_const(node.value)
+                if val is not None:
+                    str_bindings[node.target.id] = val
+
+        for node in nodes:
+            if not isinstance(node, ast.Call):
+                continue
+            is_regex_call = False
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _RE_PATTERN_FUNCS
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in re_aliases
+            ):
+                is_regex_call = True
+            elif isinstance(node.func, ast.Name) and node.func.id in re_fn_aliases:
+                is_regex_call = True
+            if not is_regex_call:
+                continue
+            pat_candidates: list[ast.AST] = []
+            if node.args:
+                pat_candidates.append(node.args[0])
+            for kw in node.keywords:
+                if kw.arg == "pattern":
+                    pat_candidates.append(kw.value)
+            for arg in pat_candidates:
+                val = _resolve_str_expr(arg, str_bindings)
+                if val and hf_host_pat.search(val):
+                    violations.append(
+                        f"A08 {rel}:{node.lineno} defines HF regex outside draw_studio/generation/hf_links.py"
+                    )
 
     # Frontend: only web/src/lib/hfLinks.ts owns HF URL/host/repo regex parsers
     ts_hf_parser_pats = (
         re.compile(r"/[^/\n]*(?:huggingface\\\.co|hf\\\.co|hf-mirror\\\.com)[^/\n]*/"),
+        re.compile(r"new\s+RegExp\([^)\n]*(?:huggingface\\?\.co|hf\\?\.co|hf-mirror\\?\.com)"),
         re.compile(r"/\^\[A-Za-z0-9\._-\]\+\\/\[A-Za-z0-9\._-\]\+\$/"),
         re.compile(r"new Set\(\s*\[[^\]]*huggingface\.co[^\]]*\]"),
     )
@@ -887,6 +1149,7 @@ def _is_to_thread_call(call: ast.Call) -> bool:
 
 class _AsyncDisciplineVisitor(ast.NodeVisitor):
     BLOCKING_NAMES = frozenset({
+        "transaction",
         "stage_composer",
         "stage_composer_if_needed",
         "_call_ws",
@@ -945,39 +1208,102 @@ class _AsyncDisciplineVisitor(ast.NodeVisitor):
 
 
 def _with_lock_kind(ctx_expr: ast.AST) -> str | None:
-    if isinstance(ctx_expr, ast.Call) and isinstance(ctx_expr.func, ast.Attribute):
-        if ctx_expr.func.attr == "transaction":
+    if isinstance(ctx_expr, ast.Call):
+        cname = _call_name(ctx_expr)
+        if cname == "transaction":
             return "store_txn"
-    if isinstance(ctx_expr, ast.Attribute) and ctx_expr.attr in {"_lock", "_work", "lock"}:
+        if cname == "_op_lock":
+            return "op_lock"
+    if isinstance(ctx_expr, ast.Attribute) and ctx_expr.attr in {"_lock", "_work", "lock", "_release_lock"}:
         owner = ctx_expr.value
-        if isinstance(owner, ast.Attribute):
-            if owner.attr == "studio":
-                return "studio"
-            if owner.attr == "gallery":
-                return "gallery"
-            if owner.attr == "store":
-                return "store"
+        if isinstance(owner, ast.Name) and owner.id in {"studio", "self", "gallery", "store", "engine"}:
+            return f"{owner.id}.{ctx_expr.attr}"
+        if isinstance(owner, ast.Attribute) and owner.attr in {"studio", "gallery", "store", "engine"}:
+            return f"{owner.attr}.{ctx_expr.attr}"
     return None
 
 
-class _OperationLockVisitor(ast.NodeVisitor):
+def _is_thread_join_call(node: ast.Call) -> bool:
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "join":
+        return False
+    recv = node.func.value
+    # Exclude str.join(...) and os.path.join(...)
+    if isinstance(recv, ast.Constant) and isinstance(recv.value, str):
+        return False
+    if isinstance(recv, ast.Attribute) and recv.attr == "path":
+        return False
+    if len(node.args) == 0 or any(kw.arg == "timeout" for kw in node.keywords):
+        return True
+    if len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (int, float)):
+        return True
+    return False
+
+
+def _is_store_save_call(node: ast.Call) -> bool:
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "save":
+        return False
+    recv = node.func.value
+    if isinstance(recv, ast.Name) and recv.id == "store":
+        return True
+    if isinstance(recv, ast.Attribute) and recv.attr == "store":
+        return True
+    return False
+
+
+class _StateLockVisitor(ast.NodeVisitor):
     FORBIDDEN_UNDER_LOCKS = frozenset({
         "cancel_job",
+        "interrupt_active",
         "_ensure_frozen_inputs",
         "probe_reference_video",
         "probe_media",
         "image_thumbnail",
         "_image",
         "prefetch_lora_checks",
+        "resolve_loras",
+        "_enqueue_internal",
+        "enqueue_internal",
+        "on_job_finished",
+        "copyfile",
+        "write_bytes",
     })
     FORBIDDEN_UNDER_STORE_TXN = frozenset({"find_job", "_gallery_result"})
 
-    def __init__(self, rel: str):
+    def __init__(self, rel: str, extra_forbidden: set[str] | None = None):
         self.rel = rel
+        self.forbidden = self.FORBIDDEN_UNDER_LOCKS | (extra_forbidden or set())
         self.locks: list[str] = []
         self.violations: list[str] = []
 
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        prev = self.locks
+        self.locks = []
+        for stmt in node.body:
+            self.visit(stmt)
+        self.locks = prev
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+        prev = self.locks
+        self.locks = []
+        for stmt in node.body:
+            self.visit(stmt)
+        self.locks = prev
+
+    def visit_Lambda(self, node: ast.Lambda):
+        prev = self.locks
+        self.locks = []
+        self.visit(node.body)
+        self.locks = prev
+
     def visit_With(self, node: ast.With):
+        added = [k for item in node.items if (k := _with_lock_kind(item.context_expr))]
+        self.locks.extend(added)
+        for stmt in node.body:
+            self.visit(stmt)
+        for _ in added:
+            self.locks.pop()
+
+    def visit_AsyncWith(self, node: ast.AsyncWith):
         added = [k for item in node.items if (k := _with_lock_kind(item.context_expr))]
         self.locks.extend(added)
         for stmt in node.body:
@@ -988,9 +1314,17 @@ class _OperationLockVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call):
         if self.locks:
             name = _call_name(node)
-            if name in self.FORBIDDEN_UNDER_LOCKS:
+            if name in self.forbidden:
                 self.violations.append(
-                    f"A10 {self.rel}:{node.lineno} calls blocking `{name}()` while holding {self.locks}"
+                    f"A10 {self.rel}:{node.lineno} calls blocking/callback `{name}()` while holding {self.locks}"
+                )
+            elif _is_store_save_call(node):
+                self.violations.append(
+                    f"A10 {self.rel}:{node.lineno} calls blocking `store.save()` while holding {self.locks}"
+                )
+            elif _is_thread_join_call(node):
+                self.violations.append(
+                    f"A10 {self.rel}:{node.lineno} calls blocking `.join()` while holding {self.locks}"
                 )
             if "store_txn" in self.locks and name in self.FORBIDDEN_UNDER_STORE_TXN:
                 self.violations.append(
@@ -1049,11 +1383,30 @@ def test_a10_async_and_lock_discipline(architecture):
                         "must guard against running on an asyncio event loop via asyncio.get_running_loop()"
                     )
 
-    # 3. Operations lock discipline
-    op_path = DRAW_STUDIO / "workflows" / "operation_service.py"
-    op_visitor = _OperationLockVisitor(op_path.relative_to(ROOT).as_posix())
-    op_visitor.visit(architecture["py_trees"][op_path])
-    violations.extend(op_visitor.violations)
+    # 3. State lock discipline across Operations and Studio generation modules
+    callback_helpers: set[str] = set()
+    qs_path = DRAW_STUDIO / "generation" / "queue_state.py"
+    if qs_path in architecture["py_trees"]:
+        for fn in architecture["py_trees"][qs_path].body:
+            if isinstance(fn, ast.FunctionDef) and any(
+                isinstance(sub, ast.Call) and _call_name(sub) == "on_job_finished" for sub in ast.walk(fn)
+            ):
+                callback_helpers.add(fn.name)
+
+    lock_checked_paths = (
+        DRAW_STUDIO / "workflows" / "operation_service.py",
+        DRAW_STUDIO / "generation" / "job_execution.py",
+        DRAW_STUDIO / "generation" / "queue_state.py",
+        DRAW_STUDIO / "generation" / "studio.py",
+        DRAW_STUDIO / "generation" / "references.py",
+    )
+    for target_path in lock_checked_paths:
+        visitor = _StateLockVisitor(
+            target_path.relative_to(ROOT).as_posix(),
+            extra_forbidden=callback_helpers,
+        )
+        visitor.visit(architecture["py_trees"][target_path])
+        violations.extend(visitor.violations)
 
     assert not violations, "\n".join(violations)
 
@@ -1113,17 +1466,22 @@ def test_a11_packaging_and_doc_redlines(architecture):
         rel = mod.relative_to(ROOT).as_posix()
         if mod not in manifest_paths:
             violations.append(f"A11 {rel} missing from draw_studio.colab.worker_modules_for()")
-        if not ci_scope.is_ml_path(rel):
-            violations.append(f"A11 {rel} missing from .github/scripts/ci_scope.py ML_PATHS")
+
+    for required_ml_rel in ("draw_studio/colab/__init__.py", "draw_studio/generation/worker_bundle.py"):
+        if not ci_scope.is_ml_path(required_ml_rel):
+            violations.append(f"A11 {required_ml_rel} missing from .github/scripts/ci_scope.py ML_PATHS")
 
     for script in sorted({WORKER_SCRIPT, *manifest_paths}):
+        rel = script.relative_to(ROOT).as_posix()
+        if not ci_scope.is_ml_path(rel):
+            violations.append(f"A11 {rel} missing from .github/scripts/ci_scope.py ML_PATHS")
         if not script.is_file():
-            violations.append(f"A11 worker manifest module does not exist: {script.relative_to(ROOT)}")
+            violations.append(f"A11 worker manifest module does not exist: {rel}")
             continue
         try:
             compile(script.read_text(encoding="utf-8"), str(script), "exec")
         except SyntaxError as exc:
-            violations.append(f"A11 syntax error in remote script {script.relative_to(ROOT)}: {exc}")
+            violations.append(f"A11 syntax error in remote script {rel}: {exc}")
 
     # 5. Zero unrelated standalone "CPA" in public docs/ and benchmarks/
     cpa_re = re.compile(r"(?<![A-Za-z0-9_])CPA(?![A-Za-z0-9_])")

@@ -13,7 +13,7 @@ Authoritative invariants for contributors and automated agents working in `colab
 | Model specs & catalogs | `draw_studio/colab/model_registry.py`, `draw_studio/generation/catalog.py`, `draw_studio/generation/parameters.py` | Derive model tables and arch widths from `model_registry.py`; never duplicate model lists or widths. |
 | Hugging Face URL/repo parsing | Backend: `draw_studio/generation/hf_links.py`<br>Frontend: `web/src/lib/hfLinks.ts` | Single parser per language (supporting `huggingface.co`, `hf.co`, `hf-mirror.com` and `.gguf` precedence). Never add inline HF regexes elsewhere. |
 | Workflow schema & ports | `draw_studio/workflows/definitions.py`, `draw_studio/workflows/graph.py` | Multi-port defaults must be `list` (`video_stitch.clips_from == []`); `video_gen.offload_mode == "auto"`; `INFRA_CONFIG_FIELDS` includes `auto_fallback`. |
-| Assistant tool registry | `draw_studio/workflows/agent_tools.py` (`TOOLS`) | Skills (`draw_studio/workflows/skills/**/*.md`), `dsh_daemon.py`, `agentCopy.ts`, and `docs/harness/tool-catalog.md` must match `TOOLS` exactly. Never reference retired `studio_shot_timing`. |
+| Assistant tool registry | `draw_studio/workflows/tool_schema.py` (`TOOLS`, re-exported by `draw_studio/workflows/agent_tools.py`) | Skills (`draw_studio/workflows/skills/**/*.md`), `dsh_daemon.py`, `agentCopy.ts`, and `docs/harness/tool-catalog.md` must match `TOOLS` exactly. Never reference retired `studio_shot_timing`. |
 | Network routing & SSRF fetch | `draw_studio/network/{routes,transport,public_fetch}.py` | Per-request `RouteSnapshot` / `ProxyTransport` only; DNS-pinned public fetch fails closed (no remote DNS bypass). |
 | Frontend API & mock catalog | `web/src/api/client.ts`, `web/src/api/schema.d.ts`, `web/src/mock/generatedCatalog.ts` | Never hand-edit generated files. Regenerate via `api:types` and `catalog:gen`. |
 | Assistant UI copy & motion | `web/src/features/workflow/agentCopy.ts`, `web/src/ui/motion.ts`, `docs/harness/ui-motion-spec.md` | All visible assistant Chinese copy belongs in `agentCopy.ts`. |
@@ -35,7 +35,7 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
 **Non-negotiable concurrency rules:**
 1. **Zero blocking I/O under state locks**: No HTTP calls (`interrupt_active`, OAuth, HF metadata, proxy probes), `ffprobe`/FFmpeg subprocesses, Pillow decode/thumbnailing, `Thread.join()`, or callbacks while holding state locks. Use the 3-phase pattern: *snapshot under short lock → execute unlocked → reacquire, revalidate & commit*.
 2. **Event-loop isolation**: Never call synchronous SQLite (`stage_composer`, `store.transaction`) or blocking WS RPC (`DshBridge._call_ws`, `run_turn`, `stop_turn`) directly in `async def` handlers; offload via `await asyncio.to_thread(fn, ...)` (pass the callable, never `fn(...)`). `DshBridge._call_ws` / `run_turn` fail fast if invoked on a running asyncio loop.
-3. **Session & deletion safety**: Register `TurnLease` synchronously before starting worker threads; enforce `begin_delete` (`409 session_busy`) so late worker `finally:` blocks can never resurrect deleted runs/sessions.
+3. **Session & deletion safety**: Register `TurnLease` synchronously before starting worker threads; enforce `HarnessSessions.deletion_guard` (`409 session_busy`) so late worker `finally:` blocks can never resurrect deleted runs/sessions.
 4. **Atomic media & structured control flow**: Publish `latest.png` / `latest.mp4` via same-dir temp file + `os.replace()` and serve replaceable files via FD-backed `os.fstat`. Never branch on localized Chinese error/label strings; use typed exceptions (`JobCanceled`, `StepCanceled`) and structured `ErrorCode`s.
 
 ## 3. Zero Process Environment Mutation
@@ -86,10 +86,11 @@ Core tests run in parallel with `build` and require **no** built `web/dist` bund
 .venv/bin/python .github/scripts/run_tests.py ml
 
 # Frontend contract checks, production + mock builds, and real/mock + asset contract probe
+npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
 npm --prefix web run build
-npm --prefix web run build:mock
+npm --prefix web run build:mock:bundle
 .venv/bin/python .github/scripts/verify_contracts.py
 
 # Full Selenium browser E2E suite (requires requirements-ci-browser.txt + fresh web/dist & web/dist-mock)

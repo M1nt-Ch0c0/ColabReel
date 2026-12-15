@@ -34,7 +34,7 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 
 成功登录返回 `200 {"ok":true}`，同时设置 `qp_auth`，属性为 `HttpOnly`、`Secure`、`SameSite=Lax`、`Path=/` 和 30 天有效期。密码错误返回 401，超限返回 429。退出清除浏览器 Cookie。脚本使用原有的 Bearer token。反向代理部署采用 HTTPS，若由代理转发客户端 IP，Uvicorn 的 `FORWARDED_ALLOW_IPS` 应指向实际可信的入口代理。
 
-所有 `/api/*` 非 2xx JSON 响应均使用统一错误信封 `{"error":"中文说明","code":"stable_error_code","details":{}}`（OpenAPI 中单一注册 `#/components/schemas/ErrorEnvelope`，无 HTTP `422` 泄漏）。输入校验失败返回 400（`invalid_argument`），未登录返回 401（`unauthorized`），资源不存在返回 404（`not_found`），状态冲突返回 409。HTTP 请求体上限为 16 MiB，工作流图片限 PNG、JPEG、WebP 且每张至多 12 MiB。作品下载支持 HEAD、ETag、Range 和附件下载。客户端请求用相对地址，反向代理挂在子路径时，请从带结尾斜杠的入口访问并转发剥离前缀后的路径。
+所有 `/api/*` 非 2xx JSON 响应均使用统一错误信封 `{"error":"中文说明","code":"stable_error_code","details":{}}`（OpenAPI 中单一注册 `#/components/schemas/ErrorEnvelope`，无 HTTP `422` 泄漏）。输入校验失败返回 400（`invalid_argument`），未登录返回 401（`unauthorized`），资源不存在返回 404（`not_found`），状态冲突返回 409。HTTP 写请求体通用上限为 16 MiB，参考视频与作品导入（`POST /api/video-reference`、`POST /api/rounds/import`）放宽至 64 MiB；工作流图片限 PNG、JPEG、WebP 且每张至多 12 MiB（12–16 MiB 返回 400 `invalid_argument`，超过 16 MiB 返回 413 `payload_too_large`）。作品下载支持 HEAD、ETag、Range 和附件下载。客户端请求用相对地址，反向代理挂在子路径时，请从带结尾斜杠的入口访问并转发剥离前缀后的路径。
 
 登录后访问 `GET /api/openapi.json` 可读取运行版本的完整强类型契约（包含完整 `paths` 与请求/响应模型）。变更 Python 模型或目录常量后，执行 `PYTHON=.venv/bin/python npm --prefix web run api:types` 与 `catalog:gen`；CI 通过 `npm run api:check` 与 `npm run catalog:check` 核对生成文件。完整接口见 [HTTP API](API.md)。
 
@@ -100,9 +100,9 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 在项目根目录、已激活的 Python 虚拟环境运行以下命令。真实视频拼接用到 FFmpeg 和 ffprobe，浏览器用例用到匹配版本的 Chrome / ChromeDriver 与 `requirements-ci-browser.txt`。核心测试使用临时数据卷与合成静态目录，不依赖构建产物，也不联网。
 
 ```bash
+npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
-npm --prefix web ci
 npm --prefix web run build
 npm --prefix web run build:mock
 .venv/bin/python .github/scripts/verify_contracts.py

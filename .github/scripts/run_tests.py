@@ -1,4 +1,6 @@
 """Run one CI test suite (optionally sharded). JUnit also records unittest subtests."""
+from __future__ import annotations
+
 import argparse
 import os
 import shutil
@@ -13,6 +15,7 @@ ML_TESTS = (
     "tests/test_h3_adaptive.py",
     "tests/test_h3_planner.py",
     "tests/test_image_offload.py",
+    "tests/test_worker_bundle.py",
 )
 SUITE_TOOLS = {
     "core": ("ffmpeg", "ffprobe"),

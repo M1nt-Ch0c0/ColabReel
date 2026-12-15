@@ -20,6 +20,7 @@ jobs:
     uses: ./.github/workflows/quality.yml
     with:
       include_browser: true
+      skip_image: true
     permissions:
       contents: read
 
@@ -27,6 +28,9 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ vars.DOKPLOY_URL || vars.IMAGE_REPO || 'default' }}
+      cancel-in-progress: false
     env:
       BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -44,6 +48,9 @@ jobs:
         run: |
           if [ -n "${GCP_KEY}" ] && [ -n "${IMAGE_REPO}" ]; then
             echo "gcp_ready=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "::error::Version tag release (${GITHUB_REF#refs/tags/}) requires IMAGE_REPO variable and GCP_AR_SA_KEY secret."
+            exit 1
           else
             echo "gcp_ready=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Set the IMAGE_REPO variable and GCP_AR_SA_KEY secret to publish images."
@@ -75,6 +82,9 @@ jobs:
             VERSION="${GITHUB_REF#refs/tags/}"
             SAFE_TAG=${VERSION//[^A-Za-z0-9._-]/-}
             TAG="${SAFE_TAG}-${SHORT_SHA}"
+            if [[ "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]]; then
+              TAG="${TAG}-r${GITHUB_RUN_ATTEMPT}"
+            fi
           else
             VERSION="git-${SHORT_SHA}"
             TAG="${SHORT_SHA}-${STAMP}"
@@ -104,7 +114,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Verify the registry digest and promote latest
+      - name: Verify the registry digest
         if: steps.check_secrets.outputs.gcp_ready == 'true'
         env:
           IMAGE: ${{ env.IMAGE_REPO }}@${{ steps.publish.outputs.digest }}
@@ -112,7 +122,6 @@ jobs:
         run: |
           docker pull "$IMAGE"
           python3 .github/scripts/image_smoke.py "$IMAGE" "$BUILD_ID" "$RELEASE_VERSION"
-          docker buildx imagetools create --tag "${IMAGE_REPO}:latest" "$IMAGE"
 
       - name: Wait for idle before Dokploy deploy
         if: steps.check_secrets.outputs.dokploy_ready == 'true'
@@ -208,3 +217,10 @@ jobs:
           done
           echo "::error::Build $BUILD_ID did not become healthy within 5 minutes. Last observed ${live_build:-empty response}. Check the Dokploy rollout and Swarm task history."
           exit 1
+
+      - name: Promote :latest tag
+        if: steps.check_secrets.outputs.gcp_ready == 'true'
+        env:
+          IMAGE: ${{ env.IMAGE_REPO }}@${{ steps.publish.outputs.digest }}
+        run: |
+          docker buildx imagetools create --tag "${IMAGE_REPO}:latest" "$IMAGE"

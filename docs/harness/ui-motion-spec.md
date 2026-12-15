@@ -1,6 +1,6 @@
 # ColabReel 助手界面：视觉、动效与文案硬规格
 
-适用范围：`WorkflowBoard`、`WorkflowAgent`、`AgentSettingsPanel`、`ProposalCard`、`ConflictBar`、`OperationCard`（含 `agent/*` 拆分子组件），以及 `Workflow.tsx` 里 `StepOutput` 的内联「AI 改写」。文案唯一来源是 [`web/src/features/workflow/agentCopy.ts`](../../web/src/features/workflow/agentCopy.ts)。
+适用范围：`WorkflowBoard`、`WorkflowAgent`、`AgentSettingsPanel`、`ProposalCard`、`ConflictBar`、`OperationCard`（含 `agent/*.{ts,tsx}` 拆分子模块），以及 [`web/src/features/workflow/workspace/StepOutput.tsx`](../../web/src/features/workflow/workspace/StepOutput.tsx) 的内联「AI 改写」。文案唯一来源是 [`web/src/features/workflow/agentCopy.ts`](../../web/src/features/workflow/agentCopy.ts)。
 
 本文每一条都是硬约束。实现与本文冲突时以本文为准；本文没写到的地方，按 `app.css` 文件头的方向处理：macOS 风格创作工作台，冷蓝中性色，单一电光青 `--accent`，液态玻璃，克制。
 
@@ -36,16 +36,13 @@
 5. 装饰 emoji。节点图与助手里一律用 lucide 图标；`step_catalog` 自带的 emoji 不进入这 7 个组件。
 6. `!important`（`prefers-reduced-motion` 全局规则除外，那条在 `app.css` 已有）。
 
-机检（Codex 提交前跑，必须零输出）：
+机检（提交前跑，使用可执行架构守卫代替易误报的文本 grep）：
 
 ```bash
-rg -n '#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|\b(white|black)\b' web/src/features/workflow/workbench.css
-rg -n 'box-shadow' web/src/features/workflow/workbench.css | rg -v 'var\(--shadow|var\(--glass-hi\)|0 0 0 [123]px var\(--accent-soft\)'
-rg -n "title=\{?['\"\`]" web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentSettingsPanel,ProposalCard,ConflictBar,OperationCard}.tsx
-rg -n '[一-鿿]' web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentSettingsPanel,ProposalCard,ConflictBar,OperationCard}.tsx | rg -v ':\s*(//|/\*|\*|\{/\*)'
+.venv/bin/python -m pytest -q tests/test_architecture_guards.py
 ```
 
-最后一条：组件文件里除注释外不得出现中文字面量，所有用户可见中文从 `agentCopy.ts` 取。`Workflow.tsx` 里本次新增或改动的 `StepOutput` 代码同样遵守。
+守卫 A06/A07 解析 CSS 声明块（避免 `white-space` 或合法 `box-shadow: none` 误报），严格校验 `app.css --ease` 与 `motion.ts EASE` 均为 `(0.32, 0.72, 0, 1)`，拦截裸颜色字面量、任意空白变体的 `!important`、未授权 `box-shadow`、`<11.5px` 字号、JSX `dangerouslySetInnerHTML`、内部术语泄漏，以及规格组件（含 `agent/*.{ts,tsx}` 与 [`web/src/features/workflow/workspace/StepOutput.tsx`](../../web/src/features/workflow/workspace/StepOutput.tsx)）中注释外的内联中文与字面量 `title=` 属性。
 
 ### 1.3 对比度
 

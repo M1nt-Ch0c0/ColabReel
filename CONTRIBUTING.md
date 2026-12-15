@@ -36,13 +36,13 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 `Product quality` 按改动路径自动选择检查项：
 
-- **仅文档/元数据**（`README.md`、`CONTRIBUTING.md`、`AGENTS.md`、`docs/**/*.md`、`.agents/`、PR 模板与 ruleset）：仅做差异空白检查。
-- **仅前端**（`web/`）：构建生产与 mock 产物、执行 `npm run api:check`、`npm run catalog:check` 与 `verify_contracts.py`（含真实 `web/dist` 与 `web/dist-mock` 产物检查；若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行 `core`）。
+- **仅文档/元数据**（`README.md`、`CONTRIBUTING.md`、`AGENTS.md`、`docs/**/*.md`、`benchmarks/**/*.md`、`.agents/`、PR 模板与 ruleset）：在 `scope` 阶段做差异空白检查与轻量级文档/打包红线校验（跳过构建与测试分片）。
+- **仅前端**（`web/`）：构建生产与 mock 产物、执行 `npm run api:check`、`npm run catalog:check`、`verify_contracts.py`（含真实 `web/dist` 与单文件 `web/dist-mock` 产物检查）以及 `<1.5s` 架构守卫 `tests/test_architecture_guards.py`（若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行 `core`）。
 - **仅核心单测**（普通 `tests/*.py`，不含契约 fixture 与专用 ML 测试）：仅运行 2 分片轻量 `core`（包含 `<1.5s` 架构守卫 `tests/test_architecture_guards.py`，无需等待前端构建，也无需安装 PyTorch 或 Selenium）。
 - **后端生产代码**（`draw_studio/`、`tests/harness_fixture.py`、`tests/http_fixture.py`）：`build` 与 2 分片 `core` 并行执行（`core` 使用合成静态目录，不依赖 `build` 产物）。
-- **H3 / 显存卸载 / Colab Worker 相关**（`draw_studio/colab/{worker,worker_*,qwen_image,model_registry,h3*,image_offload,memory_planner,diffusion_estimate}.py`、`requirements-ci.txt` 及专用 ML 测试）：额外运行 `ml` 测试套件（专用 ML 测试仅跑 `ml`）。
-- **镜像与部署相关**（`Dockerfile`、`requirements.txt`、`app.py`、`deploy/` 等）：额外运行 Docker 镜像构建与持久化卷冒烟测试（确认运行时镜像无 `node`/`npm`/`pnpm` 且包含 `ffmpeg`/`ffprobe`）。
-- **Selenium 浏览器测试（`browser`）**：不在普通 PR 或 `push main` 上运行，仅在发版（`v*` tag / `Build, Push to GCP Artifact Registry & Deploy`）时按 4 分片并行执行，或在 Actions 中手动触发 `Product quality` 并勾选 `include_browser` 时运行；使用独立的 `requirements-ci-browser.txt`。修改 `tests/test_web_browser*.py` 的 PR 会自动做语法检查。
+- **H3 / 显存卸载 / Colab Worker 相关**（`draw_studio/colab/{__init__,worker,worker_*,qwen_image,model_registry,h3*,image_offload,memory_planner,diffusion_estimate}.py`、`draw_studio/generation/{diffusion_estimate,worker_bundle}.py`、`requirements-ci.txt` 及专用 ML 测试含 `tests/test_worker_bundle.py`）：额外运行 `ml` 测试套件（专用 ML 测试仅跑 `ml`）。
+- **镜像与部署相关**（`Dockerfile`、`docker-compose.yml`、`requirements.txt`、`app.py`、`deploy/` 等）：在 `scope` 校验打包红线/YAML/systemd 语法，并运行 Docker 镜像构建、`docker compose config -q` 与持久化卷冒烟测试（确认运行时镜像无 `node`/`npm`/`pnpm` 且包含 `ffmpeg`/`ffprobe`）。
+- **Selenium 浏览器测试（`browser`）**：不在普通 PR 或 `push main` 上运行，仅在发版（`v*` tag / `Build, Push to GCP Artifact Registry & Deploy`）时按 4 分片并行执行，或在 Actions 中手动触发 `Product quality` 并勾选 `include_browser` 时运行；使用独立的 `requirements-ci-browser.txt`。修改 `tests/test_web_browser*.py` 或 `requirements-ci-browser.txt` 的 PR 会在 `scope` 自动做轻量级语法、导入符号与依赖清单校验。
 
 ## 本地开发入口
 
@@ -63,11 +63,11 @@ Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件
 
 ```bash
 uv pip install --python .venv -r requirements-ci-light.txt
+npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
-npm --prefix web ci
 npm --prefix web run build
-npm --prefix web run build:mock
+npm --prefix web run build:mock:bundle
 .venv/bin/python .github/scripts/verify_contracts.py
 .venv/bin/python -m pytest -q tests/test_architecture_guards.py
 .venv/bin/python .github/scripts/run_tests.py core

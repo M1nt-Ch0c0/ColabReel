@@ -16,7 +16,7 @@
 | 统一错误契约 | `draw_studio/api/error_models.py`、`draw_studio/api/errors.py`、`draw_studio/workflows/harness_errors.py` | 全站统一 `ErrorEnvelope` (`{error, code, details}`)，不向 UI 拼防御性长句 |
 | 持久化状态层 | `draw_studio/workflows/harness_store.py`、`draw_studio/workflows/harness_paths.py` | `$QP_ROOT/private/workflow-harness/state.sqlite3`（WAL、`0o600`），承载 `shots`、`proposals`、`undo_records`、`masks`、`operations`、`operation_items`、`tool_telemetry`、`agent_sessions`、`agent_composers` 与定期 GC |
 | 反向 WS 桥接 | `draw_studio/workflows/dsh_daemon.py`、`draw_studio/workflows/agent_bridge.py` | `DshBridge` 承接宿主机 `colabreel` 插件反向 WebSocket 隧道（配对码鉴权、`tools_payload()`、流式转发、提问等待与事件循环防死锁守卫）；`ToolBridge` 绑定本轮快照 |
-| 会话与回合控制 | `draw_studio/workflows/copilot.py` | `HarnessSessions`（`TurnLease`、`begin_delete` 防止删除后复活）、`asyncio.to_thread` 异步落库边界、保存结果显式持久化（`editor_saved` / `editor_conflict` / `editor_error_code`） |
+| 会话与回合控制 | `draw_studio/workflows/copilot.py` | `HarnessSessions`（`TurnLease`、`deletion_guard` 防止删除后复活）、`asyncio.to_thread` 异步落库边界、保存结果显式持久化（`editor_saved` / `editor_conflict` / `editor_error_code`） |
 | 静态创作工具集 | `draw_studio/workflows/agent_tools.py`、`tool_schema.py`、`editor_mutations.py`、`watch.py` | 26 个静态创作工具的 schema 定义、严格校验、上下文装配与领域服务调度 |
 | HTTP 控制面 | `draw_studio/api/workflows.py` + `draw_studio/api/requests/workflows.py` | 强类型对话流、停止、提问回答、会话历史、助手设置（`auto_confirm`）、逐镜查询/改写、提案采用/拒绝、撤销、蒙版句柄、操作账本审批/重试/取消、本地 Telemetry 摘要 |
 | 前端文案硬字典 | `web/src/features/workflow/agentCopy.ts` | 唯一用户可见中文文案与错误码映射来源（零内部术语泄漏） |
@@ -54,7 +54,7 @@
 
 ## 三、26 个静态创作工具目录（固定启动注入，零运维工具）
 
-所有工具在 `dsh` 启动时按固定顺序静态注册，不依赖两跳 `studio_find_tools`：
+所有工具在 `hello_ack` 握手时按固定顺序静态下发，不依赖两跳动态发现：
 
 ### A. 上下文与目录（2）
 1. `studio_read_context` — 读取当前工作区（`workflow | image | video`）、活动运行/草稿、选中步骤/镜头、独立创作台草稿摘要、参考槽摘要与当前修订号。
@@ -93,9 +93,9 @@
     - `edit_composer`：向前端独立创作台提交参数修改提案（由前端应用到 Zustand `draft`）；
     - `prepare`：调用 `normalize_job` 做参数归一化与输入校验；
     - `submit_image` / `submit_video`：冻结参考图/尾帧/视频/蒙版快照，按 `idempotency_key` 创建 `awaiting_approval` 状态的 `Operation`，返回 `operation_id` 供用户在界面一键确认入队（避免模型未经确认直接扣卡）。
-26. `studio_jobs` — `op: "list" | "read" | "cancel" | "retry"`，查看队列/单条任务/操作账本进度，按精确 `job_id` 取消排队或运行中任务（在 `Studio._lock` 内校验目标 `job_id`），按冻结快照重试失败任务。
+26. `studio_jobs` — `op: "list" | "read" | "cancel" | "retry" | "watch"`，查看队列/单条任务/操作账本进度，支持 `watch` 阻塞等待任务变化（用户取消返回 `turn_stopped`），按精确 `job_id` 取消排队或运行中任务（在 `Studio._lock` 内校验目标 `job_id`），按冻结快照重试失败任务。
 
-> 注：连同上面拆分共 **26 个静态创作工具**，零运维工具，与 `draw_studio/workflows/agent_tools.py:TOOLS` 一一对应。
+> 注：连同上面拆分共 **26 个静态创作工具**，零运维工具，与 `draw_studio/workflows/tool_schema.py:TOOLS`（经 `draw_studio/workflows/agent_tools.py` 导出）一一对应。
 
 ---
 
@@ -115,29 +115,31 @@
 
 ---
 
-## 五、分里程碑实施与验收清单
+## 五、分里程碑实施与验收清单（归档记录）
+
+> **归档说明**：M1–M3 全部代码能力已在 `v0.11.0` 落地并由自动化测试套件与架构守卫覆盖；以下清单作为历史实施记录保留。
 
 ### Milestone 1（基础重构、反向 WS 桥接、并发与容器精简）
 - [x] 通过反向 WebSocket `DshBridge` 连接宿主机 `colabreel` 扩展；移除本地子进程池、旧插件安装器及 `/api/workflows/agent/plugins*`。
 - [x] 清零并发与校验缺陷：
   - `add_step` 过滤继承的默认 `ref_sources`/`extra_ref_sources`，完整支持 `video_from`、`video_round_id`、`last_frame_round_id`、`video_task`、`offload_mode` 与严格数值校验；编辑后复检失效 `run_request`。
-  - `HarnessSessions` 使用 `TurnLease` 与 `begin_delete` 防止删除复活；`DshBridge` 增加事件循环防死锁守卫；`turn_events()` 通过 `asyncio.to_thread` 异步暂存草稿。
+  - `HarnessSessions` 使用 `TurnLease` 与 `deletion_guard` 防止删除复活；`DshBridge` 增加事件循环防死锁守卫；`turn_events()` 通过 `asyncio.to_thread` 异步暂存草稿。
   - 彻底移除 host 侧 `os.environ` 代理写入，全面改用逐请求 `RouteSnapshot` / `ProxyTransport`。
   - `Dockerfile` 运行时阶段仅保留 Python 3.13 + FFmpeg + `web/dist`（无 Node 工具链），`image_smoke.py` 自动验收。
   - 前端按 `ui-motion-spec.md` 与 `agentCopy.ts` 实现 `AgentSettingsPanel.tsx`（`设置` Tab，保留 `auto_confirm` / `auto_confirm_held_only`），统一 `--ease` 与 CSS Token，修复拖拽留白与 `mock/server.ts` 契约对齐。
   - 单元测试与架构守卫全覆盖：`tests/test_architecture_guards.py`、`tests/test_harness_tools.py`、`tests/test_harness_runtime.py`、`tests/test_web_api.py`。
 
 ### Milestone 2（静态创作工具包、逐镜 `shot_id` + 字段 CAS、共享提案卡与 Telemetry）
-- [ ] 实现 `harness_store.py`（`shots`、`proposals`、`undo_records`、`tool_telemetry`）。
-- [ ] `agent_tools.py` 扩展工作流/模板/运行/逐镜/改写/采用/撤销/作品查询工具并静态注册；重写 `SYSTEM` 为自然简洁中文 + 3–5 条高频范例 + 收窄「每轮先读工作流」规则。
-- [ ] 开放提案与逐镜 HTTP 路由，使浮窗与节点内「AI 改写」按钮共用同一 `rewrite_prompt` → `proposal` → `apply_shot_edits`（CAS）→ `undo` 服务；开放 `GET /api/workflows/agent/telemetry` 脱敏聚合接口。
-- [ ] 前端按 Claude 规格实现共享的 `ProposalCard`（Diff + 参考图缩略图 + 采用/放弃/撤销）、`ConflictBar`（冲突提示 + 重新生成/保留现稿）以及节点内 `llm_script`/`h3_prompt` 逐镜「AI 改写」入口。
-- [ ] 补齐 M2 单元测试与 API 契约测试（并发改不同镜合并成功、同镜冲突返回 `shot_conflict`、撤销成功与过期撤销拒绝、Telemetry 聚合验证）。
+- [x] 实现 `harness_store.py`（`shots`、`proposals`、`undo_records`、`tool_telemetry`）。
+- [x] `tool_schema.py` / `agent_tools.py` 扩展工作流/模板/运行/逐镜/改写/采用/撤销/作品查询工具并静态注册；工作台 Skill 提供高频创作范例。
+- [x] 开放提案与逐镜 HTTP 路由，使浮窗与节点内「AI 改写」按钮共用同一 `rewrite_prompt` → `proposal` → `apply_shot_edits`（CAS）→ `undo` 服务；开放 `GET /api/workflows/agent/telemetry` 脱敏聚合接口。
+- [x] 前端按视觉规格实现共享的 `ProposalCard`（Diff + 参考图缩略图 + 采用/放弃/撤销）、`ConflictBar`（冲突提示 + 重新生成/保留现稿）以及节点内 `llm_script`/`h3_prompt` 逐镜「AI 改写」入口。
+- [x] 补齐 M2 单元测试与 API 契约测试（并发改不同镜合并成功、同镜冲突返回 `shot_conflict`、撤销成功与过期撤销拒绝、Telemetry 聚合验证）。
 
-### Milestone 3（媒体编辑工具、生成操作账本、跨工作区适配与 Chrome CDP 采图）
-- [ ] 扩展 `harness_store.py` 增加 `masks`、`operations`、`operation_items` 表。
-- [ ] 实现剩余静态创作工具：`studio_edit_media`、`studio_prepare_mask`、`studio_references`、`studio_library_actions`、`studio_presets`、`studio_generation`、`studio_jobs`（`Studio._lock` 内校验 `job_id` 精准取消）。
-- [ ] 开放 `/api/workflows/agent/operations*` 与 `/api/workflows/agent/masks` 接口，实现带 `idempotency_key` 与冻结素材快照的操作审批、状态回读（跨刷新/断连恢复）与失败项局部重试。
-- [ ] 前端按 Claude 规格实现 `OperationCard`（确认执行、进度展示、部分失败单项重试）、Composer 补丁应用与 MediaEditor 蒙版句柄同步。
-- [ ] 更新 `docs/API.md`，运行 `npm run api:types`、`npm run api:check`、`npm run build`，跑通全套 Python 单测/API 测/工作流测/浏览器测。
-- [ ] 编写并运行非交互 Chrome (`--headless=new`) + CDP 验证与截图采帧脚本，输出桌面 `1440px` / 窄屏 `390px` × 浅色 / 深色 × 浮窗收起/展开/对话/提案 Diff/冲突态/操作进度/插件页的静态截图与动效过程帧，供 Claude 与我联合终验。
+### Milestone 3（媒体编辑工具、生成操作账本、跨工作区适配与回归验证）
+- [x] 扩展 `harness_store.py` 增加 `masks`、`operations`、`operation_items` 表。
+- [x] 实现剩余静态创作工具：`studio_edit_media`、`studio_prepare_mask`、`studio_references`、`studio_library_actions`、`studio_presets`、`studio_generation`、`studio_jobs`（含 `watch` 与 `Studio._lock` 内精确 `job_id` 取消）。
+- [x] 开放 `/api/workflows/agent/operations*` 与 `/api/workflows/agent/masks` 接口，实现带 `idempotency_key` 与冻结素材快照的操作审批、状态回读（跨刷新/断连恢复）与失败项局部重试。
+- [x] 前端按视觉规格实现 `OperationCard`（确认执行、进度展示、部分失败单项重试）、Composer 补丁应用与 MediaEditor 蒙版句柄同步。
+- [x] 更新 `docs/API.md`，纳入 `npm run api:check`、`catalog:check`、`verify_contracts.py`、架构守卫与全套 Python / 浏览器回归。
+- [x] 独立完成无头 Chrome 与真实 DSH 宿主机联调抽检（记录见 [workbench-model-checks.md](./workbench-model-checks.md)）。

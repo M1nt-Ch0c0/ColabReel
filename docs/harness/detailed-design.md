@@ -8,8 +8,8 @@
 |---|---|---|
 | Web 编辑器 | `Workflow.tsx` 管理模板预览和运行草稿，`WorkflowAgent.tsx` 消费 NDJSON、提交已验证的编辑。主干 `MediaEditor.tsx` 持有裁框、笔刷与播放头。 | `EditorContext` 从当前选择生成对象 ID 与版本。按钮和浮窗共用提案面板、候选字段写回及任务详情。 |
 | FastAPI | 主干按 generation、library、workflows、llm、proxies 分组，`HttpBoundary` 验证登录和请求体。 | Agent 适配器拿到已认证上下文后调用同进程应用服务。耗时动作交给现有队列或持久操作执行器。 |
-| 助手会话与桥接 | `dsh_daemon.py`（`DshBridge`）维护反向 WebSocket 隧道与 RPC 转发，`copilot.py`（`HarnessSessions`）维护 `TurnLease`、流式回合与 `recent.json`，`harness_paths.py` 提供私有目录权限辅助。 | 并发删除通过 `begin_delete` 拦截（409 `session_busy`），同步 WS RPC 在事件循环线程上快速失败。 |
-| 工具执行 | `hello_ack` 下发 `tools_payload()`（26 个已注册工具），`ToolBridge`（`agent_bridge.py`）绑定本轮快照，`EditorTools`（`agent_tools.py`）校验并派发领域服务。 | 所有错误统一投影为 `ErrorEnvelope`；创作台草稿补丁通过 `composer_sessions.py` 做租约校验。 |
+| 助手会话与桥接 | `dsh_daemon.py`（`DshBridge`）维护反向 WebSocket 隧道与 RPC 转发，`copilot.py`（`HarnessSessions`）维护 `TurnLease`、流式回合与 `recent.json`，`harness_paths.py` 提供私有目录权限辅助。 | 并发删除通过 `HarnessSessions.deletion_guard` 拦截（409 `session_busy`），同步 WS RPC 在事件循环线程上快速失败。 |
+| 工具执行 | `hello_ack` 下发 `tools_payload()`（26 个已注册工具，定义于 `tool_schema.py:TOOLS` 并经 `agent_tools.py` 导出），`ToolBridge`（`agent_bridge.py`）绑定本轮快照，`EditorTools`（`agent_tools.py`）校验并派发领域服务。 | 所有错误统一投影为 `ErrorEnvelope`；创作台草稿补丁通过 `composer_sessions.py` 做租约校验。 |
 | 工作流和生成 | `WorkflowEngine` 顺序执行及保存节点产出。`Studio` 管理生成、冻结引用、队列与 GPU。 | 分镜写回、幂等提交和运行日志延用各层的锁。Agent 不能仅凭某一轮文本回答改变任务状态。 |
 | 素材、模型和线路 | `Store` 保存媒体、缩略图、元数据及回收站。`Providers` 采用 SQLite，代理服务维护脱敏配置。 | 文件由服务端解析为媒体句柄，模型只看到与意图相关的字段。SecretStr、Cookie 和代理认证信息在宿主边界内处理。 |
 
@@ -98,10 +98,10 @@ stateDiagram-v2
 
 ### 工具静态注入、粗粒度归并与模型预算
 
-面向未在两跳发现协议上专门微调的 DeepSeek 等通用模型，**取消日常两跳发现（`studio_find_tools` + 运行中动态注册）**。会话启动时，按权限静态注册该工作区已实现的全部创作工具及已启用插件工具；切换画布、节点或镜头仅更新本轮上下文（放入用户消息或只读上下文结果），不改写工具列表、不重启进程。`studio_find_tools` 仅作为可选的插件目录查询能力保留。
+面向未在两跳发现协议上专门微调的 DeepSeek 等通用模型，**取消日常两跳发现与运行中动态注册**。会话启动时，服务端通过 `hello_ack` 静态下发全部 26 个已注册创作工具；切换画布、节点或镜头仅更新本轮上下文（放入用户消息或只读上下文结果），不改写工具列表、不重启连接。早期的两跳发现构想已退役且不再注册。
 
-- **固定前缀利于 KV Cache。** 保持 `SYSTEM` 提示词、工具顺序、工具描述和 JSON Schema 序列化在多轮间完全稳定，让前缀缓存尽力命中（实测以服务商返回的 `usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 为准）。同时在固定 `SYSTEM` 中写入三五条高频制作范例（如「读目标镜头 → 改写 → 展示候选」），并将原型中“每轮先读工作流”的指令收窄到依赖编辑器状态的请求，避免询问插件或模型配置时多调一轮工具。
-- **77 项全量账本 → 26 个静态创作工具（运维不入 Harness）。** [工具目录](./tool-catalog.md) 的 77 项继续作为主干全量覆盖账本，但**运维与基础设施能力（Colab 抢/释/授权、空闲超时、服务商/代理密钥管理、永久清除与批量清理）明确留在设置页，不注册给 Harness**。面向模型的静态工具集聚焦画布与创作台内操作（完整清单与契约见 [实施总纲](./implementation-plan.md)）：
+- **固定前缀利于 KV Cache。** 保持提示词、工具顺序、工具描述和 JSON Schema 序列化在多轮间完全稳定，让前缀缓存尽力命中（实测以服务商返回的 `usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 为准）。同时在工作台 Skill 中写入高频制作范例（如「读目标镜头 → 改写 → 展示候选」），收窄“每轮先读工作流”的规则，避免多调一轮工具。
+- **26 个静态创作工具（运维不入 Harness）。** [工具目录](./tool-catalog.md) 与 [`draw_studio/workflows/tool_schema.py`](../../draw_studio/workflows/tool_schema.py)（`TOOLS`，经 `agent_tools.py` 导出）严格一一对应；**运维与基础设施能力（Colab 抢/释/授权、空闲超时、服务商/代理密钥管理、永久清除与批量清理）明确留在设置页，不注册给 Harness**。面向模型的静态工具集聚焦画布与创作台内操作（完整清单与契约见 [工具目录](./tool-catalog.md)）：
 
 | 静态创作分组 | 代表工具（共 26 个） | 覆盖范围与边界 |
 |---|---|---|
@@ -192,7 +192,7 @@ sequenceDiagram
 | 工具桥 | 每进程 loopback 私有令牌，Python→原生停止通道与 JS→编辑器工具通道分开。每轮绑定最新草稿。 | 限制请求体、超时、调用次数、返回体和域。`tool_telemetry` 与 trace 只保留脱敏摘要。插件内部读上下文走专用只读路径，不污染用户工具事件和调用额度。针对后台插件以独立租约绑定最小能力。 |
 | 扩展边界 | 宿主机助手端自行管理插件、技能、命令与模型凭据，通过反向 WebSocket 上报只读摘要；服务端已移除本地插件安装逻辑（`agent_plugins.py` 与 `/api/workflows/agent/plugins*`）。 | 服务端仅维护 26 个受控创作工具与 `GET/PATCH /api/workflows/agent/settings` 行为开关，保持最小信任面。 |
 | 桥接协议演进 | 反向 WebSocket 帧协议（`hello`/`probe`/`hello_ack`/`ping`/`pong`/`status_update`/`stream`/`response`/`rpc_to_studio`/`rpc_from_studio`/`rpc_cancel`/`request`/`cancel`/`question`/`question_resolved`）保持向后兼容。 | 协议变更需同步更新集成模拟夹具 `tests/harness_fixture.py` 与真实/模拟契约检查 `verify_contracts.py`。 |
-| 模型凭据 | 模型密钥与服务商配置留在宿主机助手端或独立加密 SQLite（`private/llm.sqlite3`，`0600`），工具上下文与日志不回显任何凭据。 | 宿主机代理请求按请求传入显式 `RouteSnapshot`，严禁修改进程级 `os.environ`。 |
+| 模型凭据 | 模型密钥与服务商配置留在宿主机助手端或独立明文 SQLite 文件（`$QP_ROOT/private/llm.sqlite3`，不加密，依赖父目录 `0700` 与文件权限 `0600` 的 OS 权限隔离），API 响应、工具上下文与日志绝不回显密钥原文。 | 宿主机代理请求按请求传入显式 `RouteSnapshot`，严禁修改进程级 `os.environ`。 |
 | 成本、网络、管理 | provider 变更、代理切换、抢卡/释放和账号断开具有全局影响。 | 单次 provider 覆盖与全局 active 分开。禁止模型读回密钥、OAuth code 和 Cookie。 |
 | 部署 | `Dockerfile` 构建阶段用 Node 22 编译 `web/dist`，最终 Python 3.13 运行时镜像仅含 Python 依赖、FFmpeg/ffprobe 与静态前端产物（不含 Node 或包管理器）。Studio 为单 worker，独占 `.studio.lock`。 | 容器冒烟脚本 `image_smoke.py` 在断网隔离卷下校验 UID 1000、FFmpeg 存在、Node 工具链缺席、统一 `ErrorEnvelope` 与跨重启持久化。 |
 
@@ -214,35 +214,16 @@ sequenceDiagram
 
 ### 当前验证证据及重做方法
 
-- 使用同一份 SDK 和真实本机模型做过连续提问，第二轮 PID 相同且能说出第一轮的代号。主动关闭服务端会话池后，新 PID 可从 native 历史恢复同一代号。
-- 分支可重复的回归使用真实 dsh 和有内存计数的插件，模型侧使用确定性的本地流式 fixture，覆盖模板草稿转运行、更新选中节点、原生停止、并发隔离、LRU 恢复与删除会话。[HTTP 回归](../../tests/test_web_api.py) · [插件夹具](../../tests/harness_fixture.py)
-- 在仓库根运行 `PYTHONPATH=tests python -m unittest -v test_web_api.WebTests.test_stateful_harness_across_turns_and_cancellation`。在 `web` 下运行 `npm run api:check` 和 `npm run build`。Python 解释器须安装该分支 requirements。真实 Colab 计费、多租户认证、非可信插件隔离和高级时间线仍需单独验收。
-- 复核主干覆盖时，在所记 SHA 的独立检出运行 `create_app().openapi()`，展开 `paths[path][method]` 并与工具目录中“主干 HTTP 对照”的第一列作集合相等断言。主干变动应先更新事实基线，再调整映射或记录为宿主动作。
+- **模拟反向 WebSocket 宿主自动化回归（CI 常态运行）**：[`tests/harness_fixture.py`](../../tests/harness_fixture.py) 提供确定性的本地模拟 WebSocket 宿主夹具，供 [`tests/test_web_api.py`](../../tests/test_web_api.py)、[`tests/test_harness_runtime.py`](../../tests/test_harness_runtime.py)、[`tests/test_harness_tools.py`](../../tests/test_harness_tools.py) 与 [`tests/test_dsh_questions.py`](../../tests/test_dsh_questions.py) 覆盖反向 WS 握手、`hello_ack` 实时 `tools_payload()`、草稿转运行、更新选中节点、提问交互、停止取消、并发隔离与删除会话。
+- **真实宿主机 DSH 联调记录（独立手工实测）**：真实 DSH 客户端与 `colabreel` 插件的端到端模型回合证据单独记录在 [工作台 Skill 的真实 DSH 验证](./workbench-model-checks.md)（含脱敏工具轨迹）。真实 Colab 计费、多租户认证与非可信插件隔离不属于自动化模拟套件覆盖范围。
 
-### 可重复运行的覆盖检查
+### 可重复运行的契约与注册表检查
 
-在 Harness 分支仓库根目录使用已安装 requirements 的 Python 运行。命令从指定主干提交读取源码，在临时目录构建 OpenAPI，并同时检查工具名唯一和路由没有重复。
+在仓库根目录安装轻量依赖与前端依赖后，运行以下可执行守卫与回归测试，验证全部 26 个已注册工具与 [工具目录](./tool-catalog.md)、Skills、OpenAPI 路由及前端生成契约严格一致：
 
 ```bash
-python - <<'PY'
-import io, json, re, subprocess, sys, tarfile, tempfile
-from pathlib import Path
-
-rev = "61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa"
-md = Path("docs/harness/tool-catalog.md").read_text(encoding="utf-8")
-split = md.index("## 主干 HTTP 对照")
-names = re.findall(r"^\| `(studio_[a-z_]+)` \|", md[:split], re.M)
-rows = re.findall(r"^\| `(GET|POST|PATCH|DELETE|PUT) (/[^`]+)` \|", md[split:], re.M)
-assert len(names) == len(set(names)) == 77
-assert len(rows) == len(set(rows))
-with tempfile.TemporaryDirectory() as td:
-    data = subprocess.check_output(["git", "archive", rev, "draw_studio"])
-    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-        tar.extractall(td, filter="data")
-    code = "import json; from draw_studio.application import create_app; print(json.dumps(create_app().openapi()['paths']))"
-    paths = json.loads(subprocess.check_output([sys.executable, "-c", code], cwd=td))
-operations = {(method.upper(), path) for path, methods in paths.items() for method in methods}
-assert set(rows) == operations, (operations - set(rows), set(rows) - operations)
-print(f"{len(names)} tools, {len(paths)} paths, {len(operations)} operations covered")
-PY
+.venv/bin/python -m pytest -q tests/test_architecture_guards.py tests/test_harness_tools.py tests/test_harness_runtime.py
+npm --prefix web ci
+PYTHON=.venv/bin/python npm --prefix web run api:check
+PYTHON=.venv/bin/python npm --prefix web run catalog:check
 ```
