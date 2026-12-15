@@ -142,11 +142,13 @@ export function useDraftWorkflow(
     } catch (e) {
       await loadWf()
       toast(
-        e instanceof ApiError && e.code
-          ? errorCopy(e.code).text
-          : e instanceof Error
-            ? e.message
-            : (execute ? '启动工作流失败' : '保存草稿失败'),
+        e instanceof ApiError && e.code === 'invalid_argument' && e.message
+          ? e.message
+          : e instanceof ApiError && e.code
+            ? errorCopy(e.code).text
+            : e instanceof Error
+              ? e.message
+              : (execute ? '启动工作流失败' : '保存草稿失败'),
         'err',
       )
     } finally {

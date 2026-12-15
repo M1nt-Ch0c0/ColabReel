@@ -860,7 +860,7 @@ def list_history(studio, *, limit: int = 10, offset: int = 0, status: str | None
 
 
 def job_stage_on(studio, endpoint: str) -> str | None:
-    snap = snapshot(studio)
+    snap = studio.snapshot()
     for job in snap.get("running", [snap.get("current")]):
         if job and job.get("runtime_endpoint") == endpoint and job["status"] == "running":
             return job["stage"]

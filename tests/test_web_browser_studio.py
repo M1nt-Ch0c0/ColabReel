@@ -248,6 +248,11 @@ def test_resizable_sidebars_and_diffusers_model_guide():
 
         css('button[title="设置"]').click()
         drawer = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".drawer")))
+        wait.until(lambda d: d.execute_script(
+            "const s = getComputedStyle(arguments[0]); "
+            "return Number(s.opacity) === 1 && (s.transform === 'none' || s.transform === 'matrix(1, 0, 0, 1, 0, 0)');",
+            drawer,
+        ))
         dw0 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", drawer)
         _drag_x(driver, css('[data-resize-panel="drawer"]'), -100)
         dw1 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", drawer)

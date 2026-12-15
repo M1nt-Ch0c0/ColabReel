@@ -371,22 +371,3 @@ export type AgentEvent =
       mask_editor?: MaskEditorHint | null
       attachments?: ChatImageRef[]
     }
-
-/** @deprecated Temporary Wave 1 compat shim until AgentPlugins.tsx is replaced by AgentSettingsPanel.tsx in Wave 2. */
-export interface AgentPlugins {
-  builtin_tools: Record<string, string>
-  plugin: {
-    id: string
-    name: string
-    version: string
-    description: string
-    tool: string
-    installed: boolean
-    enabled: boolean
-  }
-  web_url?: string | null
-  running?: boolean
-  preset?: string
-  plugins?: S['DshPluginItem'][]
-  skills?: S['DshSkillItem'][]
-}

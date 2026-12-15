@@ -1219,7 +1219,7 @@ class BrowserTest(unittest.TestCase):
                 run = engine.create_run({"topic": "fixture", "workflow": {"name": "审核保存", "steps": [
                     {"id": "review", "name": "审核产出", "type": source, "pause_after": True},
                     {"id": "generate", "name": "使用审核结果", "type": downstream,
-                     "config": {"prompts_from" if is_retry else "scenes_from": "review", "workflow": "t2va"}},
+                     "config": {"prompts_from": "review", "workflow": "t2va"} if is_retry else {"scenes_from": "review"}},
                 ]}})
                 rid = run["id"]
                 output = {group: [{"title": f"shot {n}", field: f"old {n}"} for n in (1, 2)]}

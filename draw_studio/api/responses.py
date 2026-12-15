@@ -427,7 +427,19 @@ class ModelLink(OpenRecord):
     format: str
 
 
-SavedModelLink = str | ModelLink | None
+class SavedModelLinkObject(OpenRecord):
+    raw: NotRequired[str]
+    source: NotRequired[str]
+    repo_id: NotRequired[str]
+    filename: NotRequired[str]
+    revision: NotRequired[str]
+    url: NotRequired[str]
+    basename: NotRequired[str]
+    ext: NotRequired[str]
+    format: NotRequired[str]
+
+
+SavedModelLink = str | SavedModelLinkObject | None
 
 
 class ComfySavedConfig(OpenRecord):

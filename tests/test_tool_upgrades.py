@@ -86,26 +86,31 @@ class ToolUpgradeTests(unittest.TestCase):
             )
             self.assertTrue(has_video_ref)
 
-            # Verify h3_runner.shadow passes /content/reference_video.mp4 even when video_round_id is popped
-            import sys
+            # Verify worker._run_video_job passes /content/reference_video.mp4 to attempt.prepare even when video_round_id is popped
             from types import SimpleNamespace
+            from draw_studio.colab import worker
             captured_video = {}
 
-            def fake_shape_for(job_arg, refs_arg, video_arg, last_arg):
-                captured_video["video"] = video_arg
-                raise OSError("stop after shape_for")
+            class _StopAfterPrepare(Exception):
+                pass
 
-            fake_worker = SimpleNamespace(
-                _load_ref_paths=lambda _j: [],
-                _load_last_ref_path=lambda _j: None,
-                _run_video_job=lambda *_a, **_kw: None,
-            )
-            fake_torch = SimpleNamespace(
-                cuda=SimpleNamespace(is_available=lambda: False),
-            )
-            with patch.dict(sys.modules, {"torch": fake_torch}), \
-                 patch.object(h3_runner, "shape_for", side_effect=fake_shape_for):
-                h3_runner.shadow(fake_worker, stripped_job, "")
+            def fake_prepare(_refs, video_arg, _last, _token, _loras):
+                captured_video["video"] = video_arg
+                raise _StopAfterPrepare()
+
+            fake_attempt = SimpleNamespace(prepare=fake_prepare)
+            orig_is_file = Path.is_file
+
+            def fake_is_file(self_path):
+                if self_path == Path("/content/reference_video.mp4"):
+                    return True
+                return orig_is_file(self_path)
+
+            with patch.object(worker, "_load_ref_paths", return_value=[]), \
+                 patch.object(worker, "_load_last_ref_path", return_value=Path("/content/_absent_last.png")), \
+                 patch.object(Path, "is_file", fake_is_file):
+                with self.assertRaises(_StopAfterPrepare):
+                    worker._run_video_job(stripped_job, "", attempt=fake_attempt)
             self.assertEqual(captured_video.get("video"), Path("/content/reference_video.mp4"))
 
             # Verify failure details propagate into OperationItem.error_detail

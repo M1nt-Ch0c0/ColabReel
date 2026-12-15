@@ -592,14 +592,17 @@ class WebTests(unittest.TestCase):
             self.assertEqual(turn("MODEL_FAIL", run=run)[-1]["code"], "model_error")
             for message in ("HOST_BLOCKED", "HOST_BLOCKED_RPC"):
                 self.assertEqual(turn(message, run=run)[-1],
-                                 {"type": "error", "code": "model_error", "message": "DSH 阻止了这轮对话"})
+                                 {"type": "error", "code": "model_error", "message": "助手端阻止了这轮对话", "reason": "turn_blocked"})
             self.assertEqual(turn("LEGACY_EMPTY_REPLY", run=run)[-1]["code"], "model_error")
             after_stop = result(turn("continue after stopping", run=run), "reused")
             self.assertEqual(after_stop["pid"], first["pid"])
             self.assertGreater(after_stop["count"], independent["count"])
             history = self.req("GET", "/api/workflows/agent/conversations/"+run_id).json()["exchanges"]
             self.assertEqual([row["user"] for row in history], ["first message", "second message", "continue after stopping"])
-            self.assertEqual(history[-1]["tools"], [{"name": "test_counter", "op": "inspect", "ok": True}])
+            self.assertEqual(
+                history[-1]["tools"],
+                [{"name": "test_counter", "op": "inspect", "ok": True, "call_id": None, "code": None}],
+            )
 
             self.req("DELETE", "/api/workflows/runs/" + run_id)
             self.assertEqual(self.req("GET", "/api/workflows/agent/conversations/"+run_id).json()["exchanges"], [])

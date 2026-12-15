@@ -252,6 +252,20 @@ class Studio:
     ) -> list[tuple[str, bytes]]:
         return prompt_service.collect_prompt_images(self, mode, workflow, editing, chain, has_last_image, has_image)
 
+    def _resolve_llm_target(
+        self,
+        provider_id: str | None = None,
+        model: str | None = None,
+        *,
+        ensure_dsh_on_fallback: bool = True,
+    ):
+        return prompt_service.resolve_llm_target(
+            self,
+            provider_id,
+            model,
+            ensure_dsh_on_fallback=ensure_dsh_on_fallback,
+        )
+
     def call_llm(
         self,
         messages: list[dict],

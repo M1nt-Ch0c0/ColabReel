@@ -9,7 +9,7 @@ export type StepTypeKey =
 
 export type ProposalField = 'keyframe_prompt' | 'video_prompt' | 'prompt'
 
-export type ProposalState = 'pending' | 'applying' | 'applied' | 'undoing' | 'undone' | 'rejected' | 'expired'
+export type ProposalState = 'writing' | 'pending' | 'applying' | 'applied' | 'undoing' | 'undone' | 'rejected' | 'expired'
 
 export type OperationState =
   | 'awaiting_approval' | 'queued' | 'running' | 'partial' | 'done' | 'failed' | 'canceled' | 'unknown'
@@ -432,8 +432,6 @@ export const AGENT_COPY = {
       step: { label: '检查这一步的输入', prompt: '检查这个节点的输入和参数' } satisfies Suggestion,
       sceneCount: (n: number): Suggestion => ({ label: `改成 ${n} 个镜头`, prompt: `把这个分镜改成 ${n} 个镜头` }),
       polish: { label: '逐镜润色提示词', prompt: '逐镜润色这一步的提示词，保持人物和场景一致' } satisfies Suggestion,
-      /** @deprecated Compat shim for mock/server.ts until Wave 3 cleanup; unused by UI. */
-      timing: { label: '计算片长', prompt: '算一下现在的片长' } satisfies Suggestion,
     },
     writingGuide: '写作要求',
     writingGuideRefs: (n: number) => `${n} 张参考图`,
@@ -636,6 +634,7 @@ export const AGENT_COPY = {
     dismiss: '关闭',
     regenerate: '重新生成',
     state: {
+      writing: '改写中',
       pending: '',
       applying: '应用中',
       applied: '已应用',

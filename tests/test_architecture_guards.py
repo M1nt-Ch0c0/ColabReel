@@ -1024,6 +1024,12 @@ def test_a10_async_and_lock_discipline(architecture):
     # 2. DshBridge runtime event-loop fail-fast guard in _call_ws and run_turn
     dsh_path = DRAW_STUDIO / "workflows" / "dsh_daemon.py"
     dsh_tree = architecture["py_trees"][dsh_path]
+    loop_guard_helpers = {
+        fn.name
+        for fn in dsh_tree.body
+        if isinstance(fn, ast.FunctionDef)
+        and any(isinstance(sub, ast.Call) and _call_name(sub) == "get_running_loop" for sub in ast.walk(fn))
+    }
     for node in ast.walk(dsh_tree):
         if isinstance(node, ast.ClassDef) and node.name == "DshBridge":
             methods = {m.name: m for m in node.body if isinstance(m, ast.FunctionDef)}
@@ -1033,7 +1039,8 @@ def test_a10_async_and_lock_discipline(architecture):
                     violations.append(f"A10 dsh_daemon.py missing DshBridge.{mname}")
                     continue
                 has_loop_guard = any(
-                    isinstance(sub, ast.Call) and _call_name(sub) == "get_running_loop"
+                    isinstance(sub, ast.Call)
+                    and (_call_name(sub) == "get_running_loop" or _call_name(sub) in loop_guard_helpers)
                     for sub in ast.walk(fn)
                 )
                 if not has_loop_guard:

@@ -287,8 +287,9 @@ def test_builtin_wires_route_around_unrelated_card():
 def test_workflow_shows_held_endpoints_and_forward_sources():
     with signed_in_browser() as (rt, driver, url):
         run = rt.workflows.create_run({"workflow": {"name": "工作流选卡", "steps": [
-            {"id": "image", "type": "image_gen", "config": {"runtime_endpoint": "retired", "ref_sources": [], "scenes_from": ""}},
-            {"id": "character", "type": "asset_input"},
+            {"id": "image", "type": "image_gen", "position": {"x": 28, "y": 24},
+             "config": {"runtime_endpoint": "retired", "ref_sources": [], "scenes_from": ""}},
+            {"id": "character", "type": "asset_input", "position": {"x": 420, "y": 24}},
         ]}})
         report = rt.colab.status_report()
         report["sessions"] = [{"name": "external", "endpoint": "held-42", "gpu": "G4", "shape": "", "variant": "GPU"}]
@@ -304,6 +305,7 @@ def test_workflow_shows_held_endpoints_and_forward_sources():
             wait.until(lambda _: saved()["runtime_endpoint"] == "held-42")
 
             # Wire forward asset_input into image.ref_sources on the node canvas and delete it.
+            driver.execute_script("const vp = document.querySelector('.graph-viewport'); if (vp) { vp.scrollTop = 0; vp.scrollLeft = 0; }")
             out_port = driver.find_element(By.CSS_SELECTOR, '[data-node="character"][data-port="output"] i')
             in_port = driver.find_element(By.CSS_SELECTOR, '[data-node="image"][data-port="ref_sources"] i')
             drag(driver, center(driver, out_port), center(driver, in_port))

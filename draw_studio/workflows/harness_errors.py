@@ -75,7 +75,7 @@ class HarnessError(Exception):
 
     def event(self) -> dict:
         event = {"type": "error", "code": self.code, "message": self.message}
-        if self.details.get("reason") in ("session_archived", "session_blocked"):
+        if self.details.get("reason") in ("session_archived", "session_blocked", "turn_blocked", "question_expired"):
             event["reason"] = self.details["reason"]
         return event
 

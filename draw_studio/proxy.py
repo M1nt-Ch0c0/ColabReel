@@ -34,10 +34,6 @@ _PROFILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _DEGRADED_PROXY_URL = "http://127.0.0.1:0"
 
 
-def install_websocket_socks_support() -> None:  # WAVE3-DELETE
-    """No-op compatibility stub until W2-B colab/client.py drops the legacy import."""
-
-
 def _in_docker() -> bool:
     return Path("/.dockerenv").exists()
 
@@ -497,6 +493,5 @@ __all__ = [
     "ProxyNotFound",
     "ProxyProfiles",
     "Route",
-    "install_websocket_socks_support",
     "is_local_or_private_host",
 ]

@@ -812,17 +812,17 @@ class StudioV3Tests(unittest.TestCase):
     # ── 8. Universal Model-Agnostic Memory & Offload Planner ──────────
 
     def test_video_offload_mode_and_worker_resolver(self) -> None:
-        from draw_studio.colab import worker
+        from draw_studio.colab import h3_execution
 
         hook = mock.Mock()
-        module = types.SimpleNamespace(requires_grad_=mock.Mock())
+        module = types.SimpleNamespace(requires_grad_=mock.Mock(return_value="module"))
         with mock.patch.dict(sys.modules, {
             "torch": types.SimpleNamespace(device=str),
             "diffusers.hooks": types.SimpleNamespace(apply_group_offloading=hook),
-        }), mock.patch.object(worker, "Path", return_value=self.tmp):
-            worker._apply_module_group_offload("unet/main", module, "group_disk")
-        self.assertEqual(hook.call_args.kwargs["offload_to_disk_path"], str(self.tmp / "unet_main"))
-        self.assertTrue((self.tmp / "unet_main").is_dir())
+        }), mock.patch.object(h3_execution, "disk_origin", return_value=False):
+            h3_execution.install_group(module, "transformer", "disk", self.tmp)
+        self.assertEqual(hook.call_args.kwargs["offload_to_disk_path"], str(self.tmp / "transformer"))
+        self.assertEqual(module._h3_backing_kind, "group_files")
 
         j_auto = normalize_job({"mode": "video", "prompt": "test"})
         self.assertEqual(j_auto["offload_mode"], "auto")

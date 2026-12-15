@@ -45,8 +45,8 @@ def test_clipboard_retry_stream_and_saved_chat():
         calls.append(payload)
         if len(calls) <= 2:
             raise RuntimeError("retry fixture")
-        await emit({"type": "tool_call", "name": "studio_read_workflow", "call_id": "inspect", "args": {}})
-        await emit({"type": "tool_result", "name": "studio_read_workflow", "call_id": "inspect", "ok": True})
+        await emit({"type": "tool_call", "name": "skill", "call_id": "inspect", "args": {}})
+        await emit({"type": "tool_result", "name": "skill", "call_id": "inspect", "ok": True})
         for chunk in (answer[:14], answer[14:]):
             await emit({"type": "text_delta", "text": chunk})
         await asyncio.to_thread(release.wait, 20)

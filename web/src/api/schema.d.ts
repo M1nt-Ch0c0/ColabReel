@@ -2606,11 +2606,11 @@ export interface components {
             /** Clip Type */
             clip_type?: string;
             /** Diffusion */
-            diffusion?: string | components["schemas"]["ModelLink"] | null;
+            diffusion?: string | components["schemas"]["SavedModelLinkObject"] | null;
             /** Text Encoder */
-            text_encoder?: string | components["schemas"]["ModelLink"] | null;
+            text_encoder?: string | components["schemas"]["SavedModelLinkObject"] | null;
             /** Vae */
-            vae?: string | components["schemas"]["ModelLink"] | null;
+            vae?: string | components["schemas"]["SavedModelLinkObject"] | null;
             /** Sampler */
             sampler?: string;
             /** Scheduler */
@@ -4310,7 +4310,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "applied" | "rejected" | "undone" | "expired";
+            status: "writing" | "pending" | "applied" | "rejected" | "undone" | "expired";
             /** Undo Id */
             undo_id: string | null;
             /** Created At */
@@ -4931,6 +4931,29 @@ export interface components {
             /** Presets */
             presets: components["schemas"]["ComfyPreset"][];
             preset: components["schemas"]["ComfyPreset"];
+        };
+        /** SavedModelLinkObject */
+        SavedModelLinkObject: {
+            /** Raw */
+            raw?: string;
+            /** Source */
+            source?: string;
+            /** Repo Id */
+            repo_id?: string;
+            /** Filename */
+            filename?: string;
+            /** Revision */
+            revision?: string;
+            /** Url */
+            url?: string;
+            /** Basename */
+            basename?: string;
+            /** Ext */
+            ext?: string;
+            /** Format */
+            format?: string;
+        } & {
+            [key: string]: unknown;
         };
         /** SavedPreset */
         SavedPreset: {
