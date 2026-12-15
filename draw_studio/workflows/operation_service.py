@@ -576,6 +576,15 @@ class Operations:
         pending_retries: list[tuple[str, str, str, bool]] = []
         with self.studio._lock, self.store.transaction() as db:
             if status:
+                # Refresh non-terminal operations so live transitions (e.g. queued -> running)
+                # are persisted before filtering and paginating by state.
+                active_rows = db.execute(
+                    """SELECT operation_id FROM operations
+                       WHERE (? IS NULL OR scope_key=?) AND state IN ('queued','running','unknown','partial')""",
+                    (scope, scope),
+                ).fetchall()
+                for row in active_rows:
+                    self._reconcile(db, row["operation_id"], retry_queue=pending_retries)
                 rows = db.execute(
                     """SELECT operation_id FROM operations WHERE (? IS NULL OR scope_key=?) AND state=?
                        ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?""",

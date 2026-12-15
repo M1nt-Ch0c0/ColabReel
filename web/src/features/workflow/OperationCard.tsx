@@ -47,11 +47,11 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
     || (hasUnknown && !(failures.length > 0 && operation.results.length > 0))
   const canConfirm = state === 'awaiting_approval'
   const canRetryFailed = (state === 'failed' || state === 'partial' || state === 'unknown') && failures.length > 0
-  const canRetryCanceled = state === 'canceled' && items.some(item => item.state === 'canceled')
+  const canRetryCanceled = (state === 'canceled' || state === 'partial') && items.some(item => item.state === 'canceled')
   const canRetry = canRetryFailed || canRetryCanceled
   const canView = (state === 'done' || state === 'partial') && operation.results.length > 0
   const hasFooter = canCancel || canConfirm || canRetry || canView
-  const cancelNote = state === 'canceled' ? copy.cancelReason(operation.cancel_reason) : ''
+  const cancelNote = (state === 'canceled' || canRetryCanceled) ? copy.cancelReason(operation.cancel_reason) : ''
   const Icon = kind === 'video' ? Film : ImageIcon
 
   async function act(action: 'approve' | 'cancel' | 'retry', item?: string) {

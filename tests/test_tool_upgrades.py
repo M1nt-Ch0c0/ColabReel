@@ -902,6 +902,29 @@ class ToolUpgradeTests(unittest.TestCase):
                 self.assertEqual(total, 45)
                 self.assertEqual(len(rows), 15)
 
+    def test_list_operations_reconciles_live_state_before_status_filter(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            with patch.object(runtime.colab, "has_credentials", return_value=True):
+                spec = normalize_job({"mode": "image", "prompt": "Live status filter"})
+                scope = "once-" + "b" * 32
+                op = runtime.operations.create(scope, "live-filter-k1", spec)
+                oid = op["operation_id"]
+                with patch.object(runtime.studio, "_start_runner_locked", return_value=False):
+                    approved = runtime.operations.approve(oid)
+                self.assertEqual(approved["state"], "queued")
+
+                # Simulate the queue worker starting the job while SQLite still holds state='queued'.
+                with runtime.studio._lock:
+                    raw_job = runtime.studio._queue.popleft()
+                    raw_job["status"] = "running"
+                    runtime.studio._running[raw_job["id"]] = raw_job
+
+                running_ops = runtime.operations.list(scope=scope, status="running")
+                self.assertEqual([o["operation_id"] for o in running_ops], [oid])
+                self.assertEqual(running_ops[0]["state"], "running")
+                queued_ops = runtime.operations.list(scope=scope, status="queued")
+                self.assertEqual(queued_ops, [])
+
 
 if __name__ == "__main__":
     unittest.main()
