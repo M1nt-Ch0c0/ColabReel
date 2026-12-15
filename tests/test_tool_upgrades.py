@@ -839,6 +839,48 @@ class ToolUpgradeTests(unittest.TestCase):
             )
             self.assertIn("spec.pose_guard", err_guard.details.get("fields", []))
 
+    def test_single_keyframe_asset_input_works_with_later_scene_index(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            r1 = seed_image_round(runtime, "040", prompt="Scene 2 custom keyframe")
+            wf = normalize_workflow_def({
+                "name": "Single Keyframe Later Scene",
+                "steps": [
+                    {"id": "kf_in", "type": "asset_input", "name": "第二段首帧", "config": {"round_ids": [r1]}},
+                    {"id": "h3_s2", "type": "h3_prompt", "name": "第二段提示词", "config": {
+                        "workflow": "fl2va", "keyframe_from": "kf_in", "scene_index": 2,
+                    }},
+                    {"id": "vid_s2", "type": "video_gen", "name": "第二段视频", "config": {
+                        "workflow": "fl2va", "keyframe_from": "kf_in", "scene_index": 2,
+                    }},
+                ],
+            })
+            self.assertEqual(WorkflowGraph(wf["steps"]).issues, [])
+            run = runtime.workflows.create_run({"workflow": wf, "topic": "Camera glides forward along the corridor"})
+
+            with patch.object(runtime.studio, "write_prompt_rich", return_value={
+                "prompt": "Summary: [First Frame] Slow dolly forward.",
+                "format": "structured",
+                "images_used": 1,
+            }) as mock_write:
+                p_out = runtime.workflows._exec_h3_prompt(runtime.workflows.get_run(run["id"]), wf["steps"][1])
+            self.assertEqual(p_out["items"][0]["scene_index"], 2)
+            self.assertEqual(p_out["items"][0]["keyframe_round_id"], r1)
+            self.assertEqual(len(mock_write.call_args.kwargs["override_images"]), 1)
+
+            captured: list[tuple[str, int]] = []
+
+            def fake_enqueue(body, ref_blobs=None, **_kw):
+                captured.append((body["prompt"], len(ref_blobs or [])))
+                return [{"id": "j" + "d" * 24}]
+
+            with patch.object(runtime.colab, "has_credentials", return_value=True), \
+                 patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
+                 patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "041"}):
+                v_out = runtime.workflows._exec_video_gen(runtime.workflows.get_run(run["id"]), wf["steps"][2])
+            self.assertEqual(v_out["items"][0]["scene_index"], 2)
+            self.assertEqual(v_out["round_ids"], ["041"])
+            self.assertEqual(captured, [("Camera glides forward along the corridor", 1)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1493,12 +1493,17 @@ class WorkflowEngine:
         extra_inst = render_template(cfg.get("instruction") or "", ctx_base).strip()
 
         kf_items = self._keyframe_items(run, keyframe_from)
-        raw_scenes = self._get_scenes(run, scenes_from) or kf_items
+        script_scenes = self._get_scenes(run, scenes_from)
         if target_scene is not None:
-            scenes = self._select_scenes(raw_scenes, target_scene) if raw_scenes else [{"index": target_scene, "title": f"镜头 {target_scene}"}]
+            if script_scenes:
+                scenes = self._select_scenes(script_scenes, target_scene)
+            elif len(kf_items) > 1:
+                scenes = self._select_scenes(kf_items, target_scene)
+            else:
+                scenes = [{"index": target_scene, "title": f"镜头 {target_scene}"}]
             total = 1
         else:
-            scenes = raw_scenes or list(upstream.values())
+            scenes = script_scenes or kf_items or list(upstream.values())
             total = max(len(scenes), len(kf_items), 1)
         items: list[dict[str, Any]] = []
         conversation = PromptConversation(run["id"], "workflow", "", run["id"], step["id"], self._cancel_event, parallel_step=True)
@@ -1584,15 +1589,22 @@ class WorkflowEngine:
         upstream = self._upstream_video_shots(run, step)
         kf_items = self._keyframe_items(run, str(cfg.get("keyframe_from") or ""))
         pr_items = ((run.get("step_states") or {}).get(str(cfg.get("prompts_from") or "")) or {}).get("output", {}).get("items") or []
-        raw_scenes = self._get_scenes(run, str(cfg.get("scenes_from") or "")) or pr_items or kf_items
+        script_scenes = self._get_scenes(run, str(cfg.get("scenes_from") or ""))
         extra_refs = cfg.get("extra_ref_sources") or []
         use_extra_refs = active_port("extra_ref_sources", cfg)
 
         if target_scene is not None:
-            scenes = self._select_scenes(raw_scenes, target_scene) if raw_scenes else [{"index": target_scene, "title": f"镜头 {target_scene}"}]
+            if script_scenes:
+                scenes = self._select_scenes(script_scenes, target_scene)
+            elif len(pr_items) > 1:
+                scenes = self._select_scenes(pr_items, target_scene)
+            elif not pr_items and len(kf_items) > 1:
+                scenes = self._select_scenes(kf_items, target_scene)
+            else:
+                scenes = [{"index": target_scene, "title": f"镜头 {target_scene}"}]
             total = 1
         else:
-            scenes = raw_scenes or list(upstream.values())
+            scenes = script_scenes or pr_items or kf_items or list(upstream.values())
             total = max(len(pr_items), len(kf_items), len(scenes), 1)
         items: list[dict[str, Any]] = []
         round_ids: list[str] = []
