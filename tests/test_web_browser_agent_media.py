@@ -4,6 +4,8 @@ import base64
 import io
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from PIL import Image
 from selenium.webdriver.common.by import By
@@ -12,6 +14,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from draw_studio.generation.parameters import normalize_job
+from draw_studio.workflows.copilot import _remember
 from test_web_browser import chrome, signed_in_browser
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import png
@@ -205,3 +208,300 @@ def test_operation_cards_follow_their_latest_exchange_after_reload():
         wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
         driver.refresh()
         wait.until(lambda _: layout() == expected)
+
+
+def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile():
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+        run = rt.workflows.create_run({"workflow": {"name": "宿舍夜", "steps": [{"id": "refs", "type": "asset_input"}]}})
+        scope = run["id"]
+
+        def make_done_op(key, width, height, color):
+            op = rt.operations.create(scope, key, normalize_job({"mode": "image", "prompt": key, "width": width, "height": height}))
+            with patch.object(rt.colab, "has_credentials", return_value=True), \
+                 patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
+                approved = rt.operations.approve(op["operation_id"])
+            jid = approved["items"][0]["job_id"]
+            src = rt.root / f"{key}.png"
+            src.write_bytes(png((32, 24), color))
+            rid = rt.store.save(src, "image", {"prompt": key, "job_id": jid})
+            with rt.studio._lock:
+                rt.studio._queue.clear()
+                rt.studio._history.clear()
+                rt.studio._save_state_locked()
+            rt.operations.record_terminal({"id": jid, "status": "done", "round_id": rid})
+            return op["operation_id"]
+
+        old_done_1 = make_done_op("old-done-1", 512, 640, "navy")
+        old_done_2 = make_done_op("old-done-2", 768, 960, "teal")
+        old_canceled = rt.operations.create(scope, "old-canceled", normalize_job({
+            "mode": "image", "prompt": "canceled", "width": 512, "height": 512,
+        }))["operation_id"]
+        rt.operations.cancel(old_canceled)
+
+        # Older turns owning these operations roll out of the 24-exchange recent.json window.
+        _remember(rt.root, scope, {
+            "id": "evicted-1", "user": "旧生图回合", "answer": "已生成两张图。", "state": "done",
+            "tools": [], "operation_ids": [old_done_1, old_done_2], "operation_id": old_done_2,
+        })
+        _remember(rt.root, scope, {
+            "id": "evicted-2", "user": "取消回合", "answer": "已取消。", "state": "done",
+            "tools": [], "operation_ids": [old_canceled], "operation_id": old_canceled,
+        })
+        for n in range(1, 25):
+            _remember(rt.root, scope, {
+                "id": f"recent-{n}", "user": f"第 {n} 轮问题", "answer": f"第 {n} 轮回复内容",
+                "state": "done", "tools": [],
+            })
+
+        driver.set_window_size(390, 844)
+        driver.get(f"{url}/?workflow={scope}")
+        wait = WebDriverWait(driver, 12)
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="sheet"]')))
+
+        def layout():
+            return driver.execute_script("""
+                return Array.from(document.querySelectorAll('.agent-log .agent-exchange'), row => [
+                    row.querySelector('.agent-user')?.textContent.trim() ?? '',
+                    Array.from(row.querySelectorAll('.op-card .op-meta'), card => card.textContent.split(' · ').at(-1).replaceAll(' ', '')),
+                ]);
+            """)
+
+        expected_leading = [["", ["512×640"]], ["", ["768×960"]], ["", ["512×512"]]]
+        expected_recent = [[f"第 {n} 轮问题", []] for n in range(1, 25)]
+        wait.until(lambda _: layout() == expected_leading + expected_recent)
+
+        # Mobile sheet must land at the latest exchange, with old settled cards scrolled above the fold.
+        wait.until(lambda _: driver.execute_script("""
+            const log = document.querySelector('.agent-log');
+            const rows = document.querySelectorAll('.agent-log .agent-exchange');
+            const logRect = log.getBoundingClientRect();
+            const firstOldRect = rows[0].getBoundingClientRect();
+            const latestRect = rows[rows.length - 1].getBoundingClientRect();
+            const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 48;
+            return atBottom && latestRect.bottom <= logRect.bottom + 2 && latestRect.top >= logRect.top && firstOldRect.bottom <= logRect.top;
+        """))
+
+        # An actionable unlinked card (awaiting_approval) still appears at the bottom after recent exchanges.
+        rt.operations.create(scope, "live-pending", normalize_job({
+            "mode": "image", "prompt": "pending", "width": 1024, "height": 512,
+        }))
+        driver.refresh()
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+        wait.until(lambda _: layout() == expected_leading + expected_recent + [["", ["1024×512"]]])
+
+
+def test_mobile_background_stream_drop_and_two_tab_live_sync():
+    release = threading.Event()
+    dropped = threading.Event()
+
+    async def reply(payload, emit):
+        if payload["message"] == "先做 seg6":
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_generation", {
+                "op": "submit_image", "idempotency_key": "seg6-card",
+                "spec": {"prompt": "seg6 frame", "width": 640, "height": 896},
+            })
+            await emit({"type": "text_delta", "text": "正在提交 seg6"})
+            await asyncio.to_thread(release.wait, 12)
+            return "seg6 生成卡已准备好。"
+        return "普通回复"
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply) as (_, host):
+        run = rt.workflows.create_run({"workflow": {"name": "宿舍夜", "steps": [{"id": "refs", "type": "asset_input"}]}})
+        scope = run["id"]
+        wait = WebDriverWait(driver, 12)
+        driver.set_window_size(390, 844)
+        driver.get(f"{url}/?workflow={scope}&assistant=open")
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="sheet"]')))
+
+        # Simulate iOS Safari dropping the fetch NDJSON stream mid-turn when backgrounded.
+        driver.execute_script("""
+            const origFetch = window.fetch.bind(window);
+            window.__dropNextTurnStream = true;
+            window.fetch = async function(input, init) {
+                const res = await origFetch(input, init);
+                const reqUrl = typeof input === 'string' ? input : input?.url || '';
+                if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn') && res.body) {
+                    window.__dropNextTurnStream = false;
+                    const reader = res.body.getReader();
+                    const dec = new TextDecoder();
+                    const broken = new ReadableStream({
+                        async pull(controller) {
+                            const { done, value } = await reader.read();
+                            if (done) { controller.close(); return; }
+                            controller.enqueue(value);
+                            if (dec.decode(value, { stream: true }).includes('"started"')) {
+                                await reader.cancel().catch(() => {});
+                                window.__streamDropped = true;
+                                controller.error(new TypeError('Load failed'));
+                            }
+                        }
+                    });
+                    return new Response(broken, { status: res.status, statusText: res.statusText, headers: res.headers });
+                }
+                return res;
+            };
+        """)
+
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("先做 seg6")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-send"))).click()
+        try:
+            wait.until(lambda d: d.execute_script("return !!window.__streamDropped"))
+            dropped.set()
+            # UI must NOT show an error; it must keep tracking the server turn live via /timeline.
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "正在提交 seg6"))
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-log .op-card")))
+            assert driver.find_elements(By.CSS_SELECTOR, ".agent-working")
+            assert not driver.find_elements(By.CSS_SELECTOR, ".agent-error")
+        finally:
+            release.set()
+
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "seg6 生成卡已准备好。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        assert not driver.find_elements(By.CSS_SELECTOR, ".agent-error")
+        assert driver.find_elements(By.CSS_SELECTOR, ".agent-exchange .op-card")
+
+        # Two-tab / cross-device live sync: open Tab 2 on the same conversation and keep it idle.
+        mobile_tab = driver.current_window_handle
+        driver.switch_to.new_window("tab")
+        desktop_tab = driver.current_window_handle
+        driver.set_window_size(1440, 1000)
+        driver.get(f"{url}/?workflow={scope}&assistant=open")
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "seg6 生成卡已准备好。"))
+
+        # Start a new interactive question turn from Tab 1; Tab 2 receives and answers it without refreshing.
+        driver.switch_to.window(mobile_tab)
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("ASK_QUESTION")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-question")))
+
+        driver.switch_to.window(desktop_tab)
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-question")))
+        form = driver.find_elements(By.CSS_SELECTOR, ".agent-question")[-1]
+        form.find_elements(By.CSS_SELECTOR, 'input[type="radio"]')[0].click()
+        form.find_element(By.CSS_SELECTOR, 'button[type="submit"]').click()
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+
+        # Resolved question outcome + chosen answer must persist on the completed exchange (including across reload).
+        desktop_answers = [el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-answer")]
+        assert "写实" in desktop_answers and "问题已结束" not in desktop_answers, desktop_answers
+        assert any("已回答" in el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-hint"))
+
+        driver.refresh()
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
+        reloaded_answers = [el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-answer")]
+        assert "写实" in reloaded_answers and "问题已结束" not in reloaded_answers, reloaded_answers
+
+        driver.switch_to.window(mobile_tab)
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        mobile_answers = [el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-answer")]
+        assert "写实" in mobile_answers and "问题已结束" not in mobile_answers, mobile_answers
+        driver.switch_to.window(desktop_tab)
+        driver.close()
+        driver.switch_to.window(mobile_tab)
+
+
+def test_unsaved_workflow_edits_apply_after_stream_drop():
+    release_first = threading.Event()
+    release_second = threading.Event()
+
+    async def reply(payload, emit):
+        if payload["message"] == "先改草稿":
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_edit_workflow", {
+                "operations": [
+                    {"op": "set_topic", "text": "断流保留草稿主题"},
+                    {"op": "add_step", "step_id": "script", "step_type": "llm_script", "name": "分镜脚本", "config": {"scene_count": 3}},
+                ],
+            })
+            await emit({"type": "text_delta", "text": "正在编辑未保存草稿"})
+            await asyncio.to_thread(release_first.wait, 12)
+            return "草稿修改完成。"
+        if payload["message"] == "再改主题":
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_edit_workflow", {
+                "operations": [{"op": "set_topic", "text": "后台第二次修改"}],
+            })
+            await emit({"type": "text_delta", "text": "正在再次修改"})
+            await asyncio.to_thread(release_second.wait, 12)
+            return "第二次修改完成。"
+        return "普通回复"
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply) as (_, host):
+        wait = WebDriverWait(driver, 12)
+        driver.set_window_size(1440, 1000)
+        driver.get(url + "/")
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='工作流']"))).click()
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='空白工作流']"))).click()
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title .tag"), "未保存"))
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+
+        drop_hook = """
+            if (!window.__origFetchForDrop) {
+                window.__origFetchForDrop = window.fetch.bind(window);
+                window.fetch = async function(input, init) {
+                    const res = await window.__origFetchForDrop(input, init);
+                    const reqUrl = typeof input === 'string' ? input : input?.url || '';
+                    if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn') && res.body) {
+                        window.__dropNextTurnStream = false;
+                        const reader = res.body.getReader();
+                        const dec = new TextDecoder();
+                        const broken = new ReadableStream({
+                            async pull(controller) {
+                                const { done, value } = await reader.read();
+                                if (done) { controller.close(); return; }
+                                controller.enqueue(value);
+                                if (dec.decode(value, { stream: true }).includes('"started"')) {
+                                    await reader.cancel().catch(() => {});
+                                    window.__streamDropped = true;
+                                    controller.error(new TypeError('Load failed'));
+                                }
+                            }
+                        });
+                        return new Response(broken, { status: res.status, statusText: res.statusText, headers: res.headers });
+                    }
+                    return res;
+                };
+            }
+            window.__streamDropped = false;
+            window.__dropNextTurnStream = true;
+        """
+
+        # 1. Detached edit on an unsaved workflow applies cleanly to DraftCanvas when the turn finishes.
+        driver.execute_script(drop_hook)
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("先改草稿")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        try:
+            wait.until(lambda d: d.execute_script("return !!window.__streamDropped"))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "正在编辑未保存草稿"))
+        finally:
+            release_first.set()
+
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "草稿修改完成。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".wf-topic textarea").get_attribute("value") == "断流保留草稿主题")
+        assert driver.find_elements(By.CSS_SELECTOR, ".workflow-step-details li"), "added step should render on DraftCanvas"
+        assert driver.find_elements(By.CSS_SELECTOR, ".agent-applied")
+        assert not driver.find_elements(By.CSS_SELECTOR, ".agent-error")
+
+        # 2. If the user manually edits the unsaved workflow while detached, do not overwrite local edits; mark stale instead.
+        driver.execute_script(drop_hook)
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("再改主题")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        try:
+            wait.until(lambda d: d.execute_script("return !!window.__streamDropped"))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "正在再次修改"))
+            topic_box = driver.find_element(By.CSS_SELECTOR, ".wf-topic textarea")
+            topic_box.clear()
+            topic_box.send_keys("用户本地修改")
+        finally:
+            release_second.set()
+
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".conflict-bar")))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        assert driver.find_element(By.CSS_SELECTOR, ".wf-topic textarea").get_attribute("value") == "用户本地修改"
+

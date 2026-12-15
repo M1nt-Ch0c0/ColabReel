@@ -80,3 +80,4 @@ def stage_composer(store, key, patch):
         context = merge_spec(context, changes, {"revision": revision})
         db.execute("UPDATE agent_composers SET context = ?, pending = ? WHERE key = ?",
                    (dump(context), dump(pending), key))
+        return revision
