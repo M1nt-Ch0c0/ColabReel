@@ -7,12 +7,20 @@ import time
 
 HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
 PROXY_CRED_RE = re.compile(r"((?:https?|socks(?:4a?|5h?))://)[^/\s?#]+@", re.IGNORECASE)
-URL_TOKEN_RE = re.compile(r"([?&](?:token|access_token|api_key)=)[^&\s]+", re.IGNORECASE)
+URL_TOKEN_RE = re.compile(
+    r"([?&](?:[A-Za-z0-9_.-]*(?:token|secret|passwd|password|signature|auth|credential)|(?:[A-Za-z0-9_.-]*[_-])?(?:key|sig))=)[^&\s#\"'<>]+",
+    re.IGNORECASE,
+)
+COLAB_HEADER_TOKEN_RE = re.compile(
+    r"((?:['\"])?X-Colab-Runtime-Proxy-Token(?:['\"])?\s*[:=]\s*(?:['\"])?)([^'\"\s,;}]+)",
+    re.IGNORECASE,
+)
 
 
 def redact_secrets(text: str) -> str:
     text = HF_TOKEN_RE.sub("hf_***", text)
     text = PROXY_CRED_RE.sub(r"\1***@", text)
+    text = COLAB_HEADER_TOKEN_RE.sub(r"\1***", text)
     return URL_TOKEN_RE.sub(r"\1***", text)
 
 

@@ -495,6 +495,10 @@ class Attempt:
 
                 owner = _PrepareOwner()
                 warm_mutated = False
+                pipe = None
+                manager = None
+                blocks = None
+                previous = None
                 try:
                     if reload:
                         reloaded_any = True
@@ -562,11 +566,23 @@ class Attempt:
                                         to_precision=fallback_plan["precision"],
                                         signature=fallback_plan["signature"],
                                     )
+                                    # Drop all strong local references before cleanup & reload so BF16
+                                    # tensors are freed before INT8 weights begin loading.
+                                    pipe = None
+                                    manager = None
+                                    blocks = None
+                                    previous = None
                                     owner.cleanup(torch)
                                     if warm_mutated:
                                         self.worker._clear_cache()
                                     else:
                                         cache["loras"] = []
+                                    gc.collect()
+                                    if torch.cuda.is_available() and torch.cuda.is_initialized():
+                                        try:
+                                            torch.cuda.empty_cache()
+                                        except RuntimeError:
+                                            pass
                                     plan = self.plan = fallback_plan
                                     old = {}
                                     continue
@@ -596,6 +612,10 @@ class Attempt:
                     owner.committed = True
                     break
                 except BaseException:
+                    pipe = None
+                    manager = None
+                    blocks = None
+                    previous = None
                     owner.cleanup(torch)
                     if warm_mutated:
                         self.worker._clear_cache()

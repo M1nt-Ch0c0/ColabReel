@@ -65,15 +65,16 @@ class Route:
             raise ValueError("请输入有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址")
         try:
             u = urlsplit(self.url)
+            port = u.port
             valid = (
                 u.scheme in {"http", "https", "socks5", "socks5h"}
                 and u.hostname
+                and (port is None or 1 <= port <= 65535)
                 and u.path in ("", "/")
                 and not u.query
                 and not u.fragment
                 and not any(ch.isspace() or ord(ch) < 32 for ch in self.url)
             )
-            _ = u.port
         except ValueError:
             valid = False
         if not valid:
@@ -237,12 +238,19 @@ class ProxyProfiles:
         fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".proxies-")
         try:
             os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fobj = os.fdopen(fd, "w", encoding="utf-8")
+            fd = -1
+            with fobj as f:
                 json.dump(payload, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, dest)
         finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             Path(tmp).unlink(missing_ok=True)
 
     def _write_backup_best_effort(self, routes: dict[str, Route], active: str) -> None:
@@ -284,7 +292,8 @@ class ProxyProfiles:
                 revision=revision,
                 http=_DEGRADED_PROXY_URL,
                 https=_DEGRADED_PROXY_URL,
-                bypass=self._bypass_tuple_locked(),
+                bypass=(),
+                blocked=True,
             )
         return system_route_snapshot(self._environment, revision=revision)
 
@@ -425,7 +434,7 @@ class ProxyProfiles:
 
     def commit_allocation_route(self, route: RouteSnapshot | None) -> bool:
         """Compare-and-swap winning allocation route into active selection if revision is unchanged."""
-        if route is None or not route.profile_id or route.profile_id == "__degraded__":
+        if route is None or route.blocked or not route.profile_id or route.profile_id == "__degraded__":
             return False
         with self._lock:
             if route.revision != self._selection_revision:
@@ -446,13 +455,12 @@ class ProxyProfiles:
         start = time.monotonic()
         loc, colo, error = "", "", ""
         try:
-            with requests.Session() as session:
-                session.trust_env = False
+            test_route = RouteSnapshot(profile_id=pid, http=route.url, https=route.url)
+            with build_session(test_route) as session:
                 with session.get(
                     "https://www.cloudflare.com/cdn-cgi/trace",
                     timeout=12,
                     allow_redirects=False,
-                    proxies={"http": route.url, "https": route.url},
                 ) as response:
                     if response.status_code != 200:
                         error = f"代理测试返回 HTTP {response.status_code}"

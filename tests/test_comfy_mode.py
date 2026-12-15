@@ -551,6 +551,82 @@ def test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile():
             worker._CACHE["comfy_sig"] = orig_sig
 
 
+def test_comfy_asset_name_prevents_slash_underscore_collisions():
+    a = {"source": "hf", "repo_id": "demo/model", "revision": "main", "filename": "styles/a.safetensors"}
+    b = {"source": "hf", "repo_id": "demo/model", "revision": "main", "filename": "styles__a.safetensors"}
+    name_a = worker._comfy_asset_name(a)
+    name_b = worker._comfy_asset_name(b)
+    assert name_a != name_b
+    assert name_a.endswith(".safetensors") and name_b.endswith(".safetensors")
+
+    r1 = {"source": "hf", "repo_id": "a/b__c", "revision": "main", "filename": "m.gguf"}
+    r2 = {"source": "hf", "repo_id": "a__b/c", "revision": "main", "filename": "m.gguf"}
+    name_r1 = worker._comfy_asset_name(r1)
+    name_r2 = worker._comfy_asset_name(r2)
+    assert name_r1 != name_r2
+    assert name_r1.endswith(".gguf") and name_r2.endswith(".gguf")
+
+
+def test_comfy_gguf_marker_separated_from_core_marker(tmp_path, monkeypatch):
+    core_marker = tmp_path / ".comfy_env_v1"
+    gguf_marker = tmp_path / ".comfy_gguf_v1"
+    comfy_dir = tmp_path / "ComfyUI"
+    req_filtered = tmp_path / ".comfy_requirements_filtered.txt"
+
+    monkeypatch.setattr(worker, "COMFY_ENV_MARKER", core_marker)
+    monkeypatch.setattr(worker, "COMFY_GGUF_MARKER", gguf_marker)
+    monkeypatch.setattr(worker, "COMFY_DIR", comfy_dir)
+    orig_path = worker.Path
+    monkeypatch.setattr(
+        worker,
+        "Path",
+        lambda p: req_filtered if str(p) == "/content/.comfy_requirements_filtered.txt" else orig_path(p),
+    )
+
+    calls = []
+    gguf_attempts = {"n": 0}
+    stopped_reasons = []
+
+    def fake_sh(cmd):
+        calls.append(cmd)
+        if "ComfyUI.git" in " ".join(cmd):
+            comfy_dir.mkdir(parents=True, exist_ok=True)
+            (comfy_dir / "main.py").write_text("# comfy\n", encoding="utf-8")
+        elif "ComfyUI-GGUF.git" in " ".join(cmd):
+            gguf_attempts["n"] += 1
+            if gguf_attempts["n"] == 1:
+                raise RuntimeError("transient git clone error")
+            target = Path(cmd[-1])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "__init__.py").write_text("# gguf nodes\n", encoding="utf-8")
+
+    monkeypatch.setattr(worker, "_sh", fake_sh)
+    monkeypatch.setattr(worker, "_comfy_is_up", lambda: True)
+    monkeypatch.setattr(worker, "_stop_comfy_server", lambda reason="": stopped_reasons.append(reason) or True)
+
+    # 1. Initial install: core succeeds, GGUF fails -> core marker written, GGUF marker absent.
+    worker.ensure_comfy_env(require_gguf=False)
+    assert core_marker.exists()
+    assert not gguf_marker.exists()
+    assert gguf_attempts["n"] == 1
+
+    # 2. Subsequent safetensors call skips everything without re-cloning GGUF.
+    prev_calls = len(calls)
+    worker.ensure_comfy_env(require_gguf=False)
+    assert len(calls) == prev_calls
+
+    # 3. Subsequent GGUF call retries GGUF installation, writes GGUF marker, and restarts running ComfyUI.
+    worker.ensure_comfy_env(require_gguf=True)
+    assert gguf_marker.exists()
+    assert gguf_attempts["n"] == 2
+    assert len(stopped_reasons) == 1
+
+    # 4. Once GGUF marker + node exist, GGUF call is a fast no-op.
+    prev_calls2 = len(calls)
+    worker.ensure_comfy_env(require_gguf=True)
+    assert len(calls) == prev_calls2
+
+
 if __name__ == "__main__":
     test_parse_model_link()
     test_normalize_job_comfy_and_loras()

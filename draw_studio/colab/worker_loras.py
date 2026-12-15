@@ -458,10 +458,16 @@ def apply_loras(worker: Any, pipe: Any, loras: list[dict], hf_token: str | None)
                     break
                 except Exception as exc:
                     last_scale_err = exc
-        if not set_applied and last_scale_err is not None:
+        if not set_applied:
             if needs_explicit_scale:
-                raise RuntimeError(f"设置 LoRA adapter 权重失败：{last_scale_err}") from last_scale_err
-            print(f"提示：set_adapters 跳过（{last_scale_err}），使用默认权重", flush=True)
+                detail = (
+                    f"：{last_scale_err}"
+                    if last_scale_err is not None
+                    else "（当前管线未提供 set_adapters 接口，无法应用多 LoRA 或非 1.0 权重）"
+                )
+                raise RuntimeError(f"设置 LoRA adapter 权重失败{detail}") from last_scale_err
+            if last_scale_err is not None:
+                print(f"提示：set_adapters 跳过（{last_scale_err}），使用默认权重", flush=True)
     except BaseException:
         if touched and not _rollback_touched(touched):
             worker._clear_cache()

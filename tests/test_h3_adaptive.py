@@ -115,13 +115,6 @@ def test_swaps_reuse_release_and_restore_cpu_storage(case, monkeypatch):
         assert not swap.growth and not swap.slots
 
 
-def test_shadow_denoise_cannot_report_an_unknown_total_or_stale_eta():
-    from draw_studio.generation.studio import _h3_progress
-    event = dict(event="heartbeat", stage="denoise.denoise", forwards_finished=4, eta_remaining_s=500)
-    assert _h3_progress(event, 0) == dict(label="H3 去噪", pct=None, detail="已完成 4 轮", rate="")
-    assert _h3_progress(dict(event, stage="denoise.prepare_layout"), 39)["label"] == "H3 准备去噪"
-
-
 @pytest.mark.parametrize("pending", [True, False])
 def test_promoted_oom_retries_static_before_excluding_plan(capsys, pending):
     shape = H3Shape(1280, 768, 345, 40, workflow="t2va", text=851)

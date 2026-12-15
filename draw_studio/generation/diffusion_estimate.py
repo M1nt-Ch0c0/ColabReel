@@ -163,17 +163,24 @@ def _submit_bounded(deadline: float, fn, *args) -> Future:
     if not _PENDING.acquire(timeout=remaining):
         raise ValueError("读取模型元数据超时，请稍后重试")
 
-    def _run():
-        try:
-            return fn(*args)
-        finally:
-            _PENDING.release()
+    released = False
+    release_lock = Lock()
+
+    def _release_once(_fut: Future | None = None) -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        _PENDING.release()
 
     try:
-        return _READERS.submit(_run)
+        fut = _READERS.submit(fn, *args)
     except Exception:
-        _PENDING.release()
+        _release_once()
         raise
+    fut.add_done_callback(_release_once)
+    return fut
 
 
 def _resolve(tasks: list[Future], deadline: float) -> list:
@@ -369,7 +376,7 @@ def estimate(
     params: EstimateInput,
     token: str = "",
     *,
-    workflow: str = "",
+    workflow: str | None = None,
     route: RouteSnapshot | None = None,
     transport: ProxyTransport | None = None,
 ) -> DiffusionEstimate:
@@ -385,7 +392,7 @@ def estimate(
         q5 = MODEL_SPECS_BY_ID["qwen-2.1-q5"]
         gguf_repo = _repository(params.gguf_repo or q5.gguf_default_repo) if gguf else ""
         gguf_file = (params.gguf_file or q5.gguf_default_file) if gguf else ""
-    active_workflow = workflow or str(getattr(params, "workflow", "") or "")
+    active_workflow = workflow or params.workflow or ""
     meta = _metadata(
         repo,
         gguf_repo,

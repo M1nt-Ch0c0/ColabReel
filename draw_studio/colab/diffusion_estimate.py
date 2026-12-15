@@ -23,6 +23,7 @@ class EstimateInput(BaseModel):
     available_gib: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     gguf_repo: str = Field(default="", max_length=160)
     gguf_file: str = Field(default="", max_length=200)
+    workflow: Literal["t2v", "i2v", "flf2v", "ref2va"] | None = None
 
     @model_validator(mode="after")
     def require_frames(self):
@@ -89,7 +90,7 @@ def _video_workspace(params, repo, meta, components):
     if _is_minimax_h3(repo, meta, components):
         width = max(32, ((params.width + 31) // 32) * 32)
         height = max(32, ((params.height + 31) // 32) * 32)
-        workflow = "ref2va" if "transformer_ref" in components else "t2va"
+        workflow = "ref2va" if (params.workflow == "ref2va" or "transformer_ref" in components) else "t2va"
         shape = H3Shape(width, height, params.frames, steps=30, workflow=workflow)
         feats = shape.features()
         _, den_act = h3_activation(feats["enc"], feats["den"], chunk=0, capture=True)

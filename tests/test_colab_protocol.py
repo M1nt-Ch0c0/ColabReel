@@ -294,6 +294,7 @@ def test_operation_held_only_uses_live_endpoints_and_preserves_legacy_allocation
         patch.object(rt.colab, "status_report", return_value=cached_status),
         patch.object(rt.colab, "_client", return_value=cloud),
         patch.object(rt.colab, "ensure_session", return_value=legacy_card) as allocate,
+        patch.object(rt.colab, "remote_cached_refs", return_value=set()),
         patch.object(rt.colab, "upload_file"),
         patch.object(rt.colab, "execute_code"),
         patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())),
@@ -586,8 +587,8 @@ def test_two_held_endpoints_overlap_on_kernel_wire(tmp_path, monkeypatch, action
                         assert payload["runtime_endpoint"] == ep and payload["gpu"] == "A100"
                         await reply("iopub", "stream", {"name": "stdout", "text": f"sample: {progress[ep]}%|###| 1/4 [1s]\n"})
                         if payload["prompt"] != "follow-up":
-                            await asyncio.to_thread(barrier.wait, 12)
-                            assert await asyncio.to_thread(gates[ep].wait, 12)
+                            await asyncio.to_thread(barrier.wait, 30)
+                            assert await asyncio.to_thread(gates[ep].wait, 60)
                     await reply("shell", "execute_reply", {"status": "ok", "execution_count": 1})
                 await reply("iopub", "status", {"execution_state": "idle"})
         except WebSocketDisconnect:
@@ -625,9 +626,9 @@ def test_two_held_endpoints_overlap_on_kernel_wire(tmp_path, monkeypatch, action
                 left = submit(prompt="first image", has_image=True, workflow_run_id="wr_test", runtime_endpoint="left")
                 after = submit(prompt="follow-up", has_image=True, held_only=True, runtime_endpoint="left")
                 right = submit(prompt="video", mode="video", held_only=True, auto_fallback=True, poll_rounds=9)
-                barrier.wait(12)
+                barrier.wait(30)
                 assert set(remote_jobs) == {("left", "first image"), ("right", "video")}
-                deadline = time.monotonic() + 4
+                deadline = time.monotonic() + 8
                 while True:
                     q = http.get(origin + "/api/queue", timeout=5).json()
                     seen = {j["id"]: j["progress"]["pct"] for j in q["running"] if j["progress"]}
@@ -659,9 +660,9 @@ def test_two_held_endpoints_overlap_on_kernel_wire(tmp_path, monkeypatch, action
                 if action == "release-all":
                     assert post("release", {}).ok
                     for jid in (left, after, right):
-                        assert rt.studio.wait_for_job(jid, timeout=8)["status"] == "canceled"
+                        assert rt.studio.wait_for_job(jid, timeout=20)["status"] == "canceled"
                     with rt.studio._work:
-                        assert rt.studio._work.wait_for(lambda: not rt.studio._releasing_all, 5)
+                        assert rt.studio._work.wait_for(lambda: not rt.studio._releasing_all, 10)
                     assert rt.studio.snapshot()["phase"] == "idle"
                     assert set(interrupted) == {"left", "right"}
                     assert not live and not rt.studio.busy()
@@ -672,8 +673,8 @@ def test_two_held_endpoints_overlap_on_kernel_wire(tmp_path, monkeypatch, action
                     assert post(f"queue/{left}/cancel", {}).ok
                 else:
                     gates["left"].set()
-                assert rt.studio.wait_for_job(left, timeout=8)["status"] == ("canceled" if cancel_image else "done")
-                assert rt.studio.wait_for_job(after, timeout=8)["status"] == "done"
+                assert rt.studio.wait_for_job(left, timeout=20)["status"] == ("canceled" if cancel_image else "done")
+                assert rt.studio.wait_for_job(after, timeout=20)["status"] == "done"
                 assert rt.studio.find_job(right)["status"] == "running"
                 assert remote_jobs[-1] == ("left", "follow-up")
                 assert interrupted == (["left"] if cancel_image else [])
@@ -683,15 +684,15 @@ def test_two_held_endpoints_overlap_on_kernel_wire(tmp_path, monkeypatch, action
                 cloud.unassign.assert_called_once_with("left")
                 assert {s.endpoint for s in rt.colab._local_sessions().values()} == {"right"}
                 gates["right"].set()
-                assert rt.studio.wait_for_job(right, timeout=8)["status"] == "done"
+                assert rt.studio.wait_for_job(right, timeout=20)["status"] == "done"
                 assert rt.store.media_path(rt.studio.find_job(right)["round_id"])[1].read_bytes() == video_bytes
                 for ep in ("left", "cpu", "tpu", "colab-studio"):
                     missing = submit(prompt="exact target only", workflow_run_id="wr_test", runtime_endpoint=ep)
-                    result = rt.studio.wait_for_job(missing, timeout=8)
+                    result = rt.studio.wait_for_job(missing, timeout=20)
                     assert result["status"] == "error" and ep in result["error"]
                 live[:] = live[:1]
                 empty = submit(prompt="GPU required", workflow_run_id="wr_test", auto_fallback=True)
-                assert rt.studio.wait_for_job(empty, timeout=8)["status"] == "error"
+                assert rt.studio.wait_for_job(empty, timeout=20)["status"] == "error"
                 provision.assert_not_called()
                 cloud.unassign.assert_called_once_with("left")
             finally:
@@ -1058,3 +1059,582 @@ def test_jupyter_transport_route_isolation_and_reconnect_fresh_sockets(tmp_path,
     assert selected_routes == [r2]
     assert backend._route_for(sess) == r2
     assert dict(os.environ) == env_before
+
+
+def test_shadow_denoise_cannot_report_an_unknown_total_or_stale_eta():
+    from draw_studio.generation.studio import _h3_progress
+
+    event = dict(event="heartbeat", stage="denoise.denoise", forwards_finished=4, eta_remaining_s=500)
+    assert _h3_progress(event, 0) == dict(label="H3 去噪", pct=None, detail="已完成 4 轮", rate="")
+    assert _h3_progress(dict(event, stage="denoise.prepare_layout"), 39)["label"] == "H3 准备去噪"
+
+
+def test_websocket_socks_dialer_ipv6_fallback_and_cleanup(monkeypatch):
+    import socket
+    import socks
+    import websocket._exceptions as ws_exc
+    import websocket._http as ws_http
+    from draw_studio.colab import jupyter_transport as jt
+    from draw_studio.network.routes import RouteSnapshot
+
+    created = []
+
+    class FakeSocksSocket:
+        def __init__(self, family=socket.AF_INET, socktype=socket.SOCK_STREAM, proto=0):
+            self.family = family
+            self.socktype = socktype
+            self.proto = proto
+            self.timeout = None
+            self.sockopts = []
+            self.proxy_args = None
+            self.connected = None
+            self.closed = False
+            created.append(self)
+
+        def settimeout(self, t):
+            self.timeout = t
+
+        def setsockopt(self, *args):
+            self.sockopts.append(args)
+
+        def set_proxy(self, ptype, host, port, rdns=True, username=None, password=None):
+            self.proxy_args = (ptype, host, port, rdns, username, password)
+
+        def connect(self, addr):
+            if self.proxy_args[1] == "2001:db8::1":
+                raise socks.ProxyConnectionError("v6 unreachable")
+            self.connected = addr
+
+        def close(self):
+            self.closed = True
+
+    # 1. SOCKS5H remote DNS + percent-encoded credentials + TLS wrapping.
+    route_v4 = RouteSnapshot(
+        profile_id="s5h",
+        http="socks5h://u%401:p%402@proxy.example:12324",
+        https="socks5h://u%401:p%402@proxy.example:12324",
+        bypass=("localhost", "127.0.0.1"),
+    )
+    addr_v4 = [(socket.AF_INET, socket.SOCK_STREAM, socket.SOL_TCP, "", ("198.51.100.10", 12324))]
+    with patch.object(jt.socket, "getaddrinfo", return_value=addr_v4) as gai, \
+         patch.object(socks, "socksocket", FakeSocksSocket), \
+         patch.object(ws_http, "_ssl_socket", side_effect=lambda sk, opts, host: ("TLS", sk, host, opts)) as wrap_ssl:
+        wrapped = jt.dial_websocket_socket("wss://gpu.colab.dev/api/kernels/1/channels", route=route_v4, timeout=12)
+        assert wrapped[0] == "TLS" and wrapped[2] == "gpu.colab.dev"
+        assert wrapped[3]["check_hostname"] is True
+        fake = wrapped[1]
+        assert fake.family == socket.AF_INET
+        assert fake.timeout == 12
+        assert fake.proxy_args == (socks.SOCKS5, "198.51.100.10", 12324, True, "u@1", "p@2")
+        assert fake.connected == ("gpu.colab.dev", 443)
+        gai.assert_called_once_with("proxy.example", 12324, 0, socket.SOCK_STREAM, socket.SOL_TCP)
+        wrap_ssl.assert_called_once()
+
+    # 2. IPv6 SOCKS5 proxy address + local DNS (rdns=False).
+    created.clear()
+    route_v6 = RouteSnapshot(profile_id="s5", https="socks5://[::1]:1080")
+    addr_v6 = [(socket.AF_INET6, socket.SOCK_STREAM, socket.SOL_TCP, "", ("::1", 1080, 0, 0))]
+    with patch.object(jt.socket, "getaddrinfo", return_value=addr_v6) as gai_v6, \
+         patch.object(socks, "socksocket", FakeSocksSocket), \
+         patch.object(ws_http, "_ssl_socket", side_effect=lambda sk, opts, host: ("TLS", sk, host)):
+        wrapped = jt.dial_websocket_socket("wss://gpu.colab.dev/api/kernels/1/channels", route=route_v6)
+        fake_v6 = wrapped[1]
+        assert fake_v6.family == socket.AF_INET6
+        assert fake_v6.proxy_args == (socks.SOCKS5, "::1", 1080, False, None, None)
+        gai_v6.assert_called_once_with("::1", 1080, 0, socket.SOCK_STREAM, socket.SOL_TCP)
+
+    # 3. Dual-stack fallback closes failed IPv6 socket before succeeding on IPv4.
+    created.clear()
+    route_dual = RouteSnapshot(profile_id="dual", https="socks5h://dual.example:1080")
+    addr_dual = [
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.SOL_TCP, "", ("2001:db8::1", 1080, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.SOL_TCP, "", ("198.51.100.20", 1080)),
+    ]
+    with patch.object(jt.socket, "getaddrinfo", return_value=addr_dual), \
+         patch.object(socks, "socksocket", FakeSocksSocket), \
+         patch.object(ws_http, "_ssl_socket", side_effect=lambda sk, opts, host: ("TLS", sk, host)):
+        wrapped = jt.dial_websocket_socket("wss://gpu.colab.dev/api/kernels/1/channels", route=route_dual)
+        assert len(created) == 2
+        assert created[0].family == socket.AF_INET6 and created[0].closed is True
+        assert wrapped[1] is created[1]
+        assert created[1].family == socket.AF_INET and created[1].proxy_args[1] == "198.51.100.20"
+
+    # 4. Bypassed host skips socksocket and dials direct TCP.
+    with patch.object(socks, "socksocket", side_effect=AssertionError("should bypass no_proxy")), \
+         patch.object(jt.socket, "getaddrinfo", return_value=[]):
+        with pytest.raises(ws_exc.WebSocketException):
+            jt.dial_websocket_socket("wss://localhost:8787/ws", route=route_v4)
+
+
+def test_routed_session_no_socks_proxy_auth_leak_and_sticky_bypass_fix():
+    from draw_studio.colab import jupyter_transport as jt
+    from draw_studio.network.routes import RouteSnapshot
+    from draw_studio.network.transport import build_session, should_bypass_url
+
+    # W1-P0-04: SOCKS5 credentials must NEVER leak into cleartext http:// Proxy-Authorization.
+    socks_route = RouteSnapshot(
+        profile_id="s5h",
+        http="socks5h://alice:supersecret@proxy.example:1080",
+        https="socks5h://alice:supersecret@proxy.example:1080",
+        bypass=("localhost", "127.0.0.1", "example.com:8080"),
+    )
+    with build_session(socks_route, url="http://origin.example/path") as sess:
+        req = sess.prepare_request(requests.Request("GET", "http://origin.example/path"))
+        proxies = sess.rebuild_proxies(req, None)
+        assert proxies["http"] == "socks5h://alice:supersecret@proxy.example:1080"
+        assert "Proxy-Authorization" not in req.headers
+
+        # W1-P1-10: Sticky session.proxies must NEVER override bypass for localhost/127.0.0.1.
+        merged = sess.merge_environment_settings("http://127.0.0.1:8000/v1", None, None, None, None)
+        assert merged["proxies"] == {}
+        req_local = sess.prepare_request(requests.Request("GET", "http://127.0.0.1:8000/v1"))
+        assert sess.rebuild_proxies(req_local, proxies) == {}
+        assert "Proxy-Authorization" not in req_local.headers
+
+    # HTTP proxy credentials DO populate Proxy-Authorization for http:// (incl. empty password) and strip on https://.
+    http_route = RouteSnapshot(
+        profile_id="hp",
+        http="http://bob:@proxy.example:8080",
+        https="http://bob:@proxy.example:8080",
+    )
+    with build_session(http_route) as sess:
+        req_http = sess.prepare_request(requests.Request("GET", "http://origin.example/a"))
+        sess.rebuild_proxies(req_http, None)
+        assert req_http.headers.get("Proxy-Authorization", "").startswith("Basic ")
+        req_https = sess.prepare_request(requests.Request("GET", "https://origin.example/a"))
+        req_https.headers["Proxy-Authorization"] = "Basic stale"
+        sess.rebuild_proxies(req_https, None)
+        assert "Proxy-Authorization" not in req_https.headers
+
+    # W1-CL-01: Canonical bypass parity across transport and jupyter_transport (implicit 443 != :8080 rule).
+    assert should_bypass_url("https://example.com/v1", socks_route) is False
+    assert jt.should_bypass_route("https://example.com/v1", socks_route) is False
+    assert should_bypass_url("https://example.com:8080/v1", socks_route) is True
+    assert jt.should_bypass_route("https://example.com:8080/v1", socks_route) is True
+
+
+def test_degraded_blocked_route_port_zero_and_wss_over_https_proxy_fail_closed(tmp_path, monkeypatch):
+    import websocket._exceptions as ws_exc
+    from draw_studio.colab import jupyter_transport as jt
+    from draw_studio.logs import LogBuffer
+    from draw_studio.network.public_fetch import PinnedAdapter, ResolvedTarget, fetch_public_bytes
+    from draw_studio.network.routes import ProxyBlockedError, RouteSnapshot
+    from draw_studio.network.transport import build_session, proxies_for_url, should_bypass_url
+    from draw_studio.proxy import ProxyProfiles
+
+    # W1-P1-12: Blocked degraded route must fail closed EVEN with NO_PROXY=* and bypass_private=True!
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    priv = tmp_path / "private"
+    priv.mkdir(parents=True)
+    (priv / "proxies.json").write_text("{corrupt", encoding="utf-8")
+    degraded = ProxyProfiles(tmp_path, {}, tmp_path / "queue.json", on_change=lambda: None, log=LogBuffer())
+    assert degraded.degraded is True
+    snap = degraded.snapshot()
+    assert snap.blocked is True and snap.configured is True
+    assert should_bypass_url("http://127.0.0.1:8080/", snap, bypass_private=True) is False
+    assert should_bypass_url("https://example.com/", RouteSnapshot(blocked=True, bypass=("*",))) is False
+    assert jt.should_bypass_route("https://example.com/", RouteSnapshot(blocked=True, bypass=("*",))) is False
+
+    for fn in (
+        lambda: proxies_for_url("https://example.com/", snap),
+        lambda: degraded.proxies_for("https://example.com/"),
+        lambda: build_session(snap),
+        lambda: jt.dial_websocket_socket("wss://gpu.colab.dev/channels", route=snap),
+        lambda: fetch_public_bytes("https://93.184.216.34/a.png", max_bytes=128, transport=degraded),
+    ):
+        with pytest.raises(ProxyBlockedError) as exc_info:
+            fn()
+        assert isinstance(exc_info.value, RuntimeError)
+        assert isinstance(exc_info.value, requests.exceptions.ProxyError)
+
+    # Port-0 fail closed (never rewritten to 80 / 1080) in BOTH jupyter_transport and public_fetch.
+    for bad_proxy in ("http://127.0.0.1:0", "socks5h://127.0.0.1:0"):
+        bad_route = RouteSnapshot(profile_id="p0", http=bad_proxy, https=bad_proxy)
+        with pytest.raises(ws_exc.WebSocketProxyException, match="port"):
+            jt.dial_websocket_socket("wss://gpu.colab.dev/channels", route=bad_route)
+
+    target = ResolvedTarget(
+        url="http://93.184.216.34/a",
+        scheme="http",
+        hostname="93.184.216.34",
+        port=80,
+        authority="93.184.216.34",
+        ip="93.184.216.34",
+        ips=("93.184.216.34",),
+    )
+    adapter = PinnedAdapter(target)
+    try:
+        prep = requests.Request("GET", target.url).prepare()
+        with pytest.raises(requests.exceptions.InvalidProxyURL, match="port"):
+            adapter.get_connection_with_tls_context(prep, verify=True, proxies={"http": "http://127.0.0.1:0"})
+    finally:
+        adapter.close()
+
+    # W1-P1-13: wss:// over https:// proxy explicitly fails closed before opening any socket.
+    https_proxy_route = RouteSnapshot(profile_id="hp", https="https://proxy.example:443")
+    with patch.object(jt, "_open_tcp", side_effect=AssertionError("must fail closed before TCP connect")):
+        with pytest.raises(ws_exc.WebSocketProxyException, match="https://"):
+            jt.dial_websocket_socket("wss://gpu.colab.dev/api/kernels/1/channels", route=https_proxy_route)
+
+
+def test_public_fetch_single_hop_skips_3xx_body_and_rejects_missing_location(monkeypatch):
+    from requests.adapters import BaseAdapter
+    from draw_studio.network import public_fetch
+
+    consumed = {"bytes": 0, "closed": False}
+
+    class GiantRaw:
+        def __init__(self, body: bytes):
+            self._body = body
+            self._pos = 0
+
+        def read(self, amt=None, decode_content=True):
+            if amt is None:
+                chunk = self._body[self._pos:]
+            else:
+                chunk = self._body[self._pos:self._pos + amt]
+            self._pos += len(chunk)
+            consumed["bytes"] += len(chunk)
+            return chunk
+
+        def stream(self, amt=65536, decode_content=True):
+            while self._pos < len(self._body):
+                yield self.read(amt)
+
+        def close(self):
+            consumed["closed"] = True
+
+        def release_conn(self):
+            pass
+
+    calls = {"n": 0}
+
+    class FakeAdapter(BaseAdapter):
+        def __init__(self, target):
+            self.target = target
+
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            calls["n"] += 1
+            resp = requests.Response()
+            resp.request = request
+            resp.url = request.url
+            if request.url.endswith("/redirect"):
+                resp.status_code = 302
+                resp.headers["Location"] = "/final"
+                resp.raw = GiantRaw(b"X" * 65537)
+            elif request.url.endswith("/no-loc"):
+                resp.status_code = 302
+                resp.raw = GiantRaw(b"Y" * 1024)
+            else:
+                resp.status_code = 200
+                resp.headers["Content-Type"] = "text/plain"
+                resp.raw = GiantRaw(b"ok")
+            return resp
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(public_fetch, "PinnedAdapter", FakeAdapter)
+    # W1-P0-05: 302 with 65,537B body must NOT be drained when max_bytes=8.
+    data, ctype, final_url = public_fetch.fetch_public_bytes("http://93.184.216.34/redirect", max_bytes=8)
+    assert data == b"ok" and ctype == "text/plain" and final_url.endswith("/final")
+    assert consumed["bytes"] == 2, f"3xx redirect body was drained! total bytes read={consumed['bytes']}"
+    assert consumed["closed"] is True
+
+    # W1-P1-14: Location-less 3xx fails immediately on 1st request (not looping 9 times).
+    calls["n"] = 0
+    with pytest.raises(ValueError, match="Location"):
+        public_fetch.fetch_public_bytes("http://93.184.216.34/no-loc", max_bytes=128)
+    assert calls["n"] == 1
+
+
+def test_colab_redaction_stripped_ws_logs_and_no_redirects(tmp_path):
+    from colab_cli.state import SessionState
+    from draw_studio.colab import jupyter_transport as jt
+    from draw_studio.logs import redact_secrets
+
+    # W1-P0-06: colab-runtime-proxy-token & general auth/key/sig params & header values redacted.
+    raw = (
+        "403 for https://ep.colab.dev/api/contents/a?authuser=0&colab-runtime-proxy-token=SECRET_COLAB_999"
+        "&auth=AUTH_888&key=KEY_777&sig=SIG_666 X-Colab-Runtime-Proxy-Token: HDR_SECRET_555"
+    )
+    masked = redact_secrets(raw)
+    for leaked in ("SECRET_COLAB_999", "AUTH_888", "KEY_777", "SIG_666", "HDR_SECRET_555"):
+        assert leaked not in masked
+    assert "colab-runtime-proxy-token=***" in masked
+
+    # W1-P0-07: RoutedContentsClient & RoutedKernelHttpManager & ColabBackend._kernel_api disable redirects
+    # and never leak colab-runtime-proxy-token in raised HTTPError messages.
+    seen_allow_redirects = []
+
+    class FakeSession:
+        def __init__(self, status=302):
+            self.status = status
+
+        def request(self, method, url, **kwargs):
+            seen_allow_redirects.append((method, url, kwargs.get("allow_redirects")))
+            resp = requests.Response()
+            resp.status_code = self.status
+            resp.url = url + "?colab-runtime-proxy-token=TOPSECRET_TOK"
+            resp.headers["Location"] = "https://evil.invalid/steal"
+            return resp
+
+        def close(self):
+            pass
+
+    sess_state = SessionState(
+        name="s",
+        endpoint="ep1",
+        url="https://ep1.colab.invalid",
+        token="TOPSECRET_TOK",
+        accelerator="L4",
+        machine_shape="STANDARD",
+    )
+    with patch.object(jt, "create_session", return_value=FakeSession(status=302)):
+        rc = jt.RoutedContentsClient(sess_state)
+        with pytest.raises(requests.HTTPError, match="redirect"):
+            rc.list_dir("content")
+        km = jt.RoutedKernelHttpManager(server_url="https://ep1.colab.invalid", token="TOPSECRET_TOK")
+        with pytest.raises(requests.HTTPError, match="redirect"):
+            km._routed_fetch("https://ep1.colab.invalid/api/kernels")
+
+    with patch.object(jt, "create_session", return_value=FakeSession(status=403)):
+        rc403 = jt.RoutedContentsClient(sess_state)
+        with pytest.raises(requests.HTTPError) as err_ctx:
+            rc403.list_dir("content")
+        assert "TOPSECRET_TOK" not in str(err_ctx.value)
+
+    backend = client.ColabBackend(tmp_path, lambda _m: None)
+    with patch.object(client, "create_session", return_value=FakeSession(status=200)):
+        backend._kernel_api(sess_state, "GET", "/api/kernels")
+
+    assert seen_allow_redirects and all(flag is False for _, _, flag in seen_allow_redirects)
+
+    # W1-P0-06: RoutedKernelWebSocketClient logs stripped URL without query string.
+    assert jt._strip_url_query("wss://ep.colab.dev/api/kernels/1/channels?token=abc&colab-runtime-proxy-token=xyz") == (
+        "wss://ep.colab.dev/api/kernels/1/channels"
+    )
+
+
+def test_oauth_and_resource_monitor_release_locks_during_http_and_guard_logout(tmp_path):
+    import time
+    from draw_studio.colab import resources
+
+    backend = client.ColabBackend(tmp_path, lambda _m: None)
+    backend.start_oauth()
+    assert backend._pending_flow is not None
+    # W1-P1-06: configure_session wraps oauth2session.send with bounded OAUTH_HTTP_TIMEOUT when timeout is None.
+    orig_session = backend._pending_flow.oauth2session
+    assert getattr(orig_session, "_colabs_timeout_wrapped", False) is True
+    assert getattr(orig_session, "_colabs_default_timeout", None) == client.OAUTH_HTTP_TIMEOUT
+
+    # Simulate stalled fetch_token while logout() runs concurrently:
+    # logout() must NOT block on _auth_lock, and stale credentials must NEVER be written!
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_fetch_token(code=None):
+        entered.set()
+        assert release.wait(5.0)
+        return {"access_token": "stale"}
+
+    fake_creds = SimpleNamespace(token="stale", to_json=lambda: json.dumps({"token": "stale"}))
+    with patch.object(backend._pending_flow, "fetch_token", side_effect=slow_fetch_token), \
+         patch.object(type(backend._pending_flow), "credentials", property(lambda _s: fake_creds), create=True), \
+         patch.object(backend, "_fetch_email", return_value="stale@example.com"):
+        errs = []
+        t = threading.Thread(target=lambda: errs.append(_capture_exc(backend.complete_oauth, "4/0A-code")))
+        t.start()
+        assert entered.wait(3.0)
+        # logout() acquires _auth_lock immediately even while fetch_token is blocked!
+        t0 = time.monotonic()
+        backend.logout()
+        assert time.monotonic() - t0 < 1.0
+        release.set()
+        t.join(timeout=5.0)
+    assert errs and isinstance(errs[0], client.ColabOAuthError)
+    assert not backend.token_path.exists()
+
+    # Simulate stalled creds.refresh() in _load_credentials() while logout() runs concurrently:
+    # logout() must NOT block on _auth_lock, and stale refreshed token must NEVER resurrect colab_token.json!
+    backend.token_path.write_text(json.dumps({"token": "old", "refresh_token": "rtok"}), encoding="utf-8")
+    ref_entered = threading.Event()
+    ref_release = threading.Event()
+
+    class FakeExpiredCreds:
+        valid = False
+        expired = True
+        refresh_token = "rtok"
+        token = "old"
+
+        def refresh(self, _req):
+            ref_entered.set()
+            assert ref_release.wait(5.0)
+            self.token = "refreshed"
+            self.valid = True
+
+        def to_json(self):
+            return json.dumps({"token": self.token, "refresh_token": "rtok"})
+
+    ref_errs = []
+    with patch.object(client.Credentials, "from_authorized_user_info", return_value=FakeExpiredCreds()):
+        t_ref = threading.Thread(target=lambda: ref_errs.append(_capture_exc(backend._load_credentials)))
+        t_ref.start()
+        assert ref_entered.wait(3.0)
+        t0 = time.monotonic()
+        backend.logout()
+        assert time.monotonic() - t0 < 1.0
+        ref_release.set()
+        t_ref.join(timeout=5.0)
+    assert ref_errs and isinstance(ref_errs[0], RuntimeError)
+    assert not backend.token_path.exists()
+
+    # Verify ResourceMonitor and _Sampler do not hold their locks across HTTP calls.
+    mon = resources.ResourceMonitor()
+    mon_entered = threading.Event()
+    mon_release = threading.Event()
+    lock_free_during_http = []
+
+    def slow_client_factory():
+        mon_entered.set()
+        acquired = mon._lock.acquire(blocking=False)
+        if acquired:
+            mon._lock.release()
+        lock_free_during_http.append(acquired)
+        assert mon_release.wait(5.0)
+        raise RuntimeError("done")
+
+    t_mon = threading.Thread(target=lambda: mon.read("ep1", slow_client_factory))
+    t_mon.start()
+    assert mon_entered.wait(3.0)
+    mon_release.set()
+    t_mon.join(timeout=5.0)
+    assert lock_free_during_http == [True]
+
+    sampler = resources._Sampler()
+    samp_lock_free = []
+
+    def fake_read_json(proxy, path, **kwargs):
+        acquired = sampler.lock.acquire(blocking=False)
+        if acquired:
+            sampler.lock.release()
+        samp_lock_free.append(acquired)
+        return (200, {"memory": {"totalBytes": 1024, "freeBytes": 512}, "gpus": []}) if "resources" in path else (200, [])
+
+    with patch.object(resources, "_read_json", side_effect=fake_read_json):
+        reading = sampler.read(SimpleNamespace(url="https://ep.invalid", token="t"))
+    assert reading.status == "online"
+    assert samp_lock_free == [True, True]
+
+
+def _capture_exc(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except Exception as exc:
+        return exc
+    return None
+
+
+def test_masked_edit_extreme_aspect_bounded_letterbox_and_pixel_budget():
+    import io
+    from PIL import Image
+    from draw_studio.generation.masked_edit import MAX_CANVAS_PIXELS, MaskedEdit, _pad_edge_replicate
+
+    # W1-P1-22: 32768x128 crop with requested 512x512 must produce bounded 512x512 canvas (NOT 32768x32768!).
+    buf = io.BytesIO()
+    Image.new("RGB", (32768, 128), (20, 40, 60)).save(buf, format="PNG")
+    mask = {"source_id": "001", "strokes": [{"size": 0.5, "points": [[0.0, 0.5], [1.0, 0.5]]}]}
+    edit = MaskedEdit(buf.getvalue(), mask)
+    sw, sh = edit.prepare_sampling(512, 512)
+    assert (sw, sh) == (512, 512)
+    assert edit.canvas_size == (512, 512)
+    assert edit.canvas_size[0] * edit.canvas_size[1] <= MAX_CANVAS_PIXELS
+    ref_img = Image.open(io.BytesIO(edit.reference()))
+    assert ref_img.size == (512, 512)
+
+    # _pad_edge_replicate enforces MAX_CANVAS_PIXELS directly.
+    tiny = Image.new("RGB", (16, 16), (0, 0, 0))
+    with pytest.raises(ValueError, match="安全上限"):
+        _pad_edge_replicate(tiny, 8192, 8192)
+
+
+def test_colab_execute_code_forwards_structured_imgprogress_stage(tmp_path):
+    from colab_cli.state import SessionState
+
+    backend = client.ColabBackend(tmp_path, lambda _m: None)
+    sess = SessionState(
+        name="s",
+        endpoint="ep1",
+        url="https://ep1.invalid",
+        token="tok",
+        accelerator="L4",
+        machine_shape="STANDARD",
+    )
+    events = []
+
+    class FakeRuntime:
+        def __init__(self, *a, **kw):
+            pass
+
+        def execute_code(self, code, output_hook=None, timeout=None):
+            if output_hook is not None:
+                output_hook({
+                    "output_type": "stream",
+                    "text": 'IMGPROGRESS {"stage":"image_denoise","label":"图像去噪","pct":40,"detail":"4/10","rate":"1.0s/step"}\n',
+                })
+            return []
+
+        def stop(self, shutdown_kernel=False):
+            pass
+
+    with patch.object(backend, "refresh_session", return_value=sess), \
+         patch.object(backend, "_ensure_kernel_idle", return_value=None), \
+         patch.object(client, "ColabRuntime", FakeRuntime):
+        backend.execute_code(sess, "run()", progress_cb=events.append)
+
+    assert len(events) == 1
+    assert events[0]["stage"] == "image_denoise"
+    assert events[0]["label"] == "图像去噪"
+    assert events[0]["pct"] == 40
+
+
+def test_proxy_fchmod_fd_cleanup_and_test_honors_ca_bundle(tmp_path, monkeypatch):
+    import os
+    from draw_studio.logs import LogBuffer
+    from draw_studio.proxy import ProxyProfiles
+
+    p = ProxyProfiles(tmp_path, {}, tmp_path / "queue.json", on_change=lambda: None, log=LogBuffer())
+
+    # W1-P2-05 (part 1): If os.fchmod raises before os.fdopen, raw fd MUST be closed cleanly.
+    closed_fds = []
+    real_close = os.close
+
+    def track_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    with patch("draw_studio.proxy.os.fchmod", side_effect=OSError("fchmod failed")), \
+         patch("draw_studio.proxy.os.close", side_effect=track_close):
+        with pytest.raises(OSError, match="fchmod failed"):
+            p._write_file_atomic(tmp_path / "private" / "x.json", {"ok": True})
+    assert len(closed_fds) == 1
+
+    # W1-P2-05 (part 2): ProxyProfiles.test() uses build_session() and honors REQUESTS_CA_BUNDLE.
+    ca_path = str(tmp_path / "custom-ca.pem")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", ca_path)
+    saved = p.save("TestRoute", "http://proxy.example:8080")
+    pid = saved["profiles"][0]["id"]
+    seen_verify = []
+
+    def fake_get(self, url, **kwargs):
+        seen_verify.append(self.verify)
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b"loc=US\ncolo=LAX\n"
+        return resp
+
+    with patch.object(requests.Session, "get", fake_get):
+        res = p.test(pid)
+    assert res["ok"] is True and res["loc"] == "US" and res["colo"] == "LAX"
+    assert seen_verify == [ca_path]

@@ -15,13 +15,11 @@ COMMON_WORKER_MODULES: tuple[str, ...] = (
 DIFFUSERS_COMMON_MODULES: tuple[str, ...] = ("memory_planner", "h3_telemetry")
 VIDEO_WORKER_MODULES: tuple[str, ...] = ("h3_execution", "h3_runner")
 IMAGE_WORKER_MODULES: tuple[str, ...] = ("image_offload", "qwen_image")
-COMFY_WORKER_MODULES: tuple[str, ...] = ("worker_comfy",)
 
 
 def worker_module_names_for(mode: str | None = None, engine: str = "diffusers") -> tuple[str, ...]:
     names: list[str] = list(COMMON_WORKER_MODULES)
     if engine == "comfyui":
-        names.extend(COMFY_WORKER_MODULES)
         if mode is None:
             names.extend(DIFFUSERS_COMMON_MODULES)
             names.extend(VIDEO_WORKER_MODULES)
@@ -32,8 +30,6 @@ def worker_module_names_for(mode: str | None = None, engine: str = "diffusers") 
             names.extend(VIDEO_WORKER_MODULES)
         if mode in (None, "image"):
             names.extend(IMAGE_WORKER_MODULES)
-        if mode is None:
-            names.extend(COMFY_WORKER_MODULES)
     return tuple(dict.fromkeys(names))
 
 

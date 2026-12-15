@@ -8,7 +8,6 @@ explicitly through ``requests.Session(trust_env=False)``, ``ContentsClient``,
 from __future__ import annotations
 
 import base64
-import ipaddress
 import logging
 import os
 import socket
@@ -37,57 +36,21 @@ from jupyter_kernel_client.wsclient import JupyterSubprotocol, KernelWebSocketCl
 from requests.exceptions import HTTPError
 from traitlets import Type, default
 
+from ..logs import redact_secrets
 from ..network.routes import DIRECT_ROUTE, ProxyTransport, RouteSnapshot
-
-_DEFAULT_BYPASS_HOSTS = (
-    "localhost",
-    "127.0.0.1",
-    "::1",
-    "host.docker.internal",
-    "gateway.docker.internal",
+from ..network.transport import (
+    build_session,
+    default_ca_bundle,
+    ensure_route_allowed,
+    proxies_for_url,
+    should_bypass_url,
+    system_route_snapshot,
 )
 
 
-def _lazy_network_transport() -> t.Any:
-    """Optionally locate ``draw_studio.network.transport`` if merged in this workspace."""
-    try:
-        from ..network import transport as net_transport  # type: ignore[attr-defined]
-    except ImportError:
-        return None
-    return net_transport
-
-
-def _env_route_snapshot() -> RouteSnapshot:
-    """Read-only snapshot of inherited process proxy env vars (never mutates os.environ)."""
-    http_proxy = (
-        os.environ.get("http_proxy")
-        or os.environ.get("HTTP_PROXY")
-        or os.environ.get("all_proxy")
-        or os.environ.get("ALL_PROXY")
-        or ""
-    ).strip()
-    https_proxy = (
-        os.environ.get("https_proxy")
-        or os.environ.get("HTTPS_PROXY")
-        or os.environ.get("all_proxy")
-        or os.environ.get("ALL_PROXY")
-        or ""
-    ).strip()
-    raw_bypass = (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").strip()
-    bypass_entries = tuple(
-        dict.fromkeys(
-            [*(s.strip() for s in raw_bypass.split(",") if s.strip()), *_DEFAULT_BYPASS_HOSTS]
-        )
-    )
-    if not http_proxy and not https_proxy:
-        return DIRECT_ROUTE
-    return RouteSnapshot(
-        profile_id="",
-        revision=0,
-        http=http_proxy,
-        https=https_proxy,
-        bypass=bypass_entries,
-    )
+def _strip_url_query(url: str) -> str:
+    parts = urlsplit(str(url or ""))
+    return parts._replace(query="", fragment="").geturl()
 
 
 def _normalize_http_url(url: str) -> str:
@@ -99,84 +62,23 @@ def _normalize_http_url(url: str) -> str:
     return url
 
 
-def _host_matches_bypass(host: str, port: int | None, patterns: tuple[str, ...]) -> bool:
-    clean = host.strip().lower().strip("[]")
-    if not clean:
-        return True
-    if clean in _DEFAULT_BYPASS_HOSTS or clean.endswith(".local"):
-        return True
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
-    try:
-        ip_obj = ipaddress.ip_address(clean)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None and (ip_obj.is_loopback or ip_obj.is_link_local):
-        return True
-
-    for raw in patterns:
-        entry = raw.strip().lower()
-        if not entry:
-            continue
-        if entry == "*":
-            return True
-        entry_host = entry
-        entry_port: int | None = None
-        if entry.startswith("["):
-            end = entry.find("]")
-            if end > 0:
-                entry_host = entry[1:end]
-                rest = entry[end + 1 :]
-                if rest.startswith(":") and rest[1:].isdigit():
-                    entry_port = int(rest[1:])
-        elif "/" not in entry and entry.count(":") == 1:
-            h_part, p_part = entry.rsplit(":", 1)
-            if p_part.isdigit():
-                entry_host = h_part
-                entry_port = int(p_part)
-        if entry_port is not None and port is not None and entry_port != port:
-            continue
-        if ip_obj is not None:
-            try:
-                if "/" in entry_host:
-                    if ip_obj in ipaddress.ip_network(entry_host, strict=False):
-                        return True
-                elif ip_obj == ipaddress.ip_address(entry_host.strip("[]")):
-                    return True
-            except ValueError:
-                pass
-            continue
-        if entry_host.startswith("."):
-            suffix = entry_host[1:]
-            if clean == suffix or clean.endswith(entry_host):
-                return True
-        elif clean == entry_host or clean.endswith("." + entry_host):
-            return True
-    return False
-
-
 def should_bypass_route(url: str, route: RouteSnapshot | None) -> bool:
-    """Pure bypass matcher operating solely on RouteSnapshot (never reading os.environ)."""
-    if route is None or not route.configured:
+    """Pure bypass matcher delegating to network.transport (never reading os.environ)."""
+    if route is None:
         return True
-    parsed = urlsplit(_normalize_http_url(url))
-    host = parsed.hostname or ""
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    return _host_matches_bypass(host, port, route.bypass)
+    if route.blocked:
+        return False
+    if not route.configured:
+        return True
+    return should_bypass_url(_normalize_http_url(url), route)
 
 
 def proxies_for_route(url: str, route: RouteSnapshot | None) -> dict[str, str]:
     """Return an explicit requests ``proxies`` mapping for ``url`` under ``route``."""
-    if route is None or not route.configured or should_bypass_route(url, route):
+    if route is None:
         return {}
-    out: dict[str, str] = {}
-    if route.http:
-        out["http"] = route.http
-    if route.https:
-        out["https"] = route.https
-    return out
+    ensure_route_allowed(route)
+    return proxies_for_url(_normalize_http_url(url), route)
 
 
 def resolve_route(
@@ -187,7 +89,7 @@ def resolve_route(
         return route
     if transport is not None:
         return transport.snapshot()
-    return _env_route_snapshot()
+    return system_route_snapshot(include_default_bypass=True)
 
 
 def proxy_url_for(
@@ -200,11 +102,13 @@ def proxy_url_for(
     scheme = urlsplit(http_url).scheme.lower()
     if transport is not None:
         eff_route = route if route is not None else transport.snapshot()
+        ensure_route_allowed(eff_route)
         if transport.should_bypass(http_url, eff_route):
             return ""
         mapping = transport.proxies_for(http_url, eff_route) or {}
     else:
         eff_route = resolve_route(None, route)
+        ensure_route_allowed(eff_route)
         mapping = proxies_for_route(http_url, eff_route)
     if not mapping:
         return ""
@@ -213,34 +117,24 @@ def proxy_url_for(
     return str(mapping.get("http") or mapping.get("all") or "").strip()
 
 
-class _RoutedRequestsSession(requests.Session):
-    """A ``requests.Session`` pinned to ``trust_env=False`` and one immutable route."""
+def apply_default_timeout(
+    session: requests.Session,
+    default_timeout: float | tuple[float, float],
+) -> None:
+    """Ensure ``session.send()`` applies a bounded timeout whenever timeout is None."""
+    if getattr(session, "_colabs_timeout_wrapped", False):
+        setattr(session, "_colabs_default_timeout", default_timeout)
+        return
+    orig_send = session.send
+    setattr(session, "_colabs_default_timeout", default_timeout)
 
-    def __init__(
-        self,
-        route: RouteSnapshot | None = None,
-        *,
-        transport: ProxyTransport | None = None,
-        verify: bool | str = True,
-    ) -> None:
-        super().__init__()
-        self.trust_env = False
-        self.verify = verify
-        self._route = route
-        self._transport = transport
+    def _bounded_send(request: requests.PreparedRequest, **kwargs: t.Any) -> requests.Response:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = getattr(session, "_colabs_default_timeout", default_timeout)
+        return orig_send(request, **kwargs)
 
-    def send(self, request: requests.PreparedRequest, **kwargs: t.Any) -> requests.Response:
-        if not kwargs.get("proxies") and request.url:
-            if self._transport is not None:
-                eff = self._route if self._route is not None else self._transport.snapshot()
-                kwargs["proxies"] = (
-                    {}
-                    if self._transport.should_bypass(request.url, eff)
-                    else dict(self._transport.proxies_for(request.url, eff) or {})
-                )
-            else:
-                kwargs["proxies"] = proxies_for_route(request.url, self._route)
-        return super().send(request, **kwargs)
+    session.send = _bounded_send  # type: ignore[method-assign]
+    setattr(session, "_colabs_timeout_wrapped", True)
 
 
 def create_session(
@@ -251,17 +145,11 @@ def create_session(
 ) -> requests.Session:
     """Create a request-scoped ``requests.Session`` with ``trust_env=False``."""
     if transport is not None:
-        return transport.session(route, verify=verify)
+        eff_route = route if route is not None else transport.snapshot()
+        ensure_route_allowed(eff_route)
+        return transport.session(eff_route, verify=verify)
     eff_route = resolve_route(None, route)
-    net_transport = _lazy_network_transport()
-    if net_transport is not None:
-        factory = getattr(net_transport, "build_session", None) or getattr(net_transport, "session_for_route", None)
-        if callable(factory):
-            try:
-                return factory(eff_route, verify=verify)
-            except TypeError:
-                pass
-    return _RoutedRequestsSession(eff_route, verify=verify)
+    return build_session(eff_route, verify=verify)
 
 
 def configure_session(
@@ -270,16 +158,22 @@ def configure_session(
     route: RouteSnapshot | None = None,
     *,
     target_url: str = "https://oauth2.googleapis.com/token",
+    default_timeout: float | tuple[float, float] | None = None,
 ) -> None:
     """Configure an existing requests-derived session (e.g. OAuth2Session) without env writes."""
     session.trust_env = False
+    if session.verify is True:
+        session.verify = default_ca_bundle()
     if transport is not None:
         eff = route if route is not None else transport.snapshot()
+        ensure_route_allowed(eff)
         proxies = {} if transport.should_bypass(target_url, eff) else dict(transport.proxies_for(target_url, eff) or {})
     else:
         eff = resolve_route(None, route)
         proxies = proxies_for_route(target_url, eff)
     session.proxies = proxies
+    if default_timeout is not None:
+        apply_default_timeout(session, default_timeout)
 
 
 # ── Explicit socket / proxy / TLS dialer for WebSockets ───────────────
@@ -425,6 +319,8 @@ def _open_http_tunnel(
     sockopt: t.Iterable[tuple[t.Any, ...]] | None,
     sslopt: dict[str, t.Any] | None,
 ) -> socket.socket:
+    if proxy_port <= 0 or proxy_port > 65535:
+        raise ws_exc.WebSocketProxyException(f"Invalid HTTP proxy port: {proxy_port}")
     sock = _open_tcp(proxy_host, proxy_port, timeout=timeout, sockopt=sockopt)
     try:
         if proxy_scheme == "https":
@@ -472,11 +368,23 @@ def dial_websocket_socket(
             scheme = parsed.scheme.lower()
             phost = parsed.hostname or ""
             if not phost:
-                raise ws_exc.WebSocketProxyException(f"Invalid proxy URL for WebSocket: {proxy_url!r}")
+                raise ws_exc.WebSocketProxyException(
+                    f"Invalid proxy URL for WebSocket: {redact_secrets(proxy_url)!r}"
+                )
+            try:
+                parsed_port = parsed.port
+            except ValueError as exc:
+                raise ws_exc.WebSocketProxyException(
+                    f"Invalid proxy port for WebSocket: {redact_secrets(proxy_url)!r}"
+                ) from exc
+            if parsed_port is not None and not 1 <= parsed_port <= 65535:
+                raise ws_exc.WebSocketProxyException(f"Invalid proxy port: {parsed_port}")
             username = unquote(parsed.username) if parsed.username is not None else None
             password = unquote(parsed.password) if parsed.password is not None else None
             if scheme in {"socks4", "socks4a", "socks5", "socks5h"}:
-                pport = int(parsed.port or 1080)
+                pport = int(parsed_port if parsed_port is not None else 1080)
+                if pport <= 0 or pport > 65535:
+                    raise ws_exc.WebSocketProxyException(f"Invalid SOCKS proxy port: {pport}")
                 sock = _open_socks(
                     scheme,
                     phost,
@@ -489,7 +397,14 @@ def dial_websocket_socket(
                     sockopt=sockopt,
                 )
             elif scheme in {"http", "https"}:
-                pport = int(parsed.port or (443 if scheme == "https" else 80))
+                if is_secure and scheme == "https":
+                    raise ws_exc.WebSocketProxyException(
+                        "wss:// through an https:// proxy is not supported (use an http:// or socks5h:// proxy)"
+                    )
+                default_port = 443 if scheme == "https" else 80
+                pport = int(parsed_port if parsed_port is not None else default_port)
+                if pport <= 0 or pport > 65535:
+                    raise ws_exc.WebSocketProxyException(f"Invalid HTTP proxy port: {pport}")
                 sock = _open_http_tunnel(
                     scheme,
                     phost,
@@ -604,7 +519,7 @@ class RoutedKernelWebSocketClient(KernelWebSocketClient):
         from threading import Thread
         from urllib.parse import urlencode
 
-        self.log.debug("Connecting kernel client to %s", self.kernel_ws_endpoint)
+        self.log.debug("Connecting kernel client to %s", _strip_url_query(self.kernel_ws_endpoint))
         url = self.kernel_ws_endpoint
         params = {"session_id": self.session.session}
         if self.token is not None:
@@ -650,8 +565,9 @@ class RoutedKernelWebSocketClient(KernelWebSocketClient):
         if self.kernel_socket is None:
             self.log.error("No websocket defined.")
             return
+        safe_url = _strip_url_query(self.kernel_socket.url)
         try:
-            self.log.debug("kernel socket: %s", self.kernel_socket.url)
+            self.log.debug("kernel socket: %s", safe_url)
             self.kernel_socket.run_forever(
                 ping_interval=self.ping_interval,
                 reconnect=self.reconnect_interval,
@@ -659,12 +575,12 @@ class RoutedKernelWebSocketClient(KernelWebSocketClient):
             )
         except ValueError as exc:
             self.log.error(
-                "Unable to open websocket connection with %s",
-                self.kernel_socket.url,
-                exc_info=exc,
+                "Unable to open websocket connection with %s: %s",
+                safe_url,
+                redact_secrets(str(exc)),
             )
         except BaseException as exc:
-            self.log.error("Websocket listener thread stopped.", exc_info=exc)
+            self.log.error("Websocket listener thread stopped: %s", redact_secrets(str(exc)))
 
 
 class RoutedKernelHttpManager(KernelHttpManager):
@@ -721,11 +637,28 @@ class RoutedKernelHttpManager(KernelHttpManager):
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         with closing(create_session(self._transport, self._route)) as session:
-            kwargs: dict[str, t.Any] = {"headers": headers, "timeout": timeout}
+            kwargs: dict[str, t.Any] = {
+                "headers": headers,
+                "timeout": timeout,
+                "allow_redirects": False,
+            }
             if json_data is not None:
                 kwargs["json"] = json_data
             response = session.request(method, url, **kwargs)
-            response.raise_for_status()
+            if 300 <= response.status_code < 400:
+                raise HTTPError(
+                    f"Unexpected redirect ({response.status_code}) from Colab kernel endpoint",
+                    response=response,
+                    request=response.request,
+                )
+            try:
+                response.raise_for_status()
+            except HTTPError as exc:
+                raise HTTPError(
+                    redact_secrets(str(exc)),
+                    response=exc.response,
+                    request=exc.request,
+                ) from None
             return response
 
     def _set_kernel(self, model: dict[str, t.Any] | None) -> None:
@@ -740,12 +673,12 @@ class RoutedKernelHttpManager(KernelHttpManager):
     def refresh_model(self, timeout: float = JUPYTER_REQUEST_TIMEOUT) -> dict[str, t.Any] | None:
         if not self.kernel_url:
             raise RuntimeError("You must first start a kernel.")
-        self.log.debug("Request kernel at: %s", self.kernel_url)
+        self.log.debug("Request kernel at: %s", _strip_url_query(self.kernel_url))
         try:
             response = self._routed_fetch(self.kernel_url, method="GET", timeout=timeout)
         except HTTPError as error:
             if error.response is not None and error.response.status_code == 404:
-                self.log.warning("Kernel not found at: %s", self.kernel_url)
+                self.log.warning("Kernel not found at: %s", _strip_url_query(self.kernel_url))
                 model = None
             else:
                 raise
@@ -761,7 +694,7 @@ class RoutedKernelHttpManager(KernelHttpManager):
         try:
             response = self._routed_fetch(kernels_url, method="GET", timeout=timeout)
         except HTTPError as error:
-            self.log.error("Error fetching kernels: %s", error)
+            self.log.error("Error fetching kernels: %s", redact_secrets(str(error)))
             return []
         return response.json()
 
@@ -802,7 +735,7 @@ class RoutedKernelHttpManager(KernelHttpManager):
             if status not in {404, 410, 502, 503}:
                 raise
         except (requests.RequestException, OSError) as exc:
-            self.log.warning("Unable to shutdown the kernel: %s", exc)
+            self.log.warning("Unable to shutdown the kernel: %s", redact_secrets(str(exc)))
 
     def restart_kernel(self, timeout: float = JUPYTER_REQUEST_TIMEOUT, **kw: t.Any) -> None:
         if not self.kernel_url:
@@ -850,10 +783,24 @@ class RoutedContentsClient(ContentsClient):
                 params=req_params,
                 json=json_data,
                 timeout=CONTENTS_REQUEST_TIMEOUT if timeout is None else timeout,
+                allow_redirects=False,
             )
+            if 300 <= response.status_code < 400:
+                raise HTTPError(
+                    f"Unexpected redirect ({response.status_code}) from Colab contents endpoint",
+                    response=response,
+                    request=response.request,
+                )
             if get_status_code(response) == 404:
                 raise FileNotFoundError(f"File or directory not found: {path}")
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except HTTPError as exc:
+                raise HTTPError(
+                    redact_secrets(str(exc)),
+                    response=exc.response,
+                    request=exc.request,
+                ) from None
             if method == "DELETE":
                 return None
             return response.json()
@@ -978,6 +925,7 @@ __all__ = [
     "RoutedContentsClient",
     "RoutedKernelHttpManager",
     "RoutedKernelWebSocketClient",
+    "apply_default_timeout",
     "configure_session",
     "create_session",
     "dial_websocket_socket",

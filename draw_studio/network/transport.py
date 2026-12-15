@@ -5,14 +5,13 @@ import ipaddress
 import os
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 from requests.auth import _basic_auth_str
 from requests.sessions import merge_setting
-from requests.utils import get_auth_from_url
 
-from .routes import DIRECT_ROUTE, ProxyTransport, RouteSnapshot
+from .routes import DIRECT_ROUTE, ProxyBlockedError, ProxyTransport, RouteSnapshot
 
 DEFAULT_BYPASS: tuple[str, ...] = (
     "localhost",
@@ -106,7 +105,7 @@ def should_bypass_host(
         if rule == "*":
             return True
         rule_host, rule_port = _split_rule_host_port(rule)
-        if rule_port is not None and port is not None and port != rule_port:
+        if rule_port is not None and (port is None or port != rule_port):
             continue
         if "/" in rule_host:
             if h_ip is not None:
@@ -128,8 +127,16 @@ def should_bypass_host(
     return False
 
 
+def ensure_route_allowed(route: RouteSnapshot | None) -> None:
+    """Raise ProxyBlockedError if ``route`` is in a degraded/fail-closed blocked state."""
+    if route is not None and route.blocked:
+        raise ProxyBlockedError("代理配置处于降级阻断状态，已拒绝出站连接（不会回退直连）")
+
+
 def should_bypass_url(url: str, route: RouteSnapshot, *, bypass_private: bool = False) -> bool:
     """Return True if the request URL should bypass the configured proxy in ``route``."""
+    if route.blocked:
+        return False
     parsed = urlsplit(str(url or ""))
     host = parsed.hostname or ""
     try:
@@ -147,6 +154,7 @@ def should_bypass_url(url: str, route: RouteSnapshot, *, bypass_private: bool = 
 
 def proxies_for_url(url: str, route: RouteSnapshot, *, bypass_private: bool = False) -> dict[str, str]:
     """Compute an explicit requests ``proxies`` mapping for ``url`` under ``route``."""
+    ensure_route_allowed(route)
     if not route.configured:
         return {}
     if should_bypass_url(url, route, bypass_private=bypass_private):
@@ -162,7 +170,7 @@ def proxies_for_url(url: str, route: RouteSnapshot, *, bypass_private: bool = Fa
 def default_ca_bundle(environ: Mapping[str, str | None] | None = None) -> bool | str:
     """Resolve explicit CA bundle from environment (read-only) since RoutedSession sets trust_env=False."""
     env = os.environ if environ is None else environ
-    bundle = env.get("REQUESTS_CA_BUNDLE") or env.get("CURL_CA_BUNDLE")
+    bundle = env.get("REQUESTS_CA_BUNDLE") or env.get("CURL_CA_BUNDLE") or env.get("SSL_CERT_FILE")
     if isinstance(bundle, str) and bundle.strip():
         return bundle.strip()
     return True
@@ -172,6 +180,7 @@ def system_route_snapshot(
     environ: Mapping[str, str | None] | None = None,
     *,
     revision: int = 0,
+    include_default_bypass: bool = False,
 ) -> RouteSnapshot:
     """Read-only snapshot of ambient system proxy environment variables."""
     env = os.environ if environ is None else environ
@@ -190,12 +199,17 @@ def system_route_snapshot(
         or ""
     )
     no_proxy = env.get("no_proxy") or env.get("NO_PROXY") or ""
+    bypass = (
+        parse_bypass_list((*parse_bypass_list(no_proxy), *DEFAULT_BYPASS))
+        if include_default_bypass
+        else parse_bypass_list(no_proxy)
+    )
     return RouteSnapshot(
         profile_id="",
         revision=revision,
         http=str(http_url).strip(),
         https=str(https_url).strip(),
-        bypass=parse_bypass_list(no_proxy),
+        bypass=bypass,
     )
 
 
@@ -209,6 +223,7 @@ class RoutedSession(requests.Session):
         verify: bool | str = True,
         bypass_private: bool = False,
     ) -> None:
+        ensure_route_allowed(route)
         super().__init__()
         self.trust_env = False
         self._route = route
@@ -227,9 +242,17 @@ class RoutedSession(requests.Session):
         verify: Any,
         cert: Any,
     ) -> dict[str, Any]:
-        route_proxies = proxies_for_url(url, self._route, bypass_private=self._bypass_private)
-        merged_base = merge_setting(self.proxies, route_proxies)
-        merged_proxies = merge_setting(proxies, merged_base)
+        ensure_route_allowed(self._route)
+        bypassed = should_bypass_url(url, self._route, bypass_private=self._bypass_private)
+        if bypassed:
+            merged_proxies = merge_setting(proxies, {}) if proxies else {}
+        else:
+            route_proxies = proxies_for_url(url, self._route, bypass_private=self._bypass_private)
+            if self._route.configured:
+                merged_base = route_proxies
+            else:
+                merged_base = merge_setting(self.proxies, route_proxies)
+            merged_proxies = merge_setting(proxies, merged_base)
         return {
             "proxies": merged_proxies,
             "stream": merge_setting(stream, self.stream),
@@ -242,21 +265,29 @@ class RoutedSession(requests.Session):
         prepared_request: requests.PreparedRequest,
         proxies: dict[str, str] | None,
     ) -> dict[str, str]:
+        ensure_route_allowed(self._route)
         url = str(prepared_request.url or "")
         scheme = urlsplit(url).scheme.lower()
-        new_proxies = proxies_for_url(url, self._route, bypass_private=self._bypass_private)
-        if self.proxies:
-            new_proxies = merge_setting(self.proxies, new_proxies)
-        if proxies and not self._route.configured:
-            new_proxies = merge_setting(proxies, new_proxies)
+        bypassed = should_bypass_url(url, self._route, bypass_private=self._bypass_private)
+        if bypassed:
+            new_proxies: dict[str, str] = {}
+        else:
+            new_proxies = proxies_for_url(url, self._route, bypass_private=self._bypass_private)
+            if not self._route.configured:
+                if self.proxies:
+                    new_proxies = merge_setting(self.proxies, new_proxies)
+                if proxies:
+                    new_proxies = merge_setting(proxies, new_proxies)
 
         headers = prepared_request.headers
         if "Proxy-Authorization" in headers:
             del headers["Proxy-Authorization"]
-        proxy_url = new_proxies.get(scheme)
+        proxy_url = new_proxies.get(scheme) or new_proxies.get("all")
         if proxy_url and not scheme.startswith("https"):
-            username, password = get_auth_from_url(proxy_url)
-            if username and password:
+            parsed_proxy = urlsplit(proxy_url)
+            if parsed_proxy.scheme.lower() in {"http", "https"} and parsed_proxy.username is not None:
+                username = unquote(parsed_proxy.username)
+                password = unquote(parsed_proxy.password or "")
                 headers["Proxy-Authorization"] = _basic_auth_str(username, password)
         return new_proxies
 
@@ -270,6 +301,7 @@ def build_session(
 ) -> requests.Session:
     """Create a request-scoped RoutedSession bound to ``route`` with trust_env=False."""
     active = DIRECT_ROUTE if route is None else route
+    ensure_route_allowed(active)
     session = RoutedSession(active, verify=verify, bypass_private=bypass_private)
     if url is not None:
         session.proxies = proxies_for_url(url, active, bypass_private=bypass_private)

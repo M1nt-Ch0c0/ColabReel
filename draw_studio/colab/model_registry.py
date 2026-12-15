@@ -28,7 +28,6 @@ class ModelSpec:
     aliases: tuple[str, ...] = ()
     transformer_class: str = ""
     query_width: int | None = None
-    encoder_width: int | None = None
     attention_width: int | None = None
     ffn_width: int | None = None
     fused_qkv_width: int | None = None
@@ -58,7 +57,6 @@ BUILTIN_MODEL_SPECS: tuple[ModelSpec, ...] = (
         aliases=("qwen-2.1-bf16", "qwen/qwen-image-2.1", "Qwen/Qwen-Image-2.1"),
         transformer_class="QwenImage21Transformer2DModel",
         query_width=4096,
-        encoder_width=4096,
         gate_output_width=12288,
         component_roles=("transformer", "text_encoder", "vae"),
         loader_capabilities=("diffusers", "image_offload_v2"),
@@ -73,7 +71,6 @@ BUILTIN_MODEL_SPECS: tuple[ModelSpec, ...] = (
         aliases=("qwen-2.1-q5",),
         transformer_class="QwenImage21Transformer2DModel",
         query_width=4096,
-        encoder_width=4096,
         gate_output_width=12288,
         component_roles=("transformer", "text_encoder", "vae"),
         gguf_default_repo="unsloth/Qwen-Image-2.1-GGUF",
@@ -157,11 +154,6 @@ def resolve_model_spec(raw: str | None, *, mode: str | None = None) -> ModelSpec
     if not clean:
         return None
     return _ALIAS_INDEX.get((mode, clean.lower()))
-
-
-def resolve_builtin_repo(raw: str | None, *, mode: str | None = None) -> str | None:
-    spec = resolve_model_spec(raw, mode=mode)
-    return spec.repo if spec is not None else None
 
 
 def canonical_video_model_id(raw: str | None) -> str:

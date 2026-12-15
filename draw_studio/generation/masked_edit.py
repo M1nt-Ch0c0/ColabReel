@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field, ValidationError
 from .catalog import LIMITS
 
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+MAX_SOURCE_PIXELS = 33_554_432  # 32 MP source budget
+MAX_CANVAS_PIXELS = 16_777_216  # 16 MP letterbox canvas budget
 
 
 def _snap_size(v: int) -> int:
@@ -63,6 +65,8 @@ def _shift_interval(start: int, end: int, limit: int) -> tuple[int, int]:
 
 def _pad_edge_replicate(crop: Image.Image, target_w: int, target_h: int) -> Image.Image:
     """Pad right/bottom to (target_w, target_h) by replicating edge pixels, keeping origin at (0, 0)."""
+    if target_w <= 0 or target_h <= 0 or target_w * target_h > MAX_CANVAS_PIXELS:
+        raise ValueError("局部改图画布尺寸超出安全上限")
     cw, ch = crop.size
     if target_w <= cw and target_h <= ch:
         return crop
@@ -89,6 +93,9 @@ class MaskedEdit:
         if not source:
             raise ValueError("局部改图缺少原图素材，请重新选择图片")
         with Image.open(io.BytesIO(source)) as original:
+            ow, oh = original.size
+            if ow <= 0 or oh <= 0 or ow * oh > MAX_SOURCE_PIXELS:
+                raise ValueError("局部改图原图像素超出安全上限")
             self.original = original.convert(
                 "RGBA" if "A" in original.getbands() or "transparency" in original.info else "RGB"
             )
@@ -118,6 +125,7 @@ class MaskedEdit:
         by0, by1 = _shift_interval(y0 - pad, y1 + pad, h)
         self.box = (bx0, by0, bx1, by1)
         self.crop = self.original.crop(self.box)
+        self._active_size: tuple[int, int] = self.crop.size
         self.canvas_size: tuple[int, int] = self.crop.size
         self.sampling_width: int = self.crop.width
         self.sampling_height: int = self.crop.height
@@ -125,26 +133,38 @@ class MaskedEdit:
             self.prepare_sampling(target_width, target_height)
 
     def prepare_sampling(self, requested_width: int, requested_height: int) -> tuple[int, int]:
-        """Compute aligned remote sampling dimensions and lossless letterbox canvas size."""
+        """Compute aligned remote sampling dimensions and bounded sampling-resolution letterbox."""
         cw, ch = self.crop.size
         scale = max(int(requested_width), int(requested_height)) / max(cw, ch)
         sw = _snap_size(round(cw * scale))
         sh = _snap_size(round(ch * scale))
+        if sw * sh > MAX_CANVAS_PIXELS:
+            raise ValueError("局部改图采样尺寸超出安全上限")
         self.sampling_width = sw
         self.sampling_height = sh
 
         crop_ratio = cw / ch
         target_ratio = sw / sh
         if abs(crop_ratio - target_ratio) / target_ratio <= 0.02:
-            self.canvas_size = (cw, ch)
-        elif crop_ratio > target_ratio:
-            self.canvas_size = (cw, max(ch, math.ceil(cw / target_ratio)))
+            self._active_size = (sw, sh)
+            self.canvas_size = (sw, sh)
         else:
-            self.canvas_size = (max(cw, math.ceil(ch * target_ratio)), ch)
+            fit_scale = min(sw / cw, sh / ch)
+            active_w = max(1, min(sw, round(cw * fit_scale)))
+            active_h = max(1, min(sh, round(ch * fit_scale)))
+            self._active_size = (active_w, active_h)
+            self.canvas_size = (sw, sh)
         return sw, sh
 
     def reference(self) -> bytes:
-        image = _pad_edge_replicate(self.crop, *self.canvas_size)
+        canvas_w, canvas_h = self.canvas_size
+        active_w, active_h = self._active_size
+        if canvas_w * canvas_h > MAX_CANVAS_PIXELS:
+            raise ValueError("局部改图画布尺寸超出安全上限")
+        src = self.crop
+        if (active_w, active_h) != src.size:
+            src = src.resize((active_w, active_h), Image.Resampling.LANCZOS)
+        image = _pad_edge_replicate(src, canvas_w, canvas_h)
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         return buffer.getvalue()
@@ -152,10 +172,11 @@ class MaskedEdit:
     def composite(self, generated: Image.Image) -> Image.Image:
         cw, ch = self.crop.size
         canvas_w, canvas_h = self.canvas_size
+        active_cw, active_ch = self._active_size
         src = generated.convert(self.original.mode)
-        if canvas_w != cw or canvas_h != ch:
-            active_w = max(1, min(src.width, round(src.width * cw / canvas_w)))
-            active_h = max(1, min(src.height, round(src.height * ch / canvas_h)))
+        if active_cw != canvas_w or active_ch != canvas_h:
+            active_w = max(1, min(src.width, round(src.width * active_cw / canvas_w)))
+            active_h = max(1, min(src.height, round(src.height * active_ch / canvas_h)))
             src = src.crop((0, 0, active_w, active_h))
         patch = src.resize((cw, ch), Image.Resampling.LANCZOS)
         result = self.original.copy()

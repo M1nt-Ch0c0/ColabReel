@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -272,10 +273,57 @@ def stop_comfy_server(worker: Any, reason: str = "", wait_s: float = 8.0) -> boo
     return True
 
 
-def ensure_comfy_env(worker: Any) -> None:
+def _gguf_marker_path(worker: Any) -> Path:
+    marker = getattr(worker, "COMFY_GGUF_MARKER", None)
+    if marker is not None:
+        return Path(marker)
+    return Path(worker.COMFY_ENV_MARKER).with_name(".comfy_gguf_v1")
+
+
+def _gguf_extension_ready(worker: Any) -> bool:
+    gguf_node_dir = worker.COMFY_DIR / "custom_nodes" / "ComfyUI-GGUF"
+    marker = _gguf_marker_path(worker)
+    if not marker.exists() or not gguf_node_dir.is_dir():
+        return False
+    return (gguf_node_dir / "__init__.py").is_file() or (gguf_node_dir / "nodes.py").is_file()
+
+
+def ensure_comfy_gguf(worker: Any, *, required: bool = False) -> bool:
+    """Install and mark ComfyUI-GGUF readiness independently of the core ComfyUI marker."""
+    if _gguf_extension_ready(worker):
+        return True
+    gguf_node_dir = worker.COMFY_DIR / "custom_nodes" / "ComfyUI-GGUF"
+    marker = _gguf_marker_path(worker)
+    print("安装 ComfyUI-GGUF 扩展以支持 .gguf 权重…", flush=True)
+    if gguf_node_dir.exists():
+        shutil.rmtree(gguf_node_dir, ignore_errors=True)
+    gguf_node_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        worker._sh(
+            ["git", "clone", "--depth", "1", "https://github.com/city96/ComfyUI-GGUF.git", str(gguf_node_dir)]
+        )
+        if not ((gguf_node_dir / "__init__.py").is_file() or (gguf_node_dir / "nodes.py").is_file()):
+            raise RuntimeError("ComfyUI-GGUF 克隆目录不完整（缺少 __init__.py/nodes.py）")
+        marker.write_text("ok\n", encoding="utf-8")
+        return True
+    except Exception as exc:
+        marker.unlink(missing_ok=True)
+        shutil.rmtree(gguf_node_dir, ignore_errors=True)
+        if required:
+            raise RuntimeError(f"ComfyUI-GGUF 扩展安装失败，无法加载 .gguf 权重：{exc}") from exc
+        print(f"提示：ComfyUI-GGUF 安装跳过（{exc}），safetensors 权重不受影响", flush=True)
+        return False
+
+
+def ensure_comfy_env(worker: Any, *, require_gguf: bool = False) -> None:
     # Share the conservative HF Xet policy owned by worker.py (never enable HF_XET_HIGH_PERFORMANCE=1).
     worker._apply_hf_env_policy()
-    if worker.COMFY_ENV_MARKER.exists() and (worker.COMFY_DIR / "main.py").exists():
+    core_ready = worker.COMFY_ENV_MARKER.exists() and (worker.COMFY_DIR / "main.py").exists()
+    if core_ready:
+        if require_gguf and not _gguf_extension_ready(worker):
+            ensure_comfy_gguf(worker, required=True)
+            if worker._comfy_is_up():
+                worker._stop_comfy_server(reason="已安装 ComfyUI-GGUF 扩展，重启以加载自定义节点")
         return
     print("正在初始化 ComfyUI 运行环境（首次约 1–2 分钟）…", flush=True)
     if not (worker.COMFY_DIR / "main.py").exists():
@@ -319,17 +367,8 @@ def ensure_comfy_env(worker: Any) -> None:
         ]
     )
 
-    gguf_node_dir = worker.COMFY_DIR / "custom_nodes" / "ComfyUI-GGUF"
-    if not gguf_node_dir.exists():
-        print("安装 ComfyUI-GGUF 扩展以支持 .gguf 权重…", flush=True)
-        try:
-            worker._sh(
-                ["git", "clone", "--depth", "1", "https://github.com/city96/ComfyUI-GGUF.git", str(gguf_node_dir)]
-            )
-        except Exception as exc:
-            print(f"提示：ComfyUI-GGUF 安装跳过（{exc}），safetensors 权重不受影响", flush=True)
-
     worker.COMFY_ENV_MARKER.write_text("ok\n", encoding="utf-8")
+    ensure_comfy_gguf(worker, required=require_gguf)
     print("ComfyUI 运行环境准备完成", flush=True)
 
 
@@ -383,14 +422,24 @@ def ensure_comfy_server(worker: Any, vram_gb: float) -> None:
 
 def comfy_asset_name(spec: dict) -> str:
     if spec.get("source") == "hf":
-        repo = str(spec["repo_id"]).replace("/", "__")
-        fn = str(spec["filename"]).replace("/", "__")
+        repo_id = str(spec["repo_id"])
+        filename = str(spec["filename"])
         revision = str(spec.get("revision") or "main")
-        tag = "" if revision == "main" else hashlib.sha256(revision.encode()).hexdigest()[:12] + "__"
-        return f"{repo}__{tag}{fn}"
-    h = hashlib.sha256(str(spec.get("url") or "").encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha256(
+            json.dumps([repo_id, revision, filename], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:12]
+        repo_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", repo_id.replace("/", "__")).strip("_")[:48] or "hf"
+        base = Path(filename).name
+        stem = Path(base).stem
+        ext = Path(base).suffix
+        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_")[:80] or "asset"
+        return f"{repo_tag}__{safe_stem}__{digest}{ext}"
+    h = hashlib.sha256(str(spec.get("url") or "").encode("utf-8")).hexdigest()[:12]
     base = Path(str(spec.get("basename") or "model.safetensors")).name
-    return f"url_{h}__{base}"
+    stem = Path(base).stem
+    ext = Path(base).suffix
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_")[:80] or "model"
+    return f"url_{h}__{safe_stem}{ext}"
 
 
 def download_comfy_asset(worker: Any, spec: dict, subdir: str, label: str, hf_token: str | None) -> str:
@@ -409,9 +458,10 @@ def download_comfy_asset(worker: Any, spec: dict, subdir: str, label: str, hf_to
         filename = str(spec["filename"])
         revision = str(spec.get("revision") or "main")
         print(f"下载 {label}：{repo_id} :: {filename}", flush=True)
-        cache_dir = worker.COMFY_CACHE_DIR / repo_id.replace("/", "__")
-        if revision != "main":
-            cache_dir = cache_dir / hashlib.sha256(revision.encode()).hexdigest()[:12]
+        repo_digest = hashlib.sha256(
+            json.dumps([repo_id, revision], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:12]
+        cache_dir = worker.COMFY_CACHE_DIR / f"{repo_id.replace('/', '__')}__{repo_digest}"
         cache_dir.mkdir(parents=True, exist_ok=True)
         local_src = Path(
             hf_hub_download(
@@ -681,10 +731,16 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
     from PIL import Image
 
     worker._clear_cache()
-    worker.ensure_comfy_env()
-
     comfy = job["comfy"]
+    diff_spec = comfy.get("diffusion") if isinstance(comfy, dict) else {}
+    needs_gguf = isinstance(diff_spec, dict) and any(
+        str(diff_spec.get(k) or "").lower().endswith(".gguf") for k in ("filename", "basename", "url")
+    )
+    worker.ensure_comfy_env(require_gguf=needs_gguf)
+
     diff_name = worker._download_comfy_asset(comfy["diffusion"], "diffusion_models", "扩散模型", hf_token)
+    if diff_name.lower().endswith(".gguf") and not needs_gguf:
+        worker.ensure_comfy_env(require_gguf=True)
     te_name = worker._download_comfy_asset(comfy["text_encoder"], "text_encoders", "文本编码器", hf_token)
     vae_name = worker._download_comfy_asset(comfy["vae"], "vae", "VAE", hf_token)
 

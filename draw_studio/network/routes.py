@@ -7,6 +7,10 @@ from typing import Protocol, runtime_checkable
 import requests
 
 
+class ProxyBlockedError(requests.exceptions.ProxyError, RuntimeError):
+    """Raised when outbound networking is blocked by a degraded/fail-closed route."""
+
+
 @dataclass(frozen=True, slots=True)
 class RouteSnapshot:
     """Immutable proxy route configuration safe to pass across threads."""
@@ -16,10 +20,11 @@ class RouteSnapshot:
     http: str = field(default="", repr=False)
     https: str = field(default="", repr=False)
     bypass: tuple[str, ...] = ()
+    blocked: bool = False
 
     @property
     def configured(self) -> bool:
-        return bool(self.http or self.https)
+        return bool(self.blocked or self.http or self.https)
 
 
 DIRECT_ROUTE = RouteSnapshot()

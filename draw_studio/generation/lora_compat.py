@@ -11,11 +11,14 @@ from typing import Any
 from urllib.parse import quote
 
 from ..colab.model_registry import (
+    DEFAULT_IMAGE_MODEL_ID,
+    DEFAULT_VIDEO_MODEL_ID,
     FLUX1_FAMILY,
     FLUX2_FAMILY,
     H3_FAMILY,
     IMAGE_MODEL_SPECS,
     KNOWN_REPO_ARCHITECTURES,
+    MODEL_SPECS_BY_ID,
     QWEN21_FAMILY,
     QWEN_FAMILY,
     SD1_FAMILY,
@@ -34,6 +37,13 @@ FLUX1 = FLUX1_FAMILY
 FLUX2 = FLUX2_FAMILY
 H3 = H3_FAMILY
 SD3 = "SD 3"
+
+_QWEN21_SPEC = MODEL_SPECS_BY_ID[DEFAULT_IMAGE_MODEL_ID]
+_H3_SPEC = MODEL_SPECS_BY_ID[DEFAULT_VIDEO_MODEL_ID]
+_QWEN21_WIDTH = _QWEN21_SPEC.query_width or 4096
+_QWEN21_GATE_OUT = _QWEN21_SPEC.gate_output_width or 12288
+_H3_WIDTH = _H3_SPEC.query_width or 5376
+_H3_FUSED_QKV = _H3_SPEC.fused_qkv_width or 21504
 
 MODELS: dict[str, tuple[str, int | None]] = dict(KNOWN_REPO_ARCHITECTURES)
 BUILTINS: dict[str, str] = {spec.id: spec.repo.lower() for spec in IMAGE_MODEL_SPECS}
@@ -236,10 +246,10 @@ def _tensor_evidence(head: dict):
             up = "lora_B" if down == "lora_A" else "lora_up"
             partner = head.get(f"{mod}.{up}{adapter_name or ''}.weight")
             out = partner.get("shape") if isinstance(partner, dict) else None
-            if QWEN_GATE.fullmatch(mod) and shape[1] == 4096 and out == [12288, shape[0]]:
-                signatures.add(("img_mlp.gate_layer 4096→12288", "qwen/qwen-image-2.1"))
-            if H3_QKV.fullmatch(mod) and shape[1] == 5376 and out == [21504, shape[0]]:
-                signatures.add(("blocks.attn.qkv_proj 5376→21504", "minimaxai/minimax-h3"))
+            if QWEN_GATE.fullmatch(mod) and shape[1] == _QWEN21_WIDTH and out == [_QWEN21_GATE_OUT, shape[0]]:
+                signatures.add((f"img_mlp.gate_layer {_QWEN21_WIDTH}→{_QWEN21_GATE_OUT}", "qwen/qwen-image-2.1"))
+            if H3_QKV.fullmatch(mod) and shape[1] == _H3_WIDTH and out == [_H3_FUSED_QKV, shape[0]]:
+                signatures.add((f"blocks.attn.qkv_proj {_H3_WIDTH}→{_H3_FUSED_QKV}", "minimaxai/minimax-h3"))
     text_only = bool(keys) and all(
         k.startswith(("text_encoder.", "text_encoder_2.", "lora_te_", "lora_te1_", "lora_te2_")) for k in keys
     )
@@ -413,8 +423,8 @@ def _comfy_target_impl(
             return target
     for prefix in ("", "model.diffusion_model.", "diffusion_model.", "transformer."):
         for layer, shape, family in (
-            ("transformer_blocks.0.img_mlp.gate_layer.weight", [12288, 4096], QWEN21),
-            ("blocks.0.attn.qkv_proj.weight", [21504, 5376], H3),
+            ("transformer_blocks.0.img_mlp.gate_layer.weight", [_QWEN21_GATE_OUT, _QWEN21_WIDTH], QWEN21),
+            ("blocks.0.attn.qkv_proj.weight", [_H3_FUSED_QKV, _H3_WIDTH], H3),
         ):
             tensor = head.get(prefix + layer)
             if isinstance(tensor, dict) and tensor.get("shape") == shape:
@@ -451,7 +461,7 @@ def _target(
         if repo in MODELS:
             return Target(repo, *MODELS[repo])
         if spec.get("url") in QWEN_COMFY_DENOISERS:
-            return Target("", QWEN21, 4096)
+            return Target("", QWEN21, _QWEN21_WIDTH)
         if repo:
             selected = _comfy_target(
                 spec["repo_id"], spec["revision"], spec["filename"], token, route=route, transport=transport
@@ -461,7 +471,7 @@ def _target(
         # QwenImage21Cache requires Qwen 2.1. This can rule out another family,
         # but selecting the template cannot certify the user's custom denoiser.
         if (comfy.get("template") or job.get("comfy_template") or "qwen-image-2.1") == "qwen-image-2.1":
-            return Target("", QWEN21, 4096, template_only=True)
+            return Target("", QWEN21, _QWEN21_WIDTH, template_only=True)
         return Target()
 
     repo = validate_image_model(job.get("model"))

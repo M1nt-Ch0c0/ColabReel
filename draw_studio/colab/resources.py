@@ -124,7 +124,7 @@ def _kernel_state(kernels) -> KernelState:
 
 
 class _Sampler:
-    """Coalesce readers of one runtime without blocking sampling on another."""
+    """Coalesce readers of one runtime without holding locks across network I/O."""
 
     def __init__(
         self,
@@ -133,6 +133,8 @@ class _Sampler:
         route: RouteSnapshot | None = None,
     ):
         self.lock = threading.Lock()
+        self._cond = threading.Condition(self.lock)
+        self._in_flight = False
         self.expires = 0.0
         self.last: ResourceReading | None = None
         self.last_online: ResourceReading | None = None
@@ -149,10 +151,17 @@ class _Sampler:
     ) -> ResourceReading:
         eff_transport = transport if transport is not None else self._transport
         eff_route = route if route is not None else self._route
-        with self.lock:
-            now_mono = time.monotonic()
-            if self.last is not None and now_mono < self.expires:
-                return self.last
+        with self._cond:
+            while True:
+                now_mono = time.monotonic()
+                if self.last is not None and now_mono < self.expires:
+                    return self.last
+                if not self._in_flight:
+                    self._in_flight = True
+                    prev_last = self.last
+                    break
+                self._cond.wait()
+        try:
             with closing(create_session(eff_transport, eff_route)) as session:
                 code, resources = _read_json(proxy, "/api/colab/resources", session=session)
                 resources = resources if isinstance(resources, dict) else {}
@@ -166,7 +175,7 @@ class _Sampler:
                 measured = total is not None or any(
                     g.utilization_percent is not None or g.used_bytes is not None or g.total_bytes is not None for g in gpus
                 )
-                sampled_at = int(time.time()) if measured else (self.last.sampled_at if self.last else None)
+                sampled_at = int(time.time()) if measured else (prev_last.sampled_at if prev_last else None)
                 _, kernels = _read_json(proxy, "/api/kernels", session=session)
             kernel = _kernel_state(kernels)
             if measured:
@@ -182,22 +191,27 @@ class _Sampler:
                 ram_used_bytes=total - free if total is not None and free is not None and free <= total else None,
             )
             after_mono = time.monotonic()
-            if measured:
-                self.last_online = reading
-                self.last_online_at = after_mono
-            elif (
-                kernel == "busy"
-                and status in ("metrics_unavailable", "unreachable")
-                and self.last_online is not None
-                and (after_mono - self.last_online_at) <= BUSY_GRACE_SECONDS
-            ):
-                reading = self.last_online.model_copy(update={"kernel": "busy"})
-            elif status == "access_denied" or kernel != "busy":
-                self.last_online = None
-                self.last_online_at = 0.0
-            self.last = reading
-            self.expires = after_mono + TTL_SECONDS
-            return self.last
+            with self._cond:
+                if measured:
+                    self.last_online = reading
+                    self.last_online_at = after_mono
+                elif (
+                    kernel == "busy"
+                    and status in ("metrics_unavailable", "unreachable")
+                    and self.last_online is not None
+                    and (after_mono - self.last_online_at) <= BUSY_GRACE_SECONDS
+                ):
+                    reading = self.last_online.model_copy(update={"kernel": "busy"})
+                elif status == "access_denied" or kernel != "busy":
+                    self.last_online = None
+                    self.last_online_at = 0.0
+                self.last = reading
+                self.expires = after_mono + TTL_SECONDS
+                return self.last
+        finally:
+            with self._cond:
+                self._in_flight = False
+                self._cond.notify_all()
 
 
 class ResourceMonitor:
@@ -205,38 +219,60 @@ class ResourceMonitor:
 
     def __init__(self, *, transport: ProxyTransport | None = None):
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._refreshing = False
         self._expires = 0.0
         self._available = False
         self._targets: dict[str, tuple[ListedAssignment, _Sampler]] = {}
         self._transport = transport
 
-    def _refresh(self, client_factory: Callable[[], Client]):
+    @staticmethod
+    def _fetch_assignments(client_factory: Callable[[], Client]) -> ListedAssignments:
+        client = client_factory()
+        with closing(client.session):
+            # Use the CLI's assignments wire model with a bounded GET. The
+            # response contains private runtime proxy credentials.
+            response = client.session.get(
+                f"{client.colab_domain.rstrip('/')}{TUN_ENDPOINT}/assignments",
+                params={"authuser": "0"}, headers={"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"},
+                timeout=TIMEOUT, allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise RuntimeError("Colab assignment list unavailable")
+            return ListedAssignments.model_validate_json(response.text.removeprefix(XSSI_PREFIX))
+
+    def _ensure_fresh(self, client_factory: Callable[[], Client]) -> None:
+        with self._cond:
+            while True:
+                if time.monotonic() < self._expires:
+                    return
+                if not self._refreshing:
+                    self._refreshing = True
+                    break
+                self._cond.wait()
+        listed: ListedAssignments | None = None
         try:
-            client = client_factory()
-            with closing(client.session):
-                # Use the CLI's assignments wire model with a bounded GET. The
-                # response contains private runtime proxy credentials.
-                response = client.session.get(
-                    f"{client.colab_domain.rstrip('/')}{TUN_ENDPOINT}/assignments",
-                    params={"authuser": "0"}, headers={"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"},
-                    timeout=TIMEOUT, allow_redirects=False,
-                )
-                if response.status_code != 200:
-                    raise RuntimeError("Colab assignment list unavailable")
-                listed = ListedAssignments.model_validate_json(response.text.removeprefix(XSSI_PREFIX))
-            targets = {}
-            for assignment in listed.assignments:
-                previous = self._targets.get(assignment.endpoint)
-                same_runtime = previous and previous[0].runtime_proxy_info.url == assignment.runtime_proxy_info.url
-                sampler = previous[1] if same_runtime else _Sampler(transport=self._transport)
-                targets[assignment.endpoint] = (assignment, sampler)
-            self._targets = targets
-            self._available = True
+            listed = self._fetch_assignments(client_factory)
         except (OSError, ValueError, RuntimeError, GoogleAuthError):
-            # A failed account lookup cannot establish that a card was released.
-            self._targets = {}
-            self._available = False
-        self._expires = time.monotonic() + TTL_SECONDS
+            listed = None
+        finally:
+            with self._cond:
+                if listed is not None:
+                    targets = {}
+                    for assignment in listed.assignments:
+                        previous = self._targets.get(assignment.endpoint)
+                        same_runtime = previous and previous[0].runtime_proxy_info.url == assignment.runtime_proxy_info.url
+                        sampler = previous[1] if same_runtime else _Sampler(transport=self._transport)
+                        targets[assignment.endpoint] = (assignment, sampler)
+                    self._targets = targets
+                    self._available = True
+                else:
+                    # A failed account lookup cannot establish that a card was released.
+                    self._targets = {}
+                    self._available = False
+                self._expires = time.monotonic() + TTL_SECONDS
+                self._refreshing = False
+                self._cond.notify_all()
 
     def _selection(self, selected: str | None) -> ResourceReport:
         if not self._available:
@@ -257,9 +293,8 @@ class ResourceMonitor:
         *,
         route: RouteSnapshot | None = None,
     ) -> ResourceReport:
+        self._ensure_fresh(client_factory)
         with self._lock:
-            if time.monotonic() >= self._expires:
-                self._refresh(client_factory)
             selected = endpoint or next(iter(self._targets), None)
             if selected is None or selected not in self._targets:
                 return self._selection(selected)

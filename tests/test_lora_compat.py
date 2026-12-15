@@ -315,3 +315,18 @@ def test_p1_04_token_hashing_transient_no_cache_unet_sd3_flux2_and_comfy_filter(
         {"mode": "video", "model": "demo/custom-video", "loras": [{"repo_id": "demo/qwen-card", "weight_name": FILE}]}, ""
     )[0]
     assert custom_vid["status"] == "compatible"
+
+    # 7. ModelSpec SSOT widths are wired into memory_planner and lora_compat (no unused residue).
+    from draw_studio.colab import memory_planner, model_registry
+
+    h3_spec = model_registry.MODEL_SPECS_BY_ID[model_registry.DEFAULT_VIDEO_MODEL_ID]
+    qwen_spec = model_registry.MODEL_SPECS_BY_ID[model_registry.DEFAULT_IMAGE_MODEL_ID]
+    assert memory_planner._H3_QUERY_WIDTH == h3_spec.query_width == 5376
+    assert memory_planner._H3_ATTN_WIDTH == h3_spec.attention_width == 7168
+    assert memory_planner._H3_FFN_WIDTH == h3_spec.ffn_width == 14336
+    assert compat._QWEN21_WIDTH == qwen_spec.query_width == 4096
+    assert compat._QWEN21_GATE_OUT == qwen_spec.gate_output_width == 12288
+    assert compat._H3_WIDTH == h3_spec.query_width == 5376
+    assert compat._H3_FUSED_QKV == h3_spec.fused_qkv_width == 21504
+    assert not hasattr(model_registry, "resolve_builtin_repo")
+    assert not hasattr(qwen_spec, "encoder_width")

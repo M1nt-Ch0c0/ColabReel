@@ -26,6 +26,7 @@ from typing import Any
 ENV_MARKER = Path("/content/.playground_env_v2")
 COMFY_DIR = Path("/content/ComfyUI")
 COMFY_ENV_MARKER = Path("/content/.comfy_env_v1")
+COMFY_GGUF_MARKER = Path("/content/.comfy_gguf_v1")
 COMFY_CACHE_DIR = Path("/content/comfy_cache")
 COMFY_LOG_PATH = Path("/content/comfyui.log")
 COMFY_PID_PATH = Path("/content/comfyui.pid")
@@ -136,7 +137,7 @@ def _find_comfy_pids() -> list[int]: return _worker_module("worker_comfy").find_
 def _signal_pid_or_group(pid: int, sig: int) -> None: _worker_module("worker_comfy").signal_pid_or_group(pid, sig)
 def _stop_comfy_server(reason: str = "", wait_s: float = 8.0) -> bool: return _worker_module("worker_comfy").stop_comfy_server(sys.modules[__name__], reason=reason, wait_s=wait_s)
 def _comfy_free_vram() -> None: _stop_comfy_server(reason="切换到 Diffusers")
-def ensure_comfy_env() -> None: _worker_module("worker_comfy").ensure_comfy_env(sys.modules[__name__])
+def ensure_comfy_env(*, require_gguf: bool = False) -> None: _worker_module("worker_comfy").ensure_comfy_env(sys.modules[__name__], require_gguf=require_gguf)
 def _ensure_comfy_server(vram_gb: float) -> None: _worker_module("worker_comfy").ensure_comfy_server(sys.modules[__name__], vram_gb)
 def _comfy_asset_name(spec: dict) -> str: return _worker_module("worker_comfy").comfy_asset_name(spec)
 def _download_comfy_asset(spec: dict, subdir: str, label: str, hf_token: str | None) -> str: return _worker_module("worker_comfy").download_comfy_asset(sys.modules[__name__], spec, subdir, label, hf_token)
@@ -301,6 +302,7 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             avg_s = sum(sample_dts) / len(sample_dts)
             rate_str = f"{avg_s:.1f}s/step" if avg_s >= 1.0 else f"{1.0 / max(0.001, avg_s):.2f}step/s"
             payload = {
+                "stage": "image_denoise",
                 "label": "图像去噪",
                 "pct": pct,
                 "detail": f"{done}/{steps}",
@@ -493,7 +495,7 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt) -> None:
             raise RuntimeError("Ref2VA 任务缺少指定的参考视频")
         if len(ref_paths) != int(job.get("ref_count") or 0):
             raise RuntimeError("Ref2VA 任务缺少指定的参考图")
-    last_path = _load_last_ref_path(job)
+    last_path = _load_last_ref_path(job) if job.get("has_last_image") else Path("/content/last_frame.bin")
     has_first = bool(ref_paths)
     has_last = bool(job.get("has_last_image")) and last_path.exists()
 

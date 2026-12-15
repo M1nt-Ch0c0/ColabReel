@@ -1,11 +1,12 @@
 """Tests for the decomposed Colab worker bundle, flat remote imports, LoRA rollback, ComfyUI IDs, and H3 prepare."""
 from __future__ import annotations
 
-import json
+import hashlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,11 +19,11 @@ from draw_studio.colab import (
     WORKER_SCRIPT,
     h3_execution,
     h3_runner,
-    memory_planner,
     worker,
     worker_module_names_for,
     worker_modules_for,
 )
+from draw_studio.generation.worker_bundle import build_runner_code, worker_rev
 
 
 def test_worker_bundle_manifest_and_compile():
@@ -140,41 +141,77 @@ def test_flat_content_isolated_import_simulation(tmp_path, mode, engine, probe_c
 
 
 def test_flat_content_mode_transitions_and_helper_reload(tmp_path):
-    """Verify image -> video -> comfyui -> image transitions and helper reload under flat /content/."""
+    """Execute real build_runner_code() across image -> video -> comfyui mode/helper updates."""
     flat = tmp_path / "content"
     flat.mkdir()
-    shutil.copy2(WORKER_SCRIPT, flat / "colab_worker.py")
-    for mod_path in worker_modules_for(None):
-        shutil.copy2(mod_path, flat / mod_path.name)
 
+    def stage_bundle(mode: str, engine: str, tag: str) -> tuple[str, tuple[str, ...]]:
+        worker_src = WORKER_SCRIPT.read_text(encoding="utf-8") + (
+            "\n\ndef run_job(job_path: str) -> None:\n"
+            "    print('RUNNER_TAG=' + _worker_module('worker_media')._TEST_RELOAD_TAG + '|JOB=' + job_path)\n"
+        )
+        worker_file = flat / "colab_worker.py"
+        worker_file.write_text(worker_src, encoding="utf-8")
+        mod_paths = []
+        for mod_path in worker_modules_for(mode, engine):
+            dest = flat / mod_path.name
+            src = mod_path.read_text(encoding="utf-8")
+            if mod_path.name == "worker_media.py":
+                src += f"\n_TEST_RELOAD_TAG = {tag!r}\n"
+            dest.write_text(src, encoding="utf-8")
+            mod_paths.append(dest)
+        rev = worker_rev(worker_file, mod_paths)
+        return rev, worker_module_names_for(mode, engine)
+
+    rev_img, mods_img = stage_bundle("image", "diffusers", "img-v1")
+    code_img = build_runner_code("hf_tok1", rev_img, mods_img)
+
+    # Stage inside a single isolated Python interpreter so build_runner_code's reload path actually executes.
     script = f"""
-import importlib, sys
-sys.path.insert(0, {str(flat)!r})
+import pathlib, sys
+flat = pathlib.Path({str(flat)!r})
+sys.path.insert(0, str(flat))
+ns = {{}}
+exec({code_img!r}, ns)
 import colab_worker
+assert colab_worker._LOADED_REV == {rev_img!r}
+assert colab_worker._worker_module("image_offload").__package__ == ""
+"""
+    # Compute stage 2 artifacts in another temp dir so stage 1 runs first, then overwrite in-process.
+    stage2_dir = tmp_path / "stage2"
+    stage2_dir.mkdir()
+    worker_src2 = WORKER_SCRIPT.read_text(encoding="utf-8") + (
+        "\n\ndef run_job(job_path: str) -> None:\n"
+        "    print('RUNNER_TAG=' + _worker_module('worker_media')._TEST_RELOAD_TAG + '|JOB=' + job_path)\n"
+    )
+    (stage2_dir / "colab_worker.py").write_text(worker_src2, encoding="utf-8")
+    mod_paths2 = []
+    for mod_path in worker_modules_for("video", "diffusers"):
+        dest = stage2_dir / mod_path.name
+        src = mod_path.read_text(encoding="utf-8")
+        if mod_path.name == "worker_media.py":
+            src += "\n_TEST_RELOAD_TAG = 'vid-v2-reloaded'\n"
+        dest.write_text(src, encoding="utf-8")
+        mod_paths2.append(dest)
+    rev_vid = worker_rev(stage2_dir / "colab_worker.py", mod_paths2)
+    assert rev_vid != rev_img
+    code_vid = build_runner_code("hf_tok2", rev_vid, worker_module_names_for("video", "diffusers"))
 
-# Exercise image -> video -> comfyui -> image helper imports & reload
-m_img = colab_worker._worker_module("image_offload")
-m_vid = colab_worker._worker_module("h3_runner")
-m_comfy = colab_worker._worker_module("worker_comfy")
-assert m_img.__package__ == "" and m_vid.__package__ == "" and m_comfy.__package__ == ""
-
-# Simulate worker revision update: evict helpers + reload colab_worker
-for name in ("worker_cache", "worker_loras", "worker_media", "worker_comfy", "model_registry",
-             "memory_planner", "h3_telemetry", "h3_execution", "h3_runner", "image_offload", "qwen_image"):
-    sys.modules.pop(name, None)
-importlib.invalidate_caches()
-colab_worker = importlib.reload(colab_worker)
-assert colab_worker._resolve_video_repo("minimax-h3") == "MiniMaxAI/MiniMax-H3"
-g, _ = colab_worker._build_comfy_prompt(
-    {{"prompt": "p", "comfy": {{"template": "flux"}}}},
-    {{"diffusion": "d.safetensors", "text_encoder": "t.safetensors", "vae": "v.safetensors", "loras": []}},
-    has_ref=False,
-)
-assert g["26"]["class_type"] == "KSampler"
+    script += f"""
+import shutil
+for p in pathlib.Path({str(stage2_dir)!r}).iterdir():
+    shutil.copyfile(p, flat / p.name)
+exec({code_vid!r}, {{}})
+import colab_worker as cw2
+assert cw2._LOADED_REV == {rev_vid!r}
+assert cw2._worker_module("h3_runner").__package__ == ""
+assert cw2._resolve_video_repo("minimax-h3") == "MiniMaxAI/MiniMax-H3"
 print("TRANSITION_RELOAD_OK")
 """
     proc = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=20)
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "RUNNER_TAG=img-v1|JOB=/content/job.json" in proc.stdout
+    assert "RUNNER_TAG=vid-v2-reloaded|JOB=/content/job.json" in proc.stdout
     assert "TRANSITION_RELOAD_OK" in proc.stdout
 
 
@@ -564,10 +601,18 @@ def test_h3_prepare_second_select_value_error_and_auto_int8_bounded_reload(tmp_p
     cache2 = dict(key=None, pipe=None, manager=None, plan=None, loras=[])
     loads = []
     layout_installs = []
+    first_pipe_ref = None
+    first_alive_before_second_load = []
 
     def fake_read(wf, tok, prec, *a, **kw):
+        nonlocal first_pipe_ref
+        if len(loads) == 1 and first_pipe_ref is not None:
+            first_alive_before_second_load.append(first_pipe_ref() is not None)
         loads.append(prec)
-        return MeasuredPipe(prec), SimpleNamespace(_components={})
+        pipe_obj = MeasuredPipe(prec)
+        if len(loads) == 1:
+            first_pipe_ref = weakref.ref(pipe_obj)
+        return pipe_obj, SimpleNamespace(_components={})
 
     class FakeLayout:
         def __init__(self, pipe, den, plan, spool, early):
@@ -592,6 +637,7 @@ def test_h3_prepare_second_select_value_error_and_auto_int8_bounded_reload(tmp_p
     pipe_out, plan_out = attempt2.prepare([], None, tmp_path / "missing.bin", None, [])
 
     assert len(loads) == 2 and loads[0] == "bf16" and loads[1] != "bf16"
+    assert first_alive_before_second_load == [False], "BF16 pipeline remained strongly referenced before INT8 reload!"
     assert pipe_out.precision_tag == plan_out["precision"] == loads[1]
     assert len(layout_installs) == 1 and layout_installs[0][0] == layout_installs[0][1] == loads[1]
     assert any(ev == "replan" and fields.get("reason") == "measured_weights_precision_change" for ev, fields in events2)
@@ -601,3 +647,115 @@ def test_h3_prepare_second_select_value_error_and_auto_int8_bounded_reload(tmp_p
     assert cache2["pipe"] is pipe_out and cache2["plan"] is plan_out and cache2["h3_layout"] is not None
     # Clean up committed spool
     cache2["h3_layout"].close(discard=True)
+
+
+def test_worker_media_rejects_mismatched_and_missing_ref_sha256(tmp_path, monkeypatch):
+    content_dir = tmp_path / "content"
+    content_dir.mkdir()
+    ref_cache = content_dir / "ref_cache"
+    monkeypatch.setattr(worker, "REF_CACHE_DIR", ref_cache)
+    orig_path = worker.Path
+    monkeypatch.setattr(
+        worker,
+        "Path",
+        lambda p: content_dir / p[len("/content/"):] if str(p).startswith("/content/") else orig_path(p),
+    )
+
+    good_bytes = b"expected-reference-image"
+    stale_bytes = b"stale-previous-job-image"
+    good_h = hashlib.sha256(good_bytes).hexdigest()
+
+    # Fallback reference_0.bin has stale bytes -> must reject with REF_HASH_MISMATCH.
+    (content_dir / "reference_0.bin").write_bytes(stale_bytes)
+    with pytest.raises(RuntimeError, match="REF_HASH_MISMATCH"):
+        worker._load_ref_paths({"has_image": True, "ref_count": 1, "ref_hashes": [good_h]})
+
+    # Missing reference file when digest expected -> must also reject with REF_HASH_MISMATCH.
+    (content_dir / "reference_0.bin").unlink()
+    with pytest.raises(RuntimeError, match="REF_HASH_MISMATCH"):
+        worker._load_ref_paths({"has_image": True, "ref_count": 1, "ref_hashes": [good_h]})
+
+    # Fallback last_frame.bin has stale bytes -> must reject with REF_HASH_MISMATCH.
+    (content_dir / "last_frame.bin").write_bytes(stale_bytes)
+    with pytest.raises(RuntimeError, match="REF_HASH_MISMATCH"):
+        worker._load_last_ref_path({"has_last_image": True, "last_ref_hash": good_h})
+
+    # Missing last_frame.bin when digest expected -> must reject with REF_HASH_MISMATCH.
+    (content_dir / "last_frame.bin").unlink()
+    with pytest.raises(RuntimeError, match="REF_HASH_MISMATCH"):
+        worker._load_last_ref_path({"has_last_image": True, "last_ref_hash": good_h})
+
+    # Corrupted cached file under ref_cache/<hash>.bin is detected, removed, and rejected.
+    ref_cache.mkdir(parents=True, exist_ok=True)
+    corrupt_cached = ref_cache / f"{good_h}.bin"
+    corrupt_cached.write_bytes(stale_bytes)
+    with pytest.raises(RuntimeError, match="REF_HASH_MISMATCH"):
+        worker._load_ref_paths({"has_image": True, "ref_count": 1, "ref_hashes": [good_h]})
+    assert not corrupt_cached.exists()
+
+
+def test_apply_loras_requires_set_adapters_for_non_unit_scale_and_multi_adapter(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    def fake_download(repo_id, filename, **kwargs):
+        p = tmp_path / "loras" / repo_id.replace("/", "_") / filename
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"weights")
+        return str(p)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    monkeypatch.setattr(worker, "LORAS_DIR", tmp_path / "loras")
+
+    # Pipeline with load_lora_weights + unload_lora_weights but NO set_adapters.
+    class NoScalePipe:
+        def __init__(self):
+            self.loaded = []
+            self.unloaded = 0
+
+        def load_lora_weights(self, *args, **kwargs):
+            self.loaded.append((args, kwargs))
+
+        def unload_lora_weights(self):
+            self.unloaded += 1
+
+    cache = dict(key="img", pipe=NoScalePipe(), manager=None, plan=None, loras=[], comfy_sig=None)
+    monkeypatch.setattr(worker, "_CACHE", cache)
+
+    # Non-unit scale (0.25) without set_adapters must fail, roll back, and NOT pollute cache["loras"].
+    with pytest.raises(RuntimeError, match="set_adapters|权重"):
+        worker._apply_loras(cache["pipe"], [{"repo_id": "owner/a", "weight_name": "a.safetensors", "scale": 0.25}], None)
+    assert cache["loras"] == []
+    assert cache["pipe"].unloaded == 1
+
+    # Multiple adapters (even at scale=1.0) without set_adapters must also fail and roll back.
+    with pytest.raises(RuntimeError, match="set_adapters|权重"):
+        worker._apply_loras(
+            cache["pipe"],
+            [
+                {"repo_id": "owner/a", "weight_name": "a.safetensors", "scale": 1.0},
+                {"repo_id": "owner/b", "weight_name": "b.safetensors", "scale": 1.0},
+            ],
+            None,
+        )
+    assert cache["loras"] == []
+    assert cache["pipe"].unloaded == 2
+
+    # Pipeline with neither set_adapters nor unload/delete must clear the cached pipeline on failure.
+    class UnrollbackablePipe:
+        def load_lora_weights(self, *args, **kwargs):
+            return None
+
+    cleared = []
+    cache2 = dict(key="img", pipe=UnrollbackablePipe(), manager=None, plan=None, loras=[], comfy_sig=None)
+    monkeypatch.setattr(worker, "_CACHE", cache2)
+    monkeypatch.setattr(worker, "_clear_cache", lambda: (cleared.append(True), cache2.update(pipe=None, loras=[])))
+    with pytest.raises(RuntimeError, match="set_adapters|权重"):
+        worker._apply_loras(cache2["pipe"], [{"repo_id": "owner/a", "weight_name": "a.safetensors", "scale": 0.5}], None)
+    assert cleared == [True]
+    assert cache2["pipe"] is None and cache2["loras"] == []
+
+
+def test_worker_image_progress_payload_includes_structured_stage():
+    src = WORKER_SCRIPT.read_text(encoding="utf-8")
+    assert '"stage": "image_denoise"' in src
+    assert '"label": "图像去噪"' in src

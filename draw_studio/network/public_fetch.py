@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import re
 import socket
@@ -21,7 +22,16 @@ from urllib3.util import parse_url
 
 from .. import __version__
 from ..logs import redact_secrets
-from .routes import ProxyTransport, RouteSnapshot
+from .routes import ProxyBlockedError, ProxyTransport, RouteSnapshot
+from .transport import (
+    default_ca_bundle,
+    ensure_route_allowed,
+    proxies_for_url,
+    system_route_snapshot,
+)
+
+_LOG = logging.getLogger(__name__)
+_ORIG_REQUESTS_SESSION = requests.Session
 
 MAX_WEB_REDIRECTS = 8
 _LOCAL_HOSTS = frozenset({
@@ -101,7 +111,7 @@ def _parse_and_validate_url(raw_url: str) -> tuple[str, str, str, int, str, str,
         raise ValueError("URL 端口格式无效") from exc
     if parsed_port is not None and not 1 <= parsed_port <= 65535:
         raise ValueError("URL 端口格式无效")
-    port = parsed_port or (443 if scheme == "https" else 80)
+    port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
 
     raw_host = parsed.hostname
     if "%" in raw_host:
@@ -204,9 +214,12 @@ class ResolvedTarget:
         if scheme != self.scheme or not parsed.hostname:
             return False
         try:
-            port = parsed.port or (443 if scheme == "https" else 80)
+            parsed_port = parsed.port
         except ValueError:
             return False
+        if parsed_port is not None and not 1 <= parsed_port <= 65535:
+            return False
+        port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
         raw_host = parsed.hostname.strip(".").strip("[]").lower()
         try:
             host = str(ipaddress.ip_address(raw_host))
@@ -277,73 +290,6 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     return resolve_public_target(raw_url, resolve_dns=resolve_dns).url
 
 
-def _should_bypass_host(hostname: str, port: int, bypass_entries: tuple[str, ...]) -> bool:
-    if not bypass_entries:
-        return False
-    host_l = hostname.lower().strip("[]")
-    try:
-        host_ip = ipaddress.ip_address(host_l)
-    except ValueError:
-        host_ip = None
-    for raw in bypass_entries:
-        item = raw.strip().lower()
-        if not item:
-            continue
-        if item == "*":
-            return True
-        if "/" in item and host_ip is not None:
-            try:
-                if host_ip in ipaddress.ip_network(item, strict=False):
-                    return True
-            except ValueError:
-                pass
-            continue
-        entry_host = item
-        entry_port: int | None = None
-        if item.startswith("["):
-            bracket_end = item.find("]")
-            if bracket_end > 0:
-                entry_host = item[1:bracket_end]
-                rest = item[bracket_end + 1:]
-                if rest.startswith(":") and rest[1:].isdigit():
-                    entry_port = int(rest[1:])
-        elif item.count(":") == 1:
-            h_part, p_part = item.rsplit(":", 1)
-            if p_part.isdigit():
-                entry_host, entry_port = h_part, int(p_part)
-        if entry_port is not None and entry_port != port:
-            continue
-        if host_ip is not None:
-            try:
-                if host_ip == ipaddress.ip_address(entry_host):
-                    return True
-            except ValueError:
-                pass
-        clean = entry_host.lstrip(".")
-        if not clean:
-            continue
-        if host_l == clean or host_l.endswith("." + clean):
-            return True
-    return False
-
-
-def _read_env_proxies(target: ResolvedTarget) -> dict[str, str]:
-    """Read proxy settings from os.environ purely read-only (never mutating os.environ)."""
-    no_proxy_raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    bypass = tuple(part.strip() for part in no_proxy_raw.split(",") if part.strip())
-    if _should_bypass_host(target.hostname, target.port, bypass):
-        return {}
-    http_proxy = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or ""
-    https_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
-    all_proxy = os.environ.get("ALL_PROXY") or os.environ.get("all_proxy") or ""
-    proxies: dict[str, str] = {}
-    if http_proxy or all_proxy:
-        proxies["http"] = http_proxy or all_proxy
-    if https_proxy or all_proxy:
-        proxies["https"] = https_proxy or all_proxy
-    return proxies
-
-
 def _resolve_proxies(
     target: ResolvedTarget,
     *,
@@ -351,24 +297,21 @@ def _resolve_proxies(
     route: RouteSnapshot | None = None,
 ) -> dict[str, str]:
     if transport is not None:
-        if transport.should_bypass(target.url, route):
+        active_route = transport.snapshot() if route is None else route
+        ensure_route_allowed(active_route)
+        if transport.should_bypass(target.url, active_route):
             return {}
-        return dict(transport.proxies_for(target.url, route) or {})
-    if route is not None:
-        if _should_bypass_host(target.hostname, target.port, route.bypass):
-            return {}
-        proxies: dict[str, str] = {}
-        if route.http:
-            proxies["http"] = route.http
-        if route.https:
-            proxies["https"] = route.https
-        return proxies
-    return _read_env_proxies(target)
+        return dict(transport.proxies_for(target.url, active_route) or {})
+    active_route = system_route_snapshot() if route is None else route
+    ensure_route_allowed(active_route)
+    return proxies_for_url(target.url, active_route)
 
 
-def _default_verify() -> bool | str:
-    ca_bundle = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or "").strip()
-    return ca_bundle if ca_bundle else True
+class _SingleHopSession(requests.Session):
+    """Single-hop Session that prevents requests from draining 3xx redirect bodies."""
+
+    def resolve_redirects(self, *args: Any, **kwargs: Any):  # type: ignore[override]
+        return iter(())
 
 
 class _PinnedHttpTunnelConnection(HTTPConnection):
@@ -512,6 +455,8 @@ class PinnedAdapter(HTTPAdapter):
         proxy_url = parse_url(proxy)
         if not proxy_url.host:
             raise requests.exceptions.InvalidProxyURL("Malformed proxy URL: missing host")
+        if proxy_url.port is not None and not 1 <= proxy_url.port <= 65535:
+            raise requests.exceptions.InvalidProxyURL(f"Invalid proxy port: {proxy_url.port}")
         proxy_scheme = (proxy_url.scheme or "http").lower()
 
         if proxy_scheme in {"socks4", "socks4a"}:
@@ -531,7 +476,10 @@ class PinnedAdapter(HTTPAdapter):
                 proxy_manager = self.proxy_manager_for(proxy)
                 return proxy_manager.connection_from_host(**host_params, pool_kwargs=pool_kwargs)
             # HTTP origin over HTTP(S) proxy: force numeric CONNECT tunnel (fail closed if proxy rejects CONNECT).
-            proxy_port = proxy_url.port or (443 if proxy_scheme == "https" else 80)
+            default_port = 443 if proxy_scheme == "https" else 80
+            proxy_port = proxy_url.port if proxy_url.port is not None else default_port
+            if proxy_port <= 0 or proxy_port > 65535:
+                raise requests.exceptions.InvalidProxyURL(f"Invalid proxy port: {proxy_port}")
             pool = _PinnedHttpTunnelPool(
                 proxy_url.host,
                 proxy_port,
@@ -552,8 +500,8 @@ class PinnedAdapter(HTTPAdapter):
             pool = self._tunnel_pools.pop()
             try:
                 pool.close()
-            except Exception:
-                pass
+            except (OSError, urllib3.exceptions.HTTPError) as exc:
+                _LOG.debug("Failed to close pinned HTTP tunnel pool: %s", exc)
 
 
 def _select_candidate_ips(target: ResolvedTarget, proxy_url: str | None) -> tuple[str, ...]:
@@ -587,10 +535,15 @@ def fetch_public_bytes(
     }
     total_timeout = max(0.5, float(timeout))
     deadline = time.monotonic() + total_timeout
-    tls_verify = _default_verify() if verify is None else verify
+    tls_verify = default_ca_bundle() if verify is None else verify
     if not tls_verify:
         raise ValueError("安全拦截：禁止关闭公网抓取 TLS 证书校验")
-    make_session = session_factory or requests.Session
+    if session_factory is None:
+        make_session = _SingleHopSession if requests.Session is _ORIG_REQUESTS_SESSION else requests.Session
+    elif session_factory is _ORIG_REQUESTS_SESSION:
+        make_session = _SingleHopSession
+    else:
+        make_session = session_factory
 
     try:
         for _ in range(MAX_WEB_REDIRECTS + 1):
@@ -601,7 +554,6 @@ def fetch_public_bytes(
             proxies = _resolve_proxies(target, transport=transport, route=route)
             selected_proxy = select_proxy(target.url, proxies)
             candidate_ips = _select_candidate_ips(target, selected_proxy)
-            req_timeout = (min(10.0, remaining), remaining)
             hop_headers = {**base_headers, "Host": target.authority}
 
             last_conn_err: requests.RequestException | None = None
@@ -629,9 +581,9 @@ def fetch_public_bytes(
                                 verify=tls_verify,
                             ) as resp:
                                 if resp.status_code in {301, 302, 303, 307, 308}:
-                                    location = resp.headers.get("Location")
+                                    location = (resp.headers.get("Location") or "").strip()
                                     if not location:
-                                        resp.raise_for_status()
+                                        raise ValueError(f"重定向响应缺少 Location（HTTP {resp.status_code}）")
                                     redirect_next = urllib.parse.urljoin(hop_target.url, location)
                                     break
                                 resp.raise_for_status()
@@ -664,6 +616,8 @@ def fetch_public_bytes(
                 continue
             if last_conn_err is not None:
                 raise last_conn_err
+    except ProxyBlockedError:
+        raise
     except requests.RequestException as exc:
         raise RuntimeError(sanitize_fetch_error(str(exc))[:300]) from exc
     raise ValueError("远端链接重定向次数过多")

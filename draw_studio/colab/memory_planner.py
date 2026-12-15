@@ -6,9 +6,18 @@ from itertools import chain, product
 import math
 from typing import Protocol
 
+if __package__:
+    from . import model_registry
+else:
+    import model_registry
+
 
 GIB = 1024 ** 3
 PRECISIONS = ("bf16", "int8_encoder", "int8_denoiser", "int8_both", "auto_int8")
+_H3_SPEC = model_registry.MODEL_SPECS_BY_ID[model_registry.DEFAULT_VIDEO_MODEL_ID]
+_H3_QUERY_WIDTH = _H3_SPEC.query_width or 5376
+_H3_ATTN_WIDTH = _H3_SPEC.attention_width or 7168
+_H3_FFN_WIDTH = _H3_SPEC.ffn_width or 14336
 
 
 def collect_storage_bytes(module, *, recurse=True, device=None):
@@ -216,9 +225,9 @@ def h3_activation(enc: int, den: int, chunk: int, capture: bool) -> tuple[float,
     # Full hidden-state recording and a single requested layer have different lifetimes.
     mlp_e = 4 * (min(enc, chunk) if chunk else enc) * 25600 + (enc * 5120 if chunk else 0)
     e = 2.0 + 1.15 * (mlp_e + (8 if capture else 71) * enc * 5120) * 2 / GIB
-    ffn = 4 * den * 14336 if not chunk else 4 * min(den, chunk) * 14336 + den * 5376
-    qkv = 3.5 * den * 7168
-    d = 2.5 + 1.15 * (max(ffn, qkv) + 6 * den * 5376) * 2 / GIB
+    ffn = 4 * den * _H3_FFN_WIDTH if not chunk else 4 * min(den, chunk) * _H3_FFN_WIDTH + den * _H3_QUERY_WIDTH
+    qkv = 3.5 * den * _H3_ATTN_WIDTH
+    d = 2.5 + 1.15 * (max(ffn, qkv) + 6 * den * _H3_QUERY_WIDTH) * 2 / GIB
     return e, d
 
 
@@ -275,8 +284,8 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
     old = (cached or {}).get("signature")
     grouped = "group_files" in ((cached or {}).get("disk_backing") or {}).values()
     # Dense projections, SwiGLU and full attention share the same packed sequence across placements.
-    projection_flops = 2 * rows * (4 * 5376 * 7168 + 3 * 5376 * 14336)
-    attention_flops = 4 * rows * rows * 7168
+    projection_flops = 2 * rows * (4 * _H3_QUERY_WIDTH * _H3_ATTN_WIDTH + 3 * _H3_QUERY_WIDTH * _H3_FFN_WIDTH)
+    attention_flops = 4 * rows * rows * _H3_ATTN_WIDTH
     base_step = .45 + block_count * (projection_flops / (hw.gemm_tflops * 1e12)
                                     + attention_flops / (hw.attention_tflops * 1e12))
     encode = 2. + (enc / 1000) ** 1.3

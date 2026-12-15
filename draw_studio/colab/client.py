@@ -46,9 +46,11 @@ from colab_cli.state import SessionState, StateStore
 from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..network.routes import ProxyTransport, RouteSnapshot
+from ..network.transport import default_ca_bundle, ensure_route_allowed
 from .jupyter_transport import (
     RoutedColabRuntime as ColabRuntime,
     RoutedContentsClient as ContentsClient,
+    apply_default_timeout,
     configure_session,
     create_session,
     proxies_for_route,
@@ -58,6 +60,7 @@ from .resources import ResourceMonitor, ResourceReport
 
 TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 STATUS_TTL_SECONDS = 15.0
+OAUTH_HTTP_TIMEOUT: tuple[float, float] = (10.0, 30.0)
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 TQDM_RE = re.compile(
     r"^(?:(?P<label>[^|\r\n]*?)\s*:?\s*)?(?P<pct>\d{1,3})%\|[^|\r\n]*\|\s*(?P<detail>[^\[\r\n]*?)\s*(?P<rate>\[[^\]\r\n]*\])?\s*$"
@@ -169,13 +172,17 @@ class _RoutedAuthorizedSession(AuthorizedSession):
         self._route = route
         self._transport = transport
         self._owned_refresh_session = refresh_session or create_session(transport, route)
+        apply_default_timeout(self._owned_refresh_session, OAUTH_HTTP_TIMEOUT)
         super().__init__(credentials, auth_request=Request(self._owned_refresh_session))
         self.trust_env = False
+        if self.verify is True:
+            self.verify = default_ca_bundle()
 
     def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
         if not kwargs.get("proxies") and request.url:
             if self._transport is not None:
                 eff = self._route if self._route is not None else self._transport.snapshot()
+                ensure_route_allowed(eff)
                 kwargs["proxies"] = (
                     {}
                     if self._transport.should_bypass(request.url, eff)
@@ -183,6 +190,7 @@ class _RoutedAuthorizedSession(AuthorizedSession):
                 )
             else:
                 eff = resolve_route(None, self._route)
+                ensure_route_allowed(eff)
                 kwargs["proxies"] = proxies_for_route(request.url, eff)
         return super().send(request, **kwargs)
 
@@ -274,6 +282,9 @@ class ColabBackend:
         self._store = StateStore(str(self.sessions_path))
         self._sessions_lock = threading.RLock()
         self._auth_lock = threading.Lock()
+        self._auth_cond = threading.Condition(self._auth_lock)
+        self._auth_generation: int = 0
+        self._refresh_creds_in_flight: bool = False
         self._pending_flow: Optional[InstalledAppFlow] = None
         self._pending_flow_at: float = 0.0
         self._email_cache: str = ""
@@ -435,64 +446,99 @@ class ColabBackend:
                 pass
 
     def start_oauth(self) -> str:
+        client_config = _load_bundled_oauth_config()
+        flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
+        flow.redirect_uri = REMOTE_REDIRECT_URI
+        auth_url, _ = flow.authorization_url(
+            prompt="consent",
+            access_type="offline",
+            token_usage="remote",
+        )
+        route = self._route_for()
+        configure_session(
+            flow.oauth2session,
+            self._transport,
+            route,
+            default_timeout=OAUTH_HTTP_TIMEOUT,
+        )
         with self._auth_lock:
-            self._close_flow(self._pending_flow)
-            client_config = _load_bundled_oauth_config()
-            flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
-            configure_session(flow.oauth2session, self._transport, self._route_for())
-            flow.redirect_uri = REMOTE_REDIRECT_URI
-            auth_url, _ = flow.authorization_url(
-                prompt="consent",
-                access_type="offline",
-                token_usage="remote",
-            )
+            old_flow = self._pending_flow
             self._pending_flow = flow
             self._pending_flow_at = time.time()
-            return auth_url
+        self._close_flow(old_flow)
+        return auth_url
 
     def complete_oauth(self, code: str) -> dict:
         code = code.strip()
         if not code:
             raise ColabOAuthError("授权码不能为空")
+        flow: Optional[InstalledAppFlow] = None
+        expired_flow: Optional[InstalledAppFlow] = None
         with self._auth_lock:
             if self._pending_flow is None or time.time() - self._pending_flow_at > 900:
-                self._close_flow(self._pending_flow)
+                expired_flow = self._pending_flow
                 self._pending_flow = None
-                raise ColabOAuthError("授权会话已失效（可能已超时或服务重启），请重新获取授权链接")
-            flow = self._pending_flow
-            route = self._route_for()
-            configure_session(flow.oauth2session, self._transport, route)
-            try:
-                flow.fetch_token(code=code)
-            except Exception as exc:
-                msg = _classify_oauth_error(exc)
-                detail = next((getattr(e, "error", "") for e in _iter_exceptions(exc) if getattr(e, "error", "")), "") or type(exc).__name__
-                self.log(f"Google Colab 授权失败：{msg} ({detail})")
-                raise ColabOAuthError(msg) from exc
-            creds = flow.credentials
-            _write_private(self.token_path, creds.to_json())
+            else:
+                flow = self._pending_flow
+                auth_gen = self._auth_generation
+                route = self._route_for()
+                transport = self._transport
+        if flow is None:
+            self._close_flow(expired_flow)
+            raise ColabOAuthError("授权会话已失效（可能已超时或服务重启），请重新获取授权链接")
+        configure_session(
+            flow.oauth2session,
+            transport,
+            route,
+            default_timeout=OAUTH_HTTP_TIMEOUT,
+        )
+        try:
+            flow.fetch_token(code=code)
+        except Exception as exc:
+            msg = _classify_oauth_error(exc)
+            detail = next((getattr(e, "error", "") for e in _iter_exceptions(exc) if getattr(e, "error", "")), "") or type(exc).__name__
+            self.log(f"Google Colab 授权失败：{msg} ({detail})")
+            raise ColabOAuthError(msg) from exc
+        creds = flow.credentials
+        creds_json = creds.to_json()
+        email = self._fetch_email(creds, transport=transport, route=route)
+        with self._auth_cond:
+            if self._auth_generation != auth_gen or self._pending_flow is not flow:
+                self._close_flow(flow)
+                raise ColabOAuthError("授权过程中会话已重置或已退出登录，请重新获取授权链接")
+            _write_private(self.token_path, creds_json)
             self._resource_monitor = ResourceMonitor(transport=self._transport)
             self._pending_flow = None
-            self._close_flow(flow)
-            self._email_cache = self._fetch_email(creds, transport=self._transport, route=route)
+            self._email_cache = email
+            self._auth_generation += 1
+            self._auth_cond.notify_all()
+        self._close_flow(flow)
         self.invalidate_status()
-        self.log(f"Google Colab 已授权：{self._email_cache or 'ok'}")
+        self.log(f"Google Colab 已授权：{email or 'ok'}")
         return self.status_report(force=True, blocking=True)
 
     def logout(self) -> None:
-        with self._auth_lock:
+        with self._auth_cond:
+            self._auth_generation += 1
             self.token_path.unlink(missing_ok=True)
             self._resource_monitor = ResourceMonitor(transport=self._transport)
-            self._close_flow(self._pending_flow)
+            old_flow = self._pending_flow
             self._pending_flow = None
             self._email_cache = ""
+            self._auth_cond.notify_all()
+        self._close_flow(old_flow)
         with self._status_lock:
+            self._status_generation += 1
             self._status_cache = None
             self._status_at = 0.0
         self.log("已清除本机保存的 Google Colab 授权凭据")
 
     def _load_credentials(self, route: RouteSnapshot | None = None) -> Credentials:
-        with self._auth_lock:
+        with self._auth_cond:
+            while self._refresh_creds_in_flight:
+                if not self.token_path.exists():
+                    raise RuntimeError("尚未连接 Google Colab，请先在「设置」里完成授权")
+                self._auth_cond.wait()
             if not self.token_path.exists():
                 raise RuntimeError("尚未连接 Google Colab，请先在「设置」里完成授权")
             try:
@@ -500,22 +546,43 @@ class ColabBackend:
                 creds = Credentials.from_authorized_user_info(data, PUBLIC_SCOPES)
             except Exception as exc:
                 raise RuntimeError(f"Colab 凭据文件损坏，请重新授权：{exc}") from exc
+            auth_gen = self._auth_generation
             eff_route = self._route_for(route=route)
-            if not creds.valid:
-                if creds.expired and creds.refresh_token:
-                    try:
-                        with closing(create_session(self._transport, eff_route)) as refresh_session:
-                            creds.refresh(Request(refresh_session))
-                        _write_private(self.token_path, creds.to_json())
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Colab 凭据刷新失败，请重新授权：{exc}"
-                        ) from exc
-                else:
+            transport = self._transport
+            need_refresh = not creds.valid
+            need_email = not self._email_cache
+            if need_refresh:
+                if not (creds.expired and creds.refresh_token):
                     raise RuntimeError("Colab 凭据已失效且无 refresh_token，请重新授权")
-            if not self._email_cache:
-                self._email_cache = self._fetch_email(creds, transport=self._transport, route=eff_route)
-            return creds
+                self._refresh_creds_in_flight = True
+
+        if need_refresh:
+            try:
+                with closing(create_session(transport, eff_route)) as refresh_session:
+                    apply_default_timeout(refresh_session, OAUTH_HTTP_TIMEOUT)
+                    creds.refresh(Request(refresh_session))
+                creds_json = creds.to_json()
+            except Exception as exc:
+                with self._auth_cond:
+                    self._refresh_creds_in_flight = False
+                    self._auth_cond.notify_all()
+                raise RuntimeError(f"Colab 凭据刷新失败，请重新授权：{exc}") from exc
+            with self._auth_cond:
+                try:
+                    if self._auth_generation != auth_gen or not self.token_path.exists():
+                        raise RuntimeError("Colab 授权已清除，已丢弃过期刷新凭据")
+                    _write_private(self.token_path, creds_json)
+                finally:
+                    self._refresh_creds_in_flight = False
+                    self._auth_cond.notify_all()
+
+        if need_email:
+            email = self._fetch_email(creds, transport=transport, route=eff_route)
+            if email:
+                with self._auth_lock:
+                    if self._auth_generation == auth_gen and not self._email_cache:
+                        self._email_cache = email
+        return creds
 
     @staticmethod
     def _fetch_email(
@@ -530,6 +597,7 @@ class ColabBackend:
                     "https://www.googleapis.com/oauth2/v3/tokeninfo",
                     params={"access_token": creds.token},
                     timeout=10,
+                    allow_redirects=False,
                 )
                 if resp.ok:
                     return str(resp.json().get("email") or "")
@@ -1307,7 +1375,13 @@ class ColabBackend:
         for attempt in range(2):
             try:
                 with closing(create_session(self._transport, route)) as http:
-                    return http.request(method, url, headers=headers, timeout=timeout)
+                    return http.request(
+                        method,
+                        url,
+                        headers=headers,
+                        timeout=timeout,
+                        allow_redirects=False,
+                    )
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
                 if attempt == 0:
                     time.sleep(0.8)
@@ -1514,12 +1588,16 @@ class ColabBackend:
                     if isinstance(pinfo, dict) and "pct" in pinfo:
                         if progress_cb:
                             try:
-                                progress_cb({
+                                payload = {
                                     "label": str(pinfo.get("label") or "")[:80],
                                     "pct": pinfo.get("pct"),
                                     "detail": str(pinfo.get("detail") or "")[:80],
                                     "rate": str(pinfo.get("rate") or "")[:60],
-                                })
+                                }
+                                stage = str(pinfo.get("stage") or "").strip()[:40]
+                                if stage:
+                                    payload["stage"] = stage
+                                progress_cb(payload)
                             except (TypeError, ValueError, RuntimeError):
                                 pass
                         return

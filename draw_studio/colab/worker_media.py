@@ -28,6 +28,19 @@ def cache_ref_blob(worker: Any, src: Path, expected_hash: str) -> Path:
     return cached
 
 
+def _verified_cached_blob(worker: Any, expected_hash: str) -> Path | None:
+    cached = worker.REF_CACHE_DIR / f"{expected_hash}.bin"
+    if cached.is_file() and cached.stat().st_size > 0:
+        actual = hashlib.sha256(cached.read_bytes()).hexdigest()
+        if actual == expected_hash:
+            return cached
+        try:
+            cached.unlink()
+        except OSError:
+            pass
+    return None
+
+
 def load_ref_paths(worker: Any, job: dict) -> list[Path]:
     if not job.get("has_image"):
         return []
@@ -38,8 +51,8 @@ def load_ref_paths(worker: Any, job: dict) -> list[Path]:
         for idx in range(ref_count):
             h = valid_sha256_hex(ref_hashes[idx]) if idx < len(ref_hashes) else ""
             if h:
-                cached = worker.REF_CACHE_DIR / f"{h}.bin"
-                if cached.is_file() and cached.stat().st_size > 0:
+                cached = _verified_cached_blob(worker, h)
+                if cached is not None:
                     paths.append(cached)
                     continue
             p = worker.Path(f"/content/reference_{idx}.bin")
@@ -48,8 +61,18 @@ def load_ref_paths(worker: Any, job: dict) -> list[Path]:
                 if legacy.is_file():
                     p = legacy
             if not p.is_file():
+                if h:
+                    raise RuntimeError(
+                        f"REF_HASH_MISMATCH: 缺少任务指定的参考图 #{idx + 1}（expected={h[:12]}）"
+                    )
                 raise RuntimeError(f"缺少任务指定的参考图 #{idx + 1}，请重新提交素材")
-            if h and hashlib.sha256(p.read_bytes()).hexdigest() == h:
+            if h:
+                actual = hashlib.sha256(p.read_bytes()).hexdigest()
+                if actual != h:
+                    raise RuntimeError(
+                        f"REF_HASH_MISMATCH: 参考图 #{idx + 1} 内容校验不一致"
+                        f"（expected={h[:12]}, actual={actual[:12]}）"
+                    )
                 paths.append(cache_ref_blob(worker, p, h))
             else:
                 paths.append(p)
@@ -63,11 +86,19 @@ def load_ref_paths(worker: Any, job: dict) -> list[Path]:
 def load_last_ref_path(worker: Any, job: dict) -> Path:
     h = valid_sha256_hex(job.get("last_ref_hash"))
     if h:
-        cached = worker.REF_CACHE_DIR / f"{h}.bin"
-        if cached.is_file() and cached.stat().st_size > 0:
+        cached = _verified_cached_blob(worker, h)
+        if cached is not None:
             return cached
     last_path = worker.Path("/content/last_frame.bin")
-    if h and last_path.is_file() and hashlib.sha256(last_path.read_bytes()).hexdigest() == h:
+    if h:
+        if not last_path.is_file():
+            raise RuntimeError(f"REF_HASH_MISMATCH: 缺少任务指定的尾帧图（expected={h[:12]}）")
+        actual = hashlib.sha256(last_path.read_bytes()).hexdigest()
+        if actual != h:
+            raise RuntimeError(
+                f"REF_HASH_MISMATCH: 尾帧图内容校验不一致"
+                f"（expected={h[:12]}, actual={actual[:12]}）"
+            )
         return cache_ref_blob(worker, last_path, h)
     return last_path
 
