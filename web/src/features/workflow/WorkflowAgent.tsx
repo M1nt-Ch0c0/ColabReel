@@ -28,7 +28,7 @@ import {
 } from './agentCopy'
 import { ConflictBar } from './ConflictBar'
 import { ModelPicker } from './ModelPicker'
-import { OperationCard, operationActive, operationReconciling } from './OperationCard'
+import { OperationCard, operationActive, operationNeedsAttention, operationReconciling } from './OperationCard'
 import { publishProposalStatus, WorkflowProposal } from './ProposalCard'
 import { SessionHistoryDrawer, type PendingAction } from './SessionHistoryDrawer'
 import { buildCommands, matchModel, type SlashCommand } from './slashCommands'
@@ -180,11 +180,15 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const openAfterScope = useRef<{ scope: string; key: string } | null>(null)
 
   const [exchanges, setExchanges] = useState<Exchange[]>([])
+  const [conversationLoadedKey, setConversationLoadedKey] = useState('')
   const exchangeRef = useRef(exchanges)
   exchangeRef.current = exchanges
   const [operations, setOperations] = useState<Operation[]>([])
   const operationRef = useRef<Operation[]>([])
   const operationVersion = useRef(0)
+  const pinnedBottomIds = useRef(new Set<string>())
+  const conversationReady = !!preview || !scopeKey || !activeKey
+    || conversationLoadedKey === activeKey || exchanges.length > 0
   const [input, setInput] = useState('')
   const [sending, setBusy] = useState(false)
   const writing = exchanges.find(row => row.state === 'working')
@@ -257,9 +261,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       drafts.current.set(activeKeyRef.current, inputRef.current)
     }
     setExchanges([])
+    setConversationLoadedKey('')
     setOperations([])
     operationRef.current = []
     operationVersion.current++
+    pinnedBottomIds.current.clear()
     setPreview(null)
     setClearConfirm(false)
     setHelpNote(false)
@@ -277,19 +283,24 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       if (prevScopeRef.current) drafts.current.set(activeKeyRef.current, inputRef.current)
       prevScopeRef.current = scopeKey
       setExchanges([])
+      setConversationLoadedKey('')
       setOperations([])
       operationRef.current = []
       operationVersion.current++
+      pinnedBottomIds.current.clear()
       setPreview(null)
       setPending(null)
       pendingConfirmed.current = false
       setClearConfirm(false)
       setHelpNote(false)
+      immediateScroll.current = true
       setActiveKey(scopeKey)
       setInput(drafts.current.get(scopeKey) ?? '')
     }
     if (!scopeKey) {
       setResolvedScope('')
+      setConversationLoadedKey('')
+      pinnedBottomIds.current.clear()
       return
     }
     let alive = true
@@ -413,6 +424,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         failed = false
         if (active) {
           setExchanges(current => mergeHistory(visibleSaved, current))
+          setConversationLoadedKey(activeKey)
           const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
           for (const id of newlyLinked) seenOperations.add(id)
           if (newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))) {
@@ -420,7 +432,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           }
         }
       } catch {
-        if (active && !failed) toast(C.toast.historyFailed, 'err')
+        if (active) {
+          setConversationLoadedKey(activeKey)
+          if (!failed) toast(C.toast.historyFailed, 'err')
+        }
         failed = true
       }
       if (active && (watchPrompts || pending)) timer = window.setTimeout(load, 1200)
@@ -533,7 +548,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   useLayoutEffect(() => {
     const element = log.current
-    if (!open || tab !== 'chat' || drawerOpen || !element) return
+    if (!open || tab !== 'chat' || drawerOpen || !element || !conversationReady) return
     if (immediateScroll.current) {
       element.scrollTop = element.scrollHeight
       nearBottom.current = true
@@ -546,16 +561,18 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (nearBottom.current) {
       element.scrollTo({ top: element.scrollHeight, behavior: reduce ? 'auto' : 'smooth' })
     }
-  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce, binding.carriedChat])
+  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce, binding.carriedChat, conversationReady])
 
   function openPanel() {
     launchRect.current = launcher.current?.getBoundingClientRect() ?? null
+    immediateScroll.current = true
     setOpen(true)
     setUnread(false)
   }
 
   function close() {
     setOrigin(launchRect.current)
+    pinnedBottomIds.current.clear()
     setExchanges(rows => rows.map(row => row.fresh ? { ...row, fresh: false } : row))
     setSlashOpen(false)
     setModelOpen(false)
@@ -732,6 +749,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (consumeDraft) {
       setInput('')
       chatImages.clear(targetKey)
+    }
+    for (const opId of [...pinnedBottomIds.current]) {
+      const op = operationRef.current.find(item => item.operation_id === opId)
+      if (!op || !operationNeedsAttention(op)) pinnedBottomIds.current.delete(opId)
     }
     setExchanges(rows => [...rows, { id, user: message, answer: '', state: 'working', attachments: images, tools: [], fresh: true }])
     let original: string | undefined
@@ -1075,7 +1096,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       ])
       setPreview({
         session: s,
-        exchanges: saved.map(row => ({
+        exchanges: saved.filter(row => !row.background).map(row => ({
           ...row,
           tools: row.tools.filter(t => typeof t.name === 'string'),
           proposals: row.proposals,
@@ -1282,6 +1303,30 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const displayOperations = preview ? preview.operations : operations
   const operationsById = new Map(displayOperations.map(operation => [operation.operation_id, operation]))
   const operationOwners = new Map(displayExchanges.flatMap(item => exchangeOperationIds(item).map(id => [id, item.id] as const)))
+  const unownedOperations = conversationReady
+    ? displayOperations.filter(op => !operationOwners.has(op.operation_id)).slice().reverse()
+    : []
+  const isTrailingUnowned = (op: Operation) =>
+    operationNeedsAttention(op) || (!preview && pinnedBottomIds.current.has(op.operation_id))
+  const leadingUnownedOperations = unownedOperations.filter(op => !isTrailingUnowned(op))
+  const trailingUnownedOperations = unownedOperations.filter(isTrailingUnowned)
+
+  useEffect(() => {
+    if (!open) {
+      pinnedBottomIds.current.clear()
+      return
+    }
+    if (preview || !conversationReady) return
+    const owners = new Set(displayExchanges.flatMap(item => exchangeOperationIds(item)))
+    for (const op of operations) {
+      if (owners.has(op.operation_id)) {
+        pinnedBottomIds.current.delete(op.operation_id)
+      } else if (operationNeedsAttention(op)) {
+        pinnedBottomIds.current.add(op.operation_id)
+      }
+    }
+  }, [open, preview, conversationReady, operations, exchanges, binding.carriedChat, activeKey, scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const panelTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
 
   const composerDisabled = locked || !!preview || !connected
@@ -1349,7 +1394,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           </div>
         </motion.div>
       )}
-      {!connected && dsh !== null && (displayExchanges.length > 0 || displayOperations.length > 0) && !preview && (
+      {!connected && dsh !== null && conversationReady && (displayExchanges.length > 0 || displayOperations.length > 0) && !preview && (
         <motion.div
           key="offline-bar"
           className="agent-offline"
@@ -1555,7 +1600,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
               }}
             >
               <div ref={logContent} className="agent-log-inner">
-              {!displayExchanges.length && !displayOperations.length && (
+              {conversationReady && !displayExchanges.length && !displayOperations.length && (
                 !preview && dsh !== null && !connected ? (
                   <AgentConnectGuide
                     onOpenSettings={openHostSettings}
@@ -1571,6 +1616,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   </div>
                 )
               )}
+              {leadingUnownedOperations.map(op =>
+                <div className="agent-exchange" key={op.operation_id}>
+                  <OperationCard operation={op} update={next => rememberOperations([next])} animateEntry={false} disabled={!!preview || locked || !connected}
+                    reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />
+                </div>)}
               {displayExchanges.map(item => {
                 const fresh = item.fresh && !reduce && !preview
                 const info = errorCopy(item.error?.code ?? item.error_code)
@@ -1662,7 +1712,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                     </button>}
                 </div>
               })}
-              {displayOperations.filter(op => !operationOwners.has(op.operation_id)).slice().reverse().map(op =>
+              {trailingUnownedOperations.map(op =>
                 <div className="agent-exchange" key={op.operation_id}>
                   <OperationCard operation={op} update={next => rememberOperations([next])} animateEntry={false} disabled={!!preview || locked || !connected}
                     reconciling={!syncStalled} onRefresh={() => setSyncNonce(n => n + 1)} />

@@ -4,6 +4,8 @@ import base64
 import io
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from PIL import Image
 from selenium.webdriver.common.by import By
@@ -12,6 +14,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from draw_studio.generation.parameters import normalize_job
+from draw_studio.workflows.copilot import _remember
 from test_web_browser import chrome, signed_in_browser
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import png
@@ -205,3 +208,84 @@ def test_operation_cards_follow_their_latest_exchange_after_reload():
         wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
         driver.refresh()
         wait.until(lambda _: layout() == expected)
+
+
+def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile():
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+        run = rt.workflows.create_run({"workflow": {"name": "宿舍夜", "steps": [{"id": "refs", "type": "asset_input"}]}})
+        scope = run["id"]
+
+        def make_done_op(key, width, height, color):
+            op = rt.operations.create(scope, key, normalize_job({"mode": "image", "prompt": key, "width": width, "height": height}))
+            with patch.object(rt.colab, "has_credentials", return_value=True), \
+                 patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
+                approved = rt.operations.approve(op["operation_id"])
+            jid = approved["items"][0]["job_id"]
+            src = rt.root / f"{key}.png"
+            src.write_bytes(png((32, 24), color))
+            rid = rt.store.save(src, "image", {"prompt": key, "job_id": jid})
+            with rt.studio._lock:
+                rt.studio._queue.clear()
+                rt.studio._history.clear()
+                rt.studio._save_state_locked()
+            rt.operations.record_terminal({"id": jid, "status": "done", "round_id": rid})
+            return op["operation_id"]
+
+        old_done_1 = make_done_op("old-done-1", 512, 640, "navy")
+        old_done_2 = make_done_op("old-done-2", 768, 960, "teal")
+        old_canceled = rt.operations.create(scope, "old-canceled", normalize_job({
+            "mode": "image", "prompt": "canceled", "width": 512, "height": 512,
+        }))["operation_id"]
+        rt.operations.cancel(old_canceled)
+
+        # Older turns owning these operations roll out of the 24-exchange recent.json window.
+        _remember(rt.root, scope, {
+            "id": "evicted-1", "user": "旧生图回合", "answer": "已生成两张图。", "state": "done",
+            "tools": [], "operation_ids": [old_done_1, old_done_2], "operation_id": old_done_2,
+        })
+        _remember(rt.root, scope, {
+            "id": "evicted-2", "user": "取消回合", "answer": "已取消。", "state": "done",
+            "tools": [], "operation_ids": [old_canceled], "operation_id": old_canceled,
+        })
+        for n in range(1, 25):
+            _remember(rt.root, scope, {
+                "id": f"recent-{n}", "user": f"第 {n} 轮问题", "answer": f"第 {n} 轮回复内容",
+                "state": "done", "tools": [],
+            })
+
+        driver.set_window_size(390, 844)
+        driver.get(f"{url}/?workflow={scope}")
+        wait = WebDriverWait(driver, 12)
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="sheet"]')))
+
+        def layout():
+            return driver.execute_script("""
+                return Array.from(document.querySelectorAll('.agent-log .agent-exchange'), row => [
+                    row.querySelector('.agent-user')?.textContent.trim() ?? '',
+                    Array.from(row.querySelectorAll('.op-card .op-meta'), card => card.textContent.split(' · ').at(-1).replaceAll(' ', '')),
+                ]);
+            """)
+
+        expected_leading = [["", ["512×640"]], ["", ["768×960"]], ["", ["512×512"]]]
+        expected_recent = [[f"第 {n} 轮问题", []] for n in range(1, 25)]
+        wait.until(lambda _: layout() == expected_leading + expected_recent)
+
+        # Mobile sheet must land at the latest exchange, with old settled cards scrolled above the fold.
+        wait.until(lambda _: driver.execute_script("""
+            const log = document.querySelector('.agent-log');
+            const rows = document.querySelectorAll('.agent-log .agent-exchange');
+            const logRect = log.getBoundingClientRect();
+            const firstOldRect = rows[0].getBoundingClientRect();
+            const latestRect = rows[rows.length - 1].getBoundingClientRect();
+            const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 48;
+            return atBottom && latestRect.bottom <= logRect.bottom + 2 && latestRect.top >= logRect.top && firstOldRect.bottom <= logRect.top;
+        """))
+
+        # An actionable unlinked card (awaiting_approval) still appears at the bottom after recent exchanges.
+        rt.operations.create(scope, "live-pending", normalize_job({
+            "mode": "image", "prompt": "pending", "width": 1024, "height": 512,
+        }))
+        driver.refresh()
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+        wait.until(lambda _: layout() == expected_leading + expected_recent + [["", ["1024×512"]]])
