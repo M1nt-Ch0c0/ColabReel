@@ -57,6 +57,10 @@ export function AgentComposer({
   const hasImages = images.entries.length > 0
   const imagesReady = images.entries.every(entry => entry.image)
 
+  useEffect(() => {
+    setDismissed(false)
+  }, [session])
+
   const parsed = useMemo(() => parseSlash(value, caret), [value, caret])
   const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked && !commandState.previewing
   const menuVisible = slashOpen && (canMenuFromText || (disabled && !commandState.locked && !commandState.previewing))
@@ -329,7 +333,8 @@ export function AgentComposer({
             if (text) {
               const el = event.currentTarget
               const start = el.selectionStart
-              const inserted = text.slice(0, el.maxLength - (value.length - el.selectionEnd + start))
+              const remaining = Math.max(0, el.maxLength - (value.length - el.selectionEnd + start))
+              const inserted = text.slice(0, remaining)
               onChange(value.slice(0, start) + inserted + value.slice(el.selectionEnd))
               requestAnimationFrame(() => el.setSelectionRange(start + inserted.length, start + inserted.length))
             }
@@ -343,7 +348,8 @@ export function AgentComposer({
           onClick={e => syncCaret(e.currentTarget)}
           onKeyUp={e => syncCaret(e.currentTarget)}
           onSelect={e => syncCaret(e.currentTarget)}
-          onBlur={() => {
+          onBlur={event => {
+            if (event.relatedTarget && formRef.current?.contains(event.relatedTarget as Node)) return
             if (menuVisible) onSlashOpenChange(false)
           }}
           onKeyDown={handleKeyDown}

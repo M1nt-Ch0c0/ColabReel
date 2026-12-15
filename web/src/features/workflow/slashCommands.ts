@@ -1,5 +1,5 @@
 import {
-  Blocks, Eraser, HelpCircle, History, Layers, Square, SquarePen, Timer,
+  Eraser, HelpCircle, History, Layers, SlidersHorizontal, Square, SquarePen,
   type LucideIcon,
 } from 'lucide-react'
 import type { DshCommandItem, DshStatus } from '../../api/types'
@@ -31,8 +31,7 @@ const BUILTIN_ICONS: Readonly<Record<string, LucideIcon>> = {
   clear: Eraser,
   history: History,
   model: Layers,
-  plugins: Blocks,
-  timing: Timer,
+  settings: SlidersHorizontal,
   stop: Square,
   help: HelpCircle,
 }
@@ -105,16 +104,11 @@ export function disabledReason(cmd: SlashCommand, s: CommandState): string | nul
         if (s.previewing) return d.preview
         return s.empty ? d.empty : null
       case 'history':
-      case 'plugins':
+      case 'settings':
       case 'help':
         return null
       case 'model':
         return !s.connected ? d.offline : null
-      case 'timing':
-        if (s.previewing) return d.preview
-        if (s.locked) return d.locked
-        if (!s.connected) return d.offline
-        return s.busy ? d.busy : null
       case 'stop':
         return !s.busy ? d.idle : null
       default:

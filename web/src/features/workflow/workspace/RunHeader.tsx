@@ -1,0 +1,124 @@
+import { ChevronRight, Pause, Play, Save, Square } from 'lucide-react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { api } from '../../../api/client'
+import type { WfRun } from '../../../api/types'
+import { cx } from '../../../lib/util'
+import { expand, instant } from '../../../ui/motion'
+import { AGENT_COPY as C } from '../agentCopy'
+import type { RunAction } from '../WorkflowAssets'
+import { FinalCut } from './FinalCut'
+import { WorkflowTopic } from './WorkflowTopic'
+import { jumpToSection, RUN_TAG, RUN_ZH, type SaveStatus } from './workflowTypes'
+
+interface RunHeaderProps {
+  run: WfRun
+  topic: string
+  done: number
+  running: boolean
+  activeProgressText: string
+  configSave: SaveStatus
+  logOpen: boolean
+  reviewStepId: string | null
+  finalRid?: string
+  onTopicChange: (value: string) => void
+  onFlush: () => void
+  onToggleLog: () => void
+  onOpenSaveTpl: () => void
+  onAct: RunAction
+  onReviewStep: (stepId: string) => void
+  getRevision: () => string | undefined
+}
+
+export function RunHeader({
+  run, topic, done, running, activeProgressText, configSave, logOpen,
+  reviewStepId, finalRid, onTopicChange, onFlush, onToggleLog, onOpenSaveTpl,
+  onAct, onReviewStep, getRevision,
+}: RunHeaderProps) {
+  const reduce = useReducedMotion()
+
+  return (
+    <div className="run-head glass">
+      <div className="row between">
+        <div className="run-title">
+          <h2>{run.workflow.name}</h2>
+          <span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span>
+          <span className="dim tabular">{done}/{run.workflow.steps.length} 步</span>
+          {activeProgressText && <span className="tag run tabular">{activeProgressText}</span>}
+        </div>
+        <span className="grow" />
+        {configSave !== 'saved' && !running && (
+          <button className="btn sm ghost" disabled={configSave === 'saving'} onClick={onFlush}>
+            <Save size={13} />
+            {configSave === 'saving' ? '正在保存' : configSave === 'error' ? '重新保存' : '保存修改'}
+          </button>
+        )}
+        <button className="btn sm ghost" onClick={onToggleLog}>日志 {run.logs.length}</button>
+        <button className="btn sm ghost" onClick={onOpenSaveTpl} disabled={running}>
+          <Save size={13} />
+          存为模板
+        </button>
+        {running ? (
+          <button className="btn sm danger" onClick={() => onAct(() => api.wf.cancel(run.id), '已终止')}>
+            <Square size={13} />
+            终止
+          </button>
+        ) : run.status === 'paused' ? (
+          <button className="btn sm primary" onClick={() => onAct(() => api.wf.resume(run.id, getRevision()))}>
+            <Play size={13} />
+            继续
+          </button>
+        ) : (
+          <button className="btn sm primary" onClick={() => onAct(() => api.wf.start(run.id, undefined, false, getRevision()), '开始执行')}>
+            <Play size={13} />
+            {run.status === 'done' ? '重新运行' : '运行'}
+          </button>
+        )}
+      </div>
+      {run.workflow.description && <p className="dim">{run.workflow.description}</p>}
+      <WorkflowTopic value={topic} disabled={running} onChange={onTopicChange} />
+      <div
+        className="run-prog"
+        role="progressbar"
+        aria-label={run.workflow.name}
+        aria-valuenow={done}
+        aria-valuemax={run.workflow.steps.length}
+      >
+        <i style={{ width: `${(done / Math.max(1, run.workflow.steps.length)) * 100}%` }} />
+      </div>
+      {run.status === 'paused' && run.pause_reason && (
+        <div className="warnbox wf-review">
+          <Pause size={14} />
+          <span>{run.pause_reason}</span>
+          <button
+            className="btn sm"
+            onClick={() => {
+              if (reviewStepId) {
+                onReviewStep(reviewStepId)
+                return
+              }
+              jumpToSection('workflow-details')
+            }}
+          >
+            {C.board.review}
+            <ChevronRight size={13} />
+          </button>
+        </div>
+      )}
+      {run.status === 'error' && run.error && <div className="warnbox bad">{run.error}</div>}
+      {finalRid && <FinalCut id={finalRid} />}
+      <AnimatePresence>
+        {logOpen && (
+          <motion.pre
+            className="logbox sm"
+            initial={reduce ? false : { height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={reduce ? { opacity: 0 } : { height: 0, opacity: 0 }}
+            transition={reduce ? instant : expand}
+          >
+            {run.logs.join('\n')}
+          </motion.pre>
+        )}
+      </AnimatePresence>
+    </div>
+  )
+}

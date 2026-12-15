@@ -14,8 +14,14 @@ const inlineComponents: Components = {
 }
 
 function externalLink(url: string) {
-  if (!/^https?:\/\//i.test(url)) return undefined
-  try { return new URL(url).href } catch { return undefined }
+  const trimmed = url.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : undefined
+  } catch {
+    return undefined
+  }
 }
 
 type Align = 'left' | 'center' | 'right' | undefined
@@ -87,7 +93,8 @@ function splitPipeRow(line: string): string[] {
 }
 
 function parseSeparator(line: string, expectedCols: number): Align[] | null {
-  if (!line.includes('|')) return null
+  if (!line.includes('|') && expectedCols > 1) return null
+  if (!line.includes('-')) return null
   const cells = splitPipeRow(line)
   if (cells.length !== expectedCols || cells.length === 0) return null
   const aligns: Align[] = []
@@ -157,6 +164,7 @@ function escapeLeadingBlockSyntax(line: string): string {
 }
 
 function parseMarkdownBlocks(raw: string): Block[] {
+  if (!raw) return []
   const lines = raw.replace(/\r\n?/g, '\n').split('\n')
   const blocks: Block[] = []
   let mdLines: string[] = []
@@ -188,10 +196,10 @@ function parseMarkdownBlocks(raw: string): Block[] {
     const headerScope = stripQuotePrefix(line)
     const nextScope = i + 1 < lines.length ? stripQuotePrefix(lines[i + 1]) : null
     if (
-      nextScope &&
-      headerScope.quoted === nextScope.quoted &&
-      headerScope.text.includes('|') &&
-      !/^\s*#{1,6}\s/.test(headerScope.text)
+      nextScope
+      && headerScope.quoted === nextScope.quoted
+      && headerScope.text.includes('|')
+      && !/^\s*#{1,6}\s/.test(headerScope.text)
     ) {
       const headers = splitPipeRow(headerScope.text)
       const aligns = headers.length >= 2 || /^\s*\||\|\s*$/.test(headerScope.text)
@@ -210,10 +218,10 @@ function parseMarkdownBlocks(raw: string): Block[] {
             rowLine = rowScope.text
           }
           if (
-            !rowLine.trim() ||
-            !rowLine.includes('|') ||
-            /^\s*(?:`{3,}|~{3,}|#{1,6}\s)/.test(rowLine) ||
-            (!headerScope.quoted && hasLeadingPipe && /^\s*>/.test(rowLine))
+            !rowLine.trim()
+            || !rowLine.includes('|')
+            || /^\s*(?:`{3,}|~{3,}|#{1,6}\s)/.test(rowLine)
+            || (!headerScope.quoted && hasLeadingPipe && /^\s*>/.test(rowLine))
           ) break
           const parsed = splitPipeRow(rowLine)
           const normalized = headers.map((_, idx) => parsed[idx] ?? '')
@@ -254,41 +262,43 @@ function CellMarkdown({ cell }: { cell: string }) {
 }
 
 export const ChatMarkdown = memo(function ChatMarkdown({ text }: { text: string }) {
-  const blocks = useMemo(() => parseMarkdownBlocks(text), [text])
-  return <div className="agent-markdown">
-    {blocks.map((block, index) => {
-      if (block.kind === 'md') {
-        return <Markdown key={index} skipHtml urlTransform={externalLink} components={components}>{block.text}</Markdown>
-      }
-      const table = (
-        <div className="agent-table-wrap">
-          <table data-cols={block.headers.length}>
-            <thead>
-              <tr>
-                {block.headers.map((cell, ci) => (
-                  <th key={ci} style={block.aligns[ci] ? { textAlign: block.aligns[ci] } : undefined}>
-                    <CellMarkdown cell={cell} />
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            {block.rows.length > 0 && (
-              <tbody>
-                {block.rows.map((row, ri) => (
-                  <tr key={ri}>
-                    {row.map((cell, ci) => (
-                      <td key={ci} style={block.aligns[ci] ? { textAlign: block.aligns[ci] } : undefined}>
-                        <CellMarkdown cell={cell} />
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            )}
-          </table>
-        </div>
-      )
-      return block.quoted ? <blockquote key={index}>{table}</blockquote> : <Fragment key={index}>{table}</Fragment>
-    })}
-  </div>
+  const blocks = useMemo(() => parseMarkdownBlocks(text ?? ''), [text])
+  return (
+    <div className="agent-markdown">
+      {blocks.map((block, index) => {
+        if (block.kind === 'md') {
+          return <Markdown key={index} skipHtml urlTransform={externalLink} components={components}>{block.text}</Markdown>
+        }
+        const table = (
+          <div className="agent-table-wrap">
+            <table data-cols={block.headers.length}>
+              <thead>
+                <tr>
+                  {block.headers.map((cell, ci) => (
+                    <th key={ci} style={block.aligns[ci] ? { textAlign: block.aligns[ci] } : undefined}>
+                      <CellMarkdown cell={cell} />
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              {block.rows.length > 0 && (
+                <tbody>
+                  {block.rows.map((row, ri) => (
+                    <tr key={ri}>
+                      {row.map((cell, ci) => (
+                        <td key={ci} style={block.aligns[ci] ? { textAlign: block.aligns[ci] } : undefined}>
+                          <CellMarkdown cell={cell} />
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              )}
+            </table>
+          </div>
+        )
+        return block.quoted ? <blockquote key={index}>{table}</blockquote> : <Fragment key={index}>{table}</Fragment>
+      })}
+    </div>
+  )
 })
