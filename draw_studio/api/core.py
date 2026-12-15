@@ -8,6 +8,8 @@ import stat as stat_mod
 import threading
 import time
 from collections import OrderedDict
+from datetime import timezone
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
@@ -25,10 +27,17 @@ COOKIE = "qp_auth"
 MAX_BODY = 16 * 1024 * 1024
 IMMUTABLE = "private, max-age=31536000, immutable"
 _CHUNK_SIZE = 64 * 1024
+MAX_RANGES = 64
 
 
 def runtime(request: Request) -> Runtime:
-    return request.app.state.runtime
+    rt = getattr(getattr(request.app, "state", None), "runtime", None)
+    if rt is None:
+        raise HTTPException(
+            503,
+            detail={"code": "service_unavailable", "error": "服务尚未就绪", "details": {}},
+        )
+    return rt
 
 
 State = Annotated[Runtime, Depends(runtime)]
@@ -129,13 +138,16 @@ class HttpBoundary:
 
         if path.startswith("/api/") and path != "/api/login":
             request = Request(scope)
+            rt = getattr(getattr(request.app, "state", None), "runtime", None)
+            if rt is None:
+                return await failure("service_unavailable", "服务尚未就绪", 503)(scope, receive, send_headers)
             if not authenticated(request):
                 rid = path.removeprefix("/api/rounds/") if path.startswith("/api/rounds/") else ""
                 if (
                     request.method not in {"GET", "HEAD"}
                     or not rid
                     or not valid_download(
-                        runtime(request).dsh.bridge_token, rid, request.query_params.get("ticket")
+                        rt.dsh.bridge_token, rid, request.query_params.get("ticket")
                     )
                 ):
                     return await failure("unauthorized", "需要登录", 401)(scope, receive, send_headers)
@@ -232,29 +244,92 @@ def _content_disposition(download: str) -> str:
     return f"attachment; filename*=utf-8''{quoted}"
 
 
-def _parse_ranges(header: str, file_size: int) -> list[tuple[int, int]] | None:
+def _parse_ranges(header: str, file_size: int, *, max_ranges: int = MAX_RANGES) -> list[tuple[int, int]] | None:
+    specs = header[6:].split(",")
+    if not specs or len(specs) > max_ranges:
+        return None
     ranges: list[tuple[int, int]] = []
-    for spec in header[6:].split(","):
+    for spec in specs:
         match = re.fullmatch(r"(\d*)-(\d*)", spec.strip())
         if not match:
             return None
         first_s, last_s = match.groups()
         if first_s:
             start = int(first_s)
-            if start >= file_size:
-                return None
-            end = min(int(last_s), file_size - 1) if last_s else file_size - 1
-            if start > end:
-                return None
+            if last_s:
+                raw_end = int(last_s)
+                if start > raw_end:
+                    return None
+                if start >= file_size:
+                    continue
+                end = min(raw_end, file_size - 1)
+            else:
+                if start >= file_size:
+                    continue
+                end = file_size - 1
             ranges.append((start, end))
         elif last_s:
             suffix = int(last_s)
             if suffix <= 0 or file_size == 0:
-                return None
+                continue
             ranges.append((max(0, file_size - suffix), file_size - 1))
         else:
             return None
     return ranges or None
+
+
+def _if_none_match_matches(header_value: str, etag: str) -> bool:
+    if not header_value:
+        return False
+    target = etag[2:] if etag.startswith(("W/", "w/")) else etag
+    for raw_tag in header_value.split(","):
+        token = raw_tag.strip()
+        if token == "*":
+            return True
+        if token.startswith(("W/", "w/")):
+            token = token[2:]
+        if token == target:
+            return True
+    return False
+
+
+def _if_range_matches(if_range: str, etag: str, mtime: float) -> bool:
+    value = if_range.strip()
+    if not value:
+        return True
+    if value.startswith(('"', "W/", "w/")):
+        # RFC 9110 §13.1.5 requires strong comparison for If-Range entity tags.
+        if value.startswith(("W/", "w/")) or etag.startswith(("W/", "w/")):
+            return False
+        return value == etag
+    try:
+        dt = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if dt is None:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp()) == int(mtime)
+
+
+def _multipart_parts(
+    ranges: list[tuple[int, int]], file_size: int, ctype: str, boundary: str
+) -> tuple[list[tuple[bytes, int, int]], bytes, int]:
+    parts: list[tuple[bytes, int, int]] = []
+    total = 0
+    for start, end in ranges:
+        part_header = (
+            f"--{boundary}\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Range: bytes {start}-{end}/{file_size}\r\n\r\n"
+        ).encode("latin-1")
+        length = end - start + 1
+        parts.append((part_header, start, length))
+        total += len(part_header) + length + 2
+    trailer = f"--{boundary}--\r\n".encode("latin-1")
+    total += len(trailer)
+    return parts, trailer, total
 
 
 def _stream_file_range(file_obj, start: int, length: int):
@@ -272,17 +347,12 @@ def _stream_file_range(file_obj, start: int, length: int):
         file_obj.close()
 
 
-def _stream_file_multipart(file_obj, ranges: list[tuple[int, int]], file_size: int, ctype: str, boundary: str):
+def _stream_file_multipart(file_obj, parts: list[tuple[bytes, int, int]], trailer: bytes):
     try:
-        for start, end in ranges:
-            header = (
-                f"--{boundary}\r\n"
-                f"Content-Type: {ctype}\r\n"
-                f"Content-Range: bytes {start}-{end}/{file_size}\r\n\r\n"
-            ).encode("latin-1")
+        for header, start, length in parts:
             yield header
             file_obj.seek(start)
-            remaining = end - start + 1
+            remaining = length
             while remaining > 0:
                 chunk = file_obj.read(min(_CHUNK_SIZE, remaining))
                 if not chunk:
@@ -290,9 +360,31 @@ def _stream_file_multipart(file_obj, ranges: list[tuple[int, int]], file_size: i
                 remaining -= len(chunk)
                 yield chunk
             yield b"\r\n"
-        yield f"--{boundary}--\r\n".encode("latin-1")
+        yield trailer
     finally:
         file_obj.close()
+
+
+class _ManagedFileResponse(StreamingResponse):
+    """StreamingResponse with deterministic ASGI finally FD cleanup on ClientDisconnect."""
+
+    def __init__(
+        self,
+        file_obj,
+        content,
+        *,
+        status_code: int,
+        media_type: str,
+        headers: dict[str, str],
+    ) -> None:
+        super().__init__(content, status_code=status_code, media_type=media_type, headers=headers)
+        self._file_obj = file_obj
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._file_obj.close()
 
 
 def media_file(
@@ -322,21 +414,27 @@ def media_file(
             file_obj.close()
             raise HTTPException(404, "文件不存在")
         file_size = st.st_size
-        etag = f'W/"{file_size}-{st.st_mtime_ns}"'
+        etag = f'"{file_size}-{st.st_mtime_ns}"'
         headers = {
             "Cache-Control": cache,
             "ETag": etag,
+            "Last-Modified": formatdate(st.st_mtime, usegmt=True),
             "Accept-Ranges": "bytes",
         }
         if download:
             headers["Content-Disposition"] = _content_disposition(download)
-        if not download and cache != "no-store" and etag in request.headers.get("if-none-match", "").split(", "):
+        if (
+            not download
+            and cache != "no-store"
+            and _if_none_match_matches(request.headers.get("if-none-match", ""), etag)
+        ):
             file_obj.close()
             return Response(status_code=304, headers=headers)
 
         is_head = request.method == "HEAD"
         requested = request.headers.get("range", "")
-        if requested.startswith("bytes="):
+        if_range = request.headers.get("if-range", "")
+        if requested.startswith("bytes=") and _if_range_matches(if_range, etag, st.st_mtime):
             ranges = _parse_ranges(requested, file_size)
             if ranges is None:
                 file_obj.close()
@@ -352,24 +450,29 @@ def media_file(
                 if is_head:
                     file_obj.close()
                     return Response(status_code=206, media_type=ctype, headers=headers)
-                return StreamingResponse(
+                return _ManagedFileResponse(
+                    file_obj,
                     _stream_file_range(file_obj, start, length),
                     status_code=206,
                     media_type=ctype,
                     headers=headers,
                 )
             boundary = f"colabreel-{st.st_mtime_ns:x}"
+            parts, trailer, total_len = _multipart_parts(ranges, file_size, ctype, boundary)
+            headers["Content-Length"] = str(total_len)
+            mp_type = f"multipart/byteranges; boundary={boundary}"
             if is_head:
                 file_obj.close()
                 return Response(
                     status_code=206,
-                    media_type=f"multipart/byteranges; boundary={boundary}",
+                    media_type=mp_type,
                     headers=headers,
                 )
-            return StreamingResponse(
-                _stream_file_multipart(file_obj, ranges, file_size, ctype, boundary),
+            return _ManagedFileResponse(
+                file_obj,
+                _stream_file_multipart(file_obj, parts, trailer),
                 status_code=206,
-                media_type=f"multipart/byteranges; boundary={boundary}",
+                media_type=mp_type,
                 headers=headers,
             )
 
@@ -377,7 +480,8 @@ def media_file(
         if is_head:
             file_obj.close()
             return Response(status_code=200, media_type=ctype, headers=headers)
-        return StreamingResponse(
+        return _ManagedFileResponse(
+            file_obj,
             _stream_file_range(file_obj, 0, file_size),
             status_code=200,
             media_type=ctype,

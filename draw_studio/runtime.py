@@ -5,6 +5,7 @@ import asyncio
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
@@ -109,8 +110,60 @@ class Runtime:
         self.dsh.start_async()
 
     def shutdown(self) -> None:
-        # Strict teardown order: stop admission & join turns -> drain DSH -> stop Studio
-        # -> clear callbacks & stop operation executors -> detach/join WorkflowEngine -> close HarnessStore.
+        # Strict teardown order:
+        # 0. Stop admission & broadcast cancel to active runs/turns/jobs immediately.
+        # 1. Shut down harness sessions -> drain DSH -> finish draining unblocked session workers
+        # -> stop Studio -> clear callbacks & drain operation executors -> detach/join WorkflowEngine
+        # -> verify background writers drained -> close HarnessStore.
+        studio_work = getattr(self.studio, "_work", None)
+        if studio_work is not None:
+            with studio_work:
+                self.studio._closing = True
+                self.studio._grab_canceled = True
+                for job in self.studio._running.values():
+                    job["cancel_requested"] = True
+                self.studio._wake_runner_locked()
+        wf_lock = getattr(self.workflows, "_lock", None)
+        wf_cancel = getattr(self.workflows, "_cancel_event", None)
+        if wf_lock is not None and wf_cancel is not None:
+            with wf_lock:
+                wf_cancel.set()
+        elif wf_cancel is not None:
+            wf_cancel.set()
+        hs_lock = getattr(self.harness_sessions, "lock", None)
+        hs_turns = getattr(self.harness_sessions, "active_turns", None)
+        if hs_lock is not None and isinstance(hs_turns, dict):
+            with hs_lock:
+                for lease in hs_turns.values():
+                    cancel = getattr(lease, "cancel", None)
+                    if cancel is not None:
+                        cancel.set()
+
+        def _drain_session_workers(timeout: float = 15.0) -> None:
+            lock = getattr(self.harness_sessions, "lock", None)
+            turns = getattr(self.harness_sessions, "active_turns", None)
+            if lock is None or not isinstance(turns, dict):
+                return
+            with lock:
+                leases = [lease for lease in turns.values() if getattr(lease, "has_worker", False)]
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            for lease in leases:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done_event = getattr(lease, "done_event", None)
+                if done_event is not None:
+                    done_event.wait(timeout=remaining)
+
+        def _drain_workflow_thread(timeout: float = 30.0) -> None:
+            thread = getattr(self.workflows, "_active_thread", None)
+            if (
+                isinstance(thread, threading.Thread)
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+            ):
+                thread.join(timeout=max(0.1, float(timeout)))
+
         try:
             self.harness_sessions.shutdown()
         finally:
@@ -118,24 +171,31 @@ class Runtime:
                 self.dsh.shutdown()
             finally:
                 try:
-                    self.studio.shutdown()
+                    _drain_session_workers()
                 finally:
                     try:
-                        with self.studio._lock:
-                            self.studio.on_job_finished = None
-                        ops = getattr(self, "operations", None)
-                        if ops is not None and hasattr(ops, "shutdown"):
-                            ops.shutdown()
+                        self.studio.shutdown()
                     finally:
                         try:
-                            self.workflows.detach_harness()
+                            with self.studio._lock:
+                                self.studio.on_job_finished = None
+                            ops = getattr(self, "operations", None)
+                            if ops is not None and hasattr(ops, "shutdown"):
+                                ops.shutdown()
+                            retry_exec = getattr(ops, "_retry_executor", None) if ops is not None else None
+                            if retry_exec is not None and hasattr(retry_exec, "shutdown"):
+                                retry_exec.shutdown(wait=True)
                         finally:
-                            store = getattr(self, "harness_store", None)
-                            if store is not None:
-                                try:
-                                    store.close()
-                                except sqlite3.Error:
-                                    pass
+                            try:
+                                self.workflows.detach_harness()
+                            finally:
+                                _drain_workflow_thread()
+                                store = getattr(self, "harness_store", None)
+                                if store is not None:
+                                    try:
+                                        store.close()
+                                    except sqlite3.Error:
+                                        pass
 
 
 @asynccontextmanager
@@ -157,24 +217,31 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
             raise
         stop = threading.Event()
 
+        def _is_saved_run(key: str) -> bool:
+            return (s.workflows.runs_dir / key / "run.json").is_file()
+
         def housekeeping():
             try:
                 prune_profiles(s.root)
             except (OSError, HarnessError) as exc:
-                s.log(f"助手插件目录未能清理 ({type(exc).__name__})")
+                s.log(f"助手配置目录未能清理 ({type(exc).__name__})")
             while not stop.is_set():
                 s.store.auto_purge()
                 try:
                     s.harness_sessions.prune_drafts(
                         s.root,
-                        lambda key: (s.workflows.runs_dir / key / "run.json").is_file(),
+                        _is_saved_run,
                         on_forget=s.dsh.forget,
                     )
                 except OSError as exc:
                     s.log(f"助手草稿对话未能清理 ({type(exc).__name__})")
                 try:
                     s.harness_store.prune_telemetry()
-                    s.harness_store.prune_expired()
+                    s.harness_store.prune_expired(
+                        active_keys=s.harness_sessions.active_keys(),
+                        is_saved_run=_is_saved_run,
+                        prune_history=False,
+                    )
                 except (sqlite3.Error, OSError) as exc:
                     s.log(f"助手存储未能清理 ({type(exc).__name__})")
                 stop.wait(3600)

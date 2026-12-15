@@ -3,11 +3,20 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import BeforeValidator, ConfigDict, Field
 
 from ...workflows.shot_service import ShotEdit
 from . import StrictFloat, StrictInt, StrictRequest
 from .generation import ComfyConfigInput, LoraInput
+
+
+def _normalize_legacy_scene_index(value: Any) -> Any:
+    if value == "":
+        return None
+    return value
+
+
+OptionalSceneIndex = Annotated[StrictInt | None, BeforeValidator(_normalize_legacy_scene_index)]
 
 
 class StepPositionInput(StrictRequest):
@@ -46,7 +55,7 @@ class WebAssetFetchConfig(StrictRequest):
 class ImageGenConfig(StrictRequest):
     scenes_from: str | None = None
     ref_sources: list[str] | None = None
-    scene_index: StrictInt | None = None
+    scene_index: OptionalSceneIndex = None
     prompt_template: str | None = None
     prompt_prefix: str | None = None
     engine: Literal["diffusers", "comfyui"] | None = None
@@ -76,7 +85,7 @@ class H3PromptConfig(StrictRequest):
     scenes_from: str | None = None
     keyframe_from: str | None = None
     extra_ref_sources: list[str] | None = None
-    scene_index: StrictInt | None = None
+    scene_index: OptionalSceneIndex = None
     workflow: Literal["t2va", "fl2va", "ref2va"] | None = None
     video_from: str | None = None
     video_round_id: str | None = None
@@ -92,7 +101,7 @@ class VideoGenConfig(StrictRequest):
     keyframe_from: str | None = None
     prompts_from: str | None = None
     extra_ref_sources: list[str] | None = None
-    scene_index: StrictInt | None = None
+    scene_index: OptionalSceneIndex = None
     model: str | None = None
     workflow: Literal["t2va", "fl2va", "ref2va"] | None = None
     video_from: str | None = None

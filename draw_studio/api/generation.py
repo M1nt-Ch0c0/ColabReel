@@ -270,7 +270,11 @@ def delete_comfy(preset_id: str, s: State) -> responses.ChangedComfyPresets:
 @router.post("/offload/estimate")
 def estimate_offload(body: EstimateInput, s: State) -> DiffusionEstimate:
     """Preview a diffusion repository without allocating a runtime or altering the job."""
-    return estimate(body, s.colab.get_hf_token(s.secret.get("hf_token") or ""))
+    return estimate(
+        body,
+        s.colab.get_hf_token(s.secret.get("hf_token") or ""),
+        transport=s.studio.proxies,
+    )
 
 
 @router.post("/loras/check")

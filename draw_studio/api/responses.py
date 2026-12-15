@@ -779,6 +779,7 @@ class WorkflowRun(OpenRecord):
     workflow: WorkflowDefinition
     status: RunStatus
     current_step_id: str | None
+    paused_step_id: NotRequired[str]
     pause_reason: str
     error: str
     step_states: dict[str, StepState]

@@ -344,9 +344,17 @@ def set_reference(
         or (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP")
     ):
         raise ValueError("只接受 PNG、JPEG 或 WebP 图片")
+    max_pixels = min(64_000_000, int(Image.MAX_IMAGE_PIXELS or 64_000_000))
     try:
         with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as img:
             img.verify()
+        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0 or w * h > max_pixels:
+                raise ValueError("图片尺寸无效或超过上限")
+            img.load()
+    except ValueError:
+        raise
     except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("图片文件损坏或格式无效") from exc
     item_id = ""

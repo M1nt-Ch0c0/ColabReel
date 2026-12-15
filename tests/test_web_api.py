@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -1817,6 +1816,123 @@ class WebTests(unittest.TestCase):
         self.assertIsNone(standalone_job["workflow_step_id"])
         self.assertIsNone(by_id[standalone_job["id"]]["workflow_run_id"])
         self.assertIsNone(by_id[standalone_job["id"]]["workflow_step_id"])
+
+    def test_range_multipart_head_if_range_and_mixed_ranges(self):
+        raw = png((64, 64), "navy")
+        rid = self.req("POST", "/api/rounds/import?kind=image&name=range.png", data=raw).json()["id"]
+        path = f"/api/rounds/{rid}"
+        head_full = self.req("HEAD", path)
+        etag = head_full.headers["ETag"]
+        last_mod = head_full.headers["Last-Modified"]
+
+        # 1. Multipart GET and HEAD must agree on exact non-zero Content-Length.
+        mp_headers = {"Range": "bytes=0-15, 20-35"}
+        mp_get = self.req("GET", path, headers=mp_headers, expected=206)
+        mp_head = self.req("HEAD", path, headers=mp_headers, expected=206)
+        self.assertGreater(len(mp_get.content), 0)
+        self.assertEqual(int(mp_get.headers["Content-Length"]), len(mp_get.content))
+        self.assertEqual(int(mp_head.headers["Content-Length"]), len(mp_get.content))
+        self.assertEqual(mp_head.headers["Content-Type"], mp_get.headers["Content-Type"])
+
+        # 2. Mixed range retains satisfiable members instead of failing with 416; >64 ranges rejected with 416.
+        mixed = self.req("GET", path, headers={"Range": f"bytes=0-9, {len(raw) + 100}-{len(raw) + 200}"}, expected=206)
+        self.assertEqual(mixed.content, raw[:10])
+        too_many = "bytes=" + ",".join(f"{i}-{i}" for i in range(65))
+        self.req("GET", path, headers={"Range": too_many}, expected=416)
+
+        # 3. If-Range matching strong ETag or Last-Modified yields 206; mismatched/weak validator yields full 200.
+        matched_etag = self.req("GET", path, headers={"Range": "bytes=0-15", "If-Range": etag}, expected=206)
+        self.assertEqual(matched_etag.content, raw[:16])
+        matched_date = self.req("GET", path, headers={"Range": "bytes=0-15", "If-Range": last_mod}, expected=206)
+        self.assertEqual(matched_date.content, raw[:16])
+        for stale in ('"stale-etag"', f"W/{etag}", "Mon, 01 Jan 2020 00:00:00 GMT", "not-a-date"):
+            full = self.req("GET", path, headers={"Range": "bytes=0-15", "If-Range": stale}, expected=200)
+            self.assertEqual(full.content, raw)
+
+    def test_reference_upload_rejects_truncated_jpeg(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (180, 90, 40)).save(buf, format="JPEG", quality=90)
+        valid_jpeg = buf.getvalue()
+        # Strip trailing bytes so Pillow verify() still succeeds on headers while load() detects truncation.
+        truncated = valid_jpeg[:-24]
+        with Image.open(io.BytesIO(truncated), formats=("JPEG",)) as probe:
+            probe.verify()
+        bad = self.req("POST", "/api/reference", data=truncated, expected=400)
+        self.assert_error_envelope(bad, "invalid_argument")
+        ok = self.req("POST", "/api/reference", data=valid_jpeg, expected=200)
+        self.assertTrue(ok.json()["ok"])
+
+    def test_strict_extra_forbid_purge_410_contract_and_legacy_scene_index(self):
+        # 1. Extra fields rejected on AgentTurn, PurgeSettings, DetectRequest, ProbeRequest.
+        for path, payload in (
+            ("/api/purge", {"harden": False, "unexpected_flag": True}),
+            ("/api/purge/detect", {"text": "hello", "extra_field": 1}),
+            ("/api/purge/probe", {"text": "hello", "extra_field": 1}),
+            ("/api/workflows/agent/turn", {"workspace": "image", "message": "hi", "unknown_field": 1}),
+        ):
+            resp = self.req("POST", path, json=payload, expected=400)
+            self.assert_error_envelope(resp, "invalid_argument")
+
+        # 2. HTTP 410 declarations in OpenAPI attach ErrorEnvelope schema, and WorkflowRun exposes paused_step_id.
+        spec = self.app.openapi()
+        for path in ("/api/purge", "/api/purge/audit/clear"):
+            r410 = spec["paths"][path]["post"]["responses"]["410"]
+            self.assertEqual(
+                r410["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ErrorEnvelope",
+            )
+        self.assertIn("paused_step_id", spec["components"]["schemas"]["WorkflowRun"]["properties"])
+
+        # 3. Legacy empty string scene_index="" normalizes to None on workflow run creation.
+        wf = {
+            "name": "legacy-scene",
+            "steps": [
+                {"id": "s1", "type": "llm_script", "config": {"scene_count": 2}},
+                {"id": "s2", "type": "image_gen", "config": {"scenes_from": "s1", "scene_index": ""}},
+                {"id": "s3", "type": "h3_prompt", "config": {"scenes_from": "s1", "scene_index": ""}},
+                {"id": "s4", "type": "video_gen", "config": {"scenes_from": "s1", "scene_index": ""}},
+            ],
+        }
+        created = self.req("POST", "/api/workflows/runs", json={"workflow": wf, "topic": "test"}, expected=201).json()
+        self.assertIsNone(created["run"]["workflow"]["steps"][1]["config"]["scene_index"])
+        # Non-numeric string or bool scene_index must still be rejected by strict int validation.
+        for bad_val in ("abc", True):
+            bad_wf = {
+                "name": "bad-scene",
+                "steps": [{"id": "s1", "type": "image_gen", "config": {"scene_index": bad_val}}],
+            }
+            self.req("POST", "/api/workflows/runs", json={"workflow": bad_wf, "topic": "test"}, expected=400)
+
+    def test_estimate_offload_propagates_studio_proxy_transport(self):
+        from draw_studio.colab.diffusion_estimate import DiffusionEstimate
+
+        captured: dict[str, object] = {}
+
+        def fake_estimate(body, token="", **kwargs):
+            captured["body"] = body
+            captured["token"] = token
+            captured["kwargs"] = kwargs
+            return DiffusionEstimate(
+                repo="MiniMaxAI/MiniMax-H3",
+                revision="main",
+                pipeline="test",
+                components_gib={"transformer": 1.0},
+                weights_gib=1.0,
+                resident_gib=2.0,
+                component_gib=1.5,
+                scope="video_denoise",
+                notes=[],
+            )
+
+        with patch("draw_studio.api.generation.estimate", side_effect=fake_estimate):
+            resp = self.req(
+                "POST",
+                "/api/offload/estimate",
+                json={"mode": "video", "model": "minimax-h3", "width": 768, "height": 1280, "frames": 121},
+                expected=200,
+            )
+            self.assertEqual(resp.json()["repo"], "MiniMaxAI/MiniMax-H3")
+        self.assertIs(captured["kwargs"].get("transport"), self.s.studio.proxies)
 
 
 if __name__ == "__main__":

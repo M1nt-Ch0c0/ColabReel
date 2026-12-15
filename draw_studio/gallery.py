@@ -58,20 +58,37 @@ def _size(n: int) -> str:
     return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, n // 1024)} KB"
 
 
-def _atomic_copy(src: Path, dest: Path) -> None:
-    """Copy ``src`` to ``dest`` atomically via a unique temp file in ``dest.parent`` + fsync + os.replace."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+def _stage_copy(src: Path, dest_dir: Path, prefix: str) -> Path:
+    """Copy ``src`` into a fsynced hidden temp file in ``dest_dir`` ready for atomic ``os.replace``."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=prefix, suffix=".tmp")
     tmp_path = Path(tmp_name)
+    closed = False
     try:
         try:
             os.fchmod(fd, 0o644)
         except OSError:
             pass
+        closed = True
         with os.fdopen(fd, "wb") as dst_f, src.open("rb") as src_f:
             shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
             dst_f.flush()
             os.fsync(dst_f.fileno())
+        return tmp_path
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_copy(src: Path, dest: Path) -> None:
+    """Copy ``src`` to ``dest`` atomically via a unique temp file in ``dest.parent`` + fsync + os.replace."""
+    tmp_path = _stage_copy(src, dest.parent, f".{dest.name}.")
+    try:
         os.replace(tmp_path, dest)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -82,16 +99,25 @@ def _atomic_write_text(dest: Path, content: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
+    closed = False
     try:
         try:
             os.fchmod(fd, 0o644)
         except OSError:
             pass
+        closed = True
         with os.fdopen(fd, "w", encoding="utf-8") as dst_f:
             dst_f.write(content)
             dst_f.flush()
             os.fsync(dst_f.fileno())
         os.replace(tmp_path, dest)
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -366,7 +392,7 @@ class Store:
     # ── mutations ─────────────────────────────────────────────────────
 
     def save(self, src: Path, kind: str, meta: dict, thumb: Path | None = None) -> str:
-        # Probe outside the gallery commit lock (no ffprobe/I/O under Store._lock).
+        # Phase 1: Probe media and stage all large files outside Store._lock (no ffprobe/fsync under lock).
         if kind == "video" and not meta.get("media_duration_s"):
             try:
                 meta = {**meta, **video_info(src)}
@@ -377,30 +403,66 @@ class Store:
             probed_dims = probe_image_dimensions(src)
         has_thumb = thumb is not None and thumb.exists() and thumb.stat().st_size > 64
 
-        with self._lock:
-            rid = self._next_id()
-            ext = ".mp4" if kind == "video" else ".png"
-            dest = self.rounds / f"{rid}{ext}"
-            _atomic_copy(src, dest)
+        ext = ".mp4" if kind == "video" else ".png"
+        latest_name = "latest.mp4" if kind == "video" else "latest.png"
+        latest = self.out / latest_name
+        staged_media: Path | None = None
+        staged_thumb: Path | None = None
+        staged_latest: Path | None = None
+        latest_stage_err: OSError | None = None
+        try:
+            staged_media = _stage_copy(src, self.rounds, ".stage-media-")
             if has_thumb and thumb is not None:
-                _atomic_copy(thumb, self.rounds / f"{rid}.thumb.jpg")
+                staged_thumb = _stage_copy(thumb, self.rounds, ".stage-thumb-")
+            try:
+                staged_latest = _stage_copy(staged_media, self.out, f".{latest_name}.")
+            except OSError as exc:
+                latest_stage_err = exc
+
             data = {k: v for k, v in meta.items() if v is not None}
             data["kind"] = kind
             data["created_at"] = int(time.time())
             data.setdefault("starred", False)
             if kind == "image" and (not data.get("width") or not data.get("height")):
-                pw, ph = probed_dims if all(probed_dims) else probe_image_dimensions(dest)
+                pw, ph = probed_dims if all(probed_dims) else probe_image_dimensions(staged_media)
                 if pw and ph:
                     data["width"] = pw
                     data["height"] = ph
-            self._write_meta(self.rounds / f"{rid}.json", data)
-            latest = self.out / ("latest.mp4" if kind == "video" else "latest.png")
-            try:
-                _atomic_copy(dest, latest)
-            except OSError as exc:
-                self.log(f"更新最新作品缓存失败（作品 #{rid} 已保存）：{exc}")
-            self._bump()
-        return rid
+
+            # Phase 2: Commit metadata + thumbnail BEFORE publishing visible media file under Store._lock.
+            # _media_in() discovers rounds by <rid>.png/.mp4, so committing media last guarantees
+            # a round can never become visible without its metadata.
+            with self._lock:
+                rid = self._next_id()
+                dest = self.rounds / f"{rid}{ext}"
+                meta_dest = self.rounds / f"{rid}.json"
+                thumb_dest = self.rounds / f"{rid}.thumb.jpg"
+                try:
+                    self._write_meta(meta_dest, data)
+                    if staged_thumb is not None:
+                        os.replace(staged_thumb, thumb_dest)
+                        staged_thumb = None
+                    os.replace(staged_media, dest)
+                    staged_media = None
+                except Exception:
+                    dest.unlink(missing_ok=True)
+                    thumb_dest.unlink(missing_ok=True)
+                    meta_dest.unlink(missing_ok=True)
+                    raise
+                if staged_latest is not None:
+                    try:
+                        os.replace(staged_latest, latest)
+                        staged_latest = None
+                    except OSError as exc:
+                        self.log(f"更新最新作品缓存失败（作品 #{rid} 已保存）：{exc}")
+                elif latest_stage_err is not None:
+                    self.log(f"更新最新作品缓存失败（作品 #{rid} 已保存）：{latest_stage_err}")
+                self._bump()
+            return rid
+        finally:
+            for p in (staged_media, staged_thumb, staged_latest):
+                if p is not None:
+                    p.unlink(missing_ok=True)
 
     def set_star(self, rid: str, starred: bool) -> bool:
         with self._lock:

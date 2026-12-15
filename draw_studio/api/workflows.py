@@ -1,7 +1,9 @@
 import hashlib
 import json
+import logging
 import math
 import re
+import sqlite3
 import uuid
 from typing import Annotated, Any, Literal
 
@@ -63,6 +65,7 @@ from .requests.workflows import (
 
 router = APIRouter(prefix="/api/workflows", tags=["工作流"])
 re_composer = re.compile(r"cr_[a-f0-9]{32}").fullmatch
+_log = logging.getLogger(__name__)
 
 
 def _snapshot_revision(value: Any) -> str:
@@ -92,17 +95,23 @@ class AssetUpload(BaseModel):
 
 
 class AgentMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     role: Literal["user", "assistant"]
     text: str = Field(max_length=3000)
 
 
 class AgentCommandCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=120)
     args: str = Field(default="", max_length=2000)
     source: str = Field(default="command", max_length=80)
 
 
 class AgentTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     message: str = Field(max_length=4000)
     images: list[ChatImageUpload | ChatImageRef] = Field(default_factory=list, max_length=MAX_IMAGES)
     history: list[AgentMessage] = Field(default_factory=list, max_length=12)
@@ -370,8 +379,8 @@ def _hydrate_session(s: State, row: dict) -> dict:
     try:
         ops = s.operations.list(key, 20)
         active_ops = sum(1 for op in ops if op.get("state") in {"awaiting_approval", "queued", "running"})
-    except Exception:
-        pass
+    except (sqlite3.Error, OSError, HarnessError):
+        _log.debug("Failed to count active operations for session %s", key, exc_info=True)
     return {
         **row,
         "running": s.harness_sessions.is_turn_active(key),
@@ -435,22 +444,40 @@ def _seed_scope_session_if_needed(s: State, scope: str) -> None:
         return
     if s.harness_store.list_sessions(scope=scope, limit=1):
         return
-    exchanges = recent_exchanges(s.root, scope)
-    if not exchanges:
-        return
-    last = exchanges[-1]
-    workspace = "image" if COMPOSER_KEY.fullmatch(scope) else "workflow"
-    run_id = scope if RUN_ID_RE.fullmatch(scope) and s.workflows.get_run(scope) else None
-    s.harness_store.ensure_session(
-        key=scope,
-        scope=scope,
-        workspace=workspace,
-        run_id=run_id,
-        title=exchanges[0].get("user", "")[:48],
-        message_count=len(exchanges),
-        preview=last.get("answer", ""),
-        activate=True,
-    )
+    sessions = s.harness_sessions
+    with sessions.lock:
+        if sessions._deleting.get(scope, 0) > 0:
+            return
+        del_gen_before = sessions._deleted_generations.get(scope, 0)
+    with sessions.finalization_gate(scope):
+        with sessions.lock:
+            if sessions._deleting.get(scope, 0) > 0:
+                return
+            if sessions._deleted_generations.get(scope, 0) != del_gen_before:
+                return
+        if s.harness_store.list_sessions(scope=scope, limit=1):
+            return
+        exchanges = recent_exchanges(s.root, scope)
+        if not exchanges:
+            return
+        last = exchanges[-1]
+        workspace = "image" if COMPOSER_KEY.fullmatch(scope) else "workflow"
+        run_id = scope if RUN_ID_RE.fullmatch(scope) and s.workflows.get_run(scope) else None
+        with sessions.lock:
+            if sessions._deleting.get(scope, 0) > 0:
+                return
+            if sessions._deleted_generations.get(scope, 0) != del_gen_before:
+                return
+        s.harness_store.ensure_session(
+            key=scope,
+            scope=scope,
+            workspace=workspace,
+            run_id=run_id,
+            title=exchanges[0].get("user", "")[:48],
+            message_count=len(exchanges),
+            preview=last.get("answer", ""),
+            activate=True,
+        )
 
 
 @readable(router, "/agent/sessions", response_model=AgentSessionList)
@@ -911,9 +938,7 @@ def update_run(run_id: str, body: UpdateRunInput, s: State) -> responses.Updated
 def delete_run(run_id: str, s: State) -> responses.Ok:
     if not RUN_ID_RE.fullmatch(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
-    scope_keys = {run_id}
-    for row in s.harness_store.list_sessions(limit=200, scope=run_id):
-        scope_keys.add(row["key"])
+    scope_keys = {run_id, *s.harness_store.session_keys_for_run(run_id)}
     with s.harness_sessions.deletion_guard(scope_keys):
         if not s.workflows.delete_run(run_id):
             raise HTTPException(404, "工作流运行记录不存在")

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .core import State, readable
+from .error_models import ErrorEnvelope
 
 router = APIRouter(prefix="/api", tags=["旧版兼容"], deprecated=True)
 
@@ -14,6 +15,8 @@ PROBE_SEED = "一位成年女性在雨夜霓虹街头撑透明雨伞回头，电
 
 
 class PurgeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     harden: bool | None = None
     position: str | None = None
     boost: bool | None = None
@@ -63,6 +66,8 @@ class PurgeState(BaseModel):
 
 
 class ProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     text: str = Field(default=PROBE_SEED, min_length=1, max_length=600)
     model: str | None = None
 
@@ -77,6 +82,8 @@ class ProbeOutcome(BaseModel):
 
 
 class DetectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     text: str = Field(min_length=1, max_length=8000)
 
 
@@ -98,7 +105,7 @@ def purge_state():
                       audit=PurgeAudit(counts={}, recent=[]))
 
 
-@router.post("/purge", response_model=PurgeState, responses={410: {"description": RETIRED}})
+@router.post("/purge", response_model=PurgeState, responses={410: {"description": RETIRED, "model": ErrorEnvelope}})
 def purge_update(body: PurgeSettings):
     """Accept idempotent writes of the disabled state from cached clients."""
     if any(value != getattr(_DISABLED, key) for key, value in body.model_dump(exclude_none=True).items()):
@@ -116,7 +123,7 @@ def purge_probe(body: ProbeRequest):
     return ProbeOutcome(ok=False, error=RETIRED, attempts=0, prompt="", format="", model="")
 
 
-@router.post("/purge/audit/clear", response_model=PurgeState, responses={410: {"description": RETIRED}})
+@router.post("/purge/audit/clear", response_model=PurgeState, responses={410: {"description": RETIRED, "model": ErrorEnvelope}})
 def purge_audit_clear(s: State):
     if (s.root / "purge" / "audit.jsonl").exists():
         raise HTTPException(410, RETIRED + "，历史审计文件已保留")

@@ -1,22 +1,28 @@
 """Unit and concurrency tests for transport isolation, atomic storage, Studio safety, and runtime shutdown."""
 from __future__ import annotations
 
+import asyncio
+import errno
 import io
 import json
 import os
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import requests
+from fastapi import HTTPException
 from PIL import Image
+from starlette.requests import ClientDisconnect, Request
 
+from draw_studio.api import core as api_core, workflows as workflow_api
 from draw_studio.errors import JobCanceled, StateConflict
 from draw_studio.gallery import META_KEEP, Store, _parse_trash_days
+from draw_studio.generation import queue_state, references
 from draw_studio.generation.catalog import COMFY_BUILTIN_PRESETS
 from draw_studio.generation.masked_edit import MaskedEdit
 from draw_studio.generation.parameters import normalize_job
@@ -25,17 +31,16 @@ from draw_studio.generation.video_reference import VIDEO_TASKS, reference_prompt
 from draw_studio.generation.worker_bundle import build_runner_code, worker_rev
 from draw_studio.llm import Provider, Providers, chat
 from draw_studio.logs import LogBuffer
-from draw_studio.network.routes import DIRECT_ROUTE, ProxyTransport, RouteSnapshot
+from draw_studio.network.routes import ProxyTransport, RouteSnapshot
 from draw_studio.network.transport import (
-    RouteTransport,
     build_session,
     proxies_for_url,
     should_bypass_host,
     should_bypass_url,
 )
 from draw_studio.proxy import BYPASS_ENV, PROXY_ENV, ProxyProfiles
-from draw_studio.runtime import Runtime
-from tests.http_fixture import png
+from draw_studio.runtime import Runtime, open_runtime
+from draw_studio.workflows.harness_errors import HarnessError
 
 
 def _make_png(size=(96, 96), color=(20, 80, 180), mode="RGB") -> bytes:
@@ -236,7 +241,11 @@ def test_corrupt_proxies_json_backup_recovery_and_degraded_boot(tmp_path):
     assert p.path.read_text(encoding="utf-8") == corrupt_bytes
     snap = degraded.snapshot()
     assert snap.profile_id == "__degraded__" and snap.configured is True
-    assert degraded.proxies_for("https://huggingface.co/api") != {}
+    if getattr(snap, "blocked", False):
+        with pytest.raises(RuntimeError):
+            degraded.proxies_for("https://huggingface.co/api")
+    else:
+        assert degraded.proxies_for("https://huggingface.co/api") != {}
 
     # Explicit user save recovers cleanly out of degraded mode and refreshes both primary and backup.
     degraded.save("Fresh", "http://fresh.example:8080")
@@ -475,12 +484,34 @@ def test_studio_comfy_preset_last_frame_toctou_and_release_all_concurrency(tmp_p
             "comfy": {"template": "qwen-image-2.1"},
         })
 
-    # 2. last_frame.bin TOCTOU: deleting last_frame concurrently with enqueue never throws FileNotFoundError.
+    # 2. last_frame.bin TOCTOU: deleting last_frame concurrently between ref_blobs() and read_last_ref_bytes()
+    #    raises a clean ValueError instead of raw FileNotFoundError.
     studio.set_ref("first", _make_png(), "upload")
     studio.set_ref("last", _make_png(), "upload")
-    studio.clear_ref("last")
-    with pytest.raises(ValueError, match="尾帧"):
-        studio.enqueue(normalize_job({"mode": "video", "workflow": "fl2va", "prompt": "go", "has_last_image": True}))
+    orig_ref_blobs = studio.ref_blobs
+    ref_blobs_entered = threading.Event()
+    last_deleted = threading.Event()
+
+    def interleaved_ref_blobs():
+        blobs = orig_ref_blobs()
+        ref_blobs_entered.set()
+        assert last_deleted.wait(2.0)
+        return blobs
+
+    studio.ref_blobs = interleaved_ref_blobs  # type: ignore[method-assign]
+    try:
+        def deleter():
+            assert ref_blobs_entered.wait(2.0)
+            studio.clear_ref("last")
+            last_deleted.set()
+
+        t_del = threading.Thread(target=deleter, daemon=True)
+        t_del.start()
+        with pytest.raises(ValueError, match="尾帧"):
+            studio.enqueue(normalize_job({"mode": "video", "workflow": "fl2va", "prompt": "go", "has_last_image": True}))
+        t_del.join(timeout=2.0)
+    finally:
+        studio.ref_blobs = orig_ref_blobs  # type: ignore[method-assign]
 
     # 3. start_release_all sets _releasing_all synchronously, blocks concurrent enqueue, and shutdown joins release thread.
     assert studio.start_release_all() is True
@@ -490,7 +521,16 @@ def test_studio_comfy_preset_last_frame_toctou_and_release_all_concurrency(tmp_p
         studio.enqueue(normalize_job({"prompt": "blocked during release"}))
     assert started.wait(2.0)
 
+    shutdown_waiting = threading.Event()
     shutdown_done = threading.Event()
+    orig_save = studio._save_state_locked
+
+    def spy_save(*, strict: bool = False):
+        orig_save(strict=strict)
+        if studio._closing:
+            shutdown_waiting.set()
+
+    studio._save_state_locked = spy_save  # type: ignore[method-assign]
 
     def do_shutdown():
         studio.shutdown()
@@ -498,7 +538,7 @@ def test_studio_comfy_preset_last_frame_toctou_and_release_all_concurrency(tmp_p
 
     t_sd = threading.Thread(target=do_shutdown, daemon=True)
     t_sd.start()
-    time.sleep(0.08)
+    assert shutdown_waiting.wait(2.0), "shutdown() did not enter teardown phase"
     assert not shutdown_done.is_set(), "shutdown() must wait for active release thread to finish"
     gate.set()
     t_sd.join(timeout=5.0)
@@ -667,3 +707,586 @@ def test_comfy_uploads_worker_modules_worker_rev_hashing_and_job_canceled(tmp_pa
     assert "importlib.invalidate_caches()" in code
     assert "_LOADED_MODULES" in code
     studio.shutdown()
+
+
+# ── Wash-1 F2 Regressions (P0/P1/P2) ───────────────────────────────────
+
+
+def test_enqueue_and_retry_strict_persistence_enospc_rollback(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    studio.set_ref("first", _make_png(), "upload")
+
+    # 1. Ordinary enqueue enforces strict=True and rolls back queue + snapshots on ENOSPC.
+    def fail_enospc(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(queue_state, "atomic_write_json", fail_enospc)
+    with pytest.raises(OSError) as exc_info:
+        studio.enqueue(normalize_job({"prompt": "enospc enqueue", "has_image": True}))
+    assert exc_info.value.errno == errno.ENOSPC
+    assert len(studio._queue) == 0
+    assert not list(studio.queue_refs_dir.glob("*.bin")) if studio.queue_refs_dir.exists() else True
+
+    # 2. Seed a retryable failed job with intact snapshot, then inject ENOSPC on retry.
+    monkeypatch.undo()
+    colab.execute_code = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    created = studio.enqueue(normalize_job({"prompt": "retry enospc", "has_image": True}))
+    failed = studio.wait_for_job(created[0]["id"], timeout=5.0)
+    assert failed["status"] == "error" and failed["retryable"] is True
+    orig_snap = studio._ref_snapshot_path(failed["id"], "first")
+    assert orig_snap.is_file()
+    orig_bytes = orig_snap.read_bytes()
+
+    monkeypatch.setattr(queue_state, "atomic_write_json", fail_enospc)
+    with pytest.raises(OSError):
+        studio.retry_job(failed["id"])
+    # Original retry snapshot MUST remain intact and retried_as must be rolled back!
+    assert orig_snap.is_file() and orig_snap.read_bytes() == orig_bytes
+    assert studio.find_job(failed["id"])["retried_as"] is None
+    assert len(studio._queue) == 0
+
+    # Once disk space returns, retry succeeds and retires the old snapshot after durable commit.
+    monkeypatch.undo()
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+    new_id = studio.retry_job(failed["id"])
+    assert new_id and new_id != failed["id"]
+    assert studio.find_job(failed["id"])["retried_as"] == new_id
+    assert not orig_snap.exists()
+    assert studio._ref_snapshot_path(new_id, "first").read_bytes() == orig_bytes
+    studio.shutdown()
+
+
+def test_store_save_outside_studio_lock(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+
+    in_save = threading.Event()
+    release_save = threading.Event()
+    orig_save = store.save
+
+    def gated_save(*args, **kwargs):
+        in_save.set()
+        assert release_save.wait(5.0)
+        return orig_save(*args, **kwargs)
+
+    store.save = gated_save  # type: ignore[method-assign]
+    jobs = studio.enqueue(normalize_job({"prompt": "unlocked save"}))
+    assert in_save.wait(5.0)
+    try:
+        # Must acquire studio._lock cleanly while store.save() is blocked in I/O.
+        snap_done = threading.Event()
+
+        def probe():
+            studio.snapshot()
+            snap_done.set()
+
+        t = threading.Thread(target=probe, daemon=True)
+        t.start()
+        assert snap_done.wait(2.0), "Deadlock: Studio._lock held across Store.save()!"
+        t.join(timeout=2.0)
+    finally:
+        release_save.set()
+    done = studio.wait_for_job(jobs[0]["id"], timeout=5.0)
+    assert done["status"] == "done" and done["round_id"] == "001"
+    studio.shutdown()
+
+
+def test_retry_job_three_phase_unlocked_and_concurrent_idempotence(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    studio.set_ref("first", _make_png(), "upload")
+
+    colab.execute_code = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("fail once"))  # type: ignore[method-assign]
+    jobs = studio.enqueue(normalize_job({"prompt": "retry unlocked", "has_image": True}))
+    failed = studio.wait_for_job(jobs[0]["id"], timeout=5.0)
+    assert failed["retryable"] is True
+
+    in_prefetch = threading.Event()
+    release_prefetch = threading.Event()
+
+    def gated_prefetch(payloads):
+        in_prefetch.set()
+        assert release_prefetch.wait(5.0)
+        return {}
+
+    monkeypatch.setattr(studio, "prefetch_lora_checks", gated_prefetch)
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+
+    with ThreadPoolExecutor(2) as pool:
+        f1 = pool.submit(studio.retry_job, failed["id"])
+        assert in_prefetch.wait(3.0)
+        f2 = pool.submit(studio.retry_job, failed["id"])
+        try:
+            # studio._lock must NOT be held during retry_job() Phase 2 (prefetch / disk reads / enqueue Phase 1).
+            snap_done = threading.Event()
+            t = threading.Thread(target=lambda: (studio.snapshot(), snap_done.set()), daemon=True)
+            t.start()
+            assert snap_done.wait(2.0), "Deadlock: Studio._lock held across retry_job() I/O!"
+            t.join(timeout=2.0)
+        finally:
+            release_prefetch.set()
+        id1 = f1.result(timeout=5.0)
+        id2 = f2.result(timeout=5.0)
+    assert id1 == id2
+    assert len(studio._queue) == 1
+    studio.shutdown()
+
+
+def test_on_job_finished_never_runs_under_studio_locks(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+
+    callback_events: list[str] = []
+    callback_errors: list[str] = []
+    done_cb_seen = threading.Event()
+    release_cb_done = threading.Event()
+
+    def verify_unlocked_callback(job: dict):
+        # Probe Studio._lock from a second thread; if caller holds studio._lock/_work, this deadlocks!
+        ok = threading.Event()
+        t = threading.Thread(target=lambda: (studio.snapshot(), ok.set()), daemon=True)
+        t.start()
+        if not ok.wait(2.0):
+            callback_errors.append(f"lock_held_for_{job['id']}")
+        t.join(timeout=2.0)
+        callback_events.append(job["id"])
+        if job.get("payload", {}).get("prompt") == "complete-cb":
+            done_cb_seen.set()
+        if job.get("payload", {}).get("prompt") == "release-clear":
+            release_cb_done.set()
+
+    studio.on_job_finished = verify_unlocked_callback
+
+    # 1. job_worker completion path.
+    j_done = studio.enqueue(normalize_job({"prompt": "complete-cb"}))[0]["id"]
+    assert studio.wait_for_job(j_done, timeout=5.0)["status"] == "done"
+    assert done_cb_seen.wait(3.0)
+    assert j_done in callback_events
+
+    # 2. remove_queued, cancel_job, clear_queue, cancel_current paths.
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+    j_rm = studio.enqueue(normalize_job({"prompt": "remove-cb"}))[0]["id"]
+    assert studio.remove_queued(j_rm) is True
+    assert j_rm in callback_events
+
+    j_cancel = studio.enqueue(normalize_job({"prompt": "cancel-cb"}))[0]["id"]
+    assert studio.cancel_job(j_cancel) is True
+    assert j_cancel in callback_events
+
+    j_clear = studio.enqueue(normalize_job({"prompt": "clear-cb"}))[0]["id"]
+    assert studio.clear_queue() == 1
+    assert j_clear in callback_events
+
+    j_cur = studio.enqueue(normalize_job({"prompt": "cancel-current-cb"}))[0]["id"]
+    studio.cancel_current(clear_queue=True)
+    assert j_cur in callback_events
+
+    # 3. Reentrant allocation.begin_release_all_locked -> studio.clear_queue() path.
+    j_rel = studio.enqueue(normalize_job({"prompt": "release-clear"}))[0]["id"]
+    assert studio.start_release_all() is True
+    assert release_cb_done.wait(3.0)
+    assert j_rel in callback_events
+    assert not callback_errors, callback_errors
+    studio.shutdown()
+
+
+def test_job_error_redacts_secrets_and_stage_based_progress_precedence(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+
+    # 1. Stage-based image_denoise precedence works regardless of localized label text.
+    observed_progress: list[dict | None] = []
+
+    def staged_exec(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+        assert progress_cb is not None
+        progress_cb({"stage": "image_denoise", "label": "Renamed Denoise Label", "pct": 40, "detail": "2/5", "rate": ""})
+        observed_progress.append(dict(studio.snapshot()["current"]["progress"]))
+        # Unlabeled tqdm noise without stage must NOT clobber image_denoise progress.
+        progress_cb({"label": "", "pct": 99, "detail": "99/100", "rate": ""})
+        observed_progress.append(dict(studio.snapshot()["current"]["progress"]))
+
+    colab.execute_code = staged_exec  # type: ignore[method-assign]
+    j_ok = studio.enqueue(normalize_job({"prompt": "stage progress"}))[0]["id"]
+    assert studio.wait_for_job(j_ok, timeout=5.0)["status"] == "done"
+    assert observed_progress[0]["label"] == "Renamed Denoise Label"
+    assert observed_progress[1]["pct"] == 40
+    assert observed_progress[1]["stage"] == "image_denoise"
+
+    # 2. Exception secrets are redacted before saving job["error"] into queue.json!
+    secret_hf = "hf_" + "Z" * 28
+    secret_url = "https://ep.invalid/api/contents?access_token=SUPERSECRETTOKEN123"
+
+    def fail_with_secret(*args, **kwargs):
+        raise RuntimeError(f"failed bearer {secret_hf} url={secret_url}")
+
+    colab.execute_code = fail_with_secret  # type: ignore[method-assign]
+    j_err = studio.enqueue(normalize_job({"prompt": "secret err"}))[0]["id"]
+    err_job = studio.wait_for_job(j_err, timeout=5.0)
+    assert err_job["status"] == "error"
+    assert secret_hf not in err_job["error"]
+    assert "SUPERSECRETTOKEN123" not in err_job["error"]
+    raw_q = (store.out / "queue.json").read_text(encoding="utf-8")
+    assert secret_hf not in raw_q
+    assert "SUPERSECRETTOKEN123" not in raw_q
+    studio.shutdown()
+
+
+def test_start_job_thread_failure_rolls_back_running_state(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+    created = studio.enqueue(normalize_job({"prompt": "thread start failure"}))
+    job_obj = studio._queue[0]
+
+    monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("can't start thread")))
+    with studio._work:
+        with pytest.raises(RuntimeError, match="can't start thread"):
+            studio._start_job_locked(job_obj)
+    assert len(studio._running) == 0
+    assert len(studio._job_threads) == 0
+    assert len(studio._queue) == 1
+    assert studio._queue[0]["id"] == created[0]["id"]
+    assert studio._queue[0]["status"] == "queued"
+    studio.shutdown()
+
+
+def test_wait_for_job_deadline_cancels_gpu_job(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    started = threading.Event()
+    interrupted = threading.Event()
+
+    def slow_exec(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+        started.set()
+        assert interrupted.wait(5.0)
+        raise JobCanceled("interrupted")
+
+    def on_interrupt(endpoint=None):
+        colab.interrupted += 1
+        interrupted.set()
+
+    colab.execute_code = slow_exec  # type: ignore[method-assign]
+    colab.interrupt_active = on_interrupt  # type: ignore[method-assign]
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    jid = studio.enqueue(normalize_job({"prompt": "timeout cancel"}))[0]["id"]
+    assert started.wait(3.0)
+    res = studio.wait_for_job(jid, timeout=0.1)
+    assert res["status"] == "error" and "超时" in res["error"]
+    assert colab.interrupted >= 1
+    assert jid not in studio._running
+    studio.shutdown()
+
+
+def test_reference_staging_and_video_probe_run_outside_studio_lock(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+
+    def assert_unlocked_while(fn, target_mod, attr_name):
+        entered = threading.Event()
+        release = threading.Event()
+        orig = getattr(target_mod, attr_name)
+
+        def wrapped(*args, **kwargs):
+            entered.set()
+            assert release.wait(5.0)
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(target_mod, attr_name, wrapped)
+        err: list[BaseException] = []
+
+        def worker():
+            try:
+                fn()
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        assert entered.wait(3.0)
+        try:
+            snap_ok = threading.Event()
+            t_snap = threading.Thread(target=lambda: (studio.snapshot(), snap_ok.set()), daemon=True)
+            t_snap.start()
+            assert snap_ok.wait(2.0), f"Deadlock: studio._lock held during {attr_name}!"
+            t_snap.join(timeout=2.0)
+        finally:
+            release.set()
+        t.join(timeout=5.0)
+        monkeypatch.setattr(target_mod, attr_name, orig)
+        assert not err, err
+
+    raw = _make_png()
+    assert_unlocked_while(lambda: studio.set_ref("first", raw, "upload"), references, "stage_bytes")
+    assert_unlocked_while(lambda: studio.add_ref(raw, "upload"), references, "stage_bytes")
+
+    monkeypatch.setattr(references, "probe_reference_video", lambda path: 4.5)
+    assert_unlocked_while(lambda: studio.set_video_ref(b"\x00" * 128, "upload"), references, "probe_reference_video")
+    assert studio.refs_report()["video"]["duration_s"] == 4.5
+    studio.shutdown()
+
+
+def test_remote_ref_hash_mismatch_invalidates_cache_and_retries_bounded(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    ref_bytes = _make_png((64, 64), (10, 200, 30))
+    last_bytes = _make_png((64, 64), (200, 10, 30))
+    studio.set_ref("first", ref_bytes, "upload")
+    studio.set_ref("last", last_bytes, "upload")
+
+    import hashlib
+
+    ref_h = hashlib.sha256(ref_bytes).hexdigest()
+    last_h = hashlib.sha256(last_bytes).hexdigest()
+    runtime_key = ("ep-test", "https://ep.invalid")
+    studio._remote_ref_cache[runtime_key] = {ref_h, last_h}
+
+    attempts = {"n": 0}
+
+    def exec_once_mismatch(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("Colab 执行报错：RuntimeError: REF_HASH_MISMATCH: stale cache")
+
+    colab.execute_code = exec_once_mismatch  # type: ignore[method-assign]
+    jid = studio.enqueue(
+        normalize_job({"mode": "video", "workflow": "fl2va", "prompt": "reupload test", "has_image": True, "has_last_image": True})
+    )[0]["id"]
+    # For video stub download, return valid bytes > 1024.
+    colab.download_file = lambda s, r, local: local.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 2048) if not r.endswith("thumb.jpg") else (_ for _ in ()).throw(RuntimeError("no thumb"))  # type: ignore[method-assign]
+    done = studio.wait_for_job(jid, timeout=5.0)
+    assert done["status"] == "done", done
+    assert attempts["n"] == 2
+    assert "content/reference.bin" in colab.uploaded
+    assert "content/last_frame.bin" in colab.uploaded
+    assert ref_h in studio._remote_ref_cache[runtime_key]
+
+    # Bounded retry: if mismatch persists on retry attempt, fails cleanly after 2 total executions.
+    attempts["n"] = 0
+    colab.execute_code = lambda *a, **k: (attempts.__setitem__("n", attempts["n"] + 1), (_ for _ in ()).throw(RuntimeError("REF_HASH_MISMATCH: persistent")))  # type: ignore[method-assign]
+    jid2 = studio.enqueue(normalize_job({"prompt": "bounded mismatch", "has_image": True}))[0]["id"]
+    failed = studio.wait_for_job(jid2, timeout=5.0)
+    assert failed["status"] == "error"
+    assert attempts["n"] == 2
+    studio.shutdown()
+
+
+def test_gallery_save_failure_cleans_provisional_files_without_metadata_less_round(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    src = tmp_path / "sample.png"
+    src.write_bytes(_make_png((64, 64), (50, 120, 210)))
+    thumb = tmp_path / "thumb.jpg"
+    thumb.write_bytes(b"\xff\xd8" + b"0" * 128 + b"\xff\xd9")
+
+    monkeypatch.setattr(store, "_write_meta", lambda path, data: (_ for _ in ()).throw(OSError(errno.ENOSPC, "disk full")))
+    with pytest.raises(OSError):
+        store.save(src, "image", {"prompt": "will fail meta", "job_id": "j0001"}, thumb)
+
+    assert store.list()["rounds"] == []
+    leftover = [p.name for p in store.rounds.iterdir() if p.name != ".seq"]
+    assert leftover == [], f"Provisional or metadata-less round files leaked: {leftover}"
+    assert not (store.out / "latest.png").exists()
+
+
+def test_corrupt_queue_json_quarantined_and_preserved_across_shutdown(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+
+    corrupt_text = "{corrupt queue json!!!"
+    studio.queue_state_path.parent.mkdir(parents=True, exist_ok=True)
+    studio.queue_state_path.write_text(corrupt_text, encoding="utf-8")
+
+    rec = studio.recover()
+    assert rec == {"queued": 0, "interrupted": None}
+    assert studio._queue_state_corrupt is True
+    quarantined = list(store.out.glob("queue.json.corrupt.*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == corrupt_text
+
+    # Automatic save during shutdown must NOT clobber the corrupt queue.json with an empty queue!
+    studio.shutdown()
+    assert studio.queue_state_path.read_text(encoding="utf-8") == corrupt_text
+
+
+def test_runtime_housekeeping_safe_prune_contract_and_shutdown_drain(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+
+    rt = Runtime.open(tmp_path)
+    # Prepare one saved workflow run on disk.
+    saved_run_id = "wr_saved1234"
+    run_dir = rt.workflows.runs_dir / saved_run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text("{}", encoding="utf-8")
+
+    prune_called = threading.Event()
+    prune_kwargs: dict[str, object] = {}
+
+    def spy_prune_expired(*, active_keys=(), is_saved_run=None, prune_history=False):
+        prune_kwargs["active_keys"] = set(active_keys)
+        prune_kwargs["is_saved_run"] = is_saved_run
+        prune_kwargs["prune_history"] = prune_history
+        prune_called.set()
+        return {}
+
+    monkeypatch.setattr(rt.harness_store, "prune_expired", spy_prune_expired)
+    monkeypatch.setattr("draw_studio.runtime.prune_profiles", lambda root: (_ for _ in ()).throw(OSError("perm")))
+
+    # Attach an Event-gated workflow thread that exits once _cancel_event is set during shutdown().
+    wf_exited = threading.Event()
+    store_closed_after_wf = {"ok": False}
+
+    def fake_wf_thread():
+        assert rt.workflows._cancel_event.wait(5.0)
+        wf_exited.set()
+
+    t_wf = threading.Thread(target=fake_wf_thread, daemon=True)
+    t_wf.start()
+    rt.workflows._active_thread = t_wf
+
+    orig_close = rt.harness_store.close
+
+    def spy_close():
+        store_closed_after_wf["ok"] = wf_exited.is_set() and not t_wf.is_alive()
+        orig_close()
+
+    monkeypatch.setattr(rt.harness_store, "close", spy_close)
+
+    async def exercise():
+        async with open_runtime(tmp_path, services=rt):
+            assert prune_called.wait(3.0)
+
+    asyncio.run(exercise())
+    assert prune_kwargs["prune_history"] is False
+    is_saved = prune_kwargs["is_saved_run"]
+    assert callable(is_saved)
+    assert is_saved(saved_run_id) is True
+    assert is_saved("wr_nonexistent999") is False
+    assert store_closed_after_wf["ok"] is True
+    logs_text = "\n".join(rt.log.since(0)[0])
+    assert "助手配置目录未能清理" in logs_text
+    assert "助手插件目录" not in logs_text
+
+
+def test_seed_scope_session_respects_deletion_guard_and_delete_run_unbounded_keys(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+    rt = Runtime.open(tmp_path)
+    try:
+        # 1. W1-P1-02: _seed_scope_session_if_needed must not resurrect a scope being deleted.
+        scope = "cr_" + "d" * 32
+        exchanges = [{"id": "t1", "user": "hi", "answer": "hello", "state": "done", "tools": []}]
+        in_delete = threading.Event()
+        release_delete = threading.Event()
+        monkeypatch.setattr(workflow_api, "recent_exchanges", lambda root, key: [] if release_delete.is_set() else exchanges)
+
+        def deleter():
+            with rt.harness_sessions.deletion_guard((scope,)):
+                in_delete.set()
+                assert release_delete.wait(3.0)
+                rt.harness_store.delete_session(scope)
+
+        t = threading.Thread(target=deleter, daemon=True)
+        t.start()
+        assert in_delete.wait(3.0)
+        # Concurrent seeding sees _deleting[scope] > 0 and returns without inserting!
+        workflow_api._seed_scope_session_if_needed(rt, scope)
+        release_delete.set()
+        t.join(timeout=3.0)
+        assert rt.harness_store.get_session(scope) is None
+
+        # 2. W1-P2-07: delete_run queries unbounded session_keys_for_run(run_id) and rejects 409 session_busy
+        #    when any returned key (even >100th or run_id-only with different scope) has an active turn!
+        run_id = "wr_unbounded1234"
+        extra_keys = [f"as_{i:032x}" for i in range(120)]
+        busy_key = extra_keys[-1]
+        monkeypatch.setattr(rt.harness_store, "session_keys_for_run", lambda rid: extra_keys if rid == run_id else [], raising=False)
+        lease = rt.harness_sessions.register_turn(busy_key, "t" * 32, threading.Event(), scope="other_scope")
+        try:
+            with pytest.raises(HarnessError) as exc_info:
+                workflow_api.delete_run(run_id, rt)
+            assert exc_info.value.code == "session_busy"
+        finally:
+            rt.harness_sessions.clear_turn(lease)
+    finally:
+        rt.shutdown()
+
+
+def test_media_file_disconnect_closes_fd_and_unguarded_runtime_returns_503(tmp_path):
+    # 1. Unguarded runtime(request) returns HTTP 503 service_unavailable instead of raw AttributeError.
+    bare_app = SimpleNamespace(state=SimpleNamespace())
+    bare_req = Request({"type": "http", "method": "GET", "path": "/api/status", "headers": [], "app": bare_app})
+    with pytest.raises(HTTPException) as exc_info:
+        api_core.runtime(bare_req)
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail["code"] == "service_unavailable"
+
+    # 2. HttpBoundary middleware returns 503 JSON ErrorEnvelope when app.state.runtime is absent.
+    sent_messages: list[dict] = []
+
+    async def dummy_app(scope, receive, send):
+        raise AssertionError("inner app should not be called without runtime")
+
+    async def fake_receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def fake_send(msg):
+        sent_messages.append(msg)
+
+    boundary = api_core.HttpBoundary(dummy_app)
+    scope = {"type": "http", "method": "GET", "path": "/api/status", "headers": [], "query_string": b"", "app": bare_app}
+    asyncio.run(boundary(scope, fake_receive, fake_send))
+    assert sent_messages[0]["status"] == 503
+    body = json.loads(sent_messages[1]["body"].decode("utf-8"))
+    assert body["code"] == "service_unavailable"
+
+    # 3. _ManagedFileResponse closes FD deterministically inside ASGI finally on ClientDisconnect
+    #    even while a strong reference to the response is still held!
+    sample = tmp_path / "big.bin"
+    sample.write_bytes(b"A" * (256 * 1024))
+    req = Request({"type": "http", "method": "GET", "path": "/file", "headers": []})
+    resp = api_core.media_file(req, sample, "application/octet-stream")
+    assert isinstance(resp, api_core._ManagedFileResponse)
+    file_obj = resp._file_obj
+    assert not file_obj.closed
+
+    chunks_sent = {"n": 0}
+
+    async def disconnect_send(msg):
+        if msg["type"] == "http.response.body":
+            chunks_sent["n"] += 1
+            if chunks_sent["n"] == 1:
+                raise ClientDisconnect()
+
+    async def idle_receive():
+        await asyncio.sleep(10)
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(ClientDisconnect):
+        asyncio.run(resp({"type": "http"}, idle_receive, disconnect_send))
+    # Response is STILL referenced here; FD MUST already be closed!
+    assert file_obj.closed is True

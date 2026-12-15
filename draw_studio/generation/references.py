@@ -21,32 +21,100 @@ def _new_ref_id() -> str:
     return "r" + uuid.uuid4().hex[:16]
 
 
-def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+def stage_bytes(dest_dir: Path, data: bytes, prefix: str = ".stage-") -> Path:
+    """Write and fsync ``data`` into a hidden temp file in ``dest_dir`` (call outside state locks)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=prefix, suffix=".tmp")
     tmp_path = Path(tmp_name)
+    closed = False
     try:
+        closed = True
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        return tmp_path
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def stage_file(src: Path, dest_dir: Path, prefix: str = ".stage-") -> Path:
+    """Copy and fsync ``src`` into a hidden temp file in ``dest_dir`` (call outside state locks)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=prefix, suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    closed = False
+    try:
+        closed = True
+        with os.fdopen(fd, "wb") as dst_f, src.open("rb") as src_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        return tmp_path
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_bytes(dest: Path, data: bytes) -> None:
+    tmp_path = stage_bytes(dest.parent, data, prefix=f".{dest.name}.")
+    try:
         os.replace(tmp_path, dest)
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
-def _atomic_write_json(dest: Path, payload: dict) -> None:
+def atomic_write_json(
+    dest: Path,
+    payload: dict,
+    *,
+    ensure_ascii: bool = True,
+    indent: int | None = None,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
+    closed = False
     try:
+        closed = True
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+            json.dump(payload, f, ensure_ascii=ensure_ascii, indent=indent)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, dest)
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_link_or_copy(src: Path, dest: Path) -> None:
+    """Publish ``src`` at ``dest`` via same-filesystem hardlink + os.replace (fallback: atomic copy)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:12]}.lnk"
+    try:
+        os.link(src, tmp_link)
+        os.replace(tmp_link, dest)
+        return
+    except OSError:
+        tmp_link.unlink(missing_ok=True)
+    atomic_write_bytes(dest, src.read_bytes())
 
 
 def ref_file(studio, slot: str) -> Path:
@@ -87,7 +155,7 @@ def refs_meta(studio) -> dict:
 
 
 def save_refs_meta_locked(studio, meta: dict) -> None:
-    _atomic_write_json(studio.refs_path, meta)
+    atomic_write_json(studio.refs_path, meta)
 
 
 def ref_items_locked(studio) -> list[dict]:
@@ -131,7 +199,7 @@ def materialize_legacy_locked(studio, items: list[dict]) -> list[dict]:
             studio.refs_dir.mkdir(parents=True, exist_ok=True)
             rid = _new_ref_id()
             dest = ref_item_path(studio, rid)
-            _atomic_write_bytes(dest, first_f.read_bytes())
+            _atomic_link_or_copy(first_f, dest)
             items = [{
                 "id": rid,
                 "bytes": dest.stat().st_size,
@@ -150,7 +218,7 @@ def sync_first_locked(studio, items: list[dict], meta: dict) -> None:
         head = items[0]
         src_path = ref_item_file(studio, head["id"])
         if src_path and src_path.exists() and src_path != first_f:
-            _atomic_write_bytes(first_f, src_path.read_bytes())
+            _atomic_link_or_copy(src_path, first_f)
         meta["first"] = {"source": head["source"], "updated_at": head["updated_at"]}
         meta["items"] = [
             {"id": it["id"], "source": it["source"], "updated_at": it["updated_at"]}
@@ -218,32 +286,41 @@ def video_ref_file(studio, ref_id: str) -> Path | None:
 
 
 def set_video_ref(studio, data: bytes | Path, source: str) -> None:
+    # Phase 1: Validate, stage (write/copy + fsync), and probe outside studio._lock.
     size = len(data) if isinstance(data, bytes) else data.stat().st_size
     if not 0 < size <= LIMITS["video_upload_max_mb"] * 1048576:
         raise ValueError(f"参考视频为空或超过 {LIMITS['video_upload_max_mb']} MB")
-    studio.refs_dir.mkdir(parents=True, exist_ok=True)
     ref_id = "v" + uuid.uuid4().hex
-    path = studio.refs_dir / f"{ref_id}.mp4"
+    final_path = studio.refs_dir / f"{ref_id}.mp4"
+    staged: Path | None = None
     previous = None
     try:
         if isinstance(data, bytes):
-            path.write_bytes(data)
+            staged = stage_bytes(studio.refs_dir, data, prefix=f".{ref_id}.mp4.")
         else:
-            shutil.copyfile(data, path)
-        duration = probe_reference_video(path)
+            staged = stage_file(data, studio.refs_dir, prefix=f".{ref_id}.mp4.")
+        duration = probe_reference_video(staged)
+        # Phase 2: Atomic swap + metadata commit under short studio._lock.
         with studio._lock:
-            meta = refs_meta(studio)
-            previous = meta.get("video")
-            meta["video"] = {"id": ref_id, "source": source, "bytes": size, "duration_s": duration}
-            save_refs_meta_locked(studio, meta)
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
+            os.replace(staged, final_path)
+            staged = None
+            try:
+                meta = refs_meta(studio)
+                previous = meta.get("video")
+                meta["video"] = {"id": ref_id, "source": source, "bytes": size, "duration_s": duration}
+                save_refs_meta_locked(studio, meta)
+            except Exception:
+                final_path.unlink(missing_ok=True)
+                raise
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     if previous:
         (studio.refs_dir / f"{previous['id']}.mp4").unlink(missing_ok=True)
 
 
 def clear_video_ref(studio, ref_id: str) -> None:
+    to_remove: Path | None = None
     with studio._lock:
         meta = refs_meta(studio)
         entry = meta.get("video")
@@ -252,48 +329,68 @@ def clear_video_ref(studio, ref_id: str) -> None:
                 raise StateConflict("参考视频已更换，请刷新后重试")
             del meta["video"]
             save_refs_meta_locked(studio, meta)
-            (studio.refs_dir / f"{ref_id}.mp4").unlink(missing_ok=True)
+            to_remove = studio.refs_dir / f"{ref_id}.mp4"
+    if to_remove is not None:
+        to_remove.unlink(missing_ok=True)
 
 
 def add_ref(studio, data: bytes, source: str) -> dict:
     now = time.time()
-    with studio._lock:
-        meta = refs_meta(studio)
-        items = materialize_legacy_locked(studio, ref_items_locked(studio))
-        if len(items) >= LIMITS["refs_max"]:
-            raise ValueError(f"最多可添加 {LIMITS['refs_max']} 张参考图，请先移除不需要的图片")
-        studio.refs_dir.mkdir(parents=True, exist_ok=True)
-        rid = _new_ref_id()
-        _atomic_write_bytes(ref_item_path(studio, rid), data)
-        entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
-        items.append(entry)
-        sync_first_locked(studio, items, meta)
-        total = len(items)
+    # Stage payload bytes (write + fsync) outside studio._lock.
+    staged: Path | None = stage_bytes(studio.refs_dir, data, prefix=".ref-add-")
+    try:
+        with studio._lock:
+            meta = refs_meta(studio)
+            items = materialize_legacy_locked(studio, ref_items_locked(studio))
+            if len(items) >= LIMITS["refs_max"]:
+                raise ValueError(f"最多可添加 {LIMITS['refs_max']} 张参考图，请先移除不需要的图片")
+            rid = _new_ref_id()
+            dest = ref_item_path(studio, rid)
+            os.replace(staged, dest)
+            staged = None
+            entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+            items.append(entry)
+            try:
+                sync_first_locked(studio, items, meta)
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
+            total = len(items)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     studio.log(f"已添加参考图 #{total}（{source}，{len(data) // 1024} KB）")
     return entry
 
 
 def replace_ref(studio, ref_id: str, data: bytes, source: str) -> dict:
     now = time.time()
-    with studio._lock:
-        meta = refs_meta(studio)
-        items = materialize_legacy_locked(studio, ref_items_locked(studio))
-        idx = next((i for i, it in enumerate(items) if it["id"] == ref_id), -1)
-        if idx < 0:
-            if ref_id == "legacy" and items:
-                idx = 0
-            else:
-                raise ValueError("未找到要替换的参考图")
-        rid = items[idx]["id"]
-        studio.refs_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(ref_item_path(studio, rid), data)
-        items[idx] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
-        sync_first_locked(studio, items, meta)
+    # Stage payload bytes (write + fsync) outside studio._lock.
+    staged: Path | None = stage_bytes(studio.refs_dir, data, prefix=".ref-replace-")
+    try:
+        with studio._lock:
+            meta = refs_meta(studio)
+            items = materialize_legacy_locked(studio, ref_items_locked(studio))
+            idx = next((i for i, it in enumerate(items) if it["id"] == ref_id), -1)
+            if idx < 0:
+                if ref_id == "legacy" and items:
+                    idx = 0
+                else:
+                    raise ValueError("未找到要替换的参考图")
+            rid = items[idx]["id"]
+            os.replace(staged, ref_item_path(studio, rid))
+            staged = None
+            items[idx] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+            sync_first_locked(studio, items, meta)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     studio.log(f"已替换参考图 #{idx + 1}（{source}，{len(data) // 1024} KB）")
     return items[idx]
 
 
 def remove_ref(studio, ref_id: str) -> bool:
+    to_remove: Path | None = None
     with studio._lock:
         meta = refs_meta(studio)
         items = ref_items_locked(studio)
@@ -306,41 +403,55 @@ def remove_ref(studio, ref_id: str) -> bool:
         removed = False
         for it in items:
             if it["id"] == ref_id:
-                ref_item_path(studio, ref_id).unlink(missing_ok=True)
+                to_remove = ref_item_path(studio, ref_id)
                 removed = True
             else:
                 kept.append(it)
         if not removed:
             return False
         sync_first_locked(studio, kept, meta)
-        return True
+    if to_remove is not None:
+        to_remove.unlink(missing_ok=True)
+    return True
 
 
 def set_ref(studio, slot: str, data: bytes, source: str) -> None:
     now = time.time()
-    with studio._lock:
-        if slot == "last":
-            _atomic_write_bytes(ref_file(studio, "last"), data)
-            meta = refs_meta(studio)
-            meta["last"] = {"source": source, "updated_at": now}
-            save_refs_meta_locked(studio, meta)
-        else:
-            meta = refs_meta(studio)
-            items = materialize_legacy_locked(studio, ref_items_locked(studio))
-            studio.refs_dir.mkdir(parents=True, exist_ok=True)
-            if items:
-                rid = items[0]["id"]
-                _atomic_write_bytes(ref_item_path(studio, rid), data)
-                items[0] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+    # Stage payload bytes (write + fsync) outside studio._lock.
+    if slot == "last":
+        staged: Path | None = stage_bytes(studio.root, data, prefix=".last_frame.bin.")
+    else:
+        staged = stage_bytes(studio.refs_dir, data, prefix=".ref-set-")
+    try:
+        with studio._lock:
+            if slot == "last":
+                os.replace(staged, ref_file(studio, "last"))
+                staged = None
+                meta = refs_meta(studio)
+                meta["last"] = {"source": source, "updated_at": now}
+                save_refs_meta_locked(studio, meta)
             else:
-                rid = _new_ref_id()
-                _atomic_write_bytes(ref_item_path(studio, rid), data)
-                items = [{"id": rid, "bytes": len(data), "source": source, "updated_at": now}]
-            sync_first_locked(studio, items, meta)
+                meta = refs_meta(studio)
+                items = materialize_legacy_locked(studio, ref_items_locked(studio))
+                if items:
+                    rid = items[0]["id"]
+                    os.replace(staged, ref_item_path(studio, rid))
+                    staged = None
+                    items[0] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+                else:
+                    rid = _new_ref_id()
+                    os.replace(staged, ref_item_path(studio, rid))
+                    staged = None
+                    items = [{"id": rid, "bytes": len(data), "source": source, "updated_at": now}]
+                sync_first_locked(studio, items, meta)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     studio.log(f"已设置{'尾帧' if slot == 'last' else '参考图 / 首帧'}（{source}，{len(data) // 1024} KB）")
 
 
 def clear_ref(studio, slot: str) -> None:
+    to_remove: list[Path] = []
     with studio._lock:
         meta = refs_meta(studio)
         if slot == "last":
@@ -350,27 +461,35 @@ def clear_ref(studio, slot: str) -> None:
         else:
             for it in ref_items_locked(studio):
                 if it["id"] != "legacy":
-                    ref_item_path(studio, it["id"]).unlink(missing_ok=True)
+                    to_remove.append(ref_item_path(studio, it["id"]))
             sync_first_locked(studio, [], meta)
+    for path in to_remove:
+        path.unlink(missing_ok=True)
 
 
 def prepend_ref(studio, data: bytes, source: str) -> dict:
     now = time.time()
-    with studio._lock:
-        meta = refs_meta(studio)
-        items = materialize_legacy_locked(studio, ref_items_locked(studio))
-        existing_idx = next((i for i, it in enumerate(items) if it.get("source") == source), -1)
-        if existing_idx >= 0:
-            rid = items.pop(existing_idx)["id"]
-        else:
-            if len(items) >= LIMITS["refs_max"]:
-                raise ValueError(f"最多可添加 {LIMITS['refs_max']} 张参考图，请先移除不需要的图片")
-            rid = _new_ref_id()
-        studio.refs_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(ref_item_path(studio, rid), data)
-        entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
-        items.insert(0, entry)
-        sync_first_locked(studio, items, meta)
+    # Stage payload bytes (write + fsync) outside studio._lock.
+    staged: Path | None = stage_bytes(studio.refs_dir, data, prefix=".ref-prepend-")
+    try:
+        with studio._lock:
+            meta = refs_meta(studio)
+            items = materialize_legacy_locked(studio, ref_items_locked(studio))
+            existing_idx = next((i for i, it in enumerate(items) if it.get("source") == source), -1)
+            if existing_idx >= 0:
+                rid = items.pop(existing_idx)["id"]
+            else:
+                if len(items) >= LIMITS["refs_max"]:
+                    raise ValueError(f"最多可添加 {LIMITS['refs_max']} 张参考图，请先移除不需要的图片")
+                rid = _new_ref_id()
+            os.replace(staged, ref_item_path(studio, rid))
+            staged = None
+            entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+            items.insert(0, entry)
+            sync_first_locked(studio, items, meta)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     studio.log(f"已设为首帧并保留其余参考图（{source}，{len(data) // 1024} KB）")
     return entry
 
@@ -387,7 +506,10 @@ def use_round(studio, rid: str, slot: str = "first", append: bool = False, prepe
         return
     if not found or found[0] != "image":
         raise RuntimeError("只能把图片作品设为参考图或首尾帧")
-    data = found[1].read_bytes()
+    try:
+        data = found[1].read_bytes()
+    except FileNotFoundError as exc:
+        raise ValueError("图片作品已移除，请重新选择") from exc
     if slot == "last":
         set_ref(studio, "last", data, f"round:{rid}")
     elif prepend:

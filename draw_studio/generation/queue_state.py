@@ -1,14 +1,16 @@
 """Queue persistence, recovery, enqueue commit protocol, cancellation, and snapshots."""
 from __future__ import annotations
 
+import copy
 import errno
 import json
 import os
 import random
 import secrets
 import shutil
-import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +25,7 @@ from .parameters import (
     normalize_loras,
     validate_image_model,
 )
+from .references import atomic_write_bytes, atomic_write_json, stage_bytes, stage_file
 from .video_reference import probe_reference_video
 
 
@@ -41,36 +44,23 @@ def opt_str_id(value: Any) -> str | None:
     return text or None
 
 
-def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, dest)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
-def _atomic_write_json(dest: Path, data: dict) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, dest)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
 def ref_snapshot_path(studio, job_id: str, slot: str) -> Path:
     return studio.queue_refs_dir / f"{job_id}_{slot}.bin"
+
+
+def _publish_staged_file(staged: Path, dest: Path, *, move: bool) -> None:
+    """Place a pre-staged file at ``dest`` via instant rename or hardlink without blocking writes."""
+    if move:
+        os.replace(staged, dest)
+        return
+    tmp_link = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:12]}.lnk"
+    try:
+        os.link(staged, tmp_link)
+        os.replace(tmp_link, dest)
+        return
+    except OSError:
+        tmp_link.unlink(missing_ok=True)
+    atomic_write_bytes(dest, staged.read_bytes())
 
 
 def write_job_refs(studio, job: dict, video_path: Path | None = None) -> None:
@@ -82,15 +72,19 @@ def write_job_refs(studio, job: dict, video_path: Path | None = None) -> None:
         except OSError as exc:
             if exc.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP):
                 raise
-            shutil.copyfile(video_path, snapshot)
+            staged_vid = stage_file(video_path, studio.queue_refs_dir, prefix=f".{job['id']}_video.")
+            try:
+                os.replace(staged_vid, snapshot)
+            finally:
+                staged_vid.unlink(missing_ok=True)
     refs = job.get("ref_blobs") or ([job["first_ref"]] if job.get("first_ref") else [])
     if refs:
-        _atomic_write_bytes(ref_snapshot_path(studio, job["id"], "first"), refs[0])
+        atomic_write_bytes(ref_snapshot_path(studio, job["id"], "first"), refs[0])
         for idx, blob in enumerate(refs[1:], start=1):
-            _atomic_write_bytes(ref_snapshot_path(studio, job["id"], f"ref_{idx}"), blob)
+            atomic_write_bytes(ref_snapshot_path(studio, job["id"], f"ref_{idx}"), blob)
     last_blob = job.get("last_ref")
     if last_blob:
-        _atomic_write_bytes(ref_snapshot_path(studio, job["id"], "last"), last_blob)
+        atomic_write_bytes(ref_snapshot_path(studio, job["id"], "last"), last_blob)
 
 
 def cleanup_job_refs(studio, job_id: str) -> None:
@@ -126,18 +120,94 @@ def serialize_job(job: dict) -> dict:
     return out
 
 
-def remember_job(studio, job: dict) -> None:
+def _job_callback_snapshot(job: dict) -> dict:
+    snap = dict(job)
+    if isinstance(job.get("payload"), dict):
+        snap["payload"] = dict(job["payload"])
+    return snap
+
+
+def remember_job_locked(studio, job: dict) -> tuple[str | None, tuple[Callable[[dict], None] | None, dict]]:
+    """Record ``job`` into history under ``studio._lock`` WITHOUT invoking callbacks or disk cleanup."""
+    evicted_id: str | None = None
     if len(studio._history) == studio._history.maxlen:
-        cleanup_job_refs(studio, studio._history[-1]["id"])
+        evicted_id = studio._history[-1]["id"]
     studio._history.appendleft(job)
-    if studio.on_job_finished:
+    return evicted_id, (studio.on_job_finished, _job_callback_snapshot(job))
+
+
+def _invoke_job_callbacks(studio, items: list[tuple[Callable[[dict], None], dict]]) -> None:
+    for callback, snapshot in items:
         try:
-            studio.on_job_finished(job)
+            callback(snapshot)
         except Exception as exc:
             studio.log(f"任务结束回调失败：{exc}")
 
 
+def dispatch_job_finished(studio, notifications: list[tuple[Callable[[dict], None] | None, dict]]) -> None:
+    """Invoke ``on_job_finished`` callbacks strictly outside Studio locks."""
+    active = [(cb, snap) for cb, snap in notifications if cb is not None]
+    if not active:
+        return
+    work_cond = getattr(studio, "_work", None)
+    is_owned = getattr(work_cond, "_is_owned", None)
+    if callable(is_owned) and is_owned():
+        # Reentrant outer caller (e.g. allocation.begin_release_all_locked) still holds studio._work.
+        # Defer to a tracked thread that waits for lock release before firing callbacks unlocked.
+        def _deferred() -> None:
+            try:
+                with studio._lock:
+                    pass
+                _invoke_job_callbacks(studio, active)
+            finally:
+                with studio._work:
+                    studio._callback_threads.discard(threading.current_thread())
+                    studio._work.notify_all()
+
+        t = threading.Thread(target=_deferred, daemon=True, name="studio-job-callback")
+        studio._callback_threads.add(t)
+        try:
+            t.start()
+        except Exception as exc:
+            studio._callback_threads.discard(t)
+            studio.log(f"调度任务结束回调线程失败：{exc}")
+        return
+    _invoke_job_callbacks(studio, active)
+
+
+def remember_job(studio, job: dict) -> None:
+    with studio._lock:
+        evicted_id, pending = remember_job_locked(studio, job)
+    if evicted_id:
+        cleanup_job_refs(studio, evicted_id)
+    dispatch_job_finished(studio, [pending])
+
+
+def _quarantine_corrupt_queue_file(studio) -> Path | None:
+    """Preserve a backup copy of a corrupt queue.json without mutating or deleting the original."""
+    existing = getattr(studio, "_queue_quarantine_path", None)
+    if existing is not None and existing.exists():
+        return existing
+    src = studio.queue_state_path
+    if not src.exists():
+        return None
+    stamp = int(time.time())
+    dest = src.with_name(f"{src.name}.corrupt.{stamp}")
+    if dest.exists():
+        dest = src.with_name(f"{src.name}.corrupt.{stamp}.{uuid.uuid4().hex[:6]}")
+    try:
+        shutil.copyfile(src, dest)
+    except OSError:
+        return None
+    studio._queue_quarantine_path = dest
+    return dest
+
+
 def save_state_locked(studio, *, strict: bool = False) -> None:
+    if getattr(studio, "_queue_state_corrupt", False):
+        if not strict:
+            return
+        _quarantine_corrupt_queue_file(studio)
     try:
         studio.queue_state_path.parent.mkdir(parents=True, exist_ok=True)
         running = [serialize_job(j) for j in studio._running.values()]
@@ -157,7 +227,8 @@ def save_state_locked(studio, *, strict: bool = False) -> None:
             "history": [serialize_job(j) for j in studio._history],
             "grab_plan": studio._grab_plan,
         }
-        _atomic_write_json(studio.queue_state_path, data)
+        atomic_write_json(studio.queue_state_path, data, ensure_ascii=False, indent=2)
+        studio._queue_state_corrupt = False
     except Exception as exc:
         if strict:
             raise
@@ -211,16 +282,28 @@ def recover(studio) -> dict:
     """Restore persisted idle_minutes, job history, and queued jobs on startup."""
     recovered_queued = 0
     interrupted_id = None
+    pending_callbacks: list[tuple[Callable[[dict], None] | None, dict]] = []
+    evicted_ids: list[str] = []
     with studio._lock:
         if not studio.queue_state_path.exists():
+            studio._queue_state_corrupt = False
             return {"queued": 0, "interrupted": None}
         try:
             data = json.loads(studio.queue_state_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
+                studio._queue_state_corrupt = True
+                quarantined = _quarantine_corrupt_queue_file(studio)
+                suffix = f"（已备份至 {quarantined.name}，自动保存已暂停）" if quarantined else "（自动保存已暂停）"
+                studio.log(f"历史队列状态格式异常，已隔离保护{suffix}")
                 return {"queued": 0, "interrupted": None}
-        except (OSError, json.JSONDecodeError) as exc:
-            studio.log(f"读取历史队列状态失败（已忽略）：{exc}")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            studio._queue_state_corrupt = True
+            quarantined = _quarantine_corrupt_queue_file(studio)
+            suffix = f"（已备份至 {quarantined.name}，自动保存已暂停）" if quarantined else "（自动保存已暂停）"
+            studio.log(f"读取历史队列状态失败，已隔离保护{suffix}：{exc}")
             return {"queued": 0, "interrupted": None}
+        studio._queue_state_corrupt = False
+        studio._queue_quarantine_path = None
 
         saved_idle = data.get("idle_minutes")
         if saved_idle == 0:
@@ -308,7 +391,10 @@ def recover(studio) -> dict:
                 and not payload.get("operation_id")
                 and (not payload.get("chain") or payload.get("chain_resolved", False))
             )
-            remember_job(studio, prev_cur)
+            evicted, cb_item = remember_job_locked(studio, prev_cur)
+            if evicted:
+                evicted_ids.append(evicted)
+            pending_callbacks.append(cb_item)
             interrupted_id = interrupted_id or prev_cur["id"]
             studio.log(f"上次服务重启中断了任务 {prev_cur['id']}，已记入历史")
 
@@ -371,7 +457,10 @@ def recover(studio) -> dict:
                 job["error"] = "服务重启后参考视频快照丢失" if missing_video else "服务重启后参考图快照丢失"
                 job["finished_at"] = int(time.time())
                 cleanup_job_refs(studio, jid)
-                remember_job(studio, job)
+                evicted, cb_item = remember_job_locked(studio, job)
+                if evicted:
+                    evicted_ids.append(evicted)
+                pending_callbacks.append(cb_item)
                 continue
             job["recovered"] = True
             studio._queue.append(job)
@@ -395,6 +484,10 @@ def recover(studio) -> dict:
                     p.unlink(missing_ok=True)
 
         save_state_locked(studio)
+
+    for evicted in evicted_ids:
+        cleanup_job_refs(studio, evicted)
+    dispatch_job_finished(studio, pending_callbacks)
 
     if studio.idle_seconds <= 0:
         studio.cancel_idle()
@@ -534,106 +627,167 @@ def enqueue_internal(
         probe_reference_video(probed_video_path)
         payload["video_reference_source"] = f"round:{video_round}"
 
-    # Phase 2: Commit under studio._lock (atomic ref staging + durable queue.json write).
-    pending: list[dict[str, Any]] = []
-    with studio._lock:
-        if studio._releasing_all or studio._closing:
-            raise StateConflict("算力正在释放或服务正在关闭，请稍后再提交")
-        wait_for_gpu = (
-            wait_for_gpu
-            or grab is not None
-            or (studio._grabbing and (frozen_jobs is not None or held_only(payload)))
-        )
-        if studio._grabbing and not wait_for_gpu:
-            raise StateConflict("正在抢卡，请等算力就绪后再提交任务")
-        if len(studio._queue) + count > QUEUE_MAX:
-            raise StateConflict(f"队列已满（最多 {QUEUE_MAX} 个任务），请稍后再提交")
-        video_path = probed_video_path
-        if not video_path and (video_id := payload.get("video_reference_id")):
-            video_path = studio.video_ref_file(video_id)
-            if not video_path or not video_path.is_file():
-                raise StateConflict("参考视频已移除或更换，请重新选择")
-            payload["video_reference_source"] = references.refs_meta(studio)["video"]["source"]
-        for i in range(count):
-            if frozen_jobs is None:
-                studio._job_seq += 1
-                # Monotonic sequence prefix + 48-bit cryptographic suffix (no underscores, matches j[a-z0-9]+).
-                jid = f"j{studio._job_seq:04d}{secrets.token_hex(6)}"
-                p = dict(payload, seed=(base_seed + i) % (2**31 - 1))
-            else:
-                jid, original = frozen_jobs[i]
-                p = dict(original)
-            if p.get("runtime_endpoint") in studio._releasing:
-                raise StateConflict("指定的算力正在释放，请重新选择")
-            if wait_for_gpu and not (p.get("runtime_endpoint") or p.get("workflow_run_id")):
-                p.update(held_only=True, wait_for_gpu=True)
-            orig_prompt = str(p.get("prompt") or "")
-            expanded_prompt = orig_prompt if retrying else expand_prompt_wildcards(orig_prompt, p["seed"])
-            if expanded_prompt != orig_prompt:
-                p["prompt_template"] = orig_prompt
-                p["prompt"] = expanded_prompt[: LIMITS["prompt_max"]]
-            wf_run_id = opt_str_id(p.get("workflow_run_id"))
-            wf_step_id = opt_str_id(p.get("workflow_step_id"))
-            if wf_run_id is not None:
-                p["workflow_run_id"] = wf_run_id
-            else:
-                p.pop("workflow_run_id", None)
-            if wf_step_id is not None:
-                p["workflow_step_id"] = wf_step_id
-            else:
-                p.pop("workflow_step_id", None)
-            job = {
-                "id": jid,
-                "payload": p,
-                "workflow_run_id": wf_run_id,
-                "workflow_step_id": wf_step_id,
-                "first_ref": first_ref,
-                "ref_blobs": list(ref_blobs),
-                "last_ref": last_ref,
-                "status": "queued",
-                "stage": "waiting_for_gpu" if p.get("wait_for_gpu") else "queued",
-                "created_at": int(time.time()),
-                "progress": None,
-            }
-            pending.append(job)
-        try:
-            for job in pending:
-                write_job_refs(studio, job, video_path)
-        except Exception:
-            for job in pending:
-                cleanup_job_refs(studio, job["id"])
-            raise
-        studio._queue.extend(pending)
-        previous_plan = studio._grab_plan
-        waiting = any(j["payload"].get("wait_for_gpu") for j in pending)
-        if waiting and grab is not None and not studio._grabbing and studio._grab_plan is None:
-            studio._grab_plan = grab
-        previous_loras = studio._recent_loras
-        previous_models = studio._recent_models
-        if recent:
-            preferences.remember_loras_locked(studio, recent)
-        if (
-            payload.get("mode") == "image"
-            and payload.get("engine", "diffusers") == "diffusers"
-            and payload.get("model")
-        ):
-            m = str(payload["model"])
-            studio._recent_models = [m, *(x for x in studio._recent_models if x != m)][:RECENT_MODELS_MAX]
-        if retrying:
-            retrying["retried_as"] = pending[0]["id"]
-        try:
-            studio._save_state_locked(strict=frozen_jobs is not None or waiting)
-        except Exception:
-            studio._recent_loras = previous_loras
-            studio._recent_models = previous_models
-            studio._grab_plan = previous_plan
-            if retrying:
-                retrying.pop("retried_as", None)
-            for job in pending:
-                studio._queue.pop()
-                cleanup_job_refs(studio, job["id"])
-            raise
-        created = [job_public(job) for job in pending]
+    # Stage reference snapshots on disk OUTSIDE studio._lock (no write/fsync/copyfile under lock).
+    staged_refs: list[tuple[str, Path | None]] = []
+    staged_last: Path | None = None
+    staged_video: Path | None = None
+    pre_resolved_video_id = payload.get("video_reference_id") if not probed_video_path else None
+    pre_resolved_video_path: Path | None = None
+    if pre_resolved_video_id:
+        pre_resolved_video_path = studio.video_ref_file(pre_resolved_video_id)
+        if not pre_resolved_video_path or not pre_resolved_video_path.is_file():
+            raise StateConflict("参考视频已移除或更换，请重新选择")
+    try:
+        if ref_blobs or last_ref or probed_video_path or pre_resolved_video_path:
+            studio.queue_refs_dir.mkdir(parents=True, exist_ok=True)
+        if ref_blobs:
+            staged_refs.append(("first", stage_bytes(studio.queue_refs_dir, ref_blobs[0], prefix=".qref-first-")))
+            for idx, blob in enumerate(ref_blobs[1:], start=1):
+                staged_refs.append((f"ref_{idx}", stage_bytes(studio.queue_refs_dir, blob, prefix=f".qref-{idx}-")))
+        if last_ref:
+            staged_last = stage_bytes(studio.queue_refs_dir, last_ref, prefix=".qref-last-")
+        stage_src_video = probed_video_path or pre_resolved_video_path
+        if stage_src_video is not None:
+            # Prefer zero-copy hardlink when same filesystem; fall back to unlocked stage_file otherwise.
+            try:
+                probe_link = studio.queue_refs_dir / f".qref-vprobe-{uuid.uuid4().hex[:12]}.tmp"
+                os.link(stage_src_video, probe_link)
+                staged_video = probe_link
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP):
+                    raise
+                staged_video = stage_file(stage_src_video, studio.queue_refs_dir, prefix=".qref-video-")
+
+        # Phase 2: Commit under studio._lock (instant os.replace/os.link staging + strict durable queue.json write).
+        pending: list[dict[str, Any]] = []
+        with studio._lock:
+            if studio._releasing_all or studio._closing:
+                raise StateConflict("算力正在释放或服务正在关闭，请稍后再提交")
+            wait_for_gpu = (
+                wait_for_gpu
+                or grab is not None
+                or (studio._grabbing and (frozen_jobs is not None or held_only(payload)))
+            )
+            if studio._grabbing and not wait_for_gpu:
+                raise StateConflict("正在抢卡，请等算力就绪后再提交任务")
+            if len(studio._queue) + count > QUEUE_MAX:
+                raise StateConflict(f"队列已满（最多 {QUEUE_MAX} 个任务），请稍后再提交")
+            if retrying is not None:
+                if retrying not in studio._history or retrying.get("retried_as"):
+                    raise StateConflict("这条历史记录状态已变化，无法重试")
+            if pre_resolved_video_id:
+                current_vid = studio.video_ref_file(pre_resolved_video_id)
+                if current_vid != pre_resolved_video_path or not current_vid or not current_vid.is_file():
+                    raise StateConflict("参考视频已移除或更换，请重新选择")
+                payload["video_reference_source"] = references.refs_meta(studio)["video"]["source"]
+            previous_seq = studio._job_seq
+            for i in range(count):
+                if frozen_jobs is None:
+                    studio._job_seq += 1
+                    # Monotonic sequence prefix + 48-bit cryptographic suffix (no underscores, matches j[a-z0-9]+).
+                    jid = f"j{studio._job_seq:04d}{secrets.token_hex(6)}"
+                    p = dict(payload, seed=(base_seed + i) % (2**31 - 1))
+                else:
+                    jid, original = frozen_jobs[i]
+                    p = dict(original)
+                if p.get("runtime_endpoint") in studio._releasing:
+                    studio._job_seq = previous_seq
+                    raise StateConflict("指定的算力正在释放，请重新选择")
+                if wait_for_gpu and not (p.get("runtime_endpoint") or p.get("workflow_run_id")):
+                    p.update(held_only=True, wait_for_gpu=True)
+                orig_prompt = str(p.get("prompt") or "")
+                expanded_prompt = orig_prompt if retrying else expand_prompt_wildcards(orig_prompt, p["seed"])
+                if expanded_prompt != orig_prompt:
+                    p["prompt_template"] = orig_prompt
+                    p["prompt"] = expanded_prompt[: LIMITS["prompt_max"]]
+                wf_run_id = opt_str_id(p.get("workflow_run_id"))
+                wf_step_id = opt_str_id(p.get("workflow_step_id"))
+                if wf_run_id is not None:
+                    p["workflow_run_id"] = wf_run_id
+                else:
+                    p.pop("workflow_run_id", None)
+                if wf_step_id is not None:
+                    p["workflow_step_id"] = wf_step_id
+                else:
+                    p.pop("workflow_step_id", None)
+                job = {
+                    "id": jid,
+                    "payload": p,
+                    "workflow_run_id": wf_run_id,
+                    "workflow_step_id": wf_step_id,
+                    "first_ref": first_ref,
+                    "ref_blobs": list(ref_blobs),
+                    "last_ref": last_ref,
+                    "status": "queued",
+                    "stage": "waiting_for_gpu" if p.get("wait_for_gpu") else "queued",
+                    "created_at": int(time.time()),
+                    "progress": None,
+                }
+                pending.append(job)
+            try:
+                last_index = len(pending) - 1
+                for idx_job, job in enumerate(pending):
+                    move = idx_job == last_index
+                    if staged_video is not None:
+                        _publish_staged_file(staged_video, ref_snapshot_path(studio, job["id"], "video"), move=move)
+                        if move:
+                            staged_video = None
+                    for slot_idx, (slot, spath) in enumerate(list(staged_refs)):
+                        if spath is not None:
+                            _publish_staged_file(spath, ref_snapshot_path(studio, job["id"], slot), move=move)
+                            if move:
+                                staged_refs[slot_idx] = (slot, None)
+                    if staged_last is not None:
+                        _publish_staged_file(staged_last, ref_snapshot_path(studio, job["id"], "last"), move=move)
+                        if move:
+                            staged_last = None
+                if last_index >= 0:
+                    staged_refs.clear()
+            except Exception:
+                studio._job_seq = previous_seq
+                for job in pending:
+                    cleanup_job_refs(studio, job["id"])
+                raise
+            studio._queue.extend(pending)
+            previous_plan = studio._grab_plan
+            waiting = any(j["payload"].get("wait_for_gpu") for j in pending)
+            if waiting and grab is not None and not studio._grabbing and studio._grab_plan is None:
+                studio._grab_plan = grab
+            previous_loras = studio._recent_loras
+            previous_models = studio._recent_models
+            if recent:
+                preferences.remember_loras_locked(studio, recent)
+            if (
+                payload.get("mode") == "image"
+                and payload.get("engine", "diffusers") == "diffusers"
+                and payload.get("model")
+            ):
+                m = str(payload["model"])
+                studio._recent_models = [m, *(x for x in studio._recent_models if x != m)][:RECENT_MODELS_MAX]
+            if retrying is not None:
+                retrying["retried_as"] = pending[0]["id"]
+            try:
+                studio._save_state_locked(strict=True)
+            except Exception:
+                studio._job_seq = previous_seq
+                studio._recent_loras = previous_loras
+                studio._recent_models = previous_models
+                studio._grab_plan = previous_plan
+                if retrying is not None:
+                    retrying.pop("retried_as", None)
+                for job in pending:
+                    studio._queue.pop()
+                    cleanup_job_refs(studio, job["id"])
+                raise
+            created = [job_public(job) for job in pending]
+    finally:
+        for _, spath in staged_refs:
+            if spath is not None:
+                spath.unlink(missing_ok=True)
+        if staged_last is not None:
+            staged_last.unlink(missing_ok=True)
+        if staged_video is not None:
+            staged_video.unlink(missing_ok=True)
 
     # Phase 3: Post-commit notification (durable queue.json is already published — never roll back on notify error).
     try:
@@ -654,36 +808,60 @@ def enqueue_internal(
 
 
 def retry_job(studio, job_id: str) -> str:
-    with studio._lock:
-        candidates = [j["payload"] for j in studio._history if j["id"] == job_id and can_retry(j)]
-    checks = studio.prefetch_lora_checks(candidates)
-    with studio._lock:
-        job = next((j for j in studio._history if j["id"] == job_id), None)
-        if not job:
-            raise ValueError("找不到这次失败的任务")
-        if job.get("retried_as"):
-            return job["retried_as"]
-        if not can_retry(job):
-            raise StateConflict("这条历史记录没有可重试的素材快照")
-        p = dict(job["payload"], retry_of=job_id, count=1)
-        slots = ["first", *(f"ref_{i}" for i in range(1, p.get("ref_count", 1)))] if p.get("has_image") else []
-        clip = ref_snapshot_path(studio, job_id, "video") if p.get("video_task") else None
+    # Phase 1: Snapshot retry target & file paths under short studio._lock (no disk/HTTP/ffprobe I/O).
+    # Concurrent retries of the same job_id wait unlocked on a per-job Event for idempotent convergence.
+    while True:
+        with studio._lock:
+            job = next((j for j in studio._history if j["id"] == job_id), None)
+            if not job:
+                raise ValueError("找不到这次失败的任务")
+            if job.get("retried_as"):
+                return job["retried_as"]
+            inflight = studio._retry_inflight.get(job_id)
+            if inflight is None:
+                if not can_retry(job):
+                    raise StateConflict("这条历史记录没有可重试的素材快照")
+                done_event = threading.Event()
+                studio._retry_inflight[job_id] = done_event
+                snapshot_payload = copy.deepcopy(job["payload"])
+                p = dict(snapshot_payload, retry_of=job_id, count=1)
+                slots = ["first", *(f"ref_{i}" for i in range(1, p.get("ref_count", 1)))] if p.get("has_image") else []
+                ref_paths = [ref_snapshot_path(studio, job_id, slot) for slot in slots]
+                last_path = ref_snapshot_path(studio, job_id, "last") if p.get("has_last_image") else None
+                clip_path = ref_snapshot_path(studio, job_id, "video") if p.get("video_task") else None
+                break
+        inflight.wait()
+
+    # Phase 2: Read snapshot blobs, resolve LoRAs, and commit replacement job strictly OUTSIDE studio._lock.
+    try:
+        checks = studio.prefetch_lora_checks([snapshot_payload])
         try:
-            refs = [ref_snapshot_path(studio, job_id, slot).read_bytes() for slot in slots]
-            last = ref_snapshot_path(studio, job_id, "last").read_bytes() if p.get("has_last_image") else None
-            if clip and not clip.is_file():
-                raise FileNotFoundError
-            created = studio._enqueue_internal(
-                p, ref_blobs=refs, last_ref=last, video_snapshot=clip, retrying=job, lora_checks=checks
-            )
+            refs = [path.read_bytes() for path in ref_paths]
+            last = last_path.read_bytes() if last_path is not None else None
+            if clip_path is not None and not clip_path.is_file():
+                raise FileNotFoundError(clip_path)
         except FileNotFoundError as exc:
             raise StateConflict("这次任务的素材快照已丢失，请重新选择素材") from exc
-        cleanup_job_refs(studio, job_id)
+        created = studio._enqueue_internal(
+            p, ref_blobs=refs, last_ref=last, video_snapshot=clip_path, retrying=job, lora_checks=checks
+        )
+        # Phase 3: Delete old retry snapshots ONLY AFTER replacement queue entry & retried_as are durably saved.
+        try:
+            cleanup_job_refs(studio, job_id)
+        except OSError as exc:
+            studio.log(f"清理已重试任务 {job_id} 的旧素材快照失败：{exc}")
         return created[0]["id"]
+    finally:
+        with studio._lock:
+            ev = studio._retry_inflight.pop(job_id, None)
+        if ev is not None:
+            ev.set()
 
 
 def delete_failed_job(studio, job_id: str) -> bool:
     with studio._lock:
+        if job_id in studio._retry_inflight:
+            raise StateConflict("该任务正在重试提交中，请稍候")
         for index, job in enumerate(studio._history):
             if job["id"] != job_id:
                 continue
@@ -723,20 +901,39 @@ def wait_for_job(
     cancel_check: Callable[[], bool] | None = None,
     timeout: float = 7200.0,
 ) -> dict:
-    """Wait until job_id finishes; cancels the job if cancel_check returns True."""
-    deadline = time.time() + max(5.0, float(timeout))
-    while time.time() < deadline:
-        with studio._lock:
+    """Wait until job_id finishes; cancels the job on cancel_check or deadline expiry."""
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    while True:
+        with studio._work:
             info = find_job(studio, job_id)
             if info is None:
                 return {"id": job_id, "status": "error", "error": "任务已不存在"}
             if job_id not in studio._running and info["status"] in {"done", "error", "canceled"}:
                 return info
-        if cancel_check and cancel_check():
-            studio.cancel_job(job_id)
-            time.sleep(0.25)
-            continue
-        time.sleep(0.25)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not (cancel_check and cancel_check()):
+                studio._work.wait(timeout=min(0.25, remaining))
+                continue
+        studio.cancel_job(job_id)
+        with studio._work:
+            remaining = deadline - time.monotonic()
+            if remaining > 0 and job_id in studio._running:
+                studio._work.wait(timeout=min(0.25, remaining))
+
+    # Deadline expired: cancel the GPU job and drain briefly so compute is not orphaned.
+    studio.cancel_job(job_id)
+    drain_deadline = time.monotonic() + 5.0
+    with studio._work:
+        while job_id in studio._running:
+            rem = drain_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            studio._work.wait(timeout=min(0.25, rem))
+        final_info = find_job(studio, job_id)
+        if final_info is not None and job_id not in studio._running and final_info["status"] == "done":
+            return final_info
     return {"id": job_id, "status": "error", "error": "等待任务超时"}
 
 
@@ -746,39 +943,66 @@ def cancel_unused_grab_locked(studio) -> None:
         studio._grab_canceled = True
 
 
+def _remove_queued_locked(
+    studio, job_id: str
+) -> tuple[bool, list[str], tuple[Callable[[dict], None] | None, dict] | None]:
+    for job in list(studio._queue):
+        if job["id"] == job_id:
+            studio._queue.remove(job)
+            job["status"] = "canceled"
+            job["finished_at"] = int(time.time())
+            job.pop("first_ref", None)
+            job.pop("ref_blobs", None)
+            job.pop("last_ref", None)
+            evicted_id, pending = remember_job_locked(studio, job)
+            cancel_unused_grab_locked(studio)
+            studio._save_state_locked()
+            studio._wake_runner_locked()
+            to_clean = [job_id]
+            if evicted_id:
+                to_clean.append(evicted_id)
+            return True, to_clean, pending
+    return False, [], None
+
+
 def remove_queued(studio, job_id: str) -> bool:
     with studio._lock:
-        for job in list(studio._queue):
-            if job["id"] == job_id:
-                studio._queue.remove(job)
-                job["status"] = "canceled"
-                job["finished_at"] = int(time.time())
-                job.pop("first_ref", None)
-                job.pop("ref_blobs", None)
-                job.pop("last_ref", None)
-                cleanup_job_refs(studio, job_id)
-                remember_job(studio, job)
-                cancel_unused_grab_locked(studio)
-                studio._save_state_locked()
-                studio._wake_runner_locked()
-                studio.log(f"已从队列移除任务 {job_id}")
-                return True
-    return False
+        removed, to_clean, pending = _remove_queued_locked(studio, job_id)
+    if not removed:
+        return False
+    for jid in to_clean:
+        cleanup_job_refs(studio, jid)
+    studio.log(f"已从队列移除任务 {job_id}")
+    if pending is not None:
+        dispatch_job_finished(studio, [pending])
+    return True
 
 
 def cancel_job(studio, job_id: str) -> bool:
+    removed_queued = False
+    to_clean: list[str] = []
+    pending: tuple[Callable[[dict], None] | None, dict] | None = None
+    endpoint = None
+    job = None
     with studio._work:
-        if remove_queued(studio, job_id):
-            return True
-        job = studio._running.get(job_id)
-        if not job or job["status"] not in {"queued", "running"}:
-            return False
-        if job.get("cancel_requested"):
-            return True
-        job["cancel_requested"] = True
-        endpoint = job.get("runtime_endpoint")
-        job["interrupting"] = bool(endpoint)
-    if endpoint:
+        removed_queued, to_clean, pending = _remove_queued_locked(studio, job_id)
+        if not removed_queued:
+            job = studio._running.get(job_id)
+            if not job or job["status"] not in {"queued", "running"}:
+                return False
+            if job.get("cancel_requested"):
+                return True
+            job["cancel_requested"] = True
+            endpoint = job.get("runtime_endpoint")
+            job["interrupting"] = bool(endpoint)
+    if removed_queued:
+        for jid in to_clean:
+            cleanup_job_refs(studio, jid)
+        studio.log(f"已从队列移除任务 {job_id}")
+        if pending is not None:
+            dispatch_job_finished(studio, [pending])
+        return True
+    if endpoint and job is not None:
         try:
             studio.colab.interrupt_active(endpoint)
         finally:
@@ -789,33 +1013,56 @@ def cancel_job(studio, job_id: str) -> bool:
     return True
 
 
+def _clear_queue_locked(
+    studio,
+) -> tuple[int, list[str], list[tuple[Callable[[dict], None] | None, dict]]]:
+    n = len(studio._queue)
+    to_clean: list[str] = []
+    pending_callbacks: list[tuple[Callable[[dict], None] | None, dict]] = []
+    while studio._queue:
+        job = studio._queue.popleft()
+        job["status"] = "canceled"
+        job["finished_at"] = int(time.time())
+        job.pop("first_ref", None)
+        job.pop("ref_blobs", None)
+        job.pop("last_ref", None)
+        to_clean.append(job["id"])
+        evicted_id, cb_item = remember_job_locked(studio, job)
+        if evicted_id:
+            to_clean.append(evicted_id)
+        pending_callbacks.append(cb_item)
+    if n:
+        cancel_unused_grab_locked(studio)
+        studio._save_state_locked()
+        studio._wake_runner_locked()
+    return n, to_clean, pending_callbacks
+
+
 def clear_queue(studio) -> int:
     with studio._lock:
-        n = len(studio._queue)
-        while studio._queue:
-            job = studio._queue.popleft()
-            job["status"] = "canceled"
-            job["finished_at"] = int(time.time())
-            job.pop("first_ref", None)
-            job.pop("ref_blobs", None)
-            job.pop("last_ref", None)
-            cleanup_job_refs(studio, job["id"])
-            remember_job(studio, job)
-        if n:
-            cancel_unused_grab_locked(studio)
-            studio._save_state_locked()
-            studio._wake_runner_locked()
+        n, to_clean, pending_callbacks = _clear_queue_locked(studio)
+    for jid in to_clean:
+        cleanup_job_refs(studio, jid)
     if n:
         studio.log(f"已清空队列（{n} 个任务）")
+    dispatch_job_finished(studio, pending_callbacks)
     return n
 
 
 def cancel_current(studio, clear_queue_flag: bool = False) -> None:
+    n_cleared = 0
+    to_clean: list[str] = []
+    pending_callbacks: list[tuple[Callable[[dict], None] | None, dict]] = []
     with studio._lock:
         if clear_queue_flag:
-            clear_queue(studio)
+            n_cleared, to_clean, pending_callbacks = _clear_queue_locked(studio)
         current = next(iter(studio._running), None)
         cancel_grab(studio)
+    for jid in to_clean:
+        cleanup_job_refs(studio, jid)
+    if n_cleared:
+        studio.log(f"已清空队列（{n_cleared} 个任务）")
+    dispatch_job_finished(studio, pending_callbacks)
     if current:
         cancel_job(studio, current)
 

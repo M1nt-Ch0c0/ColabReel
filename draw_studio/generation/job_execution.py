@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from ..colab.h3_telemetry import append_event as _default_append_event, calibration, eta_rate, summarize
 from ..colab.model_registry import resolve_video_repo
 from ..errors import JobCanceled
+from ..logs import redact_secrets
 from ..media import image_thumbnail
 from . import allocation, queue_state, worker_bundle
 from .masked_edit import MaskedEdit, source_image
@@ -106,6 +107,15 @@ def set_stage(studio, job: dict, stage: str) -> None:
 
 
 def start_job_locked(studio, job: dict, session: SessionState | None = None, error: str = "") -> None:
+    prev_state = {
+        "status": job.get("status"),
+        "stage": job.get("stage"),
+        "started_at": job.get("started_at"),
+        "runtime_endpoint": job.get("runtime_endpoint"),
+        "runtime_gpu": job.get("runtime_gpu"),
+    }
+    prev_phase = studio.phase
+    prev_error = studio.error
     studio._queue.remove(job)
     if session:
         job.update(runtime_endpoint=session.endpoint, runtime_gpu=session.accelerator)
@@ -121,7 +131,25 @@ def start_job_locked(studio, job: dict, session: SessionState | None = None, err
         name=job["id"],
     )
     studio._job_threads.add(thread)
-    thread.start()
+    try:
+        thread.start()
+    except Exception as exc:
+        studio._job_threads.discard(thread)
+        studio._running.pop(job["id"], None)
+        for key, value in prev_state.items():
+            if value is None:
+                job.pop(key, None)
+            else:
+                job[key] = value
+        studio._queue.appendleft(job)
+        if studio._running:
+            update_running_phase_locked(studio)
+        else:
+            studio.set_phase(prev_phase, prev_error)
+        studio._save_state_locked()
+        studio._wake_runner_locked()
+        studio.log(f"启动任务线程失败（已回滚到队列）：{redact_secrets(str(exc))}")
+        raise
 
 
 def _run_job_thread(studio, job: dict, session: SessionState | None, error: str) -> None:
@@ -134,6 +162,8 @@ def _run_job_thread(studio, job: dict, session: SessionState | None, error: str)
 
 
 def job_worker(studio, job: dict, session: SessionState | None, error: str) -> None:
+    evicted_id = None
+    pending_cb = None
     try:
         studio._run_job(job, session, error)
     finally:
@@ -141,99 +171,117 @@ def job_worker(studio, job: dict, session: SessionState | None, error: str) -> N
             # Keep the endpoint reserved until a concurrent /cancel has finished interrupting it.
             studio._work.wait_for(lambda: not job.get("interrupting"))
             studio._running.pop(job["id"], None)
-            queue_state.remember_job(studio, job)
+            evicted_id, pending_cb = queue_state.remember_job_locked(studio, job)
             if not studio._releasing_all and not job.get("release_all"):
                 if studio._running:
                     update_running_phase_locked(studio)
                 elif job["status"] == "error":
-                    studio.set_phase("error", job["error"])
+                    studio.set_phase("error", redact_secrets(job["error"]))
                 else:
                     studio.set_phase("ready" if studio.active_gpu else "idle")
             studio._save_state_locked()
             studio._wake_runner_locked()
+        if evicted_id:
+            queue_state.cleanup_job_refs(studio, evicted_id)
+        if pending_cb is not None:
+            queue_state.dispatch_job_finished(studio, [pending_cb])
 
 
 def run_loop(studio) -> None:
-    while True:
+    try:
+        while True:
+            with studio._work:
+                if not studio._running and (not studio._queue or studio._closing):
+                    studio._runner = None
+                    if (
+                        studio.active_gpu
+                        and not studio._closing
+                        and not studio._grabbing
+                        and studio.phase not in {"stopping", "idle"}
+                    ):
+                        studio.arm_idle()
+                    return
+                if (
+                    not studio._queue
+                    or studio._closing
+                    or studio._releasing_all
+                    or studio._grabbing
+                    or any(not j.get("runtime_endpoint") for j in studio._running.values())
+                ):
+                    studio._work.wait()
+                    continue
+                first = studio._queue[0]
+                if not queue_state.held_only(first["payload"]) and not studio._running and not studio._releasing:
+                    try:
+                        studio._start_job_locked(first)
+                    except (RuntimeError, OSError):
+                        studio._work.wait(timeout=5)
+                    continue
+                occupied = studio._releasing | {j["runtime_endpoint"] for j in studio._running.values()}
+                jobs = [
+                    j
+                    for j in studio._queue
+                    if queue_state.held_only(j["payload"]) and j["payload"].get("runtime_endpoint") not in occupied
+                ]
+                if not jobs:
+                    studio._work.wait()
+                    continue
+                revision = studio._schedule_revision
+            # Never hold the queue lock across an assignment-list request.
+            try:
+                sessions = studio.colab.held_gpu_sessions()
+                error = ""
+            except Exception as exc:
+                sessions = {}
+                error = f"查询已持有 GPU 失败：{redact_secrets(str(exc))}"
+            with studio._work:
+                if revision != studio._schedule_revision:
+                    continue
+                if studio._grab_plan is not None:
+                    if sessions:
+                        studio._grab_plan = None
+                        studio._save_state_locked()
+                    elif not studio._running and not studio._releasing and studio.colab.has_credentials():
+                        allocation.start_grab_locked(studio, **studio._grab_plan)
+                        continue
+                available = {ep: session for ep, session in sessions.items() if ep not in occupied}
+                pinned = {j["payload"].get("runtime_endpoint") for j in jobs}
+                started = False
+                for job in jobs:
+                    endpoint = job["payload"].get("runtime_endpoint")
+                    if not endpoint:
+                        endpoint = next((ep for ep in available if ep not in pinned), next(iter(available), None))
+                    session = available.pop(endpoint, None)
+                    if not session and sessions and (not endpoint or endpoint in sessions):
+                        continue  # A matching card exists and is reserved by another job.
+                    if not session and job["payload"].get("wait_for_gpu"):
+                        continue
+                    reason = error or (f"指定端点 {endpoint} 不是已持有的 GPU" if endpoint else "当前没有已持有的 GPU")
+                    try:
+                        studio._start_job_locked(job, session, "" if session else reason)
+                        started = True
+                    except (RuntimeError, OSError):
+                        break
+                if not started:
+                    # A paused prestart must not block the next ordinary job from acquiring compute.
+                    next_job = next((j for j in studio._queue if not j["payload"].get("wait_for_gpu")), None)
+                    if (
+                        next_job
+                        and not queue_state.held_only(next_job["payload"])
+                        and not studio._running
+                        and not studio._releasing
+                    ):
+                        try:
+                            studio._start_job_locked(next_job)
+                        except (RuntimeError, OSError):
+                            studio._work.wait(timeout=5)
+                        continue
+                    # Woken immediately on enqueue/completion. Also notice new external assignments.
+                    studio._work.wait(timeout=15)
+    finally:
         with studio._work:
-            if not studio._running and (not studio._queue or studio._closing):
+            if studio._runner is threading.current_thread():
                 studio._runner = None
-                if (
-                    studio.active_gpu
-                    and not studio._closing
-                    and not studio._grabbing
-                    and studio.phase not in {"stopping", "idle"}
-                ):
-                    studio.arm_idle()
-                return
-            if (
-                not studio._queue
-                or studio._closing
-                or studio._releasing_all
-                or studio._grabbing
-                or any(not j.get("runtime_endpoint") for j in studio._running.values())
-            ):
-                studio._work.wait()
-                continue
-            first = studio._queue[0]
-            if not queue_state.held_only(first["payload"]) and not studio._running and not studio._releasing:
-                studio._start_job_locked(first)
-                continue
-            occupied = studio._releasing | {j["runtime_endpoint"] for j in studio._running.values()}
-            jobs = [
-                j
-                for j in studio._queue
-                if queue_state.held_only(j["payload"]) and j["payload"].get("runtime_endpoint") not in occupied
-            ]
-            if not jobs:
-                studio._work.wait()
-                continue
-            revision = studio._schedule_revision
-        # Never hold the queue lock across an assignment-list request.
-        try:
-            sessions = studio.colab.held_gpu_sessions()
-            error = ""
-        except Exception as exc:
-            sessions = {}
-            error = f"查询已持有 GPU 失败：{exc}"
-        with studio._work:
-            if revision != studio._schedule_revision:
-                continue
-            if studio._grab_plan is not None:
-                if sessions:
-                    studio._grab_plan = None
-                    studio._save_state_locked()
-                elif not studio._running and not studio._releasing and studio.colab.has_credentials():
-                    allocation.start_grab_locked(studio, **studio._grab_plan)
-                    continue
-            available = {ep: session for ep, session in sessions.items() if ep not in occupied}
-            pinned = {j["payload"].get("runtime_endpoint") for j in jobs}
-            started = False
-            for job in jobs:
-                endpoint = job["payload"].get("runtime_endpoint")
-                if not endpoint:
-                    endpoint = next((ep for ep in available if ep not in pinned), next(iter(available), None))
-                session = available.pop(endpoint, None)
-                if not session and sessions and (not endpoint or endpoint in sessions):
-                    continue  # A matching card exists and is reserved by another job.
-                if not session and job["payload"].get("wait_for_gpu"):
-                    continue
-                reason = error or (f"指定端点 {endpoint} 不是已持有的 GPU" if endpoint else "当前没有已持有的 GPU")
-                studio._start_job_locked(job, session, "" if session else reason)
-                started = True
-            if not started:
-                # A paused prestart must not block the next ordinary job from acquiring compute.
-                next_job = next((j for j in studio._queue if not j["payload"].get("wait_for_gpu")), None)
-                if (
-                    next_job
-                    and not queue_state.held_only(next_job["payload"])
-                    and not studio._running
-                    and not studio._releasing
-                ):
-                    studio._start_job_locked(next_job)
-                    continue
-                # Woken immediately on enqueue/completion. Also notice new external assignments.
-                studio._work.wait(timeout=15)
 
 
 def run_job(studio, job: dict, session: SessionState | None = None, routing_error: str = "") -> None:
@@ -255,9 +303,11 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         if p.get("chain") and not p.get("chain_resolved"):
             latest = studio.store.latest("image")
             refs = [source_image(studio.store, latest["id"])] if latest else []
+            # Write snapshot files outside studio._lock (no write/fsync under state lock).
+            if refs:
+                queue_state.write_job_refs(studio, {**job, "ref_blobs": refs})
             with studio._lock:
                 job["ref_blobs"] = refs
-                queue_state.write_job_refs(studio, job)
                 p.update(
                     chain_resolved=True,
                     chain_from=latest["id"] if latest else None,
@@ -338,54 +388,62 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         else:
             with studio._lock:
                 known_hashes = set(studio._remote_ref_cache.get(runtime_key, ()))
-        uploaded_hashes: set[str] = set()
-        if remote.get("has_image") and refs_to_upload:
-            ref_hashes = [hashlib.sha256(b).hexdigest() for b in refs_to_upload]
-            remote["ref_hashes"] = ref_hashes
-            remote["ref_count"] = len(refs_to_upload)
-            to_upload: list[tuple[int, bytes, str]] = []
-            for idx, (blob, h) in enumerate(zip(refs_to_upload, ref_hashes)):
-                if h in known_hashes or h in uploaded_hashes:
-                    continue
-                uploaded_hashes.add(h)
-                to_upload.append((idx, blob, h))
-            if to_upload:
-                upload_kb = sum(len(b) for _, b, _ in to_upload) // 1024
-                if len(to_upload) < len(refs_to_upload):
-                    cached_n = len(refs_to_upload) - len(to_upload)
-                    studio.log(f"命中远程参考图缓存 {cached_n} 张，仅上传 {len(to_upload)} 张新参考图（{upload_kb} KB）…")
-                elif len(refs_to_upload) == 1:
-                    studio.log(f"上传参考图 / 首帧（{upload_kb} KB）…")
-                else:
-                    studio.log(f"上传 {len(refs_to_upload)} 张参考图（合计 {upload_kb} KB）…")
-                for idx, blob, _h in to_upload:
-                    if idx == 0:
-                        f0 = tmpdir / "reference.bin"
-                        f0.write_bytes(blob)
-                        upload(f0, "content/reference.bin")
-                    fi = tmpdir / f"reference_{idx}.bin"
-                    fi.write_bytes(blob)
-                    upload(fi, f"content/reference_{idx}.bin")
-            else:
-                studio.log(f"命中远程参考图缓存，复用 {len(refs_to_upload)} 张已上传参考图（跳过上传）")
-        else:
-            remote["has_image"] = False
-            remote["ref_count"] = 0
-
         last = job.get("last_ref")
-        if remote.get("has_last_image") and last:
-            last_h = hashlib.sha256(last).hexdigest()
-            remote["last_ref_hash"] = last_h
-            if last_h in known_hashes or last_h in uploaded_hashes:
-                studio.log("命中远程参考图缓存，复用已上传尾帧图（跳过上传）")
+
+        def _upload_refs(*, force_all: bool = False) -> set[str]:
+            active_known = set() if force_all else known_hashes
+            sent_hashes: set[str] = set()
+            if remote.get("has_image") and refs_to_upload:
+                ref_hashes = [hashlib.sha256(b).hexdigest() for b in refs_to_upload]
+                remote["ref_hashes"] = ref_hashes
+                remote["ref_count"] = len(refs_to_upload)
+                to_upload: list[tuple[int, bytes, str]] = []
+                for idx, (blob, h) in enumerate(zip(refs_to_upload, ref_hashes)):
+                    if not force_all and (h in active_known or h in sent_hashes):
+                        continue
+                    sent_hashes.add(h)
+                    to_upload.append((idx, blob, h))
+                if to_upload:
+                    upload_kb = sum(len(b) for _, b, _ in to_upload) // 1024
+                    if force_all:
+                        studio.log(f"重新上传 {len(to_upload)} 张参考图（合计 {upload_kb} KB）…")
+                    elif len(to_upload) < len(refs_to_upload):
+                        cached_n = len(refs_to_upload) - len(to_upload)
+                        studio.log(f"命中远程参考图缓存 {cached_n} 张，仅上传 {len(to_upload)} 张新参考图（{upload_kb} KB）…")
+                    elif len(refs_to_upload) == 1:
+                        studio.log(f"上传参考图 / 首帧（{upload_kb} KB）…")
+                    else:
+                        studio.log(f"上传 {len(refs_to_upload)} 张参考图（合计 {upload_kb} KB）…")
+                    for idx, blob, _h in to_upload:
+                        if idx == 0:
+                            f0 = tmpdir / "reference.bin"
+                            f0.write_bytes(blob)
+                            upload(f0, "content/reference.bin")
+                        fi = tmpdir / f"reference_{idx}.bin"
+                        fi.write_bytes(blob)
+                        upload(fi, f"content/reference_{idx}.bin")
+                else:
+                    studio.log(f"命中远程参考图缓存，复用 {len(refs_to_upload)} 张已上传参考图（跳过上传）")
             else:
-                uploaded_hashes.add(last_h)
-                f = tmpdir / "last_frame.bin"
-                f.write_bytes(last)
-                studio.log(f"上传尾帧图（{len(last) // 1024} KB）…")
-                upload(f, "content/last_frame.bin")
-        else:
-            remote["has_last_image"] = False
+                remote["has_image"] = False
+                remote["ref_count"] = 0
+
+            if remote.get("has_last_image") and last:
+                last_h = hashlib.sha256(last).hexdigest()
+                remote["last_ref_hash"] = last_h
+                if not force_all and (last_h in active_known or last_h in sent_hashes):
+                    studio.log("命中远程参考图缓存，复用已上传尾帧图（跳过上传）")
+                else:
+                    sent_hashes.add(last_h)
+                    f = tmpdir / "last_frame.bin"
+                    f.write_bytes(last)
+                    studio.log(f"{'重新' if force_all else ''}上传尾帧图（{len(last) // 1024} KB）…")
+                    upload(f, "content/last_frame.bin")
+            else:
+                remote["has_last_image"] = False
+            return sent_hashes
+
+        uploaded_hashes = _upload_refs(force_all=False)
 
         if p.get("video_task"):
             clip = queue_state.ref_snapshot_path(studio, job["id"], "video")
@@ -448,13 +506,38 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
             with studio._lock:
                 if not job.get("h3_attempt"):
                     cur = job.get("progress")
-                    if isinstance(cur, dict) and cur.get("label") == "图像去噪" and not info.get("label"):
+                    if (
+                        isinstance(cur, dict)
+                        and cur.get("stage") == "image_denoise"
+                        and not info.get("stage")
+                        and not info.get("label")
+                    ):
                         return
                     job["progress"] = info
 
-        studio.colab.execute_code(
-            session, runner_code, cancel_check=canceled, idle_timeout=0.0, progress_cb=on_progress
-        )
+        has_ref_inputs = bool((remote.get("has_image") and refs_to_upload) or (remote.get("has_last_image") and last))
+        for ref_attempt in range(2):
+            try:
+                studio.colab.execute_code(
+                    session, runner_code, cancel_check=canceled, idle_timeout=0.0, progress_cb=on_progress
+                )
+                break
+            except Exception as exc:
+                if (
+                    ref_attempt == 0
+                    and has_ref_inputs
+                    and not canceled()
+                    and not studio._closing
+                    and "REF_HASH_MISMATCH" in str(exc)
+                ):
+                    with studio._lock:
+                        studio._remote_ref_cache.pop(runtime_key, None)
+                    studio.log("远程参考图校验不一致，正在失效缓存并重新上传全部参考素材…")
+                    set_stage(studio, job, "uploading")
+                    uploaded_hashes = _upload_refs(force_all=True)
+                    set_stage(studio, job, "generating")
+                    continue
+                raise
         if uploaded_hashes:
             with studio._lock:
                 studio._remote_ref_cache.setdefault(runtime_key, set()).update(uploaded_hashes)
@@ -529,11 +612,13 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                 sampling_width=remote["width"],
                 sampling_height=remote["height"],
             )
+        if canceled():
+            raise JobCanceled("任务已取消")
+        # Save to Gallery strictly OUTSIDE studio._lock (ffprobe + multi-MB staging/fsync).
+        rid = studio.store.save(out, "video" if video else "image", meta, thumb)
         with studio._lock:
-            if canceled():
-                raise JobCanceled("任务已取消")
-            rid = studio.store.save(out, "video" if video else "image", meta, thumb)
             job.update(round_id=rid, status="done")
+            studio._save_state_locked()
         if job.get("h3_attempt"):
             record_memory(
                 studio,
@@ -581,14 +666,15 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                     "kernel_restart": "kernel restarting" in str(exc).lower(),
                 },
             )
+        safe_err = redact_secrets(str(exc))
         with studio._lock:
             job["status"] = "canceled" if was_canceled else "error"
-            job["error"] = str(exc)[:800]
-        studio.log(f"任务 {job['id']} " + ("已取消：" if was_canceled else "失败：") + str(exc))
+            job["error"] = safe_err[:800]
+        studio.log(f"任务 {job['id']} " + ("已取消：" if was_canceled else "失败：") + safe_err)
         if not was_canceled:
             tb_lines = [line for line in traceback.format_exc().splitlines() if line.strip()]
             for line in tb_lines[-6:]:
-                studio.log(line)
+                studio.log(redact_secrets(line))
         studio.colab.invalidate_status()
     finally:
         with studio._lock:

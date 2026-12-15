@@ -1,6 +1,7 @@
 """Unified HTTP exception conversion and ErrorEnvelope response builder."""
 from __future__ import annotations
 
+import logging
 from typing import Any, Mapping
 
 from fastapi import Request
@@ -134,6 +135,9 @@ def _http_problem(exc: StarletteHTTPException) -> JSONResponse:
     return error_response(code, status, message, {}, headers=headers)
 
 
+_log = logging.getLogger(__name__)
+
+
 def _log_unexpected(request: Request | None, exc: Exception) -> None:
     if request is None:
         return
@@ -141,8 +145,8 @@ def _log_unexpected(request: Request | None, exc: Exception) -> None:
     if rt is not None and hasattr(rt, "log"):
         try:
             rt.log(f"接口异常 {request.method} {request.url.path} ({type(exc).__name__})")
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, TypeError):
+            _log.debug("Failed to append API exception to runtime log", exc_info=True)
 
 
 def problem_response(exc: Exception, *, request: Request | None = None) -> JSONResponse:

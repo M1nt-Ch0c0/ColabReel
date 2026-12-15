@@ -59,6 +59,10 @@ class Studio:
         self._release_threads: set[threading.Thread] = set()
         self._grab_threads: set[threading.Thread] = set()
         self._job_threads: set[threading.Thread] = set()
+        self._callback_threads: set[threading.Thread] = set()
+        self._retry_inflight: dict[str, threading.Event] = {}
+        self._queue_state_corrupt = False
+        self._queue_quarantine_path: Path | None = None
         self._closing = False
         self.phase = "idle"  # idle | starting | ready | generating | stopping | error
         self.error = ""
@@ -425,12 +429,18 @@ class Studio:
         self._wake_runner_locked()
         if self._runner is not None and self._runner.is_alive():
             return False
-        self._runner = threading.Thread(target=self._run_loop, name="colab-queue", daemon=True)
-        self._runner.start()
+        runner = threading.Thread(target=self._run_loop, name="colab-queue", daemon=True)
+        self._runner = runner
+        try:
+            runner.start()
+        except Exception:
+            if self._runner is runner:
+                self._runner = None
+            raise
         return True
 
     def shutdown(self) -> None:
-        """Flush state and join runner, job, grab, and release threads cleanly before exit."""
+        """Flush state and join runner, job, grab, release, and callback threads cleanly before exit."""
         with self._work:
             self._closing = True
             self._grab_canceled = True
@@ -451,7 +461,7 @@ class Studio:
             with self._work:
                 threads = [
                     t
-                    for t in (*self._job_threads, *self._grab_threads, *self._release_threads)
+                    for t in (*self._job_threads, *self._grab_threads, *self._release_threads, *self._callback_threads)
                     if t is not me and t.is_alive()
                 ]
                 if not threads:
