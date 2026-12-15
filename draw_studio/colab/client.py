@@ -9,12 +9,14 @@ output and tqdm progress parsing, file upload/download, and clean teardown (unas
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import threading
 import time
 import uuid
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from importlib import resources
 from pathlib import Path
@@ -39,12 +41,19 @@ from colab_cli.client import (
     resolve_assign_shape,
     shape_display_label,
 )
-from colab_cli.contents import ContentsClient
-from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState, StateStore
 
+from ..errors import JobCanceled
 from ..logs import redact_secrets
-from ..proxy import install_websocket_socks_support
+from ..network.routes import ProxyTransport, RouteSnapshot
+from .jupyter_transport import (
+    RoutedColabRuntime as ColabRuntime,
+    RoutedContentsClient as ContentsClient,
+    configure_session,
+    create_session,
+    proxies_for_route,
+    resolve_route,
+)
 from .resources import ResourceMonitor, ResourceReport
 
 TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
@@ -142,8 +151,51 @@ def _close_client(client: Any) -> None:
     if callable(close):
         try:
             close()
-        except Exception:
+        except OSError:
             pass
+
+
+class _RoutedAuthorizedSession(AuthorizedSession):
+    """AuthorizedSession pinned to ``trust_env=False`` and an owned refresh session."""
+
+    def __init__(
+        self,
+        credentials: Credentials,
+        *,
+        route: RouteSnapshot | None = None,
+        transport: ProxyTransport | None = None,
+        refresh_session: requests.Session | None = None,
+    ) -> None:
+        self._route = route
+        self._transport = transport
+        self._owned_refresh_session = refresh_session or create_session(transport, route)
+        super().__init__(credentials, auth_request=Request(self._owned_refresh_session))
+        self.trust_env = False
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        if not kwargs.get("proxies") and request.url:
+            if self._transport is not None:
+                eff = self._route if self._route is not None else self._transport.snapshot()
+                kwargs["proxies"] = (
+                    {}
+                    if self._transport.should_bypass(request.url, eff)
+                    else dict(self._transport.proxies_for(request.url, eff) or {})
+                )
+            else:
+                eff = resolve_route(None, self._route)
+                kwargs["proxies"] = proxies_for_route(request.url, eff)
+        return super().send(request, **kwargs)
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            if self._owned_refresh_session is not None:
+                try:
+                    self._owned_refresh_session.close()
+                except OSError:
+                    pass
+                self._owned_refresh_session = None
 
 
 def _is_socks_ruleset_error(exc: BaseException) -> bool:
@@ -205,10 +257,17 @@ def _classify_oauth_error(exc: Exception) -> str:
 class ColabBackend:
     """Thread-safe manager for headless Google Colab GPU sessions."""
 
-    def __init__(self, root: Path, logger: Callable[[str], None]) -> None:
-        install_websocket_socks_support()
+    def __init__(
+        self,
+        root: Path,
+        logger: Callable[[str], None],
+        transport: ProxyTransport | None = None,
+    ) -> None:
         self.root = root
         self.log = logger
+        self._transport: ProxyTransport | None = transport
+        self._endpoint_routes_lock = threading.Lock()
+        self._endpoint_routes: dict[str, RouteSnapshot] = {}
         self.token_path = root / "colab_token.json"
         self.sessions_path = root / "colab_sessions.json"
         self.hf_token_path = root / "hf_token.txt"
@@ -225,7 +284,7 @@ class ColabBackend:
         self._status_generation = 0
         self._runtime_lock = threading.Lock()
         self._runtimes: dict[str, tuple[SessionState, ColabRuntime]] = {}
-        self._resource_monitor = ResourceMonitor()
+        self._resource_monitor = ResourceMonitor(transport=self._transport)
         self._gpu_health_lock = threading.Lock()
         self._gpu_health: dict[str, dict[str, Any]] = {}
         self._grab_lock = threading.Lock()
@@ -236,6 +295,63 @@ class ColabBackend:
             "grab_rounds": 0,
             "grab_route": "",
         }
+
+    @property
+    def transport(self) -> ProxyTransport | None:
+        return self._transport
+
+    @transport.setter
+    def transport(self, transport: ProxyTransport | None) -> None:
+        self.set_transport(transport)
+
+    def set_transport(self, transport: ProxyTransport | None) -> None:
+        """Bind or replace the outbound proxy transport without mutating os.environ."""
+        self._transport = transport
+        with self._status_lock:
+            self._resource_monitor = ResourceMonitor(transport=self._transport)
+
+    def _bind_endpoint_route(self, endpoint: str, route: RouteSnapshot | None) -> None:
+        if not endpoint:
+            return
+        with self._endpoint_routes_lock:
+            if route is None:
+                self._endpoint_routes.pop(endpoint, None)
+            else:
+                self._endpoint_routes[endpoint] = route
+
+    def _route_for(
+        self,
+        session_or_endpoint: SessionState | str | None = None,
+        route: RouteSnapshot | None = None,
+    ) -> RouteSnapshot | None:
+        if route is not None:
+            return route
+        ep = (
+            session_or_endpoint
+            if isinstance(session_or_endpoint, str)
+            else getattr(session_or_endpoint, "endpoint", "")
+        )
+        if ep:
+            with self._endpoint_routes_lock:
+                bound = self._endpoint_routes.get(ep)
+            if bound is not None:
+                return bound
+        if self._transport is not None:
+            return self._transport.snapshot()
+        return None
+
+    def _open_client(self, route: RouteSnapshot | None = None) -> Client:
+        if route is None:
+            return self._client()
+        try:
+            sig = inspect.signature(self._client)
+            if "route" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return self._client(route=route)
+        except (TypeError, ValueError):
+            pass
+        return self._client()
 
     def set_grab_state(
         self,
@@ -308,10 +424,22 @@ class ColabBackend:
     def has_credentials(self) -> bool:
         return self.token_path.exists()
 
+    @staticmethod
+    def _close_flow(flow: Optional[InstalledAppFlow]) -> None:
+        session = getattr(flow, "oauth2session", None)
+        close = getattr(session, "close", None)
+        if callable(close):
+            try:
+                close()
+            except OSError:
+                pass
+
     def start_oauth(self) -> str:
         with self._auth_lock:
+            self._close_flow(self._pending_flow)
             client_config = _load_bundled_oauth_config()
             flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
+            configure_session(flow.oauth2session, self._transport, self._route_for())
             flow.redirect_uri = REMOTE_REDIRECT_URI
             auth_url, _ = flow.authorization_url(
                 prompt="consent",
@@ -328,8 +456,12 @@ class ColabBackend:
             raise ColabOAuthError("授权码不能为空")
         with self._auth_lock:
             if self._pending_flow is None or time.time() - self._pending_flow_at > 900:
+                self._close_flow(self._pending_flow)
+                self._pending_flow = None
                 raise ColabOAuthError("授权会话已失效（可能已超时或服务重启），请重新获取授权链接")
             flow = self._pending_flow
+            route = self._route_for()
+            configure_session(flow.oauth2session, self._transport, route)
             try:
                 flow.fetch_token(code=code)
             except Exception as exc:
@@ -339,9 +471,10 @@ class ColabBackend:
                 raise ColabOAuthError(msg) from exc
             creds = flow.credentials
             _write_private(self.token_path, creds.to_json())
-            self._resource_monitor = ResourceMonitor()
+            self._resource_monitor = ResourceMonitor(transport=self._transport)
             self._pending_flow = None
-            self._email_cache = self._fetch_email(creds)
+            self._close_flow(flow)
+            self._email_cache = self._fetch_email(creds, transport=self._transport, route=route)
         self.invalidate_status()
         self.log(f"Google Colab 已授权：{self._email_cache or 'ok'}")
         return self.status_report(force=True, blocking=True)
@@ -349,7 +482,8 @@ class ColabBackend:
     def logout(self) -> None:
         with self._auth_lock:
             self.token_path.unlink(missing_ok=True)
-            self._resource_monitor = ResourceMonitor()
+            self._resource_monitor = ResourceMonitor(transport=self._transport)
+            self._close_flow(self._pending_flow)
             self._pending_flow = None
             self._email_cache = ""
         with self._status_lock:
@@ -357,7 +491,7 @@ class ColabBackend:
             self._status_at = 0.0
         self.log("已清除本机保存的 Google Colab 授权凭据")
 
-    def _load_credentials(self) -> Credentials:
+    def _load_credentials(self, route: RouteSnapshot | None = None) -> Credentials:
         with self._auth_lock:
             if not self.token_path.exists():
                 raise RuntimeError("尚未连接 Google Colab，请先在「设置」里完成授权")
@@ -366,10 +500,12 @@ class ColabBackend:
                 creds = Credentials.from_authorized_user_info(data, PUBLIC_SCOPES)
             except Exception as exc:
                 raise RuntimeError(f"Colab 凭据文件损坏，请重新授权：{exc}") from exc
+            eff_route = self._route_for(route=route)
             if not creds.valid:
                 if creds.expired and creds.refresh_token:
                     try:
-                        creds.refresh(Request())
+                        with closing(create_session(self._transport, eff_route)) as refresh_session:
+                            creds.refresh(Request(refresh_session))
                         _write_private(self.token_path, creds.to_json())
                     except Exception as exc:
                         raise RuntimeError(
@@ -378,26 +514,40 @@ class ColabBackend:
                 else:
                     raise RuntimeError("Colab 凭据已失效且无 refresh_token，请重新授权")
             if not self._email_cache:
-                self._email_cache = self._fetch_email(creds)
+                self._email_cache = self._fetch_email(creds, transport=self._transport, route=eff_route)
             return creds
 
     @staticmethod
-    def _fetch_email(creds: Credentials) -> str:
+    def _fetch_email(
+        creds: Credentials,
+        *,
+        transport: ProxyTransport | None = None,
+        route: RouteSnapshot | None = None,
+    ) -> str:
         try:
-            resp = requests.get(
-                "https://www.googleapis.com/oauth2/v3/tokeninfo",
-                params={"access_token": creds.token},
-                timeout=10,
-            )
-            if resp.ok:
-                return str(resp.json().get("email") or "")
-        except Exception:
+            with closing(create_session(transport, route)) as session:
+                resp = session.get(
+                    "https://www.googleapis.com/oauth2/v3/tokeninfo",
+                    params={"access_token": creds.token},
+                    timeout=10,
+                )
+                if resp.ok:
+                    return str(resp.json().get("email") or "")
+        except (requests.RequestException, ValueError, OSError):
             pass
         return ""
 
-    def _client(self) -> Client:
-        creds = self._load_credentials()
-        return Client(Prod(), AuthorizedSession(creds))
+    def _client(self, route: RouteSnapshot | None = None) -> Client:
+        eff_route = self._route_for(route=route)
+        creds = self._load_credentials(route=eff_route)
+        refresh_session = create_session(self._transport, eff_route)
+        session = _RoutedAuthorizedSession(
+            creds,
+            route=eff_route,
+            transport=self._transport,
+            refresh_session=refresh_session,
+        )
+        return Client(Prod(), session)
 
     # ── Status & Compute Units (non-blocking background refresh) ──────
 
@@ -405,14 +555,14 @@ class ColabBackend:
         with self._status_lock:
             self._status_generation += 1
             self._status_at = 0.0
-            self._resource_monitor = ResourceMonitor()
+            self._resource_monitor = ResourceMonitor(transport=self._transport)
 
     def resource_report(self, endpoint: str | None) -> ResourceReport:
         for _ in range(2):
             monitor = self._resource_monitor
             if not self.has_credentials():
                 return ResourceReport(state="not_connected", instances=[])
-            report = monitor.read(endpoint, self._client)
+            report = monitor.read(endpoint, self._client, route=self._route_for(endpoint))
             if monitor is self._resource_monitor:
                 return report
         return ResourceReport(state="inventory_unavailable", instances=[], endpoint=endpoint)
@@ -426,6 +576,7 @@ class ColabBackend:
             self._store.add(session)
 
     def _forget_endpoint(self, endpoint: str) -> None:
+        self._bind_endpoint_route(endpoint, None)
         with self._sessions_lock:
             for name, session in self._store.list().items():
                 if session.endpoint == endpoint:
@@ -632,7 +783,7 @@ class ColabBackend:
         slept = 0.0
         while slept < delay:
             if cancel_check and cancel_check():
-                raise RuntimeError("任务已取消")
+                raise JobCanceled("任务已取消")
             step = min(0.25, delay - slept)
             time.sleep(step)
             slept += step
@@ -650,12 +801,12 @@ class ColabBackend:
         total = max(1, int(attempts))
         for attempt in range(1, total + 1):
             if cancel_check and cancel_check():
-                raise RuntimeError("任务已取消")
+                raise JobCanceled("任务已取消")
             try:
                 return fn()
             except Exception as exc:
                 if cancel_check and cancel_check():
-                    raise RuntimeError("任务已取消") from exc
+                    raise JobCanceled("任务已取消") from exc
                 if not _is_transient_network_error(exc):
                     raise
                 if attempt >= total:
@@ -705,7 +856,7 @@ class ColabBackend:
 
         for attempt in range(retries + 1):
             if cancel_check and cancel_check():
-                raise RuntimeError("任务已取消")
+                raise JobCanceled("任务已取消")
             try:
                 return client._post_assignment(
                     nbh, assignment.token, Variant.GPU, accelerator, shape
@@ -788,10 +939,13 @@ class ColabBackend:
         cancel_check: Optional[Callable[[], bool]] = None,
         fallback_gpus: Optional[list[str]] = None,
         poll_rounds: int = 1,
-        proxy_hooks: Optional[list[tuple[str, Optional[Callable[[], None]]]]] = None,
+        proxy_hooks: Optional[list[tuple[Any, ...]]] = None,
         on_attempt: Optional[Callable[[str, int, str], None]] = None,
         prefer_held: bool = False,
         on_allocated: Optional[Callable[[], None]] = None,
+        route: RouteSnapshot | None = None,
+        proxy_routes: Optional[list[tuple[str, RouteSnapshot]]] = None,
+        on_route_selected: Optional[Callable[[RouteSnapshot], Any]] = None,
     ) -> SessionState:
         gpu_key = gpu.upper().strip()
         if gpu_key not in GPU_MAP:
@@ -805,7 +959,8 @@ class ColabBackend:
                     candidates.append(ak)
 
         accelerator = GPU_MAP[gpu_key]
-        client = self._client()
+        active_route: RouteSnapshot | None = route
+        client = self._open_client(active_route)
         try:
             assignments = self._retry_transient(
                 "查询 Colab 运行时列表",
@@ -858,10 +1013,11 @@ class ColabBackend:
                     return s
 
             rounds = max(1, min(10, int(poll_rounds or 1)))
-            proxies: list[tuple[str, Optional[Callable[[], None]]]] = (
-                list(proxy_hooks) if proxy_hooks else [("", None)]
-            )
-            total_slots = rounds * len(proxies) * len(candidates)
+            if proxy_routes is not None:
+                raw_proxies: list[tuple[Any, ...]] = list(proxy_routes) or [("", None)]
+            else:
+                raw_proxies = list(proxy_hooks) if proxy_hooks else [("", None)]
+            total_slots = rounds * len(raw_proxies) * len(candidates)
             # Fail fast (1 attempt per slot) whenever polling across multiple GPUs, proxies, or rounds.
             per_gpu_retries = 0 if total_slots > 1 else None
             last_err: Optional[Exception] = None
@@ -869,19 +1025,46 @@ class ColabBackend:
             backoff = max(0.0, float(os.getenv("COLAB_CLI_RETRY_BACKOFF", "10"))) if rounds > 1 else 0
 
             for r_idx in range(1, rounds + 1):
-                for p_idx, (p_label, switch_fn) in enumerate(proxies):
+                for p_idx, entry in enumerate(raw_proxies):
                     if cancel_check and cancel_check():
-                        raise RuntimeError("任务已取消")
-                    if switch_fn is not None:
-                        _close_client(client)
-                        switch_fn()
-                        client = self._client()
-                        if len(proxies) > 1:
-                            self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(proxies)}）")
+                        raise JobCanceled("任务已取消")
+                    p_label = str(entry[0] or "")
+                    hook_or_route = entry[1] if len(entry) > 1 else None
+                    commit_fn: Optional[Callable[[], None]] = entry[2] if len(entry) > 2 else None
+                    slot_route: RouteSnapshot | None = active_route
+
+                    try:
+                        if isinstance(hook_or_route, RouteSnapshot):
+                            slot_route = hook_or_route
+                            _close_client(client)
+                            client = None
+                            client = self._open_client(slot_route)
+                            if len(raw_proxies) > 1:
+                                self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(raw_proxies)}）")
+                        elif callable(hook_or_route):
+                            _close_client(client)
+                            client = None
+                            maybe_route = hook_or_route()
+                            slot_route = maybe_route if isinstance(maybe_route, RouteSnapshot) else None
+                            client = self._open_client(slot_route)
+                            if len(raw_proxies) > 1:
+                                self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(raw_proxies)}）")
+                    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                        last_err = exc
+                        slot_idx += len(candidates)
+                        if slot_idx < total_slots:
+                            self.log(
+                                f"出口线路 {p_label or '(默认)'} 网络/代理连接异常"
+                                f"（{redact_secrets(str(exc))[:120]}），继续下一轮询项…"
+                            )
+                            continue
+                        raise RuntimeError(
+                            _format_network_error(f"连接 Google Colab（{p_label or '默认线路'}）", exc)
+                        ) from exc
 
                     for g_idx, cand_key in enumerate(candidates):
                         if cancel_check and cancel_check():
-                            raise RuntimeError("任务已取消")
+                            raise JobCanceled("任务已取消")
                         if on_attempt:
                             on_attempt(cand_key, r_idx, p_label)
                         slot_idx += 1
@@ -1002,6 +1185,12 @@ class ColabBackend:
                             ),
                         )
                         self._save_session(s)
+                        if slot_route is not None:
+                            self._bind_endpoint_route(s.endpoint, slot_route)
+                            if callable(on_route_selected):
+                                on_route_selected(slot_route)
+                        if callable(commit_fn):
+                            commit_fn()
                         if on_allocated:
                             on_allocated()
                         self.invalidate_status()
@@ -1013,7 +1202,7 @@ class ColabBackend:
                     self.log(f"第 {r_idx}/{rounds} 轮未抢到空闲卡，{delay:g} 秒后开始下一轮轮询…")
                     self._sleep_with_cancel(delay, cancel_check)
 
-            proxy_names = " / ".join(lbl for lbl, _ in proxies if lbl)
+            proxy_names = " / ".join(str(entry[0]) for entry in raw_proxies if entry and entry[0])
             raise RuntimeError(
                 f"已完成 {rounds} 轮轮询（GPU：{' / '.join(candidates)}"
                 + (f"，线路：{proxy_names}" if proxy_names else "")
@@ -1050,12 +1239,16 @@ class ColabBackend:
         self._save_session(session)
         return session
 
+    def _contents_client(self, session: SessionState) -> ContentsClient:
+        route = self._route_for(session)
+        return ContentsClient(session, route=route, transport=self._transport)
+
     def upload_file(self, session: SessionState, local: Path, remote: str) -> None:
         session = self.refresh_session(session)
         remote_path = remote.lstrip("/")
         self._retry_transient(
             f"上传文件 {local.name}",
-            lambda: ContentsClient(session).upload(str(local), remote_path),
+            lambda: self._contents_client(session).upload(str(local), remote_path),
             attempts=4,
             base_delay=1.2,
         )
@@ -1066,10 +1259,14 @@ class ColabBackend:
             return None
         try:
             session = self.refresh_session(session)
-            listing = ContentsClient(session).list_dir("content/ref_cache")
+            contents = self._contents_client(session)
+            try:
+                listing = contents.list_dir("content/ref_cache", timeout=(3, 5))
+            except TypeError:
+                listing = contents.list_dir("content/ref_cache")
         except FileNotFoundError:
             return set()
-        except Exception:
+        except (requests.RequestException, OSError, ValueError, RuntimeError):
             return None
         content = listing.get("content") if isinstance(listing, dict) else None
         if not isinstance(content, list):
@@ -1091,7 +1288,7 @@ class ColabBackend:
         remote_path = remote.lstrip("/")
         self._retry_transient(
             f"下载文件 {local.name}",
-            lambda: ContentsClient(session).download(remote_path, str(local)),
+            lambda: self._contents_client(session).download(remote_path, str(local)),
             attempts=4,
             base_delay=1.2,
         )
@@ -1106,15 +1303,17 @@ class ColabBackend:
             "X-Colab-Runtime-Proxy-Token": session.token,
             "X-Colab-Client-Agent": "cli",
         }
+        route = self._route_for(session)
         for attempt in range(2):
             try:
-                return requests.request(method, url, headers=headers, timeout=timeout)
+                with closing(create_session(self._transport, route)) as http:
+                    return http.request(method, url, headers=headers, timeout=timeout)
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
                 if attempt == 0:
                     time.sleep(0.8)
                     continue
                 return None
-            except Exception:
+            except (requests.RequestException, OSError):
                 return None
         return None
 
@@ -1126,7 +1325,7 @@ class ColabBackend:
             return None
         try:
             data = resp.json() or []
-        except Exception:
+        except ValueError:
             return None
         if not isinstance(data, list):
             return None
@@ -1241,9 +1440,10 @@ class ColabBackend:
             self._save_session(session)
 
         runtime: Optional[ColabRuntime] = None
+        session_route = self._route_for(session)
         for attempt in range(1, 5):
             if cancel_check and cancel_check():
-                raise RuntimeError("任务已取消")
+                raise JobCanceled("任务已取消")
             candidate = ColabRuntime(
                 session.url,
                 session.token,
@@ -1252,6 +1452,8 @@ class ColabBackend:
                 session_id=session.session_id,
                 on_kernel_started=on_kernel,
                 on_session_started=on_sess,
+                route=session_route,
+                transport=self._transport,
             )
             with self._runtime_lock:
                 self._runtimes[session.endpoint] = (session, candidate)
@@ -1267,10 +1469,10 @@ class ColabBackend:
                     self._runtimes.pop(session.endpoint, None)
                 try:
                     candidate.stop(shutdown_kernel=False)
-                except Exception:
+                except (RuntimeError, OSError):
                     pass
                 if cancel_check and cancel_check():
-                    raise RuntimeError("任务已取消") from exc
+                    raise JobCanceled("任务已取消") from exc
                 if not _is_transient_network_error(exc):
                     raise
                 if attempt >= 4:
@@ -1318,7 +1520,7 @@ class ColabBackend:
                                     "detail": str(pinfo.get("detail") or "")[:80],
                                     "rate": str(pinfo.get("rate") or "")[:60],
                                 })
-                            except Exception:
+                            except (TypeError, ValueError, RuntimeError):
                                 pass
                         return
                 except (ValueError, TypeError, AttributeError):
@@ -1330,7 +1532,7 @@ class ColabBackend:
                 if progress_cb:
                     try:
                         progress_cb(info)
-                    except Exception:
+                    except (TypeError, ValueError, RuntimeError):
                         pass
                 if info["pct"] >= 100:
                     key = f"{info['label']}|{info['detail']}"
@@ -1360,7 +1562,7 @@ class ColabBackend:
             if cancel_check and cancel_check():
                 self._interrupt_kernel(session)
                 runtime.stop(shutdown_kernel=False)
-                raise RuntimeError("任务已取消")
+                raise JobCanceled("任务已取消")
             otype = out.get("output_type")
             if otype == "stream":
                 emit_text(str(out.get("text") or ""))
@@ -1378,7 +1580,7 @@ class ColabBackend:
 
         try:
             if cancel_check and cancel_check():
-                raise RuntimeError("任务已取消")
+                raise JobCanceled("任务已取消")
             outputs = runtime.execute_code(
                 code,
                 output_hook=hook,
@@ -1406,11 +1608,11 @@ class ColabBackend:
         for sess, rt in targets:
             try:
                 self._interrupt_kernel(sess)
-            except Exception:
+            except (requests.RequestException, OSError, RuntimeError):
                 pass
             try:
                 rt.stop(shutdown_kernel=False)
-            except Exception:
+            except (OSError, RuntimeError):
                 pass
 
     @staticmethod
@@ -1472,7 +1674,31 @@ class ColabBackend:
                     if self._unassign_endpoint(client, target.endpoint):
                         released.append(f"{target.accelerator} ({target.endpoint})")
                     self._released_endpoint(target.endpoint)
+                    self.invalidate_status()
+                    return released
+
+                local_endpoints = {s.endpoint for s in local.values()}
+                matched: list[ListedAssignment] = []
+                if session_name == "external":
+                    matched = [a for a in assignments if a.endpoint not in local_endpoints]
+                elif session_name.startswith("held-"):
+                    ep = session_name.removeprefix("held-")
+                    matched = [a for a in assignments if a.endpoint == ep]
+                else:
+                    matched = [a for a in assignments if a.endpoint == session_name]
+
+                failed_named = []
+                for a in matched:
+                    try:
+                        if self._unassign_endpoint(client, a.endpoint):
+                            released.append(f"{a.accelerator.value} ({a.endpoint})")
+                        self._released_endpoint(a.endpoint)
+                    except Exception as exc:
+                        failed_named.append(a.endpoint)
+                        self.log(f"释放 {a.endpoint} 失败：{exc}")
                 self.invalidate_status()
+                if failed_named:
+                    raise RuntimeError("未能释放 Colab 实例：" + "、".join(failed_named))
                 return released
 
             failed = []

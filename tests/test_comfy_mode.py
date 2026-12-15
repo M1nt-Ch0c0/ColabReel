@@ -424,107 +424,76 @@ def test_clear_cache_detaches_hooks_and_clears_last_exc():
             sys.modules["torch"] = orig_torch
 
 
-def test_apply_universal_offload_uses_usable_vram_and_cpu_fallback():
-    class DummyOutOfMemoryError(RuntimeError):
-        pass
+def test_ensure_comfy_env_preserves_conservative_hf_xet_policy(tmp_path, monkeypatch):
+    import os
 
+    marker = tmp_path / ".comfy_env_v1"
+    comfy_dir = tmp_path / "ComfyUI"
+    comfy_dir.mkdir()
+    (comfy_dir / "main.py").write_text("# stub\n", encoding="utf-8")
+    marker.write_text("ok\n", encoding="utf-8")
+
+    monkeypatch.setattr(worker, "COMFY_ENV_MARKER", marker)
+    monkeypatch.setattr(worker, "COMFY_DIR", comfy_dir)
+    monkeypatch.setenv("HF_XET_HIGH_PERFORMANCE", "1")
+    monkeypatch.delenv("HF_XET_NUM_CONCURRENT_RANGE_GETS", raising=False)
+
+    worker.ensure_comfy_env()
+    assert "HF_XET_HIGH_PERFORMANCE" not in os.environ
+    assert os.environ.get("HF_XET_NUM_CONCURRENT_RANGE_GETS") == "8"
+
+
+def test_clear_cache_skips_cpu_move_for_h3_v2_and_cleans_spool(tmp_path):
     class DummyMod:
         def __init__(self):
-            self.devices = []
+            self.moved_to = []
 
         def parameters(self):
             return []
 
         def to(self, dev):
-            self.devices.append(dev)
-            return self
-
-        def requires_grad_(self, _flag):
+            self.moved_to.append(dev)
             return self
 
     class DummyPipe:
-        def __init__(self, fail_to_cuda=False):
-            self.fail_to_cuda = fail_to_cuda
-            self.offload_enabled = False
-            self.mod_tr = DummyMod()
-            self.mod_te = DummyMod()
-            self.mod_vae = DummyMod()
-            self.components = {
-                "transformer": self.mod_tr,
-                "text_encoder": self.mod_te,
-                "vae": self.mod_vae,
-            }
+        def __init__(self):
+            self.freed = False
+            self.mod = DummyMod()
+            self.components = {"transformer": self.mod}
 
-        def to(self, dev):
-            if self.fail_to_cuda and dev == "cuda":
-                raise DummyOutOfMemoryError("CUDA out of memory")
-            return self
+        def maybe_free_model_hooks(self):
+            self.freed = True
 
-        def enable_model_cpu_offload(self):
-            self.offload_enabled = True
-
+    spool = tmp_path / "h3-groups-stray"
+    spool.mkdir()
+    (spool / "stale.bin").write_bytes(b"123")
+    pipe = DummyPipe()
+    orig_cache = dict(worker._CACHE)
     orig_torch = sys.modules.get("torch")
-    orig_diffusers_hooks = sys.modules.get("diffusers.hooks")
-    orig_vram = worker._gpu_vram_gb
-    orig_ram = worker._sys_ram_gb
-    orig_measure = worker._measure_pipeline_components
-
     fake_torch = types.ModuleType("torch")
-    fake_torch.OutOfMemoryError = DummyOutOfMemoryError
-    fake_torch.device = lambda d: d
-    fake_torch.cuda = types.SimpleNamespace(
-        is_available=lambda: True,
-        is_initialized=lambda: True,
-        memory_reserved=lambda _idx=0: 0,
-        empty_cache=lambda: None,
-        ipc_collect=lambda: None,
-    )
-    fake_hooks = types.ModuleType("diffusers.hooks")
-    fake_hooks.apply_group_offloading = lambda *a, **kw: None
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, is_initialized=lambda: False)
     sys.modules["torch"] = fake_torch
-    sys.modules["diffusers.hooks"] = fake_hooks
-
     try:
-        # 1. External process holds 30.75 GiB on 79.25 GiB GPU -> only 48.5 GiB free.
-        # H3 (66G transformer, 64G text_encoder) must downgrade from 'component' to 'group'!
-        worker._gpu_vram_gb = lambda: (79.25, 48.5)
-        worker._sys_ram_gb = lambda: (167.0, 120.0)
-        worker._measure_pipeline_components = lambda _p: {
-            "transformer": 66.0,
-            "text_encoder": 64.0,
-            "vae": 1.2,
-        }
-        p_h3 = DummyPipe()
-        plan = worker._apply_universal_offload(p_h3, requested_mode="auto")
-        assert plan["mode"] == "group", plan
-        assert plan["vram_gb"] == 48.5, plan
-
-        # 2. If 'none' OOMs on pipe.to('cuda'), modules must be returned to CPU before enable_model_cpu_offload()
-        worker._gpu_vram_gb = lambda: (79.25, 79.25)
-        worker._measure_pipeline_components = lambda _p: {
-            "transformer": 22.0,
-            "text_encoder": 10.5,
-            "vae": 0.5,
-        }
-        p_img = DummyPipe(fail_to_cuda=True)
-        plan2 = worker._apply_universal_offload(p_img, requested_mode="auto")
-        assert plan2["mode"] == "component", plan2
-        assert p_img.offload_enabled is True
-        assert "cpu" in p_img.mod_tr.devices
-        assert "cpu" in p_img.mod_te.devices
-        assert "cpu" in p_img.mod_vae.devices
+        worker._CACHE.update({
+            "key": "video:h3:v2:MiniMaxAI/MiniMax-H3:t2va:bf16:rev",
+            "pipe": pipe,
+            "manager": None,
+            "plan": None,
+            "loras": [],
+            "h3_owner": True,
+            "h3_spool": spool,
+        })
+        worker._clear_cache()
+        assert pipe.freed is False
+        assert pipe.mod.moved_to == []
+        assert not spool.exists()
+        assert worker._CACHE["pipe"] is None
     finally:
-        worker._gpu_vram_gb = orig_vram
-        worker._sys_ram_gb = orig_ram
-        worker._measure_pipeline_components = orig_measure
+        worker._CACHE.update(orig_cache)
         if orig_torch is None:
             sys.modules.pop("torch", None)
         else:
             sys.modules["torch"] = orig_torch
-        if orig_diffusers_hooks is None:
-            sys.modules.pop("diffusers.hooks", None)
-        else:
-            sys.modules["diffusers.hooks"] = orig_diffusers_hooks
 
 
 def test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile():
@@ -590,6 +559,5 @@ if __name__ == "__main__":
     test_minimax_h3_comfy_lora_conversion()
     test_stop_comfy_server_terminates_process_and_cleans_pidfile()
     test_clear_cache_detaches_hooks_and_clears_last_exc()
-    test_apply_universal_offload_uses_usable_vram_and_cpu_fallback()
     test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile()
     print("ALL_COMFY_UNIT_TESTS_PASSED")

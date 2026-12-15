@@ -286,7 +286,7 @@ def test_operation_held_only_uses_live_endpoints_and_preserves_legacy_allocation
         "any_running": True,
         "sessions": [{"endpoint": "gone", "name": "fixture", "gpu": "H100", "shape": "High-RAM"}],
     }
-    legacy_card = _make_session()
+    legacy_card = _make_session("https://gpu-ep.invalid")
     legacy_card.accelerator = "H100"
     scope = "cr_" + "a" * 32
     with (
@@ -932,3 +932,129 @@ def test_consecutive_jobs_reuse_ref_cache_and_report_step_progress(tmp_path, mon
         24,
     )
     assert h3_prog == {"label": "H3 去噪", "pct": 8, "detail": "2/24", "rate": "115.4s/step · 推理约剩 38分28秒"}
+
+
+def test_release_all_named_includes_held_and_external_cards(tmp_path):
+    backend = client.ColabBackend(tmp_path, lambda _line: None)
+    live = [
+        _live_assignment("ep-held", "http://fixture", "A100"),
+        _live_assignment("ep-ext", "http://fixture", "G4"),
+        _live_assignment("ep-local", "http://fixture", "L4"),
+    ]
+    cloud = Mock(spec=client.Client)
+    cloud.list_assignments.side_effect = lambda: list(live)
+    cloud.unassign.side_effect = lambda ep: live.remove(next(a for a in live if a.endpoint == ep))
+
+    backend._save_session(backend._held_session(live[2], None, "colab-studio"))
+    with patch.object(backend, "_client", return_value=cloud), patch.object(backend, "has_credentials", return_value=True):
+        # Release a held-* card that is not stored in local sessions
+        rel_held = backend.release_all(session_name="held-ep-held")
+        assert rel_held == ["A100 (ep-held)"]
+        assert [a.endpoint for a in live] == ["ep-ext", "ep-local"]
+
+        # Release remaining external cards (not in local store)
+        rel_ext = backend.release_all(session_name="external")
+        assert rel_ext == ["G4 (ep-ext)"]
+        assert [a.endpoint for a in live] == ["ep-local"]
+
+        # Local named session still works cleanly
+        rel_local = backend.release_all(session_name="colab-studio")
+        assert rel_local == ["L4 (ep-local)"]
+        assert live == []
+
+
+def test_jupyter_transport_route_isolation_and_reconnect_fresh_sockets(tmp_path, monkeypatch):
+    import os
+    from draw_studio.colab import jupyter_transport as jt
+    from draw_studio.network.routes import DIRECT_ROUTE, RouteSnapshot
+
+    # Ensure pure bypass & route resolution never mutate os.environ
+    env_before = dict(os.environ)
+    route = RouteSnapshot(
+        profile_id="sg",
+        revision=3,
+        http="socks5h://u:p@proxy.invalid:1080",
+        https="socks5h://u:p@proxy.invalid:1080",
+        bypass=("127.0.0.1", "localhost", ".internal.test"),
+    )
+    assert jt.should_bypass_route("http://127.0.0.1:8188/api", route) is True
+    assert jt.should_bypass_route("https://sub.internal.test/ws", route) is True
+    assert jt.should_bypass_route("wss://8080-gpu.prod.r.colab.dev/api/kernels/k/channels", route) is False
+    assert jt.proxy_url_for("wss://8080-gpu.prod.r.colab.dev/api", route=route) == "socks5h://u:p@proxy.invalid:1080"
+    assert jt.proxy_url_for("wss://8080-gpu.prod.r.colab.dev/api", route=DIRECT_ROUTE) == ""
+    assert dict(os.environ) == env_before
+
+    # Verify _RoutedWebSocketApp dials a fresh socket on every connect & sets redirect_limit=0
+    dialed_calls = []
+
+    class FakeSock:
+        def __init__(self, idx):
+            self.idx = idx
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def fake_dial(url, *, route=None, transport=None, timeout=None, sockopt=None, sslopt=None):
+        s = FakeSock(len(dialed_calls) + 1)
+        dialed_calls.append((url, route, s))
+        return s
+
+    monkeypatch.setattr(jt, "dial_websocket_socket", fake_dial)
+    app = jt._RoutedWebSocketApp("wss://runtime.invalid/channels", route=route, connect_timeout=5.0)
+    seen_options = []
+
+    for _attempt in range(2):
+        fake_ws = SimpleNamespace(sock_opt=SimpleNamespace(sockopt=None, sslopt=None))
+
+        def fake_connect(url, **opts):
+            seen_options.append((url, opts))
+
+        fake_ws.connect = fake_connect
+        app.sock = fake_ws
+        app.sock.connect("wss://runtime.invalid/channels")
+
+    assert len(dialed_calls) == 2
+    assert dialed_calls[0][2] is not dialed_calls[1][2]
+    assert all(call[1] == route for call in dialed_calls)
+    assert all(opts["redirect_limit"] == 0 and opts["http_no_proxy"] == ["*"] for _, opts in seen_options)
+    assert seen_options[0][1]["socket"] is dialed_calls[0][2]
+    assert seen_options[1][1]["socket"] is dialed_calls[1][2]
+
+    # Verify ColabBackend.ensure_session binds immutable winning RouteSnapshot without env writes
+    # and respects the proxy_routes + on_route_selected contract.
+    backend = client.ColabBackend(tmp_path, lambda _line: None)
+    assert backend.transport is None
+    seen_routes = []
+    selected_routes = []
+
+    def fake_client(route=None):
+        seen_routes.append(route)
+        m = Mock(spec=client.Client)
+        m.session = Mock()
+        m.list_assignments.return_value = []
+        m._get_assignment.return_value = SimpleNamespace(token="xsrf")
+        if route and route.profile_id == "r1":
+            raise requests.exceptions.ConnectionError("r1 down")
+        m._post_assignment.return_value = SimpleNamespace(
+            endpoint="ep-routed",
+            runtime_proxy_info=SimpleNamespace(
+                token="tok",
+                url="https://ep-routed.invalid",
+                expires_at=lambda: datetime.now(timezone.utc) + timedelta(hours=1),
+            ),
+        )
+        return m
+
+    r1 = RouteSnapshot(profile_id="r1", revision=1, http="http://p1.invalid:8080", https="http://p1.invalid:8080")
+    r2 = RouteSnapshot(profile_id="r2", revision=1, http="socks5h://p2.invalid:1080", https="socks5h://p2.invalid:1080")
+    with patch.object(backend, "_client", side_effect=fake_client):
+        sess = backend.ensure_session(
+            gpu="G4",
+            proxy_routes=[("R1", r1), ("R2", r2)],
+            on_route_selected=selected_routes.append,
+        )
+    assert sess.endpoint == "ep-routed"
+    assert selected_routes == [r2]
+    assert backend._route_for(sess) == r2
+    assert dict(os.environ) == env_before

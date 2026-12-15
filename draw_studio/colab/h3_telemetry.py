@@ -74,7 +74,12 @@ def cgroup_snapshot():
         memberships = Path("/proc/self/cgroup").read_text().splitlines()
         rel = next((line[3:] for line in memberships if line.startswith("0::")), None)
         if rel is None:
-            rel = next(line.split(":", 2)[2] for line in memberships if "memory" in line.split(":", 2)[1].split(","))
+            rel = next(
+                parts[2]
+                for line in memberships
+                for parts in (line.split(":", 2),)
+                if len(parts) == 3 and "memory" in parts[1].split(",")
+            )
             base = Path("/sys/fs/cgroup/memory")
             node = base / rel.lstrip("/")
             if not (node / "memory.usage_in_bytes").is_file():
@@ -100,7 +105,7 @@ def cgroup_snapshot():
                 headrooms.append(max(0, int(cap) - int((node / "memory.current").read_text())) / GIB)
         events = dict(line.split() for line in (member / "memory.events").read_text().splitlines())
         return min(headrooms, default=None), int(events.get("oom_kill", 0))
-    except (OSError, ValueError, StopIteration):
+    except (OSError, ValueError, StopIteration, IndexError):
         return None, None
 
 
@@ -469,6 +474,15 @@ def _comparable_load(row, old, checkpoint):
             and row["previous_signature"] == old.get("signature"))
 
 
+def _is_warm_cache(old, signature):
+    if not old or old.get("precision") != signature.split("/")[0]:
+        return False
+    grouped = "group_files" in (old.get("disk_backing") or {}).values()
+    if grouped and old.get("signature") != signature:
+        return False
+    return True
+
+
 def step_calibration(records, bucket, old, checkpoint=None):
     grouped = {}
     seen = set()
@@ -481,7 +495,7 @@ def step_calibration(records, bucket, old, checkpoint=None):
         sig = row["signature"]
         terms = grouped.setdefault(sig, {})
         stages = row.get("stage_seconds", {})
-        warm = old.get("precision") == sig.split("/")[0]
+        warm = _is_warm_cache(old, sig)
         cache_match = row["cache"] == ("weights" if warm else "checkpoint")
         if cache_match and _comparable_load(row, old, checkpoint) and "load" in stages:
             terms.setdefault("load", []).append(stages["load"])
@@ -517,7 +531,7 @@ def calibration_for(records, bucket, old, checkpoint=None):
         signature = row["signature"]
         if row.get("oom"):
             failed.add(signature)
-        elif row.get("cache") == ("weights" if old.get("precision") == signature.split("/")[0] else "checkpoint"):
+        elif row.get("cache") == ("weights" if _is_warm_cache(old, signature) else "checkpoint"):
             grouped.setdefault(signature, []).append(row)
     stats = {}
     for signature, samples in grouped.items():
@@ -550,7 +564,7 @@ def summarize(path):
                 kind = ev["event"]
             except (ValueError, KeyError, TypeError):
                 continue
-            if kind in ("device", "admission", "infeasible", "plan", "shadow_plan", "steps", "copy",
+            if kind in ("device", "admission", "infeasible", "plan", "steps", "copy",
                         "component_copy", "oom", "promotion_oom", "host_terminal", "host_pressure", "replan"):
                 row[kind] = {k: v for k, v in ev.items() if k not in ("v", "attempt", "seq", "event")}
             if kind == "setup_cost":

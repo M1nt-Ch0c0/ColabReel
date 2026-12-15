@@ -2,13 +2,57 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from itertools import product
+from itertools import chain, product
 import math
 from typing import Protocol
 
 
 GIB = 1024 ** 3
 PRECISIONS = ("bf16", "int8_encoder", "int8_denoiser", "int8_both", "auto_int8")
+
+
+def collect_storage_bytes(module, *, recurse=True, device=None):
+    """Return ``{storage_key: unique_nbytes}`` for a module's parameters and buffers.
+
+    Handles torchao tensor subclasses (``__tensor_flatten__``), tied/shared storages,
+    overlapping views, meta tensors, and opaque/quantized storage fallbacks.
+    """
+    spans = {}
+
+    def count(t):
+        if t is None or getattr(t, "is_meta", False):
+            return
+        flatten = getattr(t, "__tensor_flatten__", None)
+        if flatten is not None:
+            names, _ = flatten()
+            for name in names:
+                count(getattr(t, name))
+            return
+        if device is not None and t.device.type != device:
+            return
+        if not t.numel():
+            return
+        try:
+            storage = t.untyped_storage()
+            size = t.element_size()
+            start = t.storage_offset() * size
+            length = (1 + sum((n - 1) * stride for n, stride in zip(t.shape, t.stride()))) * size
+            spans.setdefault((t.device, storage.data_ptr()), []).append((start, start + length))
+        except (RuntimeError, NotImplementedError, AttributeError):
+            spans.setdefault(id(t), []).append((0, t.numel() * t.element_size()))
+
+    for tensor in chain(module.parameters(recurse=recurse), module.buffers(recurse=recurse)):
+        count(tensor)
+
+    result = {}
+    for key, segments in spans.items():
+        total = 0
+        previous = 0
+        for start, end in sorted(segments):
+            total += max(0, end - max(start, previous))
+            previous = max(previous, end)
+        result[key] = total
+    return result
 
 
 @dataclass(frozen=True)
@@ -261,8 +305,9 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
         block = sizes.get("block", dw * .975 / block_count)
         fixed = max(0., dw - block * block_count)
         converting = prior != quality
-        convert_peak = max(ew + 62.1 if qe else 0.,
-                           dw + 61.7 + (ew if qe else 0.) if qd else 0.) if converting else 0.
+        base_convert_peak = max(ew + 62.1 if qe else 0.,
+                                dw + 61.7 + (ew if qe else 0.) if qd else 0.)
+        convert_peak = base_convert_peak if converting else 0.
         cold_setup = (ew + dw + vae) / 2.0 + convert_peak * .35
         host_budgets = {}
         encs = ("full", "cpu") if qe else ("full", "cpu", "disk")
@@ -297,18 +342,19 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                 if gpu > usable:
                     failures.add("GPU 阶段峰值超预算")
                     continue
-                pair = (em, dm)
+                pl = Placement(quality, em, dm, keep, chunk)
+                signature = pl.signature
+                cold = converting or (grouped and old != signature)
+                pair = (em, dm, cold)
                 if pair not in host_budgets:
-                    host_budgets[pair] = _host_budget(em, dm, ew, dw, vae, block, room, convert_peak, hw.mapped_origins)
+                    host_budgets[pair] = _host_budget(em, dm, ew, dw, vae, block, room,
+                                                      base_convert_peak if cold else 0., hw.mapped_origins)
                 ram, disk, e_disk, d_disk = host_budgets[pair]
                 if ram > hw.ram or disk * 1.06 > hw.disk:
                     failures.add("主存或落盘空间不足")
                     continue
-                pl = Placement(quality, em, dm, keep, chunk)
-                signature = pl.signature
                 observation = feedback.get(signature, {})
                 full_hit = resident and old == signature
-                cold = converting or (grouped and old != signature)
                 first_den = 0. if full_hit else dw
                 tail = (block_count - keep) * block if dm == "partial" else (
                     dw if dm in ("disk", "cpu") else 0.)
@@ -316,7 +362,8 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                 disk_read = e_disk + evaluations * d_disk
                 transfer_step = tail / hw.h2d + tail / hw.host_copy
                 hidden_step = min(tail / hw.h2d, step_compute) * max(0., min(observation.get("overlap", hw.overlap), .95))
-                setup = cold_setup if cold else 0.
+                cand_cold_setup = (ew + dw + vae) / 2.0 + (base_convert_peak if cold else 0.) * .35
+                setup = cand_cold_setup if cold else 0.
                 if old != signature:
                     setup += 1. + disk / hw.disk_read
                 swapped_first = min(first_den, tail)

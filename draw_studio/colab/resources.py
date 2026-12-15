@@ -15,6 +15,9 @@ from colab_cli.client import (
 from google.auth.exceptions import GoogleAuthError
 from pydantic import BaseModel
 
+from ..network.routes import ProxyTransport, RouteSnapshot
+from .jupyter_transport import create_session
+
 TTL_SECONDS = 5
 BUSY_GRACE_SECONDS = 25.0
 TIMEOUT = (3, 5)
@@ -51,21 +54,36 @@ class ResourceReport(BaseModel):
     job_stage: str | None = None
 
 
-def _read_json(proxy: RuntimeProxyInfo, path: str):
+def _read_json(
+    proxy: RuntimeProxyInfo,
+    path: str,
+    *,
+    session: requests.Session | None = None,
+    transport: ProxyTransport | None = None,
+    route: RouteSnapshot | None = None,
+):
     # Only the account's assignment response supplies the URL and token. Custom
     # authentication headers must never follow a redirect to another origin.
     status = None
+    headers = {"X-Colab-Runtime-Proxy-Token": proxy.token, "X-Colab-Client-Agent": "cli"}
+    url = proxy.url.rstrip("/") + path
+    owns_session = session is None
+    http = create_session(transport, route) if owns_session else session
     try:
-        with requests.get(
-            proxy.url.rstrip("/") + path,
-            headers={"X-Colab-Runtime-Proxy-Token": proxy.token, "X-Colab-Client-Agent": "cli"},
-            timeout=TIMEOUT, allow_redirects=False,
+        with http.get(
+            url,
+            headers=headers,
+            timeout=TIMEOUT,
+            allow_redirects=False,
         ) as response:
             status = response.status_code
             if status == 200:
                 return status, json.loads(response.text.removeprefix(XSSI_PREFIX))
     except (requests.RequestException, ValueError):
         pass
+    finally:
+        if owns_session:
+            http.close()
     return status, None
 
 
@@ -108,32 +126,48 @@ def _kernel_state(kernels) -> KernelState:
 class _Sampler:
     """Coalesce readers of one runtime without blocking sampling on another."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        transport: ProxyTransport | None = None,
+        route: RouteSnapshot | None = None,
+    ):
         self.lock = threading.Lock()
         self.expires = 0.0
         self.last: ResourceReading | None = None
         self.last_online: ResourceReading | None = None
         self.last_online_at: float = 0.0
+        self._transport = transport
+        self._route = route
 
-    def read(self, proxy: RuntimeProxyInfo) -> ResourceReading:
+    def read(
+        self,
+        proxy: RuntimeProxyInfo,
+        *,
+        transport: ProxyTransport | None = None,
+        route: RouteSnapshot | None = None,
+    ) -> ResourceReading:
+        eff_transport = transport if transport is not None else self._transport
+        eff_route = route if route is not None else self._route
         with self.lock:
             now_mono = time.monotonic()
             if self.last is not None and now_mono < self.expires:
                 return self.last
-            code, resources = _read_json(proxy, "/api/colab/resources")
-            resources = resources if isinstance(resources, dict) else {}
-            memory = resources.get("memory")
-            devices = resources.get("gpus")
-            received = isinstance(memory, dict) or isinstance(devices, list)
-            memory = memory if isinstance(memory, dict) else {}
-            total = _byte_count(memory.get("totalBytes")) or None
-            free = _byte_count(memory.get("freeBytes"))
-            gpus = [_device(g) for g in devices if isinstance(g, dict)] if isinstance(devices, list) else []
-            measured = total is not None or any(
-                g.utilization_percent is not None or g.used_bytes is not None or g.total_bytes is not None for g in gpus
-            )
-            sampled_at = int(time.time()) if measured else (self.last.sampled_at if self.last else None)
-            _, kernels = _read_json(proxy, "/api/kernels")
+            with closing(create_session(eff_transport, eff_route)) as session:
+                code, resources = _read_json(proxy, "/api/colab/resources", session=session)
+                resources = resources if isinstance(resources, dict) else {}
+                memory = resources.get("memory")
+                devices = resources.get("gpus")
+                received = isinstance(memory, dict) or isinstance(devices, list)
+                memory = memory if isinstance(memory, dict) else {}
+                total = _byte_count(memory.get("totalBytes")) or None
+                free = _byte_count(memory.get("freeBytes"))
+                gpus = [_device(g) for g in devices if isinstance(g, dict)] if isinstance(devices, list) else []
+                measured = total is not None or any(
+                    g.utilization_percent is not None or g.used_bytes is not None or g.total_bytes is not None for g in gpus
+                )
+                sampled_at = int(time.time()) if measured else (self.last.sampled_at if self.last else None)
+                _, kernels = _read_json(proxy, "/api/kernels", session=session)
             kernel = _kernel_state(kernels)
             if measured:
                 status = "online"
@@ -169,11 +203,12 @@ class _Sampler:
 class ResourceMonitor:
     """One account's held endpoints. No polling threads and no session-store writes."""
 
-    def __init__(self):
+    def __init__(self, *, transport: ProxyTransport | None = None):
         self._lock = threading.Lock()
         self._expires = 0.0
         self._available = False
         self._targets: dict[str, tuple[ListedAssignment, _Sampler]] = {}
+        self._transport = transport
 
     def _refresh(self, client_factory: Callable[[], Client]):
         try:
@@ -193,7 +228,7 @@ class ResourceMonitor:
             for assignment in listed.assignments:
                 previous = self._targets.get(assignment.endpoint)
                 same_runtime = previous and previous[0].runtime_proxy_info.url == assignment.runtime_proxy_info.url
-                sampler = previous[1] if same_runtime else _Sampler()
+                sampler = previous[1] if same_runtime else _Sampler(transport=self._transport)
                 targets[assignment.endpoint] = (assignment, sampler)
             self._targets = targets
             self._available = True
@@ -215,7 +250,13 @@ class ResourceMonitor:
             return ResourceReport(state="empty", instances=[])
         return ResourceReport(state="held" if selected in self._targets else "released", instances=instances, endpoint=selected)
 
-    def read(self, endpoint: str | None, client_factory: Callable[[], Client]) -> ResourceReport:
+    def read(
+        self,
+        endpoint: str | None,
+        client_factory: Callable[[], Client],
+        *,
+        route: RouteSnapshot | None = None,
+    ) -> ResourceReport:
         with self._lock:
             if time.monotonic() >= self._expires:
                 self._refresh(client_factory)
@@ -223,7 +264,7 @@ class ResourceMonitor:
             if selected is None or selected not in self._targets:
                 return self._selection(selected)
             assignment, sampler = self._targets[selected]
-        reading = sampler.read(assignment.runtime_proxy_info)
+        reading = sampler.read(assignment.runtime_proxy_info, transport=self._transport, route=route)
         with self._lock:
             # A concurrent lookup may have observed a release, proxy replacement or
             # account lookup failure during a slow resource GET.
