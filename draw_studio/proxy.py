@@ -456,7 +456,7 @@ class ProxyProfiles:
         loc, colo, error = "", "", ""
         try:
             test_route = RouteSnapshot(profile_id=pid, http=route.url, https=route.url)
-            with build_session(test_route) as session:
+            with build_session(test_route, single_hop=True) as session:
                 with session.get(
                     "https://www.cloudflare.com/cdn-cgi/trace",
                     timeout=12,

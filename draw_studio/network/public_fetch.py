@@ -28,6 +28,7 @@ from .transport import (
     ensure_route_allowed,
     proxies_for_url,
     system_route_snapshot,
+    validate_proxies_mapping,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -301,7 +302,7 @@ def _resolve_proxies(
         ensure_route_allowed(active_route)
         if transport.should_bypass(target.url, active_route):
             return {}
-        return dict(transport.proxies_for(target.url, active_route) or {})
+        return validate_proxies_mapping(transport.proxies_for(target.url, active_route) or {})
     active_route = system_route_snapshot() if route is None else route
     ensure_route_allowed(active_route)
     return proxies_for_url(target.url, active_route)
@@ -550,8 +551,15 @@ def fetch_public_bytes(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise requests.exceptions.Timeout("Public fetch deadline exceeded")
-            target = resolve_public_target(current_url, resolve_dns=True)
-            proxies = _resolve_proxies(target, transport=transport, route=route)
+            active_route = (
+                (transport.snapshot() if route is None else route)
+                if transport is not None
+                else (system_route_snapshot() if route is None else route)
+            )
+            ensure_route_allowed(active_route)
+            parsed_target = resolve_public_target(current_url, resolve_dns=False)
+            proxies = _resolve_proxies(parsed_target, transport=transport, route=active_route)
+            target = parsed_target if parsed_target.ips else resolve_public_target(current_url, resolve_dns=True)
             selected_proxy = select_proxy(target.url, proxies)
             candidate_ips = _select_candidate_ips(target, selected_proxy)
             hop_headers = {**base_headers, "Host": target.authority}

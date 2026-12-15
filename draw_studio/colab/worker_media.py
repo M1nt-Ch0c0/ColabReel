@@ -19,25 +19,42 @@ def valid_sha256_hex(value: Any) -> str:
 
 
 def cache_ref_blob(worker: Any, src: Path, expected_hash: str) -> Path:
-    worker.REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = worker.REF_CACHE_DIR / f"{expected_hash}.bin"
-    if not cached.is_file() or cached.stat().st_size == 0:
-        tmp = cached.with_suffix(f".bin.{os.getpid()}.tmp")
+    try:
+        if cached.is_file() and cached.stat().st_size > 0:
+            if hashlib.sha256(cached.read_bytes()).hexdigest() == expected_hash:
+                return cached
+    except OSError:
+        pass
+    tmp = cached.with_suffix(f".bin.{os.getpid()}.tmp")
+    try:
+        worker.REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, tmp)
         os.replace(tmp, cached)
-    return cached
+        if hashlib.sha256(cached.read_bytes()).hexdigest() == expected_hash:
+            return cached
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return src
+    return src
 
 
 def _verified_cached_blob(worker: Any, expected_hash: str) -> Path | None:
     cached = worker.REF_CACHE_DIR / f"{expected_hash}.bin"
-    if cached.is_file() and cached.stat().st_size > 0:
-        actual = hashlib.sha256(cached.read_bytes()).hexdigest()
-        if actual == expected_hash:
-            return cached
-        try:
-            cached.unlink()
-        except OSError:
-            pass
+    try:
+        if cached.is_file() and cached.stat().st_size > 0:
+            actual = hashlib.sha256(cached.read_bytes()).hexdigest()
+            if actual == expected_hash:
+                return cached
+            try:
+                cached.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
     return None
 
 

@@ -759,3 +759,62 @@ def test_worker_image_progress_payload_includes_structured_stage():
     src = WORKER_SCRIPT.read_text(encoding="utf-8")
     assert '"stage": "image_denoise"' in src
     assert '"label": "图像去噪"' in src
+
+
+def test_worker_media_cache_ref_blob_never_reuses_corrupt_file_when_unlink_fails(tmp_path, monkeypatch):
+    import os
+
+    content_dir = tmp_path / "content"
+    content_dir.mkdir()
+    ref_cache = content_dir / "ref_cache"
+    ref_cache.mkdir()
+    monkeypatch.setattr(worker, "REF_CACHE_DIR", ref_cache)
+    orig_path = worker.Path
+    monkeypatch.setattr(
+        worker,
+        "Path",
+        lambda p: content_dir / p[len("/content/"):] if str(p).startswith("/content/") else orig_path(p),
+    )
+
+    good_bytes = b"verified-good-reference-bytes"
+    corrupt_bytes = b"corrupt-nonempty-cached-bytes"
+    good_h = hashlib.sha256(good_bytes).hexdigest()
+
+    cached = ref_cache / f"{good_h}.bin"
+    cached.write_bytes(corrupt_bytes)
+    uploaded_ref = content_dir / "reference_0.bin"
+    uploaded_ref.write_bytes(good_bytes)
+    uploaded_last = content_dir / "last_frame.bin"
+    uploaded_last.write_bytes(good_bytes)
+
+    # Case 1: unlink fails with PermissionError, os.replace succeeds -> corrupt cache entry MUST be replaced.
+    orig_unlink = Path.unlink
+
+    def fail_unlink_on_cached(self, missing_ok=False):
+        if self == cached:
+            raise PermissionError("cannot unlink corrupt cache")
+        return orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink_on_cached)
+    resolved_refs = worker._load_ref_paths({"has_image": True, "ref_count": 1, "ref_hashes": [good_h]})
+    assert len(resolved_refs) == 1
+    assert resolved_refs[0].read_bytes() == good_bytes
+    assert cached.read_bytes() == good_bytes
+
+    # Case 2: Both unlink AND os.replace fail -> MUST return verified uploaded path directly (never corrupt cache!).
+    cached.write_bytes(corrupt_bytes)
+    orig_replace = os.replace
+
+    def fail_replace_on_cached(src_p, dst_p):
+        if Path(dst_p) == cached:
+            raise PermissionError("cannot replace corrupt cache")
+        return orig_replace(src_p, dst_p)
+
+    monkeypatch.setattr(os, "replace", fail_replace_on_cached)
+    resolved_refs2 = worker._load_ref_paths({"has_image": True, "ref_count": 1, "ref_hashes": [good_h]})
+    assert resolved_refs2 == [uploaded_ref]
+    assert resolved_refs2[0].read_bytes() == good_bytes
+    resolved_last = worker._load_last_ref_path({"has_last_image": True, "last_ref_hash": good_h})
+    assert resolved_last == uploaded_last
+    assert resolved_last.read_bytes() == good_bytes
+    assert not list(ref_cache.glob("*.tmp"))

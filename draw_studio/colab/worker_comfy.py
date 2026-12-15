@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -263,12 +264,37 @@ def stop_comfy_server(worker: Any, reason: str = "", wait_s: float = 8.0) -> boo
             worker._COMFY_PROC.wait(timeout=1.0)
         except (subprocess.SubprocessError, OSError):
             pass
-        worker._COMFY_PROC = None
+        if worker._COMFY_PROC.poll() is not None:
+            worker._COMFY_PROC = None
 
-    worker.COMFY_PID_PATH.unlink(missing_ok=True)
+    remaining_alive = [pid for pid in pids if worker._pid_alive(pid)]
+    if not remaining_alive:
+        worker.COMFY_PID_PATH.unlink(missing_ok=True)
+        worker._COMFY_PROC = None
     worker._CACHE["comfy_sig"] = None
+
+    still_up = False
+    if not remaining_alive and was_up:
+        down_deadline = time.time() + min(1.5, max(0.2, float(wait_s)))
+        while True:
+            if not worker._comfy_is_up():
+                still_up = False
+                break
+            still_up = True
+            if time.time() >= down_deadline:
+                break
+            time.sleep(0.1)
+    elif remaining_alive:
+        still_up = worker._comfy_is_up()
+
     pid_txt = ", ".join(str(p) for p in pids) if pids else "none"
     reason_txt = f"（{reason}）" if reason else ""
+    if remaining_alive or still_up:
+        print(
+            f"警告：常驻 ComfyUI 进程未能完全停止（PID: {pid_txt}, remaining={remaining_alive}, still_up={still_up}）{reason_txt}",
+            flush=True,
+        )
+        return False
     print(f"已停止常驻 ComfyUI 进程（PID: {pid_txt}）以彻底释放显存{reason_txt}", flush=True)
     return True
 
@@ -280,20 +306,48 @@ def _gguf_marker_path(worker: Any) -> Path:
     return Path(worker.COMFY_ENV_MARKER).with_name(".comfy_gguf_v1")
 
 
-def _gguf_extension_ready(worker: Any) -> bool:
+def _gguf_files_present(worker: Any) -> bool:
     gguf_node_dir = worker.COMFY_DIR / "custom_nodes" / "ComfyUI-GGUF"
-    marker = _gguf_marker_path(worker)
-    if not marker.exists() or not gguf_node_dir.is_dir():
+    if not gguf_node_dir.is_dir():
         return False
     return (gguf_node_dir / "__init__.py").is_file() or (gguf_node_dir / "nodes.py").is_file()
 
 
+def _gguf_extension_ready(worker: Any) -> bool:
+    marker = _gguf_marker_path(worker)
+    return marker.exists() and _gguf_files_present(worker)
+
+
+def comfy_has_gguf_node(worker: Any) -> bool:
+    """Return True iff the running ComfyUI server exposes the UnetLoaderGGUF custom node."""
+    try:
+        info = worker._comfy_http("/object_info/UnetLoaderGGUF", timeout=5.0)
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return False
+    return isinstance(info, dict) and bool(info.get("UnetLoaderGGUF"))
+
+
+def _verify_or_stop_comfy_for_gguf(worker: Any) -> None:
+    """Confirm any running ComfyUI server either already exposes UnetLoaderGGUF or has fully stopped."""
+    if not worker._comfy_is_up():
+        return
+    if comfy_has_gguf_node(worker):
+        if _gguf_files_present(worker) and not _gguf_marker_path(worker).exists():
+            _gguf_marker_path(worker).write_text("ok\n", encoding="utf-8")
+        return
+    _gguf_marker_path(worker).unlink(missing_ok=True)
+    stopped = worker._stop_comfy_server(reason="已安装 ComfyUI-GGUF 扩展，重启以加载自定义节点")
+    if not stopped or worker._comfy_is_up():
+        raise RuntimeError("旧 ComfyUI 服务未能停止，无法重新加载 ComfyUI-GGUF 扩展")
+
+
 def ensure_comfy_gguf(worker: Any, *, required: bool = False) -> bool:
-    """Install and mark ComfyUI-GGUF readiness independently of the core ComfyUI marker."""
-    if _gguf_extension_ready(worker):
+    """Install ComfyUI-GGUF files on disk; COMFY_GGUF_MARKER is written only once server node readiness is verified."""
+    if _gguf_files_present(worker):
         return True
     gguf_node_dir = worker.COMFY_DIR / "custom_nodes" / "ComfyUI-GGUF"
     marker = _gguf_marker_path(worker)
+    marker.unlink(missing_ok=True)
     print("安装 ComfyUI-GGUF 扩展以支持 .gguf 权重…", flush=True)
     if gguf_node_dir.exists():
         shutil.rmtree(gguf_node_dir, ignore_errors=True)
@@ -302,9 +356,8 @@ def ensure_comfy_gguf(worker: Any, *, required: bool = False) -> bool:
         worker._sh(
             ["git", "clone", "--depth", "1", "https://github.com/city96/ComfyUI-GGUF.git", str(gguf_node_dir)]
         )
-        if not ((gguf_node_dir / "__init__.py").is_file() or (gguf_node_dir / "nodes.py").is_file()):
+        if not _gguf_files_present(worker):
             raise RuntimeError("ComfyUI-GGUF 克隆目录不完整（缺少 __init__.py/nodes.py）")
-        marker.write_text("ok\n", encoding="utf-8")
         return True
     except Exception as exc:
         marker.unlink(missing_ok=True)
@@ -320,10 +373,13 @@ def ensure_comfy_env(worker: Any, *, require_gguf: bool = False) -> None:
     worker._apply_hf_env_policy()
     core_ready = worker.COMFY_ENV_MARKER.exists() and (worker.COMFY_DIR / "main.py").exists()
     if core_ready:
-        if require_gguf and not _gguf_extension_ready(worker):
+        if require_gguf:
+            if _gguf_extension_ready(worker):
+                if worker._comfy_is_up() and not comfy_has_gguf_node(worker):
+                    _verify_or_stop_comfy_for_gguf(worker)
+                return
             ensure_comfy_gguf(worker, required=True)
-            if worker._comfy_is_up():
-                worker._stop_comfy_server(reason="已安装 ComfyUI-GGUF 扩展，重启以加载自定义节点")
+            _verify_or_stop_comfy_for_gguf(worker)
         return
     print("正在初始化 ComfyUI 运行环境（首次约 1–2 分钟）…", flush=True)
     if not (worker.COMFY_DIR / "main.py").exists():
@@ -368,13 +424,28 @@ def ensure_comfy_env(worker: Any, *, require_gguf: bool = False) -> None:
     )
 
     worker.COMFY_ENV_MARKER.write_text("ok\n", encoding="utf-8")
-    ensure_comfy_gguf(worker, required=require_gguf)
+    installed = ensure_comfy_gguf(worker, required=require_gguf)
+    if require_gguf and installed:
+        _verify_or_stop_comfy_for_gguf(worker)
     print("ComfyUI 运行环境准备完成", flush=True)
 
 
-def ensure_comfy_server(worker: Any, vram_gb: float) -> None:
+def ensure_comfy_server(worker: Any, vram_gb: float, *, require_gguf: bool = False) -> None:
+    need_gguf = bool(require_gguf or worker._CACHE.get("comfy_require_gguf"))
     if worker._comfy_is_up():
-        return
+        if need_gguf:
+            if comfy_has_gguf_node(worker):
+                if _gguf_files_present(worker) and not _gguf_marker_path(worker).exists():
+                    _gguf_marker_path(worker).write_text("ok\n", encoding="utf-8")
+                return
+            _gguf_marker_path(worker).unlink(missing_ok=True)
+            stopped = worker._stop_comfy_server(reason="当前 ComfyUI 服务缺少 UnetLoaderGGUF，重启以加载扩展")
+            if not stopped or worker._comfy_is_up():
+                raise RuntimeError("旧 ComfyUI 服务未能停止，无法重新加载 ComfyUI-GGUF 扩展")
+        else:
+            if _gguf_files_present(worker) and not _gguf_marker_path(worker).exists() and comfy_has_gguf_node(worker):
+                _gguf_marker_path(worker).write_text("ok\n", encoding="utf-8")
+            return
     cmd = [
         sys.executable,
         str(worker.COMFY_DIR / "main.py"),
@@ -405,6 +476,15 @@ def ensure_comfy_server(worker: Any, vram_gb: float) -> None:
     deadline = time.time() + 180.0
     while time.time() < deadline:
         if worker._comfy_is_up():
+            if _gguf_files_present(worker):
+                if comfy_has_gguf_node(worker):
+                    _gguf_marker_path(worker).write_text("ok\n", encoding="utf-8")
+                elif need_gguf:
+                    _gguf_marker_path(worker).unlink(missing_ok=True)
+                    raise RuntimeError("ComfyUI 已启动但未检测到 UnetLoaderGGUF 节点，请检查 ComfyUI-GGUF 扩展安装")
+            elif need_gguf:
+                _gguf_marker_path(worker).unlink(missing_ok=True)
+                raise RuntimeError("未安装 ComfyUI-GGUF 扩展，无法加载 .gguf 权重")
             print("ComfyUI 服务已就绪（模型将常驻显存复用）", flush=True)
             return
         if worker._COMFY_PROC.poll() is not None:
@@ -440,6 +520,15 @@ def comfy_asset_name(spec: dict) -> str:
     ext = Path(base).suffix
     safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_")[:80] or "model"
     return f"url_{h}__{safe_stem}{ext}"
+
+
+def _safe_log_url(url: str) -> str:
+    """Strip credentials, query string, and fragment from a URL before logging."""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rsplit("@", 1)[1]
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 def download_comfy_asset(worker: Any, spec: dict, subdir: str, label: str, hf_token: str | None) -> str:
@@ -480,25 +569,33 @@ def download_comfy_asset(worker: Any, spec: dict, subdir: str, label: str, hf_to
             shutil.copy2(local_src, target_path)
     else:
         url = str(spec["url"])
-        print(f"下载 {label}：{url}", flush=True)
+        safe_url = _safe_log_url(url)
+        print(f"下载 {label}：{safe_url}", flush=True)
         tmp = target_path.with_suffix(target_path.suffix + ".part")
         req = urllib.request.Request(url, headers={"User-Agent": "ColabStudio/2.1"})
-        with urllib.request.urlopen(req, timeout=300) as resp, tmp.open("wb") as out:
-            total = int(resp.headers.get("Content-Length") or 0)
-            done = 0
-            last_pct = -10
-            while True:
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                done += len(chunk)
-                if total > 0:
-                    pct = int(done * 100 / total)
-                    if pct >= last_pct + 10:
-                        last_pct = pct
-                        print(f"下载 {label}: {pct}% ({done // 1048576}/{total // 1048576} MB)", flush=True)
-        os.replace(tmp, target_path)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp, tmp.open("wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done = 0
+                last_pct = -10
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total > 0:
+                        pct = int(done * 100 / total)
+                        if pct >= last_pct + 10:
+                            last_pct = pct
+                            print(f"下载 {label}: {pct}% ({done // 1048576}/{total // 1048576} MB)", flush=True)
+            os.replace(tmp, target_path)
+        except urllib.error.HTTPError as exc:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"下载 {label} 失败（HTTP {exc.code}）：{safe_url}") from None
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     # Touch directory mtime so ComfyUI's folder_paths picks up the new file immediately
     try:
@@ -739,8 +836,10 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
     worker.ensure_comfy_env(require_gguf=needs_gguf)
 
     diff_name = worker._download_comfy_asset(comfy["diffusion"], "diffusion_models", "扩散模型", hf_token)
-    if diff_name.lower().endswith(".gguf") and not needs_gguf:
-        worker.ensure_comfy_env(require_gguf=True)
+    if diff_name.lower().endswith(".gguf"):
+        if not needs_gguf:
+            worker.ensure_comfy_env(require_gguf=True)
+        needs_gguf = True
     te_name = worker._download_comfy_asset(comfy["text_encoder"], "text_encoders", "文本编码器", hf_token)
     vae_name = worker._download_comfy_asset(comfy["vae"], "vae", "VAE", hf_token)
 
@@ -784,7 +883,15 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
             sizes.append(str(img.size))
         print(f"启用 ComfyUI 参考图编辑（{len(ref_names)} 张）：{', '.join(sizes)}", flush=True)
 
-    worker._ensure_comfy_server(vram_gb)
+    prev_req_gguf = worker._CACHE.get("comfy_require_gguf")
+    worker._CACHE["comfy_require_gguf"] = needs_gguf
+    try:
+        worker._ensure_comfy_server(vram_gb)
+    finally:
+        if prev_req_gguf is None:
+            worker._CACHE.pop("comfy_require_gguf", None)
+        else:
+            worker._CACHE["comfy_require_gguf"] = prev_req_gguf
 
     comfy_sig = (
         diff_name,

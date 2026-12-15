@@ -12,6 +12,22 @@ from .memory_planner import GIB, H3Shape, h3_activation
 from .model_registry import DEFAULT_IMAGE_MODEL_ID, DEFAULT_VIDEO_MODEL_ID, MODEL_SPECS_BY_ID, resolve_model_spec
 
 
+_WORKFLOW_ALIASES: dict[str, Literal["t2va", "fl2va", "ref2va"]] = {
+    "t2va": "t2va",
+    "fl2va": "fl2va",
+    "ref2va": "ref2va",
+    "t2v": "t2va",
+    "i2v": "fl2va",
+    "flf2v": "fl2va",
+}
+
+
+def canonical_video_workflow(workflow: str | None) -> Literal["t2va", "fl2va", "ref2va"]:
+    if not workflow:
+        return "t2va"
+    return _WORKFLOW_ALIASES.get(workflow, "t2va")
+
+
 class EstimateInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
     model: str = Field(min_length=1, max_length=160)
@@ -23,7 +39,7 @@ class EstimateInput(BaseModel):
     available_gib: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     gguf_repo: str = Field(default="", max_length=160)
     gguf_file: str = Field(default="", max_length=200)
-    workflow: Literal["t2v", "i2v", "flf2v", "ref2va"] | None = None
+    workflow: Literal["t2va", "fl2va", "ref2va", "t2v", "i2v", "flf2v"] | None = None
 
     @model_validator(mode="after")
     def require_frames(self):
@@ -90,7 +106,8 @@ def _video_workspace(params, repo, meta, components):
     if _is_minimax_h3(repo, meta, components):
         width = max(32, ((params.width + 31) // 32) * 32)
         height = max(32, ((params.height + 31) // 32) * 32)
-        workflow = "ref2va" if (params.workflow == "ref2va" or "transformer_ref" in components) else "t2va"
+        canonical_wf = canonical_video_workflow(params.workflow)
+        workflow = "ref2va" if (canonical_wf == "ref2va" or "transformer_ref" in components) else canonical_wf
         shape = H3Shape(width, height, params.frames, steps=30, workflow=workflow)
         feats = shape.features()
         _, den_act = h3_activation(feats["enc"], feats["den"], chunk=0, capture=True)

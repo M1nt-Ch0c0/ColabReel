@@ -17,7 +17,7 @@ import requests
 
 from .errors import LlmError
 from .network.routes import ProxyTransport, RouteSnapshot
-from .network.transport import build_session, system_route_snapshot
+from .network.transport import SingleHopRoutedSession, system_route_snapshot
 
 _REQUIRED_PROVIDER_COLS = frozenset({"id", "kind", "name", "base_url", "api_key", "models", "revision", "legacy"})
 _REQUIRED_SETTINGS_COLS = frozenset({"singleton", "provider_id", "model"})
@@ -370,7 +370,7 @@ def _request(
         else (transport.snapshot() if transport is not None else system_route_snapshot())
     )
     try:
-        with build_session(active_route, bypass_private=True) as session:
+        with SingleHopRoutedSession(active_route, bypass_private=True) as session:
             with session.request(
                 "GET" if payload is None else "POST",
                 p.base + path,

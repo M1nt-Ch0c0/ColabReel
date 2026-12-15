@@ -298,6 +298,31 @@ def test_modular_minimax_h3_index_and_ref2va_transformer_selection(hub):
     assert set(from_body.components_gib) == {"transformer_ref", "text_encoder", "vae", "audio_vae"}
     assert from_body.weights_gib == pytest.approx(6.0)
 
+    # W2A-P2-03: Canonical VIDEO_WORKFLOWS IDs (t2va, fl2va, ref2va) AND legacy aliases (t2v, i2v, flf2v) all validate.
+    from draw_studio.colab.diffusion_estimate import canonical_video_workflow
+
+    assert canonical_video_workflow("t2va") == "t2va"
+    assert canonical_video_workflow("fl2va") == "fl2va"
+    assert canonical_video_workflow("ref2va") == "ref2va"
+    assert canonical_video_workflow("t2v") == "t2va"
+    assert canonical_video_workflow("i2v") == "fl2va"
+    assert canonical_video_workflow("flf2v") == "fl2va"
+
+    for wf in ("t2va", "fl2va", "t2v", "i2v", "flf2v"):
+        est = estimate(
+            EstimateInput(
+                model="minimax-h3",
+                mode="video",
+                width=1280,
+                height=768,
+                frames=124,
+                workflow=wf,
+            )
+        )
+        assert set(est.components_gib) == {"transformer", "text_encoder", "vae", "audio_vae"}
+        assert est.weights_gib == pytest.approx(5.0)
+        assert est.scope == "video_denoise"
+
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
@@ -389,6 +414,25 @@ def test_estimate_http_endpoint_accepts_ref2va_workflow(tmp_path, monkeypatch, h
         data = resp.json()
         assert "transformer_ref" in data["components_gib"]
         assert data["weights_gib"] == pytest.approx(6.0)
+
+        # W2A-P2-03: HTTP endpoint also accepts canonical t2va and fl2va workflow IDs.
+        for wf in ("t2va", "fl2va"):
+            r_wf = client.post(
+                url + "/api/offload/estimate",
+                json={
+                    "model": "minimax-h3",
+                    "mode": "video",
+                    "width": 1280,
+                    "height": 768,
+                    "frames": 124,
+                    "workflow": wf,
+                },
+                timeout=8,
+            )
+            assert r_wf.status_code == 200, r_wf.text
+            d_wf = r_wf.json()
+            assert "transformer" in d_wf["components_gib"]
+            assert d_wf["weights_gib"] == pytest.approx(5.0)
 
 
 def test_submit_bounded_timeout_cancellation_releases_all_semaphore_permits():

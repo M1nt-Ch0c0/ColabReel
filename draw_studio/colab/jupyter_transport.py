@@ -39,12 +39,14 @@ from traitlets import Type, default
 from ..logs import redact_secrets
 from ..network.routes import DIRECT_ROUTE, ProxyTransport, RouteSnapshot
 from ..network.transport import (
+    bind_routed_session,
     build_session,
     default_ca_bundle,
     ensure_route_allowed,
     proxies_for_url,
     should_bypass_url,
     system_route_snapshot,
+    validate_proxies_mapping,
 )
 
 
@@ -105,7 +107,7 @@ def proxy_url_for(
         ensure_route_allowed(eff_route)
         if transport.should_bypass(http_url, eff_route):
             return ""
-        mapping = transport.proxies_for(http_url, eff_route) or {}
+        mapping = validate_proxies_mapping(transport.proxies_for(http_url, eff_route) or {})
     else:
         eff_route = resolve_route(None, route)
         ensure_route_allowed(eff_route)
@@ -167,11 +169,16 @@ def configure_session(
     if transport is not None:
         eff = route if route is not None else transport.snapshot()
         ensure_route_allowed(eff)
-        proxies = {} if transport.should_bypass(target_url, eff) else dict(transport.proxies_for(target_url, eff) or {})
+        proxies = (
+            {}
+            if transport.should_bypass(target_url, eff)
+            else validate_proxies_mapping(transport.proxies_for(target_url, eff) or {})
+        )
     else:
         eff = resolve_route(None, route)
         proxies = proxies_for_route(target_url, eff)
     session.proxies = proxies
+    bind_routed_session(session, eff, transport=transport)
     if default_timeout is not None:
         apply_default_timeout(session, default_timeout)
 
@@ -358,7 +365,10 @@ def dial_websocket_socket(
 ) -> socket.socket:
     """Open a fresh TCP/proxy socket for ``url`` and perform verified TLS if ``wss://``."""
     hostname, port, _resource, is_secure = ws_url.parse_url(url)
-    proxy_url = proxy_url_for(url, route=route, transport=transport)
+    try:
+        proxy_url = proxy_url_for(url, route=route, transport=transport)
+    except requests.exceptions.InvalidProxyURL as exc:
+        raise ws_exc.WebSocketProxyException(str(exc)) from exc
     sock: socket.socket | None = None
     try:
         if not proxy_url:

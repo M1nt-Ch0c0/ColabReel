@@ -1354,15 +1354,27 @@ def test_colab_redaction_stripped_ws_logs_and_no_redirects(tmp_path):
     from draw_studio.colab import jupyter_transport as jt
     from draw_studio.logs import redact_secrets
 
-    # W1-P0-06: colab-runtime-proxy-token & general auth/key/sig params & header values redacted.
+    # W1-P0-06 + W2A-P0-08: colab-runtime-proxy-token, apiKey/apikey, and general auth/key/sig params & headers redacted.
     raw = (
         "403 for https://ep.colab.dev/api/contents/a?authuser=0&colab-runtime-proxy-token=SECRET_COLAB_999"
-        "&auth=AUTH_888&key=KEY_777&sig=SIG_666 X-Colab-Runtime-Proxy-Token: HDR_SECRET_555"
+        "&auth=AUTH_888&key=KEY_777&sig=SIG_666&apiKey=DEMO_APIKEY&apikey=DEMO_LOWER&xApiKey=DEMO_XAPI&accessKey=DEMO_AK"
+        "&download=true X-Colab-Runtime-Proxy-Token: HDR_SECRET_555"
     )
     masked = redact_secrets(raw)
-    for leaked in ("SECRET_COLAB_999", "AUTH_888", "KEY_777", "SIG_666", "HDR_SECRET_555"):
+    for leaked in (
+        "SECRET_COLAB_999",
+        "AUTH_888",
+        "KEY_777",
+        "SIG_666",
+        "HDR_SECRET_555",
+        "DEMO_APIKEY",
+        "DEMO_LOWER",
+        "DEMO_XAPI",
+        "DEMO_AK",
+    ):
         assert leaked not in masked
     assert "colab-runtime-proxy-token=***" in masked
+    assert "apiKey=***" in masked and "apikey=***" in masked and "download=true" in masked
 
     # W1-P0-07: RoutedContentsClient & RoutedKernelHttpManager & ColabBackend._kernel_api disable redirects
     # and never leak colab-runtime-proxy-token in raised HTTPError messages.
@@ -1638,3 +1650,330 @@ def test_proxy_fchmod_fd_cleanup_and_test_honors_ca_bundle(tmp_path, monkeypatch
         res = p.test(pid)
     assert res["ok"] is True and res["loc"] == "US" and res["colo"] == "LAX"
     assert seen_verify == [ca_path]
+
+
+def test_colab_backend_close_joins_bg_refresh_and_prevents_post_shutdown_token_write(tmp_path):
+    # W2A-P0-05 (Contract #2): Tracked bg refresh thread is stopped & joined on close(),
+    # and late credential refresh can never write colab_token.json post-shutdown.
+    orig_token = json.dumps({"token": "old", "refresh_token": "rtok"})
+    backend = client.ColabBackend(tmp_path, lambda _m: None)
+    backend.token_path.write_text(orig_token, encoding="utf-8")
+
+    entered = threading.Event()
+    release = threading.Event()
+    writes: list[tuple[object, str]] = []
+
+    class SlowExpiredCreds:
+        valid = False
+        expired = True
+        refresh_token = "rtok"
+        token = "old"
+
+        def refresh(self, _req):
+            entered.set()
+            assert release.wait(5.0)
+            self.token = "refreshed"
+            self.valid = True
+
+        def to_json(self):
+            return json.dumps({"token": self.token, "refresh_token": "rtok"})
+
+    with patch.object(client.Credentials, "from_authorized_user_info", return_value=SlowExpiredCreds()), \
+         patch.object(client, "_write_private", side_effect=lambda p, txt: writes.append((p, txt))):
+        backend.status_report(blocking=False)
+        assert entered.wait(3.0)
+        bg = backend._status_thread
+        assert isinstance(bg, threading.Thread) and bg.is_alive()
+
+        # Case 1: close() unblocks/joins responsive refresh without writing colab_token.json.
+        closer = threading.Thread(target=lambda: backend.close(timeout=5.0))
+        closer.start()
+        release.set()
+        closer.join(timeout=5.0)
+        assert not bg.is_alive()
+        assert backend._status_thread is None
+        assert writes == []
+        assert backend.token_path.read_text(encoding="utf-8") == orig_token
+
+        # Post-close background refresh admission must be refused (no new thread spawned).
+        backend.status_report(blocking=False)
+        assert backend._status_thread is None
+
+    # Case 2: Even if a blocked refresh outlives close(timeout=...), it must NEVER write colab_token.json after close().
+    backend2 = client.ColabBackend(tmp_path / "b2", lambda _m: None)
+    backend2.token_path.parent.mkdir(parents=True, exist_ok=True)
+    backend2.token_path.write_text(orig_token, encoding="utf-8")
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    writes2: list[tuple[object, str]] = []
+
+    class HungExpiredCreds:
+        valid = False
+        expired = True
+        refresh_token = "rtok"
+        token = "old"
+
+        def refresh(self, _req):
+            entered2.set()
+            assert release2.wait(5.0)
+            self.token = "late-refreshed"
+            self.valid = True
+
+        def to_json(self):
+            return json.dumps({"token": self.token, "refresh_token": "rtok"})
+
+    with patch.object(client.Credentials, "from_authorized_user_info", return_value=HungExpiredCreds()), \
+         patch.object(client, "_write_private", side_effect=lambda p, txt: writes2.append((p, txt))):
+        backend2._trigger_bg_refresh()
+        assert entered2.wait(3.0)
+        bg2 = backend2._status_thread
+        assert isinstance(bg2, threading.Thread)
+        backend2.close(timeout=0.05)
+        release2.set()
+        bg2.join(timeout=5.0)
+        assert not bg2.is_alive()
+        assert writes2 == []
+        assert backend2.token_path.read_text(encoding="utf-8") == orig_token
+
+
+def test_routed_authorized_and_oauth_sessions_no_socks_leak_and_recompute_on_redirect():
+    from requests.adapters import BaseAdapter
+    from requests_oauthlib import OAuth2Session
+    from draw_studio.colab import jupyter_transport as jt
+    from draw_studio.network.routes import RouteSnapshot
+
+    socks_route = RouteSnapshot(
+        profile_id="s5h",
+        http="socks5h://alice:supersecret@proxy.example:1080",
+        https="socks5h://alice:supersecret@proxy.example:1080",
+        bypass=("127.0.0.1", "localhost"),
+    )
+
+    class RedirectAdapter(BaseAdapter):
+        def __init__(self, target_url: str):
+            self.target_url = target_url
+            self.seen: list[tuple[str, dict, dict]] = []
+
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            self.seen.append((str(request.url), dict(request.headers), dict(proxies or {})))
+            resp = requests.Response()
+            resp.request = request
+            resp.url = request.url
+            if str(request.url).startswith("https://start.example/"):
+                resp.status_code = 302
+                resp.headers["Location"] = self.target_url
+                resp._content = b""
+            else:
+                resp.status_code = 200
+                resp._content = b"ok"
+            return resp
+
+        def close(self):
+            pass
+
+    class DummyCreds:
+        valid = True
+        token = "tok"
+
+        def before_request(self, _request, _method, _url, headers):
+            headers["Authorization"] = "Bearer tok"
+
+    # W2A-P0-07: Both _RoutedAuthorizedSession and configure_session(OAuth2Session)
+    # must never leak SOCKS5 Proxy-Authorization and must recompute bypass/proxies on redirects & direct send().
+    def make_sessions():
+        auth_sess = client._RoutedAuthorizedSession(DummyCreds(), route=socks_route)
+        oauth_sess = OAuth2Session(client_id="cid")
+        jt.configure_session(oauth_sess, route=socks_route, default_timeout=(5.0, 10.0))
+        return [auth_sess, oauth_sess]
+
+    for target_url, expect_bypassed in (
+        ("http://127.0.0.1:8080/local", True),
+        ("http://other.example/plain", False),
+    ):
+        for sess in make_sessions():
+            with sess:
+                adapter = RedirectAdapter(target_url)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                resp = sess.get("https://start.example/go")
+                assert resp.status_code == 200
+                assert len(adapter.seen) == 2
+                _, hop2_headers, hop2_proxies = adapter.seen[1]
+                assert "Proxy-Authorization" not in hop2_headers
+                if expect_bypassed:
+                    assert hop2_proxies == {}
+                else:
+                    assert hop2_proxies["http"] == socks_route.http
+
+                # Direct send() with non-empty stale proxies kwarg must STILL recompute bypass & strip auth!
+                prep = sess.prepare_request(requests.Request("GET", "http://127.0.0.1:8080/direct"))
+                prep.headers["Proxy-Authorization"] = "Basic stale"
+                sess.send(prep, proxies={"http": "socks5h://stale:cred@evil.example:1080"})
+                _, direct_headers, direct_proxies = adapter.seen[-1]
+                assert direct_proxies == {}
+                assert "Proxy-Authorization" not in direct_headers
+
+
+def test_blocked_route_skips_dns_and_transport_rejects_port_zero_socks(tmp_path, monkeypatch):
+    import websocket._exceptions as ws_exc
+    from draw_studio.colab import jupyter_transport as jt
+    from draw_studio.logs import LogBuffer
+    from draw_studio.network import public_fetch
+    from draw_studio.network.routes import ProxyBlockedError, RouteSnapshot
+    from draw_studio.network.transport import build_session, proxies_for_url, system_route_snapshot
+    from draw_studio.proxy import ProxyProfiles
+
+    # W2A-P1-11 (part 1): Blocked route must fail closed BEFORE socket.getaddrinfo DNS lookup!
+    priv = tmp_path / "private"
+    priv.mkdir(parents=True)
+    (priv / "proxies.json").write_text("{corrupt", encoding="utf-8")
+    degraded = ProxyProfiles(tmp_path, {}, tmp_path / "queue.json", on_change=lambda: None, log=LogBuffer())
+    assert degraded.degraded is True
+
+    with patch("socket.getaddrinfo", side_effect=AssertionError("DNS must not run on blocked route")):
+        with pytest.raises(ProxyBlockedError):
+            public_fetch.fetch_public_bytes("https://blocked-host.example/a.png", max_bytes=128, transport=degraded)
+        with pytest.raises(ProxyBlockedError):
+            public_fetch.fetch_public_bytes(
+                "https://blocked-host.example/a.png",
+                max_bytes=128,
+                route=RouteSnapshot(blocked=True),
+            )
+
+    # W2A-P1-11 (part 2): Ambient & explicit port-0 / invalid SOCKS & HTTP proxies are rejected fail-closed.
+    for bad_proxy in (
+        "socks5h://127.0.0.1:0",
+        "socks5://127.0.0.1:0",
+        "socks4a://127.0.0.1:0",
+        "socks4://127.0.0.1:0",
+        "http://127.0.0.1:0",
+        "socks5h://127.0.0.1:",
+        "socks5h://:1080",
+    ):
+        monkeypatch.setenv("HTTPS_PROXY", bad_proxy)
+        monkeypatch.setenv("HTTP_PROXY", bad_proxy)
+        monkeypatch.setenv("NO_PROXY", "")
+        monkeypatch.setenv("no_proxy", "")
+        snap = system_route_snapshot()
+        with pytest.raises(requests.exceptions.InvalidProxyURL):
+            proxies_for_url("https://example.com/resource", snap)
+        with build_session(snap) as sess:
+            with pytest.raises(requests.exceptions.InvalidProxyURL):
+                sess.get("https://example.com/resource")
+        with patch("socket.getaddrinfo", side_effect=AssertionError("DNS must not run for invalid proxy")):
+            with pytest.raises(RuntimeError, match="port|host|Malformed"):
+                public_fetch.fetch_public_bytes("https://example.com/a.png", max_bytes=128)
+        with pytest.raises(ws_exc.WebSocketProxyException):
+            jt.dial_websocket_socket("wss://gpu.colab.dev/channels")
+
+
+def test_llm_single_hop_routed_session_does_not_drain_302_body(monkeypatch):
+    from requests.adapters import BaseAdapter
+    from draw_studio import llm
+    from draw_studio.errors import LlmError
+    from draw_studio.network.routes import DIRECT_ROUTE
+    from draw_studio.network.transport import SingleHopRoutedSession, build_session
+
+    assert isinstance(build_session(DIRECT_ROUTE, single_hop=True), SingleHopRoutedSession)
+
+    consumed = {"bytes": 0, "closed": False}
+
+    class GiantRaw:
+        def __init__(self, body: bytes):
+            self._body = body
+            self._pos = 0
+
+        def read(self, amt=None, decode_content=True):
+            chunk = self._body[self._pos:] if amt is None else self._body[self._pos:self._pos + amt]
+            self._pos += len(chunk)
+            consumed["bytes"] += len(chunk)
+            return chunk
+
+        def stream(self, amt=65536, decode_content=True):
+            while self._pos < len(self._body):
+                yield self.read(amt)
+
+        def close(self):
+            consumed["closed"] = True
+
+        def release_conn(self):
+            pass
+
+    class RedirectBodyAdapter(BaseAdapter):
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            resp = requests.Response()
+            resp.request = request
+            resp.url = request.url
+            resp.status_code = 302
+            resp.headers["Location"] = "https://other.example/next"
+            resp.raw = GiantRaw(b"Z" * 100_000)
+            return resp
+
+        def close(self):
+            pass
+
+    orig_init = SingleHopRoutedSession.__init__
+
+    def patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        adapter = RedirectBodyAdapter()
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+
+    monkeypatch.setattr(SingleHopRoutedSession, "__init__", patched_init)
+    provider = llm.Provider(
+        id="llm_1",
+        kind="openai",
+        name="test",
+        base="https://api.example.invalid/v1",
+        key="sk-test",
+        models=["m1"],
+        revision=1,
+        legacy=False,
+        enhanced_rewrite=False,
+    )
+    with pytest.raises(LlmError, match="HTTP 302"):
+        llm._request(provider, "/models", route=DIRECT_ROUTE)
+    assert consumed["bytes"] == 0, f"302 body was drained ({consumed['bytes']} bytes)!"
+    assert consumed["closed"] is True
+
+
+def test_kernel_api_callers_reject_302_redirects_and_keep_delete_404(tmp_path):
+    backend = client.ColabBackend(tmp_path, lambda _m: None)
+    sess = _make_session()
+    sess.kernel_id = "k-123"
+
+    def make_resp(status: int, body: bytes = b"[]") -> requests.Response:
+        r = requests.Response()
+        r.status_code = status
+        r._content = body
+        if 300 <= status < 400:
+            r.headers["Location"] = "https://evil.invalid/redirect"
+        return r
+
+    # W2A-P1-13: 302 responses have resp.ok == True in requests, but kernel endpoints MUST reject them!
+    with patch.object(backend, "_kernel_api", return_value=make_resp(302)):
+        assert backend._list_kernels(sess) is None
+        assert backend._shutdown_kernel(sess, "k-123") is False
+        assert backend._interrupt_kernel(sess) is False
+        assert backend._restart_kernel(sess, wait_s=0.01) is False
+
+    # DELETE 404 remains an intentional success for _shutdown_kernel.
+    with patch.object(backend, "_kernel_api", return_value=make_resp(404)):
+        assert backend._shutdown_kernel(sess, "k-123") is True
+        assert backend._interrupt_kernel(sess) is False
+        assert backend._restart_kernel(sess, wait_s=0.01) is False
+
+    # Explicit 2xx responses succeed.
+    with patch.object(backend, "_kernel_api", return_value=make_resp(204, b"")):
+        assert backend._shutdown_kernel(sess, "k-123") is True
+        assert backend._interrupt_kernel(sess) is True
+    with patch.object(backend, "_kernel_api", return_value=make_resp(200, b'[{"id":"k-123","execution_state":"idle"}]')):
+        assert backend._list_kernels(sess) == [{"id": "k-123", "execution_state": "idle"}]
+        assert backend._restart_kernel(sess, wait_s=0.01) is True
+
+    # _fetch_email also rejects 302 redirect responses.
+    fake_sess = Mock()
+    fake_sess.get.return_value = make_resp(302, b'{"email":"spoof@example.com"}')
+    with patch.object(client, "create_session", return_value=fake_sess):
+        assert backend._fetch_email(SimpleNamespace(token="tok")) == ""

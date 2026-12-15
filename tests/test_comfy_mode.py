@@ -311,7 +311,7 @@ def test_stop_comfy_server_terminates_process_and_cleans_pidfile():
             worker.COMFY_PID_PATH = pid_path
             worker._COMFY_PROC = proc
             worker._CACHE["comfy_sig"] = ("d", "t", "v", ())
-            worker._comfy_is_up = lambda: True
+            worker._comfy_is_up = lambda: proc.poll() is None
 
             def fake_http(path, data=None, timeout=20.0):
                 http_calls.append((path, data))
@@ -326,6 +326,10 @@ def test_stop_comfy_server_terminates_process_and_cleans_pidfile():
             assert not pid_path.exists()
             assert worker._COMFY_PROC is None
             assert worker._CACHE["comfy_sig"] is None
+
+            # W2A-P1-15: stop_comfy_server must return False if ComfyUI remains up (e.g. unknown PID).
+            worker._comfy_is_up = lambda: True
+            assert worker._stop_comfy_server(reason="verify-still-up", wait_s=0.2) is False
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -586,6 +590,7 @@ def test_comfy_gguf_marker_separated_from_core_marker(tmp_path, monkeypatch):
     calls = []
     gguf_attempts = {"n": 0}
     stopped_reasons = []
+    server_state = {"up": True, "has_gguf_node": False, "can_stop": False}
 
     def fake_sh(cmd):
         calls.append(cmd)
@@ -600,9 +605,24 @@ def test_comfy_gguf_marker_separated_from_core_marker(tmp_path, monkeypatch):
             target.mkdir(parents=True, exist_ok=True)
             (target / "__init__.py").write_text("# gguf nodes\n", encoding="utf-8")
 
+    def fake_stop(reason="", wait_s=8.0):
+        stopped_reasons.append(reason)
+        if server_state["can_stop"]:
+            server_state["up"] = False
+            return True
+        return False
+
+    def fake_http(path, data=None, timeout=20.0):
+        if path == "/object_info/UnetLoaderGGUF":
+            return {"UnetLoaderGGUF": {"input": {}}} if server_state["has_gguf_node"] else {}
+        return {}
+
     monkeypatch.setattr(worker, "_sh", fake_sh)
-    monkeypatch.setattr(worker, "_comfy_is_up", lambda: True)
-    monkeypatch.setattr(worker, "_stop_comfy_server", lambda reason="": stopped_reasons.append(reason) or True)
+    monkeypatch.setattr(worker, "_comfy_is_up", lambda: server_state["up"])
+    monkeypatch.setattr(worker, "_stop_comfy_server", fake_stop)
+    monkeypatch.setattr(worker, "_comfy_http", fake_http)
+    monkeypatch.setattr(worker, "COMFY_LOG_PATH", tmp_path / "comfy.log")
+    monkeypatch.setattr(worker, "COMFY_PID_PATH", tmp_path / "comfy.pid")
 
     # 1. Initial install: core succeeds, GGUF fails -> core marker written, GGUF marker absent.
     worker.ensure_comfy_env(require_gguf=False)
@@ -615,16 +635,118 @@ def test_comfy_gguf_marker_separated_from_core_marker(tmp_path, monkeypatch):
     worker.ensure_comfy_env(require_gguf=False)
     assert len(calls) == prev_calls
 
-    # 3. Subsequent GGUF call retries GGUF installation, writes GGUF marker, and restarts running ComfyUI.
-    worker.ensure_comfy_env(require_gguf=True)
-    assert gguf_marker.exists()
+    # 3. W2A-P1-15: GGUF call clones files, but if old ComfyUI server refuses to stop,
+    #    ensure_comfy_env MUST raise and MUST NOT write COMFY_GGUF_MARKER!
+    try:
+        worker.ensure_comfy_env(require_gguf=True)
+        raise AssertionError("Expected RuntimeError when old ComfyUI server fails to stop")
+    except RuntimeError as exc:
+        assert "未能停止" in str(exc)
+    assert not gguf_marker.exists()
     assert gguf_attempts["n"] == 2
     assert len(stopped_reasons) == 1
 
-    # 4. Once GGUF marker + node exist, GGUF call is a fast no-op.
+    # 4. Once old ComfyUI server actually stops, ensure_comfy_env succeeds without re-cloning,
+    #    and STILL waits to write COMFY_GGUF_MARKER until the restarted server exposes UnetLoaderGGUF.
+    server_state["can_stop"] = True
+    worker.ensure_comfy_env(require_gguf=True)
+    assert not server_state["up"]
+    assert not gguf_marker.exists()
+    assert gguf_attempts["n"] == 2
+    assert len(stopped_reasons) == 2
+
+    # 5. Restarting ComfyUI without UnetLoaderGGUF available MUST fail and keep COMFY_GGUF_MARKER absent.
+    from draw_studio.colab import worker_comfy
+
+    class FakePopen:
+        pid = 999999
+        returncode = None
+
+        def __init__(self, *_a, **_kw):
+            server_state["up"] = True
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(worker_comfy.subprocess, "Popen", FakePopen)
+    try:
+        worker_comfy.ensure_comfy_server(worker, 24.0, require_gguf=True)
+        raise AssertionError("Expected RuntimeError when UnetLoaderGGUF node is unavailable")
+    except RuntimeError as exc:
+        assert "UnetLoaderGGUF" in str(exc)
+    assert not gguf_marker.exists()
+
+    # 6. Once restarted server exposes UnetLoaderGGUF, COMFY_GGUF_MARKER is written!
+    server_state["up"] = False
+    server_state["has_gguf_node"] = True
+    worker_comfy.ensure_comfy_server(worker, 24.0, require_gguf=True)
+    assert gguf_marker.exists()
+
+    # 7. Once GGUF marker + node exist and running server exposes UnetLoaderGGUF, GGUF call is a fast no-op.
     prev_calls2 = len(calls)
+    prev_stops = len(stopped_reasons)
     worker.ensure_comfy_env(require_gguf=True)
     assert len(calls) == prev_calls2
+    assert len(stopped_reasons) == prev_stops
+
+
+def test_download_comfy_asset_strips_query_string_from_logs(tmp_path, monkeypatch, capsys):
+    import urllib.error
+    from draw_studio.colab import worker_comfy
+
+    comfy_dir = tmp_path / "ComfyUI"
+    monkeypatch.setattr(worker, "COMFY_DIR", comfy_dir)
+
+    class FakeResp:
+        headers = {"Content-Length": "2048"}
+
+        def __init__(self):
+            self._sent = False
+
+        def read(self, _n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return b"A" * 2048
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(worker_comfy.urllib.request, "urlopen", lambda req, timeout=300: FakeResp())
+    spec = {
+        "source": "url",
+        "url": "https://cdn.example.com/weights/model.gguf?apiKey=SECRET_KEY_123&token=SECRET_TOK#frag",
+        "basename": "model.gguf",
+    }
+    name = worker._download_comfy_asset(spec, "diffusion_models", "扩散模型", None)
+    assert name.endswith(".gguf")
+    out = capsys.readouterr().out
+    assert "https://cdn.example.com/weights/model.gguf" in out
+    assert "SECRET_KEY_123" not in out
+    assert "SECRET_TOK" not in out
+    assert "apiKey" not in out
+
+    # Also verify HTTP errors strip query strings and clean up .part files.
+    def fail_open(req, timeout=300):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(worker_comfy.urllib.request, "urlopen", fail_open)
+    spec2 = {
+        "source": "url",
+        "url": "https://cdn.example.com/weights/other.gguf?apiKey=LEAK_ME_NOT",
+        "basename": "other.gguf",
+    }
+    try:
+        worker._download_comfy_asset(spec2, "diffusion_models", "扩散模型", None)
+        raise AssertionError("Expected RuntimeError on HTTP 403")
+    except RuntimeError as exc:
+        assert "HTTP 403" in str(exc)
+        assert "LEAK_ME_NOT" not in str(exc)
+        assert "https://cdn.example.com/weights/other.gguf" in str(exc)
+    assert not list((comfy_dir / "models" / "diffusion_models").glob("*.part"))
 
 
 if __name__ == "__main__":

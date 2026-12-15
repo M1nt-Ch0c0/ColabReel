@@ -46,15 +46,13 @@ from colab_cli.state import SessionState, StateStore
 from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..network.routes import ProxyTransport, RouteSnapshot
-from ..network.transport import default_ca_bundle, ensure_route_allowed
+from ..network.transport import RoutedSessionMixin, default_ca_bundle, ensure_route_allowed
 from .jupyter_transport import (
     RoutedColabRuntime as ColabRuntime,
     RoutedContentsClient as ContentsClient,
     apply_default_timeout,
     configure_session,
     create_session,
-    proxies_for_route,
-    resolve_route,
 )
 from .resources import ResourceMonitor, ResourceReport
 
@@ -158,8 +156,15 @@ def _close_client(client: Any) -> None:
             pass
 
 
-class _RoutedAuthorizedSession(AuthorizedSession):
-    """AuthorizedSession pinned to ``trust_env=False`` and an owned refresh session."""
+def _is_2xx(resp: Optional[requests.Response]) -> bool:
+    if resp is None:
+        return False
+    code = getattr(resp, "status_code", None)
+    return isinstance(code, int) and 200 <= code < 300
+
+
+class _RoutedAuthorizedSession(RoutedSessionMixin, AuthorizedSession):
+    """AuthorizedSession pinned to ``trust_env=False`` with RoutedSession redirect/proxy isolation."""
 
     def __init__(
         self,
@@ -171,28 +176,14 @@ class _RoutedAuthorizedSession(AuthorizedSession):
     ) -> None:
         self._route = route
         self._transport = transport
+        self._bypass_private = False
+        ensure_route_allowed(self._active_route())
         self._owned_refresh_session = refresh_session or create_session(transport, route)
         apply_default_timeout(self._owned_refresh_session, OAUTH_HTTP_TIMEOUT)
         super().__init__(credentials, auth_request=Request(self._owned_refresh_session))
         self.trust_env = False
         if self.verify is True:
             self.verify = default_ca_bundle()
-
-    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
-        if not kwargs.get("proxies") and request.url:
-            if self._transport is not None:
-                eff = self._route if self._route is not None else self._transport.snapshot()
-                ensure_route_allowed(eff)
-                kwargs["proxies"] = (
-                    {}
-                    if self._transport.should_bypass(request.url, eff)
-                    else dict(self._transport.proxies_for(request.url, eff) or {})
-                )
-            else:
-                eff = resolve_route(None, self._route)
-                ensure_route_allowed(eff)
-                kwargs["proxies"] = proxies_for_route(request.url, eff)
-        return super().send(request, **kwargs)
 
     def close(self) -> None:
         try:
@@ -283,8 +274,10 @@ class ColabBackend:
         self._sessions_lock = threading.RLock()
         self._auth_lock = threading.Lock()
         self._auth_cond = threading.Condition(self._auth_lock)
+        self._closed = threading.Event()
         self._auth_generation: int = 0
         self._refresh_creds_in_flight: bool = False
+        self._active_refresh_sessions: set[requests.Session] = set()
         self._pending_flow: Optional[InstalledAppFlow] = None
         self._pending_flow_at: float = 0.0
         self._email_cache: str = ""
@@ -292,6 +285,8 @@ class ColabBackend:
         self._status_cache: Optional[dict] = None
         self._status_at: float = 0.0
         self._refresh_in_flight: bool = False
+        self._status_thread: Optional[threading.Thread] = None
+        self._status_client: Optional[Client] = None
         self._status_generation = 0
         self._runtime_lock = threading.Lock()
         self._runtimes: dict[str, tuple[SessionState, ColabRuntime]] = {}
@@ -462,6 +457,9 @@ class ColabBackend:
             default_timeout=OAUTH_HTTP_TIMEOUT,
         )
         with self._auth_lock:
+            if self._closed.is_set():
+                self._close_flow(flow)
+                raise ColabOAuthError("服务正在关闭，无法发起授权")
             old_flow = self._pending_flow
             self._pending_flow = flow
             self._pending_flow_at = time.time()
@@ -475,6 +473,8 @@ class ColabBackend:
         flow: Optional[InstalledAppFlow] = None
         expired_flow: Optional[InstalledAppFlow] = None
         with self._auth_lock:
+            if self._closed.is_set():
+                raise ColabOAuthError("服务正在关闭，无法完成授权")
             if self._pending_flow is None or time.time() - self._pending_flow_at > 900:
                 expired_flow = self._pending_flow
                 self._pending_flow = None
@@ -503,7 +503,7 @@ class ColabBackend:
         creds_json = creds.to_json()
         email = self._fetch_email(creds, transport=transport, route=route)
         with self._auth_cond:
-            if self._auth_generation != auth_gen or self._pending_flow is not flow:
+            if self._closed.is_set() or self._auth_generation != auth_gen or self._pending_flow is not flow:
                 self._close_flow(flow)
                 raise ColabOAuthError("授权过程中会话已重置或已退出登录，请重新获取授权链接")
             _write_private(self.token_path, creds_json)
@@ -536,9 +536,13 @@ class ColabBackend:
     def _load_credentials(self, route: RouteSnapshot | None = None) -> Credentials:
         with self._auth_cond:
             while self._refresh_creds_in_flight:
+                if self._closed.is_set():
+                    raise RuntimeError("Colab 服务已关闭，已中止凭据刷新")
                 if not self.token_path.exists():
                     raise RuntimeError("尚未连接 Google Colab，请先在「设置」里完成授权")
                 self._auth_cond.wait()
+            if self._closed.is_set():
+                raise RuntimeError("Colab 服务已关闭，已中止凭据加载")
             if not self.token_path.exists():
                 raise RuntimeError("尚未连接 Google Colab，请先在「设置」里完成授权")
             try:
@@ -557,30 +561,45 @@ class ColabBackend:
                 self._refresh_creds_in_flight = True
 
         if need_refresh:
+            refresh_session: Optional[requests.Session] = None
             try:
-                with closing(create_session(transport, eff_route)) as refresh_session:
-                    apply_default_timeout(refresh_session, OAUTH_HTTP_TIMEOUT)
+                refresh_session = create_session(transport, eff_route)
+                apply_default_timeout(refresh_session, OAUTH_HTTP_TIMEOUT)
+                with self._auth_cond:
+                    if self._closed.is_set() or self._auth_generation != auth_gen:
+                        raise RuntimeError("Colab 授权已清除或服务已关闭")
+                    self._active_refresh_sessions.add(refresh_session)
+                try:
                     creds.refresh(Request(refresh_session))
+                finally:
+                    with self._auth_cond:
+                        self._active_refresh_sessions.discard(refresh_session)
                 creds_json = creds.to_json()
             except Exception as exc:
                 with self._auth_cond:
                     self._refresh_creds_in_flight = False
                     self._auth_cond.notify_all()
                 raise RuntimeError(f"Colab 凭据刷新失败，请重新授权：{exc}") from exc
+            finally:
+                if refresh_session is not None:
+                    try:
+                        refresh_session.close()
+                    except OSError:
+                        pass
             with self._auth_cond:
                 try:
-                    if self._auth_generation != auth_gen or not self.token_path.exists():
+                    if self._closed.is_set() or self._auth_generation != auth_gen or not self.token_path.exists():
                         raise RuntimeError("Colab 授权已清除，已丢弃过期刷新凭据")
                     _write_private(self.token_path, creds_json)
                 finally:
                     self._refresh_creds_in_flight = False
                     self._auth_cond.notify_all()
 
-        if need_email:
+        if need_email and not self._closed.is_set():
             email = self._fetch_email(creds, transport=transport, route=eff_route)
             if email:
                 with self._auth_lock:
-                    if self._auth_generation == auth_gen and not self._email_cache:
+                    if not self._closed.is_set() and self._auth_generation == auth_gen and not self._email_cache:
                         self._email_cache = email
         return creds
 
@@ -599,7 +618,7 @@ class ColabBackend:
                     timeout=10,
                     allow_redirects=False,
                 )
-                if resp.ok:
+                if _is_2xx(resp):
                     return str(resp.json().get("email") or "")
         except (requests.RequestException, ValueError, OSError):
             pass
@@ -688,7 +707,7 @@ class ColabBackend:
                 },
                 timeout=10,
             )
-            if not resp.ok:
+            if not _is_2xx(resp):
                 return [], []
             raw = client._strip_xssi_prefix(resp.text)
             data = json.loads(raw) if raw else {}
@@ -699,6 +718,8 @@ class ColabBackend:
             return [], []
 
     def _fetch_status_sync(self) -> dict:
+        if self._closed.is_set():
+            return dict(self._unauthed_report())
         if not self.has_credentials():
             report = self._unauthed_report()
             with self._status_lock:
@@ -711,10 +732,16 @@ class ColabBackend:
         client = None
         try:
             client = self._client()
+            with self._status_lock:
+                if self._closed.is_set():
+                    raise RuntimeError("Colab 服务已关闭")
+                self._status_client = client
             usage = client.get_consumption_user_info()
             eligible_gpus, eligible_tpus = self._fetch_eligible_accelerators(client)
             local = self._local_sessions()
             assignments = client.list_assignments()
+            if self._closed.is_set():
+                raise RuntimeError("Colab 服务已关闭")
             for ep in {s.endpoint for s in local.values()} - {a.endpoint for a in assignments}:
                 self._forget_endpoint(ep)
             name_by_ep = {s.endpoint: s.name for s in local.values()}
@@ -765,27 +792,76 @@ class ColabBackend:
                 **self._grab_snapshot(),
             }
         finally:
+            with self._status_lock:
+                if self._status_client is client:
+                    self._status_client = None
             _close_client(client)
         with self._status_lock:
-            if generation == self._status_generation:
+            if not self._closed.is_set() and generation == self._status_generation:
                 self._status_cache = report
                 self._status_at = time.time() - (0.0 if report["ok"] else 10.0)
         return dict(report)
 
     def _trigger_bg_refresh(self) -> None:
         with self._status_lock:
-            if self._refresh_in_flight:
+            if self._closed.is_set() or self._refresh_in_flight:
                 return
             self._refresh_in_flight = True
 
-        def worker() -> None:
-            try:
-                self._fetch_status_sync()
-            finally:
-                with self._status_lock:
-                    self._refresh_in_flight = False
+            def worker() -> None:
+                try:
+                    self._fetch_status_sync()
+                finally:
+                    with self._status_lock:
+                        self._refresh_in_flight = False
+                        if self._status_thread is threading.current_thread():
+                            self._status_thread = None
 
-        threading.Thread(target=worker, daemon=True, name="colab-status-refresh").start()
+            thread = threading.Thread(target=worker, daemon=True, name="colab-status-refresh")
+            self._status_thread = thread
+            try:
+                thread.start()
+            except Exception:
+                self._refresh_in_flight = False
+                if self._status_thread is thread:
+                    self._status_thread = None
+                raise
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop background status/credential refreshes and join the tracked refresh thread."""
+        self._closed.set()
+        with self._auth_cond:
+            self._auth_generation += 1
+            old_flow = self._pending_flow
+            self._pending_flow = None
+            refresh_sessions = list(self._active_refresh_sessions)
+            self._auth_cond.notify_all()
+        self._close_flow(old_flow)
+        for sess in refresh_sessions:
+            try:
+                sess.close()
+            except OSError:
+                pass
+        with self._status_lock:
+            self._status_generation += 1
+            thread = self._status_thread
+            status_client = self._status_client
+        _close_client(status_client)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        if thread is not None and thread is not threading.current_thread():
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+            if not thread.is_alive():
+                with self._status_lock:
+                    if self._status_thread is thread:
+                        self._status_thread = None
+                        self._refresh_in_flight = False
+        with self._auth_cond:
+            while self._refresh_creds_in_flight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._auth_cond.wait(timeout=remaining)
 
     def status_report(self, force: bool = False, blocking: bool = True) -> dict:
         if not self.has_credentials():
@@ -1395,7 +1471,7 @@ class ColabBackend:
         if not session:
             return None
         resp = self._kernel_api(session, "GET", "/api/kernels", timeout=10.0)
-        if resp is None or not resp.ok:
+        if not _is_2xx(resp):
             return None
         try:
             data = resp.json() or []
@@ -1409,7 +1485,7 @@ class ColabBackend:
         if not session or not kernel_id:
             return False
         resp = self._kernel_api(session, "DELETE", f"/api/kernels/{kernel_id}", timeout=10.0)
-        return bool(resp is not None and (resp.ok or resp.status_code == 404))
+        return bool(_is_2xx(resp) or (resp is not None and resp.status_code == 404))
 
     def _kernel_state(self, session: SessionState) -> Optional[str]:
         if not session or not session.kernel_id:
@@ -1462,13 +1538,13 @@ class ColabBackend:
         if not session or not session.kernel_id:
             return False
         resp = self._kernel_api(session, "POST", f"/api/kernels/{session.kernel_id}/interrupt", timeout=10.0)
-        return bool(resp is not None and resp.ok)
+        return _is_2xx(resp)
 
     def _restart_kernel(self, session: SessionState, wait_s: float = 15.0) -> bool:
         if not session or not session.kernel_id:
             return False
         resp = self._kernel_api(session, "POST", f"/api/kernels/{session.kernel_id}/restart", timeout=15.0)
-        if resp is None or not resp.ok:
+        if not _is_2xx(resp):
             return False
         deadline = time.time() + wait_s
         while time.time() < deadline:
