@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
-from . import agent_plugins
+from . import harness_paths
 from .agent_tools import EditorTools, editor_revision
 from .chat_images import prune_images, save_images
 from .composer_sessions import stage_composer
@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 
 
 def recent_exchanges(root, key):
-    path = agent_plugins.profile_home(root) / "conversations" / key / "recent.json"
+    path = harness_paths.profile_home(root) / "conversations" / key / "recent.json"
     try:
         rows = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(rows, list):
@@ -46,10 +46,10 @@ def recent_exchanges(root, key):
 
 
 def _remember(root, key, exchange):
-    directory = agent_plugins.private_dir(agent_plugins.profile_home(root) / "conversations") / key
-    agent_plugins.private_dir(directory)
+    directory = harness_paths.private_dir(harness_paths.profile_home(root) / "conversations") / key
+    harness_paths.private_dir(directory)
     rows = [*recent_exchanges(root, key)[-23:], exchange]
-    agent_plugins.write_private(
+    harness_paths.write_private(
         directory / "recent.json",
         json.dumps(rows, ensure_ascii=False),
     )
@@ -154,7 +154,7 @@ class HarnessSessions:
             return self.active_turns.keys() | self.shot_rewrites.keys()
 
     def forget(self, root, key, *, expired=None, saved=None, on_forget=None):
-        folder = agent_plugins.profile_home(root) / "conversations" / key
+        folder = harness_paths.profile_home(root) / "conversations" / key
         with self.lock:
             active = self.active_turns.get(key)
             if expired is not None and active:
@@ -174,7 +174,7 @@ class HarnessSessions:
             shutil.rmtree(folder, ignore_errors=True)
 
     def prune_drafts(self, root, saved, *, ttl=DRAFT_TTL_SECONDS, on_forget=None):
-        folder = agent_plugins.profile_home(root) / "conversations"
+        folder = harness_paths.profile_home(root) / "conversations"
         if not folder.is_dir():
             return
         cutoff = time.time() - ttl

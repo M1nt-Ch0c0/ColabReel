@@ -6,31 +6,110 @@ import json
 import math
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 
-def video_info(path: Path) -> dict:
+@dataclass(frozen=True, slots=True)
+class MediaProbe:
+    duration_s: float
+    width: int
+    height: int
+    has_audio: bool
+    fps: float | None = None
+
+
+def _positive_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
+
+
+def _parse_fps(value) -> float | None:
+    if not isinstance(value, str):
+        return _positive_float(value)
+    text = value.strip()
+    if not text or text == "N/A":
+        return None
+    if "/" in text:
+        num_s, _, den_s = text.partition("/")
+        num = _positive_float(num_s)
+        den = _positive_float(den_s)
+        if num is None or den is None:
+            return None
+        rate = num / den
+        return rate if math.isfinite(rate) and rate > 0 else None
+    return _positive_float(text)
+
+
+def probe_media(path: Path, *, timeout: float = 15.0) -> MediaProbe:
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-select_streams", "V:0",
-             "-show_entries", "stream=duration,width,height:stream_side_data=rotation:format=duration",
-             "-of", "json", str(path)], capture_output=True, timeout=15, check=True,
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mov",
+                "-show_entries",
+                "stream=codec_type,disposition,duration,width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            timeout=timeout,
+            check=True,
         )
         info = json.loads(result.stdout)
-        stream = info["streams"][0]
-        seconds = float(stream.get("duration") or info["format"]["duration"])
+        streams = info.get("streams") or []
+        video_streams = [
+            s for s in streams
+            if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")
+        ]
+        if not video_streams:
+            video_streams = [s for s in streams if s.get("codec_type") == "video"]
+        if not video_streams:
+            video_streams = [s for s in streams if "width" in s and "height" in s]
+        if not video_streams:
+            raise ValueError("missing video stream")
+        stream = video_streams[0]
+        fmt = info.get("format") or {}
+        seconds = _positive_float(stream.get("duration")) or _positive_float(fmt.get("duration"))
         width, height = int(stream["width"]), int(stream["height"])
-        if not math.isfinite(seconds) or seconds <= 0 or min(width, height) <= 0:
-            raise ValueError
-        if any(round(float(s.get("rotation", 0)) / 90) % 2 for s in stream.get("side_data_list", [])):
-            width, height = height, width
-        return {"media_duration_s": seconds, "width": width, "height": height}
+        if seconds is None or min(width, height) <= 0:
+            raise ValueError("invalid video geometry or duration")
+        for side in stream.get("side_data_list") or []:
+            rot_raw = side.get("rotation")
+            if rot_raw is None:
+                continue
+            try:
+                rot = float(rot_raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(rot) and round(rot / 90) % 2:
+                width, height = height, width
+                break
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+        fps = _parse_fps(stream.get("avg_frame_rate")) or _parse_fps(stream.get("r_frame_rate"))
+        return MediaProbe(duration_s=seconds, width=width, height=height, has_audio=has_audio, fps=fps)
     except FileNotFoundError as exc:
         raise ValueError("读取视频需要在服务端安装 FFmpeg") from exc
     except (subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ValueError("无法读取视频轨，请选择有效的 MP4") from exc
+
+
+def video_info(path: Path) -> dict:
+    probe = probe_media(path)
+    return {"media_duration_s": probe.duration_s, "width": probe.width, "height": probe.height}
 
 
 def _ffmpeg(source: Path, output: Path, inputs: list[str], options: list[str]) -> None:

@@ -6,7 +6,6 @@ import sqlite3
 import threading
 import time
 
-from .agent_plugins import TOOL
 from .agent_tools import TOOLS
 from .harness_errors import HARNESS_ERROR_CODES
 
@@ -74,7 +73,7 @@ class TurnTelemetry:
                 allowed = TOOLS.get(name, (None, {}))[1].get("properties", {}).get("op", {}).get("enum", ())
                 op = event.get("op")
                 op = op if op in allowed else None
-                name = name if name in TOOLS or name == TOOL else "plugin"
+                name = name if name in TOOLS else "plugin"
                 self.sequence += 1
                 self.started[call_id] = (self.sequence, name, op, time.monotonic(), (name, op) in self.failed)
             else:

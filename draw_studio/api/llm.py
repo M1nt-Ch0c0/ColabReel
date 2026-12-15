@@ -1,7 +1,7 @@
 from typing import Literal
 
 from fastapi import APIRouter, Body, HTTPException
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from ..generation.catalog import DEFAULTS
 from ..generation.masked_edit import source_image
@@ -13,6 +13,8 @@ Kind = Literal["openai", "anthropic", "gemini"]
 
 
 class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     provider_id: str
     model: str
 
@@ -36,6 +38,8 @@ class LlmState(BaseModel):
 
 
 class ProviderInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     id: str | None = None
     kind: Kind
     name: str
@@ -46,6 +50,8 @@ class ProviderInput(BaseModel):
 
 
 class Probe(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     model: str | None = None
 
 
@@ -57,6 +63,8 @@ class ProbeResult(BaseModel):
 
 
 class Rewrite(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
     conversation_key: str | None = Field(default=None, pattern=r"^(?:as|cr)_[a-f0-9]{32}$")
     text: str = Field(min_length=1, max_length=3000)

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Body
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from .core import State, readable
 
@@ -35,17 +35,23 @@ class SelectedProxy(ProxyState):
 
 
 class ProfileInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     id: str | None = None
     label: str
     url: SecretStr | None = None
 
 
 class ProxySelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     active: str | None = None
     custom_url: SecretStr | None = None
 
 
 class TestInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     profile: str | None = None
 
 

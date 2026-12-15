@@ -10,8 +10,19 @@ from ..colab.resources import ResourceReport
 from ..errors import StateConflict
 from ..gallery import TRASH_DAYS
 from ..generation.catalog import (
-    COMFY_BUILTIN_PRESETS, COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
-    DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_MODELS, VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
+    COMFY_BUILTIN_PRESETS,
+    COMFY_CLIP_TYPES,
+    COMFY_SAMPLERS,
+    COMFY_SCHEDULERS,
+    COMFY_TEMPLATES,
+    DEFAULTS,
+    GPUS,
+    IMAGE_MODELS,
+    LIMITS,
+    STUDIO_BUILTIN_PRESETS,
+    VIDEO_MODELS,
+    VIDEO_OFFLOAD_MODES,
+    VIDEO_WORKFLOWS,
 )
 from ..generation.diffusion_estimate import DiffusionEstimate, EstimateInput, estimate
 from ..generation.parameters import normalize_grab, normalize_job, parse_model_link
@@ -20,6 +31,23 @@ from ..workflows.definitions import STEP_CATALOG
 from ..workflows.video import ffmpeg_available
 from . import responses
 from .core import State, flag, readable
+from .requests.generation import (
+    ComfyPresetInput,
+    GenerateInput,
+    GrabInput,
+    HfTokenInput,
+    LoraCheckInput,
+    LoraInput,
+    LoraListInput,
+    OAuthCompleteInput,
+    ParseModelLinkInput,
+    RecentModelInput,
+    ReleaseInput,
+    RemoveRecentModelInput,
+    StopInput,
+    StudioPresetInput,
+    StudioSettingsInput,
+)
 
 router = APIRouter(prefix="/api", tags=["工作台与算力"])
 
@@ -27,25 +55,50 @@ router = APIRouter(prefix="/api", tags=["工作台与算力"])
 @readable(router, "/config")
 def config(s: State) -> responses.StudioConfig:
     return {
-        "version": release_version(), "gpus": GPUS, "image_models": IMAGE_MODELS, "video_models": VIDEO_MODELS,
+        "version": release_version(),
+        "gpus": GPUS,
+        "image_models": IMAGE_MODELS,
+        "video_models": VIDEO_MODELS,
         "recent_models": s.studio.recent_models(),
-        "video_workflows": VIDEO_WORKFLOWS, "video_offload_modes": VIDEO_OFFLOAD_MODES,
-        "comfy": {"templates": COMFY_TEMPLATES, "samplers": COMFY_SAMPLERS, "schedulers": COMFY_SCHEDULERS,
-                  "clip_types": COMFY_CLIP_TYPES, "builtin_presets": COMFY_BUILTIN_PRESETS, "presets": s.studio.comfy_presets()},
+        "video_workflows": VIDEO_WORKFLOWS,
+        "video_offload_modes": VIDEO_OFFLOAD_MODES,
+        "comfy": {
+            "templates": COMFY_TEMPLATES,
+            "samplers": COMFY_SAMPLERS,
+            "schedulers": COMFY_SCHEDULERS,
+            "clip_types": COMFY_CLIP_TYPES,
+            "builtin_presets": COMFY_BUILTIN_PRESETS,
+            "presets": s.studio.comfy_presets(),
+        },
         "studio_presets": {"builtin": STUDIO_BUILTIN_PRESETS, "custom": s.studio.studio_presets()},
-        "workflow_step_catalog": STEP_CATALOG, "ffmpeg_available": ffmpeg_available(), "proxy": s.studio.proxies.state(),
-        "limits": LIMITS, "defaults": DEFAULTS, "trash_retention_days": TRASH_DAYS,
+        "workflow_step_catalog": STEP_CATALOG,
+        "ffmpeg_available": ffmpeg_available(),
+        "proxy": s.studio.proxies.state(),
+        "limits": LIMITS,
+        "defaults": DEFAULTS,
+        "trash_retention_days": TRASH_DAYS,
     }
 
 
 @readable(router, "/status")
 def status(s: State, log_since: int = 0) -> responses.StudioStatus:
     logs, seq = s.log.since(log_since)
-    return {**s.studio.snapshot(), "logs": logs, "log_seq": seq,
-            "gallery_rev": s.store.rev, "latest": s.store.latest(), "references": s.studio.refs_report(),
-            "recent_models": s.studio.recent_models(), "recent_loras": s.studio.recent_loras(), "comfy_presets": s.studio.comfy_presets(),
-            "studio_presets": s.studio.studio_presets(), "workflow_active": s.workflows.active_summary(),
-            "proxy": s.studio.proxies.state(), "colab": s.colab.status_report(blocking=False), "server_time": int(time.time())}
+    return {
+        **s.studio.snapshot(),
+        "logs": logs,
+        "log_seq": seq,
+        "gallery_rev": s.store.rev,
+        "latest": s.store.latest(),
+        "references": s.studio.refs_report(),
+        "recent_models": s.studio.recent_models(),
+        "recent_loras": s.studio.recent_loras(),
+        "comfy_presets": s.studio.comfy_presets(),
+        "studio_presets": s.studio.studio_presets(),
+        "workflow_active": s.workflows.active_summary(),
+        "proxy": s.studio.proxies.state(),
+        "colab": s.colab.status_report(blocking=False),
+        "server_time": int(time.time()),
+    }
 
 
 @readable(router, "/presets")
@@ -54,8 +107,8 @@ def presets(s: State) -> responses.Presets:
 
 
 @router.post("/presets")
-def save_preset(body: dict, s: State) -> responses.SavedPreset:
-    preset, custom = s.studio.save_studio_preset(body)
+def save_preset(body: StudioPresetInput, s: State) -> responses.SavedPreset:
+    preset, custom = s.studio.save_studio_preset(body.model_dump(exclude_unset=True))
     return {"ok": True, "preset": preset, "custom": custom}
 
 
@@ -73,44 +126,46 @@ def recent_models(s: State) -> responses.RecentModels:
 
 
 @router.post("/models/recent")
-def add_recent(body: dict, s: State) -> responses.UpdatedModels:
-    name = str(body.get("model") or "").strip()
+def add_recent(body: RecentModelInput, s: State) -> responses.UpdatedModels:
+    name = body.model.strip()
     if not name:
         raise ValueError("请先填写模型名称或 Hugging Face 仓库 ID")
     return {"ok": True, "recent_models": s.studio.add_recent_model(name)}
 
 
 @router.delete("/models/recent")
-def delete_recent(s: State, model: str = "", body: dict = Body(default_factory=dict)) -> responses.UpdatedModels:
-    name = str(body.get("model") or model).strip()
+def delete_recent(
+    s: State,
+    model: str = "",
+    body: RemoveRecentModelInput = Body(default_factory=RemoveRecentModelInput),
+) -> responses.UpdatedModels:
+    name = str(body.model or model).strip()
     if not name:
         raise ValueError("缺少要移除的 model")
     return {"ok": True, "recent_models": s.studio.remove_recent_model(name)}
 
 
 @router.post("/settings")
-def settings(body: dict, s: State) -> responses.StudioSettings:
-    if "idle_minutes" not in body:
+def settings(body: StudioSettingsInput, s: State) -> responses.StudioSettings:
+    if "idle_minutes" not in body.model_fields_set:
         return {"ok": True}
-    try:
-        raw = body["idle_minutes"]
-        if isinstance(raw, bool):
-            raise ValueError
-        minutes = s.studio.set_idle_minutes(int(raw))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("idle_minutes 必须是整数，0 表示永不超期") from exc
+    if body.idle_minutes is None:
+        raise ValueError("idle_minutes 必须是整数，0 表示永不超期")
+    minutes = s.studio.set_idle_minutes(body.idle_minutes)
     return {"ok": True, "idle_minutes": minutes}
 
 
 @router.post("/generate", status_code=202)
-def generate(body: dict, s: State) -> responses.GenerationResult:
+def generate(body: GenerateInput, s: State) -> responses.GenerationResult:
     if not s.colab.has_credentials():
         raise ValueError("请先在「设置」里完成 Google Colab 授权")
-    grab = body.get("grab")
-    if grab is not None and not isinstance(grab, dict):
-        raise ValueError("抢卡参数必须是对象")
-    jobs = s.studio.enqueue(normalize_job(body), grab=normalize_grab(grab) if grab is not None else None,
-                            wait_for_gpu=flag(body.get("wait_for_gpu")))
+    raw = body.model_dump(exclude_unset=True)
+    grab = raw.get("grab")
+    jobs = s.studio.enqueue(
+        normalize_job(raw),
+        grab=normalize_grab(grab) if grab is not None else None,
+        wait_for_gpu=flag(raw.get("wait_for_gpu")),
+    )
     return {"ok": True, "jobs": jobs}
 
 
@@ -162,32 +217,36 @@ def cancel_job(job_id: str, s: State) -> responses.Ok:
 
 
 @router.post("/stop")
-def stop(s: State, body: dict = Body(default_factory=dict)) -> responses.Ok:
-    s.studio.cancel_current(clear_queue=flag(body.get("clear_queue")))
+def stop(s: State, body: StopInput = Body(default_factory=StopInput)) -> responses.Ok:
+    s.studio.cancel_current(clear_queue=body.clear_queue)
     return {"ok": True}
 
 
 @router.post("/release")
-def release(s: State, body: dict = Body(default_factory=dict)) -> responses.ReleaseResult:
-    if body:
-        if set(body) != {"endpoint"}:
+def release(s: State, body: ReleaseInput = Body(default_factory=ReleaseInput)) -> responses.ReleaseResult:
+    if "endpoint" in body.model_fields_set:
+        endpoint = (body.endpoint or "").strip()
+        if not endpoint:
             raise ValueError("请指定要释放的算力端点")
         if not s.colab.has_credentials():
             raise ValueError("请先在设置中授权 Google Colab")
         try:
-            released = s.studio.release_endpoint(body["endpoint"])
+            released = s.studio.release_endpoint(endpoint)
         except (ValueError, StateConflict):
             raise
         except Exception as exc:
             raise HTTPException(502, "释放算力失败：" + redact_secrets(str(exc))[:260]) from exc
-        return {"ok": True, "endpoint": body["endpoint"], "released": released}
+        return {"ok": True, "endpoint": endpoint, "released": released}
     threading.Thread(target=s.studio.release_all, daemon=True).start()
     return {"ok": True}
 
 
 @router.post("/comfy/parse-link")
-def parse_link(body: dict) -> responses.ParsedLink:
-    return {"ok": True, "spec": parse_model_link(body.get("url", body), str(body.get("label") or "模型链接")[:30])}
+def parse_link(body: ParseModelLinkInput) -> responses.ParsedLink:
+    raw = body.model_dump(exclude_unset=True)
+    label = str(raw.pop("label", None) or "模型链接")[:30]
+    target = raw["url"] if "url" in raw and len(raw) == 1 else raw
+    return {"ok": True, "spec": parse_model_link(target, label)}
 
 
 @readable(router, "/comfy/presets")
@@ -196,8 +255,8 @@ def comfy_presets(s: State) -> responses.ComfyPresets:
 
 
 @router.post("/comfy/presets")
-def save_comfy(body: dict, s: State) -> responses.SavedComfyPreset:
-    preset, items = s.studio.save_comfy_preset(body)
+def save_comfy(body: ComfyPresetInput, s: State) -> responses.SavedComfyPreset:
+    preset, items = s.studio.save_comfy_preset(body.model_dump(exclude_unset=True))
     return {"ok": True, "preset": preset, "presets": items}
 
 
@@ -216,8 +275,8 @@ def estimate_offload(body: EstimateInput, s: State) -> DiffusionEstimate:
 
 
 @router.post("/loras/check")
-def check_loras(body: dict, s: State) -> responses.LoraChecks:
-    return {"checks": s.studio.check_loras(body)}
+def check_loras(body: LoraCheckInput, s: State) -> responses.LoraChecks:
+    return {"checks": s.studio.check_loras(body.model_dump(exclude_unset=True))}
 
 
 @readable(router, "/loras/recent")
@@ -226,13 +285,13 @@ def recent_loras(s: State) -> responses.RecentLoras:
 
 
 @router.post("/loras/recent")
-def save_recent_lora(body: dict, s: State) -> responses.RecentLoras:
-    return {"recent_loras": s.studio.save_recent_lora(body)}
+def save_recent_lora(body: LoraInput, s: State) -> responses.RecentLoras:
+    return {"recent_loras": s.studio.save_recent_lora(body.model_dump(exclude_unset=True))}
 
 
 @router.post("/hf/list-loras")
-def list_loras(body: dict, s: State) -> responses.ModelFiles:
-    return {"files": s.studio.list_hf_safetensors(str(body.get("repo_id") or ""), body.get("revision") or "main")}
+def list_loras(body: LoraListInput, s: State) -> responses.ModelFiles:
+    return {"files": s.studio.list_hf_safetensors(body.repo_id, body.revision or "main")}
 
 
 @readable(router, "/colab/status")
@@ -254,9 +313,9 @@ def colab_auth(s: State) -> responses.AuthorizationURL:
 
 
 @router.post("/colab/auth/complete")
-def colab_complete(body: dict, s: State) -> responses.ColabStatus:
+def colab_complete(body: OAuthCompleteInput, s: State) -> responses.ColabStatus:
     try:
-        report = s.colab.complete_oauth(str(body.get("code") or ""))
+        report = s.colab.complete_oauth(body.code)
     except ColabOAuthError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
@@ -273,10 +332,10 @@ def colab_logout(s: State) -> responses.Ok:
 
 
 @router.post("/colab/grab", status_code=202)
-def grab(body: dict, s: State) -> responses.GrabResult:
+def grab(body: GrabInput, s: State) -> responses.GrabResult:
     if not s.colab.has_credentials():
         raise ValueError("请先在「设置」里完成 Google Colab 授权")
-    spec = normalize_grab(body)
+    spec = normalize_grab(body.model_dump(exclude_unset=True))
     s.studio.grab_card(**spec)
     return {"ok": True, **spec}
 
@@ -288,8 +347,8 @@ def cancel_grab(s: State) -> responses.Ok:
 
 
 @router.post("/colab/hf-token")
-def hf_token(body: dict, s: State) -> responses.TokenState:
-    token = str(body.get("token") or "").strip()
+def hf_token(body: HfTokenInput, s: State) -> responses.TokenState:
+    token = body.token.strip()
     if token and not re.fullmatch(r"hf_[A-Za-z0-9]{20,}", token):
         raise ValueError("HF Token 格式不对（应以 hf_ 开头）")
     s.colab.set_hf_token(token)

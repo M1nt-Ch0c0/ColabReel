@@ -54,9 +54,9 @@ const STEP_CATALOG = ([
   { type: 'h3_prompt', label: 'H3 多模态写视频词', icon: '✨', category: '提示词', hint: '看图把每个关键帧改写为音画同步视频提示词', default_config: { scenes_from: '', keyframe_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', num_frames: 124, scene_index: null, instruction: '保持画面风格与角色外观一致，加入自然镜头运动与环境音。' } },
   { type: 'video_gen', label: '逐镜生成视频+音频', icon: '🎬', category: '视频', hint: '将每镜关键帧与提示词送入 MiniMax-H3 逐段生成', default_config: { scenes_from: '', keyframe_from: '', prompts_from: '', extra_ref_sources: [], model: 'minimax-h3', workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', scene_index: null, auto_chain: { enabled: false, from: 'previous_segment' }, runtime_endpoint: '', loras: [], width: 1280, height: 768, num_frames: 124, steps: 30, cfg: 5.0, auto_offload: true } },
   { type: 'video_stitch', label: 'FFmpeg 剪辑合成', icon: '🎞️', category: '成片', hint: '统一分辨率与音轨，把全部片段合成为长视频', default_config: { clips_from: '', clip_round_ids: [], transition: 'fade', fade_s: 0.35, target_width: 1280, target_height: 768, fps: 24 } },
-] satisfies StepCatalogItem[]).map(node => ({
+] as const).map(node => ({
   ...node, input_ports: LEGACY_PORTS[node.type], template_fields: LEGACY_TEMPLATE_FIELDS[node.type] ?? [],
-}))
+})) satisfies StepCatalogItem[]
 const defCfg = (t: string) => STEP_CATALOG.find(s => s.type === t)!.default_config
 
 function step(id: string, type: WfStep['type'], name: string, pause: boolean, cfg: Record<string, unknown> = {}): WfStep {
@@ -230,7 +230,7 @@ function publicJob(j: Job): Job { return { ...j, prompt: j.prompt.slice(0, 160) 
 function status(since: number): Status {
   const active = S.runs.find(r => r.status === 'running') || S.runs.filter(r => r.status === 'paused').sort((a, b) => b.updated_at - a.updated_at)[0]
   return {
-    phase: S.phase, error: S.error, active_gpu: S.activeGpu, idle_minutes: S.idleMinutes, grab: S.grab,
+    phase: S.phase, error: S.error, error_id: null, active_gpu: S.activeGpu, idle_minutes: S.idleMinutes, grab: S.grab,
     idle_deadline: S.idleDeadline,
     current: S.running[0] ? publicJob(S.running[0]) : null, running: S.running.map(publicJob), releasing_endpoints: [],
     queue: S.queue.map(publicJob), history: S.history.slice(0, 10).map(publicJob),
@@ -245,6 +245,7 @@ function status(since: number): Status {
 function config(): Config {
   return {
     version: '本地演示 · 样例素材', gpus: GPUS, image_models: MODELS, video_models: VIDEO_MODELS, recent_models: S.recentModels,
+    ffmpeg_available: true, proxy: S.proxy,
     video_workflows: VIDEO_WF,
     video_offload_modes: [
       { id: 'auto', label: '自动', hint: '按任务规划卸载' },
@@ -369,11 +370,13 @@ function enqueue(p: GeneratePayload, demoItems: DemoJobItem[] = []) {
     const seed = demoItems[i]?.seed ?? base + i
     const j: Job = {
       id: 'j' + sec().toString().slice(-5) + String(++jobSequence).padStart(3, '0'),
-      status: 'queued', mode: p.mode, model: p.model || (p.mode === 'video' ? 'MiniMax-H3' : 'qwen-2.1-bf16'),
+      status: 'queued', mode: p.mode, engine: p.engine || 'diffusers', comfy: p.comfy ?? null,
+      model: p.model || (p.mode === 'video' ? 'MiniMax-H3' : 'qwen-2.1-bf16'),
       runtime_endpoint: p.runtime_endpoint || '', held_only: heldOnly,
       workflow: p.workflow || null, gpu: p.gpu, width: p.width, height: p.height, steps: p.steps, seed,
       prompt: p.prompt, created_at: sec(), started_at: null, finished_at: null, stage: waiting ? 'waiting_for_gpu' : 'queued', progress: null,
-      round_id: null, error: '', workflow_run_id: p.workflow_run_id ?? null, workflow_step_id: p.workflow_step_id ?? null,
+      round_id: null, boot_s: null, infer_s: null, error: '', retryable: false, retried_as: null,
+      workflow_run_id: p.workflow_run_id ?? null, workflow_step_id: p.workflow_step_id ?? null,
     }
     ;(j as Job & { _payload: GeneratePayload })._payload = { ...p, seed }
     const demoError = demoItems[i]?.error

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .agent_plugins import private_dir, profile_home
+from .harness_paths import private_dir, profile_home
 
 SHOT_ID = re.compile(r"sh_[a-f0-9]{12}")
 SHOT_LISTS = {"llm_script": "scenes", "h3_prompt": "items"}

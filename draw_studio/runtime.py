@@ -15,7 +15,7 @@ from .colab.client import ColabBackend
 from .gallery import Store
 from .generation.studio import Studio
 from .logs import LogBuffer
-from .workflows.agent_plugins import prune_profiles
+from .workflows.harness_paths import prune_profiles
 from .workflows.copilot import HarnessSessions, run_prompt_turn
 from .workflows.dsh_daemon import DshWebDaemon
 from .workflows.engine import WorkflowEngine

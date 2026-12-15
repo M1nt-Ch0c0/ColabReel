@@ -1072,7 +1072,30 @@ class Studio:
                         self._ref_item_path(it["id"]).unlink(missing_ok=True)
                 self._sync_first_locked([], meta)
 
-    def use_round(self, rid: str, slot: str = "first", append: bool = False) -> None:
+    def prepend_ref(self, data: bytes, source: str) -> dict:
+        now = time.time()
+        with self._lock:
+            meta = self._refs_meta()
+            items = self._materialize_legacy_locked(self._ref_items_locked())
+            existing_idx = next((i for i, it in enumerate(items) if it.get("source") == source), -1)
+            if existing_idx >= 0:
+                rid = items.pop(existing_idx)["id"]
+            else:
+                if len(items) >= LIMITS["refs_max"]:
+                    raise ValueError(f"最多可添加 {LIMITS['refs_max']} 张参考图，请先移除不需要的图片")
+                rid = f"r{int(time.time() * 1000) % 100000000:08d}_{random.randint(1000, 9999)}"
+            self.refs_dir.mkdir(parents=True, exist_ok=True)
+            dest = self._ref_item_path(rid)
+            tmp = dest.with_suffix(".bin.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+            entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+            items.insert(0, entry)
+            self._sync_first_locked(items, meta)
+        self.log(f"已设为首帧并保留其余参考图（{source}，{len(data) // 1024} KB）")
+        return entry
+
+    def use_round(self, rid: str, slot: str = "first", append: bool = False, prepend: bool = False) -> None:
         found = self.store.media_path(rid)
         if slot == "video":
             if not found or found[0] != "video":
@@ -1087,6 +1110,8 @@ class Studio:
         data = found[1].read_bytes()
         if slot == "last":
             self.set_ref("last", data, f"round:{rid}")
+        elif prepend:
+            self.prepend_ref(data, f"round:{rid}")
         elif append:
             self.add_ref(data, f"round:{rid}")
         else:

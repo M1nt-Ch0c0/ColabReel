@@ -6,7 +6,7 @@ import time
 
 
 HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
-PROXY_CRED_RE = re.compile(r"((?:https?|socks5h?)://)[^/\s?#]+@", re.IGNORECASE)
+PROXY_CRED_RE = re.compile(r"((?:https?|socks(?:4a?|5h?))://)[^/\s?#]+@", re.IGNORECASE)
 URL_TOKEN_RE = re.compile(r"([?&](?:token|access_token|api_key)=)[^&\s]+", re.IGNORECASE)
 
 

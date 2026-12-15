@@ -7,7 +7,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Keyb
 import { createPortal } from 'react-dom'
 import { api, ApiError, promptChatEvent } from '../../api/client'
 import type {
-  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, AgentSettings, AgentSettingsPatch, ChatImage, ChatImageRef, AgentQuestionBatch,
+  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, AgentSettings, AgentSettingsPatch, ChatImage, ChatImageRef, AgentQuestionBatch, ErrorCode,
   EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange,
 } from '../../api/types'
 import { clamp, requestId } from '../../lib/util'
@@ -63,7 +63,7 @@ interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments' | 'q
   applied?: string
   action?: AgentRunRequest | null
   version?: string
-  error?: { code?: HarnessErrorCode; message?: string; runId?: string; unsaved?: boolean }
+  error?: { code?: HarnessErrorCode | ErrorCode; message?: string; runId?: string; unsaved?: boolean }
 }
 
 interface PreviewState {
@@ -676,11 +676,17 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   useEffect(() => {
     if (!open) return
-    let active = true
     setLoadFailed(false)
-    api.wf.plugins().then(data => { if (active) setInventory(data) }).catch(() => { if (active) setLoadFailed(true) })
-    return () => { active = false }
-  }, [open, loadAttempt, dsh?.connected])
+    setInventory({
+      builtin_tools: dsh?.builtin_tools ?? {},
+      plugin: { id: 'colabreel', name: 'colabreel', version: dsh?.plugin_version ?? '', description: '', tool: '', installed: true, enabled: true },
+      web_url: dsh?.web_url ?? null,
+      running: !!dsh?.running,
+      preset: dsh?.preset ?? '',
+      plugins: dsh?.plugins ?? [],
+      skills: dsh?.skills ?? [],
+    })
+  }, [open, loadAttempt, dsh])
 
   useEffect(() => () => { request.current?.controller.abort() }, [])
   useEffect(() => {

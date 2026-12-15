@@ -1,5 +1,6 @@
 """Models, GPU choices, built-in presets, defaults and limits exposed by /api/config."""
 
+from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, DEFAULT_VIDEO_MODEL_ID, catalog_entries
 
 QUEUE_MAX = 12
 RECENT_MODELS_MAX = 16
@@ -256,14 +257,8 @@ GPUS = [
     {"id": "L4", "label": "L4", "hint": "适合 Q5 量化生图"},
     {"id": "T4", "label": "T4", "hint": "仅轻量测试"},
 ]
-IMAGE_MODELS = [
-    {"id": "qwen-2.1-bf16", "label": "Qwen-Image-2.1 · BF16", "hint": "保留 BF16 精度，Auto Offload V2 按画幅和参考图规划显存"},
-    {"id": "qwen-2.1-q5", "label": "Qwen-Image-2.1 · Q5 GGUF", "hint": "Auto Offload V2 使用所选 GGUF 去噪器，支持自定义权重"},
-    {"id": "flux2-dev", "label": "FLUX.2 [dev] · 32B", "hint": "Auto Offload V2 按画幅、参考图和当前可用显存规划卸载"},
-]
-VIDEO_MODELS = [
-    {"id": "minimax-h3", "label": "MiniMax-H3", "repo": "MiniMaxAI/MiniMax-H3", "hint": "默认视频+音频生成模型，支持 t2va / fl2va / ref2va"},
-]
+IMAGE_MODELS = catalog_entries("image")
+VIDEO_MODELS = catalog_entries("video")
 VIDEO_WORKFLOWS = [
     {"id": "t2va", "label": "文生视频 + 音频", "needs": []},
     {"id": "fl2va", "label": "首帧 / 尾帧", "needs": ["first_or_last"]},
@@ -289,8 +284,8 @@ LIMITS = {
     "queue_max": QUEUE_MAX,
 }
 DEFAULTS = {
-    "image": {"width": 768, "height": 1152, "steps": 35, "cfg": 5.0, "model": "qwen-2.1-bf16"},
-    "video": {"width": 1280, "height": 768, "steps": 30, "cfg": 5.0, "num_frames": 124, "workflow": "t2va", "offload_mode": "auto", "model": "minimax-h3"},
+    "image": {"width": 768, "height": 1152, "steps": 35, "cfg": 5.0, "model": DEFAULT_IMAGE_MODEL_ID},
+    "video": {"width": 1280, "height": 768, "steps": 30, "cfg": 5.0, "num_frames": 124, "workflow": "t2va", "offload_mode": "auto", "model": DEFAULT_VIDEO_MODEL_ID},
     "gpu": "A100",
     "gpu_pool": ["A100"],
     "poll_rounds": 2,

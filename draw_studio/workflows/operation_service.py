@@ -22,7 +22,7 @@ from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS, VIDEO_MODELS
 from ..generation.parameters import normalize_grab
 from ..generation.video_reference import probe_reference_video
 from ..media import image_thumbnail
-from .agent_plugins import private_dir
+from .harness_paths import private_dir
 from .harness_errors import HarnessError, HarnessErrorCode
 from .harness_store import dump
 from .shot_service import ReferenceUsed, RoundId
@@ -72,6 +72,7 @@ class Operation(BaseModel):
 
 class OperationList(BaseModel):
     operations: list[Operation]
+    revision: str | None = None
 
 
 class OperationApproval(BaseModel):

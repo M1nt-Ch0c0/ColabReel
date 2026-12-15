@@ -9,7 +9,7 @@ from typing import Annotated
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .agent_plugins import private_dir, profile_home
+from .harness_paths import private_dir, profile_home
 from .harness_errors import HarnessError
 
 MAX_IMAGES = 4

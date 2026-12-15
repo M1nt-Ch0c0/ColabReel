@@ -1,24 +1,41 @@
 """Normalize generation requests, model links and preset values before enqueueing."""
 from __future__ import annotations
 
+import math
 import random
 import re
-from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 from .catalog import (
-    COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
-    DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, VIDEO_MODELS, VIDEO_WORKFLOWS,
+    COMFY_CLIP_TYPES,
+    COMFY_SAMPLERS,
+    COMFY_SCHEDULERS,
+    COMFY_TEMPLATES,
+    DEFAULTS,
+    GPUS,
+    IMAGE_MODELS,
+    LIMITS,
+    VIDEO_MODELS,
+    VIDEO_WORKFLOWS,
+)
+from .hf_links import (
+    ALLOWED_MODEL_EXTS,
+    HF_HOSTS as _HF_HOSTS,
+    REPO_RE,
+    detect_weight_format as _detect_weight_format,
+    parse_model_link,
+    parse_model_repository,
+    validate_rel_filename as _validate_rel_filename,
+    validate_repo_id,
+    validate_revision,
 )
 from ..colab.memory_planner import PRECISIONS
-from .video_reference import VIDEO_TASKS
 from .masked_edit import normalize_mask
+from .video_reference import VIDEO_TASKS
 
-
-REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
-ALLOWED_MODEL_EXTS = frozenset({".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin"})
 _WILDCARD_RE = re.compile(r"(?<!\\)\{([^{}]+)\}")
+_WORKFLOW_RUN_ID_RE = re.compile(r"wr_[A-Za-z0-9_-]{1,64}")
+_WORKFLOW_STEP_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,48}")
 
 
 def expand_prompt_wildcards(prompt: str, seed: int) -> str:
@@ -61,6 +78,8 @@ def as_int(v: Any, default: int) -> int:
         return default
     if isinstance(v, bool):
         raise ValueError("参数格式不对")
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError("参数格式不对")
     return int(v)
 
 
@@ -69,190 +88,10 @@ def as_float(v: Any, default: float) -> float:
         return default
     if isinstance(v, bool):
         raise ValueError("参数格式不对")
-    return float(v)
-
-
-def _detect_weight_format(path_text: str) -> str:
-    low = path_text.lower()
-    if low.endswith(".gguf"):
-        return "GGUF"
-    for tag, label in (
-        ("nvfp4", "NVFP4"),
-        ("fp8", "FP8"),
-        ("int8", "INT8"),
-        ("nf4", "NF4"),
-        ("bf16", "BF16"),
-        ("fp16", "FP16"),
-        ("fp32", "FP32"),
-        ("q8_0", "Q8_0"),
-        ("q6_k", "Q6_K"),
-        ("q5_k_m", "Q5_K_M"),
-        ("q4_k_m", "Q4_K_M"),
-        ("q4_0", "Q4_0"),
-    ):
-        if tag in low:
-            return label
-    if low.endswith(".safetensors"):
-        return "SAFETENSORS"
-    return "WEIGHT"
-
-
-def _validate_rel_filename(filename: str, label: str, *, check_extension: bool = True) -> tuple[str, str]:
-    clean = unquote(filename).strip().lstrip("/")
-    if not clean or len(clean) > 360:
-        raise ValueError(f"{label}缺少具体文件路径")
-    parts = [p for p in clean.split("/") if p]
-    if any(p in {".", ".."} for p in parts) or "\\" in clean:
-        raise ValueError(f"{label}路径非法：{clean}")
-    clean = "/".join(parts)
-    ext = Path(clean).suffix.lower()
-    if check_extension and ext not in ALLOWED_MODEL_EXTS:
-        raise ValueError(
-            f"{label}需指向具体的模型权重文件（如 .safetensors / .gguf），当前：{parts[-1]}"
-        )
-    return clean, ext
-
-
-def parse_model_link(raw: Any, label: str = "模型链接") -> dict[str, Any]:
-    """Parse a Hugging Face file URL, shorthand `owner/repo :: path/file`, or direct HTTPS URL."""
-    if isinstance(raw, dict):
-        if raw.get("repo_id") and raw.get("filename"):
-            repo = str(raw["repo_id"]).strip().strip("/")
-            if not REPO_RE.fullmatch(repo):
-                raise ValueError(f"{label}仓库格式无效：{repo}")
-            rev = str(raw.get("revision") or "main").strip() or "main"
-            if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", rev) or ".." in rev:
-                raise ValueError(f"{label}分支名无效：{rev}")
-            fn, ext = _validate_rel_filename(str(raw["filename"]), label)
-            base = fn.rsplit("/", 1)[-1]
-            url = f"https://huggingface.co/{repo}/resolve/{rev}/{fn}"
-            return {
-                "raw": str(raw.get("raw") or url),
-                "source": "hf",
-                "repo_id": repo,
-                "filename": fn,
-                "revision": rev,
-                "url": url,
-                "basename": base,
-                "ext": ext,
-                "format": _detect_weight_format(fn),
-            }
-        raw = raw.get("url") or raw.get("raw") or ""
-
-    text = str(raw or "").strip()
-    if not text:
-        raise ValueError(f"请填写{label}")
-    if len(text) > 500:
-        raise ValueError(f"{label}过长（最多 500 字符）")
-
-    # 1. HTTP(S) URL
-    if text.startswith(("http://", "https://")):
-        u = urlsplit(text)
-        if u.scheme not in {"http", "https"} or not u.netloc:
-            raise ValueError(f"{label} URL 格式无效")
-        host = u.hostname.lower() if u.hostname else ""
-        path_parts = [unquote(p) for p in u.path.split("/") if p]
-        if host in {"huggingface.co", "www.huggingface.co", "hf-mirror.com", "hf.co"}:
-            # Formats:
-            # /owner/repo/(blob|resolve|raw)/rev/path/to/file.safetensors
-            # /models/owner/repo/... (rare)
-            if len(path_parts) >= 5 and path_parts[2] in {"blob", "resolve", "raw"}:
-                repo = f"{path_parts[0]}/{path_parts[1]}"
-                rev = path_parts[3]
-                rel = "/".join(path_parts[4:])
-                if not REPO_RE.fullmatch(repo):
-                    raise ValueError(f"{label} Hugging Face 仓库格式无效：{repo}")
-                fn, ext = _validate_rel_filename(rel, label)
-                base = fn.rsplit("/", 1)[-1]
-                return {
-                    "raw": text,
-                    "source": "hf",
-                    "repo_id": repo,
-                    "filename": fn,
-                    "revision": rev,
-                    "url": f"https://huggingface.co/{repo}/resolve/{rev}/{fn}",
-                    "basename": base,
-                    "ext": ext,
-                    "format": _detect_weight_format(fn),
-                }
-            raise ValueError(
-                f"{label}请粘贴到具体文件页的 Hugging Face 链接（包含 /blob/main/... 或 /resolve/main/...）"
-            )
-        # Direct HTTPS file link
-        if not path_parts:
-            raise ValueError(f"{label} URL 缺少文件名")
-        fn, ext = _validate_rel_filename(path_parts[-1], label)
-        return {
-            "raw": text,
-            "source": "url",
-            "repo_id": "",
-            "filename": fn,
-            "revision": "",
-            "url": text,
-            "basename": fn,
-            "ext": ext,
-            "format": _detect_weight_format(u.path),
-        }
-
-    # 2. Shorthand: `owner/repo :: path/file.safetensors` or `owner/repo:path/file.safetensors`
-    if "::" in text:
-        repo_part, file_part = text.split("::", 1)
-        repo = repo_part.strip().strip("/")
-        if not REPO_RE.fullmatch(repo):
-            raise ValueError(f"{label}仓库格式无效：{repo}")
-        fn, ext = _validate_rel_filename(file_part, label)
-        base = fn.rsplit("/", 1)[-1]
-        return {
-            "raw": text,
-            "source": "hf",
-            "repo_id": repo,
-            "filename": fn,
-            "revision": "main",
-            "url": f"https://huggingface.co/{repo}/resolve/main/{fn}",
-            "basename": base,
-            "ext": ext,
-            "format": _detect_weight_format(fn),
-        }
-    if ":" in text and not text.startswith("/"):
-        repo_part, file_part = text.split(":", 1)
-        repo = repo_part.strip().strip("/")
-        if REPO_RE.fullmatch(repo):
-            fn, ext = _validate_rel_filename(file_part, label)
-            base = fn.rsplit("/", 1)[-1]
-            return {
-                "raw": text,
-                "source": "hf",
-                "repo_id": repo,
-                "filename": fn,
-                "revision": "main",
-                "url": f"https://huggingface.co/{repo}/resolve/main/{fn}",
-                "basename": base,
-                "ext": ext,
-                "format": _detect_weight_format(fn),
-            }
-
-    # 3. Path shorthand: `owner/repo/path/to/file.safetensors`
-    segs = [p for p in text.strip("/").split("/") if p]
-    if len(segs) >= 3:
-        repo = f"{segs[0]}/{segs[1]}"
-        if REPO_RE.fullmatch(repo):
-            fn, ext = _validate_rel_filename("/".join(segs[2:]), label)
-            base = fn.rsplit("/", 1)[-1]
-            return {
-                "raw": text,
-                "source": "hf",
-                "repo_id": repo,
-                "filename": fn,
-                "revision": "main",
-                "url": f"https://huggingface.co/{repo}/resolve/main/{fn}",
-                "basename": base,
-                "ext": ext,
-                "format": _detect_weight_format(fn),
-            }
-
-    raise ValueError(
-        f"{label}格式无法识别，请粘贴 Hugging Face 文件链接或填写 owner/repo :: 路径/文件名"
-    )
+    parsed = float(v)
+    if not math.isfinite(parsed):
+        raise ValueError("参数格式不对")
+    return parsed
 
 
 def normalize_loras(raw_list: Any) -> list[dict]:
@@ -266,7 +105,7 @@ def normalize_loras(raw_list: Any) -> list[dict]:
             continue
         repo = str(item.get("repo_id") or "").strip().strip("/")
         weight = str(item.get("weight_name") or "").strip()
-        revision = str(item.get("revision") or "main").strip()
+        revision = str(item.get("revision") or "main").strip() or "main"
         link = item.get("url") or (repo if repo.startswith(("http://", "https://")) or "::" in repo else "")
         if link:
             spec = parse_model_link(link, "LoRA 链接")
@@ -276,12 +115,10 @@ def normalize_loras(raw_list: Any) -> list[dict]:
             weight = weight or spec["filename"]
         if not repo:
             continue
-        if len(repo) > 160 or not REPO_RE.fullmatch(repo) or any(p in {".", ".."} for p in repo.split("/")):
-            raise ValueError(f"LoRA 仓库格式无效：{repo}")
-        if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", revision) or any(p in {"", ".", ".."} for p in revision.split("/")):
-            raise ValueError("LoRA 分支名无效")
+        repo = validate_repo_id(repo, "LoRA ")
+        revision = validate_revision(revision, "LoRA ")
         if weight:
-            weight, _ = _validate_rel_filename(weight, "LoRA 权重", check_extension=False)
+            weight, _ = _validate_rel_filename(weight, "LoRA 权重", check_extension=True)
         try:
             scale = as_float(item.get("scale"), 1.0)
         except (TypeError, ValueError):
@@ -346,63 +183,24 @@ def normalize_comfy_config(raw: Any, top: dict | None = None) -> dict[str, Any]:
     }
 
 
-_HF_HOSTS = frozenset({"huggingface.co", "www.huggingface.co", "hf.co"})
-
-
 def validate_image_model(raw: Any) -> str:
     """Validate a built-in image model ID, Hugging Face repo ID (`owner/repo`), or HF repo URL."""
-    model = str(raw or "").strip()
-    if not model:
-        return DEFAULTS["image"]["model"]
-    if model.startswith(("http://", "https://")):
-        parsed = urlsplit(model)
-        host = (parsed.hostname or "").lower()
-        if host not in _HF_HOSTS:
-            raise ValueError("Diffusers 生图模型请填 Hugging Face 仓库 ID（owner/repo）或 huggingface.co 仓库链接")
-        parts = [unquote(p) for p in parsed.path.split("/") if p]
-        if len(parts) >= 3 and parts[2] in {"blob", "resolve", "raw"}:
-            raise ValueError("Diffusers 请填模型仓库 ID（owner/repo），单个权重文件链接请切到 ComfyUI 引擎")
-        if len(parts) >= 2 and (len(parts) == 2 or parts[2] in {"tree", "files"}):
-            candidate = f"{parts[0]}/{parts[1]}"
-            if len(candidate) <= 160 and REPO_RE.fullmatch(candidate):
-                return candidate
-        raise ValueError("Hugging Face 模型链接应指向仓库主页（如 https://huggingface.co/owner/repo）")
-    model = model.strip("/")
-    if not model:
-        return DEFAULTS["image"]["model"]
-    if model in {m["id"] for m in IMAGE_MODELS}:
-        return model
-    if len(model) <= 160 and REPO_RE.fullmatch(model):
-        return model
-    raise ValueError("生图模型应填写内置简称、Hugging Face 仓库 ID（owner/repo）或仓库链接")
+    return parse_model_repository(
+        raw,
+        mode="image",
+        builtin_ids={m["id"] for m in IMAGE_MODELS},
+        default_model=DEFAULTS["image"]["model"],
+    )
 
 
 def validate_video_model(raw: Any) -> str:
     """Validate a built-in video model ID or Hugging Face repo ID (`owner/repo`)."""
-    model = str(raw or "").strip()
-    if not model:
-        return DEFAULTS["video"]["model"]
-    if model.startswith(("http://", "https://")):
-        parsed = urlsplit(model)
-        host = (parsed.hostname or "").lower()
-        if host not in _HF_HOSTS:
-            raise ValueError("视频模型请填内置简称、Hugging Face 仓库 ID（owner/repo）或 huggingface.co 仓库链接")
-        parts = [unquote(p) for p in parsed.path.split("/") if p]
-        if len(parts) >= 2 and (len(parts) == 2 or parts[2] in {"tree", "files"}):
-            candidate = f"{parts[0]}/{parts[1]}"
-            if len(candidate) <= 160 and REPO_RE.fullmatch(candidate):
-                return candidate
-        raise ValueError("Hugging Face 视频模型链接应指向仓库主页（如 https://huggingface.co/owner/repo）")
-    model = model.strip("/")
-    if not model:
-        return DEFAULTS["video"]["model"]
-    if model in {m["id"] for m in VIDEO_MODELS}:
-        return model
-    if model.lower() == "minimaxai/minimax-h3":
-        return "minimax-h3"
-    if len(model) <= 160 and REPO_RE.fullmatch(model):
-        return model
-    raise ValueError("视频模型应填写内置简称（如 minimax-h3）或 Hugging Face 仓库 ID（owner/repo）")
+    return parse_model_repository(
+        raw,
+        mode="video",
+        builtin_ids={m["id"] for m in VIDEO_MODELS},
+        default_model=DEFAULTS["video"]["model"],
+    )
 
 
 def boolean_input(value: Any) -> Any:
@@ -441,7 +239,9 @@ def normalize_video_offload_mode(raw: Any, auto_offload: Any = True) -> str:
 
 def image_engine(body: dict) -> str:
     engine = str(body.get("engine") or "").strip().lower()
-    if not engine and isinstance(body.get("comfy"), dict) and body["comfy"].get("diffusion"):
+    comfy = body.get("comfy")
+    has_comfy_diff = (isinstance(comfy, dict) and bool(comfy.get("diffusion"))) or bool(body.get("diffusion"))
+    if not engine and has_comfy_diff:
         return "comfyui"
     return "comfyui" if engine == "comfyui" else "diffusers"
 
@@ -463,6 +263,19 @@ def _gpu_pool(body: dict, *, default: str, fallback_error: str) -> list[str]:
     if gpu not in valid_gpus:
         raise ValueError(fallback_error)
     return [gpu]
+
+
+def _validate_custom_transformer(raw_repo: Any, raw_file: Any) -> tuple[str, str]:
+    repo_text = str(raw_repo or "").strip()
+    file_text = str(raw_file or "").strip()
+    if repo_text:
+        if repo_text.startswith(("http://", "https://")):
+            repo_text = parse_model_repository(repo_text, mode="image", builtin_ids=frozenset(), default_model="")
+        else:
+            repo_text = validate_repo_id(repo_text, "自定义权重")
+    if file_text:
+        file_text, _ = _validate_rel_filename(file_text, "自定义权重文件", check_extension=True)
+    return repo_text, file_text
 
 
 def normalize_job(body: dict) -> dict:
@@ -518,13 +331,33 @@ def normalize_job(body: dict) -> dict:
     }
     if idle_minutes is not None:
         job["idle_minutes"] = idle_minutes
+
     endpoint = body.get("runtime_endpoint")
     if endpoint is not None and not isinstance(endpoint, str):
         raise ValueError("算力端点必须是字符串")
-    if as_bool(body.get("held_only", False), "held_only") or body.get("workflow_run_id") or endpoint:
-        job.update(held_only=True, runtime_endpoint=(endpoint or "").strip())
-    if body.get("workflow_run_id"):
-        job["workflow_run_id"] = str(body["workflow_run_id"])
+    endpoint_clean = (endpoint or "").strip()
+
+    raw_wf_run_id = body.get("workflow_run_id")
+    if raw_wf_run_id is not None and not isinstance(raw_wf_run_id, str):
+        raise ValueError("工作流运行 ID 格式无效")
+    wf_run_id = (raw_wf_run_id or "").strip()
+    if wf_run_id:
+        if not _WORKFLOW_RUN_ID_RE.fullmatch(wf_run_id):
+            raise ValueError("工作流运行 ID 格式无效")
+        job["workflow_run_id"] = wf_run_id
+
+    raw_wf_step_id = body.get("workflow_step_id")
+    if raw_wf_step_id is not None and not isinstance(raw_wf_step_id, str):
+        raise ValueError("工作流步骤 ID 格式无效")
+    wf_step_id = (raw_wf_step_id or "").strip()
+    if wf_step_id:
+        if not _WORKFLOW_STEP_ID_RE.fullmatch(wf_step_id):
+            raise ValueError("工作流步骤 ID 格式无效")
+        job["workflow_step_id"] = wf_step_id
+
+    if as_bool(body.get("held_only", False), "held_only") or wf_run_id or endpoint_clean:
+        job.update(held_only=True, runtime_endpoint=endpoint_clean)
+
     if body.get("edit_mask") is not None:
         if mode != "image" or as_bool(body.get("chain", False), "chain"):
             raise ValueError("局部改图需要指定一张图片作品")
@@ -547,17 +380,29 @@ def normalize_job(body: dict) -> dict:
         if task not in VIDEO_TASKS:
             raise ValueError("不支持的视频参考用途")
         job["video_task"] = task
-    if "reference_round_ids" in body:
+    if body.get("reference_round_ids") is not None:
         ids = body["reference_round_ids"]
-        if (not isinstance(ids, list) or not 1 <= len(ids) <= LIMITS["refs_max"]
-                or not all(isinstance(i, str) and re.fullmatch(r"\d{3,7}", i) for i in ids)):
+        if (
+            not isinstance(ids, list)
+            or not 1 <= len(ids) <= LIMITS["refs_max"]
+            or not all(isinstance(i, str) and re.fullmatch(r"\d{3,7}", i) for i in ids)
+        ):
             raise ValueError("参考图需要 1–6 个有效的图片作品编号")
-        if job.get("edit_mask") or as_bool(body.get("chain", False), "chain") or (mode == "video" and body.get("workflow") not in ("fl2va", "ref2va")):
+        if (
+            job.get("edit_mask")
+            or as_bool(body.get("chain", False), "chain")
+            or (mode == "video" and body.get("workflow") not in ("fl2va", "ref2va"))
+        ):
             raise ValueError("当前模式不接受指定的参考图列表")
         job.update(reference_round_ids=list(ids), has_image=True)
     if body.get("last_frame_round_id"):
         last_id = body["last_frame_round_id"]
-        if mode != "video" or body.get("workflow") != "fl2va" or not isinstance(last_id, str) or not re.fullmatch(r"\d{3,7}", last_id):
+        if (
+            mode != "video"
+            or body.get("workflow") != "fl2va"
+            or not isinstance(last_id, str)
+            or not re.fullmatch(r"\d{3,7}", last_id)
+        ):
             raise ValueError("指定尾帧需要首尾帧工作流和一个图片作品编号")
         job["last_frame_round_id"] = last_id
     if mode == "video":
@@ -573,7 +418,9 @@ def normalize_job(body: dict) -> dict:
         job["offload_mode"] = offload_mode
         job["h3_precision"] = normalize_h3_precision(body.get("h3_precision"))
         job["auto_offload"] = offload_mode != "none"
-        job["has_last_image"] = bool(job.get("last_frame_round_id")) or (as_bool(body.get("has_last_image", False), "has_last_image") and job["workflow"] == "fl2va")
+        job["has_last_image"] = bool(job.get("last_frame_round_id")) or (
+            as_bool(body.get("has_last_image", False), "has_last_image") and job["workflow"] == "fl2va"
+        )
         if job["workflow"] == "fl2va":
             # Older callers omit has_image when they intend to use the current first-frame slot.
             if not job["has_last_image"] or ("has_image" not in body and not job.get("last_frame_round_id")):
@@ -594,8 +441,12 @@ def normalize_job(body: dict) -> dict:
             job["custom_transformer_file"] = ""
         else:
             job["model"] = validate_image_model(body.get("model"))
-            job["custom_transformer_repo"] = str(body.get("custom_transformer_repo") or "").strip()[:200]
-            job["custom_transformer_file"] = str(body.get("custom_transformer_file") or "").strip()[:200]
+            custom_repo, custom_file = _validate_custom_transformer(
+                body.get("custom_transformer_repo"),
+                body.get("custom_transformer_file"),
+            )
+            job["custom_transformer_repo"] = custom_repo
+            job["custom_transformer_file"] = custom_file
     return job
 
 
