@@ -2237,6 +2237,18 @@ export interface components {
             /** Profile */
             profile?: string | null;
         };
+        /** TimelineEditorSnapshot */
+        TimelineEditorSnapshot: {
+            /** Workflow */
+            workflow: {
+                [key: string]: unknown;
+            };
+            /**
+             * Topic
+             * @default
+             */
+            topic?: string;
+        };
         /** TimelineExchange */
         TimelineExchange: {
             /** Id */
@@ -2279,6 +2291,8 @@ export interface components {
             background?: boolean;
             /** Questions */
             questions?: components["schemas"]["TimelineQuestionBatch"][];
+            editor?: components["schemas"]["TimelineEditorSnapshot"] | null;
+            run_request?: components["schemas"]["TimelineRunRequest"] | null;
         };
         /** TimelineQuestion */
         TimelineQuestion: {
@@ -2315,6 +2329,19 @@ export interface components {
             label: string;
             /** Description */
             description?: string | null;
+        };
+        /** TimelineRunRequest */
+        TimelineRunRequest: {
+            /**
+             * Step Id
+             * @default
+             */
+            step_id?: string;
+            /**
+             * Single Step
+             * @default false
+             */
+            single_step?: boolean;
         };
         /** TokenState */
         TokenState: {

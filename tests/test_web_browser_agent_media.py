@@ -383,10 +383,125 @@ def test_mobile_background_stream_drop_and_two_tab_live_sync():
         form.find_elements(By.CSS_SELECTOR, 'input[type="radio"]')[0].click()
         form.find_element(By.CSS_SELECTOR, 'button[type="submit"]').click()
         wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+
+        # Resolved question outcome + chosen answer must persist on the completed exchange (including across reload).
+        desktop_answers = [el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-answer")]
+        assert "写实" in desktop_answers and "问题已结束" not in desktop_answers, desktop_answers
+        assert any("已回答" in el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-hint"))
+
+        driver.refresh()
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
+        reloaded_answers = [el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-answer")]
+        assert "写实" in reloaded_answers and "问题已结束" not in reloaded_answers, reloaded_answers
 
         driver.switch_to.window(mobile_tab)
         wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
         wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        mobile_answers = [el.text for el in driver.find_elements(By.CSS_SELECTOR, ".agent-question-answer")]
+        assert "写实" in mobile_answers and "问题已结束" not in mobile_answers, mobile_answers
         driver.switch_to.window(desktop_tab)
         driver.close()
         driver.switch_to.window(mobile_tab)
+
+
+def test_unsaved_workflow_edits_apply_after_stream_drop():
+    release_first = threading.Event()
+    release_second = threading.Event()
+
+    async def reply(payload, emit):
+        if payload["message"] == "先改草稿":
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_edit_workflow", {
+                "operations": [
+                    {"op": "set_topic", "text": "断流保留草稿主题"},
+                    {"op": "add_step", "step_id": "script", "step_type": "llm_script", "name": "分镜脚本", "config": {"scene_count": 3}},
+                ],
+            })
+            await emit({"type": "text_delta", "text": "正在编辑未保存草稿"})
+            await asyncio.to_thread(release_first.wait, 12)
+            return "草稿修改完成。"
+        if payload["message"] == "再改主题":
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_edit_workflow", {
+                "operations": [{"op": "set_topic", "text": "后台第二次修改"}],
+            })
+            await emit({"type": "text_delta", "text": "正在再次修改"})
+            await asyncio.to_thread(release_second.wait, 12)
+            return "第二次修改完成。"
+        return "普通回复"
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply) as (_, host):
+        wait = WebDriverWait(driver, 12)
+        driver.set_window_size(1440, 1000)
+        driver.get(url + "/")
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='工作流']"))).click()
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='空白工作流']"))).click()
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title .tag"), "未保存"))
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+
+        drop_hook = """
+            if (!window.__origFetchForDrop) {
+                window.__origFetchForDrop = window.fetch.bind(window);
+                window.fetch = async function(input, init) {
+                    const res = await window.__origFetchForDrop(input, init);
+                    const reqUrl = typeof input === 'string' ? input : input?.url || '';
+                    if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn') && res.body) {
+                        window.__dropNextTurnStream = false;
+                        const reader = res.body.getReader();
+                        const dec = new TextDecoder();
+                        const broken = new ReadableStream({
+                            async pull(controller) {
+                                const { done, value } = await reader.read();
+                                if (done) { controller.close(); return; }
+                                controller.enqueue(value);
+                                if (dec.decode(value, { stream: true }).includes('"started"')) {
+                                    await reader.cancel().catch(() => {});
+                                    window.__streamDropped = true;
+                                    controller.error(new TypeError('Load failed'));
+                                }
+                            }
+                        });
+                        return new Response(broken, { status: res.status, statusText: res.statusText, headers: res.headers });
+                    }
+                    return res;
+                };
+            }
+            window.__streamDropped = false;
+            window.__dropNextTurnStream = true;
+        """
+
+        # 1. Detached edit on an unsaved workflow applies cleanly to DraftCanvas when the turn finishes.
+        driver.execute_script(drop_hook)
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("先改草稿")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        try:
+            wait.until(lambda d: d.execute_script("return !!window.__streamDropped"))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "正在编辑未保存草稿"))
+        finally:
+            release_first.set()
+
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "草稿修改完成。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".wf-topic textarea").get_attribute("value") == "断流保留草稿主题")
+        assert driver.find_elements(By.CSS_SELECTOR, ".workflow-step-details li"), "added step should render on DraftCanvas"
+        assert driver.find_elements(By.CSS_SELECTOR, ".agent-applied")
+        assert not driver.find_elements(By.CSS_SELECTOR, ".agent-error")
+
+        # 2. If the user manually edits the unsaved workflow while detached, do not overwrite local edits; mark stale instead.
+        driver.execute_script(drop_hook)
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("再改主题")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        try:
+            wait.until(lambda d: d.execute_script("return !!window.__streamDropped"))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "正在再次修改"))
+            topic_box = driver.find_element(By.CSS_SELECTOR, ".wf-topic textarea")
+            topic_box.clear()
+            topic_box.send_keys("用户本地修改")
+        finally:
+            release_second.set()
+
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".conflict-bar")))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        assert driver.find_element(By.CSS_SELECTOR, ".wf-topic textarea").get_attribute("value") == "用户本地修改"
+

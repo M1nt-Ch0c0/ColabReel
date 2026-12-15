@@ -73,6 +73,15 @@ interface PreviewState {
   hadNewReply: boolean
 }
 
+interface DetachedTurn {
+  key: string
+  original: string
+  baseEditor: EditorSnapshot
+  status?: RunStatus
+  runId?: string
+  workspace?: 'image' | 'video'
+}
+
 const chat = C.agent
 const RECONCILE_BACKOFF = [1500, 3000, 6000, 12000] as const
 const tabs = [{ id: 'chat', label: chat.tabs.chat }, { id: 'plugins', label: chat.tabs.plugins }] as const
@@ -82,6 +91,15 @@ type Point = { x: number; y: number }
 const screenDock = (): Dock => innerWidth <= 760 ? 'sheet' : innerWidth <= 1280 ? 'float' : 'right'
 const version = ({ workflow, topic }: EditorSnapshot) =>
   JSON.stringify([topic, workflow.name, workflow.description, workflow.default_topic, workflow.variables ?? {}, workflow.steps])
+
+function sceneCountLabel(baseEditor: EditorSnapshot, next: EditorSnapshot) {
+  const stepChanged = next.workflow.steps.find(item => item.type === 'llm_script' &&
+    baseEditor.workflow.steps.some(previous => previous.id === item.id && previous.config.scene_count !== item.config.scene_count))
+  const previous = baseEditor.workflow.steps.find(item => item.id === stepChanged?.id)
+  return previous && stepChanged
+    ? chat.applied.sceneCount(previous.config.scene_count, stepChanged.config.scene_count)
+    : undefined
+}
 
 function exchangeOperationIds(exchange: Pick<SavedAgentExchange, 'operation_ids' | 'operation_id'>) {
   if (exchange.operation_ids?.length) return exchange.operation_ids
@@ -154,7 +172,14 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], writing 
         (own.state === 'error' && row.state === 'error') ||
         (own.state === 'stopped' && row.state === 'stopped') ||
         (own.fresh && (own.state === 'working' || row.state === 'working')))) {
-      ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals, operation_ids, created_run_id: own.created_run_id ?? row.created_run_id })
+      ordered.push({
+        ...own,
+        attachments: row.attachments?.length ? row.attachments : own.attachments,
+        proposals,
+        operation_ids,
+        created_run_id: own.created_run_id ?? row.created_run_id,
+        questions: (own.fresh && own.state === 'working') ? own.questions : (questions ?? own.questions),
+      })
     } else {
       ordered.push({
         ...row,
@@ -200,6 +225,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const operationRef = useRef<Operation[]>([])
   const operationVersion = useRef(0)
   const pinnedBottomIds = useRef(new Set<string>())
+  const detachedTurns = useRef(new Map<string, DetachedTurn>())
+  const handledRemoteEditors = useRef(new Set<string>())
   const conversationReady = !!preview || !scopeKey || !activeKey
     || conversationLoadedKey === activeKey || exchanges.length > 0
   const [input, setInput] = useState('')
@@ -301,6 +328,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       operationRef.current = []
       operationVersion.current++
       pinnedBottomIds.current.clear()
+      detachedTurns.current.clear()
+      handledRemoteEditors.current.clear()
       setPreview(null)
       setPending(null)
       pendingConfirmed.current = false
@@ -314,6 +343,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       setResolvedScope('')
       setConversationLoadedKey('')
       pinnedBottomIds.current.clear()
+      detachedTurns.current.clear()
+      handledRemoteEditors.current.clear()
       return
     }
     let alive = true
@@ -422,7 +453,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     return () => window.removeEventListener(promptChatEvent, show)
   }, [scopeKey, resolvedScope, setOpen])
 
-  const trackingDetached = !sending && exchanges.some(row => row.state === 'working' && !row.fresh)
+  const trackingDetached = !sending && (
+    exchanges.some(row => row.state === 'working' && !row.fresh)
+    || detachedTurns.current.size > 0
+  )
 
   useEffect(() => {
     if (!busy && stopping) setStopping(false)
@@ -467,11 +501,46 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         pending = !!writing || visibleSaved.some(row => row.state === 'working')
         failed = false
         if (active) {
+          const resolvedDetached: Array<{ row: SavedAgentExchange; handoff: DetachedTurn }> = []
+          for (const row of visibleSaved) {
+            const handoff = detachedTurns.current.get(row.id)
+            if (handoff && handoff.key === activeKey && row.state !== 'working') {
+              detachedTurns.current.delete(row.id)
+              resolvedDetached.push({ row, handoff })
+            }
+          }
+          if (!writing) {
+            for (const [turnId, handoff] of [...detachedTurns.current.entries()]) {
+              if (handoff.key === activeKey && !visibleSaved.some(row => row.id === turnId)) {
+                detachedTurns.current.delete(turnId)
+              }
+            }
+          }
           setExchanges(current => {
             const next = mergeHistory(visibleSaved, current, !!writing)
             return JSON.stringify(next) === JSON.stringify(current) ? current : next
           })
           setConversationLoadedKey(activeKey)
+          for (const { row, handoff } of resolvedDetached) {
+            if (row.state !== 'done' || (!row.editor && !row.run_request)) continue
+            if (handledRemoteEditors.current.has(row.id)) continue
+            if (handoff.runId || handoff.workspace) continue
+            handledRemoteEditors.current.add(row.id)
+            const current = latest.current
+            if (current.runId || current.workspace || activeKeyRef.current !== handoff.key) continue
+            if (current.locked || version(current.editor) !== handoff.original || current.status !== handoff.status) {
+              amend(row.id, { state: 'stale' })
+              continue
+            }
+            const next = row.editor ? await current.apply(row.editor, null) : current.editor
+            if (activeKeyRef.current === handoff.key) {
+              amend(row.id, {
+                applied: row.editor ? (sceneCountLabel(handoff.baseEditor, next) ?? chat.applied.workflow) : undefined,
+                action: row.run_request ?? undefined,
+                version: version(next),
+              })
+            }
+          }
           const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
           for (const id of newlyLinked) seenOperations.add(id)
           const needsOpsSync = newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))
@@ -481,6 +550,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             : []
           for (const id of completedIds) seenDone.add(id)
           const remoteFinished = (hadDetachedWorking && !pending)
+            || resolvedDetached.some(({ row }) => row.state === 'done')
             || (initialized && ((wasWriting && !pending) || newlyCompleted.length > 0))
           initialized = true
           wasWriting = pending
@@ -488,13 +558,20 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             setSyncNonce(n => n + 1)
           }
           if (remoteFinished && !request.current) {
-            void latest.current.refresh?.().catch(() => {})
             void useStore.getState().loadWf()
             void useStore.getState().loadRounds()
             void useStore.getState().refresh()
             if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
             if (shown.current.preview) setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
             if (shown.current.drawerOpen) void sessionsHook.reload()
+            const refreshed = await latest.current.refresh?.().catch(() => undefined)
+            if (refreshed) {
+              for (const { row, handoff } of resolvedDetached) {
+                if (row.state === 'done' && handoff.runId && row.run_request && activeKeyRef.current === handoff.key) {
+                  amend(row.id, { action: row.run_request, version: version(refreshed) })
+                }
+              }
+            }
           }
         }
       } catch {
@@ -847,6 +924,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     }
     setExchanges(rows => [...rows, { id, user: message, answer: '', state: 'working', attachments: images, tools: [], fresh: true }])
     let original: string | undefined
+    let baseSnapshot: Pick<DetachedTurn, 'baseEditor' | 'status' | 'runId' | 'workspace'> | undefined
     let needsRunRefresh = false
     let needsLibraryRefresh = false
     let detached = false
@@ -859,6 +937,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const base = latest.current
       if (base.locked) throw new ApiError(409, '', 'busy')
       original = version(base.editor)
+      baseSnapshot = { baseEditor: base.editor, status: base.status, runId: base.runId, workspace: base.workspace }
       const done = await api.wf.agentTurn({
         ...base.editor, selected_step: selected, selected_shot: selectedShot?.id,
         run_id: base.runId, draft_id: base.draftId, turn_id: id, message,
@@ -971,6 +1050,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const refresh = async () => done.refresh_run ? (await latest.current.refresh?.().catch(() => undefined)) : undefined
       let next = base.editor
       if (done.editor || done.run_request) {
+        handledRemoteEditors.current.add(id)
         const current = latest.current
         if (current.locked || version(current.editor) !== original || current.status !== base.status) {
           await refresh()
@@ -986,14 +1066,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         controller.signal.throwIfAborted()
         if (refreshed) next = refreshed
       }
-      const stepChanged = next.workflow.steps.find(item => item.type === 'llm_script' &&
-        base.editor.workflow.steps.some(previous => previous.id === item.id && previous.config.scene_count !== item.config.scene_count))
-      const previous = base.editor.workflow.steps.find(item => item.id === stepChanged?.id)
       const numbers = [...new Set(updates.filter(update => update.run_id === base.runId)
         .flatMap(update => update.changes.map(change => change.n)))].sort((a, b) => a - b)
-      const applied = previous && stepChanged
-        ? chat.applied.sceneCount(previous.config.scene_count, stepChanged.config.scene_count)
-        : done.editor ? chat.applied.workflow : numbers.length ? chat.applied.shots(numbers) : composerUpdated ? C.toast.applied : undefined
+      const applied = sceneCountLabel(base.editor, next)
+        ?? (done.editor ? chat.applied.workflow : numbers.length ? chat.applied.shots(numbers) : composerUpdated ? C.toast.applied : undefined)
       amend(id, { state: 'done', applied, action: done.run_request, version: version(next), ...(createdRunId ? { created_run_id: createdRunId } : {}) })
       if (openRunId && !base.runId && !base.workspace) {
         controller.signal.throwIfAborted()
@@ -1019,19 +1095,14 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const streamInterrupted = !controller.signal.aborted && (!(failure instanceof ApiError) || failure.status === 0)
       if (streamInterrupted && targetKey) {
         let handoff = active.started || document.visibilityState === 'hidden'
+        let fetchedTimeline: { exchanges: SavedAgentExchange[]; writing?: boolean } | null = null
         if (!handoff) {
           try {
             const timeline = await api.wf.conversation(targetKey)
             const visibleSaved = timeline.exchanges.filter(row => !row.background)
             if (timeline.writing || visibleSaved.some(row => row.id === id)) {
               handoff = true
-              if (activeKeyRef.current === targetKey) {
-                setExchanges(current => mergeHistory(
-                  visibleSaved,
-                  current.map(row => row.id === id ? { ...row, fresh: false } : row),
-                  !!timeline.writing,
-                ))
-              }
+              fetchedTimeline = timeline
             }
           } catch {
             if (document.visibilityState === 'hidden') handoff = true
@@ -1040,7 +1111,19 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         if (handoff) {
           detached = true
           if (activeKeyRef.current === targetKey) {
-            amend(id, { fresh: false })
+            if (original !== undefined && baseSnapshot) {
+              detachedTurns.current.set(id, { key: targetKey, original, ...baseSnapshot })
+            }
+            if (fetchedTimeline) {
+              const visibleSaved = fetchedTimeline.exchanges.filter(row => !row.background)
+              setExchanges(current => mergeHistory(
+                visibleSaved,
+                current.map(row => row.id === id ? { ...row, fresh: false } : row),
+                !!fetchedTimeline.writing,
+              ))
+            } else {
+              amend(id, { fresh: false })
+            }
             setChatRevision(v => v + 1)
             setSyncNonce(n => n + 1)
           }

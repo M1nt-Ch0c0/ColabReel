@@ -159,3 +159,119 @@ def test_persisted_turn_completes_in_background_after_client_disconnect(tmp_path
         assert finished["operation_ids"] == pending["operation_ids"]
         updated_run = read(f"{url}/api/workflows/runs/{key}")["run"]
         assert updated_run["topic"] == "后台已更新主题"
+
+
+def test_unsaved_workflow_edits_and_resolved_questions_persist_on_timeline(tmp_path):
+    release = threading.Event()
+    draft_id = "d" * 32
+    key = f"wr_{draft_id}"
+    edit_turn_id = "e" * 32
+    question_turn_id = "f" * 32
+
+    async def reply(payload, emit):
+        await asyncio.to_thread(host.tool, payload["session_id"], "studio_edit_workflow", {
+            "operations": [
+                {"op": "set_topic", "text": "未保存草稿后台主题"},
+                {"op": "add_step", "step_id": "script", "step_type": "llm_script", "name": "分镜脚本", "config": {"scene_count": 3}},
+            ],
+        })
+        await asyncio.to_thread(host.tool, payload["session_id"], "studio_request_run", {})
+        await emit({"type": "text_delta", "text": "正在后台编辑草稿"})
+        await asyncio.to_thread(release.wait, 10)
+        return "草稿已更新。"
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=fixture\ntoken=fixture-only\n")
+    app = create_app(root=tmp_path)
+
+    with (patch_env({"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), serving(app) as url,
+          stateful_model(tmp_path, runtime=app.state.runtime, url=url, turn_reply=reply) as (_, host),
+          requests.Session() as http):
+        http.trust_env = False
+        http.headers["Authorization"] = "Bearer fixture-only"
+        base = url + "/api/workflows/agent/"
+        timeline_url = f"{base}conversations/{key}/timeline"
+
+        def read(target):
+            response = http.get(target, timeout=8)
+            response.raise_for_status()
+            return response.json()
+
+        draft_workflow = {"id": "", "builtin": False, "name": "未命名工作流", "description": "", "steps": []}
+
+        # 1. Unsaved workflow edit turn disconnects mid-stream; final editor snapshot and run_request persist on /timeline.
+        with http.post(base + "turn", json={
+            "workspace": "workflow", "draft_id": draft_id, "conversation_key": key, "turn_id": edit_turn_id,
+            "topic": "原始草稿", "workflow": draft_workflow, "message": "帮我搭一个三镜工作流",
+        }, stream=True, timeout=8) as stream:
+            stream.raise_for_status()
+            for line in stream.iter_lines():
+                if json.loads(line)["type"] == "text_delta":
+                    break
+            stream.raw.close()
+
+        time.sleep(0.2)
+        assert read(timeline_url)["writing"]
+        release.set()
+
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            timeline = read(timeline_url)
+            if not timeline["writing"]:
+                break
+            time.sleep(0.1)
+        assert not timeline["writing"]
+        edit_row = timeline["exchanges"][-1]
+        assert (edit_row["id"], edit_row["state"]) == (edit_turn_id, "done")
+        assert edit_row["editor"]["topic"] == "未保存草稿后台主题"
+        assert [s["id"] for s in edit_row["editor"]["workflow"]["steps"]] == ["script"]
+        assert edit_row["run_request"] == {"step_id": "", "single_step": False}
+
+        # 2. Interactive question answered after disconnect persists resolved outcome + answers on the completed exchange.
+        with http.post(base + "turn", json={
+            "workspace": "workflow", "draft_id": draft_id, "conversation_key": key, "turn_id": question_turn_id,
+            "topic": "未保存草稿后台主题", "workflow": edit_row["editor"]["workflow"], "message": "ASK_QUESTION",
+        }, stream=True, timeout=8) as stream:
+            stream.raise_for_status()
+            for line in stream.iter_lines():
+                if json.loads(line)["type"] == "question":
+                    break
+            stream.raw.close()
+
+        live = read(timeline_url)
+        assert live["writing"]
+        pending_q = live["exchanges"][-1]["questions"][0]
+        assert pending_q["outcome"] is None
+
+        submitted = [
+            {"id": "style", "selected": ["写实"]},
+            {"id": "elements", "selected": ["雨"]},
+            {"id": "note", "selected": [], "custom": "电影质感"},
+        ]
+        ans = http.post(f"{base}conversations/{key}/answer", json={
+            "turn_id": question_turn_id,
+            "request_id": pending_q["request_id"],
+            "answers": submitted,
+        }, timeout=8)
+        ans.raise_for_status()
+        assert ans.json()["accepted"] is True
+
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            done_timeline = read(timeline_url)
+            if not done_timeline["writing"]:
+                break
+            time.sleep(0.1)
+        assert not done_timeline["writing"]
+        q_row = done_timeline["exchanges"][-1]
+        assert (q_row["id"], q_row["state"]) == (question_turn_id, "done")
+        assert len(q_row["questions"]) == 1
+        persisted_q = q_row["questions"][0]
+        assert persisted_q["request_id"] == pending_q["request_id"]
+        assert persisted_q["outcome"] == "answered"
+        assert persisted_q["answers"] == [
+            {"id": "style", "selected": ["写实"], "custom": None},
+            {"id": "elements", "selected": ["雨"], "custom": None},
+            {"id": "note", "selected": [], "custom": "电影质感"},
+        ]
+

@@ -136,6 +136,16 @@ class TimelineQuestionBatch(BaseModel):
     answers: list[AgentQuestionAnswer] | None = None
 
 
+class TimelineEditorSnapshot(BaseModel):
+    workflow: dict
+    topic: str = ""
+
+
+class TimelineRunRequest(BaseModel):
+    step_id: str = ""
+    single_step: bool = False
+
+
 class TimelineExchange(ExchangeContent):
     state: Literal["working", "done", "error", "stopped"]
     instructions: str | None = None
@@ -144,6 +154,8 @@ class TimelineExchange(ExchangeContent):
     step_id: str | None = None
     background: bool = False
     questions: list[TimelineQuestionBatch] = Field(default_factory=list)
+    editor: TimelineEditorSnapshot | None = None
+    run_request: TimelineRunRequest | None = None
 
 
 class ConversationTimeline(BaseModel):

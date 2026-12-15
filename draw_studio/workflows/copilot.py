@@ -504,10 +504,19 @@ async def turn_events(
                 if conversation_key:
                     if result["type"] == "done":
                         row.update(state="done", answer=result["message"])
+                        if not editor.run_id and editor.workspace == "workflow" and result.get("editor") is not None:
+                            row["editor"] = result["editor"]
+                        if result.get("run_request") is not None:
+                            row["run_request"] = result["run_request"]
                     else:
                         row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
                     record_operations()
                     row["proposal_ids"] = list(dict.fromkeys(editor.proposal_ids))[-2:]
+                    if live_questions:
+                        row["questions"] = [
+                            dict(batch) if batch.get("outcome") else {**batch, "outcome": "cancelled"}
+                            for batch in live_questions
+                        ]
                     if getattr(editor, "created_run_id", None):
                         row["created_run_id"] = editor.created_run_id
                     try:

@@ -226,7 +226,11 @@ export type MaskEditorHint = { source_id: string; mask_id?: string | null }
 export interface AgentTool {
   name: string; op?: unknown; ok: boolean | null; call_id?: string; code?: AgentErrorCode
 }
-export type SavedAgentExchange = Omit<Wire['TimelineExchange'], 'tools'> & { tools: AgentTool[] }
+export type SavedAgentExchange = Omit<Wire['TimelineExchange'], 'tools' | 'editor' | 'run_request'> & {
+  tools: AgentTool[]
+  editor?: EditorSnapshot | null
+  run_request?: AgentRunRequest | null
+}
 export type AgentQuestion = Wire['TimelineQuestion']
 export type AgentQuestionAnswer = Wire['AgentQuestionAnswer']
 export type AnswerAgentQuestion = Wire['AnswerAgentQuestion']
