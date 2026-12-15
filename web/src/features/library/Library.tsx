@@ -107,28 +107,65 @@ function SelBar({ visible }: { visible: Round[] }) {
   const open = useStore(s => s.openSheet)
   const load = useStore(s => s.loadRounds)
   const ask = useConfirm(s => s.ask)
+  const [busy, setBusy] = useState(false)
   const n = selected.length
-  const star = async (v: boolean) => { await api.star(selected, v); await load(); toast(v ? `已收藏 ${n} 个` : `已取消收藏 ${n} 个`, 'ok') }
+  const star = async (v: boolean) => {
+    if (!n || busy) return
+    setBusy(true)
+    try {
+      await api.star(selected, v)
+      await load()
+      toast(v ? `已收藏 ${n} 个` : `已取消收藏 ${n} 个`, 'ok')
+    } catch (e) { toast(e instanceof Error ? e.message : '操作失败', 'err') }
+    finally { setBusy(false) }
+  }
   const del = async () => {
+    if (!n || busy) return
     const starred = selected.filter(id => rounds.find(r => r.id === id)?.starred).length
-    const ok = await ask({ title: `删除 ${n} 个作品？`, body: `会移入回收站，7 天内可以恢复。${starred ? `<br><b>其中 ${starred} 个是收藏的。</b>` : ''}`, ok: '删除', danger: true })
+    const ok = await ask({
+      title: `删除 ${n} 个作品？`,
+      body: (
+        <>
+          会移入回收站，7 天内可以恢复。
+          {starred > 0 && (
+            <>
+              <br />
+              <strong>其中 {starred} 个是收藏的。</strong>
+            </>
+          )}
+        </>
+      ),
+      ok: '删除',
+      danger: true,
+    })
     if (!ok) return
-    const r = await api.deleteRounds(selected)
-    useStore.setState({ selected: [] }); await load()
-    toast(`已删除 ${r.deleted.length} 个`, 'ok', { label: '撤销', fn: async () => { await api.restore(r.deleted); await load() } })
+    setBusy(true)
+    try {
+      const r = await api.deleteRounds(selected)
+      useStore.setState({ selected: [] })
+      await load()
+      toast(`已删除 ${r.deleted.length} 个`, 'ok', {
+        label: '撤销',
+        fn: async () => {
+          try { await api.restore(r.deleted); await load() }
+          catch (err) { useStore.getState().toast(err instanceof Error ? err.message : '恢复失败', 'err') }
+        },
+      })
+    } catch (e) { toast(e instanceof Error ? e.message : '删除失败', 'err') }
+    finally { setBusy(false) }
   }
   const imgs = selected.filter(id => rounds.find(r => r.id === id)?.kind === 'image')
   return (
     <div className="selbar">
       <b className="tabular">已选 {n}</b>
-      <button className="btn sm ghost" onClick={() => useStore.setState({ selected: visible.map(r => r.id) })}>全选</button>
-      <button className="btn sm ghost" onClick={() => useStore.setState({ selected: [] })}>清除</button>
+      <button className="btn sm ghost" disabled={busy} onClick={() => useStore.setState({ selected: visible.map(r => r.id) })}>全选</button>
+      <button className="btn sm ghost" disabled={busy} onClick={() => useStore.setState({ selected: [] })}>清除</button>
       <span className="grow" />
-      <button className="btn sm" disabled={imgs.length !== 2} title="选两张图片" onClick={() => open('compare', { a: imgs[0], b: imgs[1] })}>对比</button>
-      <button className="btn sm" disabled={!n} onClick={() => star(true)}>收藏</button>
-      <button className="btn sm" disabled={!n} onClick={() => star(false)}>取消收藏</button>
-      <button className="btn sm danger" disabled={!n} onClick={del}>删除</button>
-      <button className="btn sm primary" onClick={() => useStore.setState({ selecting: false, selected: [] })}>完成</button>
+      <button className="btn sm" disabled={busy || imgs.length !== 2} title="选两张图片" onClick={() => open('compare', { a: imgs[0], b: imgs[1] })}>对比</button>
+      <button className="btn sm" disabled={busy || !n} onClick={() => void star(true)}>收藏</button>
+      <button className="btn sm" disabled={busy || !n} onClick={() => void star(false)}>取消收藏</button>
+      <button className="btn sm danger" disabled={busy || !n} onClick={() => void del()}>删除</button>
+      <button className="btn sm primary" disabled={busy} onClick={() => useStore.setState({ selecting: false, selected: [] })}>完成</button>
     </div>
   )
 }

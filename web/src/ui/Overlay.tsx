@@ -5,6 +5,7 @@ import { useEffect, useId, useState, type ReactNode } from 'react'
 import { create } from 'zustand'
 import { cx } from '../lib/util'
 import { fade, instant, spring } from './motion'
+import { NumericInput } from './NumericInput'
 import { ResizeHandle } from './ResizeHandle'
 
 export function Scrim({ onClose, children, align = 'center' }: { onClose: () => void; children: ReactNode; align?: 'center' | 'end' }) {
@@ -41,24 +42,46 @@ export function Modal({ title, icon, onClose, children, foot, wide }: { title: s
 }
 
 export function Drawer({ title, icon, onClose, children }: { title: string; icon?: ReactNode; onClose: () => void; children: ReactNode }) {
+  const reduce = useReducedMotion()
   return (
     <Scrim onClose={onClose} align="end">
-      <aside className="drawer glass" role="dialog" aria-modal="true" aria-label={title}>
+      <motion.aside className="drawer glass" role="dialog" aria-modal="true" aria-label={title}
+        initial={reduce ? false : { opacity: 0, x: 24 }}
+        animate={{ opacity: 1, x: 0 }}
+        exit={reduce ? { opacity: 0 } : { opacity: 0, x: 24 }}
+        transition={reduce ? instant : spring}>
         <ResizeHandle panel="drawer" edge="left" label={`调整${title}抽屉宽度`} />
         <header className="mh"><span className="mh-ic">{icon}</span><h3>{title}</h3><span className="grow" /><button className="iconbtn" onClick={onClose} aria-label="关闭"><X size={16} /></button></header>
         <div className="mb">{children}</div>
-      </aside>
+      </motion.aside>
     </Scrim>
   )
 }
 
 /* 确认框：命令式调用，返回 Promise<boolean> */
-interface ConfirmState { open: boolean; title: string; body: string; ok: string; danger: boolean; resolve?: (v: boolean) => void }
-export const useConfirm = create<ConfirmState & { ask: (o: Partial<ConfirmState>) => Promise<boolean>; answer: (v: boolean) => void }>(set => ({
-  open: false, title: '', body: '', ok: '确定', danger: false,
-  ask: o => new Promise(resolve => set({ open: true, title: o.title || '确认？', body: o.body || '', ok: o.ok || '确定', danger: !!o.danger, resolve })),
-  answer: v => set(s => { s.resolve?.(v); return { open: false } }),
+interface ConfirmState {
+  open: boolean
+  title: string
+  body: ReactNode
+  ok: string
+  danger: boolean
+  resolve?: (v: boolean) => void
+}
+type ConfirmOptions = Partial<Omit<ConfirmState, 'open' | 'resolve'>>
+
+export const useConfirm = create<ConfirmState & { ask: (o: ConfirmOptions) => Promise<boolean>; answer: (v: boolean) => void }>((set, get) => ({
+  open: false, title: '', body: null, ok: '确定', danger: false,
+  ask: o => new Promise(resolve => {
+    const previous = get().resolve
+    if (previous) previous(false)
+    set({ open: true, title: o.title || '确认？', body: o.body ?? null, ok: o.ok || '确定', danger: !!o.danger, resolve })
+  }),
+  answer: v => set(s => {
+    s.resolve?.(v)
+    return { open: false, resolve: undefined }
+  }),
 }))
+
 export function ConfirmHost() {
   const c = useConfirm()
   return (
@@ -66,7 +89,7 @@ export function ConfirmHost() {
       {c.open && (
         <Modal title={c.title} onClose={() => c.answer(false)}
           foot={<><button className="btn" onClick={() => c.answer(false)}>取消</button><button className={cx('btn', c.danger ? 'solid-danger' : 'primary')} onClick={() => c.answer(true)}>{c.ok}</button></>}>
-          <p className="confirm-body" dangerouslySetInnerHTML={{ __html: c.body }} />
+          <p className="confirm-body">{c.body}</p>
         </Modal>
       )}
     </AnimatePresence>
@@ -92,7 +115,16 @@ export function Slider({ min, max, step = 1, value, onChange, suffix, label }: {
   return (
     <div className="slider">
       <input type="range" aria-label={label} min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} />
-      <input type="number" aria-label={label} min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} />
+      <NumericInput
+        aria-label={label}
+        min={min}
+        max={max}
+        step={step}
+        integer={Number.isInteger(step)}
+        emptyValue={value}
+        value={value}
+        onCommit={next => { if (next !== undefined) onChange(next) }}
+      />
       {suffix && <span className="dim suf">{suffix}</span>}
     </div>
   )
@@ -114,8 +146,12 @@ export function Empty({ icon, title, text, action }: { icon: ReactNode; title: s
   return <div className="empty-state">{icon}<h3>{title}</h3>{text && <p>{text}</p>}{action}</div>
 }
 
-export function useTick(ms = 1000) {
+export function useTick(ms = 1000, enabled = true) {
   const [t, setT] = useState(0)
-  useEffect(() => { const id = setInterval(() => setT(v => v + 1), ms); return () => clearInterval(id) }, [ms])
+  useEffect(() => {
+    if (!enabled) return
+    const id = window.setInterval(() => setT(v => v + 1), ms)
+    return () => window.clearInterval(id)
+  }, [ms, enabled])
   return t
 }

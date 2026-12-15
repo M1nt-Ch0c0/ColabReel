@@ -22,6 +22,7 @@ function RouteForm({ initial, done }: { initial: ProxyProfile | null; done: () =
   }, [])
   return <form ref={form} className="proxy-form" onSubmit={async e => {
     e.preventDefault()
+    if (saving) return
     setSaving(true)
     try {
       applyState(await api.proxy.save({ id: initial?.id, label: label.trim(), url: url.trim() || undefined }))
@@ -65,18 +66,20 @@ export function ProxyBox() {
   const [busy, setBusy] = useState(false)
   if (!px) return null
   const perform = async (action: () => Promise<void>) => {
+    if (busy) return
     setBusy(true)
     try { await action() }
     catch (e) { toast(e instanceof Error ? e.message : '线路操作失败', 'err') }
     finally { setBusy(false) }
   }
-  const select = (id: string) => perform(async () => { applyState(await api.proxy.set(id)); toast('出口已切换', 'ok') })
-  const test = (id: string) => perform(async () => {
+  const select = (id: string) => void perform(async () => { applyState(await api.proxy.set(id)); toast('出口已切换', 'ok') })
+  const test = (id: string) => void perform(async () => {
     const r = await api.proxy.test(id)
     toast(r.ok ? `连通 · ${r.loc} ${r.colo} · ${r.ms}ms` : r.error, r.ok ? 'ok' : 'err')
     await refresh()
   })
   const remove = async (p: ProxyProfile) => {
+    if (busy) return
     if (!(await ask({ title: `删除「${p.label}」？`, body: '将删除这条线路保存的地址与凭据。', ok: '删除', danger: true }))) return
     await perform(async () => { applyState(await api.proxy.remove(p.id)); toast('线路已删除', 'ok') })
   }
@@ -95,7 +98,7 @@ export function ProxyBox() {
           {!active && <button className="btn sm ghost" disabled={busy} onClick={() => select(p.id)}>使用</button>}
           <button className="btn sm ghost" disabled={busy} onClick={() => test(p.id)}>测试</button>
           <button className="iconbtn sm" title="编辑线路" disabled={busy} onClick={() => setEditing(p)}><Pencil size={14}/></button>
-          <button className="iconbtn sm" title="删除线路" disabled={busy} onClick={() => remove(p)}><Trash2 size={14}/></button>
+          <button className="iconbtn sm" title="删除线路" disabled={busy} onClick={() => void remove(p)}><Trash2 size={14}/></button>
         </div></div>
     })}</div>
     {editing ? <RouteForm key={editing === 'new' ? 'new' : editing.id} initial={editing === 'new' ? null : editing}

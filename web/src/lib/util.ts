@@ -103,7 +103,14 @@ export function migrateLocalStorage() {
 }
 
 export function lsGet<T>(key: string, fallback: T): T {
-  try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback } catch { return fallback }
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw == null) return fallback
+    const parsed = JSON.parse(raw) as T | null | undefined
+    return parsed ?? fallback
+  } catch {
+    return fallback
+  }
 }
 export function lsSet(key: string, v: unknown) {
   try { localStorage.setItem(key, JSON.stringify(v)) } catch { /* 私密窗口或被禁用 */ }
@@ -111,25 +118,4 @@ export function lsSet(key: string, v: unknown) {
 
 export async function copyText(t: string): Promise<boolean> {
   try { await navigator.clipboard.writeText(t); return true } catch { return false }
-}
-
-/** 解析 HF 链接，仅用于前端即时预览；以后端 /api/comfy/parse-link 为准 */
-export function parseHfLink(raw: string): { repo: string; file: string; fmt: string } | null {
-  const s = raw.trim()
-  if (!s) return null
-  let m = s.match(/huggingface\.co\/([^/]+\/[^/]+)\/(?:blob|resolve)\/[^/]+\/(.+?)(?:\?|$)/)
-  if (m) return { repo: m[1], file: m[2], fmt: fmtOf(m[2]) }
-  m = s.match(/^([\w.-]+\/[\w.-]+)\s*::\s*(.+)$/)
-  if (m) return { repo: m[1], file: m[2], fmt: fmtOf(m[2]) }
-  if (/^https?:\/\//.test(s)) { const f = s.split('?')[0].split('/').pop() || ''; return { repo: '直链', file: f, fmt: fmtOf(f) } }
-  return null
-}
-function fmtOf(f: string) {
-  const l = f.toLowerCase()
-  if (l.endsWith('.gguf')) return 'GGUF'
-  if (l.includes('nvfp4')) return 'NVFP4'
-  if (l.includes('fp8')) return 'FP8'
-  if (l.includes('bf16')) return 'BF16'
-  if (l.includes('fp16')) return 'FP16'
-  return l.endsWith('.safetensors') ? 'safetensors' : '文件'
 }

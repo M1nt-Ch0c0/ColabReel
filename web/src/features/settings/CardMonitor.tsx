@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../../api/client'
 import type { ColabSession, ResourceReport } from '../../api/types'
 import './card-monitor.css'
@@ -13,12 +13,16 @@ function useResources(endpoint: string) {
   const [report, setReport] = useState<ResourceReport>()
   const [failed, setFailed] = useState(false)
   const [samples, setSamples] = useState<Sample[]>([])
-  const lastOnlineRef = useRef<{ reading: Reading; at: number } | null>(null)
+  const [lastOnline, setLastOnline] = useState<{ reading: Reading; at: number } | null>(null)
+  const [tickNow, setTickNow] = useState(() => Date.now())
 
   useEffect(() => {
-    lastOnlineRef.current = null
+    setReport(undefined)
+    setFailed(false)
+    setSamples([])
+    setLastOnline(null)
     let controller: AbortController | null = null
-    let timer: number
+    let timer: number | undefined
     let disposed = false
     let gap = false
 
@@ -28,26 +32,38 @@ function useResources(endpoint: string) {
       controller = request
       try {
         const data = await api.colab.resources(endpoint, request.signal)
-        if (request.signal.aborted) return
+        if (request.signal.aborted || disposed) return
+        const nowMs = Date.now()
+        setTickNow(nowMs)
         setReport(data)
         setFailed(false)
         const reading = data.reading
         if (reading?.status === 'online' && reading.sampled_at != null) {
-          lastOnlineRef.current = { reading, at: Date.now() }
-          const current = { at: reading.sampled_at, gap, gpu: gpuUsage(reading),
-            vram: percent(vram(reading)), ram: percent(ram(reading)) }
+          setLastOnline({ reading, at: nowMs })
+          const current = {
+            at: reading.sampled_at,
+            gap,
+            gpu: gpuUsage(reading),
+            vram: percent(vram(reading)),
+            ram: percent(ram(reading)),
+          }
           gap = false
           setSamples(previous => previous.at(-1)?.at === current.at ? previous : [
-            ...previous.filter(s => s.at >= current.at - WINDOW_SECONDS && s.at < current.at), current,
+            ...previous.filter(s => s.at >= current.at - WINDOW_SECONDS && s.at < current.at),
+            current,
           ])
         } else {
           if (data.state === 'released' || data.state === 'not_connected' || reading?.status === 'access_denied') {
-            lastOnlineRef.current = null
+            setLastOnline(null)
           }
           gap = true
         }
       } catch {
-        if (!request.signal.aborted) { gap = true; setFailed(true) }
+        if (!request.signal.aborted && !disposed) {
+          gap = true
+          setTickNow(Date.now())
+          setFailed(true)
+        }
       } finally {
         if (controller === request) {
           controller = null
@@ -64,6 +80,7 @@ function useResources(endpoint: string) {
       window.clearTimeout(timer)
       if (!controller && !document.hidden) {
         setReport(undefined)
+        setFailed(false)
         void poll()
       }
     }
@@ -83,7 +100,7 @@ function useResources(endpoint: string) {
       window.removeEventListener('pageshow', resume)
     }
   }, [endpoint])
-  return { report, failed, samples, lastOnline: lastOnlineRef.current }
+  return { report, failed, samples, lastOnline, tickNow }
 }
 
 const kernelLabels: Record<Reading['kernel'], string> = {
@@ -151,10 +168,10 @@ function HistoryLine({ samples, metric }: { samples: Sample[]; metric: 'gpu' | '
 export function CardMonitor({ session, sessions, select }: {
   session: ColabSession; sessions: ColabSession[]; select: (endpoint: string) => void
 }) {
-  const { report, failed, samples, lastOnline } = useResources(session.endpoint)
+  const { report, failed, samples, lastOnline, tickNow } = useResources(session.endpoint)
   const reading = failed ? undefined : report?.reading ?? undefined
   const busyMiss = reading?.status === 'metrics_unavailable' && (reading.kernel === 'busy' || !!report?.job_stage)
-  const heldFresh = lastOnline != null && Date.now() - lastOnline.at <= BUSY_TELEMETRY_GRACE_MS
+  const heldFresh = lastOnline != null && tickNow - lastOnline.at <= BUSY_TELEMETRY_GRACE_MS
     && (busyMiss || (failed && report?.state === 'held'))
   const current = reading?.status === 'online' ? reading : heldFresh ? lastOnline.reading : undefined
   const utilization = current ? gpuUsage(current) : null
@@ -165,6 +182,7 @@ export function CardMonitor({ session, sessions, select }: {
     : report?.state === 'not_connected' ? 'Colab 未连接'
     : reading && reading.status !== 'online' ? readingErrors[reading.status]
     : report?.job_stage && stageLabels[report.job_stage] || (reading ? kernelLabels[reading.kernel] : '正在读取')
+  const activityText = __MOCK__ ? `模拟数据 · ${activity}` : activity
   const updated = current?.sampled_at == null ? undefined : time.format(current.sampled_at * 1000)
   const metrics = [
     { id: 'gpu', label: 'GPU', name: 'GPU 利用率（多设备取平均）', value: utilization != null ? `${number.format(utilization)}%` : '—' },
@@ -176,7 +194,7 @@ export function CardMonitor({ session, sessions, select }: {
       {sessions.length > 1 ? <select aria-label="监控实例" value={session.endpoint} onChange={event => select(event.target.value)}>
         {sessions.map((item, index) => <option key={item.endpoint} value={item.endpoint} title={item.endpoint}>{index + 1} · {item.gpu}</option>)}
       </select> : <b>{session.gpu}</b>}
-      <span className="resource-activity" role="status" title={updated ? `${activity} · 采样于 ${updated}` : activity}>{__MOCK__ ? '模拟数据' : activity}</span>
+      <span className="resource-activity" role="status" title={updated ? `${activityText} · 采样于 ${updated}` : activityText}>{activityText}</span>
     </div>
     <dl className="resource-metrics" aria-label="最近 2 分钟，每 5 秒采样">
       {metrics.map(({ id, label, name, value }) => <div className={`resource-metric resource-${id}`} key={id} title={name}>

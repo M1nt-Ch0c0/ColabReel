@@ -2,26 +2,51 @@ import type { Limits, VideoWorkflow, VideoWorkflowInfo } from '../api/types'
 import { cx } from '../lib/util'
 import { Field, Seg, Slider } from './Overlay'
 
-const IMAGE_SIZES: [string, number, number][] = [['1:1', 1024, 1024], ['2:3', 768, 1152], ['3:2', 1152, 768], ['3:4', 896, 1152], ['4:3', 1152, 896], ['9:16', 768, 1344], ['16:9', 1344, 768], ['2:3 高清', 1024, 1536], ['3:2 高清', 1536, 1024]]
-const VIDEO_SIZES: [string, number, number][] = [['16:9 横', 1280, 768], ['9:16 竖', 768, 1280], ['1:1', 768, 768], ['预览', 512, 768]]
-const FRAMES: [number, string][] = [[124, '5 秒'], [175, '7 秒'], [243, '10 秒'], [345, '14 秒']]
+interface SizePreset {
+  readonly label: string
+  readonly width: number
+  readonly height: number
+  readonly matchRatio: boolean
+}
+
+const IMAGE_SIZES: readonly SizePreset[] = [
+  { label: '1:1', width: 1024, height: 1024, matchRatio: true },
+  { label: '2:3', width: 768, height: 1152, matchRatio: true },
+  { label: '3:2', width: 1152, height: 768, matchRatio: true },
+  { label: '3:4', width: 896, height: 1152, matchRatio: true },
+  { label: '4:3', width: 1152, height: 896, matchRatio: true },
+  { label: '9:16', width: 768, height: 1344, matchRatio: true },
+  { label: '16:9', width: 1344, height: 768, matchRatio: true },
+  { label: '2:3 高清', width: 1024, height: 1536, matchRatio: false },
+  { label: '3:2 高清', width: 1536, height: 1024, matchRatio: false },
+]
+
+const VIDEO_SIZES: readonly SizePreset[] = [
+  { label: '16:9 横', width: 1280, height: 768, matchRatio: true },
+  { label: '9:16 竖', width: 768, height: 1280, matchRatio: true },
+  { label: '1:1', width: 768, height: 768, matchRatio: true },
+  { label: '预览', width: 512, height: 768, matchRatio: false },
+]
+
+const FRAMES: readonly [number, string][] = [[124, '5 秒'], [175, '7 秒'], [243, '10 秒'], [345, '14 秒']]
 
 export function SizePresets({ video, width, height, change }: {
   video: boolean; width: number; height: number; change: (width: number, height: number) => void
 }) {
   const presets = video ? VIDEO_SIZES : IMAGE_SIZES
-  const exactIndex = presets.findIndex(([, w, h]) => width === w && height === h)
+  const exactIndex = presets.findIndex(p => width === p.width && height === p.height)
   const ratioIndex = exactIndex < 0 && width > 0 && height > 0
-    ? presets.findIndex(([label, w, h]) => !label.includes('高清') && !label.includes('预览') && width * h === height * w)
+    ? presets.findIndex(p => p.matchRatio && width * p.height === height * p.width)
     : -1
   const activeIndex = exactIndex >= 0 ? exactIndex : ratioIndex
   return <div className="chips" role="group" aria-label="画幅">
-    {presets.map(([label, w, h], idx) => {
+    {presets.map((p, idx) => {
       const on = idx === activeIndex
-      return <button key={label} type="button"
+      return <button key={p.label} type="button"
         className={cx('chip', on && 'on')} aria-pressed={on}
-        title={w + ' × ' + h} onClick={() => change(w, h)}>
-        <i className="ar" style={{ width: Math.round(w / Math.max(w, h) * 13), height: Math.round(h / Math.max(w, h) * 13) }} />{label}
+        data-width={p.width} data-height={p.height}
+        title={`${p.width} × ${p.height}`} onClick={() => change(p.width, p.height)}>
+        <i className="ar" style={{ width: Math.round(p.width / Math.max(p.width, p.height) * 13), height: Math.round(p.height / Math.max(p.width, p.height) * 13) }} />{p.label}
       </button>
     })}
   </div>
