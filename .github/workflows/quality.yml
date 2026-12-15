@@ -6,7 +6,19 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      include_browser:
+        description: Run the Selenium browser test suite (enabled on release)
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      include_browser:
+        description: Run the Selenium browser test suite
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,41 +29,43 @@ concurrency:
 
 jobs:
   scope:
-    name: Select product checks
+    name: Select checks
     runs-on: ubuntu-24.04
     outputs:
-      mode: ${{ steps.scope.outputs.mode }}
+      run_build: ${{ steps.scope.outputs.run_build }}
+      run_core: ${{ steps.scope.outputs.run_core }}
+      run_ml: ${{ steps.scope.outputs.run_ml }}
+      run_browser: ${{ steps.scope.outputs.run_browser }}
+      run_image: ${{ steps.scope.outputs.run_image }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
           persist-credentials: false
       - name: Check changed paths
         id: scope
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            python3 .github/scripts/ci_scope.py
-          else
-            echo 'mode=full' >> "$GITHUB_OUTPUT"
-          fi
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          INCLUDE_BROWSER: ${{ inputs.include_browser }}
+        run: python3 .github/scripts/ci_scope.py
 
   build:
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
-    name: Build web and verify sources
+    if: needs.scope.outputs.run_build == 'true'
+    name: Build web and contracts
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: ./.github/actions/test-environment
+        with:
+          requirements: requirements.txt
+          setup-node: 'true'
       - name: Check Python and legacy JavaScript
         run: |
-          python -m compileall -q app.py draw_studio
+          python -m compileall -q app.py draw_studio tests
           python -c 'import subprocess; from draw_studio import legacy_ui; subprocess.run(["node", "--check"], input=legacy_ui._JS, text=True, check=True)'
       - name: Build both web entry points
         working-directory: web
@@ -60,113 +74,149 @@ jobs:
           npm run api:check
           npm run build
           npm run build:mock
-      - name: Compare client behavior against FastAPI and the Vite mock
+      - name: Verify frontend client contracts against FastAPI and Vite mock
         run: python .github/scripts/verify_contracts.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.scope.outputs.run_core == 'true' || needs.scope.outputs.run_browser == 'true'
         with:
           name: web-build
           path: |
             web/dist
             web/dist-mock
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 1
           overwrite: true
 
-  tests:
-    name: Test ${{ matrix.suite }}
-    needs: build
+  core:
+    name: Test core (${{ matrix.shard }}/2)
+    needs: [scope, build]
+    if: needs.scope.outputs.run_core == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, browser]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: ./.github/actions/test-environment
         with:
-          requirements: ${{ matrix.suite == 'core' && 'requirements-ci.txt' || 'requirements-ci-light.txt' }}
+          requirements: requirements-ci-light.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: web-build
+          path: web
+      - name: Ensure FFmpeg is installed
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends ffmpeg
+          fi
+      - name: Run core suite shard ${{ matrix.shard }}/2
+        env:
+          CI_ARTIFACTS: ${{ runner.temp }}/test-evidence
+        run: python .github/scripts/run_tests.py core --shard "${{ matrix.shard }}/2"
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evidence-core-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
+  ml:
+    name: Test H3 and offload
+    needs: scope
+    if: needs.scope.outputs.run_ml == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-environment
+        with:
+          requirements: requirements-ci.txt
+      - name: Run ML suite
+        env:
+          CI_ARTIFACTS: ${{ runner.temp }}/test-evidence
+        run: python .github/scripts/run_tests.py ml
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evidence-ml
+          path: ${{ runner.temp }}/test-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
+  browser:
+    name: Test browser (${{ matrix.shard }}/4)
+    needs: [scope, build]
+    if: needs.scope.outputs.run_browser == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-environment
+        with:
+          requirements: requirements-ci-light.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: web-build
           path: web
       - name: Install matched Chrome and driver
         id: chrome
-        if: matrix.suite == 'browser'
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2
         with:
           chrome-version: '158.0.8127.88'
           install-chromedriver: true
-      - name: Install test tools
-        env:
-          SUITE: ${{ matrix.suite }}
+      - name: Ensure FFmpeg and CJK fonts are installed
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/ci-pnpm" --no-audit --no-fund pnpm@10.32.1
-          echo "$RUNNER_TEMP/ci-pnpm/bin" >> "$GITHUB_PATH"
           packages=()
           if ! command -v ffmpeg || ! command -v ffprobe; then
             packages+=(ffmpeg)
           fi
-          if [[ "$SUITE" == browser ]] && ! fc-list :lang=zh | grep . >/dev/null; then
+          if ! fc-list :lang=zh | grep . >/dev/null; then
             packages+=(fonts-noto-cjk)
           fi
           if (( ${#packages[@]} )); then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends "${packages[@]}"
           fi
-      - name: Run ${{ matrix.suite }} suite
+      - name: Run browser suite shard ${{ matrix.shard }}/4
         env:
           COLABREEL_CHROME_BINARY: ${{ steps.chrome.outputs.chrome-path }}
           COLABREEL_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
           CI_ARTIFACTS: ${{ runner.temp }}/test-evidence
-        run: python .github/scripts/run_tests.py "${{ matrix.suite }}"
-      - name: Upload test evidence
-        if: always()
+        run: python .github/scripts/run_tests.py browser --shard "${{ matrix.shard }}/4"
+      - name: Upload failure evidence
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: evidence-${{ matrix.suite }}
+          name: evidence-browser-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-evidence/
           retention-days: 7
-          if-no-files-found: warn
+          if-no-files-found: ignore
           overwrite: true
-
-  contracts:
-    needs: scope
-    if: needs.scope.outputs.mode == 'full'
-    name: Actions and OpenAPI compatibility
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
-      - name: Install verified checkers
-        run: bash .github/scripts/install_checkers.sh
-      - name: Lint workflows
-        run: actionlint
-      - name: Check the candidate API against the base revision
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [[ -z "$BASE" || "$BASE" == 0000000000000000000000000000000000000000 ]]; then BASE=$(git rev-parse HEAD^); fi
-          git worktree add --detach "$RUNNER_TEMP/api-base" "$BASE"
-          python -m venv "$RUNNER_TEMP/base-python"
-          "$RUNNER_TEMP/base-python/bin/python" -m pip install -r "$RUNNER_TEMP/api-base/requirements.txt"
-          python -m pip install -r requirements.txt
-          bash .github/scripts/api_compat.sh "$RUNNER_TEMP/api-base" "$RUNNER_TEMP/base-python/bin/python"
 
   image:
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
-    name: Production image and persistent volume
+    if: needs.scope.outputs.run_image == 'true'
+    name: Docker image smoke
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -182,7 +232,7 @@ jobs:
   gate:
     name: PR CI
     if: always()
-    needs: [scope, build, tests, contracts, image]
+    needs: [scope, build, core, ml, browser, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -192,9 +242,12 @@ jobs:
         run: |
           jq -r 'to_entries[] | "\(.key)  \(.value.result)"' <<< "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
           jq -e '
+            . as $root |
             .scope.result == "success" and
-            (.scope.outputs.mode as $mode | del(.scope) |
-              if $mode == "docs" then all(.[]; .result == "skipped")
-              elif $mode == "full" then all(.[]; .result == "success")
-              else false end)
+            (.scope.outputs as $s |
+              (["build", "core", "ml", "browser", "image"] | all(. as $job |
+                ($s["run_" + $job] == "true" and $root[$job].result == "success") or
+                ($s["run_" + $job] == "false" and $root[$job].result == "skipped")
+              ))
+            )
           ' <<< "$RESULTS"

@@ -18,6 +18,8 @@ env:
 jobs:
   test:
     uses: ./.github/workflows/quality.yml
+    with:
+      include_browser: true
     permissions:
       contents: read
 
