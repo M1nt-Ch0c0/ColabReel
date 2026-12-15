@@ -2237,6 +2237,18 @@ export interface components {
             /** Profile */
             profile?: string | null;
         };
+        /** TimelineEditorSnapshot */
+        TimelineEditorSnapshot: {
+            /** Workflow */
+            workflow: {
+                [key: string]: unknown;
+            };
+            /**
+             * Topic
+             * @default
+             */
+            topic?: string;
+        };
         /** TimelineExchange */
         TimelineExchange: {
             /** Id */
@@ -2277,6 +2289,59 @@ export interface components {
              * @default false
              */
             background?: boolean;
+            /** Questions */
+            questions?: components["schemas"]["TimelineQuestionBatch"][];
+            editor?: components["schemas"]["TimelineEditorSnapshot"] | null;
+            run_request?: components["schemas"]["TimelineRunRequest"] | null;
+        };
+        /** TimelineQuestion */
+        TimelineQuestion: {
+            /** Id */
+            id: string;
+            /** Question */
+            question: string;
+            /** Header */
+            header?: string | null;
+            /** Detail */
+            detail?: string | null;
+            /** Options */
+            options: components["schemas"]["TimelineQuestionOption"][];
+            /**
+             * Multi Select
+             * @default false
+             */
+            multi_select?: boolean;
+        };
+        /** TimelineQuestionBatch */
+        TimelineQuestionBatch: {
+            /** Request Id */
+            request_id: string;
+            /** Questions */
+            questions: components["schemas"]["TimelineQuestion"][];
+            /** Outcome */
+            outcome?: ("answered" | "cancelled") | null;
+            /** Answers */
+            answers?: components["schemas"]["AgentQuestionAnswer"][] | null;
+        };
+        /** TimelineQuestionOption */
+        TimelineQuestionOption: {
+            /** Label */
+            label: string;
+            /** Description */
+            description?: string | null;
+        };
+        /** TimelineRunRequest */
+        TimelineRunRequest: {
+            /**
+             * Step Id
+             * @default
+             */
+            step_id?: string;
+            /**
+             * Single Step
+             * @default false
+             */
+            single_step?: boolean;
         };
         /** TokenState */
         TokenState: {
