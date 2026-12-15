@@ -60,7 +60,7 @@ export function SamplingFields({ video, steps, cfg, limits, change }: {
       <Slider label="采样步数" min={limits?.steps_min ?? 2} max={limits?.steps_max ?? 60} value={steps} onChange={v => change({ steps: v })} />
     </Field>
     <Field label="CFG" hint="提示词遵循强度，Turbo 通常 1.0">
-      <Slider label="CFG" min={limits?.cfg_min ?? 1} max={limits?.cfg_max ?? 12} step={0.5} value={cfg} onChange={v => change({ cfg: v })} />
+      <Slider label="CFG" min={limits?.cfg_min ?? 1} max={limits?.cfg_max ?? 12} step={0.5} precision={2} value={cfg} onChange={v => change({ cfg: v })} />
     </Field>
   </>
 }

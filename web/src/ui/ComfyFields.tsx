@@ -43,7 +43,7 @@ export function ComfyFields({ draft, patch }: {
         <NumericInput
           min={0.05}
           max={1}
-          step={0.05}
+          precision={3}
           placeholder="默认 1.0"
           aria-label="重绘幅度（Denoise）"
           value={draft.comfyDenoise}

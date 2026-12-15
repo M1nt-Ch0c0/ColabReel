@@ -12,11 +12,13 @@ import { normalizeVideoModel } from '../../lib/hfLinks'
 import { ago, clock, cx, now, ratio, rid } from '../../lib/util'
 import { comfyDraftFields, useStore } from '../../store/store'
 import { fade, instant } from '../../ui/motion'
+import { roundHalfToEven } from '../../ui/NumericInput'
 import { useConfirm, useTick } from '../../ui/Overlay'
 
 const STAGES: [Job['stage'], string][] = [['provisioning', '申请实例'], ['uploading', '上传参数'], ['generating', '采样'], ['downloading', '回传']]
 const EMPTY_QUEUE: Job[] = []
 const VALID_VIDEO_WORKFLOWS = new Set<VideoWorkflow>(['t2va', 'fl2va', 'ref2va'])
+let reuseRequestSeq = 0
 
 export function Stage() {
   const status = useStore(s => s.status)
@@ -259,6 +261,12 @@ function ActionBar({ round }: { round: Round }) {
   const setVideoRef = useStore(s => s.setVideoRef)
   const videoRefBusy = useStore(s => s.videoRefBusy)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const star = async () => {
     if (busy) return
@@ -287,20 +295,49 @@ function ActionBar({ round }: { round: Round }) {
   }
   const reuse = async () => {
     if (busy) return
+    const m = round
+    const requestSeq = ++reuseRequestSeq
+    const start = useStore.getState()
+    const startDraftRevision = start.draftRevision
+    const startWorkspace = start.workspace
+    const startViewing = start.viewing
+    const startDirtyNumeric = typeof document !== 'undefined'
+      ? document.querySelector<HTMLInputElement>('[data-numeric-dirty="true"]')
+      : null
+    const startDirtyValue = startDirtyNumeric?.value ?? null
+    const isReuseCurrent = () => {
+      if (!mountedRef.current || requestSeq !== reuseRequestSeq) return false
+      const current = useStore.getState()
+      if (current.draftRevision !== startDraftRevision) return false
+      if (current.workspace !== startWorkspace) return false
+      if (current.viewing !== startViewing || current.viewing !== m.id) return false
+      const currentDirtyNumeric = typeof document !== 'undefined'
+        ? document.querySelector<HTMLInputElement>('[data-numeric-dirty="true"]')
+        : null
+      if (currentDirtyNumeric && (currentDirtyNumeric !== startDirtyNumeric || currentDirtyNumeric.value !== startDirtyValue)) {
+        return false
+      }
+      return true
+    }
     setBusy(true)
     try {
-      const m = round
       let mask: EditMask | null = null
       let width = m.width || 768, height = m.height || 1152
       if (m.edit_source_id) {
         try {
           const record = await api.roundMeta(m.id)
+          if (!isReuseCurrent()) return
           mask = record.meta.edit_mask as EditMask
           if (!mask || !useStore.getState().rounds.some(r => r.id === mask!.source_id)) throw new Error('局部改图的原图已移除，请从回收站恢复后再复用')
           width = Number(record.meta.sampling_width) || width
           height = Number(record.meta.sampling_height) || height
-        } catch (e) { toast(e instanceof Error ? e.message : '选区读取失败', 'err'); return }
+        } catch (e) {
+          if (!isReuseCurrent()) return
+          toast(e instanceof Error ? e.message : '选区读取失败', 'err')
+          return
+        }
       }
+      if (!isReuseCurrent()) return
       const cfg = useStore.getState().cfg
       const comfy = m.kind === 'image' && m.engine === 'comfyui' ? comfyDraftFields(m.comfy) : null
       const videoModelRes = m.kind === 'video' && m.model
@@ -350,7 +387,7 @@ function ActionBar({ round }: { round: Round }) {
         toast('已填回可用参数，请补齐历史记录中缺少的模型链接', 'err')
       } else toast(`已填回 ${rid(round.id)} 的参数`, 'ok')
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
   const asRef = async (slot: 'first' | 'last', opts?: { prepend?: boolean }) => {
@@ -384,7 +421,7 @@ function ActionBar({ round }: { round: Round }) {
     const framesMax = lim?.frames_max ?? 345
     const w = round.width || 1280, h = round.height || 768
     const scale = Math.min(sizeMax / Math.max(w, h), Math.max(1, sizeMin / Math.min(w, h)))
-    const fit = (n: number) => Math.max(sizeMin, Math.min(sizeMax, Math.round(n * scale / sizeStep) * sizeStep))
+    const fit = (n: number) => Math.max(sizeMin, Math.min(sizeMax, roundHalfToEven(n * scale / sizeStep) * sizeStep))
     const rawFrames = round.num_frames || (round.media_duration_s ? 5 + 17 * Math.ceil((round.media_duration_s * 24 - 5) / 17) : 0)
     patch({
       workflow: 'ref2va',

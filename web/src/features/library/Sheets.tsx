@@ -11,6 +11,8 @@ import { fade, instant, springSmall } from '../../ui/motion'
 import { Drawer, Modal, Scrim, Toggle, useConfirm } from '../../ui/Overlay'
 import { Library } from './Library'
 
+const TRASH_BATCH_SIZE = 2000
+
 export function LibrarySheet() {
   const close = useStore(s => s.closeSheet)
   return <Drawer title="作品库" onClose={close}><Library inSheet /></Drawer>
@@ -57,8 +59,22 @@ export function CleanupSheet() {
       toast(`已清理 ${(r.deleted || []).length} 个，释放 ${fmtBytes(r.bytes)}`, 'ok', body.permanent ? undefined : {
         label: '撤销',
         fn: async () => {
-          try { await api.restore(r.deleted || []); await load() }
-          catch (restoreErr) { useStore.getState().toast(restoreErr instanceof Error ? restoreErr.message : '恢复失败', 'err') }
+          const deleted = r.deleted || []
+          if (!deleted.length) return
+          let restoredCount = 0
+          let restoredAny = false
+          try {
+            for (let i = 0; i < deleted.length; i += TRASH_BATCH_SIZE) {
+              const res = await api.restore(deleted.slice(i, i + TRASH_BATCH_SIZE))
+              restoredCount += res.restored.length
+              restoredAny = true
+            }
+            await load()
+          } catch (restoreErr) {
+            if (restoredAny) await load()
+            const msg = restoreErr instanceof Error ? restoreErr.message : '恢复失败'
+            useStore.getState().toast(restoredCount > 0 ? `已恢复 ${restoredCount} 个，其余恢复失败：${msg}` : msg, 'err')
+          }
         },
       })
     } catch (e) {
@@ -104,16 +120,33 @@ export function TrashSheet() {
   }, [toast])
   useEffect(() => { reload() }, [reload])
   const restore = async (ids: string[]) => {
-    if (!ids.length || busy || inFlight.current) return
+    const snapshot = [...ids]
+    if (!snapshot.length || busy || inFlight.current) return
     inFlight.current = true
     setBusy(true)
+    let restoredCount = 0
+    const completedIds = new Set<string>()
     try {
-      const r = await api.restore(ids)
-      toast(`已恢复 ${r.restored.length} 个`, 'ok')
-      setSel([])
+      for (let i = 0; i < snapshot.length; i += TRASH_BATCH_SIZE) {
+        const batch = snapshot.slice(i, i + TRASH_BATCH_SIZE)
+        const r = await api.restore(batch)
+        restoredCount += r.restored.length
+        for (const id of batch) completedIds.add(id)
+        for (const id of r.restored) completedIds.add(id)
+      }
+      toast(`已恢复 ${restoredCount} 个`, 'ok')
+      setSel(prev => prev.filter(id => !completedIds.has(id)))
       reload()
       await load()
-    } catch (e) { toast(e instanceof Error ? e.message : '恢复失败', 'err') }
+    } catch (e) {
+      if (completedIds.size) {
+        setSel(prev => prev.filter(id => !completedIds.has(id)))
+        reload()
+        await load()
+      }
+      const msg = e instanceof Error ? e.message : '恢复失败'
+      toast(restoredCount > 0 ? `已恢复 ${restoredCount} 个，其余恢复失败：${msg}` : msg, 'err')
+    }
     finally { inFlight.current = false; setBusy(false) }
   }
   const purge = async (ids: string[]) => {
@@ -124,18 +157,22 @@ export function TrashSheet() {
     inFlight.current = true
     setBusy(true)
     let bytes = 0
-    let purgedAny = false
+    const completedIds = new Set<string>()
     try {
-      for (let i = 0; i < snapshot.length; i += 2000) {
-        const r = await api.purge({ ids: snapshot.slice(i, i + 2000) })
+      for (let i = 0; i < snapshot.length; i += TRASH_BATCH_SIZE) {
+        const batch = snapshot.slice(i, i + TRASH_BATCH_SIZE)
+        const r = await api.purge({ ids: batch })
         bytes += r.bytes
-        purgedAny = true
+        for (const id of batch) completedIds.add(id)
       }
       toast(`已彻底删除，释放 ${fmtBytes(bytes)}`, 'ok')
-      setSel([])
+      setSel(prev => prev.filter(id => !completedIds.has(id)))
       reload()
     } catch (e) {
-      if (purgedAny) reload()
+      if (completedIds.size) {
+        setSel(prev => prev.filter(id => !completedIds.has(id)))
+        reload()
+      }
       toast(e instanceof Error ? e.message : '清除失败', 'err')
     }
     finally { inFlight.current = false; setBusy(false) }

@@ -147,6 +147,11 @@ function focusInitialTarget(root: HTMLElement): void {
   root.focus({ preventScroll: true })
 }
 
+function focusBoundaryTarget(target: HTMLElement): void {
+  target.focus({ preventScroll: true })
+  target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+}
+
 function trapTabKey(event: KeyboardEvent, root: HTMLElement): void {
   const tabbables = getTabbableElements(root)
   if (!tabbables.length) {
@@ -159,7 +164,7 @@ function trapTabKey(event: KeyboardEvent, root: HTMLElement): void {
   const last = tabbables[tabbables.length - 1]
   if (!active || !root.contains(active) || active === root) {
     event.preventDefault()
-    ;(event.shiftKey ? last : first).focus({ preventScroll: true })
+    focusBoundaryTarget(event.shiftKey ? last : first)
     return
   }
   const activeIndex = tabbables.indexOf(active)
@@ -168,14 +173,14 @@ function trapTabKey(event: KeyboardEvent, root: HTMLElement): void {
       && Boolean(active.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING)
     if (activeIndex === 0 || beforeFirst) {
       event.preventDefault()
-      last.focus({ preventScroll: true })
+      focusBoundaryTarget(last)
     }
   } else {
     const afterLast = activeIndex === -1
       && Boolean(last.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING)
     if (activeIndex === tabbables.length - 1 || afterLast) {
       event.preventDefault()
-      first.focus({ preventScroll: true })
+      focusBoundaryTarget(first)
     }
   }
 }
@@ -189,6 +194,7 @@ function restoreOpenerFocus(opener: HTMLElement | null, closedScrim: HTMLElement
     const allowedByTop = !top || top.element.contains(opener)
     if (allowedByTop && focusStillOwnedOrLost) {
       opener.focus({ preventScroll: true })
+      if (top) opener.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
     }
   }
 
@@ -446,7 +452,29 @@ export function Seg<T extends string>({ value, onChange, options, ariaLabel }: {
   )
 }
 
-export function Slider({ min, max, step = 1, value, onChange, suffix, label }: { label?: string; min: number; max: number; step?: number; value: number; onChange: (v: number) => void; suffix?: string }) {
+export function Slider({
+  min,
+  max,
+  step = 1,
+  snapStep,
+  precision,
+  value,
+  onChange,
+  suffix,
+  label,
+}: {
+  label?: string
+  min: number
+  max: number
+  step?: number
+  snapStep?: number
+  precision?: number
+  value: number
+  onChange: (v: number) => void
+  suffix?: string
+}) {
+  const isInteger = Number.isInteger(step)
+  const resolvedSnapStep = snapStep ?? (isInteger && step > 1 ? step : undefined)
   return (
     <div className="slider">
       <input type="range" aria-label={label} min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} />
@@ -454,8 +482,9 @@ export function Slider({ min, max, step = 1, value, onChange, suffix, label }: {
         aria-label={label}
         min={min}
         max={max}
-        step={step}
-        integer={Number.isInteger(step)}
+        snapStep={resolvedSnapStep}
+        precision={precision}
+        integer={isInteger}
         emptyValue={value}
         value={value}
         onCommit={next => { if (next !== undefined) onChange(next) }}

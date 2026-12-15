@@ -11,6 +11,7 @@ import { cx, mp, ratio, rid } from '../../lib/util'
 import { describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER } from '../../lib/modelHint'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { instant, quick } from '../../ui/motion'
+import { roundHalfToEven } from '../../ui/NumericInput'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { ResizeHandle } from '../../ui/ResizeHandle'
 import { HeldSession } from '../../ui/HeldSession'
@@ -273,7 +274,7 @@ export function Composer() {
               <button className="btn sm" title="保持当前比例，把总像素对齐到推荐值" onClick={() => {
                 const area = video ? 1280 * 768 : 1024 * 1024
                 const lo = lim?.size_min ?? 512, hi = lim?.size_max ?? 1536, st = lim?.size_step ?? 64
-                const fit = (v: number) => Math.min(hi, Math.max(lo, Math.round(v / st) * st))
+                const fit = (v: number) => Math.min(hi, Math.max(lo, roundHalfToEven(v / st) * st))
                 const r = draft.width / draft.height
                 const w = fit(Math.sqrt(area * r)), h = fit(Math.sqrt(area / r))
                 patch({ width: w, height: h }); toast(`已按当前比例调整为 ${w}×${h}`, 'ok')
