@@ -289,3 +289,104 @@ def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile()
         driver.refresh()
         wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
         wait.until(lambda _: layout() == expected_leading + expected_recent + [["", ["1024×512"]]])
+
+
+def test_mobile_background_stream_drop_and_two_tab_live_sync():
+    release = threading.Event()
+    dropped = threading.Event()
+
+    async def reply(payload, emit):
+        if payload["message"] == "先做 seg6":
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_generation", {
+                "op": "submit_image", "idempotency_key": "seg6-card",
+                "spec": {"prompt": "seg6 frame", "width": 640, "height": 896},
+            })
+            await emit({"type": "text_delta", "text": "正在提交 seg6"})
+            await asyncio.to_thread(release.wait, 12)
+            return "seg6 生成卡已准备好。"
+        return "普通回复"
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply) as (_, host):
+        run = rt.workflows.create_run({"workflow": {"name": "宿舍夜", "steps": [{"id": "refs", "type": "asset_input"}]}})
+        scope = run["id"]
+        wait = WebDriverWait(driver, 12)
+        driver.set_window_size(390, 844)
+        driver.get(f"{url}/?workflow={scope}&assistant=open")
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="sheet"]')))
+
+        # Simulate iOS Safari dropping the fetch NDJSON stream mid-turn when backgrounded.
+        driver.execute_script("""
+            const origFetch = window.fetch.bind(window);
+            window.__dropNextTurnStream = true;
+            window.fetch = async function(input, init) {
+                const res = await origFetch(input, init);
+                const reqUrl = typeof input === 'string' ? input : input?.url || '';
+                if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn') && res.body) {
+                    window.__dropNextTurnStream = false;
+                    const reader = res.body.getReader();
+                    const dec = new TextDecoder();
+                    const broken = new ReadableStream({
+                        async pull(controller) {
+                            const { done, value } = await reader.read();
+                            if (done) { controller.close(); return; }
+                            controller.enqueue(value);
+                            if (dec.decode(value, { stream: true }).includes('"started"')) {
+                                await reader.cancel().catch(() => {});
+                                window.__streamDropped = true;
+                                controller.error(new TypeError('Load failed'));
+                            }
+                        }
+                    });
+                    return new Response(broken, { status: res.status, statusText: res.statusText, headers: res.headers });
+                }
+                return res;
+            };
+        """)
+
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("先做 seg6")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-send"))).click()
+        try:
+            wait.until(lambda d: d.execute_script("return !!window.__streamDropped"))
+            dropped.set()
+            # UI must NOT show an error; it must keep tracking the server turn live via /timeline.
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "正在提交 seg6"))
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-log .op-card")))
+            assert driver.find_elements(By.CSS_SELECTOR, ".agent-working")
+            assert not driver.find_elements(By.CSS_SELECTOR, ".agent-error")
+        finally:
+            release.set()
+
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "seg6 生成卡已准备好。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        assert not driver.find_elements(By.CSS_SELECTOR, ".agent-error")
+        assert driver.find_elements(By.CSS_SELECTOR, ".agent-exchange .op-card")
+
+        # Two-tab / cross-device live sync: open Tab 2 on the same conversation and keep it idle.
+        mobile_tab = driver.current_window_handle
+        driver.switch_to.new_window("tab")
+        desktop_tab = driver.current_window_handle
+        driver.set_window_size(1440, 1000)
+        driver.get(f"{url}/?workflow={scope}&assistant=open")
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "seg6 生成卡已准备好。"))
+
+        # Start a new interactive question turn from Tab 1; Tab 2 receives and answers it without refreshing.
+        driver.switch_to.window(mobile_tab)
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("ASK_QUESTION")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-question")))
+
+        driver.switch_to.window(desktop_tab)
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-question")))
+        form = driver.find_elements(By.CSS_SELECTOR, ".agent-question")[-1]
+        form.find_elements(By.CSS_SELECTOR, 'input[type="radio"]')[0].click()
+        form.find_element(By.CSS_SELECTOR, 'button[type="submit"]').click()
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
+
+        driver.switch_to.window(mobile_tab)
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已收到回答，继续制作。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        driver.switch_to.window(desktop_tab)
+        driver.close()
+        driver.switch_to.window(mobile_tab)

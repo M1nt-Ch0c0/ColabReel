@@ -109,6 +109,33 @@ class AgentConversation(BaseModel):
     exchanges: list[AgentExchange]
 
 
+class AgentQuestionAnswer(BaseModel):
+    id: str = Field(min_length=1, max_length=200)
+    selected: list[str] = Field(max_length=100)
+    custom: str | None = Field(default=None, max_length=10000)
+
+
+class TimelineQuestionOption(BaseModel):
+    label: str
+    description: str | None = None
+
+
+class TimelineQuestion(BaseModel):
+    id: str
+    question: str
+    header: str | None = None
+    detail: str | None = None
+    options: list[TimelineQuestionOption]
+    multi_select: bool = False
+
+
+class TimelineQuestionBatch(BaseModel):
+    request_id: str
+    questions: list[TimelineQuestion]
+    outcome: Literal["answered", "cancelled"] | None = None
+    answers: list[AgentQuestionAnswer] | None = None
+
+
 class TimelineExchange(ExchangeContent):
     state: Literal["working", "done", "error", "stopped"]
     instructions: str | None = None
@@ -116,6 +143,7 @@ class TimelineExchange(ExchangeContent):
     error_code: AgentErrorCode | None = None
     step_id: str | None = None
     background: bool = False
+    questions: list[TimelineQuestionBatch] = Field(default_factory=list)
 
 
 class ConversationTimeline(BaseModel):
@@ -129,12 +157,6 @@ class InterruptTurn(BaseModel):
 
 class StopResult(BaseModel):
     stopped: bool
-
-
-class AgentQuestionAnswer(BaseModel):
-    id: str = Field(min_length=1, max_length=200)
-    selected: list[str] = Field(max_length=100)
-    custom: str | None = Field(default=None, max_length=10000)
 
 
 class AnswerAgentQuestion(InterruptTurn):

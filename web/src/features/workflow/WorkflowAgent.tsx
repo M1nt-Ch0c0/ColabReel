@@ -54,7 +54,7 @@ export interface AgentBinding {
   run: (request: AgentRunRequest) => void
 }
 
-interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments'> {
+interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments' | 'questions'> {
   state: 'working' | 'done' | 'error' | 'stopped' | 'stale'
   attachments?: ChatImage[]
   fresh?: boolean
@@ -112,7 +112,7 @@ function turnHistory(rows: readonly Exchange[]) {
   return items.slice(-12)
 }
 
-function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchange[] {
+function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], writing = false): Exchange[] {
   const savedIds = new Set(saved.map(row => row.id))
   const firstSaved = current.findIndex(row => savedIds.has(row.id))
   const local = new Map(current.map(row => [row.id, row]))
@@ -125,6 +125,12 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
         before.set(row.id, pending)
         pending = []
       }
+    } else if (!row.fresh && row.state === 'working' && !writing) {
+      pending.push({
+        ...row,
+        state: 'error',
+        questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' as const }),
+      })
     } else if (!(saved.length >= 24 && (firstSaved < 0 || index < firstSaved) && row.state === 'done')) {
       pending.push(row)
     }
@@ -139,7 +145,14 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
     const operation_ids = [...new Set([
       ...(row.operation_ids ?? []), ...(own ? exchangeOperationIds(own) : []), ...exchangeOperationIds(row),
     ])]
-    if (own && (own.state === 'stale' || own.state === 'error' || own.state === 'stopped' ||
+    const questions = row.questions?.length
+      ? row.questions
+      : row.state === 'working'
+        ? own?.questions
+        : own?.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' as const })
+    if (own && (own.state === 'stale' ||
+        (own.state === 'error' && row.state === 'error') ||
+        (own.state === 'stopped' && row.state === 'stopped') ||
         (own.fresh && (own.state === 'working' || row.state === 'working')))) {
       ordered.push({ ...own, attachments: row.attachments?.length ? row.attachments : own.attachments, proposals, operation_ids, created_run_id: own.created_run_id ?? row.created_run_id })
     } else {
@@ -149,7 +162,7 @@ function mergeHistory(saved: SavedAgentExchange[], current: Exchange[]): Exchang
         applied: own?.applied, action: own?.action, version: own?.version, proposals,
         created_run_id: own?.created_run_id ?? row.created_run_id,
         dismissedProposalIds: own?.dismissedProposalIds,
-        questions: own?.questions,
+        questions,
         operation_ids,
       })
     }
@@ -409,40 +422,118 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     return () => window.removeEventListener(promptChatEvent, show)
   }, [scopeKey, resolvedScope, setOpen])
 
+  const trackingDetached = !sending && exchanges.some(row => row.state === 'working' && !row.fresh)
+
   useEffect(() => {
-    if (!open || !activeKey || resolvedScope !== scopeKey) return
+    if (!busy && stopping) setStopping(false)
+  }, [busy, stopping])
+
+  useEffect(() => {
+    if ((!open && !trackingDetached) || !activeKey || resolvedScope !== scopeKey) return
     let active = true
     let timer = 0
+    let inFlight = false
+    let queued = false
+    let initialized = false
     let pending = exchangeRef.current.some(row => row.state === 'working')
+    let wasWriting = pending
     let failed = false
     const seenOperations = new Set<string>()
+    const seenDone = new Set<string>()
+
+    function schedule() {
+      if (!active) return
+      clearTimeout(timer)
+      if (watchPrompts || pending) {
+        timer = window.setTimeout(() => void load(), 1200)
+      } else if (open && document.visibilityState === 'visible') {
+        timer = window.setTimeout(() => void load(), 4000)
+      }
+    }
+
     async function load() {
+      if (!active) return
+      if (inFlight) {
+        queued = true
+        return
+      }
+      inFlight = true
+      clearTimeout(timer)
       try {
+        const hadDetachedWorking = exchangeRef.current.some(row => row.state === 'working' && !row.fresh)
+        const alreadyDoneLocal = new Set(exchangeRef.current.filter(row => row.state === 'done').map(row => row.id))
         const { exchanges: saved, writing } = await api.wf.conversation(activeKey)
         const visibleSaved = saved.filter(row => !row.background)
         pending = !!writing || visibleSaved.some(row => row.state === 'working')
         failed = false
         if (active) {
-          setExchanges(current => mergeHistory(visibleSaved, current))
+          setExchanges(current => {
+            const next = mergeHistory(visibleSaved, current, !!writing)
+            return JSON.stringify(next) === JSON.stringify(current) ? current : next
+          })
           setConversationLoadedKey(activeKey)
           const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
           for (const id of newlyLinked) seenOperations.add(id)
-          if (newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))) {
+          const needsOpsSync = newlyLinked.some(id => !operationRef.current.some(op => op.operation_id === id))
+          const completedIds = visibleSaved.filter(row => row.state === 'done').map(row => row.id)
+          const newlyCompleted = initialized
+            ? completedIds.filter(id => !seenDone.has(id) && !alreadyDoneLocal.has(id))
+            : []
+          for (const id of completedIds) seenDone.add(id)
+          const remoteFinished = (hadDetachedWorking && !pending)
+            || (initialized && ((wasWriting && !pending) || newlyCompleted.length > 0))
+          initialized = true
+          wasWriting = pending
+          if (needsOpsSync || (remoteFinished && !request.current)) {
             setSyncNonce(n => n + 1)
+          }
+          if (remoteFinished && !request.current) {
+            void latest.current.refresh?.().catch(() => {})
+            void useStore.getState().loadWf()
+            void useStore.getState().loadRounds()
+            void useStore.getState().refresh()
+            if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
+            if (shown.current.preview) setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
+            if (shown.current.drawerOpen) void sessionsHook.reload()
           }
         }
       } catch {
         if (active) {
           setConversationLoadedKey(activeKey)
-          if (!failed) toast(C.toast.historyFailed, 'err')
+          if (!failed && document.visibilityState === 'visible') toast(C.toast.historyFailed, 'err')
         }
         failed = true
+      } finally {
+        inFlight = false
+        if (active) {
+          if (queued) {
+            queued = false
+            void load()
+          } else {
+            schedule()
+          }
+        }
       }
-      if (active && (watchPrompts || pending)) timer = window.setTimeout(load, 1200)
     }
+
+    function resume() {
+      if (!active || document.visibilityState === 'hidden') return
+      if (open) setSyncNonce(n => n + 1)
+      void load()
+    }
+
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('pageshow', resume)
+    window.addEventListener('online', resume)
     void load()
-    return () => { active = false; clearTimeout(timer) }
-  }, [activeKey, scopeKey, resolvedScope, open, chatRevision, watchPrompts, toast])
+    return () => {
+      active = false
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('pageshow', resume)
+      window.removeEventListener('online', resume)
+    }
+  }, [activeKey, scopeKey, resolvedScope, open, trackingDetached, chatRevision, watchPrompts, toast]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 面板打开且离线时轮询连接状态：4 秒 × 3 次，之后 15 秒一次；连上或关闭后停止
   useEffect(() => {
@@ -758,6 +849,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     let original: string | undefined
     let needsRunRefresh = false
     let needsLibraryRefresh = false
+    let detached = false
     try {
       if (latest.current.beforeSend && !(await latest.current.beforeSend())) {
         amend(id, { state: 'error', error: { code: 'busy', unsaved: true } })
@@ -924,6 +1016,37 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       }
     } catch (failure) {
       const error = failure instanceof ApiError ? failure : undefined
+      const streamInterrupted = !controller.signal.aborted && (!(failure instanceof ApiError) || failure.status === 0)
+      if (streamInterrupted && targetKey) {
+        let handoff = active.started || document.visibilityState === 'hidden'
+        if (!handoff) {
+          try {
+            const timeline = await api.wf.conversation(targetKey)
+            const visibleSaved = timeline.exchanges.filter(row => !row.background)
+            if (timeline.writing || visibleSaved.some(row => row.id === id)) {
+              handoff = true
+              if (activeKeyRef.current === targetKey) {
+                setExchanges(current => mergeHistory(
+                  visibleSaved,
+                  current.map(row => row.id === id ? { ...row, fresh: false } : row),
+                  !!timeline.writing,
+                ))
+              }
+            }
+          } catch {
+            if (document.visibilityState === 'hidden') handoff = true
+          }
+        }
+        if (handoff) {
+          detached = true
+          if (activeKeyRef.current === targetKey) {
+            amend(id, { fresh: false })
+            setChatRevision(v => v + 1)
+            setSyncNonce(n => n + 1)
+          }
+          return
+        }
+      }
       if (needsLibraryRefresh) {
         void useStore.getState().loadWf()
         void useStore.getState().loadRounds()
@@ -945,18 +1068,22 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         } })
       }
     } finally {
-      setExchanges(rows => rows.map(row => row.id === id ? { ...row,
-        questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' }),
-      } : row))
-      request.current = null
+      if (!detached) {
+        setExchanges(rows => rows.map(row => row.id === id ? { ...row,
+          questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' }),
+        } : row))
+      }
+      if (request.current === active) request.current = null
       setBusy(false)
       setStopping(false)
-      if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
-      if (shown.current.preview) {
-        setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
-      }
-      if (shown.current.drawerOpen) {
-        void sessionsHook.reload()
+      if (!detached) {
+        if (!shown.current.open || shown.current.tab !== 'chat') setUnread(true)
+        if (shown.current.preview) {
+          setPreview(prev => prev ? { ...prev, hadNewReply: true } : prev)
+        }
+        if (shown.current.drawerOpen) {
+          void sessionsHook.reload()
+        }
       }
     }
   }
@@ -964,16 +1091,24 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   async function stop() {
     const active = request.current
     if (!active && writing) {
-      try { await api.wf.stopTurn(activeKey, writing.id) }
-      catch (err) { toast(err instanceof Error ? err.message : '停止改写失败', 'err') }
+      if (stopping) return
+      setStopping(true)
+      try {
+        const res = await api.wf.stopTurn(activeKey, writing.id)
+        if (!res.stopped) setStopping(false)
+        setChatRevision(v => v + 1)
+      } catch (err) {
+        setStopping(false)
+        toast(err instanceof Error ? err.message : '停止失败', 'err')
+      }
       return
     }
     if (!active || stopping) return
     setStopping(true)
-    if (active.key && active.started) {
+    if (active.key) {
       try {
         if ((await api.wf.stopTurn(active.key, active.id)).stopped) return
-      } catch { /* A disconnected stream is cancelled by the server. */ }
+      } catch { /* Fall through to local abort. */ }
     }
     active.controller.abort()
   }

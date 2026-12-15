@@ -227,16 +227,10 @@ export interface AgentTool {
   name: string; op?: unknown; ok: boolean | null; call_id?: string; code?: AgentErrorCode
 }
 export type SavedAgentExchange = Omit<Wire['TimelineExchange'], 'tools'> & { tools: AgentTool[] }
-export interface AgentQuestion {
-  id: string; question: string; header?: string; detail?: string
-  options: { label: string; description?: string }[]; multi_select: boolean
-}
+export type AgentQuestion = Wire['TimelineQuestion']
 export type AgentQuestionAnswer = Wire['AgentQuestionAnswer']
 export type AnswerAgentQuestion = Wire['AnswerAgentQuestion']
-export interface AgentQuestionBatch {
-  request_id: string; questions: AgentQuestion[]
-  outcome?: 'answered' | 'cancelled'; answers?: AgentQuestionAnswer[]
-}
+export type AgentQuestionBatch = Wire['TimelineQuestionBatch']
 export type AgentEvent =
   | { type: 'started'; model: string }
   | { type: 'session'; state?: 'new' | 'reused' | 'resumed'; process_id?: number; key?: string; title?: string }

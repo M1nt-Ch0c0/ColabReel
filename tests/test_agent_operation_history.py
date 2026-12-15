@@ -2,6 +2,7 @@
 import asyncio
 import json
 import threading
+import time
 
 import pytest
 import requests
@@ -84,3 +85,77 @@ def test_operations_stay_linked_to_the_turn(tmp_path, outcome):
         assert [row["operation_ids"] for row in rows] == ([[old_operation], [first, second]] if outcome == "done" else [[old_operation]])
         ledger = read(base + "operations?scope_key=" + key)["operations"]
         assert {op["operation_id"]: op["state"] for op in ledger} == {first: "awaiting_approval", second: "awaiting_approval"}
+
+
+def test_persisted_turn_completes_in_background_after_client_disconnect(tmp_path):
+    release = threading.Event()
+    turn_id = "c" * 32
+
+    async def reply(payload, emit):
+        await asyncio.to_thread(host.tool, payload["session_id"], "studio_edit_workflow", {
+            "operations": [{"op": "set_topic", "text": "后台已更新主题"}],
+        })
+        await asyncio.to_thread(host.tool, payload["session_id"], "studio_generation", {
+            "op": "submit_image", "idempotency_key": "bg-card", "spec": {"prompt": "bg shot", "width": 512, "height": 512},
+        })
+        await emit({"type": "text_delta", "text": "正在后台继续"})
+        await asyncio.to_thread(release.wait, 10)
+        return "正在后台继续——已完成。"
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=fixture\ntoken=fixture-only\n")
+    app = create_app(root=tmp_path)
+
+    with (patch_env({"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), serving(app) as url,
+          stateful_model(tmp_path, runtime=app.state.runtime, url=url, turn_reply=reply) as (_, host),
+          requests.Session() as http):
+        run = app.state.runtime.workflows.create_run({
+            "topic": "原始主题",
+            "workflow": {"name": "后台续跑", "steps": [{"id": "refs", "type": "asset_input"}]},
+        })
+        key = run["id"]
+        http.trust_env = False
+        http.headers["Authorization"] = "Bearer fixture-only"
+        base = url + "/api/workflows/agent/"
+        timeline_url = f"{base}conversations/{key}/timeline"
+
+        def read(target):
+            response = http.get(target, timeout=8)
+            response.raise_for_status()
+            return response.json()
+
+        # Simulate mobile Safari dropping the HTTP stream right after receiving the first tool operation.
+        with http.post(base + "turn", json={
+            "workspace": "workflow", "run_id": key, "conversation_key": key, "turn_id": turn_id,
+            "topic": run["topic"], "workflow": run["workflow"], "message": "切后台也要跑完",
+        }, stream=True, timeout=8) as stream:
+            stream.raise_for_status()
+            for line in stream.iter_lines():
+                event = json.loads(line)
+                if event["type"] == "text_delta":
+                    break
+            stream.raw.close()
+
+        # Give the ASGI generator a moment to observe the disconnect, then verify the turn is still running.
+        time.sleep(0.3)
+        live = read(timeline_url)
+        assert live["writing"]
+        pending = live["exchanges"][-1]
+        assert pending["id"] == turn_id and pending["state"] == "working"
+        assert pending["answer"] == "正在后台继续"
+        assert len(pending["operation_ids"]) == 1
+        assert [t["name"] for t in pending["tools"]] == ["studio_edit_workflow", "studio_generation"]
+
+        release.set()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            done_timeline = read(timeline_url)
+            if not done_timeline["writing"]:
+                break
+            time.sleep(0.1)
+        assert not done_timeline["writing"]
+        finished = done_timeline["exchanges"][-1]
+        assert (finished["id"], finished["state"], finished["answer"]) == (turn_id, "done", "正在后台继续——已完成。")
+        assert finished["operation_ids"] == pending["operation_ids"]
+        updated_run = read(f"{url}/api/workflows/runs/{key}")["run"]
+        assert updated_run["topic"] == "后台已更新主题"
