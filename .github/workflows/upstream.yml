@@ -4,22 +4,13 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '17 4 * * 2'
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/upstream.yml'
-      - '.github/scripts/check_hub_models.py'
-      - '.github/scripts/check_upstream_api.py'
-      - 'draw_studio/colab/worker.py'
-      - 'draw_studio/generation/catalog.py'
-      - 'draw_studio/generation/parameters.py'
 
 permissions:
   contents: read
 
 concurrency:
-  group: upstream-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: upstream-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   hub:
