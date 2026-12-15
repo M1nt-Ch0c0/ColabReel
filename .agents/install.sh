@@ -104,9 +104,16 @@ npm --prefix web run build
 npm --prefix web run build:mock
 
 # 6. Persist PATH updates in ~/.bashrc for non-interactive shells.
-touch "$HOME/.bashrc"
-sed -i '/case \$- in/,/esac/d' "$HOME/.bashrc" 2>/dev/null || true
-venv_path_line="$(printf 'export PATH=%q:"$PATH"' "$REPO_ROOT/.venv/bin")"
-local_path_line='export PATH="$HOME/.local/bin:$PATH"'
-grep -qxF "$venv_path_line" "$HOME/.bashrc" || printf '%s\n' "$venv_path_line" >> "$HOME/.bashrc"
-grep -qxF "$local_path_line" "$HOME/.bashrc" || printf '%s\n' "$local_path_line" >> "$HOME/.bashrc"
+# Keep existing shell guards and interactive setup intact.
+venv_bin="$(printf '%q' "$REPO_ROOT/.venv/bin")"
+python3 - "$HOME/.bashrc" "$venv_bin" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+bashrc = Path(sys.argv[1])
+prefix = b'export PATH="$HOME/.local/bin":' + os.fsencode(sys.argv[2]) + b':"$PATH"\n'
+original = bashrc.read_bytes() if bashrc.exists() else b""
+if not original.startswith(prefix):
+    bashrc.write_bytes(prefix + original)
+PY
