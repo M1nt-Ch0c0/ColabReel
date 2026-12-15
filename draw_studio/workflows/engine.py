@@ -1520,6 +1520,7 @@ class WorkflowEngine:
                 checked_clips.add(clip_id)
             self._set_step_progress(run["id"], step["id"], f"正在看图写 H3 视频提示词 {idx + 1}/{total}…")
 
+            kf_asset = str(kf.get("asset_file") or "") if kf and not kf.get("round_id") else ""
             kf_rid, kf_blob = self._load_keyframe_blob(run["id"], kf) if kf else ("", None)
             image_blobs = self._video_images(run, wf, kf_rid, extra_refs, sc_idx, task, keyframe_blob=kf_blob)
             override_images = [("<Picture 1> (First Frame at 0.00s)" if wf == "fl2va" else f"<Picture {i}>", blob)
@@ -1561,6 +1562,7 @@ class WorkflowEngine:
                 "scene_index": sc_idx,
                 "title": sc.get("title") or f"镜头 {sc_idx}",
                 "keyframe_round_id": kf_rid,
+                **({"keyframe_asset_file": kf_asset} if kf_asset and kf_blob is not None else {}),
                 **({"video_round_id": clip_id, "video_task": task, "extra_ref_sources": extra_refs} if clip_id else {}),
                 **({"last_frame_round_id": tail_id} if tail else {}),
                 "video_prompt": prompt_text,
@@ -1613,7 +1615,9 @@ class WorkflowEngine:
 
             kf_rid = str(pr.get("keyframe_round_id") or "")
             kf_blob: bytes | None = None
-            if not kf_rid and kf:
+            if not kf_rid and pr.get("keyframe_asset_file"):
+                kf_rid, kf_blob = self._load_keyframe_blob(run["id"], {"asset_file": pr["keyframe_asset_file"]})
+            if not kf_rid and kf_blob is None and kf:
                 kf_rid, kf_blob = self._load_keyframe_blob(run["id"], kf)
 
             # T5 Plan B: auto_chain extracts the previous segment's last frame as this segment's first frame.

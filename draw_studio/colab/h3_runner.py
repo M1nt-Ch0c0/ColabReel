@@ -89,13 +89,23 @@ def measure_compute(torch):
             timed(lambda: functional.scaled_dot_product_attention(q, q, q), 4 * 8 * 2048 ** 2 * 128))
 
 
-def cache_key(workflow, precision, revision):
-    return f"video:h3:v2:{workflow}:{precision}:{revision or 'unknown'}"
+def _resolve_repo(job, worker=None):
+    if worker is not None and hasattr(worker, "_resolve_video_repo"):
+        return worker._resolve_video_repo(job.get("model") if isinstance(job, dict) else None)
+    clean = str((job.get("model") if isinstance(job, dict) else "") or "").strip()
+    if not clean or clean in {"minimax-h3", "MiniMax-H3"}:
+        return "MiniMaxAI/MiniMax-H3"
+    return clean
 
 
-def versions(torch):
+def cache_key(workflow, precision, revision, repo="MiniMaxAI/MiniMax-H3"):
+    return f"video:h3:v2:{repo}:{workflow}:{precision}:{revision or 'unknown'}"
+
+
+def versions(torch, repo="MiniMaxAI/MiniMax-H3"):
     result = {"torch": str(torch.__version__), "cuda": str(torch.version.cuda),
-              "gpu": torch.cuda.get_device_name(), "cc": list(torch.cuda.get_device_capability())}
+              "gpu": torch.cuda.get_device_name(), "cc": list(torch.cuda.get_device_capability()),
+              "repo": repo}
     for name in ("diffusers", "transformers", "accelerate", "torchao"):
         try:
             result[name] = importlib.metadata.version(name)
@@ -105,17 +115,17 @@ def versions(torch):
         direct = json.loads(importlib.metadata.distribution("diffusers").read_text("direct_url.json") or "{}")
         result["diffusers_revision"] = direct.get("vcs_info", {}).get("commit_id")
         from huggingface_hub import try_to_load_from_cache
-        index = try_to_load_from_cache("MiniMaxAI/MiniMax-H3", "modular_model_index.json")
+        index = try_to_load_from_cache(repo, "modular_model_index.json")
         result["checkpoint_revision"] = Path(index).parent.name if isinstance(index, str) else None
     except (ImportError, OSError, ValueError):
         pass
     return result
 
 
-def checkpoint_files(workflow):
+def checkpoint_files(workflow, repo="MiniMaxAI/MiniMax-H3"):
     """Inspect the local snapshot without downloading or evicting cached pages."""
     from huggingface_hub import try_to_load_from_cache
-    index = try_to_load_from_cache("MiniMaxAI/MiniMax-H3", "modular_model_index.json")
+    index = try_to_load_from_cache(repo, "modular_model_index.json")
     if not isinstance(index, str):
         return "missing", None
     root = Path(index).parent
@@ -229,8 +239,9 @@ class Attempt:
     def prepare(self, refs, video, last, hf_token, loras):
         import torch
         cache = self.worker._CACHE
-        if cache.get("pipe") is not None and not str(cache.get("key")).startswith(
-                "video:h3:v2:" + self.job.get("workflow", "t2va") + ":"):
+        repo = _resolve_repo(self.job, self.worker)
+        prefix = f"video:h3:v2:{repo}:{self.job.get('workflow', 't2va')}:"
+        if cache.get("pipe") is not None and not str(cache.get("key")).startswith(prefix):
             self.worker._clear_cache()
         with self.trace.stage("probe"):
             if cache.get("pipe") is None:
@@ -244,7 +255,7 @@ class Attempt:
                 if "h3_quant_backend" not in cache:
                     cache["h3_quant_backend"] = prepare_precision(quality, self.trace)
                 backend = cache["h3_quant_backend"]
-            v = versions(torch)
+            v = versions(torch, repo=repo)
             v["quant_backend"] = backend
             revision = getattr(self.worker, "_LOADED_REV", None)
             if not revision:
@@ -252,7 +263,7 @@ class Attempt:
                 code = [Path(m.__file__).read_bytes() for m in modules] + [Path(__file__).read_bytes()]
                 revision = hashlib.sha256(b"".join(code)).hexdigest()[:16]
             v["worker_revision"] = revision
-            map_family = (shape.workflow, v.get("checkpoint_revision"))
+            map_family = (repo, shape.workflow, v.get("checkpoint_revision"))
             verified_maps = cache.setdefault("h3_verified_maps", {}).setdefault(map_family, set())
             if "h3_bandwidth" not in cache:
                 cache["h3_bandwidth"] = measure_h2d(torch)
@@ -264,7 +275,7 @@ class Attempt:
                 except (RuntimeError, TypeError, ValueError) as exc:
                     cache["h3_partial_ok"] = False
                     self.trace.emit("capability", feature="partial_swap", supported=False, reason=type(exc).__name__)
-            checkpoint, disk_file = checkpoint_files(shape.workflow)
+            checkpoint, disk_file = checkpoint_files(shape.workflow, repo=repo)
             if "h3_disk" not in cache or (disk_file and cache["h3_disk"][1] == "prior"):
                 cache["h3_disk"] = measure_disk(disk_file)
             snap = h3_telemetry.sample(torch)
@@ -293,14 +304,15 @@ class Attempt:
             history, past_failures = h3_telemetry.calibration_for(records, self.bucket, old, checkpoint)
             step_samples = h3_telemetry.step_calibration(records, self.step_bucket, old, checkpoint)
             lora_key = tuple((x.get("repo_id"), x.get("revision"), x.get("weight_name")) for x in loras)
-            sizes = cache.setdefault("h3_sizes", {}).setdefault((shape.workflow, v.get("checkpoint_revision"), backend, lora_key), {})
+            sizes = cache.setdefault("h3_sizes", {}).setdefault((repo, shape.workflow, v.get("checkpoint_revision"), backend, lora_key), {})
             headers = {}
             if checkpoint == "ready" and disk_file is not None and not loras:
                 profile_key = (map_family, v.get("diffusers_revision"), backend)
                 profiles = cache.setdefault("h3_checkpoint_sizes", {})
                 if profile_key not in profiles:
                     # This released H3 pair selects hidden_states[50]; keep the full encoder for unknown revisions.
-                    known_prefix = (v.get("checkpoint_revision") == "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+                    known_prefix = (repo == "MiniMaxAI/MiniMax-H3"
+                                    and v.get("checkpoint_revision") == "12253298adb81e36757eabebb81d2ba1c0cc70cc"
                                     and v.get("diffusers_revision") == "08d5de30ed6ccde08f27ef2884e9c4c971cc3bbb")
                     profiles[profile_key] = h3_execution.checkpoint_profiles(
                         disk_file.parent.parent, shape.workflow, backend, 50 if known_prefix else None)
@@ -333,7 +345,7 @@ class Attempt:
                             ram_gib=round(plan["ram"], 3), disk_gib=round(plan["disk"], 3),
                             predicted_s=round(plan["seconds"], 3))
         with self.trace.stage("load"):
-            identity = cache_key(shape.workflow, plan["precision"], v.get("checkpoint_revision"))
+            identity = cache_key(shape.workflow, plan["precision"], v.get("checkpoint_revision"), repo=repo)
             disk_layout = "disk" in (old.get("placement", {}).get("encoder"), old.get("placement", {}).get("denoiser"))
             if disk_layout and old.get("disk_backing"):
                 disk_layout = "group_files" in old["disk_backing"].values()
@@ -349,8 +361,7 @@ class Attempt:
                 early = [k for k, role in (("text_encoder", "encoder"), (den, "denoiser"))
                          if plan["placement"][role] == "disk"]
                 try:
-                    model_repo = self.job.get("model")
-                    extra_repo = {"repo": model_repo} if model_repo and model_repo not in {"minimax-h3", "MiniMax-H3"} else {}
+                    extra_repo = {"repo": repo} if repo != "MiniMaxAI/MiniMax-H3" else {}
                     pipe, manager = self.worker._read_h3_components(
                         shape.workflow, hf_token, plan["precision"], early,
                         spool, trim=True, quant_backend=backend, trace=self.trace, **extra_repo,
@@ -358,8 +369,8 @@ class Attempt:
                 except BaseException:
                     shutil.rmtree(spool, ignore_errors=True)
                     raise
-                actual_rev = v.get("checkpoint_revision") or versions(torch).get("checkpoint_revision")
-                cache.update(key=cache_key(shape.workflow, plan["precision"], actual_rev), pipe=pipe, manager=manager, plan=None)
+                actual_rev = v.get("checkpoint_revision") or versions(torch, repo=repo).get("checkpoint_revision")
+                cache.update(key=cache_key(shape.workflow, plan["precision"], actual_rev, repo=repo), pipe=pipe, manager=manager, plan=None)
                 cache["h3_anon_before"] = anon_before
                 cache["h3_cpu_credit"] = max(0., _anonymous() - anon_before)
             else:

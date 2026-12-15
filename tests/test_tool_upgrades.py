@@ -612,6 +612,97 @@ class ToolUpgradeTests(unittest.TestCase):
                     self.assertEqual(run_ok["state"], "running")
                     mock_start.assert_called_once_with(run["id"], from_step_id=None, single_step=False)
 
+    # ── Codex Review Regressions: H3 repo cache key & asset_file handoff ─
+
+    def test_h3_runner_cache_identity_separates_video_repositories(self):
+        self.assertNotEqual(
+            h3_runner.cache_key("t2va", "bf16", "rev1", repo="MiniMaxAI/MiniMax-H3"),
+            h3_runner.cache_key("t2va", "bf16", "rev1", repo="org/custom-h3"),
+        )
+        self.assertEqual(h3_runner._resolve_repo({"model": "minimax-h3"}, worker), "MiniMaxAI/MiniMax-H3")
+        self.assertEqual(h3_runner._resolve_repo({"model": "org/custom-h3"}, worker), "org/custom-h3")
+
+        seen_repos: list[str] = []
+
+        def fake_try_cache(repo_id: str, filename: str):
+            seen_repos.append(repo_id)
+            return f"/fake-hf/{repo_id.replace('/', '--')}/snapshots/rev-{repo_id.split('/')[-1]}/{filename}"
+
+        fake_torch = type("FakeTorch", (), {
+            "__version__": "2.6.0",
+            "version": type("V", (), {"cuda": "12.4"})(),
+            "cuda": type("C", (), {
+                "get_device_name": staticmethod(lambda: "A100"),
+                "get_device_capability": staticmethod(lambda: (8, 0)),
+            })(),
+        })()
+        with patch("huggingface_hub.try_to_load_from_cache", side_effect=fake_try_cache):
+            v_default = h3_runner.versions(fake_torch, repo="MiniMaxAI/MiniMax-H3")
+            v_custom = h3_runner.versions(fake_torch, repo="org/custom-h3")
+            ckpt_state, _ = h3_runner.checkpoint_files("t2va", repo="org/custom-h3")
+
+        self.assertEqual(v_default["repo"], "MiniMaxAI/MiniMax-H3")
+        self.assertEqual(v_custom["repo"], "org/custom-h3")
+        self.assertEqual(v_default["checkpoint_revision"], "rev-MiniMax-H3")
+        self.assertEqual(v_custom["checkpoint_revision"], "rev-custom-h3")
+        self.assertEqual(seen_repos, ["MiniMaxAI/MiniMax-H3", "org/custom-h3", "org/custom-h3"])
+        self.assertEqual(ckpt_state, "partial")
+
+    def test_uploaded_asset_input_keyframe_preserved_through_h3_prompt_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            wf = normalize_workflow_def({
+                "name": "Uploaded Keyframe Handoff",
+                "steps": [
+                    {"id": "ref_in", "type": "asset_input", "name": "上传首帧", "config": {"asset_files": ["hero.png"]}},
+                    {"id": "prompt_step", "type": "h3_prompt", "name": "写提示词", "config": {
+                        "workflow": "fl2va", "keyframe_from": "ref_in",
+                    }},
+                    {"id": "vid_step", "type": "video_gen", "name": "生成视频", "config": {
+                        "workflow": "fl2va", "prompts_from": "prompt_step",
+                    }},
+                ],
+            })
+            self.assertEqual(WorkflowGraph(wf["steps"]).issues, [])
+            run = runtime.workflows.create_run({"workflow": wf})
+            hero_bytes = make_png()
+            assets_dir = runtime.workflows._assets_dir(run["id"])
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            (assets_dir / "hero.png").write_bytes(hero_bytes)
+
+            with patch.object(runtime.studio, "write_prompt_rich", return_value={
+                "prompt": "Summary: [First Frame] A hero steps forward in golden hour light.",
+                "format": "structured",
+                "images_used": 1,
+            }) as mock_write:
+                prompt_out = runtime.workflows._exec_h3_prompt(
+                    runtime.workflows.get_run(run["id"]),
+                    wf["steps"][1],
+                )
+            self.assertEqual(len(prompt_out["items"]), 1)
+            self.assertEqual(prompt_out["items"][0]["keyframe_round_id"], "")
+            self.assertEqual(prompt_out["items"][0]["keyframe_asset_file"], "hero.png")
+            self.assertEqual(len(mock_write.call_args.kwargs["override_images"]), 1)
+
+            with runtime.workflows.shot_run(run["id"], write=True) as rec:
+                rec["step_states"]["prompt_step"] = {"status": "done", "output": prompt_out}
+                runtime.workflows._write_run_locked(rec)
+
+            captured_refs: list[list[bytes]] = []
+
+            def fake_enqueue(body, ref_blobs=None, **_kw):
+                captured_refs.append(list(ref_blobs or []))
+                return [{"id": "j" + "f" * 24}]
+
+            with patch.object(runtime.colab, "has_credentials", return_value=True), \
+                 patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
+                 patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "077"}):
+                vid_out = runtime.workflows._exec_video_gen(
+                    runtime.workflows.get_run(run["id"]),
+                    wf["steps"][2],
+                )
+            self.assertEqual(vid_out["round_ids"], ["077"])
+            self.assertEqual(captured_refs, [[hero_bytes]])
+
 
 if __name__ == "__main__":
     unittest.main()
