@@ -1,6 +1,7 @@
 """Comprehensive tests covering ColabReel tool & workflow upgrades (D1–D17, T1–T3, T5–T8)."""
 from __future__ import annotations
 
+import copy
 import io
 import json
 import struct
@@ -957,6 +958,68 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertEqual(submitted, [topic])
             saved_logs = runtime.workflows.get_run(run["id"]).get("logs") or []
             self.assertTrue(any("提示词提醒" in line for line in saved_logs), saved_logs)
+
+    def test_auto_confirm_run_rebases_revision_and_preserves_concurrent_edit_guard(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            runtime.update_agent_settings({"auto_confirm": True})
+            wf = normalize_workflow_def({
+                "name": "Auto Start Rebase Flow",
+                "steps": [
+                    {"id": "refs", "type": "asset_input", "name": "素材", "config": {}},
+                ],
+            })
+            run = runtime.workflows.create_run({"workflow": wf, "topic": "Initial topic"})
+            rid = run["id"]
+            editor = EditorTools(
+                runtime,
+                {"topic": run["topic"], "workflow": copy.deepcopy(run["workflow"])},
+                run_id=rid,
+                revision=editor_revision(run),
+            )
+
+            # 1. Auto-start -> wait until done -> edit -> auto-start again in the same turn.
+            started = editor.call("studio_request_run", {"auto_confirm": True})
+            self.assertTrue(started["started"])
+            watched = editor.call("studio_run_status", {"op": "watch", "wait_until": "terminal", "timeout_ms": 5000})
+            self.assertTrue(watched["matched"])
+            self.assertEqual(watched["status"], "done")
+            self.assertEqual(editor.revision, editor_revision(runtime.workflows.get_run(rid)))
+
+            editor.call("studio_edit_workflow", {"operations": [{"op": "set_topic", "text": "Revised topic"}]})
+            started2 = editor.call("studio_request_run", {"auto_confirm": True})
+            self.assertTrue(started2["started"])
+            watched2 = editor.call("studio_run_status", {"op": "watch", "wait_until": "terminal", "timeout_ms": 5000})
+            self.assertTrue(watched2["matched"])
+            self.assertEqual(runtime.workflows.get_run(rid)["topic"], "Revised topic")
+
+            # 2. Edit after completion without auto-starting again -> end-of-turn save uses fresh revision.
+            editor.call("studio_edit_workflow", {"operations": [{"op": "set_topic", "text": "End of turn topic"}]})
+            saved = runtime.workflows.update_run_config(rid, {
+                "topic": editor.editor["topic"],
+                "workflow": editor.editor["workflow"],
+                "if_revision": editor.revision,
+            })
+            self.assertEqual(saved["topic"], "End of turn topic")
+            editor.original = copy.deepcopy(editor.editor)
+            editor.revision = editor_revision(saved)
+
+            # 3. Concurrent external edit after an agent-started run finishes must still trigger revision_conflict.
+            started3 = editor.call("studio_request_run", {"auto_confirm": True})
+            self.assertTrue(started3["started"])
+            # Wait at engine level so the run reaches 'done', then simulate a concurrent edit from another tab.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and runtime.workflows.get_run(rid)["status"] == "running":
+                time.sleep(0.05)
+            self.assertEqual(runtime.workflows.get_run(rid)["status"], "done")
+            runtime.workflows.update_run_config(rid, {"topic": "External tab edit"})
+
+            watched3 = editor.call("studio_run_status", {"op": "watch", "wait_until": "terminal", "timeout_ms": 5000})
+            self.assertTrue(watched3["matched"])
+            self.assertNotEqual(editor.revision, editor_revision(runtime.workflows.get_run(rid)))
+            editor.call("studio_edit_workflow", {"operations": [{"op": "set_topic", "text": "Conflicting edit"}]})
+            with self.assertRaises(HarnessError) as ctx:
+                editor.call("studio_request_run", {"auto_confirm": True})
+            self.assertEqual(ctx.exception.code, "revision_conflict")
 
 
 if __name__ == "__main__":

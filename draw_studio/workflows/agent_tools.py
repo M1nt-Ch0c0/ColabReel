@@ -442,10 +442,25 @@ class EditorTools:
         self.refresh_run = False
         self.refresh_library = False
         self.created_run_id: str | None = None
+        self._managed_lifecycle: tuple[str, dict] | None = None
         self.cancel = None
         self.writing_only = False
         self.model = ""
         self.lock = threading.RLock()
+
+    def _rebase_managed_lifecycle(self, record: dict | None) -> None:
+        if not record or not self._managed_lifecycle:
+            return
+        managed_rid, managed_value = self._managed_lifecycle
+        if record.get("id") != managed_rid or record.get("id") != self.run_id:
+            return
+        if editor_value(record) != managed_value:
+            # A concurrent workflow edit occurred; stop rebasing so revision_conflict still fires.
+            self._managed_lifecycle = None
+            return
+        self.revision = editor_revision(record)
+        if record.get("status") != "running":
+            self._managed_lifecycle = None
 
     def _run(self):
         run = self.runtime.workflows.get_run(self.run_id) if self.run_id else None
@@ -586,6 +601,8 @@ class EditorTools:
                 raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
             current = latest_rec
             matched = is_matched(current)
+        with self.lock:
+            self._rebase_managed_lifecycle(current)
         return {**self._format_run_status(rid, current, offset), "matched": matched, "timed_out": not matched}
 
     def _call(self, name: str, args: dict, cancel):
@@ -621,6 +638,7 @@ class EditorTools:
                 watch_run = (rid, offset, wait_until, timeout_ms)
             else:
                 run = self._run()
+                self._rebase_managed_lifecycle(run)
                 if name not in ("studio_read_workflow", "studio_list_nodes", "studio_edit_workflow", "studio_request_run"):
                     return self._creative(name, args, run)
                 if name == "studio_read_workflow":
@@ -652,6 +670,7 @@ class EditorTools:
                         if policy.get("auto_confirm"):
                             engine = self.runtime.workflows
                             target_rid = self.run_id
+                            revision_matches = True
                             if target_rid:
                                 if self.editor != self.original:
                                     patch = {"topic": self.editor["topic"], "workflow": self.editor["workflow"]}
@@ -660,6 +679,10 @@ class EditorTools:
                                     saved = engine.update_run_config(target_rid, patch)
                                     self.original = copy.deepcopy(self.editor)
                                     self.revision = editor_revision(saved)
+                                else:
+                                    revision_matches = self.revision is None or (
+                                        run is not None and editor_revision(run) == self.revision
+                                    )
                             else:
                                 saved = engine.create_run({
                                     "workflow": without_run_assets(self.editor["workflow"]),
@@ -668,9 +691,18 @@ class EditorTools:
                                 target_rid = saved["id"]
                                 self.run_id = target_rid
                                 self.created_run_id = target_rid
+                                self.editor = {"topic": saved["topic"], "workflow": copy.deepcopy(saved["workflow"])}
                                 self.original = copy.deepcopy(self.editor)
                                 self.revision = editor_revision(saved)
-                            engine.start_run(target_rid, from_step_id=sid or None, single_step=request["single_step"])
+                            started = engine.start_run(target_rid, from_step_id=sid or None, single_step=request["single_step"])
+                            started_rec = (
+                                started if isinstance(started, dict) and "workflow" in started else engine.get_run(target_rid)
+                            )
+                            if revision_matches and isinstance(started_rec, dict) and "workflow" in started_rec:
+                                self.revision = editor_revision(started_rec)
+                                self._managed_lifecycle = (
+                                    (target_rid, editor_value(started_rec)) if started_rec.get("status") == "running" else None
+                                )
                             self.run_request = None
                             self.refresh_run = True
                             self.refresh_library = True
@@ -860,8 +892,18 @@ class EditorTools:
             offset = _number(args.get("log_offset", 0), "日志偏移", integer=True, bounds=(0, 2**31 - 1))
             if not (current := engine.get_run(rid)):
                 raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
+            if rid == self.run_id:
+                self._rebase_managed_lifecycle(current)
             if op == "cancel":
+                revision_matches = rid == self.run_id and (
+                    self.revision is None or editor_revision(current) == self.revision
+                )
                 current = engine.cancel_run(rid)
+                if revision_matches and isinstance(current, dict) and "workflow" in current:
+                    self.revision = editor_revision(current)
+                    self._managed_lifecycle = (
+                        (rid, editor_value(current)) if current.get("status") == "running" else None
+                    )
                 self.refresh_run |= rid == self.run_id
                 self.refresh_library = True
             return self._format_run_status(rid, current, offset)
