@@ -442,6 +442,7 @@ export function WorkflowProposal({
               || latestRevision !== baseRevision
               || !applyAssistantComposerPrompt(current, after)
             ) {
+              publishProposalStatus(result.proposal)
               setStatus({ kind: 'changed' })
               return
             }
@@ -550,7 +551,7 @@ export function WorkflowProposal({
       onDismiss={onDismiss}
       onKeep={() => {
         if (expired) onDismiss()
-        else if (partial) setHideConflict(true)
+        else if (partial || proposal.status === 'applied') setHideConflict(true)
         else void reject()
       }}
     />

@@ -14,6 +14,7 @@ interface AgentComposerBarProps {
   onChange: (v: string) => void
   placeholder: string
   disabled: boolean
+  submitDisabled?: boolean
   busy: boolean
   stopping: boolean
   commands: SlashCommand[]
@@ -34,7 +35,7 @@ interface AgentComposerBarProps {
 }
 
 export function AgentComposerBar({
-  textareaRef, session, images, value, onChange, placeholder, disabled, busy, stopping,
+  textareaRef, session, images, value, onChange, placeholder, disabled, submitDisabled, busy, stopping,
   commands, commandState, onSubmit, onCommand, onStop, slashOpen, onSlashOpenChange,
   modelOpen, onModelOpenChange, modelQuery, onOpenModelPicker, onOpenHostSettings,
   onOpenSettingsTab, dsh, banner,
@@ -48,6 +49,7 @@ export function AgentComposerBar({
       onChange={onChange}
       placeholder={placeholder}
       disabled={disabled}
+      submitDisabled={submitDisabled}
       busy={busy}
       stopping={stopping}
       commands={commands}

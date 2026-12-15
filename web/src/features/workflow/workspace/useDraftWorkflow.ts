@@ -1,10 +1,11 @@
 import { useCallback, useRef, useState } from 'react'
 import { api, ApiError } from '../../../api/client'
-import type { WfDef, WfStep } from '../../../api/types'
+import { toWorkflowDraftWire, type WfDef, type WfRun, type WfStep } from '../../../api/types'
 import { requestId as newRequestId } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
+import { snapshotFingerprint } from '../agent/agentTypes'
 import type { AgentBinding } from '../WorkflowAgent'
 import type { DraftFiles } from '../WorkflowAssets'
 import { newNode, removeNode } from '../workflowGraph'
@@ -12,11 +13,12 @@ import type { CarriedChat, Selection, StepUpdate, WorkflowUpdate } from './workf
 
 export function useDraftWorkflow(
   tpl: WfDef,
+  draftGen: number,
   openRun: (id: string, handoff?: CarriedChat) => void,
+  commitDraftRun: (gen: number, run: WfRun) => boolean,
   selection: Selection,
 ) {
   const data = useStore(s => s.wfData)!
-  const setRun = useStore(s => s.setWfRun)
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
 
@@ -28,6 +30,9 @@ export function useDraftWorkflow(
   const [localEditSequence, setLocalEditSequence] = useState(0)
 
   const attempted = useRef(false)
+  const acknowledgedRevisionRef = useRef<string | undefined>(undefined)
+  const uploadedAssetsRef = useRef(new Set<string>())
+  const localEditSeqRef = useRef(0)
   const wfRef = useRef(wf)
   wfRef.current = wf
   const topicRef = useRef(topic)
@@ -37,14 +42,21 @@ export function useDraftWorkflow(
 
   const starting = pending !== null
 
+  const bumpLocalEditSeq = useCallback(() => {
+    const next = localEditSeqRef.current + 1
+    localEditSeqRef.current = next
+    setLocalEditSequence(next)
+    return next
+  }, [])
+
   const updateWorkflow = useCallback((updater: WorkflowUpdate) => {
     setWf(prev => {
       const next = updater(prev)
       if (next !== prev) wfRef.current = next
       return next
     })
-    setLocalEditSequence(v => v + 1)
-  }, [])
+    bumpLocalEditSeq()
+  }, [bumpLocalEditSeq])
 
   const updateStep = useCallback((id: string, updater: StepUpdate) => {
     updateWorkflow(prev => {
@@ -62,8 +74,8 @@ export function useDraftWorkflow(
   const setTopic = useCallback((next: string) => {
     topicRef.current = next
     setTopicState(next)
-    setLocalEditSequence(v => v + 1)
-  }, [])
+    bumpLocalEditSeq()
+  }, [bumpLocalEditSeq])
 
   const local = useCallback((id: string): DraftFiles => ({
     files: files[id] || [],
@@ -111,29 +123,67 @@ export function useDraftWorkflow(
     try {
       const retry = attempted.current
       attempted.current = true
-      const { run } = await api.wf.createRun({ workflow: currentWf, topic: currentTopic, request_id: requestId })
+      const wireWf = toWorkflowDraftWire(currentWf)
+      const { run } = await api.wf.createRun({ workflow: wireWf, topic: currentTopic, request_id: requestId })
       if (run.status !== 'draft') {
-        setRun(run)
         await loadWf()
+        commitDraftRun(draftGen, run)
         return
       }
-      if (retry) await api.wf.update(run.id, { topic: currentTopic, workflow: currentWf })
+      if (!retry) {
+        if (run.editor_revision) acknowledgedRevisionRef.current = run.editor_revision
+      } else {
+        if (
+          acknowledgedRevisionRef.current
+          && run.editor_revision
+          && run.editor_revision !== acknowledgedRevisionRef.current
+        ) {
+          throw new ApiError(409, '', 'revision_conflict')
+        }
+        const expectedRev = acknowledgedRevisionRef.current ?? run.editor_revision
+        const updated = await api.wf.update(run.id, {
+          topic: currentTopic,
+          workflow: wireWf,
+          if_revision: expectedRev || undefined,
+        })
+        if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
+      }
+
       const selectedFiles = new Set<string>()
+      let mutatedAssets = false
       for (const step of currentWf.steps) {
         for (const file of currentFiles[step.id] || []) {
           const upload = await api.wf.uploadAsset(run.id, file, step.id)
           selectedFiles.add(upload.filename)
+          uploadedAssetsRef.current.add(upload.filename)
+          mutatedAssets = true
+          const synced = await api.wf.run(run.id).catch(() => null)
+          if (synced?.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
         }
       }
-      if (retry) {
-        for (const step of run.workflow.steps.filter(s => s.type === 'asset_input')) {
-          for (const filename of step.config.asset_files || []) {
-            if (!selectedFiles.has(filename)) await api.wf.deleteAsset(run.id, filename)
+      if (retry && uploadedAssetsRef.current.size > 0) {
+        // Reconcile only assets previously uploaded by this draft; never remove assets added elsewhere.
+        for (const filename of [...uploadedAssetsRef.current]) {
+          if (!selectedFiles.has(filename)) {
+            await api.wf.deleteAsset(run.id, filename)
+            uploadedAssetsRef.current.delete(filename)
+            mutatedAssets = true
+            const synced = await api.wf.run(run.id).catch(() => null)
+            if (synced?.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
           }
         }
       }
-      setRun(execute ? (await api.wf.start(run.id, undefined, true)).run : (await api.wf.run(run.id)).run)
+
+      const latestRun = mutatedAssets || !execute
+        ? (await api.wf.run(run.id)).run
+        : run
+      if (latestRun.editor_revision) acknowledgedRevisionRef.current = latestRun.editor_revision
+      const finalRun = execute
+        ? (await api.wf.start(run.id, undefined, true, acknowledgedRevisionRef.current)).run
+        : latestRun
+
       await loadWf()
+      if (!commitDraftRun(draftGen, finalRun)) return
       if (!execute) {
         toast(C.toast.saved, 'ok')
         return
@@ -154,7 +204,7 @@ export function useDraftWorkflow(
     } finally {
       setPending(null)
     }
-  }, [loadWf, requestId, setRun, toast])
+  }, [commitDraftRun, draftGen, loadWf, requestId, toast])
 
   const agentBinding: AgentBinding = {
     editor: { workflow: wf, topic },
@@ -162,6 +212,10 @@ export function useDraftWorkflow(
     draftId: requestId,
     locked: starting,
     openRun,
+    getEditorToken: () => ({
+      localEditSequence: localEditSeqRef.current,
+      fingerprint: snapshotFingerprint({ workflow: wfRef.current, topic: topicRef.current }),
+    }),
     apply: async next => {
       setFiles(all => Object.fromEntries(
         Object.entries(all).filter(([id]) => next.workflow.steps.some(s => s.id === id && s.type === 'asset_input')),
@@ -170,8 +224,14 @@ export function useDraftWorkflow(
       topicRef.current = next.topic
       setWf(next.workflow)
       setTopicState(next.topic)
-      setLocalEditSequence(v => v + 1)
-      return next
+      const nextSeq = bumpLocalEditSeq()
+      return {
+        editor: next,
+        token: {
+          localEditSequence: nextSeq,
+          fingerprint: snapshotFingerprint(next),
+        },
+      }
     },
     run: () => { void start() },
   }

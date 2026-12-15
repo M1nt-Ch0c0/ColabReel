@@ -1,21 +1,16 @@
 import { ArrowUpToLine } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '../../../api/client'
-import type { WfRun, WfStep } from '../../../api/types'
+import { toWorkflowTemplateWire, type WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { NamePrompt } from '../../../ui/NamePrompt'
 import { AGENT_COPY as C } from '../agentCopy'
-import { activeStepJob, formatJobProgress, NODE_ICONS } from '../NodeCanvas'
+import { activeStepJob, formatJobProgress, StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
 import { useRunEditor } from './useRunEditor'
 import { jumpToSection, pausedReviewStepId, type CarriedChat, type Selection } from './workflowTypes'
-
-function StepIcon({ type }: { type: WfStep['type'] }) {
-  const Icon = NODE_ICONS[type]
-  return <Icon size={14} />
-}
 
 export function RunCanvas({ run, openRun, selection, carriedChat }: {
   run: WfRun
@@ -32,20 +27,20 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
   const [reviewExpandSeq, setReviewExpandSeq] = useState(0)
 
   const {
-    data, topic, updateTopic, acting, running, queue, act,
+    data, topic, updateTopic, acting, running, queue, conflict, resolveConflict, act,
     updateWorkflow, updateStep, remove, addStep, moveStep,
     agentBinding, outputEditor, getRevision,
   } = useRunEditor(run, openRun, selection, carriedChat)
 
   const saveTpl = async (name: string) => {
     try {
-      await api.wf.saveTemplate({
+      await api.wf.saveTemplate(toWorkflowTemplateWire({
         name,
         description: run.workflow.description,
         default_topic: topic,
         steps: run.workflow.steps,
         ...(run.workflow.variables ? { variables: run.workflow.variables } : {}),
-      })
+      }))
       toast('已存为模板', 'ok')
       void loadWf()
     } catch (e) {
@@ -77,11 +72,13 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
         running={running}
         activeProgressText={activeProgressText}
         configSave={queue.status}
+        conflict={conflict}
         logOpen={logOpen}
         reviewStepId={reviewStepId}
         finalRid={finalRid}
         onTopicChange={updateTopic}
         onFlush={() => void queue.flush()}
+        onResolveConflict={mode => void resolveConflict(mode)}
         onToggleLog={() => setLogOpen(v => !v)}
         onOpenSaveTpl={() => setSavingTpl(true)}
         onAct={act}

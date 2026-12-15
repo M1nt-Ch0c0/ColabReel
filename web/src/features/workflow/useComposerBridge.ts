@@ -5,18 +5,12 @@ import { requestId } from '../../lib/util'
 import { applyAssistantComposerPatch, assistantComposerContext, useStore } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
 
-function tabId() {
-  const fresh = requestId()
-  try {
-    const id = sessionStorage.getItem('colabreel.composerClient') || fresh
-    sessionStorage.setItem('colabreel.composerClient', id)
-    return id
-  } catch {
-    return fresh
-  }
-}
-
-export const composerClient = tabId()
+/**
+ * Unique per-window runtime client ID.
+ * Never persisted in sessionStorage because window.open and tab duplication copy
+ * sessionStorage verbatim across concurrent windows, which would bypass lease isolation.
+ */
+export const composerClient = requestId()
 
 let patchQueue: Promise<void> = Promise.resolve()
 const appliedPatchRevisions = new Set<string>()

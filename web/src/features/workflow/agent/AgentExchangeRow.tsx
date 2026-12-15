@@ -2,7 +2,7 @@ import { Check, Play, Workflow } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { api } from '../../../api/client'
 import type {
-  AgentRunRequest, ChatImage, Operation, Proposal, RunShotUpdate,
+  AgentCommandCall, AgentRunRequest, ChatImage, Operation, Proposal, RunShotUpdate,
 } from '../../../api/types'
 import { fade, instant, spring, springSmall } from '../../../ui/motion'
 import { AGENT_COPY as C, ERROR_ACTION_LABELS, type ErrorAction } from '../agentCopy'
@@ -37,7 +37,7 @@ interface AgentExchangeRowProps {
   onUpdateOperation: (op: Operation) => void
   onRefreshOperations: () => void
   onAmend: (id: string, patch: Partial<Exchange>) => void
-  onResend: (text: string, images?: ChatImage[]) => void
+  onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
   onErrorAction: (action: ErrorAction, item: Exchange) => void
   onRunAction: (action: AgentRunRequest) => void
   onOpenRun: (runId: string) => void
@@ -173,10 +173,10 @@ export function AgentExchangeRow({
               conflict={{ kind: 'stale' }}
               disabled={locked || busy || !connected}
               onRegenerate={() => {
-                onAmend(item.id, { state: 'done' })
-                onResend(item.user, item.attachments)
+                onAmend(item.id, { state: 'done', staleDismissed: true })
+                onResend(item.user, item.attachments, item.command)
               }}
-              onKeep={() => onAmend(item.id, { state: 'done' })}
+              onKeep={() => onAmend(item.id, { state: 'done', staleDismissed: true })}
             />
           )}
         </AnimatePresence>

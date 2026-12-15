@@ -33,6 +33,11 @@ export const NODE_ICONS = {
   video_stitch: Scissors,
 }
 
+export function StepIcon({ type, size = 14 }: { type: WfStep['type']; size?: number }) {
+  const Icon = NODE_ICONS[type]
+  return <Icon size={size} />
+}
+
 export const STEP_STATUS: Record<StepStatus, string> = {
   pending: '等待',
   running: '执行中',

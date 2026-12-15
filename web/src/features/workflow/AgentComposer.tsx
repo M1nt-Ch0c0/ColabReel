@@ -1,6 +1,6 @@
 import { ArrowUp, Square } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { useStore } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
 import { ChatImages } from './ChatImages'
@@ -19,6 +19,7 @@ export interface AgentComposerProps {
   onChange: (v: string) => void
   placeholder: string
   disabled: boolean
+  submitDisabled?: boolean
   busy: boolean
   stopping: boolean
   commands: SlashCommand[]
@@ -43,7 +44,7 @@ function nextEnabledIndex(items: readonly SlashMenuItem[], start: number, step: 
 }
 
 export function AgentComposer({
-  textareaRef, value, session, images, onChange, placeholder, disabled, busy, stopping,
+  textareaRef, value, session, images, onChange, placeholder, disabled, submitDisabled = false, busy, stopping,
   commands, commandState, onSubmit, onCommand, onStop, status, banner,
   slashOpen, onSlashOpenChange, onBeforeSlashOpen,
 }: AgentComposerProps) {
@@ -123,18 +124,64 @@ export function AgentComposer({
     }
   }, [menuItems.length, activeIndex])
 
-  useLayoutEffect(() => {
-    const el = textareaRef.current
-    if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(140, Math.max(44, el.scrollHeight))}px`
-  }, [value, textareaRef])
-
   const argsCommand = useMemo(() => {
     if (parsed?.mode !== 'args') return null
     const lower = parsed.name.toLowerCase()
     return commands.find(c => c.name.toLowerCase() === lower || c.aliases?.some(a => a.toLowerCase() === lower)) ?? null
   }, [parsed, commands])
+
+  const syncLayoutBounds = useCallback(() => {
+    const el = textareaRef.current
+    const form = formRef.current
+    if (!el || !form) return
+    const panel = form.closest<HTMLElement>('.workflow-agent')
+    const tabBody = form.closest<HTMLElement>('.agent-tab')
+    let maxTextarea = 140
+    if (panel && tabBody) {
+      const contextEl = tabBody.querySelector<HTMLElement>('.agent-context')
+      const contextH = contextEl ? contextEl.offsetHeight : 0
+      const available = Math.max(0, tabBody.clientHeight - contextH)
+      const chromeHeight = Math.max(44, form.offsetHeight - el.offsetHeight)
+      const minHistory = available >= 180 ? Math.max(76, Math.floor(available * 0.42)) : Math.floor(available * 0.35)
+      const hardMax = Math.max(36, available - chromeHeight - 4)
+      maxTextarea = Math.min(140, Math.max(36, Math.min(hardMax, available - chromeHeight - minHistory)))
+    }
+    const minTextarea = Math.min(44, maxTextarea)
+    el.style.maxHeight = `${maxTextarea}px`
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(maxTextarea, Math.max(minTextarea, el.scrollHeight))}px`
+
+    if (panel) {
+      const panelRect = panel.getBoundingClientRect()
+      const formRect = form.getBoundingClientRect()
+      const headEl = panel.querySelector<HTMLElement>('.agent-head')
+      const topBound = headEl ? headEl.getBoundingClientRect().bottom : panelRect.top
+      const availableAbove = Math.max(72, Math.floor(formRect.top - topBound - 10))
+      form.style.setProperty('--agent-popover-max', `${Math.min(320, availableAbove)}px`)
+    }
+  }, [textareaRef])
+
+  useLayoutEffect(() => {
+    syncLayoutBounds()
+  }, [syncLayoutBounds, value, images.entries.length, argsCommand, slashOpen])
+
+  useEffect(() => {
+    const form = formRef.current
+    const panel = form?.closest<HTMLElement>('.workflow-agent')
+    if (!panel && typeof window === 'undefined') return
+    const onResize = () => syncLayoutBounds()
+    window.addEventListener('resize', onResize)
+    let observer: ResizeObserver | undefined
+    if (panel && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(onResize)
+      observer.observe(panel)
+      if (form) observer.observe(form)
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      observer?.disconnect()
+    }
+  }, [syncLayoutBounds])
 
   function syncCaret(el: HTMLTextAreaElement) {
     setCaret(el.selectionStart ?? el.value.length)
@@ -197,7 +244,7 @@ export function AgentComposer({
         return
       }
     }
-    if (disabled || !imagesReady) return
+    if (disabled || submitDisabled || !imagesReady) return
     onSlashOpenChange(false)
     onSubmit(raw)
   }
@@ -395,7 +442,7 @@ export function AgentComposer({
               type="submit"
               className="agent-send"
               aria-label={C.agent.composer.send}
-              disabled={disabled || !imagesReady || (!value.trim() && !hasImages)}
+              disabled={disabled || submitDisabled || !imagesReady || (!value.trim() && !hasImages)}
             >
               <ArrowUp size={17} />
             </button>

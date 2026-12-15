@@ -7,10 +7,11 @@ import type {
   AgentTurnBody,
   AnswerAgentQuestion,
   CleanupBody,
-  ComfyPreset,
+  ComfyPresetBody,
   ComposerPatch,
   ComposerPrompt,
   ComposerSync,
+  CreateRunBody,
   CreateSessionBody,
   CropBox,
   EditMask,
@@ -25,16 +26,20 @@ import type {
   Operation,
   ProposalAction,
   ProxyProfileBody,
+  PurgeTrashBody,
   RewriteBody,
   RewriteInput,
   Round,
   SavedAgentExchange,
   ShotEdit,
   ShotWriteResult,
-  StudioPreset,
+  StudioPresetBody,
+  UpdateRunBody,
+  UseRoundOptions,
   WfDef,
   WfRun,
   WorkflowsResponse,
+  WorkflowTemplateBody,
 } from './types'
 
 type S = components['schemas']
@@ -314,16 +319,47 @@ async function ndjsonTurn(
     return undefined
   }
   if (__MOCK__ && mockHandler) {
-    const events = (await rawRequest('POST', relPath, body, signal)) as AgentEvent[]
-    let gathering = true
-    for (const event of events) {
-      if (gathering && (event.type === 'done' || (event.type === 'tool' && event.ok !== null))) {
-        gathering = false
-        await new Promise(resolve => setTimeout(resolve, 540))
+    const res = await rawRequest('POST', `${relPath}?stream=1`, body, signal)
+    if (Array.isArray(res)) {
+      for (const event of res as AgentEvent[]) {
+        signal.throwIfAborted()
+        const done = consume(event)
+        if (done) return done
       }
+    } else {
+      const started = res as { phase: 'started'; events: AgentEvent[]; turn_id: string; key: string }
+      for (const event of started.events) {
+        signal.throwIfAborted()
+        const done = consume(event)
+        if (done) return done
+      }
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          return
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        }, 540)
+        function onAbort() {
+          clearTimeout(timer)
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
       signal.throwIfAborted()
-      const done = consume(event)
-      if (done) return done
+      const finalEvents = (await rawRequest(
+        'POST',
+        `${relPath}?finish=1`,
+        { key: started.key, turn_id: started.turn_id },
+        signal,
+      )) as AgentEvent[]
+      for (const event of finalEvents) {
+        signal.throwIfAborted()
+        const done = consume(event)
+        if (done) return done
+      }
     }
   } else {
     let res: Response
@@ -467,8 +503,7 @@ export const api = {
   cleanup: (b: CleanupBody) => json('post', '/api/rounds/cleanup', { body: b }),
   trash: () => json('get', '/api/trash'),
   restore: (ids: string[]) => json('post', '/api/trash/restore', { body: { ids } }),
-  purge: (b: { ids?: string[]; all?: boolean }) =>
-    json('post', '/api/trash/purge', { body: b as S['PurgeAllInput'] | S['PurgeIdsInput'] }),
+  purge: (b: PurgeTrashBody) => json('post', '/api/trash/purge', { body: b }),
 
   uploadRef: (file: Blob, slot: 'first' | 'last', append: boolean) =>
     upload('post', '/api/reference', {
@@ -482,7 +517,7 @@ export const api = {
   useRound: (
     id: string,
     slot: 'first' | 'last' | 'video',
-    appendOrOpts: boolean | { append?: boolean; prepend?: boolean } = false,
+    appendOrOpts: UseRoundOptions = false,
   ) => {
     const opts = typeof appendOrOpts === 'boolean' ? { append: appendOrOpts } : appendOrOpts
     return json('post', '/api/rounds/{rid}/use', {
@@ -496,15 +531,12 @@ export const api = {
     remove: (model: string) => json('delete', '/api/models/recent', { body: { model } }),
   },
   comfy: {
-    parseLink: (url: string) => json('post', '/api/comfy/parse-link', { body: { url } }),
-    savePreset: (p: Partial<ComfyPreset>) =>
-      json('post', '/api/comfy/presets', { body: p as S['ComfyPresetInput'] }),
+    savePreset: (p: ComfyPresetBody) => json('post', '/api/comfy/presets', { body: p }),
     deletePreset: (id: string) =>
       json('delete', '/api/comfy/presets/{preset_id}', { path: { preset_id: id } }),
   },
   presets: {
-    save: (p: Partial<StudioPreset>) =>
-      json('post', '/api/presets', { body: p as unknown as S['StudioPresetInput'] }),
+    save: (p: StudioPresetBody) => json('post', '/api/presets', { body: p }),
     delete: (id: string) => json('delete', '/api/presets/{preset_id}', { path: { preset_id: id } }),
   },
   listLoras: (repo_id: string, revision?: string) =>
@@ -520,8 +552,6 @@ export const api = {
     save: (b: LlmProviderBody) => json('post', '/api/llm/providers', { body: b }),
     remove: (id: string) =>
       json('delete', '/api/llm/providers/{provider_id}', { path: { provider_id: id } }),
-    fetchModels: (id: string) =>
-      json('post', '/api/llm/providers/{provider_id}/models', { path: { provider_id: id } }),
     test: (id: string, model?: string) =>
       json('post', '/api/llm/providers/{provider_id}/test', {
         path: { provider_id: id },
@@ -647,28 +677,23 @@ export const api = {
       }),
     createMask: (body: EditMask) => json('post', '/api/workflows/agent/masks', { body }),
     mask: (id: string) => json('get', '/api/workflows/agent/masks/{mask_id}', { path: { mask_id: id } }),
-    telemetry: () => json('get', '/api/workflows/agent/telemetry'),
     list: () => json('get', '/api/workflows') as Promise<WorkflowsResponse>,
-    saveTemplate: (wf: Partial<WfDef>) =>
-      json('post', '/api/workflows', {
-        body: wf as unknown as S['WorkflowTemplateInput'],
-      }) as Promise<{ ok: boolean; workflow: WfDef; custom: WfDef[] }>,
+    saveTemplate: (wf: WorkflowTemplateBody) =>
+      json('post', '/api/workflows', { body: wf }) as Promise<{ ok: boolean; workflow: WfDef; custom: WfDef[] }>,
     deleteTemplate: (id: string) =>
       json('delete', '/api/workflows/{workflow_id}', {
         path: { workflow_id: id },
       }) as Promise<{ ok: boolean; custom: WfDef[] }>,
-    createRun: (b: { request_id?: string; workflow_id?: string; workflow?: Partial<WfDef>; topic?: string }) =>
-      json('post', '/api/workflows/runs', {
-        body: b as unknown as S['CreateRunInput'],
-      }) as Promise<{ ok: boolean; run: WfRun }>,
+    createRun: (b: CreateRunBody) =>
+      json('post', '/api/workflows/runs', { body: b }) as Promise<{ ok: boolean; run: WfRun }>,
     run: (id: string) =>
       json('get', '/api/workflows/runs/{run_id}', {
         path: { run_id: id },
       }) as Promise<{ run: WfRun }>,
-    update: (id: string, b: { topic?: string; workflow?: WfDef; if_revision?: string }) =>
+    update: (id: string, b: UpdateRunBody) =>
       json('patch', '/api/workflows/runs/{run_id}', {
         path: { run_id: id },
-        body: b as unknown as S['UpdateRunInput'],
+        body: b,
       }) as Promise<{ ok: boolean; run: WfRun }>,
     deleteRun: (id: string) =>
       json('delete', '/api/workflows/runs/{run_id}', { path: { run_id: id } }),
@@ -690,11 +715,6 @@ export const api = {
       json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/retry', {
         path: { run_id: id, step_id: step },
         body: { single_step, if_revision },
-      }) as Promise<{ ok: boolean; run: WfRun }>,
-    saveOutput: (id: string, step: string, output: Record<string, unknown>) =>
-      json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/output', {
-        path: { run_id: id, step_id: step },
-        body: { output },
       }) as Promise<{ ok: boolean; run: WfRun }>,
     saveShotEdits: (id: string, step: string, shot_edits: ShotEdit[]) =>
       json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/output', {

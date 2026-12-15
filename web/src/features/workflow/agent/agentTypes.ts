@@ -1,8 +1,16 @@
 import type {
-  AgentQuestionBatch, AgentRunRequest, AgentSession, ChatImage, EditorSnapshot,
+  AgentCommandCall, AgentQuestionBatch, AgentRunRequest, AgentSession, ChatImage, EditorSnapshot,
   ErrorCode, Operation, RunShotUpdate, RunStatus, SavedAgentExchange,
 } from '../../../api/types'
 import { AGENT_COPY as C, type HarnessErrorCode } from '../agentCopy'
+
+export type AppliedEditorResult =
+  | EditorSnapshot
+  | { editor: EditorSnapshot; token?: EditorToken }
+
+export function unwrapAppliedEditor(result: AppliedEditorResult): { editor: EditorSnapshot; token?: EditorToken } {
+  return 'editor' in result ? result : { editor: result }
+}
 
 export interface AgentBinding {
   editor: EditorSnapshot
@@ -17,8 +25,9 @@ export interface AgentBinding {
   status?: RunStatus
   locked?: boolean
   beforeSend?: () => Promise<boolean>
-  apply: (next: EditorSnapshot, revision: string | null) => Promise<EditorSnapshot>
+  apply: (next: EditorSnapshot, revision: string | null) => Promise<AppliedEditorResult>
   refresh?: () => Promise<EditorSnapshot | void>
+  getEditorToken?: () => EditorToken
   onShotUpdate?: (update: RunShotUpdate, output?: Record<string, unknown>) => void
   openRun: (id: string, handoff?: { fromKey: string; exchanges: SavedAgentExchange[] }) => void
   carriedChat?: { fromKey: string; exchanges: SavedAgentExchange[] } | null
@@ -48,7 +57,9 @@ export interface ExchangeError {
 export interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments' | 'questions'> {
   state: 'working' | 'done' | 'error' | 'stopped' | 'stale'
   attachments?: ChatImage[]
+  command?: AgentCommandCall
   fresh?: boolean
+  staleDismissed?: boolean
   dismissedProposalIds?: string[]
   questions?: AgentQuestionBatch[]
   applied?: string
@@ -189,12 +200,15 @@ export function resolveEditorOutcome(params: {
   if (outcome.editor_error_code) {
     return { kind: 'error', code: outcome.editor_error_code }
   }
+  if (outcome.editor_saved === false) {
+    return { kind: 'error', code: 'internal_error' }
+  }
   if (outcome.editor_saved === true) {
     return { kind: 'saved', revision: outcome.editor_revision }
   }
   if (runId) {
-    // Explicit editor_saved=false or detached historical exchange without outcome: never blind-apply or infer applied.
-    if (outcome.editor_saved === false || !attached) {
+    // Detached historical exchange without explicit outcome: never blind-apply or infer applied.
+    if (!attached) {
       return { kind: 'none' }
     }
     // Attached non-persisted / mock fallback where outcome flags are absent and an explicit editor snapshot was returned.

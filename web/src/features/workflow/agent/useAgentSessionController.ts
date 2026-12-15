@@ -6,6 +6,7 @@ import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import type { PendingAction } from '../SessionHistoryDrawer'
 import { useAgentSessions } from '../useAgentSessions'
 import { useComposerBridge } from '../useComposerBridge'
+import { normalizeExchangeEditorOutcome } from './agentHistory'
 import type { AgentAction } from './agentReducer'
 import type { AgentBinding, AgentTab, PreviewState } from './agentTypes'
 
@@ -16,6 +17,7 @@ interface UseAgentSessionControllerArgs {
   connected: boolean
   busy: boolean
   hasActiveTurn: () => boolean
+  abortLocalTurn: () => void
   stop: () => Promise<void>
   dispatch: Dispatch<AgentAction>
   input: string
@@ -31,7 +33,7 @@ interface UseAgentSessionControllerArgs {
 }
 
 export function useAgentSessionController({
-  scopeKey, binding, open, connected, busy, hasActiveTurn, stop, dispatch,
+  scopeKey, binding, open, connected, busy, hasActiveTurn, abortLocalTurn, stop, dispatch,
   input, setInput, clearImages, resetOperations, resetTimelineCursor,
   triggerTimelineSync, requestImmediateScroll, handledRemoteEditors,
   setTab, onDismissPopovers,
@@ -59,9 +61,10 @@ export function useAgentSessionController({
   // Keep composer bridge mounted across active turns (removed `!sending` teardown so lease stays intact).
   useComposerBridge(connected && resolvedScope === scopeKey ? activeKey : '', binding.workspace)
 
-  const switchActiveSession = useCallback((nextKey: string, saveDraft = true) => {
+  const switchActiveSession = useCallback((nextKey: string, saveDraft = true, carryInput = false) => {
+    const inProgressInput = inputRef.current
     if (activeKeyRef.current && saveDraft) {
-      drafts.current.set(activeKeyRef.current, inputRef.current)
+      drafts.current.set(activeKeyRef.current, inProgressInput)
     }
     dispatch({ type: 'RESET_SESSION' })
     resetOperations()
@@ -72,15 +75,17 @@ export function useAgentSessionController({
     onDismissPopovers()
     requestImmediateScroll()
     setActiveKey(nextKey)
-    setInput(drafts.current.get(nextKey) ?? '')
+    const saved = drafts.current.get(nextKey)
+    setInput(saved !== undefined && saved !== '' ? saved : (carryInput ? inProgressInput : (saved ?? '')))
   }, [dispatch, onDismissPopovers, requestImmediateScroll, resetOperations, resetTimelineCursor, setInput])
 
-  // 上下文（scopeKey）切换或首次挂载时，解析当前上下文的活动会话
+  // Resolve the active session whenever scopeKey changes or on initial mount.
   useEffect(() => {
     const scopeChanged = prevScopeRef.current !== scopeKey
     if (scopeChanged) {
       if (prevScopeRef.current) drafts.current.set(activeKeyRef.current, inputRef.current)
       prevScopeRef.current = scopeKey
+      abortLocalTurn()
       dispatch({ type: 'RESET_SESSION', clearDetached: true })
       resetOperations()
       resetTimelineCursor()
@@ -105,7 +110,9 @@ export function useAgentSessionController({
       openAfterScope.current = null
       void api.wf.activateSession(targetOpen.key).then(activated => {
         if (!alive) return
-        if (activated.key !== activeKeyRef.current) switchActiveSession(activated.key)
+        if (activated.key !== activeKeyRef.current && !hasActiveTurn()) {
+          switchActiveSession(activated.key, false, true)
+        }
         setResolvedScope(scopeKey)
       }).catch(() => {
         if (alive) setResolvedScope(scopeKey)
@@ -116,8 +123,8 @@ export function useAgentSessionController({
       if (!alive) return
       const activeSession = res.sessions.find(s => s.scope === scopeKey && s.active && !s.background)
       const resolvedKey = activeSession?.key || scopeKey
-      if (resolvedKey !== activeKeyRef.current) {
-        switchActiveSession(resolvedKey)
+      if (resolvedKey !== activeKeyRef.current && !hasActiveTurn()) {
+        switchActiveSession(resolvedKey, false, true)
       }
       setResolvedScope(scopeKey)
     }).catch(() => {
@@ -230,7 +237,7 @@ export function useAgentSessionController({
       ])
       setPreview({
         session: s,
-        exchanges: saved.filter(row => !row.background).map(row => ({
+        exchanges: saved.filter(row => !row.background).map(row => normalizeExchangeEditorOutcome({
           ...row,
           tools: row.tools.filter(t => typeof t.name === 'string'),
           proposals: row.proposals,

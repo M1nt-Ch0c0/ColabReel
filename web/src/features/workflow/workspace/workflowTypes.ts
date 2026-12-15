@@ -8,21 +8,34 @@ export type EditablePrompt = 'keyframe_prompt' | 'video_prompt'
 export type WorkflowUpdate = (previous: WfDef) => WfDef
 export type StepUpdate = (previous: WfStep) => WfStep
 
-export interface WorkflowMutations {
-  updateWorkflow: (update: WorkflowUpdate) => void
-  updateStep: (id: string, update: StepUpdate) => void
+export type PendingWrite = () => Promise<unknown>
+export type SaveStatus = 'saved' | 'pending' | 'saving' | 'error' | 'conflict'
+
+export interface RunConflictState {
+  local: { topic: string; workflow: WfDef }
+  remote: WfRun
+  base?: { topic: string; workflow: WfDef }
 }
 
-export type PendingWrite = () => Promise<unknown>
-export type SaveStatus = 'saved' | 'pending' | 'saving' | 'error'
+export interface ShotEditConflict {
+  key: string
+  shortKey: string
+  stepId: string
+  shotId: string
+  field: EditablePrompt
+  localValue: string
+  remoteValue: string
+  remoteVersion: number
+  remoteGeneration: number
+  remoteOutput?: Record<string, unknown>
+}
 
 export interface RunSaveQueue {
   enqueue: (key: string, write: PendingWrite) => void
-  remove: (key: string) => void
+  remove: (key: string, expectedWrite?: PendingWrite) => void
   flush: () => Promise<boolean>
   schedule: () => void
   hasPending: () => boolean
-  pending: boolean
   status: SaveStatus
   setStatus: (status: SaveStatus) => void
 }
@@ -43,6 +56,8 @@ export interface OutputEditor {
   flashes: Record<string, number>
   clearFlash: (key: string, version: number) => void
   selectShot: (stepId: string, id: string, n: number) => void
+  conflicts: Record<string, ShotEditConflict>
+  resolveConflict: (shortKey: string, mode: 'keepLocal' | 'useRemote') => Promise<void>
 }
 
 export const RUN_ZH: Record<RunStatus, string> = {
@@ -72,6 +87,9 @@ export function blankWorkflow(): WfDef {
 export function pausedReviewStepId(run?: WfRun): string | null {
   if (!run || run.status !== 'paused') return null
   const steps = run.workflow.steps
+  if (run.paused_step_id && steps.some(s => s.id === run.paused_step_id)) {
+    return run.paused_step_id
+  }
   const byReason = steps.find(
     s => run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`),
   )

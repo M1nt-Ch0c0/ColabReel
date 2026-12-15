@@ -7,7 +7,8 @@ import { exchangeOperationIds } from './agentHistory'
 import type { AgentAction, AgentConversationState } from './agentReducer'
 import {
   captureEditorToken, editorTokenKey, isEditorUnchanged, resolveEditorOutcome, sceneCountLabel,
-  snapshotFingerprint, type AgentBinding, type AgentTab, type DetachedTurn, type PreviewState,
+  snapshotFingerprint, unwrapAppliedEditor, type AgentBinding, type AgentTab, type DetachedTurn,
+  type PreviewState,
 } from './agentTypes'
 
 interface UseAgentTimelineArgs {
@@ -133,7 +134,6 @@ export function useAgentTimeline({
         if (revision) lastRevisionRef.current = revision
 
         const visibleSaved = saved.filter(row => !row.background)
-        pending = !!writing || visibleSaved.some(row => row.state === 'working')
         failed = false
 
         const resolvedDetached: Array<{ row: SavedAgentExchange; handoff: DetachedTurn }> = []
@@ -163,6 +163,12 @@ export function useAgentTimeline({
             }
           }
         }
+
+        const resolvedIdSet = new Set(resolvedIds)
+        const hasUnresolvedDetached = Object.values(detachedMap).some(
+          item => item.key === activeKey && !resolvedIdSet.has(item.id),
+        )
+        pending = !!writing || visibleSaved.some(row => row.state === 'working') || hasUnresolvedDetached
 
         if (resolvedIds.length) {
           dispatch({ type: 'RESOLVE_DETACHED_TURNS', turnIds: resolvedIds })
@@ -204,11 +210,18 @@ export function useAgentTimeline({
             })
             continue
           }
-          if (current.locked || !isEditorUnchanged(handoff.baseToken, captureEditorToken(current)) || current.status !== handoff.status) {
+          const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
+          if (current.locked || !isEditorUnchanged(handoff.baseToken, currentToken) || current.status !== handoff.status) {
             dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
             continue
           }
-          const next = outcome.kind === 'apply_draft' ? await current.apply(outcome.editor, null) : current.editor
+          const appliedResult = outcome.kind === 'apply_draft'
+            ? unwrapAppliedEditor(await current.apply(outcome.editor, null))
+            : { editor: current.editor, token: current.getEditorToken?.() ?? captureEditorToken(current) }
+          const next = appliedResult.editor
+          const committedToken = appliedResult.token
+            ?? latestBinding.current.getEditorToken?.()
+            ?? captureEditorToken(latestBinding.current)
           if (activeKeyRef.current === handoff.key) {
             dispatch({
               type: 'AMEND_EXCHANGE',
@@ -219,8 +232,8 @@ export function useAgentTimeline({
                   : undefined,
                 action: row.run_request ?? undefined,
                 editorToken: editorTokenKey({
-                  editorRevision: latestBinding.current.editorRevision,
-                  localEditSequence: latestBinding.current.localEditSequence,
+                  editorRevision: committedToken.editorRevision,
+                  localEditSequence: committedToken.localEditSequence,
                   fingerprint: snapshotFingerprint(next),
                 }),
               },
@@ -282,6 +295,7 @@ export function useAgentTimeline({
               const applied = refreshed
                 ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? C.agent.applied.workflow)
                 : C.agent.applied.workflow
+              const liveToken = latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current)
               dispatch({
                 type: 'AMEND_EXCHANGE',
                 id: row.id,
@@ -289,20 +303,21 @@ export function useAgentTimeline({
                   applied,
                   ...(row.run_request ? { action: row.run_request } : {}),
                   editorToken: editorTokenKey({
-                    editorRevision: outcome.revision ?? latestBinding.current.editorRevision,
-                    localEditSequence: latestBinding.current.localEditSequence,
+                    editorRevision: outcome.revision ?? liveToken.editorRevision,
+                    localEditSequence: liveToken.localEditSequence,
                     fingerprint: snapshotFingerprint(refreshed ?? latestBinding.current.editor),
                   }),
                 },
               })
             } else if (row.run_request) {
               // Historical/no-edit exchange: attach run_request without fabricating an applied badge.
+              const liveToken = latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current)
               dispatch({
                 type: 'AMEND_EXCHANGE',
                 id: row.id,
                 patch: {
                   action: row.run_request,
-                  editorToken: editorTokenKey(captureEditorToken(latestBinding.current)),
+                  editorToken: editorTokenKey(liveToken),
                 },
               })
             }

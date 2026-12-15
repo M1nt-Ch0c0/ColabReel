@@ -1,4 +1,4 @@
-import { ChevronRight, Pause, Play, Save, Square } from 'lucide-react'
+import { ChevronRight, CircleAlert, Pause, Play, Save, Square } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { api } from '../../../api/client'
 import type { WfRun } from '../../../api/types'
@@ -8,7 +8,7 @@ import { AGENT_COPY as C } from '../agentCopy'
 import type { RunAction } from '../WorkflowAssets'
 import { FinalCut } from './FinalCut'
 import { WorkflowTopic } from './WorkflowTopic'
-import { jumpToSection, RUN_TAG, RUN_ZH, type SaveStatus } from './workflowTypes'
+import { jumpToSection, RUN_TAG, RUN_ZH, type RunConflictState, type SaveStatus } from './workflowTypes'
 
 interface RunHeaderProps {
   run: WfRun
@@ -17,11 +17,13 @@ interface RunHeaderProps {
   running: boolean
   activeProgressText: string
   configSave: SaveStatus
+  conflict: RunConflictState | null
   logOpen: boolean
   reviewStepId: string | null
   finalRid?: string
   onTopicChange: (value: string) => void
   onFlush: () => void
+  onResolveConflict: (mode: 'rebase' | 'overwrite' | 'discard') => void
   onToggleLog: () => void
   onOpenSaveTpl: () => void
   onAct: RunAction
@@ -30,8 +32,8 @@ interface RunHeaderProps {
 }
 
 export function RunHeader({
-  run, topic, done, running, activeProgressText, configSave, logOpen,
-  reviewStepId, finalRid, onTopicChange, onFlush, onToggleLog, onOpenSaveTpl,
+  run, topic, done, running, activeProgressText, configSave, conflict, logOpen,
+  reviewStepId, finalRid, onTopicChange, onFlush, onResolveConflict, onToggleLog, onOpenSaveTpl,
   onAct, onReviewStep, getRevision,
 }: RunHeaderProps) {
   const reduce = useReducedMotion()
@@ -46,7 +48,7 @@ export function RunHeader({
           {activeProgressText && <span className="tag run tabular">{activeProgressText}</span>}
         </div>
         <span className="grow" />
-        {configSave !== 'saved' && !running && (
+        {configSave !== 'saved' && configSave !== 'conflict' && !running && (
           <button className="btn sm ghost" disabled={configSave === 'saving'} onClick={onFlush}>
             <Save size={13} />
             {configSave === 'saving' ? '正在保存' : configSave === 'error' ? '重新保存' : '保存修改'}
@@ -85,6 +87,25 @@ export function RunHeader({
       >
         <i style={{ width: `${(done / Math.max(1, run.workflow.steps.length)) * 100}%` }} />
       </div>
+      {conflict && !running && (
+        <div className="conflict-bar" role="status">
+          <div className="warnbox">
+            <CircleAlert size={14} />
+            <span className="grow">{C.conflict.runTitle}</span>
+            <div className="conflict-actions">
+              <button type="button" className="btn sm primary" onClick={() => onResolveConflict('rebase')}>
+                {C.conflict.rebase}
+              </button>
+              <button type="button" className="btn sm" onClick={() => onResolveConflict('overwrite')}>
+                {C.conflict.overwrite}
+              </button>
+              <button type="button" className="btn sm ghost" onClick={() => onResolveConflict('discard')}>
+                {C.conflict.discard}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {run.status === 'paused' && run.pause_reason && (
         <div className="warnbox wf-review">
           <Pause size={14} />

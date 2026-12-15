@@ -39,7 +39,14 @@ export function WorkflowWorkspace() {
             carriedChat={nav.carriedChat?.runId === run.id ? nav.carriedChat : null}
           />
         ) : nav.draft ? (
-          <DraftCanvas key={nav.draftKey} tpl={nav.draft} openRun={nav.openRun} selection={nav.selection} />
+          <DraftCanvas
+            key={nav.draftKey}
+            tpl={nav.draft}
+            draftGen={nav.draftGen}
+            openRun={nav.openRun}
+            commitDraftRun={nav.commitDraftRun}
+            selection={nav.selection}
+          />
         ) : (
           <WorkflowStart builtin={data.builtin} onOpen={nav.openTpl} />
         )}

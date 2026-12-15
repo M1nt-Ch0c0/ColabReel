@@ -227,11 +227,11 @@ export const STATIC_TOOLS = [
 
 export type StaticToolName = (typeof STATIC_TOOLS)[number]
 
-export const PLUGIN_TOOLS = ['skill'] as const
+export const SKILL_TOOLS = ['skill'] as const
 
-export type PluginToolName = (typeof PLUGIN_TOOLS)[number]
+export type SkillToolName = (typeof SKILL_TOOLS)[number]
 
-export type ToolName = StaticToolName | PluginToolName
+export type ToolName = StaticToolName | SkillToolName
 
 /** 工具徽章默认标签，2–6 字动词短语。 */
 export const TOOL_LABELS: Readonly<Record<ToolName, string>> = {
@@ -608,6 +608,7 @@ export const AGENT_COPY = {
       heldOnly: '仅使用已持有的算力',
       heldOnlyDesc: '自动确认生图、视频或工作流时只在当前已有算力上运行，不自动抢新卡。',
       enabledBadge: '自动确认已开',
+      loadFailed: '自动确认设置加载失败',
       saveFailed: '保存助手设置失败',
     },
   },
@@ -651,6 +652,13 @@ export const AGENT_COPY = {
     partial: (applied: number, nums: readonly number[]) => `已应用 ${applied} 镜，${shotList(nums)}原内容已变`,
     regenerate: '重新生成',
     keep: '保留现稿',
+    runTitle: '工作流已在别处更新，本地修改尚未保存',
+    rebase: '合并保存',
+    overwrite: '覆盖保存',
+    discard: '放弃修改',
+    shotTitle: '镜头已在别处更新，已保留你的修改',
+    keepLocal: '保留我的修改并保存',
+    useRemote: '采用远端内容',
   },
 
   operation: {

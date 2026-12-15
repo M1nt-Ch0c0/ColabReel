@@ -7,6 +7,7 @@ import { useStore } from '../../../store/store'
 import { useConfirm } from '../../../ui/Overlay'
 import { ResizeHandle } from '../../../ui/ResizeHandle'
 import { AGENT_COPY as C } from '../agentCopy'
+import { discardRunSaves } from './useRunSaveQueue'
 import { blankWorkflow, RUN_TAG, RUN_ZH, type CarriedChat } from './workflowTypes'
 
 function activateRow(event: KeyboardEvent<HTMLDivElement>) {
@@ -33,6 +34,7 @@ export function WorkflowSidebar({ draft, onOpen, openRun }: {
     if (!(await ask({ title: '删除这条运行记录？', body: '已生成的作品仍保留在作品库。', ok: '删除', danger: true }))) return
     try {
       await api.wf.deleteRun(id)
+      discardRunSaves(id)
       if (run?.id === id) setRun(null)
       await loadWf()
     } catch (e) {

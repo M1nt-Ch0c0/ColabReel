@@ -1,6 +1,6 @@
 import { Check, ChevronDown } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { api, ApiError } from '../../api/client'
 import type { DshStatus } from '../../api/types'
 import { useStore } from '../../store/store'
@@ -33,6 +33,37 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
   const [query, setQuery] = useState(initialQuery)
   const [activeIndex, setActiveIndex] = useState(0)
   const [switchingKey, setSwitchingKey] = useState<string | null>(null)
+  const [maxPickerHeight, setMaxPickerHeight] = useState<number>()
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const measure = () => {
+      const wrap = wrapRef.current
+      const form = wrap?.closest<HTMLElement>('.agent-compose')
+      const panel = wrap?.closest<HTMLElement>('.workflow-agent')
+      if (!form || !panel) return
+      const panelRect = panel.getBoundingClientRect()
+      const formRect = form.getBoundingClientRect()
+      const headEl = panel.querySelector<HTMLElement>('.agent-head')
+      const topBound = headEl ? headEl.getBoundingClientRect().bottom : panelRect.top
+      const available = Math.max(72, Math.floor(formRect.top - topBound - 10))
+      setMaxPickerHeight(Math.min(320, available))
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    const panel = wrapRef.current?.closest<HTMLElement>('.workflow-agent')
+    const form = wrapRef.current?.closest<HTMLElement>('.agent-compose')
+    let observer: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined' && (panel || form)) {
+      observer = new ResizeObserver(measure)
+      if (panel) observer.observe(panel)
+      if (form) observer.observe(form)
+    }
+    return () => {
+      window.removeEventListener('resize', measure)
+      observer?.disconnect()
+    }
+  }, [open])
 
   const routableSet = useMemo(() => new Set(dsh?.routable_providers ?? []), [dsh?.routable_providers])
   const groups = useMemo(
@@ -180,7 +211,7 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
         {open && (
           <motion.div
             className="agent-picker"
-            style={{ transformOrigin: 'bottom left' }}
+            style={{ transformOrigin: 'bottom left', ...(maxPickerHeight ? { maxHeight: maxPickerHeight } : {}) }}
             initial={reduce ? false : { opacity: 0, y: 6, scale: .98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reduce ? { opacity: 0 } : { opacity: 0, y: 4, transition: quick }}

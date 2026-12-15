@@ -1,6 +1,6 @@
 import { ChevronRight, Sparkles, X } from 'lucide-react'
 import type {
-  AgentRunRequest, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate,
+  AgentCommandCall, AgentRunRequest, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate,
 } from '../../../api/types'
 import { AGENT_COPY as C, type ErrorAction, type Suggestion } from '../agentCopy'
 import { AgentConnectGuide } from '../AgentConnectGuide'
@@ -45,7 +45,7 @@ interface AgentExchangeListProps {
   onUpdateOperation: (op: Operation) => void
   onRefreshOperations: () => void
   onAmend: (id: string, patch: Partial<Exchange>) => void
-  onResend: (text: string, images?: ChatImage[]) => void
+  onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
   onErrorAction: (action: ErrorAction, item: Exchange) => void
   onRunAction: (action: AgentRunRequest) => void
   onOpenRun: (runId: string) => void

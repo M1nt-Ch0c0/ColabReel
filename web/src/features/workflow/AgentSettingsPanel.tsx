@@ -10,19 +10,21 @@ export interface AgentSettingsPanelProps {
   host: DshStatus | null
   hostError?: string
   settings: AgentSettings | null
+  settingsError?: boolean
   commands: readonly SlashCommand[]
   loading: boolean
   saving: boolean
   locked: boolean
   onPatch: (patch: AgentSettingsPatch) => Promise<void>
   onRetry: () => void
+  onRetrySettings?: () => void
   onOpenHostSettings: () => void
   onPickCommand: (command: SlashCommand) => void
 }
 
 export function AgentSettingsPanel({
-  host, hostError, settings, commands, loading, saving, locked,
-  onPatch, onRetry, onOpenHostSettings, onPickCommand,
+  host, hostError, settings, settingsError, commands, loading, saving, locked,
+  onPatch, onRetry, onRetrySettings, onOpenHostSettings, onPickCommand,
 }: AgentSettingsPanelProps) {
   const tools = Object.keys(host?.builtin_tools ?? {})
   const extensions = host?.plugins ?? []
@@ -83,6 +85,15 @@ export function AgentSettingsPanel({
       )}
 
       <article className="agent-package agent-setting-card">
+        {settingsError && (
+          <div className="agent-error" role="alert">
+            <CircleAlert size={14} />
+            <span>{C.settings.autoConfirm.loadFailed}</span>
+            <button type="button" className="mini-link" onClick={onRetrySettings ?? onRetry}>
+              {C.settings.retry}
+            </button>
+          </div>
+        )}
         <div className="package-heading">
           <span className="package-icon"><ShieldCheck size={18} /></span>
           <b>{C.settings.autoConfirm.title}</b>

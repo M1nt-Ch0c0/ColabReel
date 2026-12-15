@@ -31,7 +31,7 @@ export type ModelInfo = StripIndex<S['ModelInfo']>
 export type VideoWorkflowInfo = StripIndex<S['VideoWorkflowInfo']>
 export type OffloadInfo = StripIndex<S['OffloadInfo']>
 export type ComfyTemplate = StripIndex<S['ComfyTemplate']>
-export type Lora = S['Lora']
+export type Lora = StripIndex<S['Lora']>
 export type LoraCheck = S['LoraCheck']
 export type LinkSpec = StripIndex<S['ModelLink']>
 export type ComfyPreset = StripIndex<S['ComfyPreset']>
@@ -271,10 +271,123 @@ export type StepState = Omit<StripIndex<S['StepState']>, 'output'> & {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   output: Record<string, any>
 }
+export type PurgeTrashBody = S['PurgeAllInput'] | S['PurgeIdsInput']
+export type ComfyPresetBody = S['ComfyPresetInput']
+export type StudioPresetBody = S['StudioPresetInput']
+export type WorkflowStepWire =
+  | S['AssetInputStep']
+  | S['LlmScriptStep']
+  | S['WebAssetFetchStep']
+  | S['ImageGenerationStep']
+  | S['H3PromptStep']
+  | S['VideoGenerationStep']
+  | S['VideoStitchStep']
+export type WorkflowDraftWire = S['WorkflowDraftInput']
+export type WorkflowTemplateBody = S['WorkflowTemplateInput']
+export type CreateRunBody = S['CreateRunInput']
+export type UpdateRunBody = S['UpdateRunInput']
+export type UseRoundOptions =
+  | boolean
+  | { append?: boolean; prepend?: never }
+  | { prepend?: boolean; append?: never }
+
 export type WfRun = Omit<StripIndex<S['WorkflowRun']>, 'workflow' | 'step_states' | 'assets'> & {
   workflow: WfDef
   step_states: Record<string, StepState>
   assets: StripIndex<S['WorkflowAsset']>[]
+  paused_step_id?: string
+}
+
+const STEP_WIRE_KEYS: Record<StepType, readonly string[]> = {
+  asset_input: ['role', 'asset_files', 'round_ids', 'note'],
+  llm_script: ['scene_count', 'output_format', 'instruction'],
+  web_asset_fetch: ['url', 'search_query', 'scenes_from', 'instruction', 'max_images'],
+  image_gen: [
+    'scenes_from', 'ref_sources', 'scene_index', 'prompt_template', 'prompt_prefix', 'engine', 'model', 'comfy',
+    'custom_transformer_repo', 'custom_transformer_file', 'runtime_endpoint', 'negative', 'seed', 'gpu', 'gpu_pool',
+    'poll_rounds', 'poll_all_proxies', 'auto_fallback', 'width', 'height', 'steps', 'cfg', 'max_scenes', 'loras',
+    'lint', 'pose_guard',
+  ],
+  h3_prompt: [
+    'scenes_from', 'keyframe_from', 'extra_ref_sources', 'scene_index', 'workflow', 'video_from', 'video_round_id',
+    'video_task', 'last_frame_round_id', 'num_frames', 'instruction', 'scene_lock',
+  ],
+  video_gen: [
+    'scenes_from', 'keyframe_from', 'prompts_from', 'extra_ref_sources', 'scene_index', 'model', 'workflow',
+    'video_from', 'video_round_id', 'video_task', 'auto_chain', 'last_frame_round_id', 'runtime_endpoint',
+    'negative', 'seed', 'gpu', 'gpu_pool', 'poll_rounds', 'poll_all_proxies', 'auto_fallback', 'width', 'height',
+    'num_frames', 'h3_precision', 'steps', 'cfg', 'offload_mode', 'auto_offload', 'loras',
+  ],
+  video_stitch: ['clips_from', 'clip_round_ids', 'transition', 'fade_s', 'target_width', 'target_height', 'fps'],
+}
+
+function pickStepConfig(type: StepType, raw: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object') return {}
+  const allowed = STEP_WIRE_KEYS[type]
+  const out: Record<string, unknown> = {}
+  for (const key of allowed) {
+    if (Object.hasOwn(raw, key) && raw[key] !== undefined) {
+      out[key] = raw[key]
+    }
+  }
+  return out
+}
+
+export function toWorkflowStepWire(step: WfStep): WorkflowStepWire {
+  const base = {
+    id: step.id,
+    name: step.name,
+    enabled: step.enabled,
+    pause_after: step.pause_after,
+    ...(step.position ? { position: { x: step.position.x, y: step.position.y } } : {}),
+  }
+  const config = pickStepConfig(step.type, step.config)
+  switch (step.type) {
+    case 'asset_input':
+      return { ...base, type: 'asset_input', config: config as S['AssetInputConfig'] }
+    case 'llm_script':
+      return { ...base, type: 'llm_script', config: config as S['LlmScriptConfig'] }
+    case 'web_asset_fetch':
+      return { ...base, type: 'web_asset_fetch', config: config as S['WebAssetFetchConfig'] }
+    case 'image_gen':
+      return { ...base, type: 'image_gen', config: config as S['ImageGenConfig'] }
+    case 'h3_prompt':
+      return { ...base, type: 'h3_prompt', config: config as S['H3PromptConfig'] }
+    case 'video_gen':
+      return { ...base, type: 'video_gen', config: config as S['VideoGenConfig'] }
+    case 'video_stitch':
+      return { ...base, type: 'video_stitch', config: config as S['VideoStitchConfig'] }
+  }
+}
+
+export function toWorkflowDraftWire(wf: WfDef): WorkflowDraftWire {
+  return {
+    ...(wf.id !== undefined ? { id: wf.id } : {}),
+    ...(wf.graph_version !== undefined ? { graph_version: wf.graph_version } : {}),
+    ...(wf.builtin !== undefined ? { builtin: wf.builtin } : {}),
+    name: wf.name,
+    description: wf.description,
+    ...(wf.default_topic !== undefined ? { default_topic: wf.default_topic } : {}),
+    steps: wf.steps.map(toWorkflowStepWire),
+    ...(wf.variables !== undefined ? { variables: wf.variables } : {}),
+    ...(wf.updated_at !== undefined ? { updated_at: wf.updated_at } : {}),
+  }
+}
+
+export function toWorkflowTemplateWire(input: {
+  name: string
+  description?: string
+  default_topic?: string
+  steps: WfStep[]
+  variables?: Record<string, string | number | boolean>
+}): WorkflowTemplateBody {
+  return {
+    name: input.name,
+    ...(input.description !== undefined ? { description: input.description } : {}),
+    ...(input.default_topic !== undefined ? { default_topic: input.default_topic } : {}),
+    steps: input.steps.map(toWorkflowStepWire),
+    ...(input.variables !== undefined ? { variables: input.variables } : {}),
+  }
 }
 export type WorkflowsResponse = Omit<S['WorkflowCatalog'], 'builtin' | 'custom' | 'runs' | 'step_catalog'> & {
   builtin: WfDef[]

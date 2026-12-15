@@ -1,7 +1,13 @@
 import type {
-  AgentQuestionBatch, AgentTool, Operation, Proposal, SavedAgentExchange,
+  AgentCommandCall, AgentQuestionBatch, AgentTool, Operation, Proposal, SavedAgentExchange,
 } from '../../../api/types'
 import type { Exchange } from './agentTypes'
+
+export interface MergeHistoryOptions {
+  activeStreamingTurnId?: string | null
+  reconcileTurnIds?: ReadonlySet<string>
+  unresolvedDetachedIds?: ReadonlySet<string>
+}
 
 export function exchangeOperationIds(exchange: Pick<SavedAgentExchange, 'operation_ids' | 'operation_id'>): string[] {
   if (exchange.operation_ids?.length) return exchange.operation_ids
@@ -37,6 +43,33 @@ export function splitCommandBubble(text: string): { cmd: string; rest: string } 
   const match = /^(\/[^\s]+)([\s\S]*)$/.exec(text)
   if (!match) return null
   return { cmd: match[1], rest: match[2] }
+}
+
+/**
+ * Normalize persisted editor failure/conflict outcomes on server-completed exchanges so
+ * initial load, polling, reconnect, and preview never erase unsaved workflow edit errors.
+ */
+export function normalizeExchangeEditorOutcome(exchange: Exchange, staleDismissed?: boolean): Exchange {
+  if (exchange.state !== 'done') return exchange
+  if (exchange.editor_conflict === true || exchange.editor_error_code === 'revision_conflict') {
+    if (staleDismissed || exchange.staleDismissed) return exchange
+    return {
+      ...exchange,
+      state: 'stale',
+      editor_conflict: true,
+    }
+  }
+  if (exchange.editor_saved === false || !!exchange.editor_error_code) {
+    const code = exchange.editor_error_code ?? exchange.error_code ?? 'internal_error'
+    return {
+      ...exchange,
+      state: 'error',
+      error_code: code,
+      editor_error_code: exchange.editor_error_code ?? code,
+      error: { ...(exchange.error ?? {}), code: exchange.editor_error_code ?? exchange.error?.code ?? code },
+    }
+  }
+  return exchange
 }
 
 function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
@@ -110,6 +143,12 @@ function sameAttachments(a: Exchange['attachments'], b: Exchange['attachments'])
   return true
 }
 
+function sameCommand(a: AgentCommandCall | undefined, b: AgentCommandCall | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.name === b.name && a.args === b.args && a.source === b.source
+}
+
 export function exchangeEqual(a: Exchange, b: Exchange): boolean {
   if (a === b) return true
   return (
@@ -118,6 +157,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.answer === b.answer
     && a.state === b.state
     && a.fresh === b.fresh
+    && a.staleDismissed === b.staleDismissed
     && a.error_code === b.error_code
     && a.applied === b.applied
     && a.editorToken === b.editorToken
@@ -133,6 +173,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.error?.reason === b.error?.reason
     && a.error?.runId === b.error?.runId
     && a.error?.unsaved === b.error?.unsaved
+    && sameCommand(a.command, b.command)
     && sameStringList(a.operation_ids, b.operation_ids)
     && sameStringList(a.dismissedProposalIds, b.dismissedProposalIds)
     && sameStringList(a.images, b.images)
@@ -189,7 +230,13 @@ export function reconcileOperations(incoming: Operation[], previous: Operation[]
   return next
 }
 
-export function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], writing = false): Exchange[] {
+export function mergeHistory(
+  saved: SavedAgentExchange[],
+  current: Exchange[],
+  writing = false,
+  options: MergeHistoryOptions = {},
+): Exchange[] {
+  const { activeStreamingTurnId = null, reconcileTurnIds, unresolvedDetachedIds } = options
   const savedIds = new Set(saved.map(row => row.id))
   const firstSaved = current.findIndex(row => savedIds.has(row.id))
   const local = new Map(current.map(row => [row.id, row]))
@@ -203,7 +250,7 @@ export function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], w
         before.set(row.id, pending)
         pending = []
       }
-    } else if (!row.fresh && row.state === 'working' && !writing) {
+    } else if (!row.fresh && row.state === 'working' && !writing && !unresolvedDetachedIds?.has(row.id)) {
       pending.push({
         ...row,
         state: 'error',
@@ -232,13 +279,18 @@ export function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], w
         ? own?.questions
         : own?.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' as const })
 
+    const serverIsTerminal = row.state !== 'working'
+    const isActivelyStreaming = activeStreamingTurnId === row.id && !reconcileTurnIds?.has(row.id)
+    const preserveFreshWorking = !!own?.fresh
+      && (row.state === 'working' || (own.state === 'working' && isActivelyStreaming))
+
     let merged: Exchange
     if (
-      own && (
+      own && !reconcileTurnIds?.has(row.id) && (
         own.state === 'stale'
-        || (own.state === 'error' && row.state === 'error')
+        || (own.state === 'error' && (row.state === 'error' || (row.state === 'done' && (row.editor_saved === false || !!row.editor_error_code))))
         || (own.state === 'stopped' && row.state === 'stopped')
-        || (own.fresh && (own.state === 'working' || row.state === 'working'))
+        || preserveFreshWorking
       )
     ) {
       merged = {
@@ -251,12 +303,15 @@ export function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], w
         editor_conflict: row.editor_conflict ?? own.editor_conflict,
         editor_revision: row.editor_revision ?? own.editor_revision,
         editor_error_code: row.editor_error_code ?? own.editor_error_code,
-        questions: (own.fresh && own.state === 'working') ? own.questions : (questions ?? own.questions),
+        questions: (own.fresh && own.state === 'working' && !serverIsTerminal) ? own.questions : (questions ?? own.questions),
       }
     } else {
-      merged = {
+      merged = normalizeExchangeEditorOutcome({
         ...row,
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
+        fresh: serverIsTerminal ? false : own?.fresh,
+        command: own?.command,
+        staleDismissed: own?.staleDismissed,
         applied: own?.applied,
         action: own?.action,
         editorToken: own?.editorToken,
@@ -265,7 +320,7 @@ export function mergeHistory(saved: SavedAgentExchange[], current: Exchange[], w
         dismissedProposalIds: own?.dismissedProposalIds,
         questions,
         operation_ids,
-      }
+      }, own?.staleDismissed)
     }
     ordered.push(own && exchangeEqual(own, merged) ? own : merged)
   }

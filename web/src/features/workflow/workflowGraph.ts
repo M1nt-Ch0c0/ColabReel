@@ -181,6 +181,78 @@ export function newNode(catalog: StepCatalogItem, steps: WfStep[], position?: Po
   return { id, type: catalog.type, name: catalog.label, enabled: true, pause_after: false, config, position }
 }
 
+export function stepParents(steps: readonly WfStep[], catalog: Catalog): Map<string, Set<string>> {
+  const nodes = new Map(steps.map(step => [step.id, step]))
+  const parents = new Map<string, Set<string>>(steps.map(step => [step.id, new Set<string>()]))
+  for (const step of steps) {
+    const stepInputs = sockets(step, steps as WfStep[], catalog)
+    const deps = parents.get(step.id)!
+    for (const sock of stepInputs) {
+      if (!sock.source || sock.source === step.id) continue
+      const upstream = nodes.get(sock.source)
+      if (!upstream) continue
+      if (sock.template || accepts(step, sock.field, upstream, catalog)) {
+        deps.add(upstream.id)
+      }
+    }
+  }
+  return parents
+}
+
+export function topologicalStepOrder(
+  steps: readonly WfStep[],
+  catalog: Catalog,
+): { order: WfStep[]; cycle: string[] | null } {
+  const parents = stepParents(steps, catalog)
+  const inDegree = new Map<string, number>()
+  const children = new Map<string, string[]>(steps.map(step => [step.id, []]))
+  const rank = new Map<string, number>(steps.map((step, i) => [step.id, i]))
+  for (const step of steps) {
+    const deps = parents.get(step.id)!
+    inDegree.set(step.id, deps.size)
+    for (const dep of deps) {
+      children.get(dep)?.push(step.id)
+    }
+  }
+  const byId = new Map(steps.map(step => [step.id, step]))
+  const ready = steps.filter(step => (inDegree.get(step.id) ?? 0) === 0).map(step => step.id)
+  const order: WfStep[] = []
+  while (ready.length) {
+    ready.sort((a, b) => (rank.get(a) ?? 0) - (rank.get(b) ?? 0))
+    const sid = ready.shift()!
+    order.push(byId.get(sid)!)
+    for (const child of children.get(sid) ?? []) {
+      const nextDeg = (inDegree.get(child) ?? 0) - 1
+      inDegree.set(child, nextDeg)
+      if (nextDeg === 0) ready.push(child)
+    }
+  }
+  if (order.length !== steps.length) {
+    const remaining = steps.filter(step => (inDegree.get(step.id) ?? 0) > 0).map(step => step.id)
+    return { order, cycle: remaining }
+  }
+  return { order, cycle: null }
+}
+
+export function downstreamStepIds(steps: readonly WfStep[], startId: string, catalog: Catalog): Set<string> {
+  const parents = stepParents(steps, catalog)
+  const children = new Map<string, string[]>(steps.map(step => [step.id, []]))
+  for (const [sid, deps] of parents.entries()) {
+    for (const dep of deps) children.get(dep)?.push(sid)
+  }
+  const visited = new Set<string>()
+  const stack = [startId]
+  while (stack.length) {
+    const sid = stack.pop()!
+    if (visited.has(sid)) continue
+    visited.add(sid)
+    for (const child of children.get(sid) ?? []) {
+      if (!visited.has(child)) stack.push(child)
+    }
+  }
+  return visited
+}
+
 export const NODE_WIDTH = 304
 export const coordinate = (value: number) => Math.max(0, Math.min(8000, Math.round(value)))
 

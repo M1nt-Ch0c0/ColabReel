@@ -2,7 +2,7 @@ import { Eye } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import type { RefObject, UIEvent } from 'react'
 import type {
-  AgentRunRequest, AgentSession, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate, WfStep,
+  AgentCommandCall, AgentRunRequest, AgentSession, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate, WfStep,
 } from '../../../api/types'
 import { instant, quick, springSmall } from '../../../ui/motion'
 import { AGENT_COPY as C, relativeTime, type ErrorAction, type Suggestion } from '../agentCopy'
@@ -53,6 +53,7 @@ export interface AgentConversationProps {
     value: string
     placeholder: string
     disabled: boolean
+    submitDisabled?: boolean
     images: ReturnType<typeof useChatImages>
     slashOpen: boolean
     modelOpen: boolean
@@ -88,7 +89,7 @@ export interface AgentConversationProps {
     onUpdateOperation: (op: Operation) => void
     onRefreshOperations: () => void
     onAmend: (id: string, patch: Partial<Exchange>) => void
-    onResend: (text: string, images?: ChatImage[]) => void
+    onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
     onErrorAction: (action: ErrorAction, item: Exchange) => void
     onRunAction: (action: AgentRunRequest) => void
     onOpenRun: (runId: string) => void
@@ -232,6 +233,7 @@ export function AgentConversation({
         onChange={composer.onChange}
         placeholder={composer.placeholder}
         disabled={composer.disabled}
+        submitDisabled={composer.submitDisabled}
         busy={busy}
         stopping={stopping}
         commands={commands}

@@ -35,6 +35,15 @@ export type AgentAction =
   | { type: 'DISMISS_PROPOSAL'; exchangeId: string; proposalId: string }
   | { type: 'CLEAR_FRESH' }
   | { type: 'MERGE_TIMELINE'; key: string; saved: SavedAgentExchange[]; writing: boolean; revision?: string | null }
+  | {
+      type: 'RECONCILE_TURN_TERMINAL'
+      key: string
+      turnId: string
+      saved: SavedAgentExchange[]
+      writing: boolean
+      revision?: string | null
+      fallbackState?: 'stopped' | 'error'
+    }
   | { type: 'MARK_LOADED'; key: string }
   | { type: 'TURN_START_PREPARING'; scopeKey: string; conversationKey: string; turnId: string }
   | { type: 'TURN_STREAMING'; turnId: string }
@@ -71,6 +80,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         exchanges: [],
         conversationLoadedKey: '',
         timelineRevision: null,
+        turn: IDLE_TURN,
         detachedTurns: action.clearDetached ? {} : state.detachedTurns,
       }
 
@@ -190,10 +200,17 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     }
 
     case 'MERGE_TIMELINE': {
-      const nextExchanges = mergeHistory(action.saved, state.exchanges, action.writing)
+      const activeStreamingTurnId = (state.turn.phase === 'preparing' || state.turn.phase === 'streaming')
+        ? state.turn.turnId
+        : null
+      const unresolvedDetachedIds = new Set(Object.keys(state.detachedTurns))
+      const nextExchanges = mergeHistory(action.saved, state.exchanges, action.writing, {
+        activeStreamingTurnId,
+        unresolvedDetachedIds,
+      })
       const nextRev = action.revision ?? state.timelineRevision
       const stillWorking = nextExchanges.some(row => row.state === 'working')
-      const nextTurn = (state.turn.phase === 'stopping' || state.turn.phase === 'reconciling')
+      const nextTurn = (state.turn.phase === 'stopping' || state.turn.phase === 'reconciling' || state.turn.phase === 'detached')
         && !stillWorking && !action.writing
         ? IDLE_TURN
         : state.turn
@@ -211,6 +228,50 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         conversationLoadedKey: action.key,
         timelineRevision: nextRev,
         turn: nextTurn,
+      }
+    }
+
+    case 'RECONCILE_TURN_TERMINAL': {
+      const detachedTurns = removeDetached(state.detachedTurns, [action.turnId])
+      const prepared = state.exchanges.map(row => {
+        if (row.id !== action.turnId) return row
+        return {
+          ...row,
+          fresh: false,
+          questions: row.questions?.map(q => (q.outcome ? q : { ...q, outcome: 'cancelled' as const })),
+        }
+      })
+      const merged = mergeHistory(action.saved, prepared, action.writing, {
+        activeStreamingTurnId: null,
+        reconcileTurnIds: new Set([action.turnId]),
+        unresolvedDetachedIds: new Set(Object.keys(detachedTurns)),
+      })
+      const serverHasRow = action.saved.some(row => row.id === action.turnId)
+      const nextExchanges = (!serverHasRow && action.fallbackState)
+        ? merged.map(row => (
+            row.id === action.turnId
+              ? {
+                  ...row,
+                  state: action.fallbackState!,
+                  fresh: false,
+                  questions: row.questions?.map(q => (q.outcome ? q : { ...q, outcome: 'cancelled' as const })),
+                }
+              : row
+          ))
+        : merged
+      const stillWorking = nextExchanges.some(row => row.state === 'working')
+      const nextTurn = state.turn.turnId === action.turnId
+        || ((state.turn.phase === 'stopping' || state.turn.phase === 'reconciling' || state.turn.phase === 'detached')
+          && !stillWorking && !action.writing)
+        ? IDLE_TURN
+        : state.turn
+      return {
+        ...state,
+        exchanges: nextExchanges,
+        conversationLoadedKey: action.key,
+        timelineRevision: action.revision ?? state.timelineRevision,
+        turn: nextTurn,
+        detachedTurns,
       }
     }
 

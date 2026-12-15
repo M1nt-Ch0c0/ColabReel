@@ -1,27 +1,24 @@
 import { ArrowUpToLine, Play, Save } from 'lucide-react'
-import type { WfDef, WfStep } from '../../../api/types'
+import type { WfDef, WfRun } from '../../../api/types'
 import { AGENT_COPY as C } from '../agentCopy'
-import { NODE_ICONS } from '../NodeCanvas'
+import { StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
 import { StepCard } from './StepCard'
 import { useDraftWorkflow } from './useDraftWorkflow'
 import { WorkflowTopic } from './WorkflowTopic'
 import { jumpToSection, type CarriedChat, type Selection } from './workflowTypes'
 
-function StepIcon({ type }: { type: WfStep['type'] }) {
-  const Icon = NODE_ICONS[type]
-  return <Icon size={14} />
-}
-
-export function DraftCanvas({ tpl, openRun, selection }: {
+export function DraftCanvas({ tpl, draftGen, openRun, commitDraftRun, selection }: {
   tpl: WfDef
+  draftGen: number
   openRun: (id: string, handoff?: CarriedChat) => void
+  commitDraftRun: (gen: number, run: WfRun) => boolean
   selection: Selection
 }) {
   const {
     data, wf, topic, setTopic, pending, starting, local,
     updateWorkflow, updateStep, remove, addStep, moveStep, start, agentBinding,
-  } = useDraftWorkflow(tpl, openRun, selection)
+  } = useDraftWorkflow(tpl, draftGen, openRun, commitDraftRun, selection)
 
   return (
     <div className="run" inert={starting}>

@@ -429,7 +429,7 @@ fieldset.node-fields:empty { display: none; }
 .agent-user[data-command] .agent-cmd { font-family: var(--mono); font-size: 12.5px; font-weight: 600; color: var(--accent); }
 .agent-jump { position: absolute; bottom: 8px; right: 14px; z-index: 2; background: var(--glass-solid); box-shadow: var(--shadow); }
 .agent-compose {
-  position: relative; display: flex; flex-direction: column; gap: 6px; flex: none;
+  position: relative; display: flex; flex-direction: column; gap: 6px; flex: none; min-height: 0; max-height: 100%;
   padding: 8px 12px 12px; border-top: 1px solid var(--line);
 }
 .agent-compose-box {
@@ -486,7 +486,7 @@ fieldset.node-fields:empty { display: none; }
   position: absolute; z-index: 4; background: var(--bg-2); border: 1px solid var(--line-strong);
   border-radius: var(--r); box-shadow: var(--shadow-lg); padding: 6px; overflow: auto; overscroll-behavior: contain;
 }
-.agent-slash { left: 12px; right: 12px; bottom: calc(100% + 6px); max-height: min(288px, calc(100dvh - 240px)); }
+.agent-slash { left: 12px; right: 12px; bottom: calc(100% + 6px); max-height: var(--agent-popover-max, min(288px, calc(100dvh - 240px))); }
 .agent-slash-heading, .agent-picker-heading { padding: 6px 8px 2px; font: 600 11.5px var(--font); color: var(--muted); }
 .agent-slash-item {
   position: relative; height: 34px; padding: 0 8px; border-radius: var(--r-sm); gap: 8px;
@@ -514,7 +514,8 @@ fieldset.node-fields:empty { display: none; }
 .agent-kbd { font: 11.5px var(--mono); border: 1px solid var(--line-strong); border-radius: 5px; padding: 0 4px; color: var(--fg-soft); }
 
 .agent-picker {
-  left: 12px; bottom: calc(100% + 6px); width: min(300px, calc(100% - 24px)); max-height: 320px;
+  left: 12px; bottom: calc(100% + 6px); width: min(300px, calc(100% - 24px));
+  max-height: var(--agent-popover-max, min(320px, calc(100dvh - 180px)));
   display: flex; flex-direction: column; gap: 4px; overflow: hidden;
 }
 .agent-picker-search { flex: none; }
@@ -782,7 +783,7 @@ fieldset.node-fields:empty { display: none; }
   .agent-head { gap: 4px; padding-inline: 8px; }
   .agent-head .seg button { padding-inline: 6px; }
   .agent-head .iconbtn { padding: 0; }
-  .agent-slash { max-height: min(240px, 40dvh); }
+  .agent-slash { max-height: var(--agent-popover-max, min(240px, 40dvh)); }
   .agent-compose-bar { height: auto; min-height: 36px; }
   .agent-model { max-width: 120px; }
   .agent-slash-item, .agent-picker-item { min-height: 36px; height: auto; padding-top: 6px; padding-bottom: 6px; }
@@ -793,6 +794,22 @@ fieldset.node-fields:empty { display: none; }
   .agent-context { height: 36px; }
   .var-row-content { min-height: 36px; }
   .agent-builtins summary { min-height: 36px; }
+}
+@media (max-height: 520px) {
+  .workflow-agent[data-dock='sheet'] {
+    height: min(calc(100dvh - var(--bar-bottom, var(--top)) - 12px), 560px);
+  }
+  .workflow-agent[data-sheet-top] {
+    top: 8px;
+    bottom: auto;
+    height: min(calc(100dvh - 16px), 560px);
+  }
+  .agent-head { height: 44px; }
+  .agent-context { height: 28px; }
+  .agent-compose { padding: 6px 10px 8px; gap: 4px; }
+  .agent-compose textarea { min-height: 36px; padding: 6px 10px 2px; }
+  .agent-compose-bar { min-height: 32px; height: 32px; }
+  .agent-slash-item, .agent-picker-item { min-height: 30px; padding-top: 4px; padding-bottom: 4px; }
 }
 @media (max-width: 355px) {
   .graph-heading > svg { display: none; }

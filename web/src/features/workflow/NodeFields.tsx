@@ -272,18 +272,22 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
       <details className="fold node-sampling">
         <summary>尺寸与采样 · {config.steps} 步 · CFG {config.cfg}</summary>
         <div className="g2">
-          {(['width', 'height'] as const).map((key, i) => (
-            <Field key={key} label={i ? '高' : '宽'}>
-              <NumericInput
-                integer
-                value={typeof config[key] === 'number' ? config[key] : undefined}
-                min={limits?.size_min}
-                max={limits?.size_max}
-                step={limits?.size_step}
-                onCommit={value => { if (value !== undefined) patch({ [key]: value }) }}
-              />
-            </Field>
-          ))}
+          {(['width', 'height'] as const).map((key, i) => {
+            const currentValue = typeof config[key] === 'number' ? config[key] : undefined
+            return (
+              <Field key={key} label={i ? '高' : '宽'}>
+                <NumericInput
+                  integer
+                  value={currentValue}
+                  emptyValue={currentValue}
+                  min={limits?.size_min}
+                  max={limits?.size_max}
+                  step={limits?.size_step}
+                  onCommit={value => { if (value !== undefined) patch({ [key]: value }) }}
+                />
+              </Field>
+            )
+          })}
         </div>
         <SamplingFields video={video} steps={config.steps} cfg={config.cfg} limits={limits} change={patch} />
         <Field label="种子">
@@ -314,6 +318,7 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
             <NumericInput
               integer
               value={typeof config.num_frames === 'number' ? config.num_frames : undefined}
+              emptyValue={typeof config.num_frames === 'number' ? config.num_frames : undefined}
               min={limits?.frames_min}
               max={limits?.frames_max}
               onCommit={value => { if (value !== undefined) patch({ num_frames: value }) }}
@@ -461,16 +466,20 @@ export function NodeFields({ step, disabled, onUpdateStep, run, local, onAct }: 
             />
           </div>
           <div className="g2">
-            {(['target_width', 'target_height', 'fps'] as const).map((key, i) => (
-              <Field key={key} label={['成片宽', '成片高', '帧率'][i]}>
-                <NumericInput
-                  integer
-                  min={1}
-                  value={typeof config[key] === 'number' ? config[key] : undefined}
-                  onCommit={value => { if (value !== undefined) patch({ [key]: value }) }}
-                />
-              </Field>
-            ))}
+            {(['target_width', 'target_height', 'fps'] as const).map((key, i) => {
+              const currentValue = typeof config[key] === 'number' ? config[key] : undefined
+              return (
+                <Field key={key} label={['成片宽', '成片高', '帧率'][i]}>
+                  <NumericInput
+                    integer
+                    min={1}
+                    value={currentValue}
+                    emptyValue={currentValue}
+                    onCommit={value => { if (value !== undefined) patch({ [key]: value }) }}
+                  />
+                </Field>
+              )
+            })}
           </div>
         </>
       )
