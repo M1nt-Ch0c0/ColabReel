@@ -1,5 +1,4 @@
 """Studio navigation and keyboard scope, with local media and no Colab connection."""
-from pathlib import Path
 import time
 from unittest.mock import patch
 
@@ -324,3 +323,74 @@ def test_resizable_sidebars_and_diffusers_model_guide():
             "return getComputedStyle(document.querySelector('[data-resize-panel=\"composer\"]')).display === 'none' && "
             "document.documentElement.scrollWidth <= innerWidth"
         ))
+
+
+def test_wash1_mask_undo_mid_stroke_and_escape_layer_ordering():
+    with signed_in_browser() as (rt, driver, url):
+        src = rt.root / "mask-src.png"
+        src.write_bytes(png((320, 240), color="teal"))
+        rt.store.save(src, "image", {"prompt": "mask target", "width": 320, "height": 240})
+        rt.studio.proxies.save("测试出口", "http://127.0.0.1:19999")
+        driver.get(url)
+        wait = WebDriverWait(driver, 12)
+
+        def css(selector):
+            return wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
+
+        def button(label):
+            return wait.until(EC.element_to_be_clickable((By.XPATH, f"//button[normalize-space(.)='{label}']")))
+
+        # 1. MaskEditor Undo mid-stroke resets pointer capture & ignores stray pointermove without crashing (W1-P0-15).
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.reel-frames button[title="mask target"]'))).click()
+        button("局部改图").click()
+        canvas = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".mask-canvas")))
+        wait.until(lambda d: d.execute_script(
+            "const img = arguments[0].querySelector('image'); return !!img && arguments[0].getBoundingClientRect().width > 50;",
+            canvas,
+        ))
+        driver.execute_script("""
+            const svg = arguments[0];
+            const r = svg.getBoundingClientRect();
+            const opts = { bubbles: true, cancelable: true, pointerId: 7, button: 0, isPrimary: true };
+            svg.dispatchEvent(new PointerEvent('pointerdown', { ...opts, clientX: r.left + r.width * 0.3, clientY: r.top + r.height * 0.3 }));
+            svg.dispatchEvent(new PointerEvent('pointermove', { ...opts, clientX: r.left + r.width * 0.5, clientY: r.top + r.height * 0.4 }));
+        """, canvas)
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".mask-canvas g > *")) == 1)
+        button("撤销一笔").click()
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".mask-canvas g > *")) == 0)
+        # Stray pointermove after mid-stroke Undo must not throw or resurrect a ghost stroke.
+        driver.execute_script("""
+            const svg = arguments[0];
+            const r = svg.getBoundingClientRect();
+            svg.dispatchEvent(new PointerEvent('pointermove', {
+                bubbles: true, cancelable: true, pointerId: 7, button: 0, isPrimary: true,
+                clientX: r.left + r.width * 0.7, clientY: r.top + r.height * 0.6
+            }));
+        """, canvas)
+        assert len(driver.find_elements(By.CSS_SELECTOR, ".mask-canvas g > *")) == 0
+        # Fresh stroke still draws and saves cleanly.
+        ActionChains(driver).move_to_element(canvas).click_and_hold().move_by_offset(20, 12).release().perform()
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".mask-canvas g > *")) == 1)
+        button("使用这个选区").click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".mask-canvas")))
+
+        # 2. Escape closes topmost Confirm modal before underlying Settings drawer (W1-UX-02/03).
+        settings_btn = css('button[title="设置"]')
+        settings_btn.click()
+        drawer = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".drawer")))
+        wait.until(lambda d: d.execute_script(
+            "const s = getComputedStyle(arguments[0]); "
+            "return Number(s.opacity) === 1 && (s.transform === 'none' || s.transform === 'matrix(1, 0, 0, 1, 0, 0)');",
+            drawer,
+        ))
+        css('section[aria-label="出口线路"] button[title="删除线路"]').click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".confirm-body")))
+        # First Escape closes only the Confirm modal, keeping the Settings drawer open.
+        driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".confirm-body")))
+        assert driver.find_elements(By.CSS_SELECTOR, ".drawer")
+        # Second Escape closes the Settings drawer cleanly.
+        driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".drawer")))
+        severe = [entry for entry in driver.get_log("browser") if entry.get("level") == "SEVERE"]
+        assert not severe, severe

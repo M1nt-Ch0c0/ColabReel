@@ -903,7 +903,7 @@ def test_consecutive_jobs_reuse_ref_cache_and_report_step_progress(tmp_path, mon
         uploads_per_job.append(list(cur_uploads))
         cur_uploads.clear()
         if progress_cb:
-            progress_cb({"label": "图像去噪", "pct": 50, "detail": "2/4", "rate": "1.5s/step"})
+            progress_cb({"stage": "image_denoise", "label": "图像去噪", "pct": 50, "detail": "2/4", "rate": "1.5s/step"})
             observed_progress.append(studio.snapshot()["current"]["progress"])
             # Unlabeled native tqdm must not clobber callback_on_step_end's labeled progress.
             progress_cb({"label": "", "pct": 50, "detail": "2/4", "rate": "1.5s/it"})
@@ -924,7 +924,7 @@ def test_consecutive_jobs_reuse_ref_cache_and_report_step_progress(tmp_path, mon
     assert "content/reference_1.bin" in uploads_per_job[0]
     assert not any("reference" in path for path in uploads_per_job[1]), uploads_per_job[1]
     assert job_configs[0]["ref_hashes"] == job_configs[1]["ref_hashes"] and len(job_configs[0]["ref_hashes"]) == 2
-    assert observed_progress[0] == {"label": "图像去噪", "pct": 50, "detail": "2/4", "rate": "1.5s/step"}
+    assert observed_progress[0] == {"stage": "image_denoise", "label": "图像去噪", "pct": 50, "detail": "2/4", "rate": "1.5s/step"}
     assert observed_progress[1] == observed_progress[0]
 
     # Verify H3 denoise progress emits s/step rate when step_s or elapsed_s is present.

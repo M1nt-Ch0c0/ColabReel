@@ -3089,6 +3089,100 @@ export interface components {
                 number
             ][];
         };
+        /**
+         * ErrorDetails
+         * @description Structured error metadata; always serialized as a JSON object (``{}`` when empty).
+         */
+        ErrorDetails: {
+            /**
+             * Fields
+             * @default null
+             */
+            fields?: string[] | null;
+            /**
+             * Reason
+             * @default null
+             */
+            reason?: string | null;
+            /**
+             * Hint
+             * @default null
+             */
+            hint?: string | null;
+            /**
+             * Limit Bytes
+             * @default null
+             */
+            limit_bytes?: number | null;
+            /**
+             * Current Revision
+             * @default null
+             */
+            current_revision?: string | null;
+            /**
+             * Conflicts
+             * @default null
+             */
+            conflicts?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Status
+             * @default null
+             */
+            status?: string | null;
+            /**
+             * Run Id
+             * @default null
+             */
+            run_id?: string | null;
+            /**
+             * Job Id
+             * @default null
+             */
+            job_id?: string | null;
+            /**
+             * Endpoint
+             * @default null
+             */
+            endpoint?: string | null;
+            /**
+             * Capability
+             * @default null
+             */
+            capability?: string | null;
+            /**
+             * Upstream Status
+             * @default null
+             */
+            upstream_status?: number | null;
+            /**
+             * Vision Fallback
+             * @default null
+             */
+            vision_fallback?: boolean | null;
+            /**
+             * Retry After S
+             * @default null
+             */
+            retry_after_s?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * ErrorEnvelope
+         * @description Unified non-2xx HTTP error envelope for all ``/api/*`` endpoints.
+         */
+        ErrorEnvelope: {
+            /** Error */
+            error: string;
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "invalid_argument" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "state_conflict" | "gone" | "payload_too_large" | "range_not_satisfiable" | "rate_limited" | "internal_error" | "upstream_error" | "service_unavailable" | "media_invalid" | "model_unconfigured" | "colab_unauthed" | "tool_limit_reached" | "revision_conflict" | "shot_conflict" | "busy" | "session_busy" | "running_locked" | "draft_already_saved" | "host_disconnected" | "plugin_unavailable" | "approval_required" | "queue_full" | "model_error" | "turn_timeout" | "turn_stopped";
+            details: components["schemas"]["ErrorDetails"];
+        };
         /** EstimateInput */
         EstimateInput: {
             /** Model */
@@ -3121,6 +3215,8 @@ export interface components {
              * @default
              */
             gguf_file?: string;
+            /** Workflow */
+            workflow?: ("t2v" | "i2v" | "flf2v" | "ref2va") | null;
         };
         /** FrameRequest */
         FrameRequest: {
@@ -6101,6 +6197,8 @@ export interface components {
             status: "draft" | "running" | "paused" | "done" | "error" | "canceled";
             /** Current Step Id */
             current_step_id: string | null;
+            /** Paused Step Id */
+            paused_step_id?: string;
             /** Pause Reason */
             pause_reason: string;
             /** Error */
@@ -6187,100 +6285,6 @@ export interface components {
             } | null;
             /** Updated At */
             updated_at?: number | null;
-        };
-        /**
-         * ErrorDetails
-         * @description Structured error metadata; always serialized as a JSON object (``{}`` when empty).
-         */
-        ErrorDetails: {
-            /**
-             * Fields
-             * @default null
-             */
-            fields?: string[] | null;
-            /**
-             * Reason
-             * @default null
-             */
-            reason?: string | null;
-            /**
-             * Hint
-             * @default null
-             */
-            hint?: string | null;
-            /**
-             * Limit Bytes
-             * @default null
-             */
-            limit_bytes?: number | null;
-            /**
-             * Current Revision
-             * @default null
-             */
-            current_revision?: string | null;
-            /**
-             * Conflicts
-             * @default null
-             */
-            conflicts?: {
-                [key: string]: unknown;
-            }[] | null;
-            /**
-             * Status
-             * @default null
-             */
-            status?: string | null;
-            /**
-             * Run Id
-             * @default null
-             */
-            run_id?: string | null;
-            /**
-             * Job Id
-             * @default null
-             */
-            job_id?: string | null;
-            /**
-             * Endpoint
-             * @default null
-             */
-            endpoint?: string | null;
-            /**
-             * Capability
-             * @default null
-             */
-            capability?: string | null;
-            /**
-             * Upstream Status
-             * @default null
-             */
-            upstream_status?: number | null;
-            /**
-             * Vision Fallback
-             * @default null
-             */
-            vision_fallback?: boolean | null;
-            /**
-             * Retry After S
-             * @default null
-             */
-            retry_after_s?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * ErrorEnvelope
-         * @description Unified non-2xx HTTP error envelope for all ``/api/*`` endpoints.
-         */
-        ErrorEnvelope: {
-            /** Error */
-            error: string;
-            /**
-             * Code
-             * @enum {string}
-             */
-            code: "invalid_argument" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "state_conflict" | "gone" | "payload_too_large" | "range_not_satisfiable" | "rate_limited" | "internal_error" | "upstream_error" | "service_unavailable" | "media_invalid" | "model_unconfigured" | "colab_unauthed" | "tool_limit_reached" | "revision_conflict" | "shot_conflict" | "busy" | "session_busy" | "running_locked" | "draft_already_saved" | "host_disconnected" | "plugin_unavailable" | "approval_required" | "queue_full" | "model_error" | "turn_timeout" | "turn_stopped";
-            details: components["schemas"]["ErrorDetails"];
         };
         /** AgentEventDone */
         AgentEventDone: {
@@ -12267,7 +12271,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
             /** @description 统一错误响应 */
             default: {
@@ -12387,7 +12393,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
             /** @description 统一错误响应 */
             default: {

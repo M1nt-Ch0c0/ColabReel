@@ -146,6 +146,17 @@ class MaskedEdit:
         crop_ratio = cw / ch
         target_ratio = sw / sh
         if abs(crop_ratio - target_ratio) / target_ratio <= 0.02:
+            native_w, native_h = cw, ch
+        elif crop_ratio > target_ratio:
+            native_w, native_h = cw, max(ch, math.ceil(cw / target_ratio))
+        else:
+            native_w, native_h = max(cw, math.ceil(ch * target_ratio)), ch
+
+        if native_w <= sw and native_h <= sh and native_w * native_h <= MAX_CANVAS_PIXELS:
+            # Keep lossless native resolution for small crops; never upscale reference bytes unnecessarily.
+            self._active_size = (cw, ch)
+            self.canvas_size = (native_w, native_h)
+        elif abs(crop_ratio - target_ratio) / target_ratio <= 0.02:
             self._active_size = (sw, sh)
             self.canvas_size = (sw, sh)
         else:

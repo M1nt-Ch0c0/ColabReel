@@ -295,7 +295,6 @@ export type WfRun = Omit<StripIndex<S['WorkflowRun']>, 'workflow' | 'step_states
   workflow: WfDef
   step_states: Record<string, StepState>
   assets: StripIndex<S['WorkflowAsset']>[]
-  paused_step_id?: string
 }
 
 const STEP_WIRE_KEYS: Record<StepType, readonly string[]> = {
