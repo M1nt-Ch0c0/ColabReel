@@ -1,7 +1,9 @@
+import io
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Body, HTTPException, Request
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..generation.catalog import LIMITS
@@ -171,7 +173,7 @@ def serve_round(request: Request, found: tuple[str, Path] | None, **options):
 @media_route(router, "/rounds/{rid}", "image/png", "video/mp4")
 def round_media(rid: str, request: Request, s: State, download: bool = False):
     found = s.store.media_path(rid)
-    filename = f"colab-studio-{rid}{found[1].suffix}" if found and download else None
+    filename = f"colabreel-{rid}{found[1].suffix}" if found and download else None
     cache = "no-store" if "ticket" in request.query_params else IMMUTABLE
     return serve_round(request, found, cache=cache, download=filename)
 
@@ -323,14 +325,30 @@ def set_reference(
     append: bool = False,
 ) -> responses.UploadedReference:
     target = target_slot(request, slot)
-    if not 32 <= len(raw) <= LIMITS["upload_max_mb"] * 1048576:
-        raise ValueError(f"图片为空或超过 {LIMITS['upload_max_mb']}MB")
+    limit_mb = LIMITS["upload_max_mb"]
+    limit_bytes = limit_mb * 1048576
+    if len(raw) > limit_bytes:
+        raise HTTPException(
+            413,
+            detail={
+                "code": "payload_too_large",
+                "error": f"图片超过 {limit_mb}MB",
+                "details": {"limit_bytes": limit_bytes},
+            },
+        )
+    if len(raw) < 32:
+        raise ValueError("图片为空或过小")
     if not (
         raw.startswith(b"\x89PNG")
         or raw.startswith(b"\xff\xd8")
         or (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP")
     ):
         raise ValueError("只接受 PNG、JPEG 或 WebP 图片")
+    try:
+        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as img:
+            img.verify()
+    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("图片文件损坏或格式无效") from exc
     item_id = ""
     if target == "last":
         s.studio.set_ref(target, raw, "upload")

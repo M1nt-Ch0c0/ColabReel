@@ -2032,24 +2032,26 @@ class Studio:
                         self.arm_idle()
                     self._wake_runner_locked()
 
-    def release_all(self, *, idle_timer: threading.Timer | None = None) -> None:
-        with self._work:
-            if self._releasing_all or self._closing:
-                return
-            if idle_timer and (idle_timer is not self._idle_timer or self._running or self._queue or self._grabbing
-                               or self._releasing):
-                return
-            if idle_timer:
-                self.log("空闲倒计时结束，正在释放 Colab 运行时")
-            self._releasing_all = True
-            self._grab_canceled = True
-            for job in self._running.values():
-                job["cancel_requested"] = True
-                job["release_all"] = True
-            self.clear_queue()
-            self.cancel_idle()
-            self.set_phase("stopping")
-            self._wake_runner_locked()
+    def _begin_release_all_locked(self, *, idle_timer: threading.Timer | None = None) -> bool:
+        if self._releasing_all or self._closing:
+            return False
+        if idle_timer and (idle_timer is not self._idle_timer or self._running or self._queue or self._grabbing
+                           or self._releasing):
+            return False
+        if idle_timer:
+            self.log("空闲倒计时结束，正在释放 Colab 运行时")
+        self._releasing_all = True
+        self._grab_canceled = True
+        for job in self._running.values():
+            job["cancel_requested"] = True
+            job["release_all"] = True
+        self.clear_queue()
+        self.cancel_idle()
+        self.set_phase("stopping")
+        self._wake_runner_locked()
+        return True
+
+    def _finish_release_all(self) -> None:
         try:
             self.colab.interrupt_active()
             with self._release_lock:
@@ -2069,6 +2071,25 @@ class Studio:
             with self._work:
                 self._releasing_all = False
                 self._wake_runner_locked()
+
+    def start_release_all(self) -> bool:
+        with self._work:
+            if not self._begin_release_all_locked():
+                return False
+        try:
+            threading.Thread(target=self._finish_release_all, daemon=True).start()
+        except Exception:
+            with self._work:
+                self._releasing_all = False
+                self._wake_runner_locked()
+            raise
+        return True
+
+    def release_all(self, *, idle_timer: threading.Timer | None = None) -> None:
+        with self._work:
+            if not self._begin_release_all_locked(idle_timer=idle_timer):
+                return
+        self._finish_release_all()
 
     # ── runner ────────────────────────────────────────────────────────
 

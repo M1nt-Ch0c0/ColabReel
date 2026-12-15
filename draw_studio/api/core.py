@@ -257,24 +257,22 @@ def _parse_ranges(header: str, file_size: int) -> list[tuple[int, int]] | None:
     return ranges or None
 
 
-def _stream_fd_range(fd: int, start: int, length: int):
-    f = os.fdopen(fd, "rb")
+def _stream_file_range(file_obj, start: int, length: int):
     try:
         if start:
-            f.seek(start)
+            file_obj.seek(start)
         remaining = length
         while remaining > 0:
-            chunk = f.read(min(_CHUNK_SIZE, remaining))
+            chunk = file_obj.read(min(_CHUNK_SIZE, remaining))
             if not chunk:
                 break
             remaining -= len(chunk)
             yield chunk
     finally:
-        f.close()
+        file_obj.close()
 
 
-def _stream_fd_multipart(fd: int, ranges: list[tuple[int, int]], file_size: int, ctype: str, boundary: str):
-    f = os.fdopen(fd, "rb")
+def _stream_file_multipart(file_obj, ranges: list[tuple[int, int]], file_size: int, ctype: str, boundary: str):
     try:
         for start, end in ranges:
             header = (
@@ -283,10 +281,10 @@ def _stream_fd_multipart(fd: int, ranges: list[tuple[int, int]], file_size: int,
                 f"Content-Range: bytes {start}-{end}/{file_size}\r\n\r\n"
             ).encode("latin-1")
             yield header
-            f.seek(start)
+            file_obj.seek(start)
             remaining = end - start + 1
             while remaining > 0:
-                chunk = f.read(min(_CHUNK_SIZE, remaining))
+                chunk = file_obj.read(min(_CHUNK_SIZE, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
@@ -294,7 +292,7 @@ def _stream_fd_multipart(fd: int, ranges: list[tuple[int, int]], file_size: int,
             yield b"\r\n"
         yield f"--{boundary}--\r\n".encode("latin-1")
     finally:
-        f.close()
+        file_obj.close()
 
 
 def media_file(
@@ -313,9 +311,15 @@ def media_file(
         raise HTTPException(404, "文件不存在") from None
 
     try:
-        st = os.fstat(fd)
+        file_obj = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+    try:
+        st = os.fstat(file_obj.fileno())
         if not stat_mod.S_ISREG(st.st_mode):
-            os.close(fd)
+            file_obj.close()
             raise HTTPException(404, "文件不存在")
         file_size = st.st_size
         etag = f'W/"{file_size}-{st.st_mtime_ns}"'
@@ -327,7 +331,7 @@ def media_file(
         if download:
             headers["Content-Disposition"] = _content_disposition(download)
         if not download and cache != "no-store" and etag in request.headers.get("if-none-match", "").split(", "):
-            os.close(fd)
+            file_obj.close()
             return Response(status_code=304, headers=headers)
 
         is_head = request.method == "HEAD"
@@ -335,7 +339,7 @@ def media_file(
         if requested.startswith("bytes="):
             ranges = _parse_ranges(requested, file_size)
             if ranges is None:
-                os.close(fd)
+                file_obj.close()
                 range_headers = {"Content-Range": f"bytes */{file_size}"}
                 if is_head:
                     return Response(status_code=416, headers=range_headers)
@@ -346,24 +350,24 @@ def media_file(
                 headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
                 headers["Content-Length"] = str(length)
                 if is_head:
-                    os.close(fd)
+                    file_obj.close()
                     return Response(status_code=206, media_type=ctype, headers=headers)
                 return StreamingResponse(
-                    _stream_fd_range(fd, start, length),
+                    _stream_file_range(file_obj, start, length),
                     status_code=206,
                     media_type=ctype,
                     headers=headers,
                 )
             boundary = f"colabreel-{st.st_mtime_ns:x}"
             if is_head:
-                os.close(fd)
+                file_obj.close()
                 return Response(
                     status_code=206,
                     media_type=f"multipart/byteranges; boundary={boundary}",
                     headers=headers,
                 )
             return StreamingResponse(
-                _stream_fd_multipart(fd, ranges, file_size, ctype, boundary),
+                _stream_file_multipart(file_obj, ranges, file_size, ctype, boundary),
                 status_code=206,
                 media_type=f"multipart/byteranges; boundary={boundary}",
                 headers=headers,
@@ -371,19 +375,16 @@ def media_file(
 
         headers["Content-Length"] = str(file_size)
         if is_head:
-            os.close(fd)
+            file_obj.close()
             return Response(status_code=200, media_type=ctype, headers=headers)
         return StreamingResponse(
-            _stream_fd_range(fd, 0, file_size),
+            _stream_file_range(file_obj, 0, file_size),
             status_code=200,
             media_type=ctype,
             headers=headers,
         )
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        file_obj.close()
         raise
 
 

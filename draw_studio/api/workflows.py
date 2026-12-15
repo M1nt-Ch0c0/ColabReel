@@ -586,10 +586,11 @@ def conversation_image(key: str, image_id: ImageId, request: Request, s: State):
 def delete_agent_conversation(key: str, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
-    if s.harness_sessions.is_turn_active(key):
-        raise HarnessError("session_busy")
-    s.harness_sessions.forget(s.root, key, on_forget=s.dsh.forget)
-    active = s.harness_store.delete_session(key)
+    with s.harness_sessions.deletion_guard((key,)):
+        s.harness_sessions.forget(s.root, key)
+        active = s.harness_store.delete_session(key)
+    if getattr(s, "dsh", None) is not None:
+        s.dsh.forget(key)
     return {"deleted": True, "next_active": _hydrate_session(s, active) if active else None}
 
 
@@ -913,19 +914,17 @@ def delete_run(run_id: str, s: State) -> responses.Ok:
     scope_keys = {run_id}
     for row in s.harness_store.list_sessions(limit=200, scope=run_id):
         scope_keys.add(row["key"])
-    if any(s.harness_sessions.is_turn_active(k) for k in scope_keys):
-        raise HarnessError("session_busy")
-    if not s.workflows.delete_run(run_id):
-        raise HTTPException(404, "工作流运行记录不存在")
-    for extra_key in s.harness_store.delete_scope_sessions(run_id):
-        s.harness_sessions.forget(
-            s.root,
-            extra_key,
-            on_forget=s.dsh.forget if getattr(s, "dsh", None) is not None else None,
-        )
-    s.harness_sessions.forget(s.root, run_id)
-    if getattr(s, "dsh", None) is not None:
-        s.dsh.forget(run_id)
+    with s.harness_sessions.deletion_guard(scope_keys):
+        if not s.workflows.delete_run(run_id):
+            raise HTTPException(404, "工作流运行记录不存在")
+        extra_keys = s.harness_store.delete_scope_sessions(run_id)
+        for extra_key in extra_keys:
+            s.harness_sessions.forget(s.root, extra_key)
+        s.harness_sessions.forget(s.root, run_id)
+    dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
+    if dsh_forget is not None:
+        for key in {run_id, *extra_keys}:
+            dsh_forget(key)
     return {"ok": True}
 
 

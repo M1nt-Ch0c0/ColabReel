@@ -10,6 +10,7 @@ import shutil
 import threading
 import time
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
@@ -152,6 +153,15 @@ class HarnessSessions:
     def active_keys(self) -> set[str]:
         with self.lock:
             return self.active_turns.keys() | self.shot_rewrites.keys()
+
+    @contextmanager
+    def deletion_guard(self, keys: Iterable[str]):
+        """Serialize deletion against active turns; extended by W2-C with deletion reservations."""
+        key_set = {k for k in keys if k}
+        with self.lock:
+            if any(k in self.active_turns or k in self.shot_rewrites for k in key_set):
+                raise HarnessError("session_busy")
+        yield
 
     def forget(self, root, key, *, expired=None, saved=None, on_forget=None):
         folder = harness_paths.profile_home(root) / "conversations" / key

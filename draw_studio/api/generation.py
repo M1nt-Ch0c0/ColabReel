@@ -1,5 +1,4 @@
 import re
-import threading
 import time
 
 from fastapi import APIRouter, Body, HTTPException
@@ -237,7 +236,7 @@ def release(s: State, body: ReleaseInput = Body(default_factory=ReleaseInput)) -
         except Exception as exc:
             raise HTTPException(502, "释放算力失败：" + redact_secrets(str(exc))[:260]) from exc
         return {"ok": True, "endpoint": endpoint, "released": released}
-    threading.Thread(target=s.studio.release_all, daemon=True).start()
+    s.studio.start_release_all()
     return {"ok": True}
 
 
