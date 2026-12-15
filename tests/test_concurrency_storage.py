@@ -39,7 +39,13 @@ from draw_studio.network.transport import (
     should_bypass_url,
 )
 from draw_studio.proxy import BYPASS_ENV, PROXY_ENV, ProxyProfiles
-from draw_studio.runtime import Runtime, open_runtime
+from draw_studio.runtime import (
+    Runtime,
+    ShutdownDrainError,
+    _RETAINED_VOLUME_LOCKS,
+    _RETAINED_VOLUME_LOCKS_GUARD,
+    open_runtime,
+)
 from draw_studio.workflows.harness_errors import HarnessError
 
 
@@ -1290,3 +1296,593 @@ def test_media_file_disconnect_closes_fd_and_unguarded_runtime_returns_503(tmp_p
         asyncio.run(resp({"type": "http"}, idle_receive, disconnect_send))
     # Response is STILL referenced here; FD MUST already be closed!
     assert file_obj.closed is True
+
+
+# ── Wash-2 W2F-2 Regressions (P0/P1/P2) ────────────────────────────────
+
+
+def test_w2a_p0_01_corrupt_queue_quarantine_structural_validation_and_ref_preservation(tmp_path, monkeypatch):
+    # 1. Backup creation OSError -> _queue_state_corrupt stays True, strict save refuses overwrite.
+    root1 = tmp_path / "case1"
+    log = LogBuffer()
+    store1 = Store(root1 / "out", log)
+    studio1 = Studio(root1, {}, _StubColab(), store1, log, 600)
+    corrupt_raw = "{broken json!!!"
+    studio1.queue_state_path.parent.mkdir(parents=True, exist_ok=True)
+    studio1.queue_state_path.write_text(corrupt_raw, encoding="utf-8")
+
+    monkeypatch.setattr(queue_state.shutil, "copyfile", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "no space")))
+    assert studio1.recover() == {"queued": 0, "interrupted": None}
+    assert studio1._queue_state_corrupt is True
+    assert studio1._queue_quarantine_path is None
+    with studio1._lock:
+        with pytest.raises(OSError):
+            studio1._save_state_locked(strict=True)
+    assert studio1._queue_state_corrupt is True
+    assert studio1.queue_state_path.read_text(encoding="utf-8") == corrupt_raw
+    studio1.shutdown()
+    assert studio1.queue_state_path.read_text(encoding="utf-8") == corrupt_raw
+    monkeypatch.undo()
+
+    # 2. Structurally invalid JSON payloads are quarantined cleanly without crashing or mutating state.
+    for idx, bad_payload in enumerate([
+        {"history": 1},
+        {"queue": "not-a-list"},
+        {"running": 42},
+        {"queue": [{"id": "j0001", "payload": {"prompt": "x"}, "ref_blob_count": "bad"}]},
+        {"queue": [{"id": "j0002", "payload": {"prompt": "x"}, "ref_blob_count": -1}]},
+    ]):
+        croot = tmp_path / f"struct_{idx}"
+        st_c = Studio(croot, {}, _StubColab(), Store(croot / "out", log), log, 600)
+        st_c.idle_seconds = 900
+        st_c.queue_state_path.parent.mkdir(parents=True, exist_ok=True)
+        st_c.queue_state_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+        assert st_c.recover() == {"queued": 0, "interrupted": None}
+        assert st_c._queue_state_corrupt is True
+        assert st_c.idle_seconds == 900
+        assert len(list((croot / "out").glob("queue.json.corrupt.*"))) == 1
+        st_c.shutdown()
+
+    # 3. After successful quarantine + replacement strict save + restart, old queue's ref binaries are NOT GC'd.
+    root3 = tmp_path / "case3"
+    store3 = Store(root3 / "out", log)
+    studio3 = Studio(root3, {}, _StubColab(), store3, log, 600)
+    studio3.queue_refs_dir.mkdir(parents=True, exist_ok=True)
+    old_ref = studio3.queue_refs_dir / "j0001old_first.bin"
+    old_ref.write_bytes(b"precious-old-ref")
+    studio3.queue_state_path.write_text("{corrupt-with-refs", encoding="utf-8")
+    assert studio3.recover() == {"queued": 0, "interrupted": None}
+    assert len(list(store3.out.glob("queue.json.corrupt.*"))) == 1
+
+    # Strict replacement save (e.g. user submits a new job) succeeds after quarantine exists.
+    monkeypatch.setattr(studio3, "_start_runner_locked", lambda: False)
+    studio3.enqueue(normalize_job({"prompt": "replacement job"}))
+    assert studio3._queue_state_corrupt is False
+    studio3.shutdown()
+
+    # Next restart MUST NOT prune old_ref while a quarantined corrupt queue file exists!
+    studio3_restarted = Studio(root3, {}, _StubColab(), Store(root3 / "out", log), log, 600)
+    monkeypatch.setattr(studio3_restarted, "_start_runner_locked", lambda: False)
+    rec3 = studio3_restarted.recover()
+    assert rec3["queued"] == 1
+    assert old_ref.is_file() and old_ref.read_bytes() == b"precious-old-ref"
+    studio3_restarted.shutdown()
+
+
+def test_w2a_p0_02_housekeeping_passes_protected_session_keys_and_fails_closed(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+
+    # 1. Contract #1: housekeeping passes s.harness_store.protected_session_keys() into prune_drafts(..., protected_keys=...).
+    rt = Runtime.open(tmp_path)
+    expected_protected = {"cr_" + "a" * 32, "wr_selected40d"}
+    seen_protected: list[set[str]] = []
+    pruned = threading.Event()
+
+    monkeypatch.setattr(rt.harness_store, "protected_session_keys", lambda: set(expected_protected), raising=False)
+
+    def spy_prune_drafts(root, saved, *, ttl=0, on_forget=None, protected_keys=()):
+        seen_protected.append(set(protected_keys))
+        pruned.set()
+
+    monkeypatch.setattr(rt.harness_sessions, "prune_drafts", spy_prune_drafts)
+
+    async def run_ok():
+        async with open_runtime(tmp_path, services=rt):
+            assert pruned.wait(3.0)
+
+    asyncio.run(run_ok())
+    assert seen_protected == [expected_protected]
+
+    # 2. Fail-closed: sqlite3.Error from protected_session_keys skips prune_drafts instead of calling it unprotected.
+    rt2 = Runtime.open(tmp_path)
+    prune_called_on_err = threading.Event()
+    expired_called = threading.Event()
+
+    monkeypatch.setattr(
+        rt2.harness_store,
+        "protected_session_keys",
+        lambda: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        rt2.harness_sessions,
+        "prune_drafts",
+        lambda *a, **k: prune_called_on_err.set(),
+    )
+    monkeypatch.setattr(
+        rt2.harness_store,
+        "prune_expired",
+        lambda **k: (expired_called.set(), {})[1],
+    )
+
+    async def run_fail_closed():
+        async with open_runtime(tmp_path, services=rt2):
+            assert expired_called.wait(3.0)
+
+    asyncio.run(run_fail_closed())
+    assert not prune_called_on_err.is_set()
+
+
+def test_w2a_p0_03_trash_delete_metadata_first_and_conservative_auto_purge(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    vid = tmp_path / "old.mp4"
+    vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 2048)
+    rid = store.save(vid, "video", {"prompt": "old 9-day clip"})
+
+    # Make the media file 9 days old (> 7 day TRASH_DAYS retention).
+    nine_days_ago = time.time() - 9 * 86400
+    media_file = store.rounds / f"{rid}.mp4"
+    os.utime(media_file, (nine_days_ago, nine_days_ago))
+
+    # 1. Inject failure moving media after trash/{rid}.json was written -> rolls back cleanly, round stays intact.
+    orig_replace = os.replace
+
+    def fail_media_move(src, dst):
+        if Path(src).name == f"{rid}.mp4" and Path(dst).parent == store.trash:
+            raise OSError(errno.EIO, "simulated rename failure")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_media_move)
+    with pytest.raises(OSError):
+        store.delete([rid])
+    monkeypatch.undo()
+    assert media_file.is_file()
+    assert not (store.trash / f"{rid}.mp4").exists()
+    assert not (store.trash / f"{rid}.json").exists()
+
+    # 2. Normal soft delete writes trash/{rid}.json with deleted_at BEFORE moving media.
+    replace_order: list[str] = []
+
+    def track_replace(src, dst):
+        if Path(dst).parent == store.trash:
+            replace_order.append(Path(dst).name)
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", track_replace)
+    res = store.delete([rid])
+    monkeypatch.undo()
+    assert res["deleted"] == [rid]
+    assert replace_order[0] == f"{rid}.json"
+    assert replace_order[-1] == f"{rid}.mp4"
+    assert not (store.rounds / f"{rid}.json").exists()
+
+    # 3. Simulate interrupted legacy trash move: 9-day-old media in trash/ with NO trash/{rid}.json!
+    rid2 = store.save(vid, "video", {"prompt": "interrupted trash move"})
+    m2 = store.rounds / f"{rid2}.mp4"
+    os.utime(m2, (nine_days_ago, nine_days_ago))
+    orig_replace(m2, store.trash / f"{rid2}.mp4")
+    # rounds/{rid2}.json still exists (missing deleted_at), trash/{rid2}.json does NOT exist.
+    assert not (store.trash / f"{rid2}.json").exists()
+    store.auto_purge()
+    assert (store.trash / f"{rid2}.mp4").is_file(), "auto_purge must NOT delete newly trashed older work!"
+    assert (store.trash / f"{rid2}.json").is_file()
+    assert not (store.rounds / f"{rid2}.json").exists()
+
+    # 4. Even with ZERO metadata files anywhere, missing deleted_at falls back conservatively to now (never media mtime).
+    bare_mp4 = store.trash / "099.mp4"
+    bare_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"1" * 2048)
+    os.utime(bare_mp4, (nine_days_ago, nine_days_ago))
+    store.auto_purge()
+    assert bare_mp4.is_file()
+    items = {it["id"]: it for it in store.trash_list()["items"]}
+    assert items["099"]["deleted_at"] > time.time() - 60
+
+
+def test_w2a_p0_04_reference_enospc_preserves_committed_first_last_and_replace(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    studio = Studio(tmp_path, {}, _StubColab(), store, log, 600)
+
+    img_a = _make_png((64, 64), (200, 20, 20))
+    img_b = _make_png((64, 64), (20, 200, 20))
+    img_last = _make_png((64, 64), (20, 20, 200))
+    img_new = _make_png((64, 64), (240, 240, 10))
+
+    studio.set_ref("first", img_a, "orig-a")
+    item_b = studio.add_ref(img_b, "orig-b")
+    studio.set_ref("last", img_last, "orig-last")
+
+    def fail_enospc(st, meta):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(references, "save_refs_meta_locked", fail_enospc)
+
+    # 1. set_ref("last") ENOSPC must preserve previously committed last_frame.bin & metadata!
+    with pytest.raises(OSError):
+        studio.set_ref("last", img_new, "failed-last")
+    assert references.read_last_ref_bytes(studio) == img_last
+    assert (tmp_path / "last_frame.bin").read_bytes() == img_last
+    assert studio.refs_report()["last"]["source"] == "orig-last"
+
+    # 2. set_ref("first") ENOSPC must preserve previously committed first ref & reference.bin!
+    with pytest.raises(OSError):
+        studio.set_ref("first", img_new, "failed-first")
+    assert studio.ref_blobs() == [img_a, img_b]
+    assert (tmp_path / "reference.bin").read_bytes() == img_a
+    assert studio.refs_report()["first"]["source"] == "orig-a"
+
+    # 3. replace_ref ENOSPC must preserve item_b bytes & metadata!
+    with pytest.raises(OSError):
+        studio.replace_ref(item_b["id"], img_new, "failed-replace")
+    assert studio.ref_blobs() == [img_a, img_b]
+
+    # 4. clear_ref ENOSPC must NOT delete committed files!
+    with pytest.raises(OSError):
+        studio.clear_ref("last")
+    with pytest.raises(OSError):
+        studio.clear_ref("first")
+    assert references.read_last_ref_bytes(studio) == img_last
+    assert studio.ref_blobs() == [img_a, img_b]
+
+    # 5. Once space returns, replace_ref preserves logical id and updates bytes + legacy alias.
+    monkeypatch.undo()
+    replaced = studio.replace_ref(item_b["id"], img_new, "ok-replace")
+    assert replaced["id"] == item_b["id"]
+    assert studio.ref_blobs() == [img_a, img_new]
+    studio.set_ref("last", img_new, "ok-last")
+    assert references.read_last_ref_bytes(studio) == img_new
+    assert (tmp_path / "last_frame.bin").read_bytes() == img_new
+    studio.shutdown()
+
+
+def test_w2a_p0_05_shutdown_calls_colab_close_and_retains_lock_on_hung_writer(tmp_path, monkeypatch):
+    # 1. Studio.shutdown() calls self.colab.close() before self.proxies.close().
+    log = LogBuffer()
+    store = Store(tmp_path / "studio_only" / "out", log)
+    close_order: list[str] = []
+
+    class ClosingColab(_StubColab):
+        def close(self, timeout: float = 5.0) -> None:
+            close_order.append("colab.close")
+
+    studio = Studio(tmp_path / "studio_only", {}, ClosingColab(), store, log, 600)
+    orig_proxy_close = studio.proxies.close
+    monkeypatch.setattr(studio.proxies, "close", lambda: (close_order.append("proxies.close"), orig_proxy_close()))
+    studio.shutdown()
+    assert close_order == ["colab.close", "proxies.close"]
+
+    # 2. Hung live workflow writer prevents SQLite close and retains .studio.lock in open_runtime().
+    vol = tmp_path / "hung_vol"
+    vol.mkdir()
+    secret = vol / "secret.env"
+    secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+
+    rt = Runtime.open(vol)
+
+    class HungThread:
+        def __init__(self):
+            self.join_timeouts: list[float] = []
+
+        def is_alive(self) -> bool:
+            return True
+
+        def join(self, timeout=None) -> None:
+            self.join_timeouts.append(timeout)
+
+    hung = HungThread()
+    rt.workflows._active_thread = hung  # type: ignore[assignment]
+    store_closed = {"called": False}
+    orig_store_close = rt.harness_store.close
+    monkeypatch.setattr(rt.harness_store, "close", lambda: (store_closed.__setitem__("called", True), orig_store_close()))
+    orig_shutdown = rt.shutdown
+    monkeypatch.setattr(rt, "shutdown", lambda: orig_shutdown(drain_timeout=0.05))
+
+    retained_before = len(_RETAINED_VOLUME_LOCKS)
+    try:
+        async def run_hung():
+            async with open_runtime(vol, services=rt):
+                pass
+
+        with pytest.raises(ShutdownDrainError):
+            asyncio.run(run_hung())
+
+        assert rt.workflows._closing is True
+        assert rt.workflows._cancel_event.is_set() is True
+        assert hung.join_timeouts == [0.05]
+        assert store_closed["called"] is False, "SQLite must NOT be closed while live workflow writer remains!"
+
+        # Another worker MUST be blocked from acquiring .studio.lock on the same volume!
+        async def open_contender():
+            async with open_runtime(vol):
+                pass
+
+        with pytest.raises(RuntimeError, match="一个 worker"):
+            asyncio.run(open_contender())
+    finally:
+        # Release test's retained lock & close SQLite cleanly so tmp_path teardown succeeds.
+        with _RETAINED_VOLUME_LOCKS_GUARD:
+            extra = _RETAINED_VOLUME_LOCKS[retained_before:]
+            del _RETAINED_VOLUME_LOCKS[retained_before:]
+        for conn in extra:
+            conn.close()
+        orig_store_close()
+
+
+def test_w2a_p0_06_release_all_cleanup_permission_error_and_enospc_no_wedge(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+
+    # 1. Queued job + PermissionError in cleanup_job_refs must NOT wedge _releasing_all or skip callbacks.
+    finished_ids: list[str] = []
+    studio.on_job_finished = lambda snap: finished_ids.append(snap["id"])
+    studio.set_ref("first", _make_png(), "upload")
+    jid = studio.enqueue(normalize_job({"prompt": "queued before release", "has_image": True}))[0]["id"]
+
+    monkeypatch.setattr(
+        queue_state,
+        "cleanup_job_refs",
+        lambda s, job_id: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+    assert studio.start_release_all() is True
+    assert jid in finished_ids
+    # Release thread completes and clears _releasing_all cleanly; shutdown must not deadlock.
+    deadline = time.time() + 3.0
+    while studio._releasing_all and time.time() < deadline:
+        time.sleep(0.02)
+    assert studio._releasing_all is False
+    assert colab.released_all == 1
+
+    # 2. Persistence error during begin_release_all_locked rolls back _releasing_all = False cleanly.
+    monkeypatch.undo()
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+    studio.enqueue(normalize_job({"prompt": "queued before enospc release"}))
+    monkeypatch.setattr(
+        queue_state,
+        "atomic_write_json",
+        lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "disk full")),
+    )
+    with pytest.raises(OSError):
+        studio.start_release_all()
+    assert studio._releasing_all is False
+    assert studio.phase != "stopping"
+    assert not studio._release_threads
+    monkeypatch.undo()
+    studio.shutdown()
+
+
+def test_w2a_p0_08_legacy_queue_error_redacted_on_recovery_public_and_reserialize(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    studio = Studio(tmp_path, {}, _StubColab(), store, log, 600)
+    raw_err = (
+        "HTTP 500 X-Colab-Runtime-Proxy-Token: LEGACY_HDR_SECRET "
+        "url=https://ep.invalid/api?colab-runtime-proxy-token=LEGACY_URL_SECRET "
+        "hf_" + "Q" * 24
+    )
+    legacy_q = {
+        "version": 1,
+        "history": [{
+            "id": "j0001legacy",
+            "payload": normalize_job({"prompt": "old err"}),
+            "status": "error",
+            "created_at": int(time.time()) - 100,
+            "finished_at": int(time.time()) - 90,
+            "error": raw_err,
+        }],
+        "queue": [],
+    }
+    studio.queue_state_path.parent.mkdir(parents=True, exist_ok=True)
+    studio.queue_state_path.write_text(json.dumps(legacy_q), encoding="utf-8")
+
+    studio.recover()
+    pub = studio.find_job("j0001legacy")
+    assert pub is not None
+    for secret in ("LEGACY_HDR_SECRET", "LEGACY_URL_SECRET", "hf_" + "Q" * 24):
+        assert secret not in pub["error"]
+    persisted = studio.queue_state_path.read_text(encoding="utf-8")
+    for secret in ("LEGACY_HDR_SECRET", "LEGACY_URL_SECRET", "hf_" + "Q" * 24):
+        assert secret not in persisted
+    # Direct job_public() also redacts any unredacted in-memory error.
+    direct = queue_state.job_public({"id": "j2", "status": "error", "payload": normalize_job({"prompt": "p"}), "created_at": 1, "error": raw_err})
+    assert direct is not None and "LEGACY_HDR_SECRET" not in direct["error"]
+    studio.shutdown()
+
+
+def test_w2a_p1_02_strict_enqueue_rollback_restores_all_memory_before_cleanup(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    studio = Studio(tmp_path, {}, _StubColab(), store, log, 600)
+    studio.set_ref("first", _make_png(), "upload")
+
+    monkeypatch.setattr(
+        queue_state,
+        "atomic_write_json",
+        lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "disk full")),
+    )
+    cleanup_attempts: list[str] = []
+
+    def failing_cleanup(st, jid):
+        cleanup_attempts.append(jid)
+        raise PermissionError("unlink failed")
+
+    monkeypatch.setattr(queue_state, "cleanup_job_refs", failing_cleanup)
+    with pytest.raises(OSError) as exc_info:
+        studio.enqueue(normalize_job({"prompt": "three jobs", "count": 3, "has_image": True}))
+    assert exc_info.value.errno == errno.ENOSPC
+    assert len(studio._queue) == 0, "All 3 rolled-back jobs must be removed from _queue!"
+    assert studio._job_seq == 0
+    assert len(cleanup_attempts) == 3
+    studio.shutdown()
+
+
+def test_w2a_p1_03_queue_remove_and_clear_use_strict_persistence_with_rollback(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    studio = Studio(tmp_path, {}, _StubColab(), store, log, 600)
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+
+    j1 = studio.enqueue(normalize_job({"prompt": "job one"}))[0]["id"]
+    j2 = studio.enqueue(normalize_job({"prompt": "job two"}))[0]["id"]
+
+    monkeypatch.setattr(
+        queue_state,
+        "atomic_write_json",
+        lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "disk full")),
+    )
+    with pytest.raises(OSError) as exc_rm:
+        studio.remove_queued(j1)
+    assert exc_rm.value.errno == errno.ENOSPC
+    assert [j["id"] for j in studio._queue] == [j1, j2]
+    assert len(studio._history) == 0
+
+    with pytest.raises(OSError) as exc_cancel:
+        studio.cancel_job(j1)
+    assert exc_cancel.value.errno == errno.ENOSPC
+    assert [j["id"] for j in studio._queue] == [j1, j2]
+
+    with pytest.raises(OSError) as exc_clear:
+        studio.clear_queue()
+    assert exc_clear.value.errno == errno.ENOSPC
+    assert [j["id"] for j in studio._queue] == [j1, j2]
+    assert len(studio._history) == 0
+
+    # Once disk space returns, cancel commits strictly and restart does NOT resurrect canceled job.
+    monkeypatch.undo()
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+    assert studio.remove_queued(j1) is True
+    assert studio.clear_queue() == 1
+    studio.shutdown()
+
+    restarted = Studio(tmp_path, {}, _StubColab(), Store(tmp_path / "out", log), log, 600)
+    monkeypatch.setattr(restarted, "_start_runner_locked", lambda: False)
+    rec = restarted.recover()
+    assert rec["queued"] == 0
+    assert restarted.find_job(j1)["status"] == "canceled"
+    assert restarted.find_job(j2)["status"] == "canceled"
+    restarted.shutdown()
+
+
+def test_w2a_p1_06_recovery_preserves_done_running_entries_and_reconciles_gallery_job_id(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    png_src = tmp_path / "img.png"
+    png_src.write_bytes(_make_png((64, 64), (10, 120, 220)))
+    r1 = store.save(png_src, "image", {"prompt": "already done", "job_id": "j0001done"})
+    r2 = store.save(png_src, "image", {"prompt": "saved before crash", "job_id": "j0002saved"})
+
+    studio = Studio(tmp_path, {}, _StubColab(), store, log, 600)
+    qdata = {
+        "version": 2,
+        "running": [
+            {
+                "id": "j0001done",
+                "payload": normalize_job({"prompt": "already done"}),
+                "status": "done",
+                "round_id": r1,
+                "created_at": int(time.time()) - 20,
+            },
+            {
+                "id": "j0002saved",
+                "payload": normalize_job({"prompt": "saved before crash"}),
+                "status": "running",
+                "round_id": None,
+                "created_at": int(time.time()) - 10,
+            },
+        ],
+        "queue": [],
+        "history": [],
+    }
+    studio.queue_state_path.write_text(json.dumps(qdata), encoding="utf-8")
+
+    rec = studio.recover()
+    assert rec["interrupted"] is None
+    j1 = studio.find_job("j0001done")
+    j2 = studio.find_job("j0002saved")
+    assert j1 is not None and j1["status"] == "done" and j1["round_id"] == r1 and j1["retryable"] is False
+    assert j2 is not None and j2["status"] == "done" and j2["round_id"] == r2 and j2["retryable"] is False
+    assert not j1.get("interrupted_restart")
+    assert not j2.get("interrupted_restart")
+    studio.shutdown()
+
+
+def test_w2a_p1_07_cancel_during_store_save_returns_false_after_commit_point(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+
+    cancel_results: list[bool] = []
+    orig_save = store.save
+
+    def cancel_inside_save(*args, **kwargs):
+        jid = kwargs.get("meta", args[2])["job_id"]
+        cancel_results.append(studio.cancel_job(jid))
+        return orig_save(*args, **kwargs)
+
+    store.save = cancel_inside_save  # type: ignore[method-assign]
+    jid = studio.enqueue(normalize_job({"prompt": "commit point"}))[0]["id"]
+    done = studio.wait_for_job(jid, timeout=5.0)
+    assert cancel_results == [False], "cancel_job during Store.save() must return False once committing!"
+    assert done["status"] == "done" and done["round_id"] == "001"
+    raw_job = next(j for j in studio._history if j["id"] == jid)
+    assert not raw_job.get("cancel_requested")
+    assert colab.interrupted == 0
+    studio.shutdown()
+
+
+def test_w2a_p1_10_grab_thread_start_failure_restores_phase_plan_and_allows_retry(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    studio.active_gpu = "A100 (HIGH_RAM)"
+    studio.set_phase("ready")
+    studio.arm_idle()
+    orig_plan = {"gpu_pool": ["H100"], "poll_rounds": 1, "poll_all_proxies": False}
+    studio._grab_plan = dict(orig_plan)
+
+    orig_start = threading.Thread.start
+    fail_grab = {"once": True}
+
+    def flaky_start(self):
+        if self.name == "colab-grab" and fail_grab["once"]:
+            fail_grab["once"] = False
+            raise RuntimeError("can't start grab thread")
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    with pytest.raises(RuntimeError, match="can't start grab thread"):
+        studio.grab_card(["H100"], 1, False)
+
+    assert studio._grabbing is False
+    assert studio.phase == "ready"
+    assert studio._grab_plan == orig_plan
+    assert studio._idle_timer is not None
+    assert not studio._grab_threads
+
+    # Subsequent grab MUST succeed cleanly instead of raising StateConflict!
+    studio.grab_card(["A100"], 1, False)
+    deadline = time.time() + 3.0
+    while studio._grabbing and time.time() < deadline:
+        time.sleep(0.02)
+    assert studio.phase == "ready"
+    studio.shutdown()

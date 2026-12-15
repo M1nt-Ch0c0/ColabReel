@@ -1934,6 +1934,53 @@ class WebTests(unittest.TestCase):
             self.assertEqual(resp.json()["repo"], "MiniMaxAI/MiniMax-H3")
         self.assertIs(captured["kwargs"].get("transport"), self.s.studio.proxies)
 
+    def test_w2a_p1_18_latest_image_agrees_with_use_latest_after_cache_stage_failure(self):
+        from draw_studio import gallery as gallery_mod
+
+        red_png = png((64, 64), "red")
+        green_png = png((64, 64), "green")
+        src_red = self.root / "red.png"
+        src_green = self.root / "green.png"
+        src_red.write_bytes(red_png)
+        src_green.write_bytes(green_png)
+
+        r1 = self.s.store.save(src_red, "image", {"prompt": "first red"})
+        self.assertEqual(r1, "001")
+        self.assertEqual(self.req("GET", "/api/image").content, red_png)
+
+        # Inject OSError when staging latest.png during save of round 002 -> latest.png stays stale!
+        orig_stage = gallery_mod._stage_copy
+
+        def fail_latest_stage(src, dest_dir, prefix):
+            if prefix.startswith(".latest."):
+                raise OSError("ENOSPC staging latest.png")
+            return orig_stage(src, dest_dir, prefix)
+
+        with patch.object(gallery_mod, "_stage_copy", side_effect=fail_latest_stage):
+            r2 = self.s.store.save(src_green, "image", {"prompt": "second green"})
+            self.assertEqual(r2, "002")
+            # Even while latest.png repair still fails, /api/image resolves canonical round 002!
+            self.assertEqual(self.req("GET", "/api/image").content, green_png)
+
+        # Once disk space returns, /api/image repairs latest.png and agrees with /api/use-latest-image!
+        self.assertEqual(self.req("GET", "/api/image").content, green_png)
+        self.assertEqual((self.s.store.out / "latest.png").read_bytes(), green_png)
+        used = self.req("POST", "/api/use-latest-image").json()
+        self.assertEqual(used["id"], "002")
+        self.assertEqual(self.req("GET", "/api/reference").content, green_png)
+
+    def test_w2a_p2_02_oversized_range_header_returns_416_not_500(self):
+        sample = png((32, 32), "blue")
+        rid = self.req("POST", "/api/rounds/import?kind=image", data=sample).json()["id"]
+        huge = "9" * 4301
+        for bad_range in (f"bytes={huge}-", f"bytes=0-{huge}", f"bytes=-{huge}"):
+            resp = self.req("GET", f"/api/rounds/{rid}", headers={"Range": bad_range}, expected=416)
+            self.assert_error_envelope(resp, "range_not_satisfiable")
+            self.assertEqual(resp.headers.get("content-range"), f"bytes */{len(sample)}")
+            head = self.req("HEAD", f"/api/rounds/{rid}", headers={"Range": bad_range}, expected=416)
+            self.assertEqual(head.content, b"")
+            self.assertEqual(head.headers.get("content-range"), f"bytes */{len(sample)}")
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

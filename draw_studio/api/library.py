@@ -381,4 +381,4 @@ def use_latest(s: State) -> responses.OkId:
 
 @media_route(router, "/image", "image/png")
 def latest(request: Request, s: State):
-    return media_file(request, s.store.out / "latest.png", "image/png")
+    return media_file(request, s.store.latest_media_path("image"), "image/png")

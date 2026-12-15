@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import sqlite3
 import threading
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -23,6 +24,14 @@ from .workflows.harness_errors import HarnessError
 from .workflows.harness_paths import prune_profiles
 from .workflows.harness_store import HarnessStore
 from .workflows.operation_service import Operations
+
+
+class ShutdownDrainError(RuntimeError):
+    """Raised when background writers remain alive past shutdown drain deadlines."""
+
+
+_RETAINED_VOLUME_LOCKS_GUARD = threading.Lock()
+_RETAINED_VOLUME_LOCKS: list[sqlite3.Connection] = []
 
 
 def _parse_idle_seconds(raw: str | None, default: int = 600) -> int:
@@ -109,100 +118,161 @@ class Runtime:
         self.studio.recover()
         self.dsh.start_async()
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, drain_timeout: float = 45.0) -> None:
         # Strict teardown order:
         # 0. Stop admission & broadcast cancel to active runs/turns/jobs immediately.
         # 1. Shut down harness sessions -> drain DSH -> finish draining unblocked session workers
-        # -> stop Studio -> clear callbacks & drain operation executors -> detach/join WorkflowEngine
-        # -> verify background writers drained -> close HarnessStore.
+        # -> stop Studio (incl. Colab background refresh) -> clear callbacks & drain operation executors
+        # -> drain/detach WorkflowEngine -> verify all writers exited before closing SQLite.
+        drain_timeout = max(0.0, float(drain_timeout))
         studio_work = getattr(self.studio, "_work", None)
         if studio_work is not None:
             with studio_work:
                 self.studio._closing = True
                 self.studio._grab_canceled = True
                 for job in self.studio._running.values():
-                    job["cancel_requested"] = True
+                    if not job.get("committing"):
+                        job["cancel_requested"] = True
                 self.studio._wake_runner_locked()
         wf_lock = getattr(self.workflows, "_lock", None)
         wf_cancel = getattr(self.workflows, "_cancel_event", None)
-        if wf_lock is not None and wf_cancel is not None:
+        if wf_lock is not None:
             with wf_lock:
+                self.workflows._closing = True
+                if wf_cancel is not None:
+                    wf_cancel.set()
+        else:
+            if hasattr(self.workflows, "_closing"):
+                self.workflows._closing = True
+            if wf_cancel is not None:
                 wf_cancel.set()
-        elif wf_cancel is not None:
-            wf_cancel.set()
         hs_lock = getattr(self.harness_sessions, "lock", None)
         hs_turns = getattr(self.harness_sessions, "active_turns", None)
-        if hs_lock is not None and isinstance(hs_turns, dict):
+        if hs_lock is not None:
             with hs_lock:
-                for lease in hs_turns.values():
-                    cancel = getattr(lease, "cancel", None)
-                    if cancel is not None:
-                        cancel.set()
+                if hasattr(self.harness_sessions, "_closing"):
+                    self.harness_sessions._closing = True
+                if isinstance(hs_turns, dict):
+                    for lease in hs_turns.values():
+                        cancel = getattr(lease, "cancel", None)
+                        if cancel is not None:
+                            cancel.set()
 
-        def _drain_session_workers(timeout: float = 15.0) -> None:
+        def _drain_session_workers(timeout: float) -> bool:
             lock = getattr(self.harness_sessions, "lock", None)
             turns = getattr(self.harness_sessions, "active_turns", None)
             if lock is None or not isinstance(turns, dict):
-                return
+                return True
             with lock:
                 leases = [lease for lease in turns.values() if getattr(lease, "has_worker", False)]
             deadline = time.monotonic() + max(0.0, float(timeout))
+            drained = True
             for lease in leases:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
                 done_event = getattr(lease, "done_event", None)
-                if done_event is not None:
-                    done_event.wait(timeout=remaining)
+                if done_event is None:
+                    continue
+                if done_event.is_set():
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not done_event.wait(timeout=remaining):
+                    drained = False
+            with lock:
+                for lease in turns.values():
+                    if getattr(lease, "has_worker", False):
+                        done_event = getattr(lease, "done_event", None)
+                        if done_event is None or not done_event.is_set():
+                            drained = False
+            return drained
 
-        def _drain_workflow_thread(timeout: float = 30.0) -> None:
-            thread = getattr(self.workflows, "_active_thread", None)
+        def _drain_workflow_thread(timeout: float) -> bool:
+            if wf_lock is not None:
+                with wf_lock:
+                    thread = getattr(self.workflows, "_active_thread", None)
+            else:
+                thread = getattr(self.workflows, "_active_thread", None)
+            is_alive = getattr(thread, "is_alive", None)
+            join = getattr(thread, "join", None)
             if (
-                isinstance(thread, threading.Thread)
-                and thread.is_alive()
+                thread is not None
+                and callable(is_alive)
+                and callable(join)
+                and is_alive()
                 and thread is not threading.current_thread()
             ):
-                thread.join(timeout=max(0.1, float(timeout)))
+                join(timeout=max(0.0, float(timeout)))
+                return not is_alive()
+            return True
+
+        sessions_drained = True
+        workflow_drained = True
+        studio_err: BaseException | None = None
+        hs_timeout = min(15.0, drain_timeout)
 
         try:
-            self.harness_sessions.shutdown()
+            hs_shutdown = self.harness_sessions.shutdown
+            try:
+                params = inspect.signature(hs_shutdown).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "wait_timeout" in params and drain_timeout != 45.0:
+                hs_res = hs_shutdown(wait_timeout=hs_timeout)
+            else:
+                hs_res = hs_shutdown()
+            if hs_res is False:
+                sessions_drained = False
         finally:
             try:
                 self.dsh.shutdown()
             finally:
                 try:
-                    _drain_session_workers()
+                    sessions_drained = _drain_session_workers(hs_timeout) and sessions_drained
                 finally:
                     try:
                         self.studio.shutdown()
+                    except BaseException as exc:
+                        studio_err = exc
+                    try:
+                        with self.studio._lock:
+                            self.studio.on_job_finished = None
+                        ops = getattr(self, "operations", None)
+                        if ops is not None and hasattr(ops, "shutdown"):
+                            ops.shutdown()
+                        retry_exec = getattr(ops, "_retry_executor", None) if ops is not None else None
+                        if retry_exec is not None and hasattr(retry_exec, "shutdown"):
+                            retry_exec.shutdown(wait=True)
                     finally:
-                        try:
-                            with self.studio._lock:
-                                self.studio.on_job_finished = None
-                            ops = getattr(self, "operations", None)
-                            if ops is not None and hasattr(ops, "shutdown"):
-                                ops.shutdown()
-                            retry_exec = getattr(ops, "_retry_executor", None) if ops is not None else None
-                            if retry_exec is not None and hasattr(retry_exec, "shutdown"):
-                                retry_exec.shutdown(wait=True)
-                        finally:
+                        workflow_drained = _drain_workflow_thread(drain_timeout)
+                        still_alive: list[str] = []
+                        if not sessions_drained:
+                            still_alive.append("harness_sessions")
+                        if not workflow_drained:
+                            still_alive.append("workflow_engine")
+                        if studio_err is not None:
+                            still_alive.append(f"studio({type(studio_err).__name__})")
+                        if not still_alive:
+                            detached = self.workflows.detach_harness()
+                            if detached is False:
+                                still_alive.append("workflow_engine")
+                        if still_alive:
+                            self.log(f"关闭超时，仍有后台写入未退出：{', '.join(still_alive)}")
+                            raise ShutdownDrainError(
+                                f"关闭超时，仍有后台写入线程未退出：{', '.join(still_alive)}"
+                            ) from studio_err
+                        store = getattr(self, "harness_store", None)
+                        if store is not None:
                             try:
-                                self.workflows.detach_harness()
-                            finally:
-                                _drain_workflow_thread()
-                                store = getattr(self, "harness_store", None)
-                                if store is not None:
-                                    try:
-                                        store.close()
-                                    except sqlite3.Error:
-                                        pass
+                                store.close()
+                            except sqlite3.Error:
+                                pass
 
 
 @asynccontextmanager
 async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIterator[Runtime]:
     data.mkdir(parents=True, exist_ok=True)
     # Recovery and queue ownership must happen once per data volume, including during a rollout.
-    with closing(sqlite3.connect(data / ".studio.lock", timeout=0)) as owner:
+    owner = sqlite3.connect(data / ".studio.lock", timeout=0)
+    release_lock = True
+    try:
         try:
             owner.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as exc:
@@ -213,7 +283,10 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
         try:
             await asyncio.to_thread(s.recover)
         except BaseException:
-            await asyncio.to_thread(s.shutdown)
+            try:
+                await asyncio.to_thread(s.shutdown)
+            except ShutdownDrainError:
+                release_lock = False
             raise
         stop = threading.Event()
 
@@ -228,12 +301,18 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
             while not stop.is_set():
                 s.store.auto_purge()
                 try:
-                    s.harness_sessions.prune_drafts(
-                        s.root,
-                        _is_saved_run,
-                        on_forget=s.dsh.forget,
-                    )
-                except OSError as exc:
+                    get_protected = getattr(s.harness_store, "protected_session_keys", None)
+                    if callable(get_protected):
+                        protected_keys = get_protected()
+                        if protected_keys is None:
+                            raise OSError("protected session keys unavailable")
+                        s.harness_sessions.prune_drafts(
+                            s.root,
+                            _is_saved_run,
+                            on_forget=s.dsh.forget,
+                            protected_keys=protected_keys,
+                        )
+                except (sqlite3.Error, OSError) as exc:
                     s.log(f"助手草稿对话未能清理 ({type(exc).__name__})")
                 try:
                     s.harness_store.prune_telemetry()
@@ -252,5 +331,21 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
             yield s
         finally:
             stop.set()
-            await asyncio.to_thread(cleaner.join)
-            await asyncio.to_thread(s.shutdown)
+            await asyncio.to_thread(cleaner.join, 30.0)
+            cleaner_alive = cleaner.is_alive()
+            try:
+                await asyncio.to_thread(s.shutdown)
+            except ShutdownDrainError:
+                release_lock = False
+                raise
+            if cleaner_alive:
+                release_lock = False
+                raise ShutdownDrainError("关闭超时，后台清理线程仍未退出")
+    finally:
+        if release_lock:
+            owner.close()
+        else:
+            # Keep the exclusive lock connection open so another worker cannot claim
+            # the volume while live writers remain in this process.
+            with _RETAINED_VOLUME_LOCKS_GUARD:
+                _RETAINED_VOLUME_LOCKS.append(owner)

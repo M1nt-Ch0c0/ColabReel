@@ -182,7 +182,7 @@ def job_worker(studio, job: dict, session: SessionState | None, error: str) -> N
             studio._save_state_locked()
             studio._wake_runner_locked()
         if evicted_id:
-            queue_state.cleanup_job_refs(studio, evicted_id)
+            queue_state.cleanup_job_refs_best_effort(studio, [evicted_id])
         if pending_cb is not None:
             queue_state.dispatch_job_finished(studio, [pending_cb])
 
@@ -242,7 +242,11 @@ def run_loop(studio) -> None:
                         studio._grab_plan = None
                         studio._save_state_locked()
                     elif not studio._running and not studio._releasing and studio.colab.has_credentials():
-                        allocation.start_grab_locked(studio, **studio._grab_plan)
+                        try:
+                            allocation.start_grab_locked(studio, **studio._grab_plan)
+                        except (RuntimeError, OSError) as exc:
+                            studio.log(f"启动抢卡线程失败（将在稍后重试）：{redact_secrets(str(exc))}")
+                            studio._work.wait(timeout=5)
                         continue
                 available = {ep: session for ep, session in sessions.items() if ep not in occupied}
                 pinned = {j["payload"].get("runtime_endpoint") for j in jobs}
@@ -612,11 +616,18 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                 sampling_width=remote["width"],
                 sampling_height=remote["height"],
             )
-        if canceled():
-            raise JobCanceled("任务已取消")
-        # Save to Gallery strictly OUTSIDE studio._lock (ffprobe + multi-MB staging/fsync).
-        rid = studio.store.save(out, "video" if video else "image", meta, thumb)
-        with studio._lock:
+        with studio._work:
+            if canceled() or studio._closing:
+                raise JobCanceled("任务已取消")
+            job["committing"] = True
+        try:
+            # Save to Gallery strictly OUTSIDE studio._lock (ffprobe + multi-MB staging/fsync).
+            rid = studio.store.save(out, "video" if video else "image", meta, thumb)
+        except Exception:
+            with studio._work:
+                job["committing"] = False
+            raise
+        with studio._work:
             job.update(round_id=rid, status="done")
             studio._save_state_locked()
         if job.get("h3_attempt"):
@@ -690,6 +701,6 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
             job.pop("last_ref", None)
             retryable = job["retryable"]
         if not retryable:
-            queue_state.cleanup_job_refs(studio, job["id"])
+            queue_state.cleanup_job_refs_best_effort(studio, [job["id"]])
         if tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)

@@ -383,16 +383,17 @@ class Studio:
     def arm_idle(self) -> None:
         with self._lock:
             self.cancel_idle()
-            if self.idle_seconds <= 0:
+            if self._closing or self.idle_seconds <= 0:
                 return
             sec = max(120, self.idle_seconds)
 
             def fire() -> None:
                 self.release_all(idle_timer=timer)
 
-            self._idle_timer = timer = threading.Timer(sec, fire)
-            self._idle_timer.daemon = True
-            self._idle_timer.start()
+            timer = threading.Timer(sec, fire)
+            timer.daemon = True
+            timer.start()
+            self._idle_timer = timer
             self.idle_deadline = time.time() + sec
 
     def set_idle_minutes(self, minutes: int) -> int:
@@ -427,6 +428,8 @@ class Studio:
 
     def _start_runner_locked(self) -> bool:
         self._wake_runner_locked()
+        if self._closing:
+            return False
         if self._runner is not None and self._runner.is_alive():
             return False
         runner = threading.Thread(target=self._run_loop, name="colab-queue", daemon=True)
@@ -440,36 +443,48 @@ class Studio:
         return True
 
     def shutdown(self) -> None:
-        """Flush state and join runner, job, grab, release, and callback threads cleanly before exit."""
+        """Flush state and join runner, job, grab, release, callback, and Colab refresh threads cleanly before exit."""
         with self._work:
             self._closing = True
             self._grab_canceled = True
             for job in self._running.values():
-                job["cancel_requested"] = True
+                if not job.get("committing"):
+                    job["cancel_requested"] = True
             runner = self._runner
-            interrupt = bool(self._running)
+            interrupt = any(not job.get("committing") for job in self._running.values())
             self.cancel_idle()
             self._save_state_locked()
             self._wake_runner_locked()
-        if isinstance(runner, threading.Thread) and runner.is_alive():
-            if interrupt:
-                self.colab.interrupt_active()
+        me = threading.current_thread()
+        if interrupt:
+            self.colab.interrupt_active()
+        if isinstance(runner, threading.Thread) and runner is not me and runner.is_alive():
             runner.join()
         # Join tracked background threads outside locks so none outlive shutdown.
-        me = threading.current_thread()
         while True:
             with self._work:
                 threads = [
                     t
-                    for t in (*self._job_threads, *self._grab_threads, *self._release_threads, *self._callback_threads)
-                    if t is not me and t.is_alive()
+                    for t in (
+                        self._runner,
+                        *self._job_threads,
+                        *self._grab_threads,
+                        *self._release_threads,
+                        *self._callback_threads,
+                    )
+                    if isinstance(t, threading.Thread) and t is not me and t.is_alive()
                 ]
                 if not threads:
                     self._work.wait_for(lambda: not (self._grabbing or self._releasing_all or self._releasing))
                     break
             for t in threads:
                 t.join()
-        self.proxies.close()
+        try:
+            colab_close = getattr(self.colab, "close", None)
+            if callable(colab_close):
+                colab_close()
+        finally:
+            self.proxies.close()
 
     # ── queue & persistence delegation ────────────────────────────────
 

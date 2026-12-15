@@ -28,6 +28,7 @@ MAX_BODY = 16 * 1024 * 1024
 IMMUTABLE = "private, max-age=31536000, immutable"
 _CHUNK_SIZE = 64 * 1024
 MAX_RANGES = 64
+MAX_RANGE_DIGITS = 32
 
 
 def runtime(request: Request) -> Runtime:
@@ -254,26 +255,31 @@ def _parse_ranges(header: str, file_size: int, *, max_ranges: int = MAX_RANGES) 
         if not match:
             return None
         first_s, last_s = match.groups()
-        if first_s:
-            start = int(first_s)
-            if last_s:
-                raw_end = int(last_s)
-                if start > raw_end:
-                    return None
-                if start >= file_size:
+        if len(first_s) > MAX_RANGE_DIGITS or len(last_s) > MAX_RANGE_DIGITS:
+            return None
+        try:
+            if first_s:
+                start = int(first_s)
+                if last_s:
+                    raw_end = int(last_s)
+                    if start > raw_end:
+                        return None
+                    if start >= file_size:
+                        continue
+                    end = min(raw_end, file_size - 1)
+                else:
+                    if start >= file_size:
+                        continue
+                    end = file_size - 1
+                ranges.append((start, end))
+            elif last_s:
+                suffix = int(last_s)
+                if suffix <= 0 or file_size == 0:
                     continue
-                end = min(raw_end, file_size - 1)
+                ranges.append((max(0, file_size - suffix), file_size - 1))
             else:
-                if start >= file_size:
-                    continue
-                end = file_size - 1
-            ranges.append((start, end))
-        elif last_s:
-            suffix = int(last_s)
-            if suffix <= 0 or file_size == 0:
-                continue
-            ranges.append((max(0, file_size - suffix), file_size - 1))
-        else:
+                return None
+        except ValueError:
             return None
     return ranges or None
 

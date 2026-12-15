@@ -1,6 +1,7 @@
 """Ordered reference images, dedicated last-frame slot, and video reference storage."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -15,10 +16,29 @@ from .catalog import LIMITS
 from .video_reference import probe_reference_video
 
 _REF_ID_RE = re.compile(r"r[A-Za-z0-9_-]{4,32}")
+_REF_BLOB_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}\.bin$")
 
 
 def _new_ref_id() -> str:
     return "r" + uuid.uuid4().hex[:16]
+
+
+def _new_blob_name(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:10]}.bin"
+
+
+def _valid_blob_name(value: object) -> str | None:
+    name = str(value or "").strip()
+    return name if _REF_BLOB_RE.fullmatch(name) else None
+
+
+def _public_ref_item(item: dict) -> dict:
+    return {
+        "id": item["id"],
+        "bytes": item["bytes"],
+        "source": item["source"],
+        "updated_at": item["updated_at"],
+    }
 
 
 def stage_bytes(dest_dir: Path, data: bytes, prefix: str = ".stage-") -> Path:
@@ -105,7 +125,7 @@ def atomic_write_json(
 
 
 def _atomic_link_or_copy(src: Path, dest: Path) -> None:
-    """Publish ``src`` at ``dest`` via same-filesystem hardlink + os.replace (fallback: atomic copy)."""
+    """Publish ``src`` at ``dest`` via same-filesystem hardlink + os.replace (fallback: staged atomic copy)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:12]}.lnk"
     try:
@@ -114,10 +134,22 @@ def _atomic_link_or_copy(src: Path, dest: Path) -> None:
         return
     except OSError:
         tmp_link.unlink(missing_ok=True)
-    atomic_write_bytes(dest, src.read_bytes())
+    staged = stage_file(src, dest.parent, prefix=f".{dest.name}.")
+    try:
+        os.replace(staged, dest)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
-def ref_file(studio, slot: str) -> Path:
+def _safe_sync_alias(studio, src: Path, dest: Path) -> None:
+    """Best-effort post-commit alias sync (legacy reference.bin / last_frame.bin / refs/<id>.bin)."""
+    try:
+        _atomic_link_or_copy(src, dest)
+    except OSError as exc:
+        studio.log(f"同步参考图兼容文件 {dest.name} 失败：{exc}")
+
+
+def _legacy_ref_file(studio, slot: str) -> Path:
     return studio.root / ("last_frame.bin" if slot == "last" else "reference.bin")
 
 
@@ -125,25 +157,64 @@ def ref_item_path(studio, ref_id: str) -> Path:
     return studio.refs_dir / f"{ref_id}.bin"
 
 
+def _resolve_item_blob_locked(studio, rid: str, blob_name: object = None) -> Path | None:
+    if rid == "legacy":
+        f = _legacy_ref_file(studio, "first")
+        return f if f.exists() else None
+    bname = _valid_blob_name(blob_name)
+    if bname:
+        bp = studio.refs_dir / bname
+        if bp.exists():
+            return bp
+    p = ref_item_path(studio, rid)
+    return p if p.exists() else None
+
+
+def ref_file(studio, slot: str) -> Path:
+    if slot == "last":
+        meta = refs_meta(studio)
+        last_info = meta.get("last") if isinstance(meta.get("last"), dict) else {}
+        bname = _valid_blob_name(last_info.get("blob"))
+        if bname:
+            bp = studio.refs_dir / bname
+            if bp.exists():
+                return bp
+        return _legacy_ref_file(studio, "last")
+    items = _ref_items_with_blobs_locked(studio)
+    if items:
+        p = _resolve_item_blob_locked(studio, items[0]["id"], items[0].get("blob"))
+        if p is not None and p.exists():
+            return p
+    return _legacy_ref_file(studio, "first")
+
+
 def ref_item_file(studio, ref_id: str) -> Path | None:
     rid = str(ref_id or "").strip()
     if rid == "legacy":
-        f = ref_file(studio, "first")
+        f = _legacy_ref_file(studio, "first")
         return f if f.exists() else None
     if not _REF_ID_RE.fullmatch(rid):
         return None
+    meta = refs_meta(studio)
+    raw_items = meta.get("items")
+    if isinstance(raw_items, list):
+        for it in raw_items:
+            if isinstance(it, dict) and str(it.get("id") or "").strip() == rid:
+                return _resolve_item_blob_locked(studio, rid, it.get("blob"))
     p = ref_item_path(studio, rid)
     return p if p.exists() else None
 
 
 def read_last_ref_bytes(studio) -> bytes | None:
-    """TOCTOU-safe read of last_frame.bin under studio._lock."""
+    """TOCTOU-safe read of the committed last-frame blob without reading bytes under studio._lock."""
     with studio._lock:
         f = ref_file(studio, "last")
         try:
-            return f.read_bytes()
+            fh = f.open("rb")
         except FileNotFoundError:
             return None
+    with fh:
+        return fh.read()
 
 
 def refs_meta(studio) -> dict:
@@ -158,7 +229,7 @@ def save_refs_meta_locked(studio, meta: dict) -> None:
     atomic_write_json(studio.refs_path, meta)
 
 
-def ref_items_locked(studio) -> list[dict]:
+def _ref_items_with_blobs_locked(studio) -> list[dict]:
     meta = refs_meta(studio)
     raw_items = meta.get("items")
     items: list[dict] = []
@@ -169,17 +240,21 @@ def ref_items_locked(studio) -> list[dict]:
             rid = str(it.get("id") or "").strip()
             if not _REF_ID_RE.fullmatch(rid):
                 continue
-            p = ref_item_path(studio, rid)
-            if not p.exists():
+            bname = _valid_blob_name(it.get("blob"))
+            p = _resolve_item_blob_locked(studio, rid, bname)
+            if p is None or not p.exists():
                 continue
-            items.append({
+            entry: dict = {
                 "id": rid,
                 "bytes": p.stat().st_size,
                 "source": str(it.get("source") or "upload"),
                 "updated_at": float(it.get("updated_at") or p.stat().st_mtime),
-            })
+            }
+            if bname and p == studio.refs_dir / bname:
+                entry["blob"] = bname
+            items.append(entry)
     if not items:
-        first_f = ref_file(studio, "first")
+        first_f = _legacy_ref_file(studio, "first")
         if first_f.exists():
             finfo = meta.get("first") if isinstance(meta.get("first"), dict) else {}
             items.append({
@@ -191,57 +266,94 @@ def ref_items_locked(studio) -> list[dict]:
     return items
 
 
-def materialize_legacy_locked(studio, items: list[dict]) -> list[dict]:
-    """Promote a legacy reference.bin entry into refs/ before mutating the list."""
+def ref_items_locked(studio) -> list[dict]:
+    return [_public_ref_item(it) for it in _ref_items_with_blobs_locked(studio)]
+
+
+def _materialize_legacy_locked(studio, items: list[dict]) -> tuple[list[dict], Path | None]:
+    """Promote a legacy reference.bin entry into refs/ before mutating the list; return promoted path for rollback."""
     if len(items) == 1 and items[0]["id"] == "legacy":
-        first_f = ref_file(studio, "first")
+        first_f = _legacy_ref_file(studio, "first")
         if first_f.exists():
             studio.refs_dir.mkdir(parents=True, exist_ok=True)
             rid = _new_ref_id()
             dest = ref_item_path(studio, rid)
             _atomic_link_or_copy(first_f, dest)
-            items = [{
+            promoted = [{
                 "id": rid,
                 "bytes": dest.stat().st_size,
                 "source": items[0]["source"],
                 "updated_at": items[0]["updated_at"],
             }]
-        else:
-            items = []
-    return items
+            return promoted, dest
+        return [], None
+    return items, None
+
+
+def materialize_legacy_locked(studio, items: list[dict]) -> list[dict]:
+    promoted, _ = _materialize_legacy_locked(studio, items)
+    return promoted
 
 
 def sync_first_locked(studio, items: list[dict], meta: dict) -> None:
-    """Keep legacy reference.bin and meta['first'] in sync with items[0]."""
-    first_f = ref_file(studio, "first")
+    """Commit refs.json FIRST, then sync legacy reference.bin and refs/<id>.bin aliases."""
+    first_f = _legacy_ref_file(studio, "first")
+    new_meta = copy.deepcopy(meta)
     if items:
         head = items[0]
-        src_path = ref_item_file(studio, head["id"])
-        if src_path and src_path.exists() and src_path != first_f:
-            _atomic_link_or_copy(src_path, first_f)
-        meta["first"] = {"source": head["source"], "updated_at": head["updated_at"]}
-        meta["items"] = [
-            {"id": it["id"], "source": it["source"], "updated_at": it["updated_at"]}
-            for it in items
-        ]
+        new_meta["first"] = {"source": head["source"], "updated_at": head["updated_at"]}
+        meta_items: list[dict] = []
+        for it in items:
+            row = {"id": it["id"], "source": it["source"], "updated_at": it["updated_at"]}
+            bname = _valid_blob_name(it.get("blob"))
+            if bname:
+                row["blob"] = bname
+            meta_items.append(row)
+        new_meta["items"] = meta_items
     else:
-        first_f.unlink(missing_ok=True)
-        meta.pop("first", None)
-        meta["items"] = []
-    save_refs_meta_locked(studio, meta)
+        new_meta.pop("first", None)
+        new_meta["items"] = []
+
+    # Durable commit point: refs.json MUST succeed before any legacy file is overwritten or unlinked.
+    save_refs_meta_locked(studio, new_meta)
+
+    if items:
+        head = items[0]
+        head_path = _resolve_item_blob_locked(studio, head["id"], head.get("blob"))
+        if head_path and head_path.exists() and head_path != first_f:
+            _safe_sync_alias(studio, head_path, first_f)
+        for it in items:
+            bname = _valid_blob_name(it.get("blob"))
+            if bname:
+                src = studio.refs_dir / bname
+                legacy_item = ref_item_path(studio, it["id"])
+                if src.exists() and src != legacy_item:
+                    _safe_sync_alias(studio, src, legacy_item)
+    else:
+        try:
+            first_f.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def ref_blobs(studio) -> list[bytes]:
+    handles = []
     with studio._lock:
-        blobs: list[bytes] = []
-        for it in ref_items_locked(studio):
-            p = ref_item_file(studio, it["id"])
+        for it in _ref_items_with_blobs_locked(studio):
+            p = _resolve_item_blob_locked(studio, it["id"], it.get("blob"))
             if p and p.exists():
                 try:
-                    blobs.append(p.read_bytes())
+                    handles.append(p.open("rb"))
                 except FileNotFoundError:
                     continue
-        return blobs
+    blobs: list[bytes] = []
+    try:
+        for fh in handles:
+            blobs.append(fh.read())
+    finally:
+        for fh in handles:
+            fh.close()
+    return blobs
 
 
 def ref_count(studio) -> int:
@@ -341,59 +453,82 @@ def add_ref(studio, data: bytes, source: str) -> dict:
     try:
         with studio._lock:
             meta = refs_meta(studio)
-            items = materialize_legacy_locked(studio, ref_items_locked(studio))
+            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
             if len(items) >= LIMITS["refs_max"]:
+                if promoted_path is not None:
+                    promoted_path.unlink(missing_ok=True)
                 raise ValueError(f"最多可添加 {LIMITS['refs_max']} 张参考图，请先移除不需要的图片")
             rid = _new_ref_id()
-            dest = ref_item_path(studio, rid)
+            blob_name = _new_blob_name(rid)
+            dest = studio.refs_dir / blob_name
             os.replace(staged, dest)
             staged = None
-            entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+            entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now, "blob": blob_name}
             items.append(entry)
             try:
                 sync_first_locked(studio, items, meta)
             except Exception:
                 dest.unlink(missing_ok=True)
+                if promoted_path is not None:
+                    promoted_path.unlink(missing_ok=True)
                 raise
             total = len(items)
+            result = _public_ref_item(entry)
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
     studio.log(f"已添加参考图 #{total}（{source}，{len(data) // 1024} KB）")
-    return entry
+    return result
 
 
 def replace_ref(studio, ref_id: str, data: bytes, source: str) -> dict:
     now = time.time()
     # Stage payload bytes (write + fsync) outside studio._lock.
     staged: Path | None = stage_bytes(studio.refs_dir, data, prefix=".ref-replace-")
+    old_blob_to_remove: Path | None = None
     try:
         with studio._lock:
             meta = refs_meta(studio)
-            items = materialize_legacy_locked(studio, ref_items_locked(studio))
+            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
             idx = next((i for i, it in enumerate(items) if it["id"] == ref_id), -1)
             if idx < 0:
                 if ref_id == "legacy" and items:
                     idx = 0
                 else:
+                    if promoted_path is not None:
+                        promoted_path.unlink(missing_ok=True)
                     raise ValueError("未找到要替换的参考图")
             rid = items[idx]["id"]
-            os.replace(staged, ref_item_path(studio, rid))
+            old_bname = _valid_blob_name(items[idx].get("blob"))
+            new_bname = _new_blob_name(rid)
+            new_path = studio.refs_dir / new_bname
+            os.replace(staged, new_path)
             staged = None
-            items[idx] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
-            sync_first_locked(studio, items, meta)
+            items[idx] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now, "blob": new_bname}
+            try:
+                sync_first_locked(studio, items, meta)
+            except Exception:
+                new_path.unlink(missing_ok=True)
+                if promoted_path is not None:
+                    promoted_path.unlink(missing_ok=True)
+                raise
+            if old_bname and old_bname != new_bname:
+                old_blob_to_remove = studio.refs_dir / old_bname
+            result = _public_ref_item(items[idx])
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
+    if old_blob_to_remove is not None:
+        old_blob_to_remove.unlink(missing_ok=True)
     studio.log(f"已替换参考图 #{idx + 1}（{source}，{len(data) // 1024} KB）")
-    return items[idx]
+    return result
 
 
 def remove_ref(studio, ref_id: str) -> bool:
-    to_remove: Path | None = None
+    to_remove: list[Path] = []
     with studio._lock:
         meta = refs_meta(studio)
-        items = ref_items_locked(studio)
+        items = _ref_items_with_blobs_locked(studio)
         if ref_id == "legacy":
             if not items or items[0]["id"] != "legacy":
                 return False
@@ -403,50 +538,83 @@ def remove_ref(studio, ref_id: str) -> bool:
         removed = False
         for it in items:
             if it["id"] == ref_id:
-                to_remove = ref_item_path(studio, ref_id)
+                bname = _valid_blob_name(it.get("blob"))
+                if bname:
+                    to_remove.append(studio.refs_dir / bname)
+                to_remove.append(ref_item_path(studio, ref_id))
                 removed = True
             else:
                 kept.append(it)
         if not removed:
             return False
         sync_first_locked(studio, kept, meta)
-    if to_remove is not None:
-        to_remove.unlink(missing_ok=True)
+    for path in to_remove:
+        path.unlink(missing_ok=True)
     return True
 
 
 def set_ref(studio, slot: str, data: bytes, source: str) -> None:
     now = time.time()
-    # Stage payload bytes (write + fsync) outside studio._lock.
-    if slot == "last":
-        staged: Path | None = stage_bytes(studio.root, data, prefix=".last_frame.bin.")
-    else:
-        staged = stage_bytes(studio.refs_dir, data, prefix=".ref-set-")
+    # Stage payload bytes (write + fsync) into refs_dir outside studio._lock.
+    staged: Path | None = stage_bytes(
+        studio.refs_dir,
+        data,
+        prefix=".last_frame-" if slot == "last" else ".ref-set-",
+    )
+    old_blob_to_remove: Path | None = None
     try:
         with studio._lock:
             if slot == "last":
-                os.replace(staged, ref_file(studio, "last"))
-                staged = None
                 meta = refs_meta(studio)
-                meta["last"] = {"source": source, "updated_at": now}
-                save_refs_meta_locked(studio, meta)
+                old_last = meta.get("last") if isinstance(meta.get("last"), dict) else {}
+                old_bname = _valid_blob_name(old_last.get("blob"))
+                new_bname = _new_blob_name("last")
+                new_path = studio.refs_dir / new_bname
+                os.replace(staged, new_path)
+                staged = None
+                new_meta = copy.deepcopy(meta)
+                new_meta["last"] = {"source": source, "updated_at": now, "blob": new_bname}
+                try:
+                    save_refs_meta_locked(studio, new_meta)
+                except Exception:
+                    new_path.unlink(missing_ok=True)
+                    raise
+                _safe_sync_alias(studio, new_path, _legacy_ref_file(studio, "last"))
+                if old_bname and old_bname != new_bname:
+                    old_blob_to_remove = studio.refs_dir / old_bname
             else:
                 meta = refs_meta(studio)
-                items = materialize_legacy_locked(studio, ref_items_locked(studio))
+                items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
+                old_bname = None
                 if items:
                     rid = items[0]["id"]
-                    os.replace(staged, ref_item_path(studio, rid))
+                    old_bname = _valid_blob_name(items[0].get("blob"))
+                    new_bname = _new_blob_name(rid)
+                    new_path = studio.refs_dir / new_bname
+                    os.replace(staged, new_path)
                     staged = None
-                    items[0] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+                    items[0] = {"id": rid, "bytes": len(data), "source": source, "updated_at": now, "blob": new_bname}
                 else:
                     rid = _new_ref_id()
-                    os.replace(staged, ref_item_path(studio, rid))
+                    new_bname = _new_blob_name(rid)
+                    new_path = studio.refs_dir / new_bname
+                    os.replace(staged, new_path)
                     staged = None
-                    items = [{"id": rid, "bytes": len(data), "source": source, "updated_at": now}]
-                sync_first_locked(studio, items, meta)
+                    items = [{"id": rid, "bytes": len(data), "source": source, "updated_at": now, "blob": new_bname}]
+                try:
+                    sync_first_locked(studio, items, meta)
+                except Exception:
+                    new_path.unlink(missing_ok=True)
+                    if promoted_path is not None:
+                        promoted_path.unlink(missing_ok=True)
+                    raise
+                if old_bname and old_bname != new_bname:
+                    old_blob_to_remove = studio.refs_dir / old_bname
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
+    if old_blob_to_remove is not None:
+        old_blob_to_remove.unlink(missing_ok=True)
     studio.log(f"已设置{'尾帧' if slot == 'last' else '参考图 / 首帧'}（{source}，{len(data) // 1024} KB）")
 
 
@@ -455,12 +623,20 @@ def clear_ref(studio, slot: str) -> None:
     with studio._lock:
         meta = refs_meta(studio)
         if slot == "last":
-            ref_file(studio, "last").unlink(missing_ok=True)
-            meta.pop("last", None)
-            save_refs_meta_locked(studio, meta)
+            old_last = meta.get("last") if isinstance(meta.get("last"), dict) else {}
+            old_bname = _valid_blob_name(old_last.get("blob"))
+            new_meta = copy.deepcopy(meta)
+            new_meta.pop("last", None)
+            save_refs_meta_locked(studio, new_meta)
+            to_remove.append(_legacy_ref_file(studio, "last"))
+            if old_bname:
+                to_remove.append(studio.refs_dir / old_bname)
         else:
-            for it in ref_items_locked(studio):
+            for it in _ref_items_with_blobs_locked(studio):
                 if it["id"] != "legacy":
+                    bname = _valid_blob_name(it.get("blob"))
+                    if bname:
+                        to_remove.append(studio.refs_dir / bname)
                     to_remove.append(ref_item_path(studio, it["id"]))
             sync_first_locked(studio, [], meta)
     for path in to_remove:
@@ -471,27 +647,46 @@ def prepend_ref(studio, data: bytes, source: str) -> dict:
     now = time.time()
     # Stage payload bytes (write + fsync) outside studio._lock.
     staged: Path | None = stage_bytes(studio.refs_dir, data, prefix=".ref-prepend-")
+    old_blob_to_remove: Path | None = None
     try:
         with studio._lock:
             meta = refs_meta(studio)
-            items = materialize_legacy_locked(studio, ref_items_locked(studio))
+            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
             existing_idx = next((i for i, it in enumerate(items) if it.get("source") == source), -1)
+            old_bname = None
             if existing_idx >= 0:
-                rid = items.pop(existing_idx)["id"]
+                existing = items.pop(existing_idx)
+                rid = existing["id"]
+                old_bname = _valid_blob_name(existing.get("blob"))
             else:
                 if len(items) >= LIMITS["refs_max"]:
+                    if promoted_path is not None:
+                        promoted_path.unlink(missing_ok=True)
                     raise ValueError(f"最多可添加 {LIMITS['refs_max']} 张参考图，请先移除不需要的图片")
                 rid = _new_ref_id()
-            os.replace(staged, ref_item_path(studio, rid))
+            new_bname = _new_blob_name(rid)
+            new_path = studio.refs_dir / new_bname
+            os.replace(staged, new_path)
             staged = None
-            entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now}
+            entry = {"id": rid, "bytes": len(data), "source": source, "updated_at": now, "blob": new_bname}
             items.insert(0, entry)
-            sync_first_locked(studio, items, meta)
+            try:
+                sync_first_locked(studio, items, meta)
+            except Exception:
+                new_path.unlink(missing_ok=True)
+                if promoted_path is not None:
+                    promoted_path.unlink(missing_ok=True)
+                raise
+            if old_bname and old_bname != new_bname:
+                old_blob_to_remove = studio.refs_dir / old_bname
+            result = _public_ref_item(entry)
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
+    if old_blob_to_remove is not None:
+        old_blob_to_remove.unlink(missing_ok=True)
     studio.log(f"已设为首帧并保留其余参考图（{source}，{len(data) // 1024} KB）")
-    return entry
+    return result
 
 
 def use_round(studio, rid: str, slot: str = "first", append: bool = False, prepend: bool = False) -> None:

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable
 
 from ..colab.model_registry import resolve_model_spec
 from ..errors import StateConflict
+from . import queue_state
 
 if TYPE_CHECKING:
     from colab_cli.state import SessionState
@@ -87,13 +88,24 @@ def grab_card(studio, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: b
             or studio.phase in {"starting", "generating", "stopping"}
         ):
             raise StateConflict("当前有任务或正在申请算力，请稍后再抢卡")
-        if studio._grab_plan is not None:
-            studio._grab_plan = None
+        prev_plan = studio._grab_plan
+        studio._grab_plan = None
+        try:
+            start_grab_locked(studio, gpu_pool, poll_rounds, poll_all_proxies)
+        except Exception:
+            studio._grab_plan = prev_plan
+            studio._wake_runner_locked()
+            raise
+        if prev_plan is not None:
             studio._save_state_locked()
-        start_grab_locked(studio, gpu_pool, poll_rounds, poll_all_proxies)
 
 
 def start_grab_locked(studio, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
+    prev_phase = studio.phase
+    prev_error = studio.error
+    prev_error_id = studio._error_id
+    prev_grab_canceled = studio._grab_canceled
+    had_idle_timer = studio._idle_timer is not None
     studio._grabbing = True
     studio._grab_canceled = False
     studio._grab_progress = {"gpu": gpu_pool[0], "round": 0, "rounds": poll_rounds, "route": ""}
@@ -116,9 +128,19 @@ def start_grab_locked(studio, gpu_pool: list[str], poll_rounds: int, poll_all_pr
     except Exception:
         studio._grab_threads.discard(thread)
         studio._grabbing = False
+        studio._grab_canceled = prev_grab_canceled
         studio._grab_progress = None
+        studio.phase = prev_phase
+        studio.error = prev_error
+        studio._error_id = prev_error_id
         if hasattr(studio.colab, "set_grab_state"):
             studio.colab.set_grab_state(grabbing=False)
+        if had_idle_timer and studio.active_gpu and studio.idle_seconds > 0 and not studio._closing:
+            try:
+                studio.arm_idle()
+            except Exception:
+                studio.cancel_idle()
+        studio._wake_runner_locked()
         raise
 
 
@@ -283,9 +305,53 @@ def release_endpoint(studio, endpoint: str) -> bool:
                 studio._wake_runner_locked()
 
 
-def begin_release_all_locked(studio, *, idle_timer: threading.Timer | None = None) -> bool:
+def _rollback_release_all_locked(studio, prev_state: dict) -> None:
+    studio._releasing_all = False
+    studio._grab_canceled = prev_state["grab_canceled"]
+    for jid, (had_cancel, prev_cancel, had_rel, prev_rel) in prev_state["running_flags"].items():
+        job = studio._running.get(jid)
+        if job is None:
+            continue
+        if had_cancel:
+            job["cancel_requested"] = prev_cancel
+        else:
+            job.pop("cancel_requested", None)
+        if had_rel:
+            job["release_all"] = prev_rel
+        else:
+            job.pop("release_all", None)
+    studio.phase = prev_state["phase"]
+    studio.error = prev_state["error"]
+    studio._error_id = prev_state["error_id"]
+    if prev_state["had_idle_timer"] and studio.active_gpu and studio.idle_seconds > 0 and not studio._closing:
+        try:
+            studio.arm_idle()
+        except Exception:
+            studio.cancel_idle()
+    studio._wake_runner_locked()
+
+
+def _finalize_cleared_queue_unlocked(
+    studio,
+    n_cleared: int,
+    to_clean: list[str],
+    pending_callbacks: list[tuple[Callable[[dict], None] | None, dict]],
+) -> None:
+    if to_clean:
+        queue_state.cleanup_job_refs_best_effort(studio, to_clean)
+    if n_cleared:
+        studio.log(f"已清空队列（{n_cleared} 个任务）")
+    if pending_callbacks:
+        queue_state.dispatch_job_finished(studio, pending_callbacks)
+
+
+def _begin_release_all_locked(
+    studio,
+    *,
+    idle_timer: threading.Timer | None = None,
+) -> tuple[bool, int, list[str], list[tuple[Callable[[dict], None] | None, dict]], dict]:
     if studio._releasing_all or studio._closing:
-        return False
+        return False, 0, [], [], {}
     if idle_timer and (
         idle_timer is not studio._idle_timer
         or studio._running
@@ -293,18 +359,54 @@ def begin_release_all_locked(studio, *, idle_timer: threading.Timer | None = Non
         or studio._grabbing
         or studio._releasing
     ):
-        return False
+        return False, 0, [], [], {}
+    prev_state = {
+        "grab_canceled": studio._grab_canceled,
+        "phase": studio.phase,
+        "error": studio.error,
+        "error_id": studio._error_id,
+        "had_idle_timer": studio._idle_timer is not None,
+        "running_flags": {
+            jid: (
+                "cancel_requested" in job,
+                job.get("cancel_requested"),
+                "release_all" in job,
+                job.get("release_all"),
+            )
+            for jid, job in studio._running.items()
+        },
+    }
     if idle_timer:
         studio.log("空闲倒计时结束，正在释放 Colab 运行时")
     studio._releasing_all = True
-    studio._grab_canceled = True
-    for job in studio._running.values():
-        job["cancel_requested"] = True
-        job["release_all"] = True
-    studio.clear_queue()
-    studio.cancel_idle()
-    studio.set_phase("stopping")
-    studio._wake_runner_locked()
+    try:
+        studio._grab_canceled = True
+        for job in studio._running.values():
+            if not job.get("committing"):
+                job["cancel_requested"] = True
+            job["release_all"] = True
+        n_cleared, to_clean, pending_callbacks = queue_state.clear_queue_locked(studio)
+        studio.cancel_idle()
+        studio.set_phase("stopping")
+        studio._wake_runner_locked()
+    except Exception:
+        _rollback_release_all_locked(studio, prev_state)
+        raise
+    return True, n_cleared, to_clean, pending_callbacks, prev_state
+
+
+def begin_release_all_locked(studio, *, idle_timer: threading.Timer | None = None) -> bool:
+    started, n_cleared, to_clean, pending_callbacks, _ = _begin_release_all_locked(
+        studio, idle_timer=idle_timer
+    )
+    if not started:
+        return False
+    if to_clean:
+        queue_state.cleanup_job_refs_best_effort(studio, to_clean)
+    if n_cleared:
+        studio.log(f"已清空队列（{n_cleared} 个任务）")
+    if pending_callbacks:
+        queue_state.dispatch_job_finished(studio, pending_callbacks)
     return True
 
 
@@ -331,19 +433,30 @@ def finish_release_all(studio) -> None:
 
 
 def start_release_all(studio) -> bool:
-    with studio._work:
-        if not begin_release_all_locked(studio):
-            return False
-        thread = threading.Thread(target=_run_release_all_thread, args=(studio,), daemon=True, name="colab-release-all")
-        studio._release_threads.add(thread)
-        try:
-            thread.start()
-        except Exception:
-            studio._release_threads.discard(thread)
-            studio._releasing_all = False
-            studio._wake_runner_locked()
-            raise
-    return True
+    n_cleared = 0
+    to_clean: list[str] = []
+    pending_callbacks: list[tuple[Callable[[dict], None] | None, dict]] = []
+    try:
+        with studio._work:
+            started, n_cleared, to_clean, pending_callbacks, prev_state = _begin_release_all_locked(studio)
+            if not started:
+                return False
+            thread = threading.Thread(
+                target=_run_release_all_thread,
+                args=(studio,),
+                daemon=True,
+                name="colab-release-all",
+            )
+            studio._release_threads.add(thread)
+            try:
+                thread.start()
+            except Exception:
+                studio._release_threads.discard(thread)
+                _rollback_release_all_locked(studio, prev_state)
+                raise
+        return True
+    finally:
+        _finalize_cleared_queue_unlocked(studio, n_cleared, to_clean, pending_callbacks)
 
 
 def _run_release_all_thread(studio) -> None:
@@ -357,6 +470,12 @@ def _run_release_all_thread(studio) -> None:
 
 def release_all(studio, *, idle_timer: threading.Timer | None = None) -> None:
     with studio._work:
-        if not begin_release_all_locked(studio, idle_timer=idle_timer):
+        started, n_cleared, to_clean, pending_callbacks, _ = _begin_release_all_locked(
+            studio, idle_timer=idle_timer
+        )
+        if not started:
             return
-    finish_release_all(studio)
+    try:
+        _finalize_cleared_queue_unlocked(studio, n_cleared, to_clean, pending_callbacks)
+    finally:
+        finish_release_all(studio)
