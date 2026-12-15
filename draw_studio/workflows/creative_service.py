@@ -368,6 +368,11 @@ def generation(editor, args):
             raise invalid_argument("请在 spec 内填写要改的字段", "spec", hint='例如 {"op":"edit_composer","spec":{"prompt":"测试"}}')
         if refs := changes.keys() & REFERENCE_FIELDS:
             raise invalid_argument("请用 studio_references 调整参考素材", *(f"spec.{key}" for key in sorted(refs)))
+        if guards := changes.keys() & {"lint", "pose_guard"}:
+            raise invalid_argument(
+                "lint 与 pose_guard 仅支持在 prepare / submit_image 的 spec 中传入，不支持写入创作台草稿",
+                *(f"spec.{key}" for key in sorted(guards)),
+            )
         if mask_id := changes.get("mask_id"):
             service.get_mask(mask_id)
         prev_changes = (editor.composer_patch or {}).get("changes") or {}
@@ -384,8 +389,6 @@ def generation(editor, args):
             view.pop("mask_id", None)
         if clear_chain:
             view["chain"] = False
-        view.pop("lint", None)
-        view.pop("pose_guard", None)
         normalized = _normalize(view | {"mode": mode, "prompt": view.get("prompt") or "Draft"}, transient=True)
         for key in ("width", "height", "steps", "cfg", "num_frames"):
             if key in changes and key in normalized:

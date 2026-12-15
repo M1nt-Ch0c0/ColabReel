@@ -773,6 +773,72 @@ class ToolUpgradeTests(unittest.TestCase):
                     "model": "not a valid repo!!",
                 })
 
+    def test_auto_chain_continuation_with_scene_index_without_script_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            v1 = seed_video_round(runtime, "030", prompt="Segment 1")
+            wf = normalize_workflow_def({
+                "name": "Standalone Continuation",
+                "steps": [
+                    {"id": "seg1", "type": "video_gen", "name": "段1", "config": {"workflow": "t2va", "scene_index": 1}},
+                    {"id": "seg2", "type": "video_gen", "name": "段2", "config": {
+                        "workflow": "fl2va",
+                        "video_from": "seg1",
+                        "scene_index": 2,
+                        "auto_chain": {"enabled": True, "from": "previous_segment"},
+                    }},
+                ],
+            })
+            self.assertEqual(WorkflowGraph(wf["steps"]).issues, [])
+            run = runtime.workflows.create_run({"workflow": wf, "topic": "Continue camera orbit smoothly"})
+            with runtime.workflows.shot_run(run["id"], write=True) as rec:
+                rec["step_states"]["seg1"] = {
+                    "status": "done",
+                    "output": {"items": [{"scene_index": 1, "round_id": v1}], "round_ids": [v1]},
+                }
+                runtime.workflows._write_run_locked(rec)
+
+            submitted_prompts: list[str] = []
+            captured_refs: list[int] = []
+
+            def fake_enqueue(body, ref_blobs=None, **_kw):
+                submitted_prompts.append(body["prompt"])
+                captured_refs.append(len(ref_blobs or []))
+                return [{"id": "j" + "e" * 24}]
+
+            with patch.object(runtime.colab, "has_credentials", return_value=True), \
+                 patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
+                 patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "032"}):
+                out = runtime.workflows._exec_video_gen(runtime.workflows.get_run(run["id"]), wf["steps"][1])
+
+            self.assertEqual(out["round_ids"], ["032"])
+            self.assertEqual(out["items"][0]["scene_index"], 2)
+            self.assertEqual(submitted_prompts, ["Continue camera orbit smoothly"])
+            self.assertEqual(captured_refs, [1])
+
+    def test_edit_composer_rejects_lint_and_pose_guard(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            tools = EditorTools(
+                runtime,
+                {"workflow": {"name": "W", "steps": []}, "topic": ""},
+                workspace="image",
+                composer={"mode": "image", "prompt": "Portrait", "revision": "b" * 32},
+            )
+            err_lint = self.assert_code(
+                "invalid_argument",
+                tools.call,
+                "studio_generation",
+                {"op": "edit_composer", "spec": {"lint": {"enabled": True, "block": True}}},
+            )
+            self.assertIn("spec.lint", err_lint.details.get("fields", []))
+
+            err_guard = self.assert_code(
+                "invalid_argument",
+                tools.call,
+                "studio_generation",
+                {"op": "edit_composer", "spec": {"pose_guard": {"enabled": True, "on_risk": "block"}}},
+            )
+            self.assertIn("spec.pose_guard", err_guard.details.get("fields", []))
+
 
 if __name__ == "__main__":
     unittest.main()

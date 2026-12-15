@@ -1493,12 +1493,12 @@ class WorkflowEngine:
         extra_inst = render_template(cfg.get("instruction") or "", ctx_base).strip()
 
         kf_items = self._keyframe_items(run, keyframe_from)
-        raw_scenes = self._get_scenes(run, scenes_from) or kf_items or list(upstream.values())
+        raw_scenes = self._get_scenes(run, scenes_from) or kf_items
         if target_scene is not None:
-            scenes = self._select_scenes(raw_scenes, target_scene)
+            scenes = self._select_scenes(raw_scenes, target_scene) if raw_scenes else [{"index": target_scene, "title": f"镜头 {target_scene}"}]
             total = 1
         else:
-            scenes = raw_scenes
+            scenes = raw_scenes or list(upstream.values())
             total = max(len(scenes), len(kf_items), 1)
         items: list[dict[str, Any]] = []
         conversation = PromptConversation(run["id"], "workflow", "", run["id"], step["id"], self._cancel_event, parallel_step=True)
@@ -1584,15 +1584,15 @@ class WorkflowEngine:
         upstream = self._upstream_video_shots(run, step)
         kf_items = self._keyframe_items(run, str(cfg.get("keyframe_from") or ""))
         pr_items = ((run.get("step_states") or {}).get(str(cfg.get("prompts_from") or "")) or {}).get("output", {}).get("items") or []
-        raw_scenes = self._get_scenes(run, str(cfg.get("scenes_from") or "")) or pr_items or kf_items or list(upstream.values())
+        raw_scenes = self._get_scenes(run, str(cfg.get("scenes_from") or "")) or pr_items or kf_items
         extra_refs = cfg.get("extra_ref_sources") or []
         use_extra_refs = active_port("extra_ref_sources", cfg)
 
         if target_scene is not None:
-            scenes = self._select_scenes(raw_scenes, target_scene)
+            scenes = self._select_scenes(raw_scenes, target_scene) if raw_scenes else [{"index": target_scene, "title": f"镜头 {target_scene}"}]
             total = 1
         else:
-            scenes = raw_scenes
+            scenes = raw_scenes or list(upstream.values())
             total = max(len(pr_items), len(kf_items), len(scenes), 1)
         items: list[dict[str, Any]] = []
         round_ids: list[str] = []
