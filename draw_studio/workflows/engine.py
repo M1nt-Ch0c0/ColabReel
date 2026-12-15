@@ -1347,7 +1347,10 @@ class WorkflowEngine:
         target_scene = normalize_scene_index(cfg.get("scene_index"))
         max_scenes = max(1, min(8, int(cfg.get("max_scenes") or 6)))
         if target_scene is not None:
-            scenes = self._select_scenes(scenes, target_scene)
+            if scenes:
+                scenes = self._select_scenes(scenes, target_scene)
+            else:
+                scenes = [{"index": target_scene, "title": f"镜头 {target_scene}", "keyframe_prompt": run.get("topic") or ""}]
         elif scenes:
             scenes = scenes[:max_scenes]
         else:
@@ -1376,7 +1379,7 @@ class WorkflowEngine:
                 prompt, width, height, lint=cfg.get("lint"), pose_guard=cfg.get("pose_guard"),
             )
             for warn in guard_warns:
-                self._append_log(run["id"], f"⚠️ 第 {sc_idx} 镜提示词提醒：{warn['message']} {warn.get('suggestion', '')}")
+                self._append_run_log(run, f"⚠️ 第 {sc_idx} 镜提示词提醒：{warn['message']} {warn.get('suggestion', '')}")
             if guard_blocks:
                 msg = "；".join(f"{b['message']}{b.get('suggestion', '')}" for b in guard_blocks)
                 raise ValueError(f"第 {sc_idx} 镜提示词未通过校验：{msg}")

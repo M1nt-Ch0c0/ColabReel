@@ -925,6 +925,39 @@ class ToolUpgradeTests(unittest.TestCase):
                 queued_ops = runtime.operations.list(scope=scope, status="queued")
                 self.assertEqual(queued_ops, [])
 
+    def test_standalone_image_gen_scene_index_preserves_topic_and_logs_guard_warning(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            wf = normalize_workflow_def({
+                "name": "Standalone Image Scene With Guard Warning",
+                "steps": [
+                    {"id": "img_s2", "type": "image_gen", "name": "单帧生图", "config": {
+                        "scene_index": 2,
+                        "width": 1536,
+                        "height": 896,
+                    }},
+                ],
+            })
+            self.assertEqual(WorkflowGraph(wf["steps"]).issues, [])
+            topic = "Portrait of a model lying down on a wool rug, warm lamp light"
+            run = runtime.workflows.create_run({"workflow": wf, "topic": topic})
+
+            submitted: list[str] = []
+
+            def fake_enqueue(body, ref_blobs=None, **_kw):
+                submitted.append(body["prompt"])
+                return [{"id": "j" + "c" * 24}]
+
+            with patch.object(runtime.colab, "has_credentials", return_value=True), \
+                 patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
+                 patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "051"}):
+                out = runtime.workflows._exec_image_gen(runtime.workflows.get_run(run["id"]), wf["steps"][0])
+
+            self.assertEqual(out["round_ids"], ["051"])
+            self.assertEqual(out["items"][0]["scene_index"], 2)
+            self.assertEqual(submitted, [topic])
+            saved_logs = runtime.workflows.get_run(run["id"]).get("logs") or []
+            self.assertTrue(any("提示词提醒" in line for line in saved_logs), saved_logs)
+
 
 if __name__ == "__main__":
     unittest.main()
