@@ -242,13 +242,18 @@ function ActionBar({ round }: { round: Round }) {
       } catch (e) { toast(e instanceof Error ? e.message : '选区读取失败', 'err'); return }
     }
     const comfy = m.kind === 'image' && m.engine === 'comfyui' ? comfyDraftFields(m.comfy) : null
+    const reusedVideoModel = m.kind === 'video' && m.model
+      ? (m.model.toLowerCase() === 'minimaxai/minimax-h3' || m.model === 'minimax-h3' ? 'minimax-h3'
+        : /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(m.model) ? m.model : undefined)
+      : undefined
     if (m.kind === 'video') setWs('video'); else setWs('image')
     patch({
       editMask: mask, ...(mask ? { useRef: false, chain: false } : {}),
       prompt: m.prompt, negative: m.negative || '', width, height,
       steps: m.steps || 35, cfg: m.cfg || 5, seed: m.seed != null ? String(m.seed) : '-1', gpu: m.gpu || 'A100',
       ...(m.kind === 'video'
-        ? { workflow: (m.workflow as 't2va') || 't2va', videoTask: m.video_task || 'images', videoUseImages: !!m.has_image,
+        ? { workflow: (m.workflow as 't2va') || 't2va', ...(reusedVideoModel ? { videoModel: reusedVideoModel } : {}),
+          videoTask: m.video_task || 'images', videoUseImages: !!m.has_image,
           useFirstFrame: m.has_image !== false, frames: m.num_frames || 124, offload: videoOffloadMode(m), precision: m.h3_precision || 'bf16' }
         : comfy ? { engine: 'comfyui', ...comfy } : { engine: 'diffusers', model: m.model }),
       loras: m.loras || [],

@@ -239,7 +239,7 @@ export const TOOL_OP_LABELS = {
   studio_library_actions: { star: '收藏作品', trash: '移到回收站', list_trash: '查看回收站', restore: '恢复作品' },
   studio_presets: { list: '查看预设', save: '保存预设', delete: '删除预设', parse_comfy_link: '解析模型链接' },
   studio_generation: { edit_composer: '调整参数', prepare: '检查参数', submit_image: '提交生图', submit_video: '提交视频' },
-  studio_jobs: { list: '查看队列', read: '查看任务', cancel: '取消任务', retry: '重试任务' },
+  studio_jobs: { list: '查看队列', read: '查看任务', cancel: '取消任务', retry: '重试任务', watch: '等待任务' },
 } as const satisfies { readonly [K in ToolName]?: Readonly<Record<string, string>> }
 
 const OP_LABEL_INDEX: Readonly<Record<string, Readonly<Record<string, string>> | undefined>> = TOOL_OP_LABELS
@@ -573,6 +573,14 @@ export const AGENT_COPY = {
     skills: '技能',
     packages: '已加载插件包',
     commands: '可用命令',
+    autoConfirm: {
+      title: '自动确认',
+      desc: '开启后，助手提交生成或运行工作流且附带自动确认时直接开始，无需手动点卡片。',
+      heldOnly: '仅使用已持有的 GPU',
+      heldOnlyDesc: '自动确认生图或视频时只在当前已有算力上运行，不自动抢新卡。',
+      enabledBadge: '自动确认已开',
+      saveFailed: '保存助手设置失败',
+    },
   },
 
   proposal: {
@@ -637,6 +645,7 @@ export const AGENT_COPY = {
     cancel: '取消',
     stop: '停止',
     retryFailed: (n: number) => `重试 ${n} 项`,
+    retryCanceled: '重新提交',
     retryItem: '重试这一项',
     refresh: '重新同步',
     view: '查看作品',
@@ -648,6 +657,10 @@ export const AGENT_COPY = {
     count: (n: number, kind: OperationKind) => (kind === 'image' ? `${n} 张` : `${n} 段`),
     needsCompute: '还没连接算力',
     connect: '去连接',
+    cancelReason: (reason?: string | null) =>
+      reason === 'agent_canceled' ? '已由助手取消'
+        : reason === 'superseded' ? '已被新提交替换'
+          : reason === 'user_canceled' ? '已手动取消' : '',
   },
 
   stepAi: {

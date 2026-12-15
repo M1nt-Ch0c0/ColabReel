@@ -17,16 +17,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
+from .. import media
 from ..errors import StateConflict
 from ..gallery import Store, probe_image_dimensions
 from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
 from ..generation.parameters import normalize_job
+from ..generation.prompt_guard import evaluate_image_guards
 from ..generation.masked_edit import source_image
 from ..generation.video_reference import VIDEO_TASKS, probe_reference_video
 from ..logs import redact_secrets
 from . import video, web_assets
 from .definitions import (
-    BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, render_template, upgrade_stored_workflow, without_run_assets,
+    BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_auto_chain, normalize_scene_index, normalize_workflow_def,
+    render_template, upgrade_stored_workflow, without_run_assets,
 )
 from .graph import WorkflowGraph, active_port, input_values
 from .harness_errors import HarnessError
@@ -281,6 +284,7 @@ class WorkflowEngine:
             "final_round_id": final_rid,
             "created_at": run.get("created_at", 0),
             "updated_at": run.get("updated_at", 0),
+            "pause_reason": run.get("pause_reason", ""),
             "error": run.get("error", ""),
         }
 
@@ -372,7 +376,7 @@ class WorkflowEngine:
             if "if_revision" in body:
                 from .agent_tools import editor_revision
                 if not run:
-                    raise HarnessError("not_found")
+                    raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": run_id})
                 current_revision = editor_revision(run)
                 if body["if_revision"] != current_revision:
                     raise HarnessError("revision_conflict", details={"current_revision": current_revision})
@@ -425,6 +429,61 @@ class WorkflowEngine:
             self._write_run_locked(run)
             if removed and self.harness_store:
                 self.harness_store.clear_shots(run_id, removed)
+            run["assets"] = self._list_assets_locked(run_id)
+            return copy.deepcopy(run)
+
+    def bind_step_rounds(self, run_id: str, step_id: str, round_ids: list[str]) -> dict[str, Any]:
+        """Bind gallery image rounds to an asset_input step (config) or seed an image_gen step's output."""
+        with self._lock:
+            if self._active_run_id == run_id:
+                raise HarnessError("running_locked")
+            run = self._read_run_locked(run_id)
+            if not run:
+                raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": run_id})
+            step = next((s for s in run["workflow"]["steps"] if s["id"] == step_id), None)
+            if not step:
+                raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": step_id})
+            stype = step["type"]
+            if stype == "asset_input":
+                step["config"]["round_ids"] = list(round_ids)
+                state = (run.get("step_states") or {}).get(step_id)
+                if state and state.get("status") == "done":
+                    out = dict(state.get("output") or {})
+                    out["round_ids"] = list(round_ids)
+                    out["count"] = len(out.get("asset_files") or ()) + len(round_ids)
+                    state["output"] = out
+            elif stype == "image_gen":
+                if not round_ids:
+                    run.setdefault("step_states", {})[step_id] = _pending_step(run.get("step_states", {}).get(step_id))
+                else:
+                    now = int(time.time())
+                    items = []
+                    for idx, rid in enumerate(round_ids, start=1):
+                        asset = self.store.get(rid) or {}
+                        items.append({
+                            "scene_index": idx,
+                            "title": f"镜头 {idx}",
+                            "prompt": str(asset.get("prompt") or "")[:400],
+                            "round_id": rid,
+                            "ref_count": 0,
+                            "seed": asset.get("seed"),
+                        })
+                    run.setdefault("step_states", {})[step_id] = {
+                        "status": "done",
+                        "started_at": now,
+                        "finished_at": now,
+                        "progress": f"已绑定 {len(items)} 张画廊作品",
+                        "error": "",
+                        "output": {"items": items, "round_ids": list(round_ids), "count": len(items)},
+                    }
+            else:
+                raise HarnessError("not_found", details={
+                    "reason": "wrong_step_type",
+                    "step_id": step_id,
+                    "step_type": stype,
+                    "expected_types": ["asset_input", "image_gen"],
+                })
+            self._write_run_locked(run)
             run["assets"] = self._list_assets_locked(run_id)
             return copy.deepcopy(run)
 
@@ -615,11 +674,20 @@ class WorkflowEngine:
             return copy.deepcopy(run)
 
     def start_run(self, run_id: str, *, from_step_id: str | None = None, single_step: bool = False,
-                  draft_only: bool = False) -> dict[str, Any]:
+                  draft_only: bool = False, if_revision: str | None = None) -> dict[str, Any]:
         with self._lock:
             if self._active_run_id and self._active_thread and self._active_thread.is_alive():
+                if if_revision is not None and self._active_run_id == run_id:
+                    raise HarnessError("running_locked")
                 raise StateConflict(f"已有工作流正在执行（{self._active_run_id}），请等待或先终止")
             run = self._read_run_locked(run_id)
+            if if_revision is not None:
+                from .agent_tools import editor_revision
+                if not run:
+                    raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": run_id})
+                current_revision = editor_revision(run)
+                if if_revision != current_revision:
+                    raise HarnessError("revision_conflict", details={"current_revision": current_revision})
             if not run:
                 raise ValueError("运行记录不存在")
             if draft_only and run["status"] != "draft":
@@ -1220,14 +1288,79 @@ class WorkflowEngine:
             "count": len(saved),
         }
 
+    @staticmethod
+    def _select_scenes(scenes: list[dict[str, Any]], scene_index: int | None) -> list[dict[str, Any]]:
+        if scene_index is None:
+            return scenes
+        if not scenes:
+            return [{"index": scene_index, "title": f"镜头 {scene_index}"}]
+        for pos, sc in enumerate(scenes, start=1):
+            idx = sc.get("index", sc.get("scene_index", pos))
+            if idx == scene_index:
+                return [sc]
+        if 1 <= scene_index <= len(scenes):
+            return [scenes[scene_index - 1]]
+        raise ValueError(f"上游分镜中不存在第 {scene_index} 镜（共 {len(scenes)} 镜）")
+
+    @staticmethod
+    def _match_item_for_scene(items: list[dict[str, Any]], sc_idx: int, pos_idx: int, *, explicit_scene: bool) -> dict[str, Any]:
+        if not items:
+            return {}
+        for item in items:
+            if isinstance(item, dict) and item.get("scene_index") == sc_idx:
+                return item
+        if explicit_scene:
+            if len(items) == 1:
+                return items[0]
+            if 1 <= sc_idx <= len(items):
+                return items[sc_idx - 1]
+            return {}
+        return items[pos_idx] if pos_idx < len(items) else (items[0] if len(items) == 1 else {})
+
+    def _keyframe_items(self, run: dict[str, Any], source_id: str) -> list[dict[str, Any]]:
+        sid = str(source_id or "").strip()
+        if not sid:
+            return []
+        st = next((s for s in run.get("workflow", {}).get("steps", []) if s["id"] == sid), None)
+        out = ((run.get("step_states") or {}).get(sid) or {}).get("output") or {}
+        if st and st.get("type") == "asset_input":
+            cfg = st.get("config") or {}
+            rids = [str(r) for r in (out.get("round_ids") or cfg.get("round_ids") or []) if str(r)]
+            files = [str(f) for f in (out.get("asset_files") or cfg.get("asset_files") or []) if str(f)]
+            items: list[dict[str, Any]] = []
+            for idx, rid in enumerate(rids, start=1):
+                items.append({"scene_index": idx, "round_id": rid})
+            base_idx = len(items)
+            for idx, fname in enumerate(files, start=1):
+                items.append({"scene_index": base_idx + idx, "asset_file": fname})
+            return items
+        return list(out.get("items") or [])
+
+    def _load_keyframe_blob(self, run_id: str, kf: dict[str, Any]) -> tuple[str, bytes | None]:
+        rid = str(kf.get("round_id") or "")
+        if rid:
+            return rid, source_image(self.store, rid)
+        fname = str(kf.get("asset_file") or "")
+        if fname:
+            p = self._assets_dir(run_id) / Path(fname).name
+            if p.is_file():
+                return "", p.read_bytes()
+        return "", None
+
     def _exec_image_gen(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
         if not self.studio.colab.has_credentials():
             raise RuntimeError("尚未完成 Google Colab 授权，无法执行生图步骤")
         cfg = step["config"]
         scenes_from = str(cfg.get("scenes_from") or "").strip()
         scenes = self._get_scenes(run, scenes_from)
+        target_scene = normalize_scene_index(cfg.get("scene_index"))
         max_scenes = max(1, min(8, int(cfg.get("max_scenes") or 6)))
-        if scenes:
+        if target_scene is not None:
+            if scenes:
+                scenes = self._select_scenes(scenes, target_scene)
+            else:
+                scenes = [{"index": target_scene, "title": f"镜头 {target_scene}", "keyframe_prompt": run.get("topic") or ""}]
+        elif scenes:
             scenes = scenes[:max_scenes]
         else:
             scenes = [{"index": 1, "title": "单张关键帧", "keyframe_prompt": run.get("topic") or ""}]
@@ -1241,7 +1374,7 @@ class WorkflowEngine:
         for pos, sc in enumerate(scenes, start=1):
             if self._cancel_event.is_set():
                 raise RuntimeError("已取消")
-            sc_idx = int(sc.get("index") or pos)
+            sc_idx = int(target_scene if target_scene is not None else (sc.get("index") or pos))
             self._set_step_progress(run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}")
             ctx = self._template_ctx(run, {"scene": sc})
             prompt = render_template(prompt_tpl, ctx).strip()
@@ -1249,6 +1382,16 @@ class WorkflowEngine:
                 prompt = f"{prefix}, {prompt}" if prompt else prefix
             if not prompt:
                 prompt = str(sc.get("keyframe_prompt") or run.get("topic") or "").strip()
+            width = int(cfg.get("width") or 1280)
+            height = int(cfg.get("height") or 768)
+            guard_warns, guard_blocks = evaluate_image_guards(
+                prompt, width, height, lint=cfg.get("lint"), pose_guard=cfg.get("pose_guard"),
+            )
+            for warn in guard_warns:
+                self._append_run_log(run, f"⚠️ 第 {sc_idx} 镜提示词提醒：{warn['message']} {warn.get('suggestion', '')}")
+            if guard_blocks:
+                msg = "；".join(f"{b['message']}{b.get('suggestion', '')}" for b in guard_blocks)
+                raise ValueError(f"第 {sc_idx} 镜提示词未通过校验：{msg}")
             ref_blobs = self._collect_ref_blobs_from_sources(run, ref_sources, scene_index=sc_idx)
 
             raw_body: dict[str, Any] = {
@@ -1257,8 +1400,8 @@ class WorkflowEngine:
                 "model": cfg.get("model") or DEFAULTS["image"]["model"],
                 "prompt": prompt,
                 "negative": cfg.get("negative") or "",
-                "width": cfg.get("width") or 1280,
-                "height": cfg.get("height") or 768,
+                "width": width,
+                "height": height,
                 "steps": cfg.get("steps") or 35,
                 "cfg": cfg.get("cfg") or 5.0,
                 "seed": cfg.get("seed", -1),
@@ -1296,10 +1439,15 @@ class WorkflowEngine:
         return {"items": items, "round_ids": round_ids, "count": len(items)}
 
     def _video_images(self, run: dict, workflow: str, keyframe: str, sources: list[str] | None,
-                      scene_index: int, task: str | None) -> list[bytes]:
+                      scene_index: int, task: str | None, *, keyframe_blob: bytes | None = None) -> list[bytes]:
         if workflow == "t2va":
             return []
-        frames = [source_image(self.store, keyframe)] if keyframe else []
+        if keyframe_blob is not None:
+            frames = [keyframe_blob]
+        elif keyframe:
+            frames = [source_image(self.store, keyframe)]
+        else:
+            frames = []
         refs = self._collect_ref_blobs_from_sources(run, sources, scene_index=scene_index) if sources else []
         if task == "motion" and sources and not refs:
             raise ValueError("所选上游步骤没有可用的人设图，请检查素材")
@@ -1334,7 +1482,7 @@ class WorkflowEngine:
             return {}
         if not shots:
             return cfg if cfg.get("video_round_id") else (inherited or {})
-        shot = next(iter(shots.values())) if len(shots) == 1 else shots.get(scene_index)
+        shot = next(iter(shots.values())) if len(shots) == 1 else (shots.get(scene_index) or shots.get(scene_index - 1))
         if not shot or not shot.get("round_id"):
             raise ValueError(f"上游视频步骤没有镜头 {scene_index} 的片段")
         return {**cfg, "video_round_id": shot["round_id"]}
@@ -1348,6 +1496,7 @@ class WorkflowEngine:
         scenes_from = str(cfg.get("scenes_from") or "").strip()
         keyframe_from = str(cfg.get("keyframe_from") or "").strip()
         extra_refs = (cfg.get("extra_ref_sources") or []) if active_port("extra_ref_sources", cfg) else []
+        target_scene = normalize_scene_index(cfg.get("scene_index"))
         upstream = self._upstream_video_shots(run, step)
         checked_clips = set()
         tail_id = cfg.get("last_frame_round_id") if wf == "fl2va" else None
@@ -1355,9 +1504,19 @@ class WorkflowEngine:
         ctx_base = self._template_ctx(run)
         extra_inst = render_template(cfg.get("instruction") or "", ctx_base).strip()
 
-        kf_items = ((run.get("step_states") or {}).get(keyframe_from) or {}).get("output", {}).get("items") or []
-        scenes = self._get_scenes(run, scenes_from) or kf_items or list(upstream.values())
-        total = max(len(scenes), len(kf_items), 1)
+        kf_items = self._keyframe_items(run, keyframe_from)
+        script_scenes = self._get_scenes(run, scenes_from)
+        if target_scene is not None:
+            if script_scenes:
+                scenes = self._select_scenes(script_scenes, target_scene)
+            elif len(kf_items) > 1:
+                scenes = self._select_scenes(kf_items, target_scene)
+            else:
+                scenes = [{"index": target_scene, "title": f"镜头 {target_scene}"}]
+            total = 1
+        else:
+            scenes = script_scenes or kf_items or list(upstream.values())
+            total = max(len(scenes), len(kf_items), 1)
         items: list[dict[str, Any]] = []
         conversation = PromptConversation(run["id"], "workflow", "", run["id"], step["id"], self._cancel_event, parallel_step=True)
 
@@ -1365,8 +1524,8 @@ class WorkflowEngine:
             if self._cancel_event.is_set():
                 raise RuntimeError("已取消")
             sc = scenes[idx] if idx < len(scenes) else {"index": idx + 1, "title": f"镜头 {idx + 1}"}
-            kf = kf_items[idx] if idx < len(kf_items) else {}
-            sc_idx = int(sc.get("index") or sc.get("scene_index") or idx + 1)
+            sc_idx = int(target_scene if target_scene is not None else (sc.get("index") or sc.get("scene_index") or idx + 1))
+            kf = self._match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
             reference = self._video_reference(cfg, upstream, sc_idx)
             clip_id = reference.get("video_round_id")
             task = (reference.get("video_task") or "edit") if clip_id else None
@@ -1378,8 +1537,9 @@ class WorkflowEngine:
                 checked_clips.add(clip_id)
             self._set_step_progress(run["id"], step["id"], f"正在看图写 H3 视频提示词 {idx + 1}/{total}…")
 
-            kf_rid = str(kf.get("round_id") or "")
-            image_blobs = self._video_images(run, wf, kf_rid, extra_refs, sc_idx, task)
+            kf_asset = str(kf.get("asset_file") or "") if kf and not kf.get("round_id") else ""
+            kf_rid, kf_blob = self._load_keyframe_blob(run["id"], kf) if kf else ("", None)
+            image_blobs = self._video_images(run, wf, kf_rid, extra_refs, sc_idx, task, keyframe_blob=kf_blob)
             override_images = [("<Picture 1> (First Frame at 0.00s)" if wf == "fl2va" else f"<Picture {i}>", blob)
                                for i, blob in enumerate(image_blobs, 1)]
             if tail:
@@ -1404,6 +1564,7 @@ class WorkflowEngine:
                 ref_count=len(override_images),
                 override_images=override_images,
                 conversation=conversation,
+                scene_lock=cfg.get("scene_lock"),
                 **({"video_task": task} if task else {}),
                 **({"has_last_image": True} if tail else {}),
             )
@@ -1418,6 +1579,7 @@ class WorkflowEngine:
                 "scene_index": sc_idx,
                 "title": sc.get("title") or f"镜头 {sc_idx}",
                 "keyframe_round_id": kf_rid,
+                **({"keyframe_asset_file": kf_asset} if kf_asset and kf_blob is not None else {}),
                 **({"video_round_id": clip_id, "video_task": task, "extra_ref_sources": extra_refs} if clip_id else {}),
                 **({"last_frame_round_id": tail_id} if tail else {}),
                 "video_prompt": prompt_text,
@@ -1434,14 +1596,28 @@ class WorkflowEngine:
         wf = str(cfg.get("workflow") or "fl2va")
         if wf not in {w["id"] for w in VIDEO_WORKFLOWS}:
             wf = "fl2va"
+        target_scene = normalize_scene_index(cfg.get("scene_index"))
+        auto_chain = normalize_auto_chain(cfg.get("auto_chain"))
         upstream = self._upstream_video_shots(run, step)
-        kf_items = ((run.get("step_states") or {}).get(str(cfg.get("keyframe_from") or "")) or {}).get("output", {}).get("items") or []
+        kf_items = self._keyframe_items(run, str(cfg.get("keyframe_from") or ""))
         pr_items = ((run.get("step_states") or {}).get(str(cfg.get("prompts_from") or "")) or {}).get("output", {}).get("items") or []
-        scenes = self._get_scenes(run, str(cfg.get("scenes_from") or "")) or pr_items or kf_items or list(upstream.values())
+        script_scenes = self._get_scenes(run, str(cfg.get("scenes_from") or ""))
         extra_refs = cfg.get("extra_ref_sources") or []
         use_extra_refs = active_port("extra_ref_sources", cfg)
 
-        total = max(len(pr_items), len(kf_items), len(scenes), 1)
+        if target_scene is not None:
+            if script_scenes:
+                scenes = self._select_scenes(script_scenes, target_scene)
+            elif len(pr_items) > 1:
+                scenes = self._select_scenes(pr_items, target_scene)
+            elif not pr_items and len(kf_items) > 1:
+                scenes = self._select_scenes(kf_items, target_scene)
+            else:
+                scenes = [{"index": target_scene, "title": f"镜头 {target_scene}"}]
+            total = 1
+        else:
+            scenes = script_scenes or pr_items or kf_items or list(upstream.values())
+            total = max(len(pr_items), len(kf_items), len(scenes), 1)
         items: list[dict[str, Any]] = []
         round_ids: list[str] = []
 
@@ -1449,9 +1625,11 @@ class WorkflowEngine:
             if self._cancel_event.is_set():
                 raise RuntimeError("已取消")
             sc = scenes[idx] if idx < len(scenes) else {"index": idx + 1, "title": f"镜头 {idx + 1}"}
-            kf = kf_items[idx] if idx < len(kf_items) else {}
-            pr = pr_items[idx] if idx < len(pr_items) else {}
-            sc_idx = int(pr.get("scene_index") or sc.get("index") or sc.get("scene_index") or idx + 1)
+            sc_idx = int(target_scene if target_scene is not None else (sc.get("index") or sc.get("scene_index") or idx + 1))
+            pr = self._match_item_for_scene(pr_items, sc_idx, idx, explicit_scene=target_scene is not None)
+            if target_scene is None and pr.get("scene_index"):
+                sc_idx = int(pr["scene_index"])
+            kf = self._match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
             title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
             self._set_step_progress(run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}")
 
@@ -1459,19 +1637,40 @@ class WorkflowEngine:
             if not prompt:
                 raise RuntimeError(f"第 {idx + 1} 镜缺少视频提示词")
 
-            kf_rid = str(pr.get("keyframe_round_id") or kf.get("round_id") or "")
+            kf_rid = str(pr.get("keyframe_round_id") or "")
+            kf_blob: bytes | None = None
+            if not kf_rid and pr.get("keyframe_asset_file"):
+                kf_rid, kf_blob = self._load_keyframe_blob(run["id"], {"asset_file": pr["keyframe_asset_file"]})
+            if not kf_rid and kf_blob is None and kf:
+                kf_rid, kf_blob = self._load_keyframe_blob(run["id"], kf)
+
+            # T5 Plan B: auto_chain extracts the previous segment's last frame as this segment's first frame.
+            if auto_chain["enabled"] and wf != "t2va" and not kf_rid and kf_blob is None and upstream:
+                prev_shot = (
+                    next(iter(upstream.values()))
+                    if len(upstream) == 1
+                    else (upstream.get(sc_idx - 1) or upstream.get(sc_idx) or list(upstream.values())[-1])
+                )
+                prev_vid_rid = str((prev_shot or {}).get("round_id") or "")
+                found_prev = self.store.media_path(prev_vid_rid) if prev_vid_rid else None
+                if not found_prev or found_prev[0] != "video":
+                    raise ValueError(f"auto_chain 未找到上游视频片段 {prev_vid_rid or '(空)'}")
+                kf_rid = str(media.video_frame(self.store, prev_vid_rid, found_prev[1], "last", 0.0))
+                self._append_run_log(run, f"auto_chain 已从上游片段 {prev_vid_rid} 抽取末帧 {kf_rid} 作为第 {sc_idx} 镜首帧")
+
             # A prompt step can hand off the same clip and character sources to each shot.
             reference = self._video_reference(cfg, upstream, sc_idx, pr)
             clip_id = reference.get("video_round_id")
             task = (reference.get("video_task") or "edit") if clip_id else None
             sources = (extra_refs or (reference.get("extra_ref_sources") if clip_id else [])) if use_extra_refs else []
-            ref_blobs = self._video_images(run, wf, kf_rid, sources, sc_idx, task)
+            ref_blobs = self._video_images(run, wf, kf_rid, sources, sc_idx, task, keyframe_blob=kf_blob)
             tail_id = (cfg.get("last_frame_round_id") or pr.get("last_frame_round_id")) if wf == "fl2va" else None
             tail = source_image(self.store, tail_id) if tail_id else None
             if wf != "t2va" and not (ref_blobs or clip_id or tail):
                 raise ValueError(f"第 {idx + 1} 镜缺少参考素材，请选择关键帧、参考素材或文生视频模式")
             raw_body: dict[str, Any] = {
                 "mode": "video",
+                "model": cfg.get("model") or DEFAULTS["video"]["model"],
                 "workflow": wf,
                 **({"video_round_id": clip_id, "video_task": task} if clip_id else {}),
                 **({"last_frame_round_id": tail_id} if tail else {}),
@@ -1520,9 +1719,16 @@ class WorkflowEngine:
     def _exec_video_stitch(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
         cfg = step["config"]
         if active_port("clips_from", cfg):
-            src_id = str(cfg.get("clips_from") or "").strip()
-            src_out = ((run.get("step_states") or {}).get(src_id) or {}).get("output") or {}
-            clip_rids = [str(r) for r in (src_out.get("round_ids") or [])]
+            raw_sources = cfg.get("clips_from")
+            src_ids = (
+                [str(s).strip() for s in raw_sources if str(s).strip()]
+                if isinstance(raw_sources, list)
+                else ([str(raw_sources).strip()] if str(raw_sources or "").strip() else [])
+            )
+            clip_rids: list[str] = []
+            for src_id in src_ids:
+                src_out = ((run.get("step_states") or {}).get(src_id) or {}).get("output") or {}
+                clip_rids.extend(str(r) for r in (src_out.get("round_ids") or []))
         else:
             clip_rids = [str(r).strip() for r in cfg["clip_round_ids"] if str(r).strip()]
 

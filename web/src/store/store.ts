@@ -19,7 +19,7 @@ export interface Draft {
   model: string; ggufRepo: string; ggufFile: string
   comfyTemplate: string; comfyDiff: string; comfyTe: string; comfyVae: string; comfySampler: string; comfyScheduler: string
   comfyClipType?: string; comfyDenoise?: number
-  workflow: 't2va' | 'fl2va' | 'ref2va'; frames: number; offload: 'auto' | 'component' | 'group' | 'none'
+  workflow: 't2va' | 'fl2va' | 'ref2va'; videoModel: string; frames: number; offload: 'auto' | 'component' | 'group' | 'none'
   precision: H3Precision
   videoTask: VideoTask | 'images'
   videoUseImages: boolean
@@ -36,7 +36,7 @@ export interface Draft {
 const EMPTY_DRAFT: Draft = {
   engine: 'diffusers', model: 'qwen-2.1-bf16', ggufRepo: '', ggufFile: '',
   comfyTemplate: 'qwen-image-2.1', comfyDiff: '', comfyTe: '', comfyVae: '', comfySampler: 'euler', comfyScheduler: 'simple',
-  workflow: 't2va', frames: 124, offload: 'auto', precision: 'bf16', videoTask: 'images', videoUseImages: false, useFirstFrame: true,
+  workflow: 't2va', videoModel: 'minimax-h3', frames: 124, offload: 'auto', precision: 'bf16', videoTask: 'images', videoUseImages: false, useFirstFrame: true,
   idea: '', prompt: '', negative: 'blurry, lowres, jpeg artifacts, deformed, bad anatomy, watermark, text, logo, signature',
   width: 768, height: 1152, steps: 35, cfg: 5, seed: '-1',
   count: 1, useRef: false, chain: false, editMask: null, maskId: null, loras: [], gpu: 'A100',
@@ -320,6 +320,7 @@ export const useStore = create<Store>((set, get) => ({
       loras: draft.loras.filter(l => l.repo_id.trim()), has_image: false,
     }
     if (v) {
+      p.model = (draft.videoModel || 'minimax-h3').trim()
       p.workflow = draft.workflow; p.num_frames = draft.frames; p.offload_mode = draft.offload; p.h3_precision = draft.precision || 'bf16'; p.auto_offload = draft.offload !== 'none'
       p.has_image = draft.workflow === 'fl2va' ? firstFrame
         : draft.workflow === 'ref2va' && !!refs?.first.set && (!videoTask || videoTask === 'motion' || draft.videoUseImages)
@@ -355,7 +356,7 @@ export const useStore = create<Store>((set, get) => ({
   applyPreset: p => {
     const d: Partial<Draft> = { width: p.width, height: p.height, steps: p.steps, cfg: p.cfg, gpu: p.gpu || get().draft.gpu, runtimeEndpoint: undefined }
     if (p.loras) d.loras = p.loras
-    if (p.mode === 'video') { d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = videoOffloadMode(p); d.precision = p.h3_precision || 'bf16'; set({ workspace: 'video' }) }
+    if (p.mode === 'video') { d.videoModel = p.model || get().draft.videoModel || 'minimax-h3'; d.workflow = p.workflow || 't2va'; d.videoTask = p.video_task || 'images'; d.frames = p.num_frames || 124; d.offload = videoOffloadMode(p); d.precision = p.h3_precision || 'bf16'; set({ workspace: 'video' }) }
     else {
       d.engine = p.engine || 'diffusers'
       d.model = p.model || get().draft.model
@@ -487,7 +488,7 @@ export function assistantComposerContext(): ComposerContext {
     const task = d.workflow === 'ref2va' ? d.videoTask : 'images'
     const videoRefId = task !== 'images' && refs?.video?.id && VIDEO_REF_ID_RE.test(refs.video.id) ? refs.video.id : undefined
     return {
-      ...common, mode: 'video', workflow: d.workflow,
+      ...common, mode: 'video', model: (d.videoModel || 'minimax-h3').trim().slice(0, 160), workflow: d.workflow,
       num_frames: clampInt(d.frames, 1, 400, EMPTY_DRAFT.frames),
       offload_mode: d.offload, h3_precision: d.precision, video_task: task, video_reference_id: videoRefId,
       has_image: d.workflow === 'fl2va' ? d.useFirstFrame && !!refs?.first.set
@@ -529,7 +530,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
   if (!applies()) return false
   const { draft, patchDraft } = useStore.getState()
   const patch: Partial<Draft> = {}
-  for (const field of ['prompt', 'idea', 'negative', 'model'] as const) {
+  for (const field of ['prompt', 'idea', 'negative'] as const) {
     if (typeof changes[field] === 'string') patch[field] = changes[field]
   }
   for (const field of ['width', 'height', 'steps', 'cfg', 'count'] as const) {
@@ -538,6 +539,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
   if (changes.seed != null) patch.seed = String(changes.seed)
   if (changes.loras) patch.loras = changes.loras.map(row => ({ ...row, revision: row.revision ?? undefined, scale: row.scale ?? 1 }))
   if (workspace === 'image') {
+    if (typeof changes.model === 'string') patch.model = changes.model
     if (changes.engine) patch.engine = changes.engine
     if (changes.comfy) Object.assign(patch, comfyDraftFields({ ...comfyPayload(draft), ...Object.fromEntries(
       Object.entries(changes.comfy).filter(([, value]) => value != null),
@@ -552,6 +554,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
       Object.assign(patch, { editMask: null, maskId: null })
     }
   } else {
+    if (typeof changes.model === 'string') patch.videoModel = changes.model
     if (changes.workflow) patch.workflow = changes.workflow
     if (changes.num_frames) patch.frames = changes.num_frames
     if (changes.offload_mode) patch.offload = changes.offload_mode

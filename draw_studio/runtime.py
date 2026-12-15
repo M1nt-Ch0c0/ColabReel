@@ -63,6 +63,26 @@ class Runtime:
         studio = Studio(root, secret, colab, store, log, int(os.environ.get("QP_IDLE_SECONDS", "600")))
         return cls(root, secret, log, colab, store, studio, WorkflowEngine(root, studio, store, log))
 
+    def agent_settings(self) -> dict:
+        defaults = {"auto_confirm": False, "auto_confirm_held_only": True}
+        stored = self.harness_store.get_setting("assistant_capabilities", {}) if getattr(self, "harness_store", None) else {}
+        if not isinstance(stored, dict):
+            stored = {}
+        return {
+            "auto_confirm": bool(stored.get("auto_confirm", defaults["auto_confirm"])),
+            "auto_confirm_held_only": bool(stored.get("auto_confirm_held_only", defaults["auto_confirm_held_only"])),
+        }
+
+    def update_agent_settings(self, patch: dict) -> dict:
+        current = self.agent_settings()
+        if "auto_confirm" in patch and patch["auto_confirm"] is not None:
+            current["auto_confirm"] = bool(patch["auto_confirm"])
+        if "auto_confirm_held_only" in patch and patch["auto_confirm_held_only"] is not None:
+            current["auto_confirm_held_only"] = bool(patch["auto_confirm_held_only"])
+        if getattr(self, "harness_store", None):
+            self.harness_store.set_setting("assistant_capabilities", current)
+        return current
+
     def recover(self) -> None:
         self.studio.recover()
         self.dsh.start_async()

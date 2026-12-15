@@ -2876,7 +2876,7 @@ function renderStepConfigHTML(step, idx, steps, run){
     return `
       <div class="g3">
         <div><label class="f" style="margin-top:0">分镜来源</label><select data-wfc="${sid}:scenes_from" ${dis}>${upstreamOptions(steps, idx, ['llm_script'], cfg.scenes_from || '')}</select></div>
-        <div><label class="f" style="margin-top:0">关键帧来源</label><select data-wfc="${sid}:keyframe_from" ${dis}>${upstreamOptions(steps, idx, ['image_gen'], cfg.keyframe_from || '')}</select></div>
+        <div><label class="f" style="margin-top:0">关键帧来源</label><select data-wfc="${sid}:keyframe_from" ${dis}>${upstreamOptions(steps, idx, ['image_gen', 'asset_input'], cfg.keyframe_from || '')}</select></div>
         <div><label class="f" style="margin-top:0">H3 模式</label><select data-wfc="${sid}:workflow" ${dis}>
           <option value="fl2va" ${cfg.workflow==='fl2va'?'selected':''}>fl2va · 首帧 / 尾帧</option>
           <option value="ref2va" ${cfg.workflow==='ref2va'?'selected':''}>ref2va · 图片 / 视频参考</option>
@@ -2891,7 +2891,7 @@ function renderStepConfigHTML(step, idx, steps, run){
   if (step.type === 'video_gen'){
     return `
       <div class="g3">
-        <div><label class="f" style="margin-top:0">关键帧来源</label><select data-wfc="${sid}:keyframe_from" ${dis}>${upstreamOptions(steps, idx, ['image_gen'], cfg.keyframe_from || '')}</select></div>
+        <div><label class="f" style="margin-top:0">关键帧来源</label><select data-wfc="${sid}:keyframe_from" ${dis}>${upstreamOptions(steps, idx, ['image_gen', 'asset_input'], cfg.keyframe_from || '')}</select></div>
         <div><label class="f" style="margin-top:0">提示词来源</label><select data-wfc="${sid}:prompts_from" ${dis}>${upstreamOptions(steps, idx, ['h3_prompt'], cfg.prompts_from || '')}</select></div>
         <div><label class="f" style="margin-top:0">H3 模式</label><select data-wfc="${sid}:workflow" ${dis}>
           <option value="fl2va" ${cfg.workflow==='fl2va'?'selected':''}>fl2va · 首帧 / 尾帧</option>
@@ -2909,9 +2909,10 @@ function renderStepConfigHTML(step, idx, steps, run){
       </div>`;
   }
   if (step.type === 'video_stitch'){
+    const legacyClip = Array.isArray(cfg.clips_from) ? (cfg.clips_from[0] || '') : (cfg.clips_from || '');
     return `
       <div class="g3">
-        ${workflowPortActive(step, 'clips_from') ? `<div><label class="f" style="margin-top:0">片段来源</label><select data-wfc="${sid}:clips_from" ${dis}>${upstreamOptions(steps, idx, ['video_gen'], cfg.clips_from || '')}</select></div>` : ''}
+        ${workflowPortActive(step, 'clips_from') ? `<div><label class="f" style="margin-top:0">片段来源</label><select data-wfc="${sid}:clips_from" ${dis}>${upstreamOptions(steps, idx, ['video_gen'], legacyClip)}</select></div>` : ''}
         <div><label class="f" style="margin-top:0">转场</label><select data-wfc="${sid}:transition" ${dis}>
           <option value="fade" ${cfg.transition!=='cut'?'selected':''}>交叉淡入淡出</option>
           <option value="cut" ${cfg.transition==='cut'?'selected':''}>硬切</option>

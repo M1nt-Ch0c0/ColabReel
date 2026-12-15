@@ -335,6 +335,7 @@ class StudioConfig(TypedDict):
     version: str
     gpus: list[dict[str, Any]]
     image_models: list[dict[str, Any]]
+    video_models: NotRequired[list[dict[str, Any]]]
     recent_models: list[str]
     video_workflows: list[dict[str, Any]]
     video_offload_modes: list[dict[str, Any]]
@@ -360,6 +361,7 @@ class RunSummary(OpenRecord):
     final_round_id: str | None
     created_at: int | float
     updated_at: int | float
+    pause_reason: NotRequired[str]
     error: str
 
 

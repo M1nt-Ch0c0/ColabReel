@@ -49,12 +49,14 @@ CREATE TABLE IF NOT EXISTS operations (
     spec_hash TEXT NOT NULL, state TEXT NOT NULL, spec_json TEXT NOT NULL, frozen_refs_json TEXT NOT NULL,
     executor_ids_json TEXT NOT NULL, result_json TEXT NOT NULL, error_code TEXT, error_detail TEXT,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    cancel_reason TEXT, retry_once INTEGER NOT NULL DEFAULT 0,
     UNIQUE(scope_key, tool, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS operations_scope ON operations (scope_key, created_at DESC);
 CREATE TABLE IF NOT EXISTS operation_items (
     operation_id TEXT NOT NULL, item_key TEXT NOT NULL, seq INTEGER NOT NULL, frozen_input_json TEXT NOT NULL,
     job_id TEXT, state TEXT NOT NULL, round_id TEXT, error TEXT, updated_at INTEGER NOT NULL,
+    error_detail TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(operation_id, item_key)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS operation_job ON operation_items (job_id) WHERE job_id IS NOT NULL;
@@ -73,6 +75,9 @@ CREATE TABLE IF NOT EXISTS tool_telemetry (
 CREATE INDEX IF NOT EXISTS telemetry_created ON tool_telemetry (created_at);
 CREATE TABLE IF NOT EXISTS agent_composers (
     key TEXT PRIMARY KEY, client TEXT NOT NULL, last_seen INTEGER NOT NULL, context TEXT NOT NULL, pending TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_settings (
+    key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agent_sessions (
     key TEXT PRIMARY KEY,
@@ -161,12 +166,44 @@ class HarnessStore:
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
-            cols = {row["name"] for row in self.db.execute("PRAGMA table_info(agent_sessions)")}
-            if "background" not in cols:
-                self.db.execute("ALTER TABLE agent_sessions ADD COLUMN background INTEGER NOT NULL DEFAULT 0")
+            self._ensure_columns("agent_sessions", {"background": "INTEGER NOT NULL DEFAULT 0"})
+            self._ensure_columns("operations", {
+                "cancel_reason": "TEXT",
+                "retry_once": "INTEGER NOT NULL DEFAULT 0",
+            })
+            self._ensure_columns("operation_items", {
+                "error_detail": "TEXT",
+                "retry_count": "INTEGER NOT NULL DEFAULT 0",
+            })
         except BaseException:
             self.db.close()
             raise
+
+    def _ensure_columns(self, table: str, additions: dict[str, str]):
+        cols = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+        for col, ddl in additions.items():
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    def get_setting(self, key: str, default=None):
+        with self.transaction() as db:
+            row = db.execute("SELECT value_json FROM agent_settings WHERE key=?", (key,)).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except ValueError:
+            return default
+
+    def set_setting(self, key: str, value):
+        now = int(time.time())
+        with self.transaction() as db:
+            db.execute(
+                "INSERT INTO agent_settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (key, dump(value), now),
+            )
+        return value
 
     @contextmanager
     def transaction(self):

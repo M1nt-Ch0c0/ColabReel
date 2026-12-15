@@ -1309,36 +1309,44 @@ def _missing_minimax_components(pipe: Any, workflow: str) -> list[str]:
     return missing
 
 
-def _load_minimax_h3(workflow: str, offload_mode: str, hf_token: str | None) -> tuple[Any, dict[str, Any]]:
+def _resolve_video_repo(model: str | None) -> str:
+    clean = str(model or "").strip()
+    if not clean or clean in {"minimax-h3", "MiniMax-H3"}:
+        return "MiniMaxAI/MiniMax-H3"
+    return clean
+
+
+def _load_minimax_h3(workflow: str, offload_mode: str, hf_token: str | None, repo: str | None = None) -> tuple[Any, dict[str, Any]]:
     if hf_token:
         os.environ["HF_TOKEN"] = hf_token
 
+    target_repo = _resolve_video_repo(repo)
     req_mode = str(offload_mode or "auto").strip().lower()
     if req_mode not in {"auto", "component", "group", "none"}:
         req_mode = "auto"
 
-    cache_id = f"video:minimax-h3:{workflow}:req={req_mode}"
+    cache_id = f"video:{target_repo}:{workflow}:req={req_mode}"
     if _CACHE["key"] == cache_id and _CACHE["pipe"] is not None:
         cached_missing = _missing_minimax_components(_CACHE["pipe"], workflow)
         if not cached_missing:
             plan = _CACHE.get("plan") or {"mode": "component", "placements": {}}
-            print(f"命中常驻 MiniMax-H3（workflow={workflow}，offload={plan.get('mode')}）", flush=True)
+            print(f"命中常驻 {target_repo}（workflow={workflow}，offload={plan.get('mode')}）", flush=True)
             return _CACHE["pipe"], plan
         print(
-            f"检测到缓存的 MiniMax-H3 缺失组件（{', '.join(cached_missing)}），放弃旧缓存并重新加载…",
+            f"检测到缓存的 {target_repo} 缺失组件（{', '.join(cached_missing)}），放弃旧缓存并重新加载…",
             flush=True,
         )
 
     _clear_cache()
     t0 = time.time()
-    print(f"加载 MiniMaxAI/MiniMax-H3（workflow={workflow}，offload={req_mode}）…", flush=True)
-    pipe, manager = _read_h3_components(workflow, hf_token)
+    print(f"加载 {target_repo}（workflow={workflow}，offload={req_mode}）…", flush=True)
+    pipe, manager = _read_h3_components(workflow, hf_token, repo=target_repo)
     plan = _apply_universal_offload(pipe, requested_mode=req_mode, components_manager=manager)
     _CACHE["key"] = cache_id
     _CACHE["pipe"] = pipe
     _CACHE["manager"] = manager if plan["mode"] == "component" else None
     _CACHE["plan"] = plan
-    print(f"MiniMax-H3 加载完成，耗时 {time.time() - t0:.1f}s", flush=True)
+    print(f"{target_repo} 加载完成，耗时 {time.time() - t0:.1f}s", flush=True)
     return pipe, plan
 
 
@@ -1347,13 +1355,13 @@ def _worker_module(name: str):
 
 
 def _read_h3_components(workflow, hf_token, precision="bf16", early_disk=(), spool=None, trim=False, quant_backend="torchao",
-                        trace=None):
+                        trace=None, repo: str | None = None):
     import torch
     from diffusers import ComponentsManager, ModularPipeline
 
     # Register components with ComponentsManager during CPU load (offload activated only if planner picks 'component')
     manager = ComponentsManager()
-    repo = "MiniMaxAI/MiniMax-H3"
+    repo = _resolve_video_repo(repo)
     common = dict(token=hf_token or None, components_manager=manager)
     try:
         pipe = ModularPipeline.from_pretrained(repo, workflow=workflow, **common)
@@ -1555,7 +1563,14 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt=None, baseline_tr
         workflow = "t2va"
 
     ref_paths = _load_ref_paths(job)
-    video_path = Path("/content/reference_video.mp4") if job.get("video_reference_id") or job.get("video_round_id") else None
+    has_video_ref = bool(
+        job.get("has_video")
+        or (job.get("video_task") and job.get("video_task") != "images")
+        or job.get("video_reference_source")
+        or job.get("video_reference_id")
+        or job.get("video_round_id")
+    )
+    video_path = Path("/content/reference_video.mp4") if has_video_ref else None
     if video_path is not None:
         if workflow != "ref2va" or not video_path.is_file():
             raise RuntimeError("Ref2VA 任务缺少指定的参考视频")
@@ -1579,7 +1594,7 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt=None, baseline_tr
         denoiser = getattr(pipe, denoiser_name)
     else:
         with baseline_trace.stage("load") if baseline_trace else nullcontext():
-            pipe, plan = _load_minimax_h3(workflow, req_offload_mode, hf_token)
+            pipe, plan = _load_minimax_h3(workflow, req_offload_mode, hf_token, repo=job.get("model"))
             eff_offload_mode = plan.get("mode", "component")
 
             lora_sig_before = _CACHE.get("loras") or []

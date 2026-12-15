@@ -9,15 +9,36 @@ import re
 import time
 from typing import Any
 
-from ..generation.parameters import as_bool, boolean_input
+from ..generation.parameters import as_bool, boolean_input, validate_video_model
+from ..generation.prompt_guard import normalize_lint_config, normalize_pose_guard_config
 from ..generation.video_reference import VIDEO_TASKS
 from .graph import INPUT_FIELDS, SOURCE_TYPES, STEP_ID_RE, TEMPLATE_FIELDS, VAR_RE, WorkflowGraph, active_port, input_ports
+from .prompt_rules import normalize_scene_lock
 from .video import TRANSITIONS, normalize_transition
 
-STEPS_MAX = 16
+STEPS_MAX = 32
 GRAPH_VERSION = 1
 
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,47}")
+
+
+def normalize_auto_chain(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, bool):
+        return {"enabled": raw, "from": "previous_segment"}
+    if not isinstance(raw, dict):
+        return {"enabled": False, "from": "previous_segment"}
+    source = str(raw.get("from") or "previous_segment").strip()
+    if source not in {"previous_segment"}:
+        source = "previous_segment"
+    return {"enabled": bool(raw.get("enabled", False)), "from": source}
+
+
+def normalize_scene_index(raw: Any) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= 8:
+        raise ValueError("scene_index 须为 1–8 的整数或 null")
+    return raw
 
 
 def workflow_variables(raw: Any) -> dict[str, str | int | float | bool]:
@@ -91,6 +112,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
         "default_config": {
             "scenes_from": "",
             "ref_sources": [],
+            "scene_index": None,
             "prompt_template": "{{scene.keyframe_prompt}}",
             "prompt_prefix": "",
             "engine": "diffusers",
@@ -109,6 +131,8 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "cfg": 5.0,
             "max_scenes": 6,
             "loras": [],
+            "lint": {"enabled": False, "block": False, "ruleset": "portrait"},
+            "pose_guard": {"enabled": True, "on_risk": "warn"},
         },
     },
     {
@@ -121,12 +145,14 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "scenes_from": "",
             "keyframe_from": "",
             "extra_ref_sources": [],
+            "scene_index": None,
             "workflow": "fl2va",
             "video_from": "",
             "video_round_id": "",
             "video_task": "edit",
             "last_frame_round_id": "",
             "num_frames": 124,
+            "scene_lock": {"enabled": True, "source": "first_frame", "extra_deny": []},
             "instruction": "保持画面风格与角色外观严格一致，加入自然镜头运动与真实环境音效。",
         },
     },
@@ -141,10 +167,13 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "keyframe_from": "",
             "prompts_from": "",
             "extra_ref_sources": [],
+            "scene_index": None,
+            "model": "minimax-h3",
             "workflow": "fl2va",
             "video_from": "",
             "video_round_id": "",
             "video_task": "edit",
+            "auto_chain": {"enabled": False, "from": "previous_segment"},
             "last_frame_round_id": "",
             "runtime_endpoint": "",
             "negative": "",
@@ -619,6 +648,16 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
     for key, default in cat["default_config"].items():
         if isinstance(default, bool):
             cfg[key] = as_bool(cfg[key], key)
+    if stype in ("image_gen", "h3_prompt", "video_gen"):
+        cfg["scene_index"] = normalize_scene_index(cfg.get("scene_index"))
+    if stype == "image_gen":
+        cfg["lint"] = normalize_lint_config(cfg.get("lint"))
+        cfg["pose_guard"] = normalize_pose_guard_config(cfg.get("pose_guard"))
+    if stype == "h3_prompt":
+        cfg["scene_lock"] = normalize_scene_lock(cfg.get("scene_lock"))
+    if stype == "video_gen":
+        cfg["model"] = validate_video_model(cfg.get("model"))
+        cfg["auto_chain"] = normalize_auto_chain(cfg.get("auto_chain"))
     if stype in ("image_gen", "video_gen"):
         if not isinstance(cfg["runtime_endpoint"], str):
             raise ValueError("runtime_endpoint 需要已持有运行时的 endpoint 或空字符串")
@@ -632,7 +671,7 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
             raise ValueError("参考视频请选择一个上游视频步骤，或一件作品库视频")
         if rid and (not isinstance(rid, str) or not re.fullmatch(r"\d{3,7}", rid)):
             raise ValueError("参考视频需要一个作品库视频编号")
-        if not isinstance(cfg.get("video_task"), str) or cfg["video_task"] not in VIDEO_TASKS:
+        if cfg.get("workflow") == "ref2va" and (not isinstance(cfg.get("video_task"), str) or cfg["video_task"] not in VIDEO_TASKS):
             raise ValueError("参考视频用途无效")
     return {
         "id": sid,

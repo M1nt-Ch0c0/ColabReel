@@ -341,7 +341,7 @@ export function NodeCanvas({ wf, change, scale, onScaleChange, fitSignal, autoFi
       <span>{C.board.add}</span>
       {catalog?.map(item => {
         const Icon = NODE_ICONS[item.type]
-        return <button type="button" key={item.type} data-tool={item.type} disabled={disabled || wf.steps.length >= 16}
+        return <button type="button" key={item.type} data-tool={item.type} disabled={disabled || wf.steps.length >= 32}
           title={item.hint + ' · 拖入画布或点击添加'} aria-label={'添加' + item.label}
           onPointerDown={e => start(e, { kind: 'tool', item })}
           onClick={e => { if (!e.detail || !suppressClick.current) add(item); suppressClick.current = false }}>

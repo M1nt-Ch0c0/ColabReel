@@ -4,7 +4,7 @@ import type {
   AssetUpload, CleanupBody, CleanupResult, ColabStatus, ComfyPreset, Config, CropBox, GeneratePayload, GenerationResult, LinkSpec, ProxyProfileBody, ProxyState, ProxyTest, ResourceReport,
   References, RewriteBody, RoundsResponse, Round, Status, Storage, StudioPreset, TrashResponse, WfDef, WfRun, WorkflowsResponse,
   Lora, LoraCheck, LoraTarget, LlmProviderBody, LlmState, ProbeResult, RewriteResult, SessionResult, AgentErrorCode, AgentEvent,
-  AgentPlugins, AgentSession, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry, AnswerAgentQuestion,
+  AgentPlugins, AgentSession, AgentSettings, AgentSettingsPatch, CreateSessionBody, DshStatus, AgentTurnBody, SavedAgentExchange, AgentTelemetry, AnswerAgentQuestion,
   Proposal, ProposalAction, RewriteInput, Shot, ShotEdit, ShotWriteResult,
   Operation, GenerationCompute, GrabOptions, MaskRecord, EditMask, ComposerPrompt, ComposerWriteResult, ComposerPatch, ComposerSync,
 } from './types'
@@ -243,6 +243,8 @@ export const api = {
     createSession: (b: CreateSessionBody) => post<AgentSession>('api/workflows/agent/sessions', b),
     activateSession: (key: string) => post<AgentSession>(`api/workflows/agent/sessions/${enc(key)}/activate`, {}),
     plugins: () => get<AgentPlugins>('api/workflows/agent/plugins'),
+    agentSettings: () => get<AgentSettings>('api/workflows/agent/settings'),
+    updateAgentSettings: (b: AgentSettingsPatch) => patch<AgentSettings>('api/workflows/agent/settings', b),
     dsh: () => get<DshStatus>('api/workflows/agent/dsh'),
     selectDshModel: (provider: string, model: string) => post<DshStatus>('api/workflows/agent/dsh/model', { provider, model }),
     rotateDshToken: () => post<DshStatus>('api/workflows/agent/dsh/token/rotate'),

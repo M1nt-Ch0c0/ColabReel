@@ -7,6 +7,7 @@ import secrets
 import time
 from collections import defaultdict
 from typing import Annotated, Literal
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
@@ -47,6 +48,7 @@ class Shot(BaseModel):
     fields: dict[str, str]
     field_versions: dict[str, int]
     keyframe_round_id: str | None
+    keyframe_asset_file: str | None = None
     clip_round_id: str | None
 
 
@@ -184,17 +186,50 @@ def _rows(run, step_id):
             if isinstance(row, dict) and "shot_id" in row} if isinstance(rows, list) else {}
 
 
+def _matching_asset_keyframe(run, step, seq):
+    kf_source = step["config"].get("keyframe_from")
+    if not kf_source:
+        return None, None
+    candidate = next((c for c in reversed(run["workflow"]["steps"])
+                      if c["type"] == "asset_input" and c["id"] == kf_source), None)
+    if not candidate:
+        return None, None
+    out = _output(run, candidate["id"])
+    options = candidate["config"]
+    rids = [str(r) for r in (out.get("round_ids") or options.get("round_ids") or []) if str(r)]
+    files = [str(f) for f in (out.get("asset_files") or options.get("asset_files") or []) if str(f)]
+    entries = [("round", r) for r in rids] + [("asset", f) for f in files]
+    if not entries:
+        return None, None
+    if 1 <= seq <= len(entries):
+        kind, value = entries[seq - 1]
+    elif len(entries) == 1:
+        kind, value = entries[0]
+    else:
+        return None, None
+    if kind == "round":
+        return (value if Store.valid_id(value) else None), None
+    return None, value
+
+
 def _matching_round(run, step, kind, seq):
     config = step["config"]
     source = config.get("scenes_from") if step["type"] == "h3_prompt" else step["id"]
     for candidate in reversed(run["workflow"]["steps"]):
         options = candidate["config"]
-        if candidate["type"] != kind:
-            continue
         if kind == "image_gen":
+            if candidate["type"] == "asset_input" and candidate["id"] == config.get("keyframe_from"):
+                rid, _ = _matching_asset_keyframe(run, step, seq)
+                if rid:
+                    return rid
+                continue
+            if candidate["type"] != "image_gen":
+                continue
             matches = candidate["id"] == config.get("keyframe_from") if config.get("keyframe_from") else (
                 bool(source) and options.get("scenes_from") == source)
         else:
+            if candidate["type"] != kind:
+                continue
             prompts = options.get("prompts_from")
             matches = prompts == step["id"] if step["type"] == "h3_prompt" else (
                 options.get("scenes_from") == step["id"] or
@@ -208,12 +243,22 @@ def _matching_round(run, step, kind, seq):
 
 def _shot(run, step, seq, row):
     keyframe = row.get("keyframe_round_id")
+    keyframe_asset = str(row.get("keyframe_asset_file") or "").strip() or None
     clip = row.get("clip_round_id")
     versions = row["field_versions"]
+    if Store.valid_id(keyframe):
+        resolved_kf_rid, resolved_kf_asset = keyframe, None
+    elif keyframe_asset:
+        resolved_kf_rid, resolved_kf_asset = None, keyframe_asset
+    else:
+        resolved_kf_rid, resolved_kf_asset = _matching_asset_keyframe(run, step, seq)
+        if not resolved_kf_rid and not resolved_kf_asset:
+            resolved_kf_rid = _matching_round(run, step, "image_gen", seq)
     return {"run_id": run["id"], "step_id": step["id"], "shot_id": row["shot_id"], "generation": row["generation"],
             "seq": seq, "title": str(row.get("title") or ""),
             "fields": {field: str(row.get(field) or "") for field in versions}, "field_versions": dict(versions),
-            "keyframe_round_id": keyframe if Store.valid_id(keyframe) else _matching_round(run, step, "image_gen", seq),
+            "keyframe_round_id": resolved_kf_rid,
+            "keyframe_asset_file": resolved_kf_asset,
             "clip_round_id": clip if Store.valid_id(clip) else _matching_round(run, step, "video_gen", seq)}
 
 
@@ -240,6 +285,26 @@ def _reference(runtime, rid, *, required=False):
     if required:
         raise HarnessError("media_invalid")
     return None
+
+
+def _asset_reference(runtime, run_id: str, filename: str):
+    path = runtime.workflows.asset_path(run_id, filename)
+    if not path:
+        return None
+    try:
+        if not 0 < path.stat().st_size <= LIMITS["upload_max_mb"] * 1048576:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return (
+        {
+            "id": f"asset:{path.name}",
+            "thumb": f"api/workflows/runs/{run_id}/assets/{quote(path.name, safe='')}?thumb=1",
+            "label": path.name[:80],
+        },
+        data,
+    )
 
 
 def _slot_reference(runtime, path, *, ref_id, source="", updated_at=0, slot=None):
@@ -382,7 +447,8 @@ def _writer_options(mode, options, image_data):
                 workflow=video_mode, num_frames=safe_frames, ref_count=len(override), override_images=override,
                 chain=bool(options.get("chain")), has_image=bool(options.get("has_image", bool(override))),
                 video_task=video_task if isinstance(video_task, str) and video_task in VIDEO_TASKS else None,
-                has_last_image=bool(options.get("has_last_image")))
+                has_last_image=bool(options.get("has_last_image")),
+                scene_lock=options.get("scene_lock"))
 
 
 def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_id=None, composer=None, cancel=None):
@@ -432,6 +498,7 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
         else:
             reference_ids = list(explicit)
             keyframe = shot.get("keyframe_round_id")
+            keyframe_asset = None if keyframe else shot.get("keyframe_asset_file")
             tail = options.get("last_frame_round_id") if options.get("workflow") == "fl2va" and field == "video_prompt" else None
             if keyframe:
                 reference_ids.insert(0, keyframe)
@@ -439,7 +506,17 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
                 reference_ids.append(tail)
             references = []
             used = set()
-            for rid in list(dict.fromkeys(reference_ids))[:LIMITS["refs_max"]]:
+            if keyframe_asset:
+                asset_ref = _asset_reference(runtime, run_id, keyframe_asset)
+                if asset_ref:
+                    item, data = asset_ref
+                    refs.setdefault(item["id"], item)
+                    if mode == "video" and options.get("workflow") == "fl2va":
+                        references.append(("<Picture 1> (First Frame at 0.00s)", data))
+                    else:
+                        references.append(data)
+            remaining = max(0, LIMITS["refs_max"] - len(references))
+            for rid in list(dict.fromkeys(reference_ids))[:remaining]:
                 reference = explicit.get(rid) or _reference(runtime, rid)
                 if reference:
                     item, data = reference
@@ -545,7 +622,8 @@ def rewrite_materials(jobs):
         refs = params["override_images"]
         guide, request, _ = build_rewrite_prompt(brief, mode=params["mode"], workflow=params["workflow"],
             editing=params["editing"], num_frames=params["num_frames"], attached=refs, eff_refs=len(refs),
-            video_task=params["video_task"], has_last_image=params["has_last_image"])
+            video_task=params["video_task"], has_last_image=params["has_last_image"],
+            scene_lock=params.get("scene_lock"))
         tasks.append({"request": request, "guide": guide})
         images.extend((f"稿件 {index} · {label}", blob) for label, blob in refs)
     return {"tasks": tasks, "images": _prepare_bridge_images(images)}

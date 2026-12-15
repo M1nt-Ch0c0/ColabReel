@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from ..errors import LlmError
 from ..workflows import agent_plugins
-from ..workflows.agent_tools import EditorTools, editor_revision, editor_value
+from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
 from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
 from ..workflows.composer_sessions import sync_composer
@@ -378,6 +378,26 @@ def agent_dsh_select_model(body: DshModelSelect, s: State):
     return s.dsh.select_model(body.provider, body.model, body.reasoning_effort)
 
 
+class AgentSettings(BaseModel):
+    auto_confirm: bool = False
+    auto_confirm_held_only: bool = True
+
+
+class AgentSettingsPatch(BaseModel):
+    auto_confirm: bool | None = None
+    auto_confirm_held_only: bool | None = None
+
+
+@readable(router, "/agent/settings", response_model=AgentSettings)
+def get_agent_settings(s: State):
+    return s.agent_settings()
+
+
+@router.patch("/agent/settings", response_model=AgentSettings)
+def patch_agent_settings(body: AgentSettingsPatch, s: State):
+    return s.update_agent_settings(body.model_dump(exclude_none=True))
+
+
 @router.post("/agent/dsh/token/rotate", response_model=DshStatus)
 def agent_dsh_rotate_token(s: State):
     return s.dsh.rotate_token()
@@ -556,7 +576,7 @@ def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
 }})
 def agent_turn(body: AgentTurn, s: State):
     if ((not body.message.strip() and not body.images) or (body.command and body.images)
-            or len(json.dumps(body.workflow, ensure_ascii=False, allow_nan=False)) > 90000):
+            or len(json.dumps(body.workflow, ensure_ascii=False, allow_nan=False)) > DRAFT_SIZE_MAX):
         raise HarnessError("invalid_argument")
     if body.run_id is not None and (not RUN_ID_RE.fullmatch(body.run_id) or body.draft_id is not None):
         raise HarnessError("invalid_argument")

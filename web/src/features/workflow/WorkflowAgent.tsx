@@ -7,7 +7,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Keyb
 import { createPortal } from 'react-dom'
 import { api, ApiError, promptChatEvent } from '../../api/client'
 import type {
-  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, ChatImage, ChatImageRef, AgentQuestionBatch,
+  AgentCommandCall, AgentPlugins as Inventory, AgentRunRequest, AgentSession, AgentSettings, AgentSettingsPatch, ChatImage, ChatImageRef, AgentQuestionBatch,
   EditorSnapshot, Operation, Proposal, RunShotUpdate, RunStatus, SavedAgentExchange,
 } from '../../api/types'
 import { clamp, requestId } from '../../lib/util'
@@ -247,6 +247,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const [helpNote, setHelpNote] = useState(false)
   const [retryingConnect, setRetryingConnect] = useState(false)
   const [inventory, setInventory] = useState<Inventory | null>(null)
+  const [agentSettings, setAgentSettings] = useState<AgentSettings | null>(null)
+  const [savingSettings, setSavingSettings] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [screen, setScreen] = useState(screenDock)
@@ -399,7 +401,25 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const [syncStalled, setSyncStalled] = useState(false)
   const [syncNonce, setSyncNonce] = useState(0)
   const watching = operations.some(op => operationActive(op.state))
+  const hasAwaiting = open && operations.some(op => op.state === 'awaiting_approval')
   const reconciling = open && !watching && operations.some(operationReconciling)
+  useEffect(() => {
+    if (!open) return
+    let alive = true
+    void api.wf.agentSettings().then(res => { if (alive) setAgentSettings(res) }).catch(() => {})
+    return () => { alive = false }
+  }, [open, tab])
+  async function updateAgentSettings(patch: AgentSettingsPatch) {
+    setSavingSettings(true)
+    try {
+      const next = await api.wf.updateAgentSettings(patch)
+      setAgentSettings(next)
+    } catch {
+      toast(C.plugins.autoConfirm.saveFailed, 'err')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
   useEffect(() => {
     if (!activeKey || resolvedScope !== scopeKey) return
     let active = true
@@ -427,13 +447,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         const delay = RECONCILE_BACKOFF[reconcileAttempt++]
         if (delay !== undefined) timer = window.setTimeout(poll, delay)
         else setSyncStalled(true)
+      } else if (open && operationRef.current.some(op => op.state === 'awaiting_approval')) {
+        setSyncStalled(false)
+        timer = window.setTimeout(poll, 4000)
       } else {
         setSyncStalled(false)
       }
     }
     void poll()
     return () => { active = false; clearTimeout(timer) }
-  }, [activeKey, scopeKey, resolvedScope, open, watching, reconciling, colabAuthed, syncNonce]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeKey, scopeKey, resolvedScope, open, watching, hasAwaiting, reconciling, colabAuthed, syncNonce]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     function show(event: Event) {
@@ -1753,6 +1776,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           <AgentPlugins
             data={inventory}
             dsh={dsh}
+            settings={agentSettings}
+            savingSettings={savingSettings}
+            onUpdateSettings={patch => void updateAgentSettings(patch)}
             commands={commands}
             loadFailed={loadFailed}
             retry={() => setLoadAttempt(value => value + 1)}
@@ -1781,6 +1807,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   <button type="button" className="iconbtn sm" aria-label={chat.context.clear} onClick={clearSelection}><X size={13} /></button>
                 </>}
               </>
+            )}
+            <span className="grow" />
+            {agentSettings?.auto_confirm && (
+              <button type="button" className="tag ok agent-auto-badge" onClick={() => selectTab('plugins')}>
+                {C.plugins.autoConfirm.enabledBadge}
+              </button>
             )}
           </div>
           <div className="agent-history">

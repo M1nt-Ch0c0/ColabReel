@@ -199,6 +199,26 @@ export interface components {
             /** Sessions */
             sessions: components["schemas"]["AgentSession"][];
         };
+        /** AgentSettings */
+        AgentSettings: {
+            /**
+             * Auto Confirm
+             * @default false
+             */
+            auto_confirm?: boolean;
+            /**
+             * Auto Confirm Held Only
+             * @default true
+             */
+            auto_confirm_held_only?: boolean;
+        };
+        /** AgentSettingsPatch */
+        AgentSettingsPatch: {
+            /** Auto Confirm */
+            auto_confirm?: boolean | null;
+            /** Auto Confirm Held Only */
+            auto_confirm_held_only?: boolean | null;
+        };
         /** AgentTurn */
         AgentTurn: {
             /** Message */
@@ -475,6 +495,14 @@ export interface components {
             video_reference_id?: string | null;
             /** Mask Id */
             mask_id?: string | null;
+            /** Lint */
+            lint?: {
+                [key: string]: unknown;
+            } | boolean | null;
+            /** Pose Guard */
+            pose_guard?: {
+                [key: string]: unknown;
+            } | boolean | null;
             /** Revision */
             revision?: string | null;
         };
@@ -1183,6 +1211,12 @@ export interface components {
             items: components["schemas"]["OperationItem"][];
             /** Needs Compute */
             needs_compute: boolean;
+            /** Error Code */
+            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
+            /** Error Detail */
+            error_detail?: string | null;
+            /** Cancel Reason */
+            cancel_reason?: string | null;
             /** Created At */
             created_at: number;
             /** Updated At */
@@ -1222,6 +1256,13 @@ export interface components {
             round_id: string | null;
             /** Error Code */
             error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
+            /** Error Detail */
+            error_detail?: string | null;
+            /**
+             * Retry Count
+             * @default 0
+             */
+            retry_count?: number;
         };
         /** OperationList */
         OperationList: {
@@ -1886,6 +1927,8 @@ export interface components {
             created_at: number;
             /** Updated At */
             updated_at: number;
+            /** Pause Reason */
+            pause_reason?: string;
             /** Error */
             error: string;
         } & {
@@ -1974,6 +2017,8 @@ export interface components {
             };
             /** Keyframe Round Id */
             keyframe_round_id: string | null;
+            /** Keyframe Asset File */
+            keyframe_asset_file?: string | null;
             /** Clip Round Id */
             clip_round_id: string | null;
         };
@@ -2109,6 +2154,10 @@ export interface components {
             }[];
             /** Image Models */
             image_models: {
+                [key: string]: unknown;
+            }[];
+            /** Video Models */
+            video_models?: {
                 [key: string]: unknown;
             }[];
             /** Recent Models */
