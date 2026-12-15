@@ -1409,7 +1409,6 @@ class Studio:
         video_task: str | None = None,
         has_image: bool = True,
         conversation: PromptConversation | None = None,
-        scene_lock=None,
     ) -> dict[str, Any]:
         self.validate_rewrite_request(text)
         provider, model, use_dsh = self._resolve_llm_target(provider_id, model, ensure_dsh_on_fallback=True)
@@ -1434,7 +1433,6 @@ class Studio:
             has_last_image=has_last_image,
             video_task=video_task,
             enhanced_rewrite=bool(provider and provider.enhanced_rewrite),
-            scene_lock=scene_lock,
         )
 
         raw, model = self._write_in_chat(conversation or PromptConversation.composer(mode), system_prompt, user_text,

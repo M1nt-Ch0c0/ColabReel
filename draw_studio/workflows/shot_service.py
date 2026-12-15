@@ -447,8 +447,7 @@ def _writer_options(mode, options, image_data):
                 workflow=video_mode, num_frames=safe_frames, ref_count=len(override), override_images=override,
                 chain=bool(options.get("chain")), has_image=bool(options.get("has_image", bool(override))),
                 video_task=video_task if isinstance(video_task, str) and video_task in VIDEO_TASKS else None,
-                has_last_image=bool(options.get("has_last_image")),
-                scene_lock=options.get("scene_lock"))
+                has_last_image=bool(options.get("has_last_image")))
 
 
 def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_id=None, composer=None, cancel=None):
@@ -622,8 +621,7 @@ def rewrite_materials(jobs):
         refs = params["override_images"]
         guide, request, _ = build_rewrite_prompt(brief, mode=params["mode"], workflow=params["workflow"],
             editing=params["editing"], num_frames=params["num_frames"], attached=refs, eff_refs=len(refs),
-            video_task=params["video_task"], has_last_image=params["has_last_image"],
-            scene_lock=params.get("scene_lock"))
+            video_task=params["video_task"], has_last_image=params["has_last_image"])
         tasks.append({"request": request, "guide": guide})
         images.extend((f"稿件 {index} · {label}", blob) for label, blob in refs)
     return {"tasks": tasks, "images": _prepare_bridge_images(images)}

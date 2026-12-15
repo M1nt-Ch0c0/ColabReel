@@ -1,10 +1,9 @@
-"""Comprehensive tests covering ColabReel tool & workflow upgrades (D1–D17, T1–T3, T5–T8)."""
+"""Comprehensive tests covering ColabReel tool & workflow upgrades."""
 from __future__ import annotations
 
 import copy
 import io
 import json
-import struct
 import tempfile
 import threading
 import time
@@ -17,13 +16,7 @@ from PIL import Image
 
 from draw_studio.application import create_app
 from draw_studio.colab import h3_runner, worker
-from draw_studio.generation.hub_metadata import (
-    assess_reference_support,
-    parse_gguf_header,
-    probe_backend_loadability,
-)
 from draw_studio.generation.parameters import _detect_weight_format, normalize_job, validate_video_model
-from draw_studio.generation.prompt_guard import evaluate_image_guards
 from draw_studio.workflows.agent_tools import EditorTools, editor_revision
 from draw_studio.workflows.definitions import STEPS_MAX, normalize_workflow_def
 from draw_studio.workflows.graph import WorkflowGraph
@@ -37,21 +30,6 @@ def make_png(size=(32, 24), color=(120, 80, 200)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, color).save(buf, format="PNG")
     return buf.getvalue()
-
-
-def make_gguf_bytes(arch: str, version: int = 3) -> bytes:
-    """Build a minimal valid GGUF header containing general.architecture."""
-    out = bytearray()
-    out += b"GGUF"
-    out += struct.pack("<I", version)
-    out += struct.pack("<Q", 0)  # tensor_count
-    out += struct.pack("<Q", 1)  # metadata_kv_count
-    key = b"general.architecture"
-    val = arch.encode("utf-8")
-    out += struct.pack("<Q", len(key)) + key
-    out += struct.pack("<I", 8)  # GGUF_TYPE_STRING
-    out += struct.pack("<Q", len(val)) + val
-    return bytes(out)
 
 
 def seed_image_round(runtime, rid: str, *, prompt: str = "Evening light", created_at: int | None = None) -> str:
@@ -283,87 +261,66 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertEqual(result["items"][0]["scene_index"], 2)
             self.assertTrue(result["items"][0]["keyframe_round_id"])
 
-    # ── D4 / T2 / T3: pose_guard & portrait lint ──────────────────────
+    # ── Weight format label & no heuristic guards/probes ──────────────
 
-    def test_d4_t2_t3_pose_guard_and_portrait_lint(self):
-        risky_prompt = "1536x896横图，角色俯卧在地板上，机位齐平地面 35cm，上方 1.2m 向下 20 度拍摄"
-        warns, blocks = evaluate_image_guards(risky_prompt, 1536, 896)
-        self.assertEqual(blocks, [])
-        self.assertTrue(any(w["code"] == "pose_structure_risk" for w in warns))
-        pose_warn = next(w for w in warns if w["code"] == "pose_structure_risk")
-        self.assertEqual(len(pose_warn["alternatives"]), 3)
-
-        # Blocking mode on pose_guard
-        _, blocks2 = evaluate_image_guards(risky_prompt, 1536, 896, pose_guard={"enabled": True, "on_risk": "block"})
-        self.assertEqual(len(blocks2), 1)
-
-        # Portrait lint rules
-        stiff_prompt = "正面站立，双脚与肩同宽，双臂自然下垂，完整全身入画，浅灰背景"
-        _, lint_blocks = evaluate_image_guards(
-            stiff_prompt, 1024, 1536,
-            lint={"enabled": True, "block": True, "ruleset": "portrait"},
-        )
-        codes = {item["code"] for item in lint_blocks}
-        self.assertEqual(codes, {"portrait_stiff_pose", "portrait_full_body_small_face", "portrait_studio_backdrop"})
-
-        # End-to-end through studio_generation
-        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
-            tools = EditorTools(runtime, {"workflow": {"name": "W", "steps": []}, "topic": ""},
-                                workspace="image", composer={"mode": "image", "prompt": risky_prompt, "width": 1536, "height": 896, "revision": "a" * 32})
-            prep = tools.call("studio_generation", {"op": "prepare"})
-            self.assertTrue(any(w["code"] == "pose_structure_risk" for w in prep.get("warnings", [])))
-
-            # Default non-blocking submit succeeds with warnings
-            sub = tools.call("studio_generation", {"op": "submit_image", "idempotency_key": "pose-warn-ok"})
-            self.assertIn("operation_id", sub)
-            self.assertTrue(any(w["code"] == "pose_structure_risk" for w in sub.get("warnings", [])))
-
-            # Explicit block rejects submission
-            err = self.assert_code("invalid_argument", tools.call, "studio_generation", {
-                "op": "submit_image",
-                "idempotency_key": "pose-block",
-                "spec": {"pose_guard": {"enabled": True, "on_risk": "block"}},
-            })
-            self.assertTrue(err.details.get("violations"))
-
-    # ── D5 / T8: GGUF format detection, header probe, ref_applied ─────
-
-    def test_d5_t8_gguf_header_probe_and_ref_applied(self):
+    def test_no_heuristic_guards_or_probes_and_weight_format_label(self):
         self.assertEqual(_detect_weight_format("qwen-image21-bf16.gguf"), "GGUF")
         self.assertEqual(_detect_weight_format("model-fp8.safetensors"), "FP8")
 
-        header_bad = parse_gguf_header(make_gguf_bytes("qwen_image21"))
-        self.assertEqual(header_bad["general.architecture"], "qwen_image21")
-        header_ok = parse_gguf_header(make_gguf_bytes("flux"))
-        self.assertEqual(header_ok["general.architecture"], "flux")
+        # Legacy workflow definitions carrying removed heuristic keys still normalize cleanly.
+        legacy_wf = normalize_workflow_def({
+            "name": "Legacy Config Compat",
+            "steps": [
+                {"id": "ig", "type": "image_gen", "name": "生图", "config": {
+                    "lint": {"enabled": True, "block": True},
+                    "pose_guard": {"enabled": True, "on_risk": "block"},
+                }},
+                {"id": "hp", "type": "h3_prompt", "name": "写词", "config": {
+                    "keyframe_from": "ig",
+                    "scene_lock": {"enabled": True, "source": "first_frame", "extra_deny": ["neon"]},
+                }},
+            ],
+        })
+        self.assertNotIn("lint", legacy_wf["steps"][0]["config"])
+        self.assertNotIn("pose_guard", legacy_wf["steps"][0]["config"])
+        self.assertNotIn("scene_lock", legacy_wf["steps"][1]["config"])
 
-        comfy_payload = {
-            "mode": "image",
-            "engine": "comfyui",
-            "comfy": {
-                "template": "flux",
-                "diffusion": {"source": "hf", "repo_id": "org/qwen-gguf", "filename": "model.gguf", "revision": "main", "ext": ".gguf"},
-                "denoise": 1.0,
-            },
-        }
-        with patch("draw_studio.generation.hub_metadata.gguf_header", return_value=header_bad):
-            probe = probe_backend_loadability(comfy_payload)
-        self.assertFalse(probe["can_load"])
-        self.assertEqual(probe["arch"], "qwen_image21")
+        # Prompt rewrite does not inject any hardcoded SCENE LOCK block.
+        sys_prompt, _, _ = build_rewrite_prompt(
+            "character walks across kitchen",
+            mode="video",
+            workflow="fl2va",
+            attached=[("图1", b"frame")],
+        )
+        self.assertNotIn("SCENE LOCK", sys_prompt)
 
-        with patch("draw_studio.generation.hub_metadata.gguf_header", return_value=header_ok):
-            probe_ok = probe_backend_loadability(comfy_payload)
-        self.assertTrue(probe_ok["can_load"])
-        self.assertEqual(probe_ok["arch"], "flux")
+        # studio_generation prepare/submit emit no heuristic warnings, backend_probe, or ref_applied,
+        # and reject removed lint/pose_guard spec fields.
+        prompt = "1536x896横图，角色俯卧在地板上，机位齐平地面 35cm，正面站立，浅灰背景"
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            tools = EditorTools(
+                runtime,
+                {"workflow": {"name": "W", "steps": []}, "topic": ""},
+                workspace="image",
+                composer={"mode": "image", "prompt": prompt, "width": 1536, "height": 896, "revision": "a" * 32},
+            )
+            prep = tools.call("studio_generation", {"op": "prepare"})
+            self.assertEqual(prep["state"], "validated")
+            self.assertNotIn("warnings", prep)
+            self.assertNotIn("backend_probe", prep)
+            self.assertNotIn("ref_applied", prep)
+            self.assertNotIn("ref_mode", prep)
 
-        # ref_applied detection for ComfyUI denoise=1.0 vs <1.0
-        ref_ignored = assess_reference_support(comfy_payload, ref_count=1)
-        self.assertFalse(ref_ignored["ref_applied"])
-        self.assertTrue(any(w["code"] == "comfy_denoise_ignores_ref" for w in ref_ignored["warnings"]))
+            sub = tools.call("studio_generation", {"op": "submit_image", "idempotency_key": "no-guard-ok"})
+            self.assertIn("operation_id", sub)
+            self.assertNotIn("warnings", sub)
 
-        comfy_i2i = {**comfy_payload, "comfy": {**comfy_payload["comfy"], "denoise": 0.65}}
-        ref_ok = assess_reference_support(comfy_i2i, ref_count=1)
-        self.assertTrue(ref_ok["ref_applied"])
+            self.assert_code("invalid_argument", tools.call, "studio_generation", {
+                "op": "prepare", "spec": {"lint": {"enabled": True}},
+            })
+            self.assert_code("invalid_argument", tools.call, "studio_generation", {
+                "op": "prepare", "spec": {"pose_guard": {"enabled": True}},
+            })
 
     # ── D6 / D7 / D8 / D9 / D10 / D11 / D12 / D13 / D14 / D16 / D17 ──
 
@@ -510,29 +467,6 @@ class ToolUpgradeTests(unittest.TestCase):
             t2.join(timeout=2)
             self.assertTrue(op_watch["matched"])
             self.assertEqual(op_watch["operation"]["state"], "canceled")
-
-    # ── T1: scene_lock in prompt_rules ────────────────────────────────
-
-    def test_t1_scene_lock_injection_and_disable(self):
-        locked_sys, _, _ = build_rewrite_prompt(
-            "character walks across kitchen",
-            mode="video",
-            workflow="fl2va",
-            attached=[("图1", b"frame")],
-            scene_lock={"enabled": True, "source": "first_frame", "extra_deny": ["extra mirror", "neon sign"]},
-        )
-        self.assertIn("SCENE LOCK", locked_sys)
-        self.assertIn("extra mirror", locked_sys)
-        self.assertIn("neon sign", locked_sys)
-
-        unlocked_sys, _, _ = build_rewrite_prompt(
-            "character walks across kitchen",
-            mode="video",
-            workflow="fl2va",
-            attached=[("图1", b"frame")],
-            scene_lock={"enabled": False},
-        )
-        self.assertNotIn("SCENE LOCK", unlocked_sys)
 
     # ── T7: auto_confirm Assistant gate + API + retry_once ────────────
 
@@ -818,30 +752,6 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertEqual(submitted_prompts, ["Continue camera orbit smoothly"])
             self.assertEqual(captured_refs, [1])
 
-    def test_edit_composer_rejects_lint_and_pose_guard(self):
-        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
-            tools = EditorTools(
-                runtime,
-                {"workflow": {"name": "W", "steps": []}, "topic": ""},
-                workspace="image",
-                composer={"mode": "image", "prompt": "Portrait", "revision": "b" * 32},
-            )
-            err_lint = self.assert_code(
-                "invalid_argument",
-                tools.call,
-                "studio_generation",
-                {"op": "edit_composer", "spec": {"lint": {"enabled": True, "block": True}}},
-            )
-            self.assertIn("spec.lint", err_lint.details.get("fields", []))
-
-            err_guard = self.assert_code(
-                "invalid_argument",
-                tools.call,
-                "studio_generation",
-                {"op": "edit_composer", "spec": {"pose_guard": {"enabled": True, "on_risk": "block"}}},
-            )
-            self.assertIn("spec.pose_guard", err_guard.details.get("fields", []))
-
     def test_single_keyframe_asset_input_works_with_later_scene_index(self):
         with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
             r1 = seed_image_round(runtime, "040", prompt="Scene 2 custom keyframe")
@@ -928,10 +838,10 @@ class ToolUpgradeTests(unittest.TestCase):
                 queued_ops = runtime.operations.list(scope=scope, status="queued")
                 self.assertEqual(queued_ops, [])
 
-    def test_standalone_image_gen_scene_index_preserves_topic_and_logs_guard_warning(self):
+    def test_standalone_image_gen_scene_index_preserves_topic(self):
         with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
             wf = normalize_workflow_def({
-                "name": "Standalone Image Scene With Guard Warning",
+                "name": "Standalone Image Scene",
                 "steps": [
                     {"id": "img_s2", "type": "image_gen", "name": "单帧生图", "config": {
                         "scene_index": 2,
@@ -959,7 +869,7 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertEqual(out["items"][0]["scene_index"], 2)
             self.assertEqual(submitted, [topic])
             saved_logs = runtime.workflows.get_run(run["id"]).get("logs") or []
-            self.assertTrue(any("提示词提醒" in line for line in saved_logs), saved_logs)
+            self.assertFalse(any("提示词提醒" in line for line in saved_logs), saved_logs)
 
     def test_auto_confirm_run_rebases_revision_and_preserves_concurrent_edit_guard(self):
         with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:

@@ -10,10 +10,8 @@ import time
 from typing import Any
 
 from ..generation.parameters import as_bool, boolean_input, validate_video_model
-from ..generation.prompt_guard import normalize_lint_config, normalize_pose_guard_config
 from ..generation.video_reference import VIDEO_TASKS
 from .graph import INPUT_FIELDS, SOURCE_TYPES, STEP_ID_RE, TEMPLATE_FIELDS, VAR_RE, WorkflowGraph, active_port, input_ports
-from .prompt_rules import normalize_scene_lock
 from .video import TRANSITIONS, normalize_transition
 
 STEPS_MAX = 32
@@ -131,8 +129,6 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "cfg": 5.0,
             "max_scenes": 6,
             "loras": [],
-            "lint": {"enabled": False, "block": False, "ruleset": "portrait"},
-            "pose_guard": {"enabled": True, "on_risk": "warn"},
         },
     },
     {
@@ -152,7 +148,6 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "video_task": "edit",
             "last_frame_round_id": "",
             "num_frames": 124,
-            "scene_lock": {"enabled": True, "source": "first_frame", "extra_deny": []},
             "instruction": "保持画面风格与角色外观严格一致，加入自然镜头运动与真实环境音效。",
         },
     },
@@ -651,10 +646,10 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
     if stype in ("image_gen", "h3_prompt", "video_gen"):
         cfg["scene_index"] = normalize_scene_index(cfg.get("scene_index"))
     if stype == "image_gen":
-        cfg["lint"] = normalize_lint_config(cfg.get("lint"))
-        cfg["pose_guard"] = normalize_pose_guard_config(cfg.get("pose_guard"))
+        cfg.pop("lint", None)
+        cfg.pop("pose_guard", None)
     if stype == "h3_prompt":
-        cfg["scene_lock"] = normalize_scene_lock(cfg.get("scene_lock"))
+        cfg.pop("scene_lock", None)
     if stype == "video_gen":
         cfg["model"] = validate_video_model(cfg.get("model"))
         cfg["auto_chain"] = normalize_auto_chain(cfg.get("auto_chain"))

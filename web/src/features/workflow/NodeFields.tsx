@@ -95,9 +95,6 @@ function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_promp
   const videoFrom = activeFields({ type, config }, catalog).some(([field]) => field === 'video_from') && config.video_from
   const field = tail ? 'last_frame_round_id' : 'video_round_id'
   const id = config[field]
-  const sceneLockOn = config.scene_lock === undefined ? true
-    : typeof config.scene_lock === 'boolean' ? config.scene_lock
-      : config.scene_lock?.enabled !== false
   const autoChainOn = autoChainEnabled(config)
   return <>
     <VideoModes options={modes} value={config.workflow} change={workflow => patch({ workflow })} />
@@ -110,11 +107,6 @@ function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_promp
       </Field>
     )}
     <SceneIndexField value={config.scene_index} change={scene_index => patch({ scene_index })} />
-    {type === 'h3_prompt' && (
-      <Toggle on={sceneLockOn} onChange={enabled => patch({
-        scene_lock: { ...(typeof config.scene_lock === 'object' && config.scene_lock ? config.scene_lock : {}), enabled },
-      })} title="从首帧抽出主光色温、固定物件与空间结构，防止背景漂移">场景锁定</Toggle>
-    )}
     {type === 'video_gen' && (
       <Toggle on={autoChainOn} onChange={enabled => patch({
         auto_chain: { ...(typeof config.auto_chain === 'object' && config.auto_chain ? config.auto_chain : {}), enabled, from: 'previous_segment' },

@@ -495,14 +495,6 @@ export interface components {
             video_reference_id?: string | null;
             /** Mask Id */
             mask_id?: string | null;
-            /** Lint */
-            lint?: {
-                [key: string]: unknown;
-            } | boolean | null;
-            /** Pose Guard */
-            pose_guard?: {
-                [key: string]: unknown;
-            } | boolean | null;
             /** Revision */
             revision?: string | null;
         };

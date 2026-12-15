@@ -20,7 +20,6 @@ from ..generation.catalog import (
     LIMITS, VIDEO_MODELS, VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
 )
 from ..generation.parameters import normalize_loras, validate_video_model
-from ..generation.prompt_guard import normalize_lint_config, normalize_pose_guard_config
 from ..generation.video_reference import VIDEO_TASKS
 from ..logs import redact_secrets
 from . import creative_service as creative
@@ -31,7 +30,6 @@ from .definitions import (
 )
 from .graph import SOURCE_TYPES, TEMPLATE_FIELDS, WorkflowGraph, disconnect_source
 from .harness_errors import HarnessError, invalid_argument, validation_error
-from .prompt_rules import normalize_scene_lock
 from .shot_service import RewriteInput, ShotEdit, apply_shot_edits, finish_rewrite, prepare_rewrite, read_shots, rewrite_materials, undo_change
 from .engine import RUN_ID_RE
 
@@ -155,13 +153,13 @@ TOOLS = {
         "op": enum("list", "save", "delete", "parse_comfy_link"), "kind": enum("studio", "comfy"),
         "preset_id": TEXT, "url": TEXT, "preset": {"type": "object", "description": "名称和创作参数（name、mode、model、comfy、width、height、steps、cfg 等）。"},
     }, ["op"])),
-    "studio_generation": ("edit_composer 修改草稿；prepare 预检并返回 backend_probe、ref_applied 和警告；submit_image/submit_video 创建确认卡（若助手开启自动确认可传 auto_confirm=true，传 retry_once=true 可在失败后自动重试一次）。", obj({
+    "studio_generation": ("edit_composer 修改草稿；prepare 预检参数与参考槽；submit_image/submit_video 创建确认卡（若助手开启自动确认可传 auto_confirm=true，传 retry_once=true 可在失败后自动重试一次）。", obj({
         "op": enum("edit_composer", "prepare", "submit_image", "submit_video"),
         "idempotency_key": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,96}$",
                             "description": "submit_image/submit_video 必填；已取消的同键允许直接重提。"},
         "auto_confirm": BOOL,
         "retry_once": BOOL,
-        "spec": {"type": "object", "description": "创作参数：prompt、mode、model（图片和视频均支持）、engine、comfy、loras、width、height、steps、cfg、seed、count、workflow、video_task、num_frames、offload_mode、reference_round_ids、last_frame_round_id、video_round_id、mask_id、has_image、has_last_image、chain、lint、pose_guard。"},
+        "spec": {"type": "object", "description": "创作参数：prompt、mode、model（图片和视频均支持）、engine、comfy、loras、width、height、steps、cfg、seed、count、workflow、video_task、num_frames、offload_mode、reference_round_ids、last_frame_round_id、video_round_id、mask_id、has_image、has_last_image、chain。"},
     }, ["op"])),
     "studio_jobs": ("查看、分页筛选、等待、取消或重开/重试任务与操作。list 支持 limit/offset/status；retry 支持失败或已取消的 operation_id；watch 支持 wait_until 与 timeout_ms。", obj({
         "op": enum("list", "read", "cancel", "retry", "watch"), "job_id": TEXT, "operation_id": TEXT,
@@ -249,22 +247,10 @@ def _config_value(key, value, default, *, step_type="", current=None):
         return value
     if key == "scene_index":
         return normalize_scene_index(value)
-    if key == "scene_lock":
-        if isinstance(value, dict) and isinstance(current, dict):
-            value = {**current, **value}
-        return normalize_scene_lock(value)
     if key == "auto_chain":
         if isinstance(value, dict) and isinstance(current, dict):
             value = {**current, **value}
         return normalize_auto_chain(value)
-    if key == "lint":
-        if isinstance(value, dict) and isinstance(current, dict):
-            value = {**current, **value}
-        return normalize_lint_config(value)
-    if key == "pose_guard":
-        if isinstance(value, dict) and isinstance(current, dict):
-            value = {**current, **value}
-        return normalize_pose_guard_config(value)
     if key == "model" and step_type == "video_gen":
         if not isinstance(value, str):
             raise ValueError("model 需要文本")
