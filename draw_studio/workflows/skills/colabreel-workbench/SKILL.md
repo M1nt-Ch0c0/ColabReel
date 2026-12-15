@@ -13,7 +13,7 @@ DSH 运行在助手宿主机。ColabReel 可以部署在另一台服务器、容
 
 - 找作品用 `studio_find_assets` 的 `query`、`kind`、`starred`、`round_ids`（精确批量查询）、`created_after`/`created_before`（Unix 时间戳秒）、`limit`（最多 50）。返回行的 `id` 就是后续的 `round_id`。查单件参数用 `studio_inspect_asset`。用户要求核对原件时可使用它返回的限时 `media_url`。改写任务直接使用 `studio_rewrite_prompt` 随材料返回的图文。
 - 例如用户要把灯塔图追加为参考。查 `{"query":"灯塔","kind":"image"}`，选定后调用 `studio_references`，传 `op=use_round, slot=first, append=true, round_id=作品ID`。首帧列表中的 `reference_id` 用于原位替换或移除。收藏用 `studio_library_actions` 的 `op=star, round_id`。要裁剪用 `studio_edit_media` 的原图像素坐标，要画选区用 `studio_prepare_mask`。
-- 生成预检用 `studio_generation` 的 `op=prepare`，会返回 `backend_probe`（含 GGUF 架构可加载性探测）、`ref_applied`（参考图是否真正进入模型，如 ComfyUI `denoise=1.0` 会提示）与姿态/提示词 `warnings`。创建确认卡调用 `submit_image` 或 `submit_video`，生成参数放在 `spec` 内（支持 `lint`、`pose_guard`、视频 `model`），另传 `idempotency_key`（1–96 字符，已取消的同键可直接重提）。可在提交时传 `retry_once=true`（失败后自动重试一次）；若 `studio_read_context` 显示 `agent_settings.auto_confirm` 已在助手界面开启，可传 `auto_confirm=true` 直接提交。队列、分页、阻塞等待或重开/重试失败与已取消项用 `studio_jobs` 的 `list`（支持 `limit`/`offset`/`status`）、`read`、`watch`（`wait_until` + `timeout_ms`）、`cancel`、`retry`。
+- 生成预检用 `studio_generation` 的 `op=prepare`。创建确认卡调用 `submit_image` 或 `submit_video`，生成参数放在 `spec` 内（图片和视频均支持 `model`），另传 `idempotency_key`（1–96 字符，已取消的同键可直接重提）。可在提交时传 `retry_once=true`（失败后自动重试一次）；若 `studio_read_context` 显示 `agent_settings.auto_confirm` 已在助手界面开启，可传 `auto_confirm=true` 直接提交。队列、分页、阻塞等待或重开/重试失败与已取消项用 `studio_jobs` 的 `list`（支持 `limit`/`offset`/`status`）、`read`、`watch`（`wait_until` + `timeout_ms`）、`cancel`、`retry`。
 
 ## 选择与恢复
 

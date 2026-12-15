@@ -122,47 +122,6 @@ def load_h3_guide(kind: str) -> str:
     )
 
 
-def normalize_scene_lock(raw) -> dict:
-    """Normalize h3_prompt.config.scene_lock to {enabled, source, extra_deny}."""
-    if isinstance(raw, bool):
-        return {"enabled": raw, "source": "first_frame", "extra_deny": []}
-    if not isinstance(raw, dict):
-        return {"enabled": False, "source": "first_frame", "extra_deny": []}
-    source = str(raw.get("source") or "first_frame").strip().lower()
-    if source not in {"first_frame", "manual"}:
-        source = "first_frame"
-    deny_raw = raw.get("extra_deny")
-    deny = [str(item).strip()[:80] for item in deny_raw if isinstance(item, str) and item.strip()][:20] if isinstance(deny_raw, list) else []
-    return {
-        "enabled": bool(raw.get("enabled", True)),
-        "source": source,
-        "extra_deny": deny,
-    }
-
-
-def _scene_lock_instruction(lock: dict, *, has_first_frame: bool) -> str:
-    if not lock.get("enabled"):
-        return ""
-    lines = [
-        "\n\nSCENE LOCK (HIGHEST PRIORITY — OVERRIDES MULTI-SHOT CUTS):",
-        "- Keep the ENTIRE clip as ONE single continuous shot ([Shot 1] only). Strictly forbid [Shot 2], scene cuts, location switches, lighting changes, or wardrobe changes.",
-    ]
-    if lock.get("source") == "first_frame" and has_first_frame:
-        lines.append(
-            "- Inspect <Picture 1> carefully and lock a concrete environment anchor right after the action description: "
-            "(1) primary light color temperature and direction, (2) identifiable fixed furniture/props and wall/window textures, "
-            "and (3) room/spatial layout geometry. Do NOT invent new background rooms, windows, or props not visible in <Picture 1>."
-        )
-    else:
-        lines.append(
-            "- Lock one fixed environment anchor throughout the entire clip: preserve primary light color temperature/direction, "
-            "fixed props/furniture, and spatial layout without drifting into unrelated scenery."
-        )
-    if deny := lock.get("extra_deny"):
-        lines.append(f"- Explicitly keep the following forbidden elements OUT of the scene: {', '.join(deny)}.")
-    return "\n".join(lines)
-
-
 def build_rewrite_prompt(
     text: str,
     *,
@@ -175,12 +134,10 @@ def build_rewrite_prompt(
     has_last_image: bool = False,
     video_task: str | None = None,
     enhanced_rewrite: bool = False,
-    scene_lock=None,
 ) -> tuple[str, str, str]:
     """Build `(system_prompt, user_text, format_label)` for Studio prompt rewriting."""
     wf = workflow if workflow in {row["id"] for row in VIDEO_WORKFLOWS} else "t2va"
     frames, duration_s = _h3_timing(num_frames)
-    lock_cfg = normalize_scene_lock(scene_lock)
 
     if mode == "video":
         if wf == "ref2va":
@@ -263,9 +220,6 @@ def build_rewrite_prompt(
                 f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
                 f"User request:\n{text}"
             )
-        if lock_cfg["enabled"]:
-            system_prompt += _scene_lock_instruction(lock_cfg, has_first_frame=bool(attached) or eff_refs >= 1)
-            fmt_label = f"{fmt_label} · 场景锁定"
     else:
         system_prompt = (
             "你是专业图像生成与多图编辑提示词专家（适配 Qwen-Image-2.1 / FLUX.2 / ComfyUI）。"

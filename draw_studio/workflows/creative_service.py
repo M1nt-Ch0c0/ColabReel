@@ -10,9 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, Stri
 from .. import media
 from ..errors import StateConflict
 from ..generation.catalog import COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS
-from ..generation.hub_metadata import assess_reference_support, probe_backend_loadability
 from ..generation.parameters import normalize_job, normalize_loras, parse_model_link
-from ..generation.prompt_guard import evaluate_image_guards
 from .harness_errors import HarnessError, invalid_argument
 from .operation_service import MaskId, MaskInput, round_media
 from .shot_service import RoundId
@@ -77,11 +75,9 @@ class GenerationSpec(StrictInput):
     video_round_id: RoundId | None = None
     video_reference_id: Annotated[str, Field(pattern=r"^v[0-9a-f]{32}$")] | None = None
     mask_id: MaskId | None = None
-    lint: dict[str, Any] | StrictBool | None = None
-    pose_guard: dict[str, Any] | StrictBool | None = None
 
 
-IMAGE_FIELDS = {"engine", "comfy", "custom_transformer_repo", "custom_transformer_file", "chain", "mask_id", "lint", "pose_guard"}
+IMAGE_FIELDS = {"engine", "comfy", "custom_transformer_repo", "custom_transformer_file", "chain", "mask_id"}
 VIDEO_FIELDS = {"workflow", "video_task", "num_frames", "offload_mode", "h3_precision", "has_last_image",
                 "last_frame_round_id", "video_round_id", "video_reference_id"}
 REFERENCE_FIELDS = {"reference_round_ids", "last_frame_round_id", "video_round_id", "video_reference_id", "has_last_image"}
@@ -99,6 +95,8 @@ class ComposerContext(GenerationSpec):
         if not isinstance(data, dict):
             return data
         out = dict(data)
+        out.pop("lint", None)
+        out.pop("pose_guard", None)
         if isinstance(out.get("idea"), str):
             out["idea"] = out["idea"][:600]
         if isinstance(out.get("prompt"), str):
@@ -368,11 +366,6 @@ def generation(editor, args):
             raise invalid_argument("请在 spec 内填写要改的字段", "spec", hint='例如 {"op":"edit_composer","spec":{"prompt":"测试"}}')
         if refs := changes.keys() & REFERENCE_FIELDS:
             raise invalid_argument("请用 studio_references 调整参考素材", *(f"spec.{key}" for key in sorted(refs)))
-        if guards := changes.keys() & {"lint", "pose_guard"}:
-            raise invalid_argument(
-                "lint 与 pose_guard 仅支持在 prepare / submit_image 的 spec 中传入，不支持写入创作台草稿",
-                *(f"spec.{key}" for key in sorted(guards)),
-            )
         if mask_id := changes.get("mask_id"):
             service.get_mask(mask_id)
         prev_changes = (editor.composer_patch or {}).get("changes") or {}
@@ -407,8 +400,6 @@ def generation(editor, args):
     active = editor.composer_patch["changes"] if editor.composer_patch else {}
     draft = merge_spec(base, active) if editor.workspace == mode else {}
     raw = merge_spec(draft, changes, {"mode": mode})
-    lint_cfg = raw.pop("lint", None)
-    pose_guard_cfg = raw.pop("pose_guard", None)
     if (clear_mask or ("mask_id" not in changes and (
             ("mask_id" in active and active["mask_id"] is None)
             or changes.get("chain") is True
@@ -438,64 +429,22 @@ def generation(editor, args):
     if implicit_video:
         normalized.pop("video_reference_id")
 
-    hf_token = (getattr(editor.runtime, "secret", None) or {}).get("hf_token") or None
     if op == "prepare":
         if "idempotency_key" in args:
             raise invalid_argument("预检无需幂等键", "idempotency_key")
         p, refs, last, video = service.prepare(normalized, mask_id)
-        backend_probe = probe_backend_loadability(p, hf_token)
-        ref_info = assess_reference_support(p, len(refs), hf_token)
-        warnings = list(ref_info["warnings"])
-        if backend_probe.get("can_load") is False and backend_probe.get("reason"):
-            warnings.append({"code": "backend_incompatible", "severity": "error", "message": backend_probe["reason"]})
-        if mode == "image":
-            guard_warns, guard_blocks = evaluate_image_guards(
-                p["prompt"], p["width"], p["height"], lint=lint_cfg, pose_guard=pose_guard_cfg,
-            )
-            warnings.extend(guard_warns)
-            warnings.extend(guard_blocks)
         return {
             "state": "validated",
             "confirmation_op": f"submit_{mode}",
-            "backend_probe": backend_probe,
-            "ref_applied": ref_info["ref_applied"],
-            "ref_mode": ref_info["ref_mode"],
-            **({"warnings": warnings} if warnings else {}),
             **({"lora_checks": editor.runtime.studio.check_loras(p)} if p.get("loras") else {}),
             "hint": "仅完成预检。用户需要确认卡时，沿用 spec 并添加本次提交的 idempotency_key，收到 operation_id 后展示卡片。",
             "parameters": {k: v for k, v in p.items() if k not in {"gpu", "gpu_pool", "auto_fallback", "poll_rounds", "poll_all_proxies", "edit_mask"}},
             "references": {"images": len(refs), "last": bool(last), "video": bool(video), "mask": bool(mask_id)},
         }
 
-    warnings: list[dict] = []
-    if mode == "image":
-        guard_warns, guard_blocks = evaluate_image_guards(
-            normalized["prompt"], normalized["width"], normalized["height"], lint=lint_cfg, pose_guard=pose_guard_cfg,
-        )
-        warnings.extend(guard_warns)
-        if guard_blocks:
-            reasons = "；".join(f"{item['message']}{item.get('suggestion', '')}" for item in guard_blocks)
-            raise HarnessError("invalid_argument", message=reasons[:400], details={
-                "reason": reasons[:400],
-                "fields": ["spec.prompt"],
-                "violations": guard_blocks,
-            })
-        if normalized.get("engine") == "comfyui" and str((normalized.get("comfy") or {}).get("diffusion", {}).get("ext") or "").lower() == ".gguf":
-            probe = probe_backend_loadability(normalized, hf_token)
-            if probe.get("can_load") is False:
-                raise HarnessError("invalid_argument", message=probe.get("reason") or "GGUF 架构不受当前加载器支持", details={
-                    "reason": probe.get("reason") or "backend_incompatible",
-                    "fields": ["spec.comfy.diffusion"],
-                    "backend_probe": probe,
-                })
-        ref_count = len(normalized.get("reference_round_ids") or ()) or (1 if (normalized.get("has_image") or mask_id) else 0)
-        warnings.extend(assess_reference_support(normalized, ref_count, hf_token)["warnings"])
-
     operation = service.create(editor.scope, args.get("idempotency_key"), normalized, mask_id, retry_once=bool(args.get("retry_once")))
     editor.operation_ids.append(operation["operation_id"])
     result: dict[str, Any] = {"operation": operation, "operation_id": operation["operation_id"]}
-    if warnings:
-        result["warnings"] = warnings
     if args.get("auto_confirm"):
         policy = _agent_settings(editor.runtime)
         if policy.get("auto_confirm"):
@@ -514,8 +463,6 @@ def _normalize(raw, *, transient=False):
     payload = dict(raw)
     mode = payload["mode"]
     payload.pop("mask_id", None)
-    payload.pop("lint", None)
-    payload.pop("pose_guard", None)
     if mode == "image":
         for field in ("video_task", "video_reference_id", "video_round_id", "last_frame_round_id", "has_last_image"):
             payload.pop(field, None)

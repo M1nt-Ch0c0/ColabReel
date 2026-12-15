@@ -22,7 +22,6 @@ from ..errors import StateConflict
 from ..gallery import Store, probe_image_dimensions
 from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
 from ..generation.parameters import normalize_job
-from ..generation.prompt_guard import evaluate_image_guards
 from ..generation.masked_edit import source_image
 from ..generation.video_reference import VIDEO_TASKS, probe_reference_video
 from ..logs import redact_secrets
@@ -1384,14 +1383,6 @@ class WorkflowEngine:
                 prompt = str(sc.get("keyframe_prompt") or run.get("topic") or "").strip()
             width = int(cfg.get("width") or 1280)
             height = int(cfg.get("height") or 768)
-            guard_warns, guard_blocks = evaluate_image_guards(
-                prompt, width, height, lint=cfg.get("lint"), pose_guard=cfg.get("pose_guard"),
-            )
-            for warn in guard_warns:
-                self._append_run_log(run, f"⚠️ 第 {sc_idx} 镜提示词提醒：{warn['message']} {warn.get('suggestion', '')}")
-            if guard_blocks:
-                msg = "；".join(f"{b['message']}{b.get('suggestion', '')}" for b in guard_blocks)
-                raise ValueError(f"第 {sc_idx} 镜提示词未通过校验：{msg}")
             ref_blobs = self._collect_ref_blobs_from_sources(run, ref_sources, scene_index=sc_idx)
 
             raw_body: dict[str, Any] = {
@@ -1564,7 +1555,6 @@ class WorkflowEngine:
                 ref_count=len(override_images),
                 override_images=override_images,
                 conversation=conversation,
-                scene_lock=cfg.get("scene_lock"),
                 **({"video_task": task} if task else {}),
                 **({"has_last_image": True} if tail else {}),
             )
