@@ -114,6 +114,9 @@ def versions(torch, repo="MiniMaxAI/MiniMax-H3"):
     try:
         direct = json.loads(importlib.metadata.distribution("diffusers").read_text("direct_url.json") or "{}")
         result["diffusers_revision"] = direct.get("vcs_info", {}).get("commit_id")
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        pass
+    try:
         from huggingface_hub import try_to_load_from_cache
         index = try_to_load_from_cache(repo, "modular_model_index.json")
         result["checkpoint_revision"] = Path(index).parent.name if isinstance(index, str) else None
