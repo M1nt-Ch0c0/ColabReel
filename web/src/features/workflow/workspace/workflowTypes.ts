@@ -28,12 +28,18 @@ export interface ShotEditConflict {
   remoteVersion: number
   remoteGeneration: number
   remoteOutput?: Record<string, unknown>
+  orphaned?: boolean
+  shotNumber?: number
+}
+
+export interface FlushOptions {
+  flushActiveInput?: boolean
 }
 
 export interface RunSaveQueue {
   enqueue: (key: string, write: PendingWrite) => void
   remove: (key: string, expectedWrite?: PendingWrite) => void
-  flush: () => Promise<boolean>
+  flush: (options?: FlushOptions) => Promise<boolean>
   schedule: () => void
   hasPending: () => boolean
   status: SaveStatus
@@ -51,13 +57,14 @@ export type OutputShot = Partial<Record<ShotField, string>> & {
 
 export interface OutputEditor {
   change: (stepId: string, shot: OutputShot, field: EditablePrompt, text: string) => void
-  flush: () => Promise<boolean>
+  flush: (options?: FlushOptions) => Promise<boolean>
   receive: (update: RunShotUpdate, output?: Record<string, unknown>) => void
   flashes: Record<string, number>
   clearFlash: (key: string, version: number) => void
   selectShot: (stepId: string, id: string, n: number) => void
   conflicts: Record<string, ShotEditConflict>
   resolveConflict: (shortKey: string, mode: 'keepLocal' | 'useRemote') => Promise<void>
+  dismissOrphanedConflicts: (stepId?: string) => void
 }
 
 export const RUN_ZH: Record<RunStatus, string> = {

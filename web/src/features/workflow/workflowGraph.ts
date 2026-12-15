@@ -181,22 +181,219 @@ export function newNode(catalog: StepCatalogItem, steps: WfStep[], position?: Po
   return { id, type: catalog.type, name: catalog.label, enabled: true, pause_after: false, config, position }
 }
 
+const STEP_ID_RE = /^[A-Za-z0-9_-]{1,48}$/
+
+const ALL_SOURCE_TYPES: Record<string, readonly string[]> = Object.fromEntries(
+  Object.values(LEGACY_PORTS).flatMap(ports =>
+    Object.entries(ports).map(([field, spec]) => [field, spec.source_types]),
+  ),
+)
+
+export interface GraphValidationIssue {
+  code: 'upstream_invalid' | 'dependency_cycle'
+  step_id: string
+  field: string
+  source: string
+  message: string
+}
+
+function findCyclePath(
+  parents: ReadonlyMap<string, ReadonlySet<string>>,
+  remaining: readonly string[],
+): string[] {
+  const remainingSet = new Set(remaining)
+  for (const sid of remaining) {
+    if (parents.get(sid)?.has(sid)) return [sid, sid]
+  }
+  const visited = new Set<string>()
+  const path: string[] = []
+  const pathIndex = new Map<string, number>()
+
+  function dfs(node: string): string[] | null {
+    visited.add(node)
+    pathIndex.set(node, path.length)
+    path.push(node)
+    for (const parent of parents.get(node) ?? []) {
+      if (!remainingSet.has(parent)) continue
+      const idx = pathIndex.get(parent)
+      if (idx !== undefined) {
+        return [...path.slice(idx), parent]
+      }
+      if (!visited.has(parent)) {
+        const found = dfs(parent)
+        if (found) return found
+      }
+    }
+    path.pop()
+    pathIndex.delete(node)
+    return null
+  }
+
+  for (const sid of remaining) {
+    if (!visited.has(sid)) {
+      const found = dfs(sid)
+      if (found) return found
+    }
+  }
+  return [...remaining]
+}
+
 export function stepParents(steps: readonly WfStep[], catalog: Catalog): Map<string, Set<string>> {
   const nodes = new Map(steps.map(step => [step.id, step]))
   const parents = new Map<string, Set<string>>(steps.map(step => [step.id, new Set<string>()]))
   for (const step of steps) {
+    const specs = portSpecs(step.type, catalog)
     const stepInputs = sockets(step, steps as WfStep[], catalog)
     const deps = parents.get(step.id)!
     for (const sock of stepInputs) {
-      if (!sock.source || sock.source === step.id) continue
+      if (!sock.source) continue
       const upstream = nodes.get(sock.source)
       if (!upstream) continue
-      if (sock.template || accepts(step, sock.field, upstream, catalog)) {
+      if (sock.template || !!specs[sock.field]?.source_types.includes(upstream.type)) {
         deps.add(upstream.id)
       }
     }
   }
   return parents
+}
+
+export function validateWorkflowGraph(
+  steps: readonly WfStep[],
+  catalog: Catalog,
+): { ok: true; issues: [] } | { ok: false; message: string; issues: GraphValidationIssue[] } {
+  const issues: GraphValidationIssue[] = []
+  const pushIssue = (
+    step_id: string,
+    field: string,
+    source: string,
+    message: string,
+    code: GraphValidationIssue['code'] = 'upstream_invalid',
+  ) => {
+    issues.push({ code, step_id, field, source, message })
+  }
+
+  const nodes = new Map<string, WfStep>()
+  for (const step of steps) {
+    if (!step.id || !STEP_ID_RE.test(step.id)) {
+      pushIssue(step.id || '', '', '', `步骤 ID 无效：${step.id}`)
+      continue
+    }
+    if (nodes.has(step.id)) {
+      pushIssue(step.id, '', '', `步骤 ID 重复：${step.id}`)
+      continue
+    }
+    nodes.set(step.id, step)
+  }
+
+  const parents = new Map<string, Set<string>>([...nodes.keys()].map(id => [id, new Set<string>()]))
+
+  for (const step of steps) {
+    const sid = step.id
+    if (!parents.has(sid)) continue
+    const cfg = (step.config ?? {}) as Record<string, unknown>
+    const specs = portSpecs(step.type, catalog)
+    const allowedFields = new Set(Object.keys(specs))
+
+    // Reject populated port fields that do not exist on this step type.
+    for (const field of Object.keys(cfg)) {
+      if (Object.hasOwn(ALL_SOURCE_TYPES, field) && !allowedFields.has(field)) {
+        const val = cfg[field]
+        const nonEmpty = Array.isArray(val) ? val.length > 0 : Boolean(val)
+        if (nonEmpty) {
+          pushIssue(sid, field, '', `${sid}（${step.type}）没有输入端口 ${field}`)
+        }
+      }
+    }
+
+    // Validate active port fields and record parent edges (retaining self-edges for cycle detection).
+    for (const [field, spec] of activeFields(step, catalog)) {
+      if (!(field in cfg)) continue
+      const value = cfg[field]
+      let sources: unknown[]
+      if (field === 'clips_from') {
+        if (value === '' || value == null || (Array.isArray(value) && value.length === 0)) continue
+        if (Array.isArray(value)) sources = value
+        else if (typeof value === 'string') sources = [value]
+        else {
+          pushIssue(sid, field, '', `${sid}.${field} 需要上游步骤 ID 或步骤 ID 列表`)
+          continue
+        }
+      } else if (spec.multiple) {
+        if (value == null) continue
+        if (!Array.isArray(value)) {
+          pushIssue(sid, field, '', `${sid}.${field} 需要上游步骤 ID 列表`)
+          continue
+        }
+        sources = value
+      } else {
+        if (value === '' || value == null) continue
+        sources = [value]
+      }
+      for (const source of sources) {
+        if (typeof source !== 'string' || !STEP_ID_RE.test(source)) {
+          pushIssue(sid, field, '', `${sid}.${field} 需要有效的上游步骤 ID`)
+          continue
+        }
+        const upstream = nodes.get(source)
+        if (!upstream || !spec.source_types.includes(upstream.type)) {
+          const label = field === 'video_from' ? '上游视频步骤' : '上游步骤'
+          pushIssue(sid, field, source, `${sid}.${field} 引用的${label} ${source} 不存在或类型不符`)
+        } else {
+          parents.get(sid)!.add(source)
+        }
+      }
+    }
+
+    // Validate template references and record parent edges (retaining self-edges for cycle detection).
+    const tplFields = catalog?.find(c => c.type === step.type)?.template_fields ?? LEGACY_TEMPLATE_FIELDS[step.type] ?? []
+    for (const field of tplFields) {
+      const text = cfg[field]
+      if (typeof text !== 'string' || !text) continue
+      for (const match of text.matchAll(TEMPLATE)) {
+        const root = templateSource(match[1], step)
+        if (!root) continue
+        if (nodes.has(root)) {
+          parents.get(sid)!.add(root)
+        } else if (!['topic', 'vars', 'scene', 'scene_count'].includes(root)) {
+          pushIssue(sid, field, root, `${sid}.${field} 引用的步骤 ${root} 不存在`)
+        }
+      }
+    }
+  }
+
+  // Detect dependency cycles (including self-edges) using Kahn's algorithm.
+  const inDegree = new Map<string, number>()
+  const children = new Map<string, string[]>([...nodes.keys()].map(id => [id, []]))
+  for (const [sid, deps] of parents.entries()) {
+    inDegree.set(sid, deps.size)
+    for (const dep of deps) {
+      children.get(dep)?.push(sid)
+    }
+  }
+  const ready = [...nodes.keys()].filter(id => (inDegree.get(id) ?? 0) === 0)
+  let visitedCount = 0
+  while (ready.length) {
+    const sid = ready.shift()!
+    visitedCount++
+    for (const child of children.get(sid) ?? []) {
+      const nextDeg = (inDegree.get(child) ?? 0) - 1
+      inDegree.set(child, nextDeg)
+      if (nextDeg === 0) ready.push(child)
+    }
+  }
+  if (visitedCount !== nodes.size) {
+    const remaining = [...nodes.keys()].filter(id => (inDegree.get(id) ?? 0) > 0)
+    const cycle = findCyclePath(parents, remaining)
+    const last = cycle[cycle.length - 1] ?? remaining[0] ?? ''
+    const prev = cycle[cycle.length - 2] ?? last
+    pushIssue(last, '', prev, `工作流存在循环依赖：${cycle.join(' → ')}`, 'dependency_cycle')
+  }
+
+  if (issues.length) {
+    const uniqueMessages = [...new Set(issues.map(item => item.message))]
+    return { ok: false, message: uniqueMessages.join('。'), issues }
+  }
+  return { ok: true, issues: [] }
 }
 
 export function topologicalStepOrder(
@@ -229,7 +426,7 @@ export function topologicalStepOrder(
   }
   if (order.length !== steps.length) {
     const remaining = steps.filter(step => (inDegree.get(step.id) ?? 0) > 0).map(step => step.id)
-    return { order, cycle: remaining }
+    return { order, cycle: findCyclePath(parents, remaining) }
   }
   return { order, cycle: null }
 }

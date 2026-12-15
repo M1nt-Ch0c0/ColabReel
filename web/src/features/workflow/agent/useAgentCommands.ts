@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react'
+import { useCallback, useMemo, type Dispatch, type SetStateAction } from 'react'
 import { api, ApiError } from '../../../api/client'
 import type { AgentCommandCall, ChatImage, DshStatus } from '../../../api/types'
 import { useStore } from '../../../store/store'
@@ -11,7 +11,7 @@ interface UseAgentCommandsArgs {
   dsh: DshStatus | null
   busy: boolean
   scopeReady: boolean
-  setInput: (value: string) => void
+  setInput: Dispatch<SetStateAction<string>>
   fill: (text: string, opts?: { force?: boolean }) => void
   restoreImages: (images: ChatImage[]) => void
   send: (text: string, consumeDraft?: boolean, command?: AgentCommandCall, images?: ChatImage[]) => Promise<void>
@@ -58,25 +58,26 @@ export function useAgentCommands({
   const commands = useMemo(() => buildCommands(dsh?.commands), [dsh?.commands])
 
   const handleCommand = useCallback(async (cmd: SlashCommand, args: string) => {
+    const clearSlashInput = () => setInput(prev => (prev.trimStart().startsWith('/') ? '' : prev))
     if (cmd.source === 'app') {
       switch (cmd.name) {
         case 'new':
           if (!scopeReady) return
-          setInput('')
+          clearSlashInput()
           onNewSession()
           return
         case 'clear':
           if (!scopeReady) return
-          setInput('')
+          clearSlashInput()
           if (busy) setPending({ kind: 'clear' })
           else setClearConfirm(true)
           return
         case 'history':
-          setInput('')
+          clearSlashInput()
           setDrawerOpen(true)
           return
         case 'model': {
-          setInput('')
+          clearSlashInput()
           const q = args.trim()
           if (!q) {
             setModelQuery('')
@@ -100,16 +101,16 @@ export function useAgentCommands({
           return
         }
         case 'settings':
-          setInput('')
+          clearSlashInput()
           selectTab('settings')
           return
         case 'stop':
           if (!scopeReady) return
-          setInput('')
+          clearSlashInput()
           void stop()
           return
         case 'help':
-          setInput('')
+          clearSlashInput()
           setHelpNote(true)
           requestImmediateScroll()
           return

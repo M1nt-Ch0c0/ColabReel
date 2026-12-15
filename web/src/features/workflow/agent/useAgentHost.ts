@@ -18,9 +18,10 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
   const [savingSettings, setSavingSettings] = useState(false)
   const [retryingConnect, setRetryingConnect] = useState(false)
 
-  // Separate read and mutation generations so tab-switch GETs can never discard an in-flight PATCH.
+  // Separate read and mutation generations so tab-switch GETs can never discard or overwrite a PATCH.
   const getSeqRef = useRef(0)
   const patchSeqRef = useRef(0)
+  const inFlightGetsRef = useRef(0)
   const mountedRef = useRef(true)
   const agentSettingsRef = useRef<AgentSettings | null>(agentSettings)
   agentSettingsRef.current = agentSettings
@@ -33,11 +34,12 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
   const loadSettings = useCallback(async () => {
     const getSeq = ++getSeqRef.current
     const patchEpoch = patchSeqRef.current
+    inFlightGetsRef.current++
     setLoadingSettings(prev => prev || !agentSettingsRef.current)
     try {
       const res = await api.wf.agentSettings()
       if (!mountedRef.current) return
-      // Never let a read started before a newer mutation overwrite the committed PATCH state.
+      // Never let a read started before or during a PATCH overwrite the committed PATCH state.
       if (getSeq === getSeqRef.current && patchEpoch === patchSeqRef.current) {
         setAgentSettings(res)
         setSettingsError(false)
@@ -47,7 +49,8 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
         setSettingsError(true)
       }
     } finally {
-      if (mountedRef.current && getSeq === getSeqRef.current) {
+      inFlightGetsRef.current = Math.max(0, inFlightGetsRef.current - 1)
+      if (mountedRef.current && inFlightGetsRef.current === 0) {
         setLoadingSettings(false)
       }
     }
@@ -86,10 +89,14 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
 
   const updateAgentSettings = useCallback(async (patch: AgentSettingsPatch) => {
     const patchSeq = ++patchSeqRef.current
+    // Invalidate reads started before this PATCH.
+    ++getSeqRef.current
     setSavingSettings(true)
     try {
       const next = await api.wf.updateAgentSettings(patch)
       if (mountedRef.current && patchSeq === patchSeqRef.current) {
+        // Invalidate any GET started while this PATCH was in flight so a delayed GET cannot revert it.
+        ++getSeqRef.current
         setAgentSettings(next)
         setSettingsError(false)
       }

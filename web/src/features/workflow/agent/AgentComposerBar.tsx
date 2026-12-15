@@ -58,6 +58,7 @@ export function AgentComposerBar({
       onCommand={onCommand}
       onStop={onStop}
       slashOpen={slashOpen}
+      suppressSlashAutoOpen={modelOpen}
       onSlashOpenChange={openNext => {
         if (openNext) onModelOpenChange(false)
         onSlashOpenChange(openNext)

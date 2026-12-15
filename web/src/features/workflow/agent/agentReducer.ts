@@ -50,7 +50,7 @@ export type AgentAction =
   | { type: 'TURN_SERVER_STARTED'; turnId: string }
   | { type: 'TURN_STOP_REQUESTED'; turnId: string; conversationKey: string; scopeKey: string }
   | { type: 'TURN_STOP_RETRY'; turnId: string }
-  | { type: 'TURN_STOP_FAILED'; turnId: string }
+  | { type: 'TURN_STOP_FAILED'; turnId: string; hasLocalStream?: boolean }
   | { type: 'TURN_DETACHED'; turnId: string; handoff?: DetachedTurn }
   | { type: 'TURN_RECONCILING'; turnId: string }
   | { type: 'TURN_SETTLED'; turnId: string; phase: Extract<TurnPhase, 'completed' | 'stopped' | 'failed' | 'stale' | 'idle'> }
@@ -325,7 +325,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         ...state,
         turn: {
           ...state.turn,
-          phase: state.exchanges.some(r => r.id === action.turnId && r.fresh && r.state === 'working')
+          phase: (action.hasLocalStream ?? state.exchanges.some(r => r.id === action.turnId && r.fresh && r.state === 'working'))
             ? 'streaming'
             : 'reconciling',
         },

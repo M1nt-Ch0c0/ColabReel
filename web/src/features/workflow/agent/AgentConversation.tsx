@@ -48,6 +48,7 @@ export interface AgentConversationProps {
   pending: PendingAction | null
   drawerOpen: boolean
   clearConfirm: boolean
+  scopeResolveError?: boolean
   composer: {
     ref: RefObject<HTMLTextAreaElement | null>
     value: string
@@ -97,6 +98,7 @@ export interface AgentConversationProps {
     onConfirmPending: () => void
     onCancelClear: () => void
     onConfirmClear: () => void
+    onRetryResolveScope?: () => void
   }
 }
 
@@ -104,7 +106,7 @@ export function AgentConversation({
   binding, step, selectedShot, preview, activeKey, activeToken, dsh, connected,
   retryingConnect, autoConfirmEnabled, conversationReady, displayExchanges, displayOperations,
   opLayout, carriedIdSet, emptyHeading, choices, helpNote, commands, commandState,
-  locked, busy, stopping, syncStalled, pending, drawerOpen, clearConfirm,
+  locked, busy, stopping, syncStalled, pending, drawerOpen, clearConfirm, scopeResolveError,
   composer, scroll, actions,
 }: AgentConversationProps) {
   const reduce = useReducedMotion()
@@ -256,11 +258,13 @@ export function AgentConversation({
             drawerOpen={drawerOpen}
             clearConfirm={clearConfirm}
             showOfflineBar={showOfflineBar}
+            scopeResolveError={scopeResolveError}
             onCancelPending={actions.onCancelPending}
             onConfirmPending={actions.onConfirmPending}
             onCancelClear={actions.onCancelClear}
             onConfirmClear={actions.onConfirmClear}
             onOpenHostSettings={actions.onOpenHostSettings}
+            onRetryResolveScope={actions.onRetryResolveScope}
           />
         }
       />

@@ -90,6 +90,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   shownRef.current = { open, tab, drawerOpen: session.drawerOpen, preview: !!session.preview }
 
   const conversationReady = !!session.preview || !scopeKey || !session.activeKey
+    || session.scopeResolveError
     || state.conversationLoadedKey === session.activeKey || state.exchanges.length > 0
 
   const carriedRows = useMemo(() => selectCarriedRows({
@@ -128,6 +129,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   const turn = useAgentTurn({
     scopeKey, activeKeyRef: session.activeKeyRef, scopeReadyRef,
+    sessionTransitioningRef: session.sessionTransitioningRef,
     latestBinding, selected, selectedShot, stateRef, dispatch, busy,
     preview: session.preview, setPreview: session.setPreview, setInput, setUnread, shownRef,
     chatImages, rememberOperations: ops.rememberOperations, prunePinnedBottom: ops.prunePinnedBottom,
@@ -170,7 +172,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   requestImmediateScrollRef.current = scroll.requestImmediateScroll
 
   const { commands, handleCommand, handleErrorAction } = useAgentCommands({
-    dsh: host.dsh, busy, scopeReady, setInput, fill, restoreImages: chatImages.restore, send: turn.send, stop: turn.stop,
+    dsh: host.dsh, busy, scopeReady: scopeReady && !session.sessionTransitioning, setInput, fill, restoreImages: chatImages.restore, send: turn.send, stop: turn.stop,
     selectTab, setDrawerOpen: session.setDrawerOpen, setPending: session.setPending,
     setClearConfirm: session.setClearConfirm, setHelpNote: session.setHelpNote,
     setSlashOpen, setModelOpen, setModelQuery, requestImmediateScroll: scroll.requestImmediateScroll,
@@ -208,7 +210,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       if (target?.matches('input, textarea, select')) return
       if (locked || session.preview || !host.connected || tab !== 'chat' || session.drawerOpen) return
       event.preventDefault()
-      setInput('/'); setSlashOpen(true)
+      if (!input) setInput('/')
+      setModelOpen(false)
+      setSlashOpen(true)
       requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }))
     }
   }
@@ -263,7 +267,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
           <AgentHeader
             titleId={titleId} drawerId={drawerId} tab={tab} dock={dock.dock} sheetTop={dock.sheetTop}
-            drawerOpen={session.drawerOpen} historyBtnRef={historyBtnRef} onSelectTab={selectTab}
+            drawerOpen={session.drawerOpen} sessionBusy={session.sessionTransitioning || !scopeReady}
+            historyBtnRef={historyBtnRef} onSelectTab={selectTab}
             onToggleDrawer={() => { dismissPopovers(); session.setDrawerOpen(v => !v) }}
             onNewSession={session.handleNewSessionClick} onMoveAside={dock.moveAside}
             onResetDock={dock.resetDock} onClose={dock.closePanel}
@@ -273,7 +278,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           <SessionHistoryDrawer
             id={drawerId} open={session.drawerOpen} scopeKey={scopeKey} activeKey={session.activeKey}
             sessions={session.sessionsHook.sessions} failed={session.sessionsHook.failed} pending={session.pending}
-            onRetry={() => void session.sessionsHook.reload()}
+            onRetry={() => { if (session.scopeResolveError) session.retryResolveScope(); void session.sessionsHook.reload() }}
             onClose={() => { session.setDrawerOpen(false); requestAnimationFrame(() => historyBtnRef.current?.focus({ preventScroll: true })) }}
             onNew={session.handleNewSessionClick} onOpen={s => void session.handleOpenSession(s)}
             onDelete={session.handleDeleteSession} onConfirmPending={session.handleConfirmPending}
@@ -300,13 +305,14 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 displayExchanges={displayExchanges} displayOperations={displayOperations} opLayout={opLayout}
                 carriedIdSet={carriedIdSet} emptyHeading={selectEmptyHeading(binding.workspace, step)}
                 choices={selectSuggestions(binding.workspace, step)} helpNote={session.helpNote} commands={commands}
-                commandState={{ busy, locked, connected: host.connected, previewing: !!session.preview, empty: !state.exchanges.length && !ops.operations.length, resolving: !scopeReady }}
+                commandState={{ busy, locked, connected: host.connected, previewing: !!session.preview, empty: !state.exchanges.length && !ops.operations.length, resolving: !scopeReady || session.sessionTransitioning }}
                 locked={locked} busy={busy} stopping={stopping} syncStalled={ops.syncStalled}
                 pending={session.pending} drawerOpen={session.drawerOpen} clearConfirm={session.clearConfirm}
+                scopeResolveError={session.scopeResolveError}
                 composer={{
                   ref: composerRef, value: input, images: chatImages, slashOpen, modelOpen, modelQuery,
                   disabled: locked || !!session.preview || !host.connected,
-                  submitDisabled: !scopeReady,
+                  submitDisabled: !scopeReady || session.sessionTransitioning,
                   placeholder: session.preview ? chat.composer.placeholderPreview : !host.connected ? chat.composer.placeholderOffline : step ? chat.composer.placeholderStep : chat.composer.placeholder,
                   onChange: setInput, onSubmit: text => void turn.send(text, true, undefined, chatImages.entries.flatMap(e => (e.image ? [e.image] : []))),
                   onCommand: (cmd, args) => void handleCommand(cmd, args), onStop: () => void turn.stop(),
@@ -319,7 +325,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 }}
                 actions={{
                   onClearSelection: clearSelection, onOpenSettingsTab: () => selectTab('settings'),
-                  onOpenHostSettings: host.openHostSettings, onRetryConnect: () => void host.retryConnect(),
+                  onOpenHostSettings: host.openHostSettings,
+                  onRetryConnect: () => { if (session.scopeResolveError) session.retryResolveScope(); void host.retryConnect() },
+                  onRetryResolveScope: session.retryResolveScope,
                   onExitPreview: () => session.setPreview(null), onOpenAndContinue: s => void session.handleOpenAndContinue(s),
                   onFillSuggestion: fill, onCloseHelpNote: () => session.setHelpNote(false),
                   onBeforeWrite: () => latestBinding.current.beforeSend?.() ?? Promise.resolve(true),

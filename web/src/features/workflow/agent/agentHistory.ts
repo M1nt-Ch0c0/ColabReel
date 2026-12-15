@@ -250,7 +250,13 @@ export function mergeHistory(
         before.set(row.id, pending)
         pending = []
       }
-    } else if (!row.fresh && row.state === 'working' && !writing && !unresolvedDetachedIds?.has(row.id)) {
+    } else if (
+      !row.fresh
+      && row.id !== activeStreamingTurnId
+      && row.state === 'working'
+      && !writing
+      && !unresolvedDetachedIds?.has(row.id)
+    ) {
       pending.push({
         ...row,
         state: 'error',
@@ -281,8 +287,8 @@ export function mergeHistory(
 
     const serverIsTerminal = row.state !== 'working'
     const isActivelyStreaming = activeStreamingTurnId === row.id && !reconcileTurnIds?.has(row.id)
-    const preserveFreshWorking = !!own?.fresh
-      && (row.state === 'working' || (own.state === 'working' && isActivelyStreaming))
+    const preserveActiveWorking = (isActivelyStreaming && own?.state === 'working')
+      || (!!own?.fresh && row.state === 'working')
 
     let merged: Exchange
     if (
@@ -290,7 +296,7 @@ export function mergeHistory(
         own.state === 'stale'
         || (own.state === 'error' && (row.state === 'error' || (row.state === 'done' && (row.editor_saved === false || !!row.editor_error_code))))
         || (own.state === 'stopped' && row.state === 'stopped')
-        || preserveFreshWorking
+        || preserveActiveWorking
       )
     ) {
       merged = {
@@ -303,7 +309,9 @@ export function mergeHistory(
         editor_conflict: row.editor_conflict ?? own.editor_conflict,
         editor_revision: row.editor_revision ?? own.editor_revision,
         editor_error_code: row.editor_error_code ?? own.editor_error_code,
-        questions: (own.fresh && own.state === 'working' && !serverIsTerminal) ? own.questions : (questions ?? own.questions),
+        questions: ((own.fresh || isActivelyStreaming) && own.state === 'working' && !serverIsTerminal)
+          ? own.questions
+          : (questions ?? own.questions),
       }
     } else {
       merged = normalizeExchangeEditorOutcome({

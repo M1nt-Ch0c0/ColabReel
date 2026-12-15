@@ -2,13 +2,16 @@ import { ChevronRight, CircleAlert, Pause, Play, Save, Square } from 'lucide-rea
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { api } from '../../../api/client'
 import type { WfRun } from '../../../api/types'
-import { cx } from '../../../lib/util'
+import { copyText, cx } from '../../../lib/util'
+import { useStore } from '../../../store/store'
 import { expand, instant } from '../../../ui/motion'
 import { AGENT_COPY as C } from '../agentCopy'
 import type { RunAction } from '../WorkflowAssets'
 import { FinalCut } from './FinalCut'
 import { WorkflowTopic } from './WorkflowTopic'
-import { jumpToSection, RUN_TAG, RUN_ZH, type RunConflictState, type SaveStatus } from './workflowTypes'
+import {
+  jumpToSection, RUN_TAG, RUN_ZH, type RunConflictState, type SaveStatus, type ShotEditConflict,
+} from './workflowTypes'
 
 interface RunHeaderProps {
   run: WfRun
@@ -18,12 +21,14 @@ interface RunHeaderProps {
   activeProgressText: string
   configSave: SaveStatus
   conflict: RunConflictState | null
+  orphanedShotConflicts: ShotEditConflict[]
   logOpen: boolean
   reviewStepId: string | null
   finalRid?: string
   onTopicChange: (value: string) => void
   onFlush: () => void
   onResolveConflict: (mode: 'rebase' | 'overwrite' | 'discard') => void
+  onDismissOrphanedShots: () => void
   onToggleLog: () => void
   onOpenSaveTpl: () => void
   onAct: RunAction
@@ -32,11 +37,12 @@ interface RunHeaderProps {
 }
 
 export function RunHeader({
-  run, topic, done, running, activeProgressText, configSave, conflict, logOpen,
-  reviewStepId, finalRid, onTopicChange, onFlush, onResolveConflict, onToggleLog, onOpenSaveTpl,
-  onAct, onReviewStep, getRevision,
+  run, topic, done, running, activeProgressText, configSave, conflict, orphanedShotConflicts,
+  logOpen, reviewStepId, finalRid, onTopicChange, onFlush, onResolveConflict,
+  onDismissOrphanedShots, onToggleLog, onOpenSaveTpl, onAct, onReviewStep, getRevision,
 }: RunHeaderProps) {
   const reduce = useReducedMotion()
+  const toast = useStore(s => s.toast)
 
   return (
     <div className="run-head glass">
@@ -101,6 +107,30 @@ export function RunHeader({
               </button>
               <button type="button" className="btn sm ghost" onClick={() => onResolveConflict('discard')}>
                 {C.conflict.discard}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {orphanedShotConflicts.length > 0 && !running && (
+        <div className="conflict-bar" role="status">
+          <div className="warnbox">
+            <CircleAlert size={14} />
+            <span className="grow">{C.conflict.orphanedRunTitle(orphanedShotConflicts.length)}</span>
+            <div className="conflict-actions">
+              <button
+                type="button"
+                className="btn sm"
+                onClick={async () => {
+                  const text = orphanedShotConflicts.map(item => item.localValue).filter(Boolean).join('\n\n')
+                  const ok = await copyText(text)
+                  toast(ok ? C.toast.copied : C.toast.copyFailed, ok ? 'ok' : 'err')
+                }}
+              >
+                {C.conflict.copyLocal}
+              </button>
+              <button type="button" className="btn sm ghost" onClick={onDismissOrphanedShots}>
+                {C.conflict.discardOrphaned}
               </button>
             </div>
           </div>

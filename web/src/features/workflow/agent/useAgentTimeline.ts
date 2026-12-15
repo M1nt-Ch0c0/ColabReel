@@ -10,6 +10,140 @@ import {
   snapshotFingerprint, unwrapAppliedEditor, type AgentBinding, type AgentTab, type DetachedTurn,
   type PreviewState,
 } from './agentTypes'
+import type { EditorSnapshot } from '../../../api/types'
+
+export async function reconcileDetachedOutcome({
+  row, handoff, activeKeyRef, latestBinding, dispatch, handledRemoteEditors, preRefreshed,
+}: {
+  row: SavedAgentExchange
+  handoff: DetachedTurn
+  activeKeyRef: RefObject<string>
+  latestBinding: RefObject<AgentBinding>
+  dispatch: Dispatch<AgentAction>
+  handledRemoteEditors: RefObject<Set<string>>
+  preRefreshed?: EditorSnapshot
+}): Promise<void> {
+  if (row.state !== 'done' || activeKeyRef.current !== handoff.key) return
+  if (handledRemoteEditors.current.has(row.id)) return
+
+  const outcome = resolveEditorOutcome({
+    runId: handoff.runId,
+    workspace: handoff.workspace,
+    attached: false,
+    outcome: row,
+    editor: row.editor,
+    baseRevision: null,
+  })
+
+  // Unsaved workflow draft path
+  if (!handoff.runId && !handoff.workspace) {
+    if (outcome.kind === 'none' && !row.run_request) return
+    handledRemoteEditors.current.add(row.id)
+    const current = latestBinding.current
+    if (current.runId || current.workspace || activeKeyRef.current !== handoff.key) return
+    if (outcome.kind === 'conflict') {
+      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale', editor_conflict: true } })
+      return
+    }
+    if (outcome.kind === 'error') {
+      dispatch({
+        type: 'AMEND_EXCHANGE',
+        id: row.id,
+        patch: { state: 'error', error: { code: outcome.code }, editor_error_code: outcome.code },
+      })
+      return
+    }
+    const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
+    if (current.locked || !isEditorUnchanged(handoff.baseToken, currentToken) || current.status !== handoff.status) {
+      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
+      return
+    }
+    const appliedResult = outcome.kind === 'apply_draft'
+      ? unwrapAppliedEditor(await current.apply(outcome.editor, null))
+      : { editor: current.editor, token: currentToken }
+    const next = appliedResult.editor
+    const committedToken = appliedResult.token
+      ?? latestBinding.current.getEditorToken?.()
+      ?? captureEditorToken(latestBinding.current)
+    if (activeKeyRef.current === handoff.key) {
+      dispatch({
+        type: 'AMEND_EXCHANGE',
+        id: row.id,
+        patch: {
+          applied: outcome.kind === 'apply_draft'
+            ? (sceneCountLabel(handoff.baseEditor, next) ?? C.agent.applied.workflow)
+            : undefined,
+          action: row.run_request ?? undefined,
+          editorToken: editorTokenKey({
+            editorRevision: committedToken.editorRevision,
+            localEditSequence: committedToken.localEditSequence,
+            fingerprint: snapshotFingerprint(next),
+          }),
+        },
+      })
+    }
+    return
+  }
+
+  // Saved run path
+  if (!handoff.runId) return
+  handledRemoteEditors.current.add(row.id)
+  const refreshed = preRefreshed ?? (await latestBinding.current.refresh?.().catch(() => undefined))
+  if (activeKeyRef.current !== handoff.key) return
+
+  if (outcome.kind === 'conflict') {
+    dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale', editor_conflict: true } })
+    return
+  }
+  if (outcome.kind === 'error') {
+    dispatch({
+      type: 'AMEND_EXCHANGE',
+      id: row.id,
+      patch: { state: 'error', error: { code: outcome.code }, editor_error_code: outcome.code },
+    })
+    return
+  }
+  const current = latestBinding.current
+  const liveToken = current.getEditorToken?.() ?? captureEditorToken(current)
+  if (outcome.kind === 'saved') {
+    const applied = refreshed
+      ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? C.agent.applied.workflow)
+      : C.agent.applied.workflow
+    const canExposeRunAction = !!row.run_request
+      && !current.locked
+      && current.status === handoff.status
+      && (!outcome.revision || !liveToken.editorRevision || liveToken.editorRevision === outcome.revision)
+    dispatch({
+      type: 'AMEND_EXCHANGE',
+      id: row.id,
+      patch: {
+        applied,
+        ...(canExposeRunAction ? { action: row.run_request } : {}),
+        editorToken: editorTokenKey({
+          editorRevision: outcome.revision ?? liveToken.editorRevision,
+          localEditSequence: liveToken.localEditSequence,
+          fingerprint: snapshotFingerprint(refreshed ?? current.editor),
+        }),
+      },
+    })
+    return
+  }
+  if (row.run_request) {
+    // Historical/no-edit exchange: verify handoff token and run status before exposing run_request.
+    if (current.locked || !isEditorUnchanged(handoff.baseToken, liveToken) || current.status !== handoff.status) {
+      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
+      return
+    }
+    dispatch({
+      type: 'AMEND_EXCHANGE',
+      id: row.id,
+      patch: {
+        action: row.run_request,
+        editorToken: editorTokenKey(liveToken),
+      },
+    })
+  }
+}
 
 interface UseAgentTimelineArgs {
   scopeKey: string
@@ -150,7 +284,13 @@ export function useAgentTimeline({
         }
 
         // Avoid dropping detached tracking on a single early empty poll; require two consecutive quiet polls.
-        if (!writing) {
+        if (writing) {
+          for (const [turnId, handoff] of Object.entries(detachedMap)) {
+            if (handoff.key === activeKey) {
+              missingPollCountRef.current.delete(turnId)
+            }
+          }
+        } else {
           for (const [turnId, handoff] of Object.entries(detachedMap)) {
             if (handoff.key === activeKey && !visibleSaved.some(row => row.id === turnId)) {
               const misses = (missingPollCountRef.current.get(turnId) ?? 0) + 1
@@ -184,61 +324,15 @@ export function useAgentTimeline({
 
         // Handle detached outcomes for unsaved drafts immediately.
         for (const { row, handoff } of resolvedDetached) {
-          if (row.state !== 'done' || handledRemoteEditors.current.has(row.id)) continue
           if (handoff.runId || handoff.workspace) continue
-          const outcome = resolveEditorOutcome({
-            runId: handoff.runId,
-            workspace: handoff.workspace,
-            attached: false,
-            outcome: row,
-            editor: row.editor,
-            baseRevision: null,
+          await reconcileDetachedOutcome({
+            row,
+            handoff,
+            activeKeyRef,
+            latestBinding,
+            dispatch,
+            handledRemoteEditors,
           })
-          if (outcome.kind === 'none' && !row.run_request) continue
-          handledRemoteEditors.current.add(row.id)
-          const current = latestBinding.current
-          if (current.runId || current.workspace || activeKeyRef.current !== handoff.key) continue
-          if (outcome.kind === 'conflict') {
-            dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale', editor_conflict: true } })
-            continue
-          }
-          if (outcome.kind === 'error') {
-            dispatch({
-              type: 'AMEND_EXCHANGE',
-              id: row.id,
-              patch: { state: 'error', error: { code: outcome.code }, editor_error_code: outcome.code },
-            })
-            continue
-          }
-          const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
-          if (current.locked || !isEditorUnchanged(handoff.baseToken, currentToken) || current.status !== handoff.status) {
-            dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
-            continue
-          }
-          const appliedResult = outcome.kind === 'apply_draft'
-            ? unwrapAppliedEditor(await current.apply(outcome.editor, null))
-            : { editor: current.editor, token: current.getEditorToken?.() ?? captureEditorToken(current) }
-          const next = appliedResult.editor
-          const committedToken = appliedResult.token
-            ?? latestBinding.current.getEditorToken?.()
-            ?? captureEditorToken(latestBinding.current)
-          if (activeKeyRef.current === handoff.key) {
-            dispatch({
-              type: 'AMEND_EXCHANGE',
-              id: row.id,
-              patch: {
-                applied: outcome.kind === 'apply_draft'
-                  ? (sceneCountLabel(handoff.baseEditor, next) ?? C.agent.applied.workflow)
-                  : undefined,
-                action: row.run_request ?? undefined,
-                editorToken: editorTokenKey({
-                  editorRevision: committedToken.editorRevision,
-                  localEditSequence: committedToken.localEditSequence,
-                  fingerprint: snapshotFingerprint(next),
-                }),
-              },
-            })
-          }
         }
 
         const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperations.has(id))
@@ -270,57 +364,16 @@ export function useAgentTimeline({
 
           const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
           for (const { row, handoff } of resolvedDetached) {
-            if (row.state !== 'done' || !handoff.runId || activeKeyRef.current !== handoff.key) continue
-            if (handledRemoteEditors.current.has(row.id)) continue
-            handledRemoteEditors.current.add(row.id)
-
-            const outcome = resolveEditorOutcome({
-              runId: handoff.runId,
-              workspace: handoff.workspace,
-              attached: false,
-              outcome: row,
-              editor: row.editor,
-              baseRevision: null,
+            if (!handoff.runId) continue
+            await reconcileDetachedOutcome({
+              row,
+              handoff,
+              activeKeyRef,
+              latestBinding,
+              dispatch,
+              handledRemoteEditors,
+              preRefreshed: refreshed ?? undefined,
             })
-
-            if (outcome.kind === 'conflict') {
-              dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale', editor_conflict: true } })
-            } else if (outcome.kind === 'error') {
-              dispatch({
-                type: 'AMEND_EXCHANGE',
-                id: row.id,
-                patch: { state: 'error', error: { code: outcome.code }, editor_error_code: outcome.code },
-              })
-            } else if (outcome.kind === 'saved') {
-              const applied = refreshed
-                ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? C.agent.applied.workflow)
-                : C.agent.applied.workflow
-              const liveToken = latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current)
-              dispatch({
-                type: 'AMEND_EXCHANGE',
-                id: row.id,
-                patch: {
-                  applied,
-                  ...(row.run_request ? { action: row.run_request } : {}),
-                  editorToken: editorTokenKey({
-                    editorRevision: outcome.revision ?? liveToken.editorRevision,
-                    localEditSequence: liveToken.localEditSequence,
-                    fingerprint: snapshotFingerprint(refreshed ?? latestBinding.current.editor),
-                  }),
-                },
-              })
-            } else if (row.run_request) {
-              // Historical/no-edit exchange: attach run_request without fabricating an applied badge.
-              const liveToken = latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current)
-              dispatch({
-                type: 'AMEND_EXCHANGE',
-                id: row.id,
-                patch: {
-                  action: row.run_request,
-                  editorToken: editorTokenKey(liveToken),
-                },
-              })
-            }
           }
         }
       } catch {

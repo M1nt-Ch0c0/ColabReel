@@ -17,6 +17,7 @@ import {
   snapshotFingerprint, unwrapAppliedEditor, type AgentBinding, type DetachedTurn, type EditorToken,
   type PreviewState,
 } from './agentTypes'
+import { reconcileDetachedOutcome } from './useAgentTimeline'
 
 const STOP_HTTP_TIMEOUT_MS = 5000
 const STOP_STREAM_GRACE_MS = 1000
@@ -30,6 +31,8 @@ interface ActiveStreamState {
   preDispatchAborted: boolean
   stopAccepted: boolean
   stopGraceAborted: boolean
+  retired: boolean
+  handoff?: DetachedTurn
   key: string
 }
 
@@ -37,6 +40,7 @@ interface UseAgentTurnArgs {
   scopeKey: string
   activeKeyRef: RefObject<string>
   scopeReadyRef: RefObject<boolean>
+  sessionTransitioningRef: RefObject<boolean>
   latestBinding: RefObject<AgentBinding>
   selected: string
   selectedShot?: { id: string; n: number }
@@ -74,7 +78,7 @@ function waitCancellable(ms: number, signal: AbortSignal): Promise<boolean> {
 }
 
 export function useAgentTurn({
-  scopeKey, activeKeyRef, scopeReadyRef, latestBinding, selected, selectedShot,
+  scopeKey, activeKeyRef, scopeReadyRef, sessionTransitioningRef, latestBinding, selected, selectedShot,
   stateRef, dispatch, busy, preview, setPreview, setInput, setUnread, shownRef,
   chatImages, rememberOperations, prunePinnedBottom, triggerOpsSync, triggerTimelineSync,
   upsertSession, reloadSessions, handledRemoteEditors,
@@ -109,7 +113,15 @@ export function useAgentTurn({
   ) => {
     const chat = C.agent
     const message = text.trim() || (images.length ? chat.composer.imagePrompt : '')
-    if (!message || busy || requestRef.current || latestBinding.current.locked || preview || !scopeReadyRef.current) {
+    if (
+      !message
+      || busy
+      || requestRef.current
+      || latestBinding.current.locked
+      || preview
+      || !scopeReadyRef.current
+      || sessionTransitioningRef.current
+    ) {
       return
     }
 
@@ -126,6 +138,7 @@ export function useAgentTurn({
       preDispatchAborted: false,
       stopAccepted: false,
       stopGraceAborted: false,
+      retired: false,
       key: targetKey,
     }
     requestRef.current = active
@@ -177,6 +190,7 @@ export function useAgentTurn({
       if (base.locked) throw new ApiError(409, '', 'busy')
       baseToken = base.getEditorToken?.() ?? captureEditorToken(base)
       baseSnapshot = { baseEditor: base.editor, status: base.status, runId: base.runId, workspace: base.workspace }
+      active.handoff = { id, key: targetKey, baseToken, ...baseSnapshot }
       active.dispatched = true
       dispatch({ type: 'TURN_STREAMING', turnId: id })
 
@@ -263,6 +277,7 @@ export function useAgentTurn({
       })
 
       // Server delivered terminal `done` event — cancel any pending stop grace timer.
+      if (active.retired) return
       clearStopResources()
       active.controller.signal.throwIfAborted()
 
@@ -479,6 +494,7 @@ export function useAgentTurn({
         latestBinding.current.openRun(openRunId, { fromKey: targetKey, exchanges: handoffRows })
       }
     } catch (failure) {
+      if (active.retired) return
       clearStopResources()
       const error = failure instanceof ApiError ? failure : undefined
       const isAbort = active.controller.signal.aborted
@@ -510,6 +526,27 @@ export function useAgentTurn({
               writing: !!timeline.writing,
               revision: timeline.revision,
             })
+            if (serverRow.state === 'done') {
+              void useStore.getState().loadWf()
+              void useStore.getState().loadRounds()
+              void useStore.getState().refresh()
+              triggerOpsSync()
+              const handoff = active.handoff ?? (baseToken && baseSnapshot
+                ? { id, key: targetKey, baseToken, ...baseSnapshot }
+                : undefined)
+              if (handoff) {
+                await reconcileDetachedOutcome({
+                  row: serverRow,
+                  handoff,
+                  activeKeyRef,
+                  latestBinding,
+                  dispatch,
+                  handledRemoteEditors,
+                })
+              } else {
+                await latestBinding.current.refresh?.().catch(() => undefined)
+              }
+            }
             settledPhase = serverRow.state === 'done' ? 'completed' : serverRow.state === 'stopped' ? 'stopped' : 'failed'
             return
           }
@@ -640,7 +677,7 @@ export function useAgentTurn({
       }
     } finally {
       if (requestRef.current === active) requestRef.current = null
-      if (!detached && isCurrentSession()) {
+      if (!active.retired && !detached && isCurrentSession()) {
         if (!alreadyReconciled) {
           dispatch({ type: 'CANCEL_OPEN_QUESTIONS', id })
           dispatch({ type: 'TURN_SETTLED', turnId: id, phase: settledPhase })
@@ -657,8 +694,8 @@ export function useAgentTurn({
   }, [
     activeKeyRef, busy, chatImages, clearStopResources, dispatch, handledRemoteEditors,
     latestBinding, preview, prunePinnedBottom, reloadSessions, rememberOperations, scopeKey,
-    scopeReadyRef, selected, selectedShot, setInput, setPreview, setUnread, shownRef, stateRef,
-    toast, triggerOpsSync, triggerTimelineSync, upsertSession,
+    scopeReadyRef, selected, selectedShot, sessionTransitioningRef, setInput, setPreview, setUnread,
+    shownRef, stateRef, toast, triggerOpsSync, triggerTimelineSync, upsertSession,
   ])
 
   const stop = useCallback(async () => {
@@ -750,6 +787,16 @@ export function useAgentTurn({
           const visibleSaved = timeline.exchanges.filter(row => !row.background)
           const row = visibleSaved.find(item => item.id === targetId)
           if (row && row.state !== 'working') {
+            const matchingActive = active && requestRef.current === active && active.id === targetId
+              ? active
+              : null
+            if (matchingActive) {
+              matchingActive.retired = true
+              requestRef.current = null
+              window.clearTimeout(graceTimerRef.current)
+              graceTimerRef.current = 0
+              matchingActive.controller.abort()
+            }
             dispatch({
               type: 'RECONCILE_TURN_TERMINAL',
               key: targetKey,
@@ -758,6 +805,25 @@ export function useAgentTurn({
               writing: !!timeline.writing,
               revision: timeline.revision,
             })
+            if (row.state === 'done') {
+              void useStore.getState().loadWf()
+              void useStore.getState().loadRounds()
+              void useStore.getState().refresh()
+              triggerOpsSync()
+              const handoff = matchingActive?.handoff ?? stateRef.current.detachedTurns[targetId]
+              if (handoff) {
+                await reconcileDetachedOutcome({
+                  row,
+                  handoff,
+                  activeKeyRef,
+                  latestBinding,
+                  dispatch,
+                  handledRemoteEditors,
+                })
+              } else {
+                await latestBinding.current.refresh?.().catch(() => undefined)
+              }
+            }
             timelineSettled = true
           } else if (!timeline.writing && !row) {
             if (!active) {
@@ -786,7 +852,11 @@ export function useAgentTurn({
             active.controller.abort()
             return
           }
-          dispatch({ type: 'TURN_STOP_FAILED', turnId: targetId })
+          dispatch({
+            type: 'TURN_STOP_FAILED',
+            turnId: targetId,
+            hasLocalStream: !!(active && requestRef.current === active),
+          })
           toast(C.toast.stopFailed, 'err')
           triggerTimelineSync()
           return
@@ -795,7 +865,7 @@ export function useAgentTurn({
     } finally {
       if (stopAbortRef.current === runController) stopAbortRef.current = null
     }
-  }, [activeKeyRef, dispatch, scopeKey, stateRef, toast, triggerTimelineSync])
+  }, [activeKeyRef, dispatch, handledRemoteEditors, latestBinding, scopeKey, stateRef, toast, triggerOpsSync, triggerTimelineSync])
 
   const hasActiveLocalRequest = useCallback(() => !!requestRef.current, [])
 

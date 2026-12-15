@@ -9,16 +9,19 @@ interface AgentPendingBannerProps {
   drawerOpen: boolean
   clearConfirm: boolean
   showOfflineBar: boolean
+  scopeResolveError?: boolean
   onCancelPending: () => void
   onConfirmPending: () => void
   onCancelClear: () => void
   onConfirmClear: () => void
   onOpenHostSettings: () => void
+  onRetryResolveScope?: () => void
 }
 
 export function AgentPendingBanner({
-  pending, drawerOpen, clearConfirm, showOfflineBar,
+  pending, drawerOpen, clearConfirm, showOfflineBar, scopeResolveError,
   onCancelPending, onConfirmPending, onCancelClear, onConfirmClear, onOpenHostSettings,
+  onRetryResolveScope,
 }: AgentPendingBannerProps) {
   const reduce = useReducedMotion()
   const chat = C.agent
@@ -70,6 +73,23 @@ export function AgentPendingBanner({
               </button>
             </div>
           </div>
+        </motion.div>
+      )}
+      {scopeResolveError && onRetryResolveScope && (
+        <motion.div
+          key="scope-error-bar"
+          className="agent-offline"
+          role="alert"
+          initial={reduce ? false : { opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0 }}
+          transition={bannerTransition}
+        >
+          <span className="dot bad" />
+          <span className="grow">{chat.session.loadFailed}</span>
+          <button type="button" className="mini-link" onClick={onRetryResolveScope}>
+            {chat.session.retry}
+          </button>
         </motion.div>
       )}
       {showOfflineBar && (

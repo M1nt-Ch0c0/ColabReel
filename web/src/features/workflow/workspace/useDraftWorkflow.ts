@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react'
 import { api, ApiError } from '../../../api/client'
-import { toWorkflowDraftWire, type WfDef, type WfRun, type WfStep } from '../../../api/types'
+import { toWorkflowDraftWire, type StepCatalogItem, type WfDef, type WfRun, type WfStep } from '../../../api/types'
 import { requestId as newRequestId } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
@@ -9,7 +9,54 @@ import { snapshotFingerprint } from '../agent/agentTypes'
 import type { AgentBinding } from '../WorkflowAgent'
 import type { DraftFiles } from '../WorkflowAssets'
 import { newNode, removeNode } from '../workflowGraph'
+import { getRunCoordinator, notifyCoordinator } from './useRunSaveQueue'
 import type { CarriedChat, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(item => canonicalJson(item === undefined ? null : item)).join(',')}]`
+  const keys = Object.keys(value as Record<string, unknown>)
+    .filter(k => (value as Record<string, unknown>)[k] !== undefined)
+    .sort()
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`).join(',')}}`
+}
+
+function configValueEq(a: unknown, b: unknown): boolean {
+  if ((a === undefined || a === null || a === '') && (b === undefined || b === null || b === '')) return true
+  return canonicalJson(a) === canonicalJson(b)
+}
+
+function draftMatchesRun(
+  draft: { topic: string; workflow: WfDef },
+  run: WfRun,
+  stepCatalog: readonly StepCatalogItem[],
+): boolean {
+  if ((draft.topic ?? '').trim() !== (run.topic ?? '').trim()) return false
+  if ((draft.workflow.name ?? '').trim() !== (run.workflow.name ?? '').trim()) return false
+  if ((draft.workflow.description ?? '').trim() !== (run.workflow.description ?? '').trim()) return false
+  if ((draft.workflow.default_topic ?? '').trim() !== (run.workflow.default_topic ?? '').trim()) return false
+  if (canonicalJson(draft.workflow.variables ?? {}) !== canonicalJson(run.workflow.variables ?? {})) return false
+  if (draft.workflow.steps.length !== run.workflow.steps.length) return false
+  for (let i = 0; i < draft.workflow.steps.length; i++) {
+    const dStep = draft.workflow.steps[i]
+    const rStep = run.workflow.steps[i]
+    if (dStep.id !== rStep.id || dStep.type !== rStep.type) return false
+    if ((dStep.name ?? '').trim() !== (rStep.name ?? '').trim()) return false
+    if (Boolean(dStep.enabled) !== Boolean(rStep.enabled)) return false
+    if (Boolean(dStep.pause_after) !== Boolean(rStep.pause_after)) return false
+    if (canonicalJson(dStep.position ?? null) !== canonicalJson(rStep.position ?? null)) return false
+    const defaultCfg = (stepCatalog.find(c => c.type === dStep.type)?.default_config ?? {}) as Record<string, unknown>
+    const dCfg = (dStep.config ?? {}) as Record<string, unknown>
+    const rCfg = (rStep.config ?? {}) as Record<string, unknown>
+    const keys = new Set([...Object.keys(dCfg), ...Object.keys(rCfg)])
+    for (const key of keys) {
+      const dVal = Object.hasOwn(dCfg, key) && dCfg[key] !== undefined ? dCfg[key] : defaultCfg[key]
+      const rVal = Object.hasOwn(rCfg, key) && rCfg[key] !== undefined ? rCfg[key] : defaultCfg[key]
+      if (!configValueEq(dVal, rVal)) return false
+    }
+  }
+  return true
+}
 
 export function useDraftWorkflow(
   tpl: WfDef,
@@ -31,6 +78,7 @@ export function useDraftWorkflow(
 
   const attempted = useRef(false)
   const acknowledgedRevisionRef = useRef<string | undefined>(undefined)
+  const initialSubmittedRef = useRef<{ topic: string; workflow: WfDef } | null>(null)
   const uploadedAssetsRef = useRef(new Set<string>())
   const localEditSeqRef = useRef(0)
   const wfRef = useRef(wf)
@@ -123,6 +171,9 @@ export function useDraftWorkflow(
     try {
       const retry = attempted.current
       attempted.current = true
+      if (!initialSubmittedRef.current) {
+        initialSubmittedRef.current = { topic: currentTopic, workflow: structuredClone(currentWf) }
+      }
       const wireWf = toWorkflowDraftWire(currentWf)
       const { run } = await api.wf.createRun({ workflow: wireWf, topic: currentTopic, request_id: requestId })
       if (run.status !== 'draft') {
@@ -130,56 +181,105 @@ export function useDraftWorkflow(
         commitDraftRun(draftGen, run)
         return
       }
+      let currentRun = run
+      const handoffConflict = async (remoteRun: WfRun): Promise<never> => {
+        const entry = getRunCoordinator(remoteRun.id)
+        if (remoteRun.editor_revision) entry.acknowledgedRevision = remoteRun.editor_revision
+        entry.baseSnapshot = initialSubmittedRef.current ?? undefined
+        entry.retainedDraft = { topic: currentTopic, workflow: currentWf }
+        entry.conflict = {
+          local: { topic: currentTopic, workflow: currentWf },
+          remote: remoteRun,
+          base: initialSubmittedRef.current ?? undefined,
+        }
+        entry.status = 'conflict'
+        notifyCoordinator(entry)
+        await loadWf()
+        if (!commitDraftRun(draftGen, remoteRun)) {
+          entry.conflict = null
+          entry.retainedDraft = undefined
+          entry.status = 'saved'
+          notifyCoordinator(entry)
+        }
+        throw new ApiError(409, '', 'revision_conflict')
+      }
+
       if (!retry) {
         if (run.editor_revision) acknowledgedRevisionRef.current = run.editor_revision
       } else {
-        if (
-          acknowledgedRevisionRef.current
-          && run.editor_revision
-          && run.editor_revision !== acknowledgedRevisionRef.current
-        ) {
-          throw new ApiError(409, '', 'revision_conflict')
+        if (acknowledgedRevisionRef.current) {
+          if (run.editor_revision && run.editor_revision !== acknowledgedRevisionRef.current) {
+            await handoffConflict(run)
+          }
+          const updated = await api.wf.update(run.id, {
+            topic: currentTopic,
+            workflow: wireWf,
+            if_revision: acknowledgedRevisionRef.current,
+          })
+          currentRun = updated.run
+          if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
+        } else {
+          // First createRun response was lost (or never reached server). Never blindly adopt a foreign revision.
+          const currentDraft = { topic: currentTopic, workflow: currentWf }
+          const matchesInitial = initialSubmittedRef.current
+            ? draftMatchesRun(initialSubmittedRef.current, run, data.step_catalog)
+            : false
+          const matchesCurrent = draftMatchesRun(currentDraft, run, data.step_catalog)
+          const hasForeignAssets = (run.assets?.length ?? 0) > 0 && uploadedAssetsRef.current.size === 0
+          if (hasForeignAssets || (!matchesInitial && !matchesCurrent)) {
+            await handoffConflict(run)
+          }
+          if (matchesCurrent) {
+            if (run.editor_revision) acknowledgedRevisionRef.current = run.editor_revision
+          } else {
+            const updated = await api.wf.update(run.id, {
+              topic: currentTopic,
+              workflow: wireWf,
+              if_revision: run.editor_revision || undefined,
+            })
+            currentRun = updated.run
+            if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
+          }
         }
-        const expectedRev = acknowledgedRevisionRef.current ?? run.editor_revision
-        const updated = await api.wf.update(run.id, {
-          topic: currentTopic,
-          workflow: wireWf,
-          if_revision: expectedRev || undefined,
-        })
-        if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
       }
 
       const selectedFiles = new Set<string>()
       let mutatedAssets = false
       for (const step of currentWf.steps) {
         for (const file of currentFiles[step.id] || []) {
-          const upload = await api.wf.uploadAsset(run.id, file, step.id)
+          const upload = await api.wf.uploadAsset(currentRun.id, file, step.id)
           selectedFiles.add(upload.filename)
           uploadedAssetsRef.current.add(upload.filename)
           mutatedAssets = true
-          const synced = await api.wf.run(run.id).catch(() => null)
-          if (synced?.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
+          const synced = await api.wf.run(currentRun.id).catch(() => null)
+          if (synced?.run) {
+            currentRun = synced.run
+            if (synced.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
+          }
         }
       }
       if (retry && uploadedAssetsRef.current.size > 0) {
         // Reconcile only assets previously uploaded by this draft; never remove assets added elsewhere.
         for (const filename of [...uploadedAssetsRef.current]) {
           if (!selectedFiles.has(filename)) {
-            await api.wf.deleteAsset(run.id, filename)
+            await api.wf.deleteAsset(currentRun.id, filename)
             uploadedAssetsRef.current.delete(filename)
             mutatedAssets = true
-            const synced = await api.wf.run(run.id).catch(() => null)
-            if (synced?.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
+            const synced = await api.wf.run(currentRun.id).catch(() => null)
+            if (synced?.run) {
+              currentRun = synced.run
+              if (synced.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
+            }
           }
         }
       }
 
-      const latestRun = mutatedAssets || !execute
-        ? (await api.wf.run(run.id)).run
-        : run
+      const latestRun = mutatedAssets
+        ? (await api.wf.run(currentRun.id)).run
+        : currentRun
       if (latestRun.editor_revision) acknowledgedRevisionRef.current = latestRun.editor_revision
       const finalRun = execute
-        ? (await api.wf.start(run.id, undefined, true, acknowledgedRevisionRef.current)).run
+        ? (await api.wf.start(currentRun.id, undefined, true, acknowledgedRevisionRef.current)).run
         : latestRun
 
       await loadWf()
@@ -204,7 +304,7 @@ export function useDraftWorkflow(
     } finally {
       setPending(null)
     }
-  }, [commitDraftRun, draftGen, loadWf, requestId, toast])
+  }, [commitDraftRun, data.step_catalog, draftGen, loadWf, requestId, toast])
 
   const agentBinding: AgentBinding = {
     editor: { workflow: wf, topic },

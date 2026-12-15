@@ -11,6 +11,7 @@ interface AgentHeaderProps {
   dock: DockMode
   sheetTop: boolean
   drawerOpen: boolean
+  sessionBusy?: boolean
   historyBtnRef: RefObject<HTMLButtonElement | null>
   onSelectTab: (tab: AgentTab) => void
   onToggleDrawer: () => void
@@ -24,7 +25,7 @@ interface AgentHeaderProps {
 }
 
 export function AgentHeader({
-  titleId, drawerId, tab, dock, sheetTop, drawerOpen, historyBtnRef,
+  titleId, drawerId, tab, dock, sheetTop, drawerOpen, sessionBusy, historyBtnRef,
   onSelectTab, onToggleDrawer, onNewSession, onMoveAside, onResetDock, onClose,
   onDragStart, onDragMove, onDragEnd,
 }: AgentHeaderProps) {
@@ -61,6 +62,7 @@ export function AgentHeader({
         type="button"
         className="iconbtn sm"
         aria-label={chat.session.new}
+        disabled={sessionBusy}
         onClick={onNewSession}
       >
         <SquarePen size={16} />

@@ -35,6 +35,7 @@ import type {
 import { AGENT_COPY as C, STATIC_TOOLS, errorCopy, shotList, toolLabel } from '../features/workflow/agentCopy'
 import {
   activeFields, downstreamStepIds, normalizeMultiSource, stepParents, topologicalStepOrder,
+  validateWorkflowGraph,
 } from '../features/workflow/workflowGraph'
 
 const sec = () => Math.floor(Date.now() / 1000)
@@ -588,10 +589,44 @@ function execStep(r: WfRun, st: WfStep): Record<string, unknown> {
     return { source_url: cfg.url || '', search_query: cfg.search_query || r.topic, page_summary: '检索到构图清晰的参考图', images, count: images.length }
   }
   if (st.type === 'image_gen') {
-    const sc = (r.step_states[cfg.scenes_from]?.output?.scenes as { title: string; keyframe_prompt: string }[]) || [{ title: '单帧', keyframe_prompt: r.topic }]
-    const items = sc.slice(0, +cfg.max_scenes || 6).map((s, i) => {
-      const round = addRound({ kind: 'image', prompt: s.keyframe_prompt || r.topic, model: String(cfg.model || DEFAULTS.image.model), width: +cfg.width || 1280, height: +cfg.height || 768, gpu: String(cfg.gpu || 'A100'), steps: +cfg.steps || 35, cfg: +cfg.cfg || 5, seed: 1000 + i })
-      return { round_id: round.id, title: s.title, scene_index: i + 1 }
+    const rawScenes = (r.step_states[cfg.scenes_from]?.output?.scenes as { index?: number; scene_index?: number; title?: string; keyframe_prompt?: string }[] | undefined) ?? []
+    const rawSceneIdx = cfg.scene_index
+    const targetScene = (rawSceneIdx !== undefined && rawSceneIdx !== null && rawSceneIdx !== '')
+      ? Number(rawSceneIdx)
+      : null
+    if (targetScene !== null && (!Number.isInteger(targetScene) || targetScene < 1)) {
+      throw Error('镜头编号需要为正整数')
+    }
+    const maxScenes = Math.max(1, Math.min(8, +cfg.max_scenes || 6))
+    let selected: { index?: number; scene_index?: number; title?: string; keyframe_prompt?: string }[]
+    if (targetScene !== null) {
+      if (rawScenes.length) {
+        const matched = rawScenes.find((sc, pos) => (sc.index ?? sc.scene_index ?? pos + 1) === targetScene)
+          ?? (targetScene <= rawScenes.length ? rawScenes[targetScene - 1] : undefined)
+        if (!matched) throw Error(`上游分镜中不存在第 ${targetScene} 镜（共 ${rawScenes.length} 镜）`)
+        selected = [matched]
+      } else {
+        selected = [{ index: targetScene, title: `镜头 ${targetScene}`, keyframe_prompt: r.topic }]
+      }
+    } else if (rawScenes.length) {
+      selected = rawScenes.slice(0, maxScenes)
+    } else {
+      selected = [{ index: 1, title: '单帧', keyframe_prompt: r.topic }]
+    }
+    const items = selected.map((s, i) => {
+      const scIdx = targetScene !== null ? targetScene : (s.index ?? s.scene_index ?? i + 1)
+      const round = addRound({
+        kind: 'image',
+        prompt: s.keyframe_prompt || r.topic,
+        model: String(cfg.model || DEFAULTS.image.model),
+        width: +cfg.width || 1280,
+        height: +cfg.height || 768,
+        gpu: String(cfg.gpu || 'A100'),
+        steps: +cfg.steps || 35,
+        cfg: +cfg.cfg || 5,
+        seed: 1000 + scIdx - 1,
+      })
+      return { round_id: round.id, title: s.title || `镜头 ${scIdx}`, scene_index: scIdx }
     })
     return { items, round_ids: items.map(it => it.round_id), count: items.length }
   }
@@ -632,19 +667,43 @@ function execStep(r: WfRun, st: WfStep): Record<string, unknown> {
   if (st.type === 'video_stitch') {
     const fromUpstream = activeFields(st, STEP_CATALOG).some(([field]) => field === 'clips_from')
     const clipSources = normalizeMultiSource(cfg.clips_from)
-    const clips: string[] = fromUpstream
-      ? clipSources.flatMap(sourceId => (r.step_states[sourceId]?.output?.round_ids as string[] | undefined) ?? [])
-      : (Array.isArray(cfg.clip_round_ids) ? cfg.clip_round_ids : [])
-    const ids = clips.filter(id => S.rounds.some(round => round.id === id && round.kind === 'video'))
-    if (!ids.length) throw Error('没有找到可拼接的视频作品')
-    const round = addRound({ kind: 'video', prompt: `[长视频工作流成片] ${r.topic || r.workflow.name}`, model: 'Workflow Studio · FFmpeg', width: +cfg.target_width || 1280, height: +cfg.target_height || 768, workflow: 'stitch', media_duration_s: ids.length * 5 })
-    return { final_round_id: round.id, source_rounds: ids, clip_count: ids.length, duration_s: ids.length * 5, transition: cfg.transition || 'fade', width: +cfg.target_width || 1280, height: +cfg.target_height || 768 }
+    let clips: string[]
+    if (fromUpstream) {
+      clips = []
+      for (const sourceId of clipSources) {
+        const sourceIds = r.step_states[sourceId]?.output?.round_ids as string[] | undefined
+        if (!Array.isArray(sourceIds) || !sourceIds.length) {
+          throw Error(`上游视频步骤 ${sourceId} 没有可用的视频片段`)
+        }
+        clips.push(...sourceIds.map(id => String(id).trim()).filter(Boolean))
+      }
+    } else {
+      clips = Array.isArray(cfg.clip_round_ids)
+        ? cfg.clip_round_ids.map((id: unknown) => String(id).trim()).filter(Boolean)
+        : []
+    }
+    if (!clips.length) throw Error('没有找到可拼接的视频作品')
+    const missing = clips.filter(id => !S.rounds.some(round => round.id === id && round.kind === 'video'))
+    if (missing.length) {
+      throw Error(`部分待拼接的视频片段缺失或非视频作品，已中止合成：${missing.join(', ')}`)
+    }
+    const round = addRound({ kind: 'video', prompt: `[长视频工作流成片] ${r.topic || r.workflow.name}`, model: 'Workflow Studio · FFmpeg', width: +cfg.target_width || 1280, height: +cfg.target_height || 768, workflow: 'stitch', media_duration_s: clips.length * 5 })
+    return { final_round_id: round.id, source_rounds: clips, clip_count: clips.length, duration_s: clips.length * 5, transition: cfg.transition || 'fade', width: +cfg.target_width || 1280, height: +cfg.target_height || 768 }
   }
   return {}
 }
 
 function driveRun(r: WfRun, fromId?: string, single = false) {
   const allSteps = r.workflow.steps
+  const validation = validateWorkflowGraph(allSteps, STEP_CATALOG)
+  if (!validation.ok) {
+    r.status = 'error'
+    r.error = validation.message
+    r.current_step_id = null
+    r.paused_step_id = ''
+    bumpRunRevision(r)
+    return
+  }
   const parents = stepParents(allSteps, STEP_CATALOG)
   const { order, cycle } = topologicalStepOrder(allSteps, STEP_CATALOG)
   if (cycle) {
@@ -704,12 +763,29 @@ function driveRun(r: WfRun, fromId?: string, single = false) {
     }
     const remaining = order.filter(step => scope.has(step.id) && r.step_states[step.id]?.status === 'pending')
     if (!remaining.length) {
-      r.status = 'done'
+      const allDoneOrSkipped = r.workflow.steps.every(step => {
+        const status = r.step_states[step.id]?.status
+        return status === 'done' || status === 'skipped'
+      })
+      const failedSteps = r.workflow.steps.filter(step => r.step_states[step.id]?.status === 'error')
       r.current_step_id = null
-      r.paused_step_id = ''
+      if (failedSteps.length) {
+        r.status = 'error'
+        r.error = failedSteps.map(step => `步骤「${step.name}」失败：${r.step_states[step.id]?.error || ''}`).join('。')
+        r.paused_step_id = ''
+        r.pause_reason = ''
+      } else if (allDoneOrSkipped) {
+        r.status = 'done'
+        r.paused_step_id = ''
+        r.pause_reason = ''
+        wfLog(r, '工作流执行完成')
+        log(`工作流「${r.workflow.name}」完成`)
+      } else {
+        r.status = 'paused'
+        r.pause_reason = r.pause_reason || '所选步骤已完成，可继续执行剩余步骤'
+        wfLog(r, r.pause_reason)
+      }
       bumpRunRevision(r)
-      wfLog(r, '工作流执行完成')
-      log(`工作流「${r.workflow.name}」完成`)
       return
     }
     const st = remaining.find(step =>
@@ -738,10 +814,32 @@ function driveRun(r: WfRun, fromId?: string, single = false) {
       } catch (e) {
         ss.status = 'error'; ss.error = String(e); r.status = 'error'; r.error = String(e); r.current_step_id = null; bumpRunRevision(r); return
       }
+      const allDoneOrSkipped = r.workflow.steps.every(step => {
+        const status = r.step_states[step.id]?.status
+        return status === 'done' || status === 'skipped'
+      })
       const hasMorePending = order.some(
         step => scope.has(step.id) && step.enabled !== false && r.step_states[step.id]?.status === 'pending',
       )
-      if (single || (st.pause_after && hasMorePending)) {
+      if (single) {
+        r.current_step_id = null
+        if (allDoneOrSkipped) {
+          r.status = 'done'
+          r.paused_step_id = ''
+          r.pause_reason = ''
+          bumpRunRevision(r)
+          wfLog(r, '工作流执行完成')
+          log(`工作流「${r.workflow.name}」完成`)
+        } else {
+          r.status = 'paused'
+          r.paused_step_id = st.id
+          r.pause_reason = `「${st.name}」已完成，检查结果后继续`
+          bumpRunRevision(r)
+          wfLog(r, r.pause_reason)
+        }
+        return
+      }
+      if (st.pause_after && hasMorePending) {
         r.status = 'paused'; r.current_step_id = null
         r.paused_step_id = st.id
         r.pause_reason = `「${st.name}」已完成，检查结果后继续`
@@ -824,12 +922,74 @@ interface MockTurnLease {
   cancel: () => Promise<void>
 }
 
+const TERMINAL_REPLAY_TTL_MS = 30_000
+const TERMINAL_REPLAY_MAX = 64
+
 const conversations = new Map<string, SavedAgentExchange[]>()
 const conversationRevisions = new Map<string, string>()
 const activeRewrites = new Map<string, string>()
 const activeTurns = new Map<string, MockTurnLease>()
+const pendingTurnCommits = new Map<string, { promise: Promise<AgentEvent[]>; key: string; scopeKey: string }>()
+const terminalTurnResults = new Map<string, { events: AgentEvent[]; expiresAt: number }>()
 const mockSessions = new Map<string, AgentSession>()
 const chatImages = new Map<string, Map<string, string>>()
+
+function pruneTerminalTurnResults(now = Date.now()) {
+  for (const [k, entry] of terminalTurnResults.entries()) {
+    if (entry.expiresAt <= now) terminalTurnResults.delete(k)
+  }
+  while (terminalTurnResults.size > TERMINAL_REPLAY_MAX) {
+    const oldest = terminalTurnResults.keys().next().value
+    if (!oldest) break
+    terminalTurnResults.delete(oldest)
+  }
+}
+
+function recordTerminalTurnResult(leaseKey: string, events: AgentEvent[]) {
+  const now = Date.now()
+  pruneTerminalTurnResults(now)
+  terminalTurnResults.delete(leaseKey)
+  terminalTurnResults.set(leaseKey, { events: structuredClone(events), expiresAt: now + TERMINAL_REPLAY_TTL_MS })
+  pruneTerminalTurnResults(now)
+}
+
+function getTerminalTurnResult(leaseKey: string): AgentEvent[] | null {
+  const entry = terminalTurnResults.get(leaseKey)
+  if (!entry) return null
+  if (entry.expiresAt <= Date.now()) {
+    terminalTurnResults.delete(leaseKey)
+    return null
+  }
+  return structuredClone(entry.events)
+}
+
+function hasActiveTurnForKey(targetKey: string): boolean {
+  if (!targetKey) return false
+  if ([...activeRewrites.values()].includes(targetKey)) return true
+  for (const lease of activeTurns.values()) {
+    if (!lease.finished && lease.key === targetKey) return true
+  }
+  for (const pending of pendingTurnCommits.values()) {
+    if (pending.key === targetKey) return true
+  }
+  return false
+}
+
+function hasActiveTurnForScope(targetScope: string): boolean {
+  if (!targetScope) return false
+  for (const rk of activeRewrites.values()) {
+    if (rk === targetScope || mockSessions.get(rk)?.scope === targetScope) return true
+  }
+  for (const lease of activeTurns.values()) {
+    if (!lease.finished && (lease.key === targetScope || lease.scopeKey === targetScope)) {
+      return true
+    }
+  }
+  for (const pending of pendingTurnCommits.values()) {
+    if (pending.key === targetScope || pending.scopeKey === targetScope) return true
+  }
+  return false
+}
 
 export const chatImageUrl = (key: string, id: string) => chatImages.get(key)?.get(id) ?? ''
 
@@ -1275,6 +1435,9 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
       return ok(action === 'timeline' ? { exchanges, writing, revision } : { exchanges })
     }
     if (method === 'DELETE' && !action) {
+      if (hasActiveTurnForKey(id) || hasActiveTurnForScope(id)) {
+        return fail(409, 'session_busy')
+      }
       const deletedRow = mockSessions.get(id)
       mockSessions.delete(id)
       conversations.delete(id)
@@ -1291,16 +1454,23 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
     if (method === 'POST' && action === 'stop') {
       const turnId = body<{ turn_id: string }>(raw).turn_id ?? ''
       if (!/^[a-f0-9]{32}$/.test(turnId)) return fail(400, 'invalid_argument')
-      const entry = activeTurns.get(`${id}:${turnId}`)
-      if (entry && !entry.finished) {
-        if (!entry.stopped) {
-          entry.stopped = true
-          if (entry.timer !== null) {
-            clearTimeout(entry.timer)
-            entry.timer = null
-          }
-          await entry.cancel()
+      const leaseKey = `${id}:${turnId}`
+      const entry = activeTurns.get(leaseKey)
+      if (entry && !entry.finished && !entry.stopped) {
+        entry.stopped = true
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer)
+          entry.timer = null
         }
+        try {
+          await entry.cancel()
+        } finally {
+          entry.finished = true
+          if (activeTurns.get(leaseKey) === entry) activeTurns.delete(leaseKey)
+        }
+        recordTerminalTurnResult(leaseKey, [
+          { type: 'error', code: 'turn_stopped', message: errorCopy('turn_stopped').text },
+        ])
         return ok({ stopped: true })
       }
       return ok({ stopped: false })
@@ -1312,18 +1482,41 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
       const { key = '', turn_id = '' } = body<{ key?: string; turn_id?: string }>(raw)
       const leaseKey = `${key}:${turn_id}`
       const lease = activeTurns.get(leaseKey)
-      if (!lease) return fail(404, 'not_found')
+      if (!lease) {
+        const inFlight = pendingTurnCommits.get(leaseKey)
+        if (inFlight) return ok(structuredClone(await inFlight.promise))
+        const replayed = getTerminalTurnResult(leaseKey)
+        if (replayed) return ok(replayed)
+        return fail(404, 'not_found')
+      }
       if (lease.timer !== null) {
         clearTimeout(lease.timer)
         lease.timer = null
       }
       activeTurns.delete(leaseKey)
       if (lease.stopped) {
-        return ok([{ type: 'error', code: 'turn_stopped', message: errorCopy('turn_stopped').text }] satisfies AgentEvent[])
+        const stoppedEvents: AgentEvent[] = [
+          { type: 'error', code: 'turn_stopped', message: errorCopy('turn_stopped').text },
+        ]
+        recordTerminalTurnResult(leaseKey, stoppedEvents)
+        return ok(stoppedEvents)
       }
-      if (lease.finished) return ok([] satisfies AgentEvent[])
+      if (lease.finished) {
+        const inFlight = pendingTurnCommits.get(leaseKey)
+        if (inFlight) return ok(structuredClone(await inFlight.promise))
+        return ok(getTerminalTurnResult(leaseKey) ?? ([] satisfies AgentEvent[]))
+      }
       lease.finished = true
-      return ok(await lease.commit())
+      const commitPromise = lease.commit().then(events => {
+        recordTerminalTurnResult(leaseKey, events)
+        return events
+      }).finally(() => {
+        if (pendingTurnCommits.get(leaseKey)?.promise === commitPromise) {
+          pendingTurnCommits.delete(leaseKey)
+        }
+      })
+      pendingTurnCommits.set(leaseKey, { promise: commitPromise, key: lease.key, scopeKey: lease.scopeKey })
+      return ok(await commitPromise)
     }
 
     const start = performance.now()
@@ -1345,6 +1538,9 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
 
     const exchangeId = turn.turn_id || requestId()
     const activeTurnKey = `${key}:${exchangeId}`
+    if ((key && hasActiveTurnForKey(key)) || activeTurns.has(activeTurnKey)) {
+      return fail(409, 'busy')
+    }
     const streamMode = q.get('stream') === '1'
 
     if (key) await loadChatImages(key)
@@ -1611,15 +1807,42 @@ async function agentRoute(method: string, route: string[], raw: unknown, q: URLS
         activeTurns.delete(activeTurnKey)
         if (!lease.stopped && !lease.finished) {
           lease.finished = true
-          void lease.commit()
+          const commitPromise = lease.commit().then(events => {
+            recordTerminalTurnResult(activeTurnKey, events)
+            return events
+          }).finally(() => {
+            if (pendingTurnCommits.get(activeTurnKey)?.promise === commitPromise) {
+              pendingTurnCommits.delete(activeTurnKey)
+            }
+          })
+          pendingTurnCommits.set(activeTurnKey, { promise: commitPromise, key: lease.key, scopeKey: lease.scopeKey })
+          void commitPromise
         }
       }, 2000)
       activeTurns.set(activeTurnKey, lease)
       return ok({ phase: 'started', events: startEvents, turn_id: exchangeId, key })
     }
 
-    const finalEvents = await commit()
-    return ok([...startEvents, ...finalEvents] satisfies AgentEvent[])
+    // Reserve per-key slot for non-stream turns too while awaiting commit.
+    const syncLease: MockTurnLease = {
+      key,
+      exchangeId,
+      scopeKey: effScope,
+      stopped: false,
+      finished: false,
+      timer: null,
+      commit,
+      cancel,
+    }
+    activeTurns.set(activeTurnKey, syncLease)
+    try {
+      const finalEvents = await commit()
+      syncLease.finished = true
+      recordTerminalTurnResult(activeTurnKey, finalEvents)
+      return ok([...startEvents, ...finalEvents] satisfies AgentEvent[])
+    } finally {
+      if (activeTurns.get(activeTurnKey) === syncLease) activeTurns.delete(activeTurnKey)
+    }
   }
   return fail(404, 'not_found')
 }
@@ -2027,10 +2250,79 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
   }
   if (head === 'comfy' && seg[1] === 'presets') {
     if (method === 'POST') {
-      const b = body<Partial<ComfyPreset>>(raw)
-      if (!b.name?.trim()) return err(400, '请填写方案名称')
-      const p = { ...b, id: 'cp_' + uid(''), builtin: false } as ComfyPreset
-      S.comfyPresets.unshift(p); return ok({ ok: true, preset: p, presets: S.comfyPresets })
+      const b = body<Record<string, unknown>>(raw)
+      const name = String(b.name ?? '').trim()
+      if (!name || name.length > 60) return err(400, '组合名称不能为空且不超过 60 字')
+      const rawComfy = (b.comfy && typeof b.comfy === 'object' ? b.comfy : b) as Record<string, unknown>
+      const tplId = String(rawComfy.template ?? b.template ?? COMFY_TEMPLATES[0]?.id ?? 'qwen_image_gguf').trim()
+      const tpl = COMFY_TEMPLATES.find(item => item.id === tplId) ?? COMFY_TEMPLATES[0]
+      const tplDef = tpl.defaults
+      const snapSizeEven = (rawVal: unknown, fallback: number) => {
+        const n = Number(rawVal)
+        const base = Number.isFinite(n) && n > 0 ? Math.round(n) : fallback
+        const step = LIMITS.size_step || 64
+        const clamped = Math.max(LIMITS.size_min, Math.min(LIMITS.size_max, base))
+        const qVal = clamped / step
+        const floor = Math.floor(qVal)
+        const rounded = (qVal - floor) === 0.5 ? (floor % 2 === 0 ? floor : floor + 1) : Math.round(qVal)
+        return Math.max(LIMITS.size_min, Math.min(LIMITS.size_max, rounded * step))
+      }
+      const clampInt = (rawVal: unknown, fallback: number, lo: number, hi: number) => {
+        const n = rawVal === undefined || rawVal === null || rawVal === '' ? fallback : Number(rawVal)
+        if (!Number.isFinite(n)) return null
+        return Math.max(lo, Math.min(hi, Math.round(n)))
+      }
+      const clampFloat = (rawVal: unknown, fallback: number, lo: number, hi: number) => {
+        const n = rawVal === undefined || rawVal === null || rawVal === '' ? fallback : Number(rawVal)
+        if (!Number.isFinite(n)) return null
+        return Math.round(Math.max(lo, Math.min(hi, n)) * 100) / 100
+      }
+      const width = snapSizeEven(b.width, tplDef.width)
+      const height = snapSizeEven(b.height, tplDef.height)
+      const stepsVal = clampInt(b.steps, tplDef.steps, LIMITS.steps_min, LIMITS.steps_max)
+      const cfgVal = clampFloat(b.cfg, tplDef.cfg, LIMITS.cfg_min, LIMITS.cfg_max)
+      const denoiseVal = clampFloat(rawComfy.denoise ?? b.denoise, 1, 0, 1)
+      if (stepsVal === null || cfgVal === null || denoiseVal === null) return err(400, '组合参数格式不对')
+      const reqIdRaw = String(b.id ?? '').trim()
+      const reqId = reqIdRaw.startsWith('builtin:') ? '' : reqIdRaw
+      if (reqId && !/^cp_[A-Za-z0-9_-]{4,40}$/.test(reqId)) return err(400, '无效的组合 ID')
+      const presetId = reqId || `cp_${requestId().slice(0, 12)}`
+      const samplerRaw = String(rawComfy.sampler ?? tplDef.sampler ?? '').trim()
+      const schedulerRaw = String(rawComfy.scheduler ?? tplDef.scheduler ?? '').trim()
+      const clipTypeRaw = String(rawComfy.clip_type ?? tpl.clip_type ?? '').trim()
+      const linkStr = (val: unknown, fallback: string) => {
+        if (typeof val === 'string') return val.trim()
+        if (val && typeof val === 'object' && 'raw' in val && typeof (val as { raw?: unknown }).raw === 'string') {
+          return String((val as { raw: string }).raw).trim()
+        }
+        return fallback
+      }
+      const loras: Lora[] = Array.isArray(b.loras)
+        ? b.loras.filter((item): item is Lora => !!item && typeof item === 'object' && typeof (item as Lora).repo_id === 'string')
+        : []
+      const p: ComfyPreset = {
+        id: presetId,
+        builtin: false,
+        name,
+        template: tpl.id,
+        clip_type: CLIP_TYPES.includes(clipTypeRaw) ? clipTypeRaw : tpl.clip_type,
+        diffusion: linkStr(rawComfy.diffusion, tplDef.diffusion ?? ''),
+        text_encoder: linkStr(rawComfy.text_encoder, tplDef.text_encoder ?? ''),
+        vae: linkStr(rawComfy.vae, tplDef.vae ?? ''),
+        loras,
+        sampler: SAMPLERS.includes(samplerRaw) ? samplerRaw : tplDef.sampler,
+        scheduler: SCHEDULERS.includes(schedulerRaw) ? schedulerRaw : tplDef.scheduler,
+        denoise: denoiseVal,
+        steps: stepsVal,
+        cfg: cfgVal,
+        width,
+        height,
+        updated_at: sec(),
+      }
+      S.comfyPresets = S.comfyPresets.filter(item => item.id !== presetId && item.name !== name)
+      S.comfyPresets.unshift(p)
+      S.comfyPresets = S.comfyPresets.slice(0, 32)
+      return ok({ ok: true, preset: p, presets: S.comfyPresets })
     }
     if (method === 'DELETE' && seg[2]) { S.comfyPresets = S.comfyPresets.filter(p => p.id !== seg[2]); return ok({ ok: true, presets: S.comfyPresets }) }
     return ok({ presets: S.comfyPresets, builtin_presets: COMFY_BUILTIN })
@@ -2038,10 +2330,139 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
   if (head === 'presets') {
     if (method === 'GET') return ok({ builtin: STUDIO_BUILTIN, custom: S.studioPresets })
     if (method === 'POST') {
-      const b = body<Partial<StudioPreset>>(raw)
-      if (!b.name?.trim() || b.name.length > 60) return err(400, '预设名称不能为空且不超过 60 字')
-      const p = { ...b, id: 'sp_' + uid('') } as StudioPreset
-      S.studioPresets.unshift(p); return ok({ ok: true, preset: p, custom: S.studioPresets })
+      const b = body<Record<string, unknown>>(raw)
+      const name = String(b.name ?? '').trim()
+      if (!name || name.length > 60) return err(400, '预设名称不能为空且不超过 60 字')
+      const mode: 'image' | 'video' = b.mode === 'video' ? 'video' : 'image'
+      const d = DEFAULTS[mode]
+      const validGpus = new Set(GPUS.map(g => g.id))
+      const rawGpu = String(b.gpu ?? DEFAULTS.gpu).toUpperCase().trim()
+      const gpu = validGpus.has(rawGpu) ? rawGpu : DEFAULTS.gpu
+      const snapSizeEven = (rawVal: unknown, fallback: number) => {
+        if (rawVal === undefined || rawVal === null || rawVal === '') return fallback
+        const n = Number(rawVal)
+        if (!Number.isFinite(n)) return null
+        const base = Math.round(n) || fallback
+        const step = LIMITS.size_step || 64
+        const clamped = Math.max(LIMITS.size_min, Math.min(LIMITS.size_max, base))
+        const qVal = clamped / step
+        const floor = Math.floor(qVal)
+        const rounded = (qVal - floor) === 0.5 ? (floor % 2 === 0 ? floor : floor + 1) : Math.round(qVal)
+        return Math.max(LIMITS.size_min, Math.min(LIMITS.size_max, rounded * step))
+      }
+      const clampInt = (rawVal: unknown, fallback: number, lo: number, hi: number) => {
+        if (rawVal === undefined || rawVal === null || rawVal === '') return fallback
+        const n = Number(rawVal)
+        if (!Number.isFinite(n)) return null
+        return Math.max(lo, Math.min(hi, Math.round(n)))
+      }
+      const clampFloat = (rawVal: unknown, fallback: number, lo: number, hi: number) => {
+        if (rawVal === undefined || rawVal === null || rawVal === '') return fallback
+        const n = Number(rawVal)
+        if (!Number.isFinite(n)) return null
+        return Math.round(Math.max(lo, Math.min(hi, n)) * 100) / 100
+      }
+      const width = snapSizeEven(b.width, d.width)
+      const height = snapSizeEven(b.height, d.height)
+      const stepsVal = clampInt(b.steps, d.steps, LIMITS.steps_min, LIMITS.steps_max)
+      const cfgVal = clampFloat(b.cfg, d.cfg, LIMITS.cfg_min, LIMITS.cfg_max)
+      if (width === null || height === null || stepsVal === null || cfgVal === null) {
+        return err(400, '预设参数格式不对')
+      }
+      const reqIdRaw = String(b.id ?? '').trim()
+      const reqId = reqIdRaw.startsWith('builtin:') ? '' : reqIdRaw
+      if (reqId && !/^sp_[A-Za-z0-9_-]{4,40}$/.test(reqId)) return err(400, '无效的预设 ID')
+      const presetId = reqId || `sp_${requestId().slice(0, 12)}`
+      const loras: Lora[] = Array.isArray(b.loras)
+        ? b.loras.filter((item): item is Lora => !!item && typeof item === 'object' && typeof (item as Lora).repo_id === 'string')
+        : []
+      const entry: StudioPreset = {
+        id: presetId,
+        builtin: false,
+        name,
+        mode,
+        gpu,
+        width,
+        height,
+        steps: stepsVal,
+        cfg: cfgVal,
+        negative: String(b.negative ?? '').slice(0, LIMITS.negative_max),
+        loras,
+        hint: String(b.hint ?? '').trim().slice(0, 120),
+        updated_at: sec(),
+      }
+      if (mode === 'video') {
+        const modelRes = normalizeVideoModel(typeof b.model === 'string' && b.model.trim() ? b.model : DEFAULTS.video.model)
+        if (!modelRes.ok) return err(400, modelRes.message)
+        entry.model = modelRes.value
+        const wfRaw = String(b.workflow ?? 't2va')
+        const validWf = VIDEO_WF.some(w => w.id === wfRaw)
+        entry.workflow = (validWf ? wfRaw : 't2va') as StudioPreset['workflow']
+        if (entry.workflow === 'ref2va' && b.video_task) {
+          const task = String(b.video_task)
+          if (!['edit', 'continue', 'motion'].includes(task)) return err(400, '不支持的视频参考用途')
+          entry.video_task = task as StudioPreset['video_task']
+        }
+        const framesVal = clampInt(b.num_frames, DEFAULTS.video.num_frames, LIMITS.frames_min, LIMITS.frames_max)
+        if (framesVal === null) return err(400, '帧数格式不对')
+        entry.num_frames = framesVal
+        const rawOffload = String(b.offload_mode ?? '').trim()
+        const validOffload = VIDEO_OFFLOAD_MODES.some(item => item.id === rawOffload)
+        const offloadMode = (validOffload
+          ? rawOffload
+          : (b.auto_offload === false ? 'none' : 'auto')) as NonNullable<StudioPreset['offload_mode']>
+        entry.offload_mode = offloadMode
+        const rawPrecision = String(b.h3_precision ?? 'bf16').trim()
+        const validPrecisions = ['bf16', 'int8_encoder', 'int8_denoiser', 'int8_both', 'auto_int8'] as const
+        entry.h3_precision = (validPrecisions.includes(rawPrecision as (typeof validPrecisions)[number])
+          ? rawPrecision
+          : 'bf16') as StudioPreset['h3_precision']
+        entry.auto_offload = offloadMode !== 'none'
+      } else {
+        const hasComfyFields = Boolean(b.comfy || b.template || b.diffusion)
+        const engine: 'diffusers' | 'comfyui' = b.engine === 'comfyui' || (b.engine !== 'diffusers' && hasComfyFields)
+          ? 'comfyui'
+          : 'diffusers'
+        entry.engine = engine
+        if (engine === 'comfyui') {
+          const rawComfy = (b.comfy && typeof b.comfy === 'object' ? b.comfy : b) as Record<string, unknown>
+          const tplId = String(rawComfy.template ?? COMFY_TEMPLATES[0]?.id ?? 'qwen_image_gguf').trim()
+          const tpl = COMFY_TEMPLATES.find(item => item.id === tplId) ?? COMFY_TEMPLATES[0]
+          const tplDef = tpl.defaults
+          const samplerRaw = String(rawComfy.sampler ?? tplDef.sampler ?? '').trim()
+          const schedulerRaw = String(rawComfy.scheduler ?? tplDef.scheduler ?? '').trim()
+          const clipTypeRaw = String(rawComfy.clip_type ?? tpl.clip_type ?? '').trim()
+          const denoiseVal = clampFloat(rawComfy.denoise, 1, 0, 1) ?? 1
+          const linkStr = (val: unknown, fallback: string) => {
+            if (typeof val === 'string') return val.trim()
+            if (val && typeof val === 'object' && 'raw' in val && typeof (val as { raw?: unknown }).raw === 'string') {
+              return String((val as { raw: string }).raw).trim()
+            }
+            return fallback
+          }
+          entry.comfy = {
+            template: tpl.id,
+            clip_type: CLIP_TYPES.includes(clipTypeRaw) ? clipTypeRaw : tpl.clip_type,
+            diffusion: linkStr(rawComfy.diffusion, tplDef.diffusion ?? ''),
+            text_encoder: linkStr(rawComfy.text_encoder, tplDef.text_encoder ?? ''),
+            vae: linkStr(rawComfy.vae, tplDef.vae ?? ''),
+            sampler: SAMPLERS.includes(samplerRaw) ? samplerRaw : tplDef.sampler,
+            scheduler: SCHEDULERS.includes(schedulerRaw) ? schedulerRaw : tplDef.scheduler,
+            denoise: denoiseVal,
+          }
+        } else {
+          const rawModel = typeof b.model === 'string' && b.model.trim() ? b.model.trim() : DEFAULTS.image.model
+          const parsedModel = parseModelRepository(rawModel, 'image', { builtinIds: MODELS.map(m => m.id) })
+          if (!parsedModel.ok) return err(400, parsedModel.message)
+          entry.model = parsedModel.value
+        }
+      }
+      S.studioPresets = S.studioPresets.filter(
+        item => item.id !== presetId && !(item.name === name && item.mode === mode),
+      )
+      S.studioPresets.unshift(entry)
+      S.studioPresets = S.studioPresets.slice(0, 32)
+      return ok({ ok: true, preset: entry, custom: S.studioPresets })
     }
     if (method === 'DELETE' && seg[1]) { S.studioPresets = S.studioPresets.filter(p => p.id !== seg[1]); return ok({ ok: true, custom: S.studioPresets }) }
   }
@@ -2200,6 +2621,8 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       if (!b.name?.trim() || !b.steps?.length) return err(400, '模板需要名称和至少一个步骤')
       const steps = b.steps.map(step => step.config && typeof step.config === 'object' && 'asset_files' in step.config
         ? { ...step, config: { ...step.config, asset_files: [] } } : step)
+      const check = validateWorkflowGraph(steps, STEP_CATALOG)
+      if (!check.ok) return err(400, check.message)
       const wf: WfDef = { ...b, id: 'wf_' + uid(''), builtin: false, name: b.name, description: b.description || '', steps }
       S.wfCustom.unshift(wf); return ok({ ok: true, workflow: wf, custom: S.wfCustom })
     }
@@ -2210,8 +2633,14 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         const existing = b.request_id && S.runs.find(r => r.id === `wr_${b.request_id}`)
         if (existing) return ok({ ok: true, run: existing }, 201)
         let wf: WfDef | undefined
-        if (b.workflow?.steps) wf = { ...b.workflow, id: b.workflow.id || 'wf_' + uid(''), name: b.workflow.name || '自定义工作流', description: b.workflow.description || '', steps: b.workflow.steps }
-        else wf = [...BUILTIN_WF, ...S.wfCustom].find(w => w.id === (b.workflow_id || 'builtin:agent-long-video'))
+        if (b.workflow?.steps) {
+          if (!b.workflow.steps.length) return err(400, '工作流至少需要 1 个步骤')
+          const check = validateWorkflowGraph(b.workflow.steps, STEP_CATALOG)
+          if (!check.ok) return err(400, check.message)
+          wf = { ...b.workflow, id: b.workflow.id || 'wf_' + uid(''), name: b.workflow.name || '自定义工作流', description: b.workflow.description || '', steps: b.workflow.steps }
+        } else {
+          wf = [...BUILTIN_WF, ...S.wfCustom].find(w => w.id === (b.workflow_id || 'builtin:agent-long-video'))
+        }
         if (!wf) return err(400, `未找到工作流：${b.workflow_id}`)
         return ok({ ok: true, run: makeRun(wf, (b.topic ?? wf.default_topic ?? '').slice(0, 2000), b.request_id) }, 201)
       }
@@ -2224,10 +2653,25 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         if (b.if_revision && b.if_revision !== run.editor_revision) {
           return fail(409, 'revision_conflict', undefined, { current_revision: run.editor_revision })
         }
+        if (b.workflow) {
+          if (!Array.isArray(b.workflow.steps) || !b.workflow.steps.length) {
+            return err(400, '工作流至少需要 1 个步骤')
+          }
+          const check = validateWorkflowGraph(b.workflow.steps, STEP_CATALOG)
+          if (!check.ok) return err(400, check.message)
+        }
         if (b.topic != null) run.topic = b.topic
         if (b.workflow) {
           const old = run.step_states
-          run.workflow = b.workflow
+          const prevVars = run.workflow.variables
+          const nextWf: WfDef = {
+            ...b.workflow,
+            ...(b.workflow.variables === undefined && prevVars ? { variables: prevVars } : {}),
+          }
+          if (nextWf.variables && Object.keys(nextWf.variables).length === 0) {
+            delete nextWf.variables
+          }
+          run.workflow = nextWf
           run.step_states = Object.fromEntries(b.workflow.steps.map(s => [s.id, old[s.id] || freshStates([s])[s.id]]))
         }
         bumpRunRevision(run)
@@ -2235,6 +2679,7 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
       }
       if (seg.length === 3 && method === 'DELETE') {
         if (run.status === 'running') return fail(409, 'running_locked', '运行中不能删除')
+        if (hasActiveTurnForScope(run.id)) return fail(409, 'session_busy')
         S.runs = S.runs.filter(item => item.id !== run.id)
         for (const asset of run.assets) {
           delete S.urls[asset.filename]
@@ -2263,6 +2708,8 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         }
         if (b.draft_only && run.status !== 'draft') return err(409, '草稿已启动', 'state_conflict')
         if (S.runs.some(r => r.status === 'running')) return err(409, '已有工作流在运行', 'busy')
+        const check = validateWorkflowGraph(run.workflow.steps, STEP_CATALOG)
+        if (!check.ok) return err(400, check.message)
         driveRun(run, b.from_step_id, !!b.single_step); return ok({ ok: true, run }, 202)
       }
       if (action === 'cancel' && method === 'POST') {
@@ -2276,6 +2723,8 @@ export async function handle(method: string, path: string, raw: unknown, q: URLS
         if (b.if_revision && b.if_revision !== run.editor_revision) {
           return fail(409, 'revision_conflict', undefined, { current_revision: run.editor_revision })
         }
+        const check = validateWorkflowGraph(run.workflow.steps, STEP_CATALOG)
+        if (!check.ok) return err(400, check.message)
         driveRun(run, seg[4], !!b.single_step); return ok({ ok: true, run }, 202)
       }
       if (action === 'steps' && seg[5] === 'shots' && seg[6] === 'rewrite' && method === 'POST') {

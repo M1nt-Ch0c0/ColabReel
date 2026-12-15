@@ -49,7 +49,7 @@ export function ShotPrompt({ stepId, shot, n, field, disabled, editor }: {
         aria-label={PROPOSAL_FIELD_LABELS[field]}
         onChange={event => editor.change(stepId, shot, field, event.target.value)}
         onFocus={() => editor.selectShot(stepId, shot.shot_id, n)}
-        onBlur={() => { if (!conflict) void editor.flush() }}
+        onBlur={() => { if (!conflict) void editor.flush({ flushActiveInput: false }) }}
         onAnimationEnd={event => {
           if (flash && event.animationName === 'agent-flash') editor.clearFlash(key, flash)
         }}

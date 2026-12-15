@@ -5,7 +5,7 @@ import { useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
 import { errorCopy } from '../agentCopy'
 import type {
-  PendingWrite, RunConflictState, RunSaveQueue, SaveStatus, ShotEditConflict,
+  FlushOptions, PendingWrite, RunConflictState, RunSaveQueue, SaveStatus, ShotEditConflict,
 } from './workflowTypes'
 
 export interface RunCoordinator {
@@ -18,6 +18,8 @@ export interface RunCoordinator {
   baseSnapshot?: { topic: string; workflow: WfDef }
   retainedDraft?: { topic: string; workflow: WfDef }
   conflict: RunConflictState | null
+  editGeneration: number
+  resolvingConflict: boolean
   shotEdits: Map<string, ShotEdit>
   shotConflicts: Map<string, ShotEditConflict>
   listeners: Set<() => void>
@@ -26,12 +28,20 @@ export interface RunCoordinator {
 
 const coordinators = new Map<string, RunCoordinator>()
 let unloadRegistered = false
+let flushToastSeq = 0
+
+export function getRunSaveToastSeq(): number {
+  return flushToastSeq
+}
 
 function isEntryDirty(entry: RunCoordinator): boolean {
   return (
     entry.pending.size > 0
     || !!entry.writing
+    || entry.resolvingConflict
     || !!entry.conflict
+    || !!entry.retainedDraft
+    || entry.shotEdits.size > 0
     || entry.shotConflicts.size > 0
     || entry.status === 'pending'
     || entry.status === 'saving'
@@ -52,7 +62,7 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
     if (entry.timer) {
       window.clearTimeout(entry.timer)
       entry.timer = 0
-      void flushCoordinator(entry)
+      void flushCoordinator(entry, { flushActiveInput: true })
     }
   }
   if (anyDirtyRun()) {
@@ -103,6 +113,8 @@ export function getRunCoordinator(runId: string): RunCoordinator {
       writing: null,
       status: 'saved',
       conflict: null,
+      editGeneration: 0,
+      resolvingConflict: false,
       shotEdits: new Map(),
       shotConflicts: new Map(),
       listeners: new Set(),
@@ -122,19 +134,79 @@ export function subscribeRunCoordinator(runId: string, listener: () => void): ()
   }
 }
 
-export async function flushCoordinator(entry: RunCoordinator): Promise<boolean> {
-  flushActiveNumericInput()
+export function scheduleCoordinator(entry: RunCoordinator): void {
+  if (entry.timer) window.clearTimeout(entry.timer)
+  entry.timer = window.setTimeout(() => {
+    entry.timer = 0
+    void flushCoordinator(entry, { flushActiveInput: false })
+  }, 450)
+}
+
+export function resumeCoordinatorQueue(entry: RunCoordinator): void {
+  if (
+    entry.pending.size > 0
+    && !entry.writing
+    && !entry.timer
+    && !entry.conflict
+    && entry.shotConflicts.size === 0
+  ) {
+    void flushCoordinator(entry, { flushActiveInput: false })
+  }
+}
+
+/**
+ * Serialize a coordinator-owned write (such as conflict resolution) through `entry.writing`
+ * so concurrent flushes, navigation, and remounted editors wait on the same promise.
+ */
+export async function serializeCoordinatorWrite<T>(
+  entry: RunCoordinator,
+  fn: () => Promise<T>,
+): Promise<T> {
+  while (entry.writing) {
+    await entry.writing
+  }
+  let result!: T
+  let caught: unknown
+  let failed = false
+  const task = fn().then(
+    value => {
+      result = value
+      return true
+    },
+    error => {
+      caught = error
+      failed = true
+      return false
+    },
+  ).finally(() => {
+    if (entry.writing === task) entry.writing = null
+    notifyCoordinator(entry)
+  })
+  entry.writing = task
+  notifyCoordinator(entry)
+  await task
+  if (failed) throw caught
+  return result
+}
+
+export async function flushCoordinator(
+  entry: RunCoordinator,
+  options: FlushOptions = {},
+): Promise<boolean> {
+  if (options.flushActiveInput ?? true) {
+    flushActiveNumericInput()
+  }
   if (entry.timer) {
     window.clearTimeout(entry.timer)
     entry.timer = 0
   }
-  if (entry.conflict || entry.shotConflicts.size > 0) {
+  if (!entry.writing && (entry.conflict || entry.shotConflicts.size > 0)) {
     return false
   }
   // Blur, autosave, unmount/navigation, and execution actions share the same in-flight request.
   // Keep a failed or superseded edit against its original runId until acknowledged or resolved.
   while (entry.pending.size || entry.writing) {
-    if (entry.conflict || entry.shotConflicts.size > 0) return false
+    if (!entry.writing && (entry.conflict || entry.shotConflicts.size > 0)) return false
     if (!entry.writing) {
       const nextEntry = entry.pending.entries().next().value
       if (!nextEntry) break
@@ -145,6 +217,7 @@ export async function flushCoordinator(entry: RunCoordinator): Promise<boolean> 
           return true
         },
         error => {
+          flushToastSeq++
           useStore.getState().toast(
             errorCopy(error instanceof ApiError ? error.code : undefined).text,
             'err',
@@ -160,19 +233,27 @@ export async function flushCoordinator(entry: RunCoordinator): Promise<boolean> 
     if (!(await entry.writing)) return false
   }
   notifyCoordinator(entry)
-  return !entry.conflict && entry.shotConflicts.size === 0
+  return (
+    !entry.conflict
+    && entry.shotConflicts.size === 0
+    && entry.pending.size === 0
+    && !entry.retainedDraft
+    && entry.shotEdits.size === 0
+    && entry.status !== 'error'
+    && entry.status !== 'conflict'
+  )
 }
 
-export async function flushRunSaves(runId?: string): Promise<boolean> {
+export async function flushRunSaves(runId?: string, options: FlushOptions = { flushActiveInput: true }): Promise<boolean> {
   if (runId) {
     const entry = coordinators.get(runId)
     if (!entry) return true
-    return flushCoordinator(entry)
+    return flushCoordinator(entry, options)
   }
   let allOk = true
   for (const entry of [...coordinators.values()]) {
-    if (entry.pending.size > 0 || entry.writing || entry.conflict || entry.shotConflicts.size > 0) {
-      if (!(await flushCoordinator(entry))) allOk = false
+    if (isEntryDirty(entry)) {
+      if (!(await flushCoordinator(entry, options))) allOk = false
     }
   }
   return allOk
@@ -196,6 +277,7 @@ export function discardRunSaves(runId: string): void {
   entry.pending.clear()
   entry.conflict = null
   entry.retainedDraft = undefined
+  entry.resolvingConflict = false
   entry.shotEdits.clear()
   entry.shotConflicts.clear()
   entry.status = 'saved'
@@ -218,19 +300,17 @@ export function useRunSaveQueue(runId: string): RunSaveQueue {
     if (current.timer && current.pending.size > 0 && !current.conflict && current.shotConflicts.size === 0) {
       window.clearTimeout(current.timer)
       current.timer = 0
-      void flushCoordinator(current)
+      void flushCoordinator(current, { flushActiveInput: true })
     }
   }, [runId])
 
-  const flush = useCallback(() => flushCoordinator(getRunCoordinator(runId)), [runId])
+  const flush = useCallback(
+    (options?: FlushOptions) => flushCoordinator(getRunCoordinator(runId), options),
+    [runId],
+  )
 
   const schedule = useCallback(() => {
-    const current = getRunCoordinator(runId)
-    if (current.timer) window.clearTimeout(current.timer)
-    current.timer = window.setTimeout(() => {
-      current.timer = 0
-      void flushCoordinator(current)
-    }, 450)
+    scheduleCoordinator(getRunCoordinator(runId))
   }, [runId])
 
   const enqueue = useCallback((key: string, write: PendingWrite) => {
@@ -249,7 +329,15 @@ export function useRunSaveQueue(runId: string): RunSaveQueue {
 
   const hasPending = useCallback(() => {
     const current = getRunCoordinator(runId)
-    return current.pending.size > 0 || !!current.writing || !!current.conflict || current.shotConflicts.size > 0
+    return (
+      current.pending.size > 0
+      || !!current.writing
+      || current.resolvingConflict
+      || !!current.conflict
+      || !!current.retainedDraft
+      || current.shotEdits.size > 0
+      || current.shotConflicts.size > 0
+    )
   }, [runId])
 
   const setStatus = useCallback((next: SaveStatus) => {

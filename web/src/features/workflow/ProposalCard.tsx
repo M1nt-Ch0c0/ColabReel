@@ -8,6 +8,7 @@ import { expand, fade, instant, quick, spring } from '../../ui/motion'
 import { AGENT_COPY as C, errorCopy, shotLabel, type ProposalField, type ProposalState } from './agentCopy'
 import { ConflictBar, type ConflictKind } from './ConflictBar'
 import { proposalDiff } from './proposalDiff'
+import { getRunSaveToastSeq } from './workspace/useRunSaveQueue'
 
 const proposalUpdates = new EventTarget()
 const activeProposalLocks = new Set<string>()
@@ -347,8 +348,12 @@ export function WorkflowProposal({
     : changed && proposal.status === 'pending' ? { kind: 'changed' } : partial)
 
   async function ready() {
-    if (beforeWrite && !(await beforeWrite())) {
-      toast(C.agent.unsaved, 'err')
+    if (!beforeWrite) return true
+    const toastSeqBefore = getRunSaveToastSeq()
+    if (!(await beforeWrite())) {
+      if (getRunSaveToastSeq() === toastSeqBefore) {
+        toast(C.agent.unsaved, 'err')
+      }
       return false
     }
     return true

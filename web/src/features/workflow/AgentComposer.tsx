@@ -2,6 +2,7 @@ import { ArrowUp, Square } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { useStore } from '../../store/store'
+import { useDismissibleLayer } from '../../ui/useDismissiblePopover'
 import { AGENT_COPY as C } from './agentCopy'
 import { ChatImages } from './ChatImages'
 import type { useChatImages } from './useChatImages'
@@ -30,6 +31,7 @@ export interface AgentComposerProps {
   status: ReactNode
   banner?: ReactNode
   slashOpen: boolean
+  suppressSlashAutoOpen?: boolean
   onSlashOpenChange: (open: boolean) => void
   onBeforeSlashOpen?: () => void
 }
@@ -46,11 +48,15 @@ function nextEnabledIndex(items: readonly SlashMenuItem[], start: number, step: 
 export function AgentComposer({
   textareaRef, value, session, images, onChange, placeholder, disabled, submitDisabled = false, busy, stopping,
   commands, commandState, onSubmit, onCommand, onStop, status, banner,
-  slashOpen, onSlashOpenChange, onBeforeSlashOpen,
+  slashOpen, suppressSlashAutoOpen = false, onSlashOpenChange, onBeforeSlashOpen,
 }: AgentComposerProps) {
   const toast = useStore(s => s.toast)
   const slashId = useId()
   const formRef = useRef<HTMLFormElement>(null)
+  const slashTriggerRef = useRef<HTMLButtonElement>(null)
+  const openedByButtonRef = useRef(false)
+  const dismissedRef = useRef(false)
+  const prevSlashOpenRef = useRef(slashOpen)
   const [caret, setCaret] = useState(value.length)
   const [dismissed, setDismissed] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
@@ -58,34 +64,84 @@ export function AgentComposer({
   const hasImages = images.entries.length > 0
   const imagesReady = images.entries.every(entry => entry.image)
 
+  const setDismissedSync = useCallback((next: boolean) => {
+    dismissedRef.current = next
+    setDismissed(next)
+  }, [])
+
   useEffect(() => {
-    setDismissed(false)
-  }, [session])
+    setDismissedSync(false)
+    openedByButtonRef.current = false
+  }, [session, setDismissedSync])
 
   const parsed = useMemo(() => parseSlash(value, caret), [value, caret])
   const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked && !commandState.previewing
-  const menuVisible = slashOpen && (canMenuFromText || (disabled && !commandState.locked && !commandState.previewing))
+  const prevCanMenuRef = useRef(canMenuFromText)
+  const menuVisible = slashOpen && !commandState.locked && !commandState.previewing
+
+  // Record explicit dismissal synchronously whenever slashOpen transitions true -> false
+  // (e.g. switching to ModelPicker or external close) while '/' remains in the textarea.
+  if (prevSlashOpenRef.current && !slashOpen) {
+    if (canMenuFromText) {
+      dismissedRef.current = true
+    }
+    openedByButtonRef.current = false
+  }
+  prevSlashOpenRef.current = slashOpen
+
+  useEffect(() => {
+    if (!slashOpen && canMenuFromText && dismissedRef.current && !dismissed) {
+      setDismissed(true)
+    }
+  }, [canMenuFromText, dismissed, slashOpen])
+
+  const dismissSlash = useCallback((restoreFocus = false) => {
+    const fromButton = openedByButtonRef.current
+    openedByButtonRef.current = false
+    setDismissedSync(true)
+    onSlashOpenChange(false)
+    if (restoreFocus) {
+      const target = fromButton ? slashTriggerRef.current : textareaRef.current
+      requestAnimationFrame(() => {
+        if (target?.isConnected) target.focus({ preventScroll: true })
+        else if (textareaRef.current?.isConnected) textareaRef.current.focus({ preventScroll: true })
+      })
+    }
+  }, [onSlashOpenChange, setDismissedSync, textareaRef])
+
+  useDismissibleLayer(menuVisible, () => {
+    dismissSlash(true)
+  }, 20)
 
   useEffect(() => {
     if (!menuVisible) return
     function handleOutside(event: globalThis.PointerEvent) {
       if (formRef.current?.contains(event.target as Node)) return
-      onSlashOpenChange(false)
+      dismissSlash(false)
     }
     document.addEventListener('pointerdown', handleOutside)
     return () => document.removeEventListener('pointerdown', handleOutside)
-  }, [menuVisible, onSlashOpenChange])
+  }, [dismissSlash, menuVisible])
 
   useEffect(() => {
-    if (canMenuFromText && !dismissed) {
+    const wasCanMenu = prevCanMenuRef.current
+    prevCanMenuRef.current = canMenuFromText
+    if (!canMenuFromText) {
+      if (dismissedRef.current) setDismissedSync(false)
+      if (wasCanMenu && slashOpen && !disabled) {
+        openedByButtonRef.current = false
+        onSlashOpenChange(false)
+      }
+      return
+    }
+    if (!dismissedRef.current && !dismissed && !suppressSlashAutoOpen) {
       if (!slashOpen) {
+        openedByButtonRef.current = false
         onBeforeSlashOpen?.()
         onSlashOpenChange(true)
       }
-    } else if (!canMenuFromText && slashOpen && !disabled) {
-      onSlashOpenChange(false)
     }
-  }, [canMenuFromText, dismissed, disabled, slashOpen]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [canMenuFromText, dismissed, disabled, slashOpen, suppressSlashAutoOpen]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const query = parsed?.mode === 'menu' ? parsed.query : ''
   const grouped = query.trim() === ''
@@ -191,7 +247,8 @@ export function AgentComposer({
     const next = `/${cmd.name}${cmd.argsHint ? ' ' : ''}`
     onChange(next)
     setCaret(next.length)
-    setDismissed(true)
+    openedByButtonRef.current = false
+    setDismissedSync(true)
     onSlashOpenChange(false)
     requestAnimationFrame(() => {
       const el = textareaRef.current
@@ -209,8 +266,9 @@ export function AgentComposer({
     }
     recordRecentCommand(cmd.name)
     setRecentVersion(v => v + 1)
+    openedByButtonRef.current = false
     onSlashOpenChange(false)
-    setDismissed(false)
+    setDismissedSync(false)
     onCommand(cmd, args)
   }
 
@@ -276,8 +334,7 @@ export function AgentComposer({
         return
       }
       if (event.key === 'Enter' && event.shiftKey) {
-        setDismissed(true)
-        onSlashOpenChange(false)
+        dismissSlash(false)
         return
       }
     }
@@ -290,24 +347,34 @@ export function AgentComposer({
 
   function openSlashByButton() {
     if (commandState.locked || commandState.previewing) return
+    if (menuVisible) {
+      dismissSlash(false)
+      return
+    }
     onBeforeSlashOpen?.()
-    setDismissed(false)
+    setDismissedSync(false)
+    openedByButtonRef.current = true
     if (!disabled) {
-      const next = value.startsWith('/') ? value : '/'
-      if (!value.startsWith('/')) {
-        onChange(next)
-        setCaret(next.length)
+      // Preserve any existing unsent non-command draft instead of overwriting it with '/'.
+      if (value === '') {
+        onChange('/')
+        setCaret(1)
+        onSlashOpenChange(true)
+        requestAnimationFrame(() => {
+          const el = textareaRef.current
+          if (el) {
+            el.focus({ preventScroll: true })
+            el.setSelectionRange(1, 1)
+          }
+        })
+      } else {
+        onSlashOpenChange(true)
+        requestAnimationFrame(() => {
+          textareaRef.current?.focus({ preventScroll: true })
+        })
       }
-      onSlashOpenChange(true)
-      requestAnimationFrame(() => {
-        const el = textareaRef.current
-        if (el) {
-          el.focus({ preventScroll: true })
-          el.setSelectionRange(next.length, next.length)
-        }
-      })
     } else {
-      onSlashOpenChange(!slashOpen)
+      onSlashOpenChange(true)
     }
   }
 
@@ -324,8 +391,7 @@ export function AgentComposer({
         if (menuVisible && event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
-          setDismissed(true)
-          onSlashOpenChange(false)
+          dismissSlash(true)
         }
       }}
       onSubmit={event => {
@@ -388,16 +454,21 @@ export function AgentComposer({
           }}
           onChange={e => {
             const nextVal = e.target.value
-            setDismissed(false)
+            const nextCaret = e.currentTarget.selectionStart ?? nextVal.length
+            setDismissedSync(false)
             onChange(nextVal)
-            syncCaret(e.currentTarget)
+            setCaret(nextCaret)
+            if (slashOpen && !parseSlash(nextVal, nextCaret)) {
+              openedByButtonRef.current = false
+              onSlashOpenChange(false)
+            }
           }}
           onClick={e => syncCaret(e.currentTarget)}
           onKeyUp={e => syncCaret(e.currentTarget)}
           onSelect={e => syncCaret(e.currentTarget)}
           onBlur={event => {
             if (event.relatedTarget && formRef.current?.contains(event.relatedTarget as Node)) return
-            if (menuVisible) onSlashOpenChange(false)
+            if (menuVisible) dismissSlash(false)
           }}
           onKeyDown={handleKeyDown}
         />
@@ -418,6 +489,7 @@ export function AgentComposer({
           {status}
           <span className="grow" />
           <button
+            ref={slashTriggerRef}
             type="button"
             className="iconbtn sm agent-slash-trigger"
             aria-label={C.agent.slash.open}

@@ -659,6 +659,10 @@ export const AGENT_COPY = {
     shotTitle: '镜头已在别处更新，已保留你的修改',
     keepLocal: '保留我的修改并保存',
     useRemote: '采用远端内容',
+    orphanedShotTitle: '原镜头已重新生成，未保存的修改已保留',
+    orphanedRunTitle: (count: number) => `有 ${count} 处旧镜头修改因重新生成已失效`,
+    copyLocal: '复制我的修改',
+    discardOrphaned: '清除旧修改',
   },
 
   operation: {
@@ -724,6 +728,7 @@ export const AGENT_COPY = {
     workflowUpdated: '已更新工作流',
     saved: '已保存',
     historyFailed: '对话记录加载失败',
+    copied: '已复制',
     refCopied: '已复制引用',
     copyFailed: '复制失败',
     stopFailed: '停止失败，再试一次',

@@ -27,7 +27,8 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
   const [reviewExpandSeq, setReviewExpandSeq] = useState(0)
 
   const {
-    data, topic, updateTopic, acting, running, queue, conflict, resolveConflict, act,
+    data, topic, updateTopic, acting, running, queue, conflict, orphanedShotConflicts,
+    dismissOrphanedShotConflicts, resolveConflict, act,
     updateWorkflow, updateStep, remove, addStep, moveStep,
     agentBinding, outputEditor, getRevision,
   } = useRunEditor(run, openRun, selection, carriedChat)
@@ -73,12 +74,14 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
         activeProgressText={activeProgressText}
         configSave={queue.status}
         conflict={conflict}
+        orphanedShotConflicts={orphanedShotConflicts}
         logOpen={logOpen}
         reviewStepId={reviewStepId}
         finalRid={finalRid}
         onTopicChange={updateTopic}
-        onFlush={() => void queue.flush()}
+        onFlush={() => void queue.flush({ flushActiveInput: true })}
         onResolveConflict={mode => void resolveConflict(mode)}
+        onDismissOrphanedShots={() => dismissOrphanedShotConflicts()}
         onToggleLog={() => setLogOpen(v => !v)}
         onOpenSaveTpl={() => setSavingTpl(true)}
         onAct={act}
