@@ -37,7 +37,7 @@ from .lora_compat import LoraMismatch, inspect_loras, list_files
 from .parameters import (
     as_float, as_int, clamp, comfy_template_by_id, expand_prompt_wildcards, normalize_comfy_config,
     normalize_grab, normalize_h3_precision, normalize_idle_minutes, normalize_loras, normalize_video_offload_mode,
-    snap_size, validate_image_model,
+    snap_size, validate_image_model, validate_video_model,
 )
 from .video_reference import VIDEO_TASKS, probe_reference_video, reference_prompt
 from .masked_edit import MaskedEdit, source_image
@@ -408,6 +408,7 @@ class Studio:
             "updated_at": now,
         }
         if mode == "video":
+            entry["model"] = validate_video_model(body.get("model"))
             wf = str(body.get("workflow") or "t2va")
             entry["workflow"] = wf if wf in {w["id"] for w in VIDEO_WORKFLOWS} else "t2va"
             if wf == "ref2va" and body.get("video_task"):

@@ -747,6 +747,32 @@ class ToolUpgradeTests(unittest.TestCase):
                 self.assertEqual(after["items"][0]["retry_count"], 1)
                 self.assertNotEqual(after["items"][0]["job_id"], first_jid)
 
+    def test_video_preset_persists_and_validates_video_model(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            saved, custom = runtime.studio.save_studio_preset({
+                "name": "自定义视频模型预设",
+                "mode": "video",
+                "model": "org/custom-h3-variant",
+                "workflow": "ref2va",
+                "num_frames": 141,
+            })
+            self.assertEqual(saved["model"], "org/custom-h3-variant")
+            self.assertEqual(custom[0]["model"], "org/custom-h3-variant")
+
+            defaulted, _ = runtime.studio.save_studio_preset({
+                "name": "默认视频模型预设",
+                "mode": "video",
+                "workflow": "t2va",
+            })
+            self.assertEqual(defaulted["model"], "minimax-h3")
+
+            with self.assertRaises(ValueError):
+                runtime.studio.save_studio_preset({
+                    "name": "非法视频模型",
+                    "mode": "video",
+                    "model": "not a valid repo!!",
+                })
+
 
 if __name__ == "__main__":
     unittest.main()
