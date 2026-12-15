@@ -79,6 +79,7 @@ export interface Config {
   version: string
   gpus: GpuInfo[]
   image_models: ModelInfo[]
+  video_models?: ModelInfo[]
   recent_models: string[]
   video_workflows: VideoWorkflowInfo[]
   video_offload_modes: OffloadInfo[]
@@ -87,7 +88,7 @@ export interface Config {
   limits: Limits
   defaults: {
     image: { width: number; height: number; steps: number; cfg: number; model: string }
-    video: { width: number; height: number; steps: number; cfg: number; num_frames: number; workflow: VideoWorkflow; offload_mode: OffloadMode }
+    video: { width: number; height: number; steps: number; cfg: number; num_frames: number; workflow: VideoWorkflow; offload_mode: OffloadMode; model?: string }
     gpu: string; idle_minutes: number
   }
   trash_retention_days: number
@@ -130,7 +131,7 @@ export interface References { first: RefSlot; last: RefSlot; items: RefItem[]; m
 export interface WorkflowActive {
   id: string; workflow_id: string; workflow_name: string; topic: string; status: RunStatus
   current_step_id: string | null; done_steps: number; total_steps: number; final_round_id: string | null
-  created_at: number; updated_at: number; error: string
+  created_at: number; updated_at: number; pause_reason?: string; error: string
 }
 
 export interface Status {
@@ -198,6 +199,8 @@ export type AgentTurnBody = Omit<Wire['AgentTurn'], 'workflow'> & EditorSnapshot
 export type ChatImageRef = Wire['ChatImageRef']
 export type ChatImage = ChatImageRef | (Wire['ChatImageUpload'] & { size: number })
 export type AgentPlugins = Wire['AgentInventory']
+export type AgentSettings = Wire['AgentSettings']
+export type AgentSettingsPatch = Wire['AgentSettingsPatch']
 export type DshStatus = Wire['DshStatus']
 export type DshCommandItem = Wire['DshCommandItem']
 export type AgentCommandCall = Wire['AgentCommandCall']

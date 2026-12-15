@@ -349,8 +349,12 @@ class Attempt:
                 early = [k for k, role in (("text_encoder", "encoder"), (den, "denoiser"))
                          if plan["placement"][role] == "disk"]
                 try:
-                    pipe, manager = self.worker._read_h3_components(shape.workflow, hf_token, plan["precision"], early,
-                                                                   spool, trim=True, quant_backend=backend, trace=self.trace)
+                    model_repo = self.job.get("model")
+                    extra_repo = {"repo": model_repo} if model_repo and model_repo not in {"minimax-h3", "MiniMax-H3"} else {}
+                    pipe, manager = self.worker._read_h3_components(
+                        shape.workflow, hf_token, plan["precision"], early,
+                        spool, trim=True, quant_backend=backend, trace=self.trace, **extra_repo,
+                    )
                 except BaseException:
                     shutil.rmtree(spool, ignore_errors=True)
                     raise
@@ -423,7 +427,14 @@ def shadow(worker, job, token):
     with h3_telemetry.Trace(torch, uuid.uuid4().hex[:14] + "-shadow") as trace:
         try:
             refs = worker._load_ref_paths(job)
-            video = Path("/content/reference_video.mp4") if job.get("video_reference_id") or job.get("video_round_id") else None
+            has_video_ref = bool(
+                job.get("has_video")
+                or (job.get("video_task") and job.get("video_task") != "images")
+                or job.get("video_reference_source")
+                or job.get("video_reference_id")
+                or job.get("video_round_id")
+            )
+            video = Path("/content/reference_video.mp4") if has_video_ref else None
             last_path = worker._load_last_ref_path(job) if hasattr(worker, "_load_last_ref_path") else Path("/content/last_frame.bin")
             shape = shape_for(job, refs, video, last_path)
             snap = h3_telemetry.sample(torch)

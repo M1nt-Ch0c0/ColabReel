@@ -31,6 +31,9 @@ const MODELS = [
   { id: 'qwen-2.1-q5', label: 'Qwen-Image-2.1 · Q5 GGUF', hint: 'Auto Offload V2 使用所选 GGUF 去噪器，支持自定义权重' },
   { id: 'flux2-dev', label: 'FLUX.2 [dev] · 32B', hint: 'Auto Offload V2 按画幅、参考图和当前可用显存规划卸载' },
 ]
+const VIDEO_MODELS = [
+  { id: 'minimax-h3', label: 'MiniMax-H3 · 音画同步视频', hint: '支持文生、首尾帧、多图/视频参考与音画同步' },
+]
 const VIDEO_WF = [
   { id: 't2va' as const, label: '文生视频 + 音频', needs: [] as string[] },
   { id: 'fl2va' as const, label: '首帧 / 尾帧', needs: ['first_or_last'] },
@@ -47,9 +50,9 @@ const STEP_CATALOG = ([
   { type: 'asset_input', label: '视觉资产输入', icon: '🎭', category: '输入', hint: '绑定人设图、风格参考图或画廊历史作品，供后续步骤按需引用', default_config: { role: 'character', asset_files: [], round_ids: [], note: '上传角色人设图或从画廊挑选参考图' } },
   { type: 'llm_script', label: 'AI 脚本与分镜', icon: '📝', category: '规划', hint: '调用大模型撰写结构化分镜脚本', default_config: { scene_count: 3, output_format: 'storyboard', instruction: '请根据主题「{{topic}}」拆解为 {{scene_count}} 个连贯镜头。' } },
   { type: 'web_asset_fetch', label: '网页 Agent 找图', icon: '🌐', category: '检索', hint: '访问目标网页或公开图库检索参考图并下载', default_config: { url: '', search_query: '{{topic}}', scenes_from: '', instruction: '优先选择轮廓清晰、构图干净的参考图', max_images: 2 } },
-  { type: 'image_gen', label: '关键帧融合生图', icon: '🎨', category: '生图', hint: '把参考图送入生图模型，按分镜批量生成关键帧', default_config: { scenes_from: '', ref_sources: [], prompt_template: '{{scene.keyframe_prompt}}', model: 'qwen-2.1-bf16', engine: 'diffusers', runtime_endpoint: '', loras: [], width: 1280, height: 768, steps: 35, cfg: 5.0, max_scenes: 6 } },
-  { type: 'h3_prompt', label: 'H3 多模态写视频词', icon: '✨', category: '提示词', hint: '看图把每个关键帧改写为音画同步视频提示词', default_config: { scenes_from: '', keyframe_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', num_frames: 124, instruction: '保持画面风格与角色外观一致，加入自然镜头运动与环境音。' } },
-  { type: 'video_gen', label: '逐镜生成视频+音频', icon: '🎬', category: '视频', hint: '将每镜关键帧与提示词送入 MiniMax-H3 逐段生成', default_config: { scenes_from: '', keyframe_from: '', prompts_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', runtime_endpoint: '', loras: [], width: 1280, height: 768, num_frames: 124, steps: 30, cfg: 5.0, auto_offload: true } },
+  { type: 'image_gen', label: '关键帧融合生图', icon: '🎨', category: '生图', hint: '把参考图送入生图模型，按分镜批量生成关键帧', default_config: { scenes_from: '', ref_sources: [], prompt_template: '{{scene.keyframe_prompt}}', model: 'qwen-2.1-bf16', engine: 'diffusers', runtime_endpoint: '', loras: [], width: 1280, height: 768, steps: 35, cfg: 5.0, max_scenes: 6, scene_index: null, lint: { enabled: false, block: false, ruleset: 'portrait' }, pose_guard: { enabled: true, on_risk: 'warn' } } },
+  { type: 'h3_prompt', label: 'H3 多模态写视频词', icon: '✨', category: '提示词', hint: '看图把每个关键帧改写为音画同步视频提示词', default_config: { scenes_from: '', keyframe_from: '', extra_ref_sources: [], workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', num_frames: 124, scene_index: null, scene_lock: { enabled: true, source: 'first_frame', extra_deny: [] }, instruction: '保持画面风格与角色外观一致，加入自然镜头运动与环境音。' } },
+  { type: 'video_gen', label: '逐镜生成视频+音频', icon: '🎬', category: '视频', hint: '将每镜关键帧与提示词送入 MiniMax-H3 逐段生成', default_config: { scenes_from: '', keyframe_from: '', prompts_from: '', extra_ref_sources: [], model: 'minimax-h3', workflow: 'fl2va', video_from: '', video_round_id: '', video_task: 'edit', last_frame_round_id: '', scene_index: null, auto_chain: { enabled: false, from: 'previous_segment' }, runtime_endpoint: '', loras: [], width: 1280, height: 768, num_frames: 124, steps: 30, cfg: 5.0, auto_offload: true } },
   { type: 'video_stitch', label: 'FFmpeg 剪辑合成', icon: '🎞️', category: '成片', hint: '统一分辨率与音轨，把全部片段合成为长视频', default_config: { clips_from: '', clip_round_ids: [], transition: 'fade', fade_s: 0.35, target_width: 1280, target_height: 768, fps: 24 } },
 ] satisfies StepCatalogItem[]).map(node => ({
   ...node, input_ports: LEGACY_PORTS[node.type], template_fields: LEGACY_TEMPLATE_FIELDS[node.type] ?? [],
@@ -219,7 +222,7 @@ function runSummary(r: WfRun): WorkflowActive {
   return {
     id: r.id, workflow_id: r.workflow.id, workflow_name: r.workflow.name, topic: r.topic.slice(0, 120), status: r.status,
     current_step_id: r.current_step_id, done_steps: done, total_steps: steps.length, final_round_id: finalRid,
-    created_at: r.created_at, updated_at: r.updated_at, error: r.error,
+    created_at: r.created_at, updated_at: r.updated_at, pause_reason: r.pause_reason || '', error: r.error,
   }
 }
 function publicJob(j: Job): Job { return { ...j, prompt: j.prompt.slice(0, 160) } }
@@ -241,7 +244,7 @@ function status(since: number): Status {
 
 function config(): Config {
   return {
-    version: '本地演示 · 样例素材', gpus: GPUS, image_models: MODELS, recent_models: S.recentModels,
+    version: '本地演示 · 样例素材', gpus: GPUS, image_models: MODELS, video_models: VIDEO_MODELS, recent_models: S.recentModels,
     video_workflows: VIDEO_WF,
     video_offload_modes: [
       { id: 'auto', label: '自动', hint: '按任务规划卸载' },
@@ -269,7 +272,7 @@ function config(): Config {
     },
     defaults: {
       image: { width: 768, height: 1152, steps: 35, cfg: 5, model: 'qwen-2.1-bf16' },
-      video: { width: 1280, height: 768, steps: 30, cfg: 5, num_frames: 124, workflow: 't2va', offload_mode: 'auto' },
+      video: { width: 1280, height: 768, steps: 30, cfg: 5, num_frames: 124, workflow: 't2va', offload_mode: 'auto', model: 'minimax-h3' },
       gpu: 'A100', idle_minutes: 10,
     },
     trash_retention_days: 7,
@@ -993,8 +996,20 @@ function mockTelemetry(): AgentTelemetry {
     proposal_outcomes: outcomes, proposal_adoption_rate: decided ? adopted / decided : 0 }
 }
 
+const mockAgentSettings = { auto_confirm: false, auto_confirm_held_only: true }
+
 async function agentRoute(method: string, route: string[], raw: unknown, q: URLSearchParams) {
   const [section, id, action] = route
+  if (section === 'settings') {
+    if (method === 'GET') return ok({ ...mockAgentSettings })
+    if (method === 'PATCH') {
+      const p = body<{ auto_confirm?: boolean; auto_confirm_held_only?: boolean }>(raw)
+      if (typeof p.auto_confirm === 'boolean') mockAgentSettings.auto_confirm = p.auto_confirm
+      if (typeof p.auto_confirm_held_only === 'boolean') mockAgentSettings.auto_confirm_held_only = p.auto_confirm_held_only
+      return ok({ ...mockAgentSettings })
+    }
+    return agentError(404, 'not_found')
+  }
   if (section === 'operations') return mockOperationRoute(method, id, action, raw, q)
   if (section === 'masks') {
     if (method === 'GET' && id) {

@@ -383,7 +383,7 @@ class DshBridge:
                     pass
 
         try:
-            await self._send_json(websocket, send_lock, {"type": "hello_ack", "ok": True})
+            await self._send_json(websocket, send_lock, {"type": "hello_ack", "ok": True, "tools": tools_payload()})
             while True:
                 raw_msg = await websocket.receive_text()
                 try:

@@ -189,12 +189,21 @@ def _matching_round(run, step, kind, seq):
     source = config.get("scenes_from") if step["type"] == "h3_prompt" else step["id"]
     for candidate in reversed(run["workflow"]["steps"]):
         options = candidate["config"]
-        if candidate["type"] != kind:
-            continue
         if kind == "image_gen":
+            if candidate["type"] == "asset_input" and candidate["id"] == config.get("keyframe_from"):
+                rids = (_output(run, candidate["id"]).get("round_ids") or options.get("round_ids") or [])
+                if rids:
+                    pick = rids[seq - 1] if 1 <= seq <= len(rids) else rids[0]
+                    if Store.valid_id(pick):
+                        return pick
+                continue
+            if candidate["type"] != "image_gen":
+                continue
             matches = candidate["id"] == config.get("keyframe_from") if config.get("keyframe_from") else (
                 bool(source) and options.get("scenes_from") == source)
         else:
+            if candidate["type"] != kind:
+                continue
             prompts = options.get("prompts_from")
             matches = prompts == step["id"] if step["type"] == "h3_prompt" else (
                 options.get("scenes_from") == step["id"] or
@@ -382,7 +391,8 @@ def _writer_options(mode, options, image_data):
                 workflow=video_mode, num_frames=safe_frames, ref_count=len(override), override_images=override,
                 chain=bool(options.get("chain")), has_image=bool(options.get("has_image", bool(override))),
                 video_task=video_task if isinstance(video_task, str) and video_task in VIDEO_TASKS else None,
-                has_last_image=bool(options.get("has_last_image")))
+                has_last_image=bool(options.get("has_last_image")),
+                scene_lock=options.get("scene_lock"))
 
 
 def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_id=None, composer=None, cancel=None):
@@ -545,7 +555,8 @@ def rewrite_materials(jobs):
         refs = params["override_images"]
         guide, request, _ = build_rewrite_prompt(brief, mode=params["mode"], workflow=params["workflow"],
             editing=params["editing"], num_frames=params["num_frames"], attached=refs, eff_refs=len(refs),
-            video_task=params["video_task"], has_last_image=params["has_last_image"])
+            video_task=params["video_task"], has_last_image=params["has_last_image"],
+            scene_lock=params.get("scene_lock"))
         tasks.append({"request": request, "guide": guide})
         images.extend((f"稿件 {index} · {label}", blob) for label, blob in refs)
     return {"tasks": tasks, "images": _prepare_bridge_images(images)}

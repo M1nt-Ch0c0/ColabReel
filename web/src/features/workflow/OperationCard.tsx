@@ -46,9 +46,12 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
   const canCancel = state === 'awaiting_approval' || state === 'queued' || state === 'running'
     || (hasUnknown && !(failures.length > 0 && operation.results.length > 0))
   const canConfirm = state === 'awaiting_approval'
-  const canRetry = (state === 'failed' || state === 'partial' || state === 'unknown') && failures.length > 0
+  const canRetryFailed = (state === 'failed' || state === 'partial' || state === 'unknown') && failures.length > 0
+  const canRetryCanceled = state === 'canceled' && items.some(item => item.state === 'canceled')
+  const canRetry = canRetryFailed || canRetryCanceled
   const canView = (state === 'done' || state === 'partial') && operation.results.length > 0
   const hasFooter = canCancel || canConfirm || canRetry || canView
+  const cancelNote = state === 'canceled' ? copy.cancelReason(operation.cancel_reason) : ''
   const Icon = kind === 'video' ? Film : ImageIcon
 
   async function act(action: 'approve' | 'cancel' | 'retry', item?: string) {
@@ -100,7 +103,7 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
         disabled={locked} onClick={onRefresh}><RefreshCw size={13} /></button>}
     </header>
     <p className="op-meta"><span data-user-content>{operation.model}</span>{' · '}{sizeLabel(operation.width, operation.height)}
-      {operation.num_frames ? ` · ${framesLabel(operation.num_frames)}` : ''}</p>
+      {operation.num_frames ? ` · ${framesLabel(operation.num_frames)}` : ''}{cancelNote ? ` · ${cancelNote}` : ''}</p>
     {media.length > 0 && <div className="proposal-refs" aria-label={operation.results.length ? copy.view : C.proposal.refsAria(media.length)}>
       {media.slice(0, 4).map((ref, i) => <motion.img key={ref.id} src={ref.thumb} alt={C.proposal.refAlt(ref.label || C.board.refs)}
         data-user-content initial={reduce || !operation.results.length || !animateEntry ? false : { opacity: 0, scale: .96 }}
@@ -119,23 +122,30 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
     </div>}
     <ul className="op-items">
       <AnimatePresence initial={false}>
-        {visibleFailures.slice(0, 3).map(item => <motion.li key={item.item_key} layout={reduce ? false : 'position'}
-          initial={false} exit={reduce ? { opacity: 0 } : { opacity: 0, height: 0, transition: expand }}
-          transition={reduce ? instant : spring}>
-          <div className="op-item">
-            <span>{copy.item(item.seq)}</span>
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.span className="op-item-error grow" key={item.error_code ?? seenFailed.current.get(item.item_key)?.error_code}
-                initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={reduce ? instant : quick}>
-                {errorCopy(item.error_code ?? seenFailed.current.get(item.item_key)?.error_code).text}
-              </motion.span>
-            </AnimatePresence>
-            <button className="iconbtn sm" aria-label={copy.retryItem} disabled={locked || item.state !== 'failed'}
-              onClick={() => void act('retry', item.item_key)}>
-              {busy === item.item_key || item.state !== 'failed' ? <span className="spinner" /> : <RotateCcw size={14} />}
-            </button>
-          </div>
-        </motion.li>)}
+        {visibleFailures.slice(0, 3).map(item => {
+          const cached = seenFailed.current.get(item.item_key)
+          const code = item.error_code ?? cached?.error_code
+          const detail = item.error_detail ?? cached?.error_detail
+          const label = errorCopy(code).text
+          return <motion.li key={item.item_key} layout={reduce ? false : 'position'}
+            initial={false} exit={reduce ? { opacity: 0 } : { opacity: 0, height: 0, transition: expand }}
+            transition={reduce ? instant : spring}>
+            <div className="op-item">
+              <span>{copy.item(item.seq)}</span>
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.span className="op-item-error grow" key={`${code ?? ''}:${detail ?? ''}`}
+                  title={detail || undefined}
+                  initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={reduce ? instant : quick}>
+                  {detail ? `${label} · ${detail}` : label}
+                </motion.span>
+              </AnimatePresence>
+              <button className="iconbtn sm" aria-label={copy.retryItem} disabled={locked || item.state !== 'failed'}
+                onClick={() => void act('retry', item.item_key)}>
+                {busy === item.item_key || item.state !== 'failed' ? <span className="spinner" /> : <RotateCcw size={14} />}
+              </button>
+            </div>
+          </motion.li>
+        })}
       </AnimatePresence>
       {visibleFailures.length > 3 && <li className="op-more">{copy.moreItems(visibleFailures.length - 3)}</li>}
     </ul>
@@ -154,7 +164,10 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
           <span className="proposal-spinner">{busy === 'approve' && <span className="spinner" />}</span>{confirmLabel}
         </button>}
         {canRetry && <button className="btn sm primary"
-          disabled={locked} onClick={() => void act('retry')}>{busy === 'retry' && <span className="spinner" />}{copy.retryFailed(failures.length)}</button>}
+          disabled={locked} onClick={() => void act('retry')}>
+          {busy === 'retry' && <span className="spinner" />}
+          {canRetryFailed ? copy.retryFailed(failures.length) : copy.retryCanceled}
+        </button>}
         {canView && <button className="btn sm" disabled={disabled}
           onClick={() => void view()}>{copy.view}</button>}
       </motion.footer>}

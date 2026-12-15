@@ -180,7 +180,7 @@ class Studio:
         self._idle_timer: threading.Timer | None = None
         self._queue: collections.deque[dict] = collections.deque()
         self._running: dict[str, dict] = {}
-        self._history: collections.deque[dict] = collections.deque(maxlen=30)
+        self._history: collections.deque[dict] = collections.deque(maxlen=100)
         self._runner: threading.Thread | None = None
         self._grab_canceled = False
         self._grabbing = False
@@ -1408,6 +1408,7 @@ class Studio:
         video_task: str | None = None,
         has_image: bool = True,
         conversation: PromptConversation | None = None,
+        scene_lock=None,
     ) -> dict[str, Any]:
         self.validate_rewrite_request(text)
         provider, model, use_dsh = self._resolve_llm_target(provider_id, model, ensure_dsh_on_fallback=True)
@@ -1432,6 +1433,7 @@ class Studio:
             has_last_image=has_last_image,
             video_task=video_task,
             enhanced_rewrite=bool(provider and provider.enhanced_rewrite),
+            scene_lock=scene_lock,
         )
 
         raw, model = self._write_in_chat(conversation or PromptConversation.composer(mode), system_prompt, user_text,
@@ -2451,6 +2453,7 @@ class Studio:
                 clip = self._ref_snapshot_path(job["id"], "video")
                 self.log(f"上传参考视频（{clip.stat().st_size // 1024} KB）…")
                 upload(clip, "content/reference_video.mp4")
+                remote["has_video"] = True
                 remote["prompt"] = reference_prompt(remote["prompt"], p["video_task"], remote["ref_count"])
             job_file = tmpdir / "job.json"
             job_file.write_text(json.dumps(remote, ensure_ascii=False), encoding="utf-8")
@@ -2551,7 +2554,12 @@ class Studio:
                 "workflow_run_id", "workflow_step_id", "video_task", "video_reference_source",
             )}
             if video:
-                meta["model"] = "MiniMaxAI/MiniMax-H3"
+                req_model = str(p.get("model") or "").strip()
+                meta["model"] = (
+                    "MiniMaxAI/MiniMax-H3"
+                    if (not req_model or req_model in {"minimax-h3", "MiniMax-H3"})
+                    else req_model
+                )
             source = p.get("video_reference_source", "")
             meta["chain_from"] = source.removeprefix("round:") if source.startswith("round:") else remote.get("chain_from")
             sources = [*p.get("reference_round_ids", []), p.get("last_frame_round_id"), meta["chain_from"]]
@@ -2599,7 +2607,7 @@ class Studio:
                 f"模型常驻 Kernel，{hold}"
             )
         except Exception as exc:
-            was_canceled = canceled() or "取消" in str(exc)
+            was_canceled = canceled() or str(exc).strip() == "任务已取消"
             if self._closing:
                 exc = RuntimeError("服务重启，任务已中断")
                 was_canceled = False
@@ -2608,10 +2616,12 @@ class Studio:
                                           "event": "host_terminal", "status": "canceled" if was_canceled else "error",
                                           "kernel_restart": "kernel restarting" in str(exc).lower()})
             job["status"] = "canceled" if was_canceled else "error"
-            job["error"] = str(exc)[:400]
+            job["error"] = str(exc)[:800]
             self.log(f"任务 {job['id']} " + ("已取消：" if was_canceled else "失败：") + str(exc))
             if not was_canceled:
-                self.log(traceback.format_exc().splitlines()[-1])
+                tb_lines = [line for line in traceback.format_exc().splitlines() if line.strip()]
+                for line in tb_lines[-6:]:
+                    self.log(line)
             self.colab.invalidate_status()
         finally:
             job["finished_at"] = int(time.time())
@@ -2651,6 +2661,15 @@ class Studio:
                 "queue": [self._job_public(j) for j in self._queue],
                 "history": [self._job_public(j) for j in list(self._history)[:10]],
             }
+
+    def list_history(self, *, limit: int = 10, offset: int = 0, status: str | None = None) -> tuple[list[dict], int]:
+        with self._lock:
+            rows = [self._job_public(j) for j in self._history]
+        if status:
+            mapped = "error" if status == "failed" else status
+            rows = [r for r in rows if r["status"] == mapped]
+        total = len(rows)
+        return rows[offset:offset + limit], total
 
     def busy(self) -> bool:
         with self._lock:

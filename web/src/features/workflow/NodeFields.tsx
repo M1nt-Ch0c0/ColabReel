@@ -4,13 +4,13 @@ import { videoOffloadMode } from '../../api/types'
 import { cx, rid } from '../../lib/util'
 import { describeDiffusersModel, DIFFUSERS_MODEL_PLACEHOLDER, DIFFUSERS_NODE_GUIDE } from '../../lib/modelHint'
 import { comfyDraftFields, comfyPayload, useStore } from '../../store/store'
-import { Field, Slider } from '../../ui/Overlay'
+import { Field, Slider, Toggle } from '../../ui/Overlay'
 import { ComfyFields } from '../../ui/ComfyFields'
 import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
 import { OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
 import { AssetInputs, GalleryItems, type DraftFiles, type RunAction } from './WorkflowAssets'
-import { accepts, activeFields, PORT_LABELS, setSource } from './workflowGraph'
+import { accepts, activeFields, autoChainEnabled, PORT_LABELS, setSource } from './workflowGraph'
 
 type Patch = (fields: WfStep['config']) => void
 type FieldProps = { config: WfStep['config']; patch: Patch }
@@ -28,6 +28,15 @@ function IdList({ label, ids, change }: { label: string; ids: string[]; change: 
     setEditing(e.target.value)
     change(e.target.value.split(/[,，\s]+/).filter(Boolean))
   }} onBlur={() => setEditing(null)} /></Field>
+}
+
+function SceneIndexField({ value, change }: { value: number | null | undefined; change: (next: number | null) => void }) {
+  return <Field label="指定镜头" hint="默认运行全部镜头；选序号只跑单个镜头">
+    <select value={value == null ? '' : String(value)} onChange={e => change(e.target.value ? Number(e.target.value) : null)}>
+      <option value="">全部镜头</option>
+      {[1, 2, 3, 4, 5, 6, 7, 8].map(n => <option key={n} value={n}>仅第 {n} 镜</option>)}
+    </select>
+  </Field>
 }
 
 function RuntimeField({ value, change }: { value: string; change: (endpoint: string) => void }) {
@@ -78,15 +87,39 @@ function ImageModel({ config, patch }: FieldProps) {
 
 function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_prompt' | 'video_gen' }) {
   const modes = useStore(s => s.cfg?.video_workflows || [])
+  const videoModels = useStore(s => s.cfg?.video_models || [])
   const catalog = useStore(s => s.wfData?.step_catalog)
   const open = useStore(s => s.openSheet)
+  const modelListId = useId()
   const ref = config.workflow === 'ref2va', tail = config.workflow === 'fl2va'
   const videoFrom = activeFields({ type, config }, catalog).some(([field]) => field === 'video_from') && config.video_from
   const field = tail ? 'last_frame_round_id' : 'video_round_id'
   const id = config[field]
+  const sceneLockOn = config.scene_lock === undefined ? true
+    : typeof config.scene_lock === 'boolean' ? config.scene_lock
+      : config.scene_lock?.enabled !== false
+  const autoChainOn = autoChainEnabled(config)
   return <>
     <VideoModes options={modes} value={config.workflow} change={workflow => patch({ workflow })} />
     <FramePresets value={config.num_frames} change={num_frames => patch({ num_frames })} />
+    {type === 'video_gen' && (
+      <Field label="视频模型" hint="内置名或 HF 仓库 ID">
+        <input type="text" list={modelListId} value={config.model ?? 'minimax-h3'} placeholder="minimax-h3"
+          onChange={e => patch({ model: e.target.value })} />
+        <datalist id={modelListId}>{videoModels.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}</datalist>
+      </Field>
+    )}
+    <SceneIndexField value={config.scene_index} change={scene_index => patch({ scene_index })} />
+    {type === 'h3_prompt' && (
+      <Toggle on={sceneLockOn} onChange={enabled => patch({
+        scene_lock: { ...(typeof config.scene_lock === 'object' && config.scene_lock ? config.scene_lock : {}), enabled },
+      })} title="从首帧抽出主光色温、固定物件与空间结构，防止背景漂移">场景锁定</Toggle>
+    )}
+    {type === 'video_gen' && (
+      <Toggle on={autoChainOn} onChange={enabled => patch({
+        auto_chain: { ...(typeof config.auto_chain === 'object' && config.auto_chain ? config.auto_chain : {}), enabled, from: 'previous_segment' },
+      })} title="从上游参考视频节点自动抽末帧作为本段首帧">自动续接上一段末帧</Toggle>
+    )}
     {(tail || (ref && !videoFrom)) && <div className="row wrap">
       <button type="button" className="btn sm" onClick={() => open('picker', { slot: tail ? 'image' : 'video',
         onPick: (r: { id: string }) => patch({ [field]: r.id }) })}>
@@ -132,6 +165,7 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
       <Field label="种子"><input type="number" min={-1} value={config.seed ?? -1} onChange={e => patch({ seed: +e.target.value })} /></Field>
       <Field label="负面提示词"><textarea rows={2} value={config.negative || ''} onChange={e => patch({ negative: e.target.value })} /></Field>
       {!video && <>
+        <SceneIndexField value={config.scene_index} change={scene_index => patch({ scene_index })} />
         <Field label="提示词前缀"><input type="text" value={config.prompt_prefix || ''} onChange={e => patch({ prompt_prefix: e.target.value })} /></Field>
         <Field label="最多镜头"><Slider label="最多镜头" min={1} max={8} value={config.max_scenes} onChange={max_scenes => patch({ max_scenes })} /></Field>
       </>}
@@ -219,14 +253,17 @@ export function SourceFields({ steps, step, disabled, onChange }: { steps: WfSte
       const label = PORT_LABELS[field] ?? field, value = step.config[field]
       const sources = steps.filter(s => accepts(step, field, s, catalog))
       const change = (id: string, previous?: string) => onChange(setSource(step, { step: step.id, field, source: previous }, id, catalog))
-      if (spec.multiple) return <div className="field" key={field}><span className="fl">{label}</span><div className="chips">
-        {sources.map(s => {
-          const index = Array.isArray(value) ? value.indexOf(s.id) : -1
-          return <button key={s.id} type="button" className={cx('chip', index >= 0 && 'on')} aria-pressed={index >= 0}
-            onClick={() => index >= 0 ? change('', s.id) : change(s.id)}>{s.name}{index >= 0 && ' · ' + (index + 1)}</button>
-        })}
-        {!sources.length && <span className="dim">还没有参考图节点</span>}
-      </div></div>
+      if (spec.multiple) {
+        const selected = Array.isArray(value) ? value : (typeof value === 'string' && value ? [value] : [])
+        return <div className="field" key={field}><span className="fl">{label}</span><div className="chips">
+          {sources.map(s => {
+            const index = selected.indexOf(s.id)
+            return <button key={s.id} type="button" className={cx('chip', index >= 0 && 'on')} aria-pressed={index >= 0}
+              onClick={() => index >= 0 ? change('', s.id) : change(s.id)}>{s.name}{index >= 0 && ' · ' + (index + 1)}</button>
+          })}
+          {!sources.length && <span className="dim">{field === 'clips_from' ? '还没有视频片段节点' : '还没有参考图节点'}</span>}
+        </div></div>
+      }
       return <Field key={field} label={label + '来源'}><select value={value || ''} onChange={e => change(e.target.value)}>
         <option value="">未连接</option>{value && !sources.some(s => s.id === value) && <option value={value}>{value}（来源不可用）</option>}
         {sources.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}

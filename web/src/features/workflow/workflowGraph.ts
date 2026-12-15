@@ -10,7 +10,7 @@ const referenceVideo = { field: 'workflow', equals: 'ref2va' }
 const images: PortSpec = { source_types: ['asset_input', 'web_asset_fetch', 'image_gen'], multiple: true, active_when: null }
 const scenes: PortSpec = { source_types: ['llm_script'], multiple: false, active_when: null }
 const videoPorts: Record<string, PortSpec> = {
-  scenes_from: scenes, keyframe_from: { source_types: ['image_gen'], multiple: false, active_when: null },
+  scenes_from: scenes, keyframe_from: { source_types: ['image_gen', 'asset_input'], multiple: false, active_when: null },
   extra_ref_sources: { ...images, active_when: referenceVideo },
   video_from: { source_types: ['video_gen', 'video_stitch'], multiple: false, active_when: referenceVideo },
 }
@@ -18,7 +18,7 @@ export const LEGACY_PORTS: Record<StepType, Record<string, PortSpec>> = {
   asset_input: {}, llm_script: {}, web_asset_fetch: { scenes_from: scenes },
   image_gen: { scenes_from: scenes, ref_sources: images }, h3_prompt: videoPorts,
   video_gen: { ...videoPorts, prompts_from: { source_types: ['h3_prompt'], multiple: false, active_when: null } },
-  video_stitch: { clips_from: { source_types: ['video_gen'], multiple: false, active_when: { field: 'clip_round_ids', empty: true } } },
+  video_stitch: { clips_from: { source_types: ['video_gen'], multiple: true, active_when: { field: 'clip_round_ids', empty: true } } },
 }
 type Catalog = StepCatalogItem[] | undefined
 function portSpecs(type: StepType, catalog: Catalog) {
@@ -38,8 +38,14 @@ export const OUTPUT_LABEL: Record<StepType, string> = {
 export type Socket = { step: string; field: string; source?: string; slot?: number }
 export type InputSocket = Socket & { label: string; template?: boolean }
 
+export function autoChainEnabled(config: Record<string, unknown>): boolean {
+  const raw = config.auto_chain
+  return raw === true || (typeof raw === 'object' && raw !== null && !!(raw as { enabled?: unknown }).enabled)
+}
+
 export function activeFields({ type, config }: Pick<WfStep, 'type' | 'config'>, catalog: Catalog) {
   return Object.entries(portSpecs(type, catalog)).filter(([field, spec]) => {
+    if (field === 'video_from' && autoChainEnabled(config)) return true
     const condition = spec.active_when === undefined ? LEGACY_PORTS[type][field]?.active_when : spec.active_when
     if (!condition) return true
     const value = config[condition.field]
@@ -60,10 +66,13 @@ export function sockets(step: WfStep, steps: WfStep[], catalog: Catalog): InputS
   for (const [field, spec] of activeFields(step, catalog)) {
     const label = PORT_LABELS[field] ?? field
     const value = step.config[field]
-    if (spec.multiple && Array.isArray(value)) {
-      for (const [i, source] of value.entries()) {
+    if (spec.multiple) {
+      const items = Array.isArray(value) ? value : (typeof value === 'string' && value ? [value] : [])
+      for (const [i, source] of items.entries()) {
         if (typeof source === 'string' && source) inputs.push({ step: step.id, field, source, slot: i, label: label + ' ' + (i + 1) })
       }
+      inputs.push({ step: step.id, field, label })
+      continue
     }
     inputs.push({ step: step.id, field, label, source: typeof value === 'string' && value || undefined })
   }
@@ -92,7 +101,8 @@ export function setSource(step: WfStep, socket: Socket, source: string, catalog:
         templateSource(path, step) === socket.source ? '' : match)
     }
   } else if (spec.multiple) {
-    const list: string[] = Array.isArray(config[field]) ? config[field] : []
+    const raw = config[field]
+    const list: string[] = Array.isArray(raw) ? raw : (typeof raw === 'string' && raw ? [raw] : [])
     if (socket.slot !== undefined) {
       const next = [...list]
       if (source && (!list.includes(source) || source === socket.source)) next[socket.slot] = source

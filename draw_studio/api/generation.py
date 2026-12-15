@@ -11,7 +11,7 @@ from ..errors import StateConflict
 from ..gallery import TRASH_DAYS
 from ..generation.catalog import (
     COMFY_BUILTIN_PRESETS, COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
-    DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
+    DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_MODELS, VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
 )
 from ..generation.diffusion_estimate import DiffusionEstimate, EstimateInput, estimate
 from ..generation.parameters import normalize_grab, normalize_job, parse_model_link
@@ -27,7 +27,8 @@ router = APIRouter(prefix="/api", tags=["工作台与算力"])
 @readable(router, "/config")
 def config(s: State) -> responses.StudioConfig:
     return {
-        "version": release_version(), "gpus": GPUS, "image_models": IMAGE_MODELS, "recent_models": s.studio.recent_models(),
+        "version": release_version(), "gpus": GPUS, "image_models": IMAGE_MODELS, "video_models": VIDEO_MODELS,
+        "recent_models": s.studio.recent_models(),
         "video_workflows": VIDEO_WORKFLOWS, "video_offload_modes": VIDEO_OFFLOAD_MODES,
         "comfy": {"templates": COMFY_TEMPLATES, "samplers": COMFY_SAMPLERS, "schedulers": COMFY_SCHEDULERS,
                   "clip_types": COMFY_CLIP_TYPES, "builtin_presets": COMFY_BUILTIN_PRESETS, "presets": s.studio.comfy_presets()},

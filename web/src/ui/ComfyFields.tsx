@@ -35,6 +35,16 @@ export function ComfyFields({ draft, patch }: {
         <Field label="采样器"><select value={draft.comfySampler} onChange={e => patch({ comfySampler: e.target.value })}>{cfg.comfy.samplers.map(s => <option key={s}>{s}</option>)}</select></Field>
         <Field label="调度器"><select value={draft.comfyScheduler} onChange={e => patch({ comfyScheduler: e.target.value })}>{cfg.comfy.schedulers.map(s => <option key={s}>{s}</option>)}</select></Field>
       </div>
+      <Field label="重绘幅度（Denoise）" hint="0.05–1.0，图生图参考时低于 1.0 保留原图结构">
+        <input type="number" min={0.05} max={1} step={0.05} placeholder="默认 1.0"
+          value={draft.comfyDenoise ?? ''}
+          onChange={e => {
+            const raw = e.target.value.trim()
+            if (!raw) { patch({ comfyDenoise: undefined }); return }
+            const n = Number(raw)
+            if (Number.isFinite(n)) patch({ comfyDenoise: Math.max(0.05, Math.min(1, n)) })
+          }} />
+      </Field>
       <div className="chips">
         <button className="chip" onClick={() => patch({ steps: 35, cfg: 5, comfySampler: 'euler', comfyScheduler: 'simple' })}>35 步精细 · CFG 5</button>
         <button className="chip" onClick={() => patch({ steps: 8, cfg: 1, comfySampler: 'euler', comfyScheduler: 'simple' })}>8 步 Turbo · CFG 1</button>

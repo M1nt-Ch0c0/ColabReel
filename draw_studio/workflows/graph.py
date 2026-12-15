@@ -10,9 +10,10 @@ VAR_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
 
 IMAGE_SOURCES = ("asset_input", "web_asset_fetch", "image_gen")
 REF_LISTS = ("ref_sources", "extra_ref_sources")
+MULTI_PORTS = ("ref_sources", "extra_ref_sources", "clips_from")
 SOURCE_TYPES = {
     "scenes_from": ("llm_script",),
-    "keyframe_from": ("image_gen",),
+    "keyframe_from": ("image_gen", "asset_input"),
     "prompts_from": ("h3_prompt",),
     "clips_from": ("video_gen",),
     "video_from": ("video_gen", "video_stitch"),
@@ -41,11 +42,18 @@ TEMPLATE_FIELDS = {
 }
 
 
+def auto_chain_enabled(config: dict) -> bool:
+    raw = config.get("auto_chain")
+    if isinstance(raw, bool):
+        return raw
+    return isinstance(raw, dict) and bool(raw.get("enabled"))
+
+
 def input_ports(kind: str) -> dict:
     return {
         field: {
             "source_types": list(SOURCE_TYPES[field]),
-            "multiple": field in REF_LISTS,
+            "multiple": field in MULTI_PORTS,
             "active_when": _PORT_CONDITIONS[field].copy() if field in _PORT_CONDITIONS else None,
         }
         for field in INPUT_FIELDS.get(kind, ())
@@ -53,6 +61,8 @@ def input_ports(kind: str) -> dict:
 
 
 def active_port(field: str, config: dict) -> bool:
+    if field == "video_from" and auto_chain_enabled(config):
+        return True
     condition = _PORT_CONDITIONS.get(field)
     if condition is None:
         return True
@@ -76,7 +86,9 @@ def input_values(step: dict) -> dict:
 def disconnect_source(steps: list[dict], source: str) -> None:
     for step in steps:
         kind, cfg = step["type"], step["config"]
-        for field in INPUT_FIELDS.get(kind, ()):
+        for field in SOURCE_TYPES:
+            if field not in cfg:
+                continue
             value = cfg.get(field)
             if isinstance(value, list) and source in value:
                 cfg[field] = [ref for ref in value if ref != source]
@@ -105,13 +117,22 @@ class WorkflowGraph:
                 if field not in cfg or not active_port(field, cfg):
                     continue
                 value = cfg[field]
-                many = field in REF_LISTS
-                if not many and value == "":
-                    continue
-                if many and not isinstance(value, list):
-                    self._issue(sid, field, "", f"{sid}.{field} 需要上游步骤 ID 列表")
-                    continue
-                for source in value if many else [value]:
+                if field == "clips_from":
+                    if value == "" or value == []:
+                        continue
+                    sources = value if isinstance(value, list) else ([value] if isinstance(value, str) else None)
+                    if sources is None:
+                        self._issue(sid, field, "", f"{sid}.{field} 需要上游步骤 ID 或步骤 ID 列表")
+                        continue
+                else:
+                    many = field in REF_LISTS
+                    if not many and value == "":
+                        continue
+                    if many and not isinstance(value, list):
+                        self._issue(sid, field, "", f"{sid}.{field} 需要上游步骤 ID 列表")
+                        continue
+                    sources = value if many else [value]
+                for source in sources:
                     if not isinstance(source, str) or not STEP_ID_RE.fullmatch(source):
                         self._issue(sid, field, "", f"{sid}.{field} 需要有效的上游步骤 ID")
                     elif types.get(source) not in SOURCE_TYPES[field]:

@@ -1,11 +1,15 @@
-import { Blocks, ChevronRight, CircleAlert, ExternalLink, Play, Sparkles, Terminal } from 'lucide-react'
-import type { AgentPlugins as Inventory, DshStatus } from '../../api/types'
+import { Blocks, ChevronRight, CircleAlert, ExternalLink, Play, ShieldCheck, Sparkles, Terminal } from 'lucide-react'
+import type { AgentPlugins as Inventory, AgentSettings, AgentSettingsPatch, DshStatus } from '../../api/types'
+import { Toggle } from '../../ui/Overlay'
 import { AGENT_COPY as C, commandSourceLabel, isToolName, toolLabel } from './agentCopy'
 import type { SlashCommand } from './slashCommands'
 
 export interface AgentPluginsProps {
   data: Inventory | null
   dsh: DshStatus | null
+  settings: AgentSettings | null
+  savingSettings: boolean
+  onUpdateSettings: (patch: AgentSettingsPatch) => void
   commands: readonly SlashCommand[]
   loadFailed: boolean
   retry: () => void
@@ -15,7 +19,7 @@ export interface AgentPluginsProps {
 }
 
 export function AgentPlugins({
-  data, dsh, commands, loadFailed, retry, tryTiming, onPickCommand, disabled,
+  data, dsh, settings, savingSettings, onUpdateSettings, commands, loadFailed, retry, tryTiming, onPickCommand, disabled,
 }: AgentPluginsProps) {
   const tools = Object.keys(dsh?.builtin_tools ?? data?.builtin_tools ?? {})
   const plugins = dsh?.plugins?.length ? dsh.plugins : (data?.plugins ?? [])
@@ -28,9 +32,39 @@ export function AgentPlugins({
       : C.agent.host.neutral
   const webUrl = dsh?.host_profile === 'desktop' ? null : (dsh?.web_url || data?.web_url || null)
   const hasCard = !!(data || dsh)
+  const autoConfirm = !!settings?.auto_confirm
+  const heldOnly = settings?.auto_confirm_held_only ?? true
 
   return (
     <div className="agent-plugins">
+      <article className="agent-package agent-setting-card">
+        <div className="package-heading">
+          <span className="package-icon"><ShieldCheck size={18} /></span>
+          <b>{C.plugins.autoConfirm.title}</b>
+          <span className="grow" />
+          <Toggle
+            on={autoConfirm}
+            disabled={savingSettings}
+            onChange={v => onUpdateSettings({ auto_confirm: v })}
+            title={C.plugins.autoConfirm.title}
+          >
+            {autoConfirm ? C.plugins.state.enabled : C.plugins.state.disabled}
+          </Toggle>
+        </div>
+        <p>{C.plugins.autoConfirm.desc}</p>
+        {autoConfirm && (
+          <div className="agent-setting-row">
+            <Toggle
+              on={heldOnly}
+              disabled={savingSettings}
+              onChange={v => onUpdateSettings({ auto_confirm_held_only: v })}
+              title={C.plugins.autoConfirm.heldOnlyDesc}
+            >
+              {C.plugins.autoConfirm.heldOnly}
+            </Toggle>
+          </div>
+        )}
+      </article>
       {loadFailed && (
         <div className="agent-error" role="alert">
           <CircleAlert size={14} />

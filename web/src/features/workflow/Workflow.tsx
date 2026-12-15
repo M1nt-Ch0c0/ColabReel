@@ -318,7 +318,7 @@ function DraftCanvas({ tpl, openRun, selection }: { tpl: WfDef; openRun: (id: st
       </ul>
       <div className="add-step glass">
         <span className="lbl">添加步骤</span>
-        <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={wf.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><StepIcon type={c.type} />{c.label}</button>)}</div>
+        <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={wf.steps.length >= 32} title={c.hint} onClick={() => addStep(c.type)}><StepIcon type={c.type} />{c.label}</button>)}</div>
       </div>
     </div>
   )
@@ -682,7 +682,7 @@ function RunCanvas({ run, openRun, selection, carriedChat }: { run: WfRun; openR
       {!running && (
         <div className="add-step glass">
           <span className="lbl">添加步骤</span>
-          <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={run.workflow.steps.length >= 16} title={c.hint} onClick={() => addStep(c.type)}><StepIcon type={c.type} />{c.label}</button>)}</div>
+          <div className="chips">{data.step_catalog.map(c => <button key={c.type} className="chip" disabled={run.workflow.steps.length >= 32} title={c.hint} onClick={() => addStep(c.type)}><StepIcon type={c.type} />{c.label}</button>)}</div>
         </div>
       )}
       {savingTpl && <NamePrompt title="存为模板" initial={run.workflow.name} onClose={() => setSavingTpl(false)} onSubmit={saveTpl} />}

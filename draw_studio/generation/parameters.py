@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 from .catalog import (
     COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES,
-    DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, VIDEO_WORKFLOWS,
+    DEFAULTS, GPUS, IMAGE_MODELS, LIMITS, VIDEO_MODELS, VIDEO_WORKFLOWS,
 )
 from ..colab.memory_planner import PRECISIONS
 from .video_reference import VIDEO_TASKS
@@ -74,6 +74,8 @@ def as_float(v: Any, default: float) -> float:
 
 def _detect_weight_format(path_text: str) -> str:
     low = path_text.lower()
+    if low.endswith(".gguf"):
+        return "GGUF"
     for tag, label in (
         ("nvfp4", "NVFP4"),
         ("fp8", "FP8"),
@@ -90,8 +92,6 @@ def _detect_weight_format(path_text: str) -> str:
     ):
         if tag in low:
             return label
-    if low.endswith(".gguf"):
-        return "GGUF"
     if low.endswith(".safetensors"):
         return "SAFETENSORS"
     return "WEIGHT"
@@ -377,6 +377,34 @@ def validate_image_model(raw: Any) -> str:
     raise ValueError("生图模型应填写内置简称、Hugging Face 仓库 ID（owner/repo）或仓库链接")
 
 
+def validate_video_model(raw: Any) -> str:
+    """Validate a built-in video model ID or Hugging Face repo ID (`owner/repo`)."""
+    model = str(raw or "").strip()
+    if not model:
+        return DEFAULTS["video"]["model"]
+    if model.startswith(("http://", "https://")):
+        parsed = urlsplit(model)
+        host = (parsed.hostname or "").lower()
+        if host not in _HF_HOSTS:
+            raise ValueError("视频模型请填内置简称、Hugging Face 仓库 ID（owner/repo）或 huggingface.co 仓库链接")
+        parts = [unquote(p) for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and (len(parts) == 2 or parts[2] in {"tree", "files"}):
+            candidate = f"{parts[0]}/{parts[1]}"
+            if len(candidate) <= 160 and REPO_RE.fullmatch(candidate):
+                return candidate
+        raise ValueError("Hugging Face 视频模型链接应指向仓库主页（如 https://huggingface.co/owner/repo）")
+    model = model.strip("/")
+    if not model:
+        return DEFAULTS["video"]["model"]
+    if model in {m["id"] for m in VIDEO_MODELS}:
+        return model
+    if model.lower() == "minimaxai/minimax-h3":
+        return "minimax-h3"
+    if len(model) <= 160 and REPO_RE.fullmatch(model):
+        return model
+    raise ValueError("视频模型应填写内置简称（如 minimax-h3）或 Hugging Face 仓库 ID（owner/repo）")
+
+
 def boolean_input(value: Any) -> Any:
     """Decode known wire values, leaving unrecognised stored values available for editing."""
     if isinstance(value, str):
@@ -533,6 +561,7 @@ def normalize_job(body: dict) -> dict:
             raise ValueError("指定尾帧需要首尾帧工作流和一个图片作品编号")
         job["last_frame_round_id"] = last_id
     if mode == "video":
+        job["model"] = validate_video_model(body.get("model"))
         wf = str(body.get("workflow") or "t2va")
         job["workflow"] = wf if wf in {w["id"] for w in VIDEO_WORKFLOWS} else "t2va"
         try:

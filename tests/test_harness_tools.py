@@ -293,7 +293,7 @@ class HarnessToolTests(unittest.TestCase):
         self.assert_code("invalid_argument", tools.call, "studio_read_context", {"include_api_key": True})
         self.assert_code("invalid_argument", tools.call, "studio_find_assets", {"starred": 1})
         self.assert_code("invalid_argument", tools.call, "studio_find_assets", {"offset": -1})
-        self.assert_code("invalid_argument", tools.call, "studio_find_assets", {"limit": 25})
+        self.assert_code("invalid_argument", tools.call, "studio_find_assets", {"limit": 51})
         self.assert_code("invalid_argument", tools.call, "studio_inspect_asset", {"round_id": 7})
         self.assert_code("invalid_argument", tools.call, "studio_run_status", {"op": "cancel"})
         self.assert_code("invalid_argument", tools.call, "studio_create_draft", {"definition": {"steps": [step("refs", "asset_input", hf_token="no")]}})

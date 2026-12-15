@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Annotated, Literal
@@ -17,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import StateConflict
 from ..generation.lora_compat import LoraMismatch
-from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS
+from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS, VIDEO_MODELS
 from ..generation.parameters import normalize_grab
 from ..generation.video_reference import probe_reference_video
 from ..media import image_thumbnail
@@ -43,6 +44,8 @@ class OperationItem(BaseModel):
     state: ItemState
     round_id: str | None
     error_code: HarnessErrorCode | None = None
+    error_detail: str | None = None
+    retry_count: int = 0
 
 
 class Operation(BaseModel):
@@ -60,6 +63,9 @@ class Operation(BaseModel):
     results: list[ReferenceUsed]
     items: list[OperationItem]
     needs_compute: bool
+    error_code: HarnessErrorCode | None = None
+    error_detail: str | None = None
+    cancel_reason: str | None = None
     created_at: int
     updated_at: int
 
@@ -105,10 +111,17 @@ def _now():
     return int(time.time())
 
 
+def _clean_error_detail(text) -> str | None:
+    cleaned = str(text or "").strip()
+    return cleaned[:800] if cleaned else None
+
+
 def round_media(store, rid, kind):
     found = store.media_path(rid)
     if not found or found[0] != kind:
-        raise HarnessError("media_invalid")
+        if store.valid_id(rid) and hasattr(store, "is_trashed") and store.is_trashed(rid):
+            raise HarnessError("not_found", details={"reason": "round_trashed", "round_id": rid})
+        raise HarnessError("media_invalid", details={"reason": "round_media_invalid", "round_id": rid, "expected_kind": kind})
     return found[1]
 
 
@@ -160,9 +173,11 @@ class Operations:
 
     def get_mask(self, mask_id):
         with self.store.transaction() as db:
-            row = db.execute("SELECT * FROM masks WHERE mask_id=? AND expires_at>?", (mask_id, _now())).fetchone()
+            row = db.execute("SELECT * FROM masks WHERE mask_id=?", (mask_id,)).fetchone()
         if not row:
-            raise HarnessError("not_found")
+            raise HarnessError("not_found", details={"reason": "mask_not_found", "mask_id": mask_id})
+        if row["expires_at"] <= _now():
+            raise HarnessError("not_found", details={"reason": "mask_expired", "mask_id": mask_id})
         return {k: row[k] for k in ("mask_id", "source_id", "created_at", "expires_at")} | {
             "strokes": json.loads(row["strokes_json"]),
         }
@@ -230,6 +245,7 @@ class Operations:
             if task == "motion" and not refs:
                 raise HarnessError("media_invalid")
             p["video_reference_source"] = source
+            p["has_video"] = True
             video = path
         if len(refs) > 1 and p.get("engine") == "comfyui" and p["comfy"]["template"] != "qwen-image-2.1":
             raise HarnessError("media_invalid")
@@ -267,9 +283,9 @@ class Operations:
             with self.store.transaction() as db:
                 if db.execute("SELECT 1 FROM operations WHERE operation_id=?", (operation_id,)).fetchone():
                     return path
-        raise HarnessError("not_found")
+        raise HarnessError("not_found", details={"reason": "ref_thumb_not_found", "operation_id": operation_id, "slot": slot})
 
-    def create(self, scope, key, payload, mask_id=None):
+    def create(self, scope, key, payload, mask_id=None, *, retry_once: bool = False):
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", key):
             raise HarnessError("invalid_argument", details={"fields": ["idempotency_key"], "reason": "提交生成需要有效的幂等键（1–96 字符）"})
         if not re.fullmatch(SCOPE_KEY, scope):
@@ -278,26 +294,39 @@ class Operations:
         tool = OPERATION_TOOLS[mode]
         spec = dict(payload, mask_id=mask_id)
         fingerprint = hashlib.sha256(json.dumps(spec, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        def existing_operation():
+
+        def existing_operation(*, retire_canceled: bool = False):
             with self.store.transaction() as db:
-                existing = db.execute("SELECT operation_id,spec_hash FROM operations WHERE scope_key=? AND tool=? AND idempotency_key=?",
-                                      (scope, tool, key)).fetchone()
-            if existing:
+                existing = db.execute(
+                    "SELECT operation_id,spec_hash,state FROM operations WHERE scope_key=? AND tool=? AND idempotency_key=?",
+                    (scope, tool, key),
+                ).fetchone()
+                if not existing:
+                    return None
+                if existing["state"] == "canceled":
+                    if retire_canceled:
+                        tombstone = f"{key}#canceled#{existing['operation_id']}"
+                        db.execute("UPDATE operations SET idempotency_key=? WHERE operation_id=?", (tombstone, existing["operation_id"]))
+                    return None
                 if existing["spec_hash"] != fingerprint:
-                    raise HarnessError("invalid_argument")
-                return self.get(existing["operation_id"])
-            return None
+                    raise HarnessError("invalid_argument", details={
+                        "fields": ["idempotency_key"],
+                        "reason": "同一幂等键已被其他参数占用，请更换 idempotency_key",
+                        "operation_id": existing["operation_id"],
+                    })
+                oid = existing["operation_id"]
+            return self.get(oid)
 
         resolved_loras = None
         if payload.get("loras"):
-            if existing := existing_operation():
+            if existing := existing_operation(retire_canceled=False):
                 return existing
             try:
                 resolved_loras = self.studio.resolve_loras(payload)
             except LoraMismatch as exc:
                 raise HarnessError("invalid_argument", message=str(exc), details={"fields": ["loras"]}) from exc
         with self.studio._lock, self.gallery._lock:
-            if existing := existing_operation():
+            if existing := existing_operation(retire_canceled=True):
                 return existing
             operation_id = "op_" + secrets.token_hex(12)
             p, refs, last, video = self._sources(payload, mask_id)
@@ -309,13 +338,25 @@ class Operations:
                 seed = p["seed"] if p["seed"] >= 0 else random.randint(0, 2**31 - 2)
                 now = _now()
                 with self.store.transaction() as db:
-                    db.execute("INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
-                        operation_id, scope, tool, key, fingerprint, "awaiting_approval", dump(spec), dump(frozen), "[]", "[]", None, None, now, now,
-                    ))
-                    db.executemany("INSERT INTO operation_items VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, ?)", (
-                        (operation_id, str(i + 1), i + 1, dump(dict(p, seed=(seed + i) % (2**31 - 1))), "awaiting_approval", now)
-                        for i in range(count)
-                    ))
+                    db.execute(
+                        "INSERT INTO operations (operation_id, scope_key, tool, idempotency_key, spec_hash, state, "
+                        "spec_json, frozen_refs_json, executor_ids_json, result_json, error_code, error_detail, "
+                        "created_at, updated_at, cancel_reason, retry_once) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            operation_id, scope, tool, key, fingerprint, "awaiting_approval", dump(spec), dump(frozen),
+                            "[]", "[]", None, None, now, now, None, int(bool(retry_once)),
+                        ),
+                    )
+                    db.executemany(
+                        "INSERT INTO operation_items (operation_id, item_key, seq, frozen_input_json, job_id, state, "
+                        "round_id, error, updated_at, error_detail, retry_count) "
+                        "VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, ?, NULL, 0)",
+                        (
+                            (operation_id, str(i + 1), i + 1, dump(dict(p, seed=(seed + i) % (2**31 - 1))), "awaiting_approval", now)
+                            for i in range(count)
+                        ),
+                    )
             except Exception:
                 shutil.rmtree(self.inputs / operation_id, ignore_errors=True)
                 raise
@@ -324,26 +365,35 @@ class Operations:
     def _rows(self, db, operation_id):
         op = db.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
         if not op:
-            raise HarnessError("not_found")
+            raise HarnessError("not_found", details={"reason": "expired_operation", "operation_id": operation_id})
         items = [dict(row) for row in db.execute("SELECT * FROM operation_items WHERE operation_id=? ORDER BY seq", (operation_id,))]
         return dict(op), items
 
-    def _item_update(self, db, job_id, state, round_id=None):
-        return db.execute("""UPDATE operation_items SET state=?, round_id=?, error=?, updated_at=?
-                            WHERE job_id=? AND state NOT IN ('done','failed','canceled') RETURNING operation_id""",
-                          (state, round_id, "internal_error" if state == "failed" else None, _now(), job_id)).fetchone()
+    def _item_update(self, db, job_id, state, round_id=None, error_detail=None):
+        detail = _clean_error_detail(error_detail) if state == "failed" else None
+        return db.execute(
+            """UPDATE operation_items SET state=?, round_id=?, error=?, error_detail=?, updated_at=?
+               WHERE job_id=? AND state NOT IN ('done','failed','canceled') RETURNING operation_id, item_key, retry_count""",
+            (state, round_id, "internal_error" if state == "failed" else None, detail, _now(), job_id),
+        ).fetchone()
 
     def _aggregate(self, db, op, items):
         state = _state(items)
         jobs = [r["job_id"] for r in items if r["job_id"]]
         output = [r["round_id"] for r in items if r["round_id"]]
-        error = "internal_error" if any(r["state"] == "failed" for r in items) else None
+        failed_items = [r for r in items if r["state"] == "failed"]
+        error = "internal_error" if failed_items else None
+        error_detail = next((r.get("error_detail") for r in failed_items if r.get("error_detail")), None) if failed_items else None
+        cancel_reason = op.get("cancel_reason") if state in {"canceled", "partial"} else None
         updated = max(r["updated_at"] for r in items)
-        db.execute("""UPDATE operations SET state=?,executor_ids_json=?,result_json=?,error_code=?,updated_at=?
-                      WHERE operation_id=?""", (state, dump(jobs), dump(output), error, updated, op["operation_id"]))
-        if state in {"done", "canceled"}:
+        db.execute(
+            """UPDATE operations SET state=?,executor_ids_json=?,result_json=?,error_code=?,error_detail=?,cancel_reason=?,updated_at=?
+               WHERE operation_id=?""",
+            (state, dump(jobs), dump(output), error, error_detail, cancel_reason, updated, op["operation_id"]),
+        )
+        if state == "done":
             self._cleanup_frozen_binaries(op["operation_id"])
-        return dict(op, state=state, updated_at=updated)
+        return dict(op, state=state, error_code=error, error_detail=error_detail, cancel_reason=cancel_reason, updated_at=updated)
 
     def _cleanup_frozen_binaries(self, operation_id):
         folder = self.inputs / operation_id
@@ -371,22 +421,39 @@ class Operations:
                     held.append(gpu)
         return held
 
+    def _schedule_auto_retry(self, operation_id: str, item_key: str, *, held_only: bool = False):
+        def _run():
+            try:
+                self.studio.log(f"操作 {operation_id} 项 #{item_key} 触发自动重试（retry_once）")
+                self.retry(operation_id, [item_key], held_only=held_only)
+            except Exception as exc:
+                self.studio.log(f"操作 {operation_id} 自动重试失败：{exc}")
+
+        threading.Thread(target=_run, name=f"op-retry-{operation_id[-6:]}", daemon=True).start()
+
     def record_terminal(self, job):
         state = JOB_STATES.get(job.get("status"))
         jid = job["id"]
         if state not in TERMINAL or not re.fullmatch(r"j[a-f0-9]{24}", jid):
             return
+        auto_retry: tuple[str, str, bool] | None = None
         try:
             with self.store.transaction() as db:
                 rid = job.get("round_id")
-                if state == "failed" and not rid and "服务重启" in job.get("error", ""):
+                err_text = job.get("error") or ""
+                if state == "failed" and not rid and "服务重启" in err_text:
                     if asset := self._gallery_result(jid):
                         state, rid = "done", asset["id"]
-                if row := self._item_update(db, jid, state, rid):
+                if row := self._item_update(db, jid, state, rid, error_detail=err_text):
                     op, items = self._rows(db, row["operation_id"])
                     self._aggregate(db, op, items)
+                    if state == "failed" and op.get("retry_once") and int(row["retry_count"] or 0) < 1:
+                        held_only = bool((job.get("payload") or {}).get("held_only"))
+                        auto_retry = (row["operation_id"], row["item_key"], held_only)
         except (sqlite3.Error, OSError) as exc:
             self.studio.log(f"操作状态写入失败 ({type(exc).__name__})")
+        if auto_retry:
+            self._schedule_auto_retry(auto_retry[0], auto_retry[1], held_only=auto_retry[2])
 
     def _gallery_result(self, job_id):
         return next((asset for asset in self.gallery.list()["rounds"] if asset.get("job_id") == job_id), None)
@@ -398,14 +465,22 @@ class Operations:
                 continue
             job = self.studio.find_job(item["job_id"])
             state = JOB_STATES.get(job["status"], "unknown") if job else "unknown"
-            if not job or (state == "failed" and not job.get("round_id") and "服务重启" in (job.get("error") or "")):
+            err_text = (job.get("error") or "") if job else ""
+            if not job or (state == "failed" and not job.get("round_id") and "服务重启" in err_text):
                 recovered = self._gallery_result(item["job_id"])
                 if recovered:
-                    job, state = {"round_id": recovered["id"]}, "done"
+                    job, state, err_text = {"round_id": recovered["id"]}, "done", ""
             rid = job.get("round_id") if job else None
-            if state != item["state"] or rid != item["round_id"]:
-                self._item_update(db, item["job_id"], state, rid)
-                item.update(state=state, round_id=rid, error="internal_error" if state == "failed" else None, updated_at=_now())
+            detail = _clean_error_detail(err_text) if state == "failed" else None
+            if state != item["state"] or rid != item["round_id"] or detail != item.get("error_detail"):
+                self._item_update(db, item["job_id"], state, rid, error_detail=err_text)
+                item.update(
+                    state=state,
+                    round_id=rid,
+                    error="internal_error" if state == "failed" else None,
+                    error_detail=detail,
+                    updated_at=_now(),
+                )
         if any(item["updated_at"] > op["updated_at"] for item in items) or _state(items) != op["state"]:
             op = self._aggregate(db, op, items)
         return op, items
@@ -414,7 +489,7 @@ class Operations:
         p = json.loads(items[0]["frozen_input_json"])
         model = p.get("model")
         if p["mode"] == "video":
-            model = "MiniMax-H3"
+            model = next((item["label"] for item in VIDEO_MODELS if item["id"] == model), model or "MiniMax-H3")
         elif p.get("comfy"):
             model = p["comfy"]["diffusion"]["basename"]
         else:
@@ -426,24 +501,47 @@ class Operations:
                 if asset:
                     suffix = "/thumb" if asset.get("has_thumb") else ""
                     results.append({"id": rid, "thumb": f"api/rounds/{rid}{suffix}", "label": str(asset.get("prompt") or "")[:80]})
-        return {**{k: op[k] for k in ("operation_id", "scope_key", "state", "created_at", "updated_at")},
-                "kind": p["mode"], "total": len(items), "done": sum(item["state"] == "done" for item in items),
-                "model": model, "width": p["width"], "height": p["height"], "num_frames": p.get("num_frames"),
-                "references": json.loads(op["frozen_refs_json"])["references"], "results": results,
-                "items": [{k: item[k] for k in ("item_key", "seq", "job_id", "state", "round_id")} | {"error_code": item["error"]} for item in items],
-                "needs_compute": not self.studio.colab.has_credentials()}
+        return {
+            **{k: op[k] for k in ("operation_id", "scope_key", "state", "created_at", "updated_at")},
+            "kind": p["mode"], "total": len(items), "done": sum(item["state"] == "done" for item in items),
+            "model": model, "width": p["width"], "height": p["height"], "num_frames": p.get("num_frames"),
+            "references": json.loads(op["frozen_refs_json"])["references"], "results": results,
+            "items": [
+                {k: item[k] for k in ("item_key", "seq", "job_id", "state", "round_id")}
+                | {
+                    "error_code": item["error"],
+                    "error_detail": item.get("error_detail"),
+                    "retry_count": int(item.get("retry_count") or 0),
+                }
+                for item in items
+            ],
+            "needs_compute": not self.studio.colab.has_credentials(),
+            "error_code": op.get("error_code"),
+            "error_detail": op.get("error_detail"),
+            "cancel_reason": op.get("cancel_reason"),
+        }
 
     def get(self, operation_id, *, scope=None):
         with self.studio._lock, self.store.transaction() as db:
             op, items = self._reconcile(db, operation_id)
             if scope is not None and scope != op["scope_key"]:
-                raise HarnessError("not_found")
+                raise HarnessError("not_found", details={"reason": "scope_mismatch", "operation_id": operation_id})
             return self._public(op, items)
 
-    def list(self, scope=None, limit=24):
+    def list(self, scope=None, limit=24, *, offset=0, status=None):
         with self.studio._lock, self.store.transaction() as db:
-            rows = db.execute("""SELECT operation_id FROM operations WHERE (? IS NULL OR scope_key=?)
-                              ORDER BY created_at DESC,rowid DESC LIMIT ?""", (scope, scope, limit)).fetchall()
+            if status:
+                rows = db.execute(
+                    """SELECT operation_id FROM operations WHERE (? IS NULL OR scope_key=?) AND state=?
+                       ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?""",
+                    (scope, scope, status, limit, offset),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT operation_id FROM operations WHERE (? IS NULL OR scope_key=?)
+                       ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?""",
+                    (scope, scope, limit, offset),
+                ).fetchall()
             return [self._public(*self._reconcile(db, row["operation_id"])) for row in rows]
 
     def for_job(self, job_id, *, scope=None):
@@ -458,6 +556,43 @@ class Operations:
         return self._submit(operation_id, retry=True, item_keys=item_keys, grab=grab,
                             wait_for_gpu=wait_for_gpu, held_only=held_only)
 
+    def reopen(self, operation_id, item_keys=None):
+        """Reopen canceled/failed items back to awaiting_approval so the card can be confirmed again."""
+        with self.studio._lock, self.gallery._lock:
+            with self.store.transaction() as db:
+                op, items = self._reconcile(db, operation_id)
+                targets = [
+                    i for i in items
+                    if i["state"] in {"canceled", "failed"} and (item_keys is None or i["item_key"] in item_keys)
+                ]
+                if not targets:
+                    return self._public(op, items)
+                self._ensure_frozen_inputs(op, operation_id)
+                now = _now()
+                db.executemany(
+                    "UPDATE operation_items SET state='awaiting_approval',job_id=NULL,error=NULL,error_detail=NULL,updated_at=? "
+                    "WHERE operation_id=? AND item_key=?",
+                    ((now, operation_id, item["item_key"]) for item in targets),
+                )
+                db.execute("UPDATE operations SET cancel_reason=NULL WHERE operation_id=?", (operation_id,))
+                op, items = self._rows(db, operation_id)
+                self._aggregate(db, op, items)
+            self.studio.log(f"操作 {operation_id} 已重新打开待确认（{len(targets)} 项）")
+            return self.get(operation_id)
+
+    def _ensure_frozen_inputs(self, op, operation_id):
+        frozen = json.loads(op["frozen_refs_json"])
+        folder = self.inputs / operation_id
+        need_refs = any(not (folder / f"image{i}.bin").is_file() for i in range(frozen["count"]))
+        need_last = frozen["last"] and not (folder / "last.bin").is_file()
+        need_video = frozen["video"] and not (folder / "video.mp4").is_file()
+        if not (need_refs or need_last or need_video):
+            return
+        spec = json.loads(op["spec_json"])
+        mask_id = spec.pop("mask_id", None)
+        _, refs, last, video = self._sources(spec, mask_id)
+        self._freeze(operation_id, refs, last, video)
+
     def _submit(self, operation_id, *, retry=False, item_keys=None, grab=None, wait_for_gpu=False, held_only=False):
         studio = self.studio
         if grab is not None:
@@ -469,22 +604,29 @@ class Operations:
         # frozen inputs are read optimistically; reconcile the states again below.
         with self.store.transaction() as db:
             _, frozen_items = self._rows(db, operation_id)
-        preflight_states = {"failed", "queued", "running", "unknown"} if retry else {"awaiting_approval"}
+        preflight_states = {"failed", "canceled", "queued", "running", "unknown"} if retry else {"awaiting_approval"}
         checks = studio.prefetch_lora_checks(json.loads(i["frozen_input_json"]) for i in frozen_items
                                             if i["state"] in preflight_states and (item_keys is None or i["item_key"] in item_keys))
-        with studio._lock:
+        with studio._lock, self.gallery._lock:
             with self.store.transaction() as db:
                 op, items = self._reconcile(db, operation_id)
             if item_keys is not None and (len(set(item_keys)) != len(item_keys) or set(item_keys) - {i["item_key"] for i in items}):
                 raise HarnessError("invalid_argument")
-            target_state = "failed" if retry else "awaiting_approval"
-            targets = [i for i in items if i["state"] == target_state and (item_keys is None or i["item_key"] in item_keys)]
+            target_states = {"failed", "canceled"} if retry else {"awaiting_approval"}
+            targets = [i for i in items if i["state"] in target_states and (item_keys is None or i["item_key"] in item_keys)]
             if not targets:
                 return self._public(op, items)
             if not studio.colab.has_credentials():
                 raise HarnessError("colab_unauthed")
             if len(studio._queue) + len(targets) > LIMITS["queue_max"]:
                 raise HarnessError("queue_full")
+            if retry:
+                try:
+                    self._ensure_frozen_inputs(op, operation_id)
+                except HarnessError:
+                    raise
+                except OSError as exc:
+                    raise HarnessError("media_invalid") from exc
             frozen = json.loads(op["frozen_refs_json"])
             folder = self.inputs / operation_id
             try:
@@ -511,8 +653,14 @@ class Operations:
             # restart reconciles those IDs and leaves unverified items unknown.
             with self.store.transaction() as db:
                 for item, (job_id, _) in zip(targets, jobs, strict=True):
-                    db.execute("""UPDATE operation_items SET job_id=?,state='unknown',error=NULL,updated_at=?
-                                  WHERE operation_id=? AND item_key=?""", (job_id, _now(), operation_id, item["item_key"]))
+                    next_retries = int(item.get("retry_count") or 0) + (1 if retry else 0)
+                    db.execute(
+                        """UPDATE operation_items SET job_id=?,state='unknown',error=NULL,error_detail=NULL,retry_count=?,updated_at=?
+                           WHERE operation_id=? AND item_key=?""",
+                        (job_id, next_retries, _now(), operation_id, item["item_key"]),
+                    )
+                if retry:
+                    db.execute("UPDATE operations SET cancel_reason=NULL WHERE operation_id=?", (operation_id,))
                 self._aggregate(db, *self._rows(db, operation_id))
             try:
                 studio.enqueue_frozen(jobs, refs, last, video, lora_checks=checks, grab=grab, wait_for_gpu=wait_for_gpu)
@@ -520,10 +668,14 @@ class Operations:
                 # The batch writer rolls back on an unsuccessful durable enqueue.
                 with self.store.transaction() as db:
                     for item in targets:
-                        db.execute("""UPDATE operation_items SET job_id=?,state=?,error=?,updated_at=?
-                                      WHERE operation_id=? AND item_key=?""", (
-                            item["job_id"], item["state"], item["error"], _now(), operation_id, item["item_key"],
-                        ))
+                        db.execute(
+                            """UPDATE operation_items SET job_id=?,state=?,error=?,error_detail=?,retry_count=?,updated_at=?
+                               WHERE operation_id=? AND item_key=?""",
+                            (
+                                item["job_id"], item["state"], item["error"], item.get("error_detail"),
+                                int(item.get("retry_count") or 0), _now(), operation_id, item["item_key"],
+                            ),
+                        )
                     self._aggregate(db, *self._rows(db, operation_id))
                 if isinstance(exc, LoraMismatch):
                     raise HarnessError("invalid_argument", message=str(exc), details={"fields": ["loras"]}) from exc
@@ -533,7 +685,7 @@ class Operations:
                 raise HarnessError(code) from exc
             return self.get(operation_id)
 
-    def cancel(self, operation_id):
+    def cancel(self, operation_id, *, reason: str = "user_canceled"):
         with self.studio._lock:
             with self.store.transaction() as db:
                 op, items = self._reconcile(db, operation_id)
@@ -544,8 +696,15 @@ class Operations:
                         "UPDATE operation_items SET state='canceled',updated_at=? WHERE operation_id=? AND item_key=?",
                         ((now, operation_id, key) for key in cancelable),
                     )
-                    self._aggregate(db, *self._rows(db, operation_id))
+                    db.execute("UPDATE operations SET cancel_reason=? WHERE operation_id=?", (reason, operation_id))
+                    op, items = self._rows(db, operation_id)
+                    self._aggregate(db, op, items)
+                elif any(item["state"] in {"queued", "running"} for item in items):
+                    db.execute("UPDATE operations SET cancel_reason=? WHERE operation_id=?", (reason, operation_id))
+            canceled_jobs = 0
             for item in items:
                 if item["state"] in {"queued", "running"} and item["job_id"]:
-                    self.studio.cancel_job(item["job_id"])
+                    if self.studio.cancel_job(item["job_id"]):
+                        canceled_jobs += 1
+            self.studio.log(f"操作 {operation_id} 已取消（原因：{reason}，待确认项 {len(cancelable)}，活跃任务 {canceled_jobs}）")
             return self.get(operation_id)

@@ -819,3 +819,5 @@ fieldset.node-fields:empty { display: none; }
 .agent-writing-guide { margin: .25rem 0 .5rem; font-size: .82rem; }
 .agent-writing-guide summary { cursor: pointer; }
 .agent-writing-guide div { max-height: 16rem; overflow: auto; padding: .5rem; overflow-wrap: anywhere; }
+.agent-setting-card .agent-setting-row { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.agent-auto-badge { flex: none; cursor: pointer; border: 0; font-size: 11px; padding: 2px 7px; }

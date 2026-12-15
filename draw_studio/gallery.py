@@ -211,6 +211,10 @@ class Store:
         order: str = "desc",
         offset: int = 0,
         limit: int = 0,
+        *,
+        round_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        created_after: int | None = None,
+        created_before: int | None = None,
     ) -> dict:
         with self._lock:
             items = [self._item(self.rounds, rid, p) for rid, p in self._media_in(self.rounds).items()]
@@ -225,6 +229,17 @@ class Store:
             items = [i for i in items if i["kind"] == kind]
         if starred is not None:
             items = [i for i in items if i["starred"] == starred]
+        if round_ids is not None:
+            wanted = {str(r).strip() for r in round_ids if str(r).strip()}
+            wanted_nums = {r.lstrip("0") for r in wanted if r.isdigit()}
+            items = [
+                i for i in items
+                if i["id"] in wanted or (i["id"].lstrip("0") in wanted_nums)
+            ]
+        if created_after is not None:
+            items = [i for i in items if i["created_at"] >= created_after]
+        if created_before is not None:
+            items = [i for i in items if i["created_at"] <= created_before]
         if q:
             ql = q.lower()
             ql_num = ql.lstrip("0")
@@ -252,6 +267,9 @@ class Store:
         item = self._item(self.rounds, rid, media[1])
         item["meta"] = self._read_meta(self.rounds / f"{rid}.json")
         return item
+
+    def is_trashed(self, rid: str) -> bool:
+        return self.media_path(rid, trash=True) is not None
 
     def media_path(self, rid: str, trash: bool = False) -> tuple[str, Path] | None:
         if not self.valid_id(rid):
