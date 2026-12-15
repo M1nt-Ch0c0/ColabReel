@@ -43,6 +43,7 @@ class TurnLease:
     done_event: threading.Event = field(default_factory=threading.Event)
     has_worker: bool = False
     thread: threading.Thread | None = None
+    scope_deleted_generation: int = 0
 
 
 def recent_exchanges(root, key):
@@ -123,6 +124,7 @@ class HarnessSessions:
         self._generations: dict[str, int] = {}
         self._deleted_generations: dict[str, int] = {}
         self._deleting: Counter[str] = Counter()
+        self._scope_reservations: Counter[str] = Counter()
         self._closing: bool = False
         self._fin_locks_guard = threading.Lock()
         self._fin_locks: dict[str, list] = {}
@@ -146,6 +148,26 @@ class HarnessSessions:
                 entry[1] -= 1
                 if entry[1] <= 0 and self._fin_locks.get(key) is entry:
                     self._fin_locks.pop(key, None)
+
+    @contextmanager
+    def reserve_scope(self, *keys: str | None):
+        """Reserve scope/key against concurrent deletion while selecting or creating a session."""
+        reserved = sorted({k for k in keys if isinstance(k, str) and k})
+        with self.lock:
+            if self._closing:
+                raise HarnessError("busy", message="服务正在关闭，请稍后再试")
+            if any(self._deleting.get(k, 0) > 0 for k in reserved):
+                raise HarnessError("session_busy")
+            for k in reserved:
+                self._scope_reservations[k] += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                for k in reserved:
+                    self._scope_reservations[k] -= 1
+                    if self._scope_reservations[k] <= 0:
+                        self._scope_reservations.pop(k, None)
 
     def register_turn(
         self,
@@ -174,6 +196,7 @@ class HarnessSessions:
                 turn_id=turn_id or "",
                 cancel=cancel,
                 has_worker=has_worker,
+                scope_deleted_generation=self._deleted_generations.get(eff_scope, 0),
             )
             self.active_turns[key] = lease
             if exchange is not None:
@@ -214,6 +237,8 @@ class HarnessSessions:
                 return False
             if lease.generation <= self._deleted_generations.get(lease.key, 0):
                 return False
+            if self._deleted_generations.get(lease.scope, 0) > lease.scope_deleted_generation:
+                return False
             return True
 
     def clear_turn(self, key_or_lease: str | TurnLease):
@@ -252,6 +277,7 @@ class HarnessSessions:
             return (
                 self.active_turns.keys()
                 | self.shot_rewrites.keys()
+                | self._scope_reservations.keys()
                 | {lease.scope for lease in self.active_turns.values() if lease.scope}
             )
 
@@ -262,7 +288,10 @@ class HarnessSessions:
         key_lookup = set(key_set)
         with self.lock:
             if any(
-                k in self.active_turns or k in self.shot_rewrites or self._deleting.get(k, 0) > 0
+                k in self.active_turns
+                or k in self.shot_rewrites
+                or self._scope_reservations.get(k, 0) > 0
+                or self._deleting.get(k, 0) > 0
                 for k in key_lookup
             ):
                 raise HarnessError("session_busy")
@@ -284,7 +313,7 @@ class HarnessSessions:
                         self._deleted_generations[k] = max(
                             self._deleted_generations.get(k, 0),
                             self._generations.get(k, 0),
-                        )
+                        ) + 1
                     self._deleting[k] -= 1
                     if self._deleting[k] <= 0:
                         self._deleting.pop(k, None)
@@ -293,7 +322,13 @@ class HarnessSessions:
         folder = harness_paths.profile_home(root) / "conversations" / key
         if expired is not None:
             with self.lock:
-                if key in self.active_turns or key in self.shot_rewrites or self._deleting.get(key, 0) > 0:
+                if (
+                    key in self.active_turns
+                    or key in self.shot_rewrites
+                    or self._scope_reservations.get(key, 0) > 0
+                    or self._deleting.get(key, 0) > 0
+                    or any(lease.scope == key for lease in self.active_turns.values())
+                ):
                     return
             try:
                 last_active = max([folder.stat().st_mtime, *(p.stat().st_mtime for p in folder.iterdir())])
@@ -303,12 +338,18 @@ class HarnessSessions:
                 return
             with self.finalization_gate(key):
                 with self.lock:
-                    if key in self.active_turns or key in self.shot_rewrites or self._deleting.get(key, 0) > 0:
+                    if (
+                        key in self.active_turns
+                        or key in self.shot_rewrites
+                        or self._scope_reservations.get(key, 0) > 0
+                        or self._deleting.get(key, 0) > 0
+                        or any(lease.scope == key for lease in self.active_turns.values())
+                    ):
                         return
                     self._deleted_generations[key] = max(
                         self._deleted_generations.get(key, 0),
                         self._generations.get(key, 0),
-                    )
+                    ) + 1
                 if folder.is_dir():
                     shutil.rmtree(folder, ignore_errors=True)
             if on_forget is not None:
@@ -322,12 +363,12 @@ class HarnessSessions:
             lease = self.active_turns.get(key)
             if lease is not None:
                 lease.cancel.set()
-                self._deleted_generations[key] = max(self._deleted_generations.get(key, 0), lease.generation)
+                self._deleted_generations[key] = max(self._deleted_generations.get(key, 0), lease.generation) + 1
             else:
                 self._deleted_generations[key] = max(
                     self._deleted_generations.get(key, 0),
                     self._generations.get(key, 0),
-                )
+                ) + 1
         try:
             if lease is not None and lease.has_worker:
                 lease.done_event.wait(timeout=max(0.0, float(wait_timeout)))
@@ -344,14 +385,25 @@ class HarnessSessions:
         if on_forget is not None:
             on_forget(key)
 
-    def prune_drafts(self, root, saved, *, ttl=DRAFT_TTL_SECONDS, on_forget=None):
+    def prune_drafts(
+        self,
+        root,
+        saved,
+        *,
+        ttl=DRAFT_TTL_SECONDS,
+        on_forget=None,
+        protected_keys: Iterable[str] = (),
+    ):
         folder = harness_paths.profile_home(root) / "conversations"
         if not folder.is_dir():
             return
+        protected = {k for k in (protected_keys or ()) if k}
         cutoff = time.time() - ttl
         for pattern, regex in (("wr_*", DRAFT_KEY), ("cr_*", COMPOSER_KEY)):
             for draft in folder.glob(pattern):
                 if regex.fullmatch(draft.name) and draft.is_dir():
+                    if draft.name in protected:
+                        continue
                     self.forget(root, draft.name, expired=cutoff, saved=saved, on_forget=on_forget)
 
     def shutdown(self, *, wait_timeout: float = 15.0) -> bool:
@@ -400,17 +452,6 @@ def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple
 def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeout, direct=None, native_provider=None):
     """Submit a writing request to the selected conversation and keep its answer for the caller."""
     store = runtime.harness_store
-    if conversation.key:
-        key = conversation.key
-    else:
-        key = store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
-        if conversation.parallel_step and (
-            _has_interactive_exchanges(runtime.root, key)
-            or runtime.harness_sessions.is_turn_active(key)
-        ):
-            key = store.background_session(
-                conversation.scope, conversation.workspace, conversation.run_id, conversation.title
-            )
     turn_id = secrets.token_hex(16)
     cancel = threading.Event() if conversation.cancel is None else conversation.cancel
     text = f"{conversation.title}\n\n{user}"
@@ -424,21 +465,56 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         row["proposal_ids"] = [conversation.proposal_id]
     if direct:
         row["direct"] = True
-    try:
-        lease = runtime.harness_sessions.register_turn(
-            key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
-        )
-    except HarnessError as exc:
-        if exc.code != "busy" or not conversation.parallel_step:
+
+    # Reserve scope/key BEFORE session selection so concurrent DELETE cannot race selection -> registration,
+    # then acquire TurnLease and revalidate the selected session/run under the lease.
+    with runtime.harness_sessions.reserve_scope(conversation.scope, conversation.key):
+        workflows = getattr(runtime, "workflows", None)
+        if conversation.run_id and workflows is not None and not workflows.get_run(conversation.run_id):
+            raise HarnessError("not_found")
+        selected_from_store = False
+        if conversation.key:
+            key = conversation.key
+            if key != conversation.scope or AGENT_SESSION_KEY.fullmatch(key):
+                selected_from_store = True
+        else:
+            key = store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
+            selected_from_store = True
+            if conversation.parallel_step and (
+                _has_interactive_exchanges(runtime.root, key)
+                or runtime.harness_sessions.is_turn_active(key)
+            ):
+                key = store.background_session(
+                    conversation.scope, conversation.workspace, conversation.run_id, conversation.title
+                )
+        try:
+            lease = runtime.harness_sessions.register_turn(
+                key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
+            )
+        except HarnessError as exc:
+            if exc.code != "busy" or not conversation.parallel_step:
+                raise
+            # A native chat accepts one turn at a time. Keep simultaneous node turns in
+            # separate chats under the same run without changing the selected chat.
+            key = store.create_session(scope=conversation.scope, workspace=conversation.workspace,
+                                       run_id=conversation.run_id, title=conversation.title,
+                                       activate=False, background=True)["key"]
+            selected_from_store = True
+            lease = runtime.harness_sessions.register_turn(
+                key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
+            )
+        try:
+            if not runtime.harness_sessions.can_persist(lease):
+                raise HarnessError("session_busy")
+            if conversation.run_id and workflows is not None and not workflows.get_run(conversation.run_id):
+                raise HarnessError("not_found")
+            if selected_from_store:
+                current = store.get_session(key)
+                if current is None or (key != conversation.scope and current["scope"] != conversation.scope):
+                    raise HarnessError("session_busy")
+        except BaseException:
+            runtime.harness_sessions.clear_turn(lease)
             raise
-        # A native chat accepts one turn at a time. Keep simultaneous node turns in
-        # separate chats under the same run without changing the selected chat.
-        key = store.create_session(scope=conversation.scope, workspace=conversation.workspace,
-                                   run_id=conversation.run_id, title=conversation.title,
-                                   activate=False, background=True)["key"]
-        lease = runtime.harness_sessions.register_turn(
-            key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
-        )
     conversation.key = key
     finished = {**row, "state": "error", "answer": ""}
     try:

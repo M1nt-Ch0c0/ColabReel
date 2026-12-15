@@ -390,3 +390,72 @@ class ProductScopeTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 verify_mock_bundle_html(bad)
+
+    def test_w2a_p1_20_deleting_required_docs_fails_lightweight_validation(self):
+        """W2A-P1-20: Deleting required docs (tool-catalog.md, AGENTS.md) fails lightweight validation instead of 0-job pass."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Direct deletion probe without file on disk.
+            for req in ("docs/harness/tool-catalog.md", "AGENTS.md", "README.md", "Dockerfile"):
+                with self.subTest(req=req):
+                    errs = check_doc_and_packaging_redlines([req], root=root)
+                    self.assertTrue(any("deleted or is missing" in e and req in e for e in errs), errs)
+                    with self.assertRaises(RuntimeError):
+                        validate_lightweight_inputs([req], root=root)
+
+        # End-to-end git diff deletion of docs/harness/tool-catalog.md via select_checks().
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=ci@example.org", *args],
+                    text=True,
+                ).strip()
+
+            git("init", "-q")
+            (Path("docs") / "harness").mkdir(parents=True)
+            (Path("docs") / "harness" / "tool-catalog.md").write_text("`studio_read_workflow`\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+
+            (Path("docs") / "harness" / "tool-catalog.md").unlink()
+            git("add", "-A")
+            git("commit", "-qm", "delete required catalog")
+            with self.assertRaises(RuntimeError):
+                select_checks("pull_request", base)
+
+    def test_w2a_p2_04_release_candidate_image_tags_are_unique_across_run_ids(self):
+        """W2A-P2-04: Two release runs on the same tag, commit, and attempt 1 produce distinct candidate image tags."""
+        import os
+        from ci_scope import _parse_yaml_file
+
+        workflow = _parse_yaml_file(ROOT / ".github" / "workflows" / "build-and-deploy.yml")
+        steps = workflow["jobs"]["build-and-deploy"]["steps"]
+        meta_step = next(s for s in steps if s.get("id") == "meta")
+        script = meta_step["run"]
+
+        def run_meta(run_id: str, attempt: str = "1", ref: str = "refs/tags/v0.11.0") -> dict[str, str]:
+            with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as out_file:
+                env = {
+                    **os.environ,
+                    "GITHUB_REF": ref,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": attempt,
+                    "IMAGE_REPO": "us-docker.pkg.dev/demo/repo/colabreel",
+                    "GITHUB_OUTPUT": out_file.name,
+                }
+                proc = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out_file.seek(0)
+                return dict(line.strip().split("=", 1) for line in out_file if "=" in line)
+
+        first = run_meta("100001", "1")
+        second = run_meta("100002", "1")
+        rerun = run_meta("100001", "2")
+        self.assertEqual(first["version"], "v0.11.0")
+        self.assertEqual(second["version"], "v0.11.0")
+        self.assertNotEqual(first["tag"], second["tag"])
+        self.assertNotEqual(first["tag"], rerun["tag"])
+        self.assertNotEqual(first["full_image"], second["full_image"])
+        self.assertIn("100001", first["tag"])
+        self.assertIn("100002", second["tag"])

@@ -296,8 +296,8 @@ def plan_run_start(
     for sid in reset:
         prev = states[sid]
         next_state = pending_step(prev)
-        # Preserve persisted scene_jobs across crash-recovery resume so submitted GPU jobs reconcile instead of duplicating.
-        if not from_step_id and prev.get("status") == "pending" and isinstance(prev.get("scene_jobs"), dict) and prev["scene_jobs"]:
+        # Preserve persisted scene_jobs across crash/error recovery resume so submitted GPU jobs reconcile instead of duplicating.
+        if not from_step_id and prev.get("status") in {"pending", "error"} and isinstance(prev.get("scene_jobs"), dict) and prev["scene_jobs"]:
             next_state["scene_jobs"] = copy.deepcopy(prev["scene_jobs"])
         states[sid] = next_state
     if target:
@@ -514,7 +514,7 @@ class RunRepository:
             tmp.unlink(missing_ok=True)
         return dest
 
-    def validate_upload_image(self, data: bytes, *, step_id: str, label: str) -> tuple[str, str]:
+    def probe_upload_image(self, data: bytes, *, step_id: str, label: str) -> tuple[str, str, int, int]:
         if len(data) < 32 or len(data) > web_assets.MAX_WEB_IMAGE_BYTES:
             raise ValueError(f"图片为空或超过 {web_assets.MAX_WEB_IMAGE_BYTES // 1048576}MB")
         ext = web_assets.image_extension(data)
@@ -542,7 +542,11 @@ class RunRepository:
             raise ValueError("图片数据损坏或尺寸过大") from exc
         safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", label or "asset")[:24] or "asset"
         digest = hashlib.sha256(step_id.encode() + b"\0" + data).hexdigest()
-        return f"{safe_prefix}_{digest}{ext}", ext
+        return f"{safe_prefix}_{digest}{ext}", ext, int(w), int(h)
+
+    def validate_upload_image(self, data: bytes, *, step_id: str, label: str) -> tuple[str, str]:
+        fname, ext, _w, _h = self.probe_upload_image(data, step_id=step_id, label=label)
+        return fname, ext
 
 
 def finish_execution_state(
@@ -593,6 +597,57 @@ def finish_execution_state(
     return message
 
 
+def stage_uploaded_asset(
+    repo: RunRepository,
+    run_id: str,
+    data: bytes,
+    fname: str,
+) -> Path:
+    """Write and fsync validated upload bytes into a temp file inside the run's assets dir (call UNLOCKED)."""
+    dest = repo.assets_dir(run_id) / fname
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        return tmp
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def publish_uploaded_asset(
+    repo: RunRepository,
+    run: dict[str, Any],
+    run_id: str,
+    staged_tmp: Path | None,
+    fname: str,
+    size: int,
+    width: int,
+    height: int,
+    step_id: str,
+) -> tuple[dict[str, Any], bool]:
+    """Atomically install a pre-staged upload file and attach to `step_id` if provided (no write/fsync under lock)."""
+    if step_id and not any(
+        s["id"] == step_id and s["type"] in {"asset_input", "web_asset_fetch"}
+        for s in run["workflow"]["steps"]
+    ):
+        raise ValueError("请选择可接收素材的步骤")
+    dest = repo.assets_dir(run_id) / fname
+    if staged_tmp is not None:
+        if not dest.exists():
+            os.replace(staged_tmp, dest)
+        else:
+            staged_tmp.unlink(missing_ok=True)
+    entry = {"filename": fname, "bytes": size, "width": width, "height": height, "source": "upload"}
+    if step_id:
+        attach_asset_to_step(run, step_id, fname, size, width, height)
+        return entry, True
+    return entry, False
+
+
 def save_uploaded_asset(
     repo: RunRepository,
     run: dict[str, Any],
@@ -602,30 +657,21 @@ def save_uploaded_asset(
     ext: str,
     step_id: str,
 ) -> tuple[dict[str, Any], bool]:
-    """Write validated upload bytes into the run's assets dir and attach to `step_id` if provided."""
+    """Convenience helper for standalone callers; WorkflowEngine stages outside its state lock."""
     if step_id and not any(
         s["id"] == step_id and s["type"] in {"asset_input", "web_asset_fetch"}
         for s in run["workflow"]["steps"]
     ):
         raise ValueError("请选择可接收素材的步骤")
-    dest = repo.assets_dir(run_id) / fname
-    if not dest.exists():
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, dest)
-        finally:
-            tmp.unlink(missing_ok=True)
-    w, h = probe_image_dimensions(dest)
-    entry = {"filename": fname, "bytes": len(data), "width": w, "height": h, "source": "upload"}
-    if step_id:
-        attach_asset_to_step(run, step_id, fname, len(data), w, h)
-        return entry, True
-    return entry, False
+    staged_tmp = stage_uploaded_asset(repo, run_id, data, fname)
+    try:
+        w, h = probe_image_dimensions(staged_tmp)
+        entry, dirty = publish_uploaded_asset(repo, run, run_id, staged_tmp, fname, len(data), w, h, step_id)
+        staged_tmp = None
+        return entry, dirty
+    finally:
+        if staged_tmp is not None:
+            staged_tmp.unlink(missing_ok=True)
 
 
 def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, Any]], None]) -> dict[str, tuple[int, dict[str, Any]]]:

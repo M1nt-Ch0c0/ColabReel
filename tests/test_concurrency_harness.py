@@ -1413,3 +1413,313 @@ def test_session_keys_for_run_unbounded_and_fixture_records_real_hello_ack_tools
                 assert host.hello_ack is not None
                 assert host.hello_ack["tools"] == sentinel_tools
                 assert host.registered_tools == sentinel_tools
+
+
+# ── Wash-2 Regression Coverage (W2A-P0-02, P0-05, P1-01, P1-04, P1-08, P1-16, P2-01) ──
+
+
+def test_w2a_p0_02_prune_drafts_protects_persisted_session_and_composer_keys(tmp_path):
+    """W2A-P0-02: 40-day-old persisted cr_*/wr_* session & composer folders survive prune_drafts()."""
+    import sqlite3
+
+    store = HarnessStore(tmp_path)
+    try:
+        sessions = copilot.HarnessSessions()
+        cr_selected = "cr_" + "1" * 32
+        wr_persisted = "wr_" + "2" * 32
+        wr_bound_run = "wr_" + "3" * 32
+        as_sub = "as_" + "4" * 32
+        cr_composer_only = "cr_" + "5" * 32
+        cr_unreferenced = "cr_" + "6" * 32
+
+        store.touch_session(cr_selected, scope=cr_selected, workspace="image", title="old-selected", activate=True)
+        store.touch_session(as_sub, scope=wr_persisted, run_id=wr_bound_run, workspace="workflow", title="sub", activate=True)
+        composer_sessions.sync_composer(
+            store, cr_composer_only, "tab-1", "a" * 32, "image", {"mode": "image", "prompt": "kept", "revision": "a" * 32}, claim=True,
+        )
+
+        protected = store.protected_session_keys()
+        assert {cr_selected, wr_persisted, wr_bound_run, as_sub, cr_composer_only}.issubset(protected)
+        assert cr_unreferenced not in protected
+
+        old_ts = time.time() - 40 * 86400
+        conv_root = profile_home(tmp_path) / "conversations"
+        for key in (cr_selected, wr_persisted, wr_bound_run, cr_composer_only, cr_unreferenced):
+            copilot._remember(tmp_path, key, {"id": "ex1", "user": "hi", "answer": "ok", "state": "done", "tools": []})
+            d = conv_root / key
+            for item in d.iterdir():
+                os.utime(item, (old_ts, old_ts))
+            os.utime(d, (old_ts, old_ts))
+
+        forgotten: list[str] = []
+        sessions.prune_drafts(
+            tmp_path,
+            saved=lambda _: False,
+            ttl=7 * 86400,
+            on_forget=forgotten.append,
+            protected_keys=protected,
+        )
+        assert forgotten == [cr_unreferenced]
+        assert not (conv_root / cr_unreferenced).exists()
+        for kept in (cr_selected, wr_persisted, wr_bound_run, cr_composer_only):
+            assert (conv_root / kept / "recent.json").is_file()
+    finally:
+        store.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            store.db.execute("SELECT 1")
+
+
+def test_w2a_p2_01_sqlite_outer_read_rollback_undoes_nested_savepoint_writes(tmp_path):
+    """W2A-P2-01: Outer txn starting with a read explicitly begins so rollback never leaks nested writes."""
+    store = HarnessStore(tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="abort outer"):
+            with store.transaction() as db:
+                db.execute("SELECT 1").fetchone()
+                store.set_setting("leaked_key", {"enabled": True})
+                assert store.get_setting("leaked_key") == {"enabled": True}
+                raise RuntimeError("abort outer")
+
+        assert store.get_setting("leaked_key") is None
+
+        # Inner savepoint rollback still preserves outer writes cleanly.
+        with store.transaction() as db:
+            db.execute(
+                "INSERT INTO agent_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+                ("outer_ok", json.dumps({"ok": True}), int(time.time())),
+            )
+            with pytest.raises(ValueError, match="abort inner"):
+                with store.transaction():
+                    store.set_setting("inner_bad", {"bad": True})
+                    raise ValueError("abort inner")
+        assert store.get_setting("outer_ok") == {"ok": True}
+        assert store.get_setting("inner_bad") is None
+    finally:
+        store.close()
+
+
+def test_w2a_p0_05_detach_harness_does_not_close_sqlite_while_worker_alive(tmp_path):
+    """W2A-P0-05: detach_harness() refuses to close SQLite on timeout while workflow worker is still running."""
+    import sqlite3
+
+    with local_runtime(tmp_path) as rt:
+        engine = rt.workflows
+        run = engine.create_run({"topic": "Slow", "workflow": {"name": "Slow", "steps": [{"id": "s1", "type": "asset_input"}]}})
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_step(_r, _s):
+            entered.set()
+            assert release.wait(5.0)
+            raise StepCanceled()
+
+        with patch.object(engine, "_run_step", side_effect=slow_step):
+            engine.start_run(run["id"])
+            assert entered.wait(2.0)
+
+            # Short timeout while worker is still alive -> returns False, SQLite remains open & attached!
+            assert engine.detach_harness(timeout=0.05) is False
+            assert engine._cancel_event.is_set()
+            assert engine.harness_store is not None
+            assert engine.harness_store.get_setting("probe_still_open", "ok") == "ok"
+
+            # New run admission is rejected while closing.
+            run2 = engine.create_run({"topic": "Blocked", "workflow": {"name": "Blocked", "steps": [{"id": "s1", "type": "asset_input"}]}})
+            with pytest.raises(StateConflict):
+                engine.start_run(run2["id"])
+
+            # Once worker exits, a subsequent detach_harness() drains and closes SQLite cleanly.
+            release.set()
+            store_ref = engine.harness_store
+            assert engine.detach_harness(timeout=5.0) is True
+            assert engine.harness_store is None
+            with pytest.raises(sqlite3.ProgrammingError):
+                store_ref.db.execute("SELECT 1")
+
+
+def test_w2a_p1_01_orphan_gc_revalidates_under_publication_boundary(tmp_path):
+    """W2A-P1-01: Operation committed after initial GC snapshot with >60s mtime is NOT deleted by orphan GC."""
+    with instrumented_operation_env(tmp_path) as (rt, ops, checker):
+        store = rt.harness_store
+        rid = seed_image_round(rt)
+        scope = "cr_" + "a" * 32
+        now = int(time.time())
+        stale_ts = now - 120
+
+        # Seed one genuine orphan dir older than 60s.
+        true_orphan = store.inputs_dir / ("op_" + "f" * 24)
+        true_orphan.mkdir(parents=True, exist_ok=True)
+        (true_orphan / "image0.bin").write_bytes(b"orphan")
+        os.utime(true_orphan, (stale_ts, stale_ts))
+
+        # Inject a brand-new committed operation (with an aged dir mtime!) right between
+        # prune_expired's initial existing_op_ids SQLite snapshot and the directory scan.
+        injected_oid: list[str] = []
+        orig_iterdir = type(store.inputs_dir).iterdir
+
+        def racing_iterdir(path_self):
+            if path_self == store.inputs_dir and not injected_oid:
+                created = ops.create(
+                    scope,
+                    "k-race-gc",
+                    normalize_job({"mode": "image", "prompt": "Live op", "has_image": True, "reference_round_ids": [rid]}),
+                )
+                oid = created["operation_id"]
+                injected_oid.append(oid)
+                # Simulate staging dir mtime > 60s old preserved across rename.
+                os.utime(store.inputs_dir / oid, (stale_ts, stale_ts))
+            return orig_iterdir(path_self)
+
+        with patch.object(type(store.inputs_dir), "iterdir", racing_iterdir):
+            stats = store.prune_expired(prune_history=False, now=now)
+
+        assert len(injected_oid) == 1
+        live_dir = store.inputs_dir / injected_oid[0]
+        assert live_dir.is_dir()
+        assert (live_dir / "image0.bin").is_file()
+        assert not true_orphan.exists()
+        assert stats["removed_orphan_dirs"] == 1
+        assert checker.violations == []
+
+
+def test_w2a_p1_04_concurrent_cancel_and_retry_cancels_superseded_reservation(tmp_path):
+    """W2A-P1-04: Cancel + retry on an unknown reservation cancels the original superseded job after enqueue."""
+    with instrumented_operation_env(tmp_path) as (rt, ops, checker):
+        scope = "cr_" + "b" * 32
+        op = ops.create(scope, "k-cancel-retry-race", normalize_job({"mode": "image", "prompt": "Race"}))
+        oid = op["operation_id"]
+
+        entered_first_enqueue = threading.Event()
+        release_first_enqueue = threading.Event()
+        orig_enqueue = rt.studio.enqueue_frozen
+        orig_cancel_job = rt.studio.cancel_job
+        enqueued_jids: list[str] = []
+        canceled_jids: list[str] = []
+
+        def intercepted_enqueue(jobs, refs, last, video, **kwargs):
+            jid = jobs[0][0]
+            enqueued_jids.append(jid)
+            if len(enqueued_jids) == 1:
+                entered_first_enqueue.set()
+                assert release_first_enqueue.wait(5.0)
+            with patch.object(rt.studio, "_start_runner_locked", return_value=None):
+                return orig_enqueue(jobs, refs, last, video, **kwargs)
+
+        def spy_cancel(jid):
+            canceled_jids.append(jid)
+            return orig_cancel_job(jid)
+
+        with patch.object(rt.studio, "enqueue_frozen", side_effect=intercepted_enqueue), \
+             patch.object(rt.studio, "cancel_job", side_effect=spy_cancel):
+            t1 = threading.Thread(target=ops.approve, args=(oid,), daemon=True)
+            t1.start()
+            assert entered_first_enqueue.wait(3.0)
+
+            # While T1 is blocked in unlocked enqueue_frozen (item state='unknown', job_id=J1):
+            # 1. Cancel marks the unknown reservation canceled.
+            ops.cancel(oid, reason="user_canceled")
+            # 2. Retry replaces item.job_id with J2 and enqueues J2.
+            retried = ops.retry(oid)
+            j2 = retried["items"][0]["job_id"]
+            assert j2 is not None and j2 != enqueued_jids[0]
+
+            # 3. Release T1 so J1 finishes enqueueing and runs Phase 3c ownership check.
+            release_first_enqueue.set()
+            t1.join(timeout=5.0)
+            assert not t1.is_alive()
+
+        j1 = enqueued_jids[0]
+        assert j1 in canceled_jids
+        assert j2 not in canceled_jids
+        with rt.studio._lock:
+            queued_ids = [j["id"] for j in rt.studio._queue]
+        assert queued_ids == [j2]
+        final_op = ops.get(oid)
+        assert final_op["items"][0]["job_id"] == j2
+        assert final_op["items"][0]["state"] == "queued"
+        assert checker.violations == []
+
+
+def test_w2a_p1_08_prompt_turn_reserves_scope_and_revalidates_against_concurrent_delete(tmp_path):
+    """W2A-P1-08: Prompt turns block concurrent scope DELETE and never resurrect a session deleted before lease."""
+    from draw_studio.workflows.prompt_rules import PromptConversation
+
+    with local_runtime(tmp_path) as rt, stateful_model(tmp_path, runtime=rt):
+        store = rt.harness_store
+        scope = "cr_" + "c" * 32
+        store.create_session(scope=scope, workspace="image", title="default", activate=True)
+        sub = store.create_session(scope=scope, workspace="image", title="sub", activate=True)
+        sub_key = sub["key"]
+        assert sub_key.startswith("as_")
+
+        # Case 1: While prompt_session() is running inside reserve_scope(scope), deletion_guard(scope) is blocked,
+        # AND if the selected sub-session as_* is deleted right before register_turn(), revalidation aborts cleanly.
+        orig_prompt_session = store.prompt_session
+        scope_delete_blocked = {"code": None}
+
+        def race_delete_after_select(*args, **kwargs):
+            # Deleting the scope itself MUST fail with session_busy because reserve_scope(scope) is held!
+            with pytest.raises(HarnessError) as scope_busy:
+                with rt.harness_sessions.deletion_guard((scope,)):
+                    pass
+            scope_delete_blocked["code"] = scope_busy.value.code
+            selected = orig_prompt_session(*args, **kwargs)
+            assert selected == sub_key
+            # Simulate concurrent DELETE /agent/conversations/{sub_key} completing before register_turn(sub_key).
+            with rt.harness_sessions.deletion_guard((sub_key,)):
+                rt.harness_sessions.forget(tmp_path, sub_key)
+                store.delete_session(sub_key)
+            return selected
+
+        conv = PromptConversation(scope, "image", "改写图片提示词")
+        with patch.object(store, "prompt_session", side_effect=race_delete_after_select), \
+             patch.object(rt.dsh, "run_turn", side_effect=AssertionError("must not execute turn on deleted session")):
+            with pytest.raises(HarnessError) as err:
+                copilot.run_prompt_turn(rt, conv, "guide", "user", [], "test", timeout=10)
+
+        assert scope_delete_blocked["code"] == "session_busy"
+        assert err.value.code == "session_busy"
+        assert store.get_session(sub_key) is None
+        assert not (profile_home(tmp_path) / "conversations" / sub_key).exists()
+        assert not rt.harness_sessions.is_turn_active(sub_key)
+        assert not rt.harness_sessions.is_turn_active(scope)
+
+
+def test_w2a_p1_16_existing_frozen_binaries_verify_persisted_sha256_digests(tmp_path):
+    """W2A-P1-16: Tampered existing image0.bin and video.mp4 fail closed on SHA-256 verification."""
+    with instrumented_operation_env(tmp_path) as (rt, ops, checker):
+        scope = "cr_" + "d" * 32
+
+        # 1. Image operation: overwrite present image0.bin while gallery source remains intact -> MUST reject!
+        rid = seed_image_round(rt, color=(15, 35, 55))
+        op_img = ops.create(scope, "k-tamper-img", normalize_job({
+            "mode": "image", "prompt": "Check existing bin", "has_image": True, "reference_round_ids": [rid],
+        }))
+        img_oid = op_img["operation_id"]
+        (ops.inputs / img_oid / "image0.bin").write_bytes(make_png_bytes(color=(250, 200, 150)))
+
+        with pytest.raises(HarnessError) as img_err:
+            ops.approve(img_oid)
+        assert img_err.value.code == "media_invalid"
+        assert img_err.value.details.get("reason") == "frozen_input_digest_mismatch"
+
+        # 2. Video operation: overwrite present video.mp4 -> MUST reject!
+        vid_file = tmp_path / "src_ref.mp4"
+        vid_file.write_bytes(b"\x00\x00\x00\x20ftypisom" + (b"\x11" * 2048))
+        vrid = rt.store.save(vid_file, "video", {"prompt": "ref clip"})
+        with patch("draw_studio.workflows.operation_service.probe_reference_video", return_value=None):
+            op_vid = ops.create(scope, "k-tamper-vid", normalize_job({
+                "mode": "video",
+                "workflow": "ref2va",
+                "prompt": "Edit clip",
+                "video_task": "edit",
+                "video_round_id": vrid,
+            }))
+        vid_oid = op_vid["operation_id"]
+        (ops.inputs / vid_oid / "video.mp4").write_bytes(b"\x00\x00\x00\x20ftypisom" + (b"\x99" * 2048))
+
+        with pytest.raises(HarnessError) as vid_err:
+            ops.approve(vid_oid)
+        assert vid_err.value.code == "media_invalid"
+        assert vid_err.value.details.get("reason") == "frozen_input_digest_mismatch"
+        assert checker.violations == []

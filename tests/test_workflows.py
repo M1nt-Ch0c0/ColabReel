@@ -1583,6 +1583,203 @@ class StudioV3Tests(unittest.TestCase):
             self.assertEqual(len(submitted_prompts), 2)
             self.assertEqual(done["step_states"]["keyframes"]["output"]["count"], 2)
 
+    def test_w2a_p0_09_web_asset_llm_selection_strips_signed_urls_and_keeps_local_download_map(self) -> None:
+        """W2A-P0-09: Signed query params and credentials never reach studio.call_llm(), while download keeps full URL."""
+        html_doc = (
+            b"<html><head><title>Gallery</title></head><body>"
+            b'<img src="https://user:pass_secret@cdn.example.com/imgs/first.png?X-Goog-Signature=sig_secret_1&amp;token=tok_a" alt="Warm lantern" />'
+            b'<img src="https://cdn.example.com/imgs/second.png?X-Goog-Signature=sig_secret_2&amp;token=tok_b#access_token=frag_c" alt="Night harbor" />'
+            b"</body></html>"
+        )
+        img_png = make_png(256, 256, (20, 140, 220))
+        fetched_urls: list[str] = []
+        llm_prompts: list[str] = []
+
+        def fake_fetch(url: str, **kwargs):
+            fetched_urls.append(url)
+            if url.endswith("/page?token=page_secret_9"):
+                return html_doc, "text/html; charset=utf-8", url
+            return img_png, "image/png", url
+
+        def fake_call_llm(messages, **kwargs):
+            llm_prompts.append(json.dumps(messages, ensure_ascii=False))
+            return '{"selected": [1], "reason": "Matches harbor"}', "fixture-model"
+
+        run = self.wf.create_run({
+            "topic": "Night harbor",
+            "workflow": {
+                "name": "Signed URL Privacy",
+                "steps": [
+                    {
+                        "id": "web_refs",
+                        "type": "web_asset_fetch",
+                        "config": {"url": "https://site.example.com/page?token=page_secret_9", "max_images": 1},
+                    },
+                ],
+            },
+        })
+        with mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch), \
+             mock.patch.object(self.studio, "call_llm", side_effect=fake_call_llm):
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual(len(llm_prompts), 1)
+        prompt_text = llm_prompts[0]
+        # Opaque index, sanitized host/path, and alt text are sent to LLM.
+        self.assertIn("0.", prompt_text)
+        self.assertIn("1.", prompt_text)
+        self.assertIn("cdn.example.com/imgs/first.png", prompt_text)
+        self.assertIn("cdn.example.com/imgs/second.png", prompt_text)
+        self.assertIn("Night harbor", prompt_text)
+        # Signed query tokens, fragments, and userinfo MUST NOT be sent to LLM!
+        for secret in ("X-Goog-Signature", "sig_secret_1", "sig_secret_2", "tok_a", "tok_b", "frag_c", "pass_secret", "page_secret_9"):
+            self.assertNotIn(secret, prompt_text)
+        # Original signed URL was retained locally for the actual download!
+        self.assertIn("https://cdn.example.com/imgs/second.png?X-Goog-Signature=sig_secret_2&token=tok_b#access_token=frag_c", fetched_urls)
+        # Persisted step output & logs also strip query secrets.
+        out = done["step_states"]["web_refs"]["output"]
+        self.assertEqual(out["images"][0]["source_url"], "https://cdn.example.com/imgs/second.png")
+        self.assertEqual(out["images"][0]["page_url"], "https://site.example.com/page")
+        self.assertEqual(out["source_url"], "https://site.example.com/page")
+        serialized_output_and_logs = json.dumps({"step_states": done["step_states"], "logs": done["logs"]}, ensure_ascii=False)
+        for secret in ("sig_secret_1", "sig_secret_2", "tok_a", "tok_b", "frag_c", "pass_secret", "page_secret_9"):
+            self.assertNotIn(secret, serialized_output_and_logs)
+
+    def test_w2a_p1_05_scene_job_preallocated_before_queue_admission_eliminates_enospc_dup(self) -> None:
+        """W2A-P1-05: Preallocating job_id/fingerprint before queue admission prevents duplicate submissions on ENOSPC."""
+        import errno
+
+        run = self.wf.create_run({
+            "topic": "Prealloc dedup",
+            "workflow": {
+                "name": "Prealloc Dedup",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 1}},
+                    {"id": "keyframes", "type": "image_gen", "config": {"scenes_from": "script"}},
+                    {"id": "videos", "type": "video_gen", "config": {"workflow": "t2va", "scenes_from": "script"}},
+                ],
+            },
+        })
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [{"index": 1, "title": "S1", "keyframe_prompt": "dawn sea", "video_prompt": "gentle waves"}],
+        })
+
+        # 1. ENOSPC during pre-admission scene_jobs persistence fails BEFORE admitting any Studio job!
+        with mock.patch.object(self.studio, "_start_runner_locked", return_value=None), \
+             mock.patch.object(self.wf, "_record_step_scene_job", side_effect=OSError(errno.ENOSPC, "No space left")):
+            with self.assertRaises(OSError):
+                self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+            with self.assertRaises(OSError):
+                self.wf._exec_video_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][2])
+        with self.studio._lock:
+            self.assertEqual(len(self.studio._queue), 0)
+
+        # 2. Real Studio enqueue_frozen commits the EXACT preallocated job_id already persisted in scene_jobs;
+        #    injecting ENOSPC on post-completion recording then repeating reconciles with ZERO duplicate enqueues!
+        orig_record = self.wf._record_step_scene_job
+        orig_enqueue_frozen = self.studio.enqueue_frozen
+        submitted_image_jids: list[str] = []
+        record_calls = {"n": 0}
+
+        def spy_enqueue_frozen(jobs, refs, last, video, **kwargs):
+            submitted_image_jids.append(jobs[0][0])
+            with mock.patch.object(self.studio, "_start_runner_locked", return_value=None):
+                return orig_enqueue_frozen(jobs, refs, last, video, **kwargs)
+
+        def fail_second_record(rid, sid, key, entry):
+            record_calls["n"] += 1
+            if record_calls["n"] == 2:
+                raise OSError(errno.ENOSPC, "No space left after completion")
+            return orig_record(rid, sid, key, entry)
+
+        def fake_wait(jid, *, cancel_check=None, timeout=7200):
+            p = self.tmp / f"{jid}.png"
+            p.write_bytes(make_png(128, 128, (40, 80, 120)))
+            rid = self.store.save(p, "image", {"prompt": "dawn sea", "job_id": jid})
+            return {"id": jid, "status": "done", "round_id": rid, "seed": 42}
+
+        with mock.patch.object(self.studio, "enqueue_frozen", side_effect=spy_enqueue_frozen), \
+             mock.patch.object(self.studio, "wait_for_job", side_effect=fake_wait), \
+             mock.patch.object(self.wf, "_record_step_scene_job", side_effect=fail_second_record):
+            with self.assertRaises(OSError):
+                self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+
+            # Preallocated reservation is already durable on disk with the exact Studio job_id!
+            persisted_jobs = self.wf._get_step_scene_jobs(run["id"], "keyframes")
+            self.assertEqual(len(submitted_image_jids), 1)
+            self.assertEqual(persisted_jobs["1:1"]["job_id"], submitted_image_jids[0])
+
+            # Repeat the step: reconciles completed round via persisted job_id -> ZERO duplicate submissions!
+            out = self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+            self.assertEqual(out["count"], 1)
+            self.assertEqual(len(submitted_image_jids), 1)
+
+    def test_w2a_p1_17_video_stitch_rejects_empty_selected_upstream_step(self) -> None:
+        """W2A-P1-17: A selected `done` upstream video step with round_ids=[] fails explicitly instead of silent omission."""
+        v1 = self.store.save(self._make_tiny_mp4("seg1.mp4"), "video", {"prompt": "clip1"})
+        run = self.wf.create_run({
+            "topic": "Partial upstream clips",
+            "workflow": {
+                "name": "Stitch Validate Each Source",
+                "steps": [
+                    {"id": "seg1", "type": "video_gen", "config": {"workflow": "t2va"}},
+                    {"id": "seg2", "type": "video_gen", "config": {"workflow": "t2va"}},
+                    {"id": "stitch", "type": "video_stitch", "config": {"clips_from": ["seg1", "seg2"]}},
+                ],
+            },
+        })
+        with self.wf._lock:
+            rec = self.wf._read_run_locked(run["id"], sync_shots=False)
+            rec["step_states"]["seg1"] = {"status": "done", "output": {"items": [{"scene_index": 1, "round_id": v1}], "round_ids": [v1]}}
+            rec["step_states"]["seg2"] = {"status": "done", "output": {"items": [], "round_ids": []}}
+            self.wf._write_run_locked(rec)
+
+        with mock.patch("draw_studio.workflows.engine.video.stitch_videos", side_effect=AssertionError("must not stitch")):
+            self.wf.start_run(run["id"], from_step_id="stitch", single_step=True)
+            after = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(after["status"], "error")
+        self.assertIn("seg2", after["step_states"]["stitch"]["error"])
+
+    def test_w2a_p1_19_upload_asset_stages_and_fsyncs_outside_workflow_lock(self) -> None:
+        """W2A-P1-19: upload_asset() writes and fsyncs uploaded bytes outside WorkflowEngine._lock."""
+        import os as _os
+        import threading as _threading
+        from draw_studio.workflows import run_repository
+
+        run = self.wf.create_run({
+            "topic": "Unlocked upload",
+            "workflow": {"name": "Upload Lock Check", "steps": [{"id": "assets", "type": "asset_input"}]},
+        })
+        blob = make_png(128, 128, (30, 180, 90))
+        orig_stage = run_repository.stage_uploaded_asset
+        lock_free_during_stage: list[bool] = []
+
+        def checked_stage(*args, **kwargs):
+            # Probe from a second thread whether WorkflowEngine._lock can be acquired immediately (non-blocking).
+            acquired: list[bool] = []
+
+            def probe():
+                ok = self.wf._lock.acquire(blocking=False)
+                if ok:
+                    self.wf._lock.release()
+                acquired.append(ok)
+
+            t = _threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2.0)
+            lock_free_during_stage.extend(acquired)
+            return orig_stage(*args, **kwargs)
+
+        with mock.patch("draw_studio.workflows.engine.stage_uploaded_asset", side_effect=checked_stage):
+            res = self.wf.upload_asset(run["id"], blob, step_id="assets", label="hero")
+
+        self.assertEqual(lock_free_during_stage, [True])
+        self.assertEqual(res["asset"]["width"], 128)
+        self.assertEqual(res["asset"]["height"], 128)
+        self.assertTrue(_os.path.isfile(self.wf.asset_path(run["id"], res["filename"])))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(StudioV3Tests)

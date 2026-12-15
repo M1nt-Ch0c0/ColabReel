@@ -15,10 +15,27 @@ def exec_video_stitch(engine: Any, engine_mod: Any, run: dict[str, Any], step: d
     cfg = step["config"]
     if active_port("clips_from", cfg):
         src_ids = clips_from_list(cfg.get("clips_from"))
+        if not src_ids:
+            raise RuntimeError("没有找到可拼接的视频作品（请确认上一步视频生成已完成或手动填入作品 ID）")
         clip_rids: list[str] = []
+        invalid_sources: list[str] = []
+        states = run.get("step_states") or {}
         for src_id in src_ids:
-            src_out = ((run.get("step_states") or {}).get(src_id) or {}).get("output") or {}
-            clip_rids.extend(str(r) for r in (src_out.get("round_ids") or []))
+            src_state = states.get(src_id) or {}
+            src_out = src_state.get("output") or {}
+            raw_rids = src_out.get("round_ids")
+            if src_state.get("status") != "done" or not isinstance(raw_rids, list) or not raw_rids:
+                invalid_sources.append(src_id)
+                continue
+            src_rids = [str(r or "").strip() for r in raw_rids]
+            if any(not rid for rid in src_rids):
+                invalid_sources.append(src_id)
+                continue
+            clip_rids.extend(src_rids)
+        if invalid_sources:
+            raise RuntimeError(
+                f"所选上游视频步骤缺少可拼接的视频片段，已中止合成：{', '.join(invalid_sources)}"
+            )
     else:
         clip_rids = [str(r).strip() for r in cfg["clip_round_ids"] if str(r).strip()]
 

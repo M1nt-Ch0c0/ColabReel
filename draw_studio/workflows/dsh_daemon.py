@@ -174,6 +174,7 @@ class DshBridge:
         self.enabled = os.environ.get("QP_DSH_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
         self._clock = clock
         self._lock = threading.RLock()
+        self._rotate_lock = threading.Lock()
         self._token_path = self.root / "private" / "dsh-bridge.json"
         self._bridge_token = self._load_or_create_token()
         self._token_generation: int = 0
@@ -216,6 +217,8 @@ class DshBridge:
             temp_path = Path(tmp.name)
             try:
                 tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
                 tmp.close()
                 os.chmod(temp_path, 0o600)
                 os.replace(temp_path, self._token_path)
@@ -234,19 +237,20 @@ class DshBridge:
 
     def rotate_token(self) -> dict:
         """Rotate the bridge pairing token, save atomically, and close any active host socket."""
-        new_token = secrets.token_urlsafe(24)
-        self._save_token(new_token)
         old_ws, old_loop = None, None
-        with self._lock:
-            self._bridge_token = new_token
-            self._token_generation += 1
-            old_ws = self._ws
-            old_loop = self._loop
-            self._ws = None
-            self._ws_lock = None
-            self._host_meta = {}
-            self._host_status = {}
-            self._last_error = ""
+        with self._rotate_lock:
+            new_token = secrets.token_urlsafe(24)
+            self._save_token(new_token)
+            with self._lock:
+                self._bridge_token = new_token
+                self._token_generation += 1
+                old_ws = self._ws
+                old_loop = self._loop
+                self._ws = None
+                self._ws_lock = None
+                self._host_meta = {}
+                self._host_status = {}
+                self._last_error = ""
         if old_ws is not None:
             self._fail_socket_waiters(old_ws)
             if old_loop is not None and not old_loop.is_closed():

@@ -228,6 +228,14 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
         raise HarnessError("media_invalid") from exc
 
 
+def _file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(131072):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def _copy_video_fd_to_temp(fd: int, max_bytes: int, parent: Path) -> tuple[Path, Path, str]:
     private_dir(parent)
     temp_dir = Path(tempfile.mkdtemp(prefix=".op-video-", dir=parent))
@@ -593,15 +601,58 @@ class Operations:
         return True
 
     def _ensure_frozen_inputs_unlocked(self, op: dict, operation_id: str) -> None:
-        """Reconstruct missing frozen binaries UNLOCKED only when complete SHA-256 digests match."""
+        """Verify present frozen binaries against persisted digests and reconstruct missing ones UNLOCKED."""
         frozen = json.loads(op["frozen_refs_json"])
         folder = self.inputs / operation_id
-        need_refs = any(not (folder / f"image{i}.bin").is_file() for i in range(frozen["count"]))
-        need_last = frozen["last"] and not (folder / "last.bin").is_file()
-        need_video = frozen["video"] and not (folder / "video.mp4").is_file()
+        has_digests = self._has_complete_digests(frozen)
+        digests = frozen.get("digests") if has_digests and isinstance(frozen.get("digests"), dict) else None
+
+        need_refs = False
+        for i in range(frozen["count"]):
+            path = folder / f"image{i}.bin"
+            if not path.is_file():
+                need_refs = True
+                continue
+            if digests is not None:
+                expected = digests["images"][i]["sha256"]
+                if _file_sha256(path) != expected:
+                    raise HarnessError(
+                        "media_invalid",
+                        message="冻结参考图内容校验失败，请重新发起生成确认",
+                        details={"reason": "frozen_input_digest_mismatch", "operation_id": operation_id, "slot": f"image{i}"},
+                    )
+
+        need_last = False
+        if frozen["last"]:
+            last_path = folder / "last.bin"
+            if not last_path.is_file():
+                need_last = True
+            elif digests is not None:
+                expected = digests["last"]["sha256"]
+                if _file_sha256(last_path) != expected:
+                    raise HarnessError(
+                        "media_invalid",
+                        message="冻结尾帧内容校验失败，请重新发起生成确认",
+                        details={"reason": "frozen_input_digest_mismatch", "operation_id": operation_id, "slot": "last"},
+                    )
+
+        need_video = False
+        if frozen["video"]:
+            video_path = folder / "video.mp4"
+            if not video_path.is_file():
+                need_video = True
+            elif digests is not None:
+                expected = digests["video"]["sha256"]
+                if _file_sha256(video_path) != expected:
+                    raise HarnessError(
+                        "media_invalid",
+                        message="冻结参考视频内容校验失败，请重新发起生成确认",
+                        details={"reason": "frozen_input_digest_mismatch", "operation_id": operation_id, "slot": "video"},
+                    )
+
         if not (need_refs or need_last or need_video):
             return
-        if not self._has_complete_digests(frozen):
+        if not has_digests:
             # Legacy v0.10.0 records without content digests MUST fail closed instead of substituting current slots.
             raise HarnessError(
                 "media_invalid",
@@ -714,6 +765,11 @@ class Operations:
                 video.cleanup()
 
         # Phase 3 (commit): short SQLite transaction + atomic directory publish.
+        if stage_dir is not None:
+            try:
+                os.utime(stage_dir, None)
+            except OSError:
+                pass
         existing_return_oid: str | None = None
         try:
             count = p.pop("count")
@@ -1190,6 +1246,27 @@ class Operations:
                 raise FileNotFoundError
         except OSError as exc:
             raise HarnessError("media_invalid") from exc
+        if self._has_complete_digests(frozen) and isinstance(frozen.get("digests"), dict):
+            digests = frozen["digests"]
+            for i, raw in enumerate(refs):
+                if hashlib.sha256(raw).hexdigest() != digests["images"][i]["sha256"]:
+                    raise HarnessError(
+                        "media_invalid",
+                        message="冻结参考图内容校验失败，请重新发起生成确认",
+                        details={"reason": "frozen_input_digest_mismatch", "operation_id": operation_id, "slot": f"image{i}"},
+                    )
+            if last is not None and hashlib.sha256(last).hexdigest() != digests["last"]["sha256"]:
+                raise HarnessError(
+                    "media_invalid",
+                    message="冻结尾帧内容校验失败，请重新发起生成确认",
+                    details={"reason": "frozen_input_digest_mismatch", "operation_id": operation_id, "slot": "last"},
+                )
+            if video is not None and _file_sha256(video) != digests["video"]["sha256"]:
+                raise HarnessError(
+                    "media_invalid",
+                    message="冻结参考视频内容校验失败，请重新发起生成确认",
+                    details={"reason": "frozen_input_digest_mismatch", "operation_id": operation_id, "slot": "video"},
+                )
 
         # Capture held GPUs unlocked before entering studio._lock.
         held = [] if held_only or grab is not None or wait_for_gpu or studio._grabbing else self._held_gpus()
@@ -1302,17 +1379,21 @@ class Operations:
                     raise HarnessError("media_invalid", details={"reason": str(enqueue_exc)} if str(enqueue_exc) else None) from enqueue_exc
                 raise HarnessError("internal_error") from enqueue_exc
 
-        # If a concurrent cancel() marked any reserved item canceled during unlocked enqueue, cancel the queued job now.
-        canceled_jids: list[str] = []
-        reserved_jids = {jid for jid, _ in jobs}
+        # Cancel any enqueued reservation whose item was canceled, reopened, superseded by a retry, or deleted.
+        orphaned_jids: list[str] = []
         with self._op_lock(operation_id):
             with self.store.transaction() as db:
-                _, cur_items = self._rows(db, operation_id)
-                canceled_jids = [
-                    row["job_id"] for row in cur_items
-                    if row["job_id"] in reserved_jids and row["state"] == "canceled"
-                ]
-        for jid in canceled_jids:
+                op_row = db.execute("SELECT 1 FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+                if op_row is None:
+                    orphaned_jids = [jid for jid, _ in jobs]
+                else:
+                    _, cur_items = self._rows(db, operation_id)
+                    cur_by_key = {row["item_key"]: row for row in cur_items}
+                    for item, (reserved_jid, _) in zip(captured_targets, jobs, strict=True):
+                        live = cur_by_key.get(item["item_key"])
+                        if live is None or live["job_id"] != reserved_jid or live["state"] == "canceled":
+                            orphaned_jids.append(reserved_jid)
+        for jid in orphaned_jids:
             studio.cancel_job(jid)
         if reconcile_after_error:
             self._reconcile_operation(operation_id)

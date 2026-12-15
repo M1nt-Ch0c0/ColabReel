@@ -1418,3 +1418,42 @@ class OperationTests(unittest.TestCase):
             self.assertTrue(done["refresh_library"])
             saved_row = copilot.recent_exchanges(self.root, KEY)[-1]
             self.assertEqual(saved_row["created_run_id"], expected_rid)
+
+    def test_w2a_p1_09_concurrent_rotate_token_keeps_disk_and_memory_in_sync(self):
+        """W2A-P1-09: Dedicated rotation mutex serializes disk persistence and memory publication."""
+        with local_runtime(self.root) as runtime:
+            bridge = dsh_daemon.DshBridge(runtime)
+            self.addCleanup(bridge.shutdown)
+            token_file = self.root / "private" / "dsh-bridge.json"
+            orig_save = bridge._save_token
+            in_save = 0
+            overlap_detected = False
+            guard = threading.Lock()
+            first_entered = threading.Event()
+
+            def slow_save(tok: str) -> None:
+                nonlocal in_save, overlap_detected
+                with guard:
+                    in_save += 1
+                    if in_save > 1:
+                        overlap_detected = True
+                first_entered.set()
+                time.sleep(0.05)
+                try:
+                    orig_save(tok)
+                finally:
+                    with guard:
+                        in_save -= 1
+
+            with patch.object(bridge, "_save_token", side_effect=slow_save):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(bridge.rotate_token)
+                    self.assertTrue(first_entered.wait(2.0))
+                    f2 = pool.submit(bridge.rotate_token)
+                    f1.result(timeout=5.0)
+                    f2.result(timeout=5.0)
+
+            self.assertFalse(overlap_detected)
+            persisted = json.loads(token_file.read_text(encoding="utf-8"))["token"]
+            self.assertEqual(bridge.bridge_token, persisted)
+            self.assertEqual(bridge._token_generation, 2)

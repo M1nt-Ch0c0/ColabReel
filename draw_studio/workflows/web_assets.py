@@ -48,6 +48,31 @@ def fetch_public_bytes(
     )
 
 
+def sanitize_url(url: str, *, include_scheme: bool = True) -> str:
+    """Strip userinfo, query parameters, and fragments so signed tokens never leak to LLMs or logs."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = 443 if scheme == "https" else 80
+    netloc = f"{host}:{port}" if port is not None and port != default_port else host
+    path = parsed.path or "/"
+    return f"{scheme}://{netloc}{path}" if include_scheme else f"{netloc}{path}"
+
+
 def image_extension(data: bytes) -> str | None:
     if len(data) < 32:
         return None
@@ -84,7 +109,12 @@ class PageImageExtractor(HTMLParser):
         if full in self._seen_urls:
             return
         self._seen_urls.add(full)
-        self.images.append({"url": full, "alt": (alt or "").strip()[:160], "source": source})
+        self.images.append({
+            "url": full,
+            "display_url": sanitize_url(full, include_scheme=False)[:180],
+            "alt": (alt or "").strip()[:160],
+            "source": source,
+        })
 
     @staticmethod
     def _best_from_srcset(srcset: str) -> str:
@@ -205,6 +235,7 @@ def search_wikimedia_images(
             desc = html.unescape(" ".join(desc.split()))[:180]
         out.append({
             "url": img_url,
+            "display_url": sanitize_url(img_url, include_scheme=False)[:180],
             "alt": f"{title} — {desc}".strip(" —")[:200],
             "page_url": str(ii.get("descriptionurl") or url),
             "source": "wikimedia",

@@ -78,16 +78,15 @@ jobs:
         run: |
           SHORT_SHA=$(git rev-parse --short=8 HEAD)
           STAMP=$(date -u +%Y%m%d%H%M)
+          RUN_DISAMBIGUATOR="${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
             SAFE_TAG=${VERSION//[^A-Za-z0-9._-]/-}
-            TAG="${SAFE_TAG}-${SHORT_SHA}"
-            if [[ "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]]; then
-              TAG="${TAG}-r${GITHUB_RUN_ATTEMPT}"
-            fi
+            SAFE_TAG=${SAFE_TAG:0:64}
+            TAG="${SAFE_TAG}-${SHORT_SHA}-${RUN_DISAMBIGUATOR}"
           else
             VERSION="git-${SHORT_SHA}"
-            TAG="${SHORT_SHA}-${STAMP}"
+            TAG="${SHORT_SHA}-${STAMP}-${RUN_DISAMBIGUATOR}"
           fi
           {
             echo "version=${VERSION}"

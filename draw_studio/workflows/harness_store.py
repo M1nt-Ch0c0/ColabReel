@@ -240,7 +240,7 @@ class HarnessStore:
             os.close(fd)
         self.lock = threading.RLock()
         self._tx_local = threading.local()
-        self.db = sqlite3.connect(self.path, check_same_thread=False)
+        self.db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
@@ -289,10 +289,19 @@ class HarnessStore:
         with self.lock:
             depth = getattr(self._tx_local, "depth", 0)
             if depth == 0:
+                started = not self.db.in_transaction
+                if started:
+                    self.db.execute("BEGIN")
                 self._tx_local.depth = 1
                 try:
-                    with self.db:
-                        yield self.db
+                    yield self.db
+                except BaseException:
+                    if started and self.db.in_transaction:
+                        self.db.execute("ROLLBACK")
+                    raise
+                else:
+                    if started and self.db.in_transaction:
+                        self.db.execute("COMMIT")
                 finally:
                     self._tx_local.depth = 0
             else:
@@ -697,9 +706,10 @@ class HarnessStore:
                 if self._clean_operation_binaries(self.inputs_dir / op_id):
                     counts["cleaned_binary_ops"] += 1
         if self.inputs_dir.is_dir():
+            candidates: list[Path] = []
             for entry in list(self.inputs_dir.iterdir()):
                 name = entry.name
-                if not entry.is_dir() or not _OP_DIR_RE.fullmatch(name):
+                if entry.is_symlink() or not entry.is_dir() or not _OP_DIR_RE.fullmatch(name):
                     continue
                 if name in existing_op_ids:
                     continue
@@ -709,8 +719,29 @@ class HarnessStore:
                         continue
                 except OSError:
                     continue
-                shutil.rmtree(entry, ignore_errors=True)
-                counts["removed_orphan_dirs"] += 1
+                candidates.append(entry)
+
+            for entry in candidates:
+                name = entry.name
+                claimed: Path | None = None
+                # Revalidate ownership & atomically claim the orphan dir under the SQLite publication lock
+                # so a concurrent Operations.create() commit cannot have its live directory deleted.
+                with self.transaction() as db:
+                    if db.execute("SELECT 1 FROM operations WHERE operation_id = ?", (name,)).fetchone() is not None:
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir():
+                            continue
+                        if now_ts - entry.stat().st_mtime < 60:
+                            continue
+                        target = self.inputs_dir / f".orphan-{name}-{secrets.token_hex(4)}"
+                        os.rename(entry, target)
+                        claimed = target
+                    except OSError:
+                        continue
+                if claimed is not None:
+                    shutil.rmtree(claimed, ignore_errors=True)
+                    counts["removed_orphan_dirs"] += 1
         return counts
 
     def telemetry(self):
@@ -789,6 +820,21 @@ class HarnessStore:
                 (run_id, run_id),
             ).fetchall()
         return [row["key"] for row in rows]
+
+    def protected_session_keys(self) -> set[str]:
+        """Return all persisted session/composer keys, scopes, and run IDs that must not be pruned on disk."""
+        protected: set[str] = set()
+        with self.transaction() as db:
+            for row in db.execute("SELECT key, scope, run_id FROM agent_sessions").fetchall():
+                for col in ("key", "scope", "run_id"):
+                    val = row[col]
+                    if isinstance(val, str) and val:
+                        protected.add(val)
+            for row in db.execute("SELECT key FROM agent_composers").fetchall():
+                val = row["key"]
+                if isinstance(val, str) and val:
+                    protected.add(val)
+        return protected
 
     def prompt_session(self, scope: str, workspace: str, run_id: str | None, selected: str | None = None) -> str:
         with self.transaction() as db:

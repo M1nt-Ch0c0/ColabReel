@@ -1,11 +1,14 @@
 """Executor for the `image_gen` workflow step."""
 from __future__ import annotations
 
+import random
+import secrets
 from typing import Any
 
 from ...errors import JobCanceled, StepCanceled
-from ...generation.catalog import DEFAULTS
+from ...generation.catalog import DEFAULTS, LIMITS
 from ...generation.parameters import normalize_job
+from ...generation.studio import Studio
 from ..definitions import normalize_scene_index, render_template
 from . import (
     collect_ref_blobs_from_sources,
@@ -16,6 +19,40 @@ from . import (
     select_scenes,
     template_ctx,
 )
+
+
+def _best_effort_cancel(studio: Any, job_id: str) -> None:
+    cancel_fn = getattr(studio, "cancel_job", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn(job_id)
+        except Exception:
+            pass
+
+
+def _enqueue_preallocated_image(studio: Any, reserved_job_id: str, payload: dict[str, Any], ref_blobs: list[bytes]) -> str:
+    """Admit a preallocated image job using `enqueue_frozen` on real Studio so IDs match pre-persisted `scene_jobs`."""
+    use_frozen = (
+        isinstance(studio, Studio)
+        and getattr(type(studio), "enqueue_with_refs", None) is Studio.enqueue_with_refs
+        and "enqueue_with_refs" not in studio.__dict__
+        and hasattr(studio, "enqueue_frozen")
+    )
+    if use_frozen:
+        p = dict(payload)
+        p.pop("count", None)
+        if p.get("seed") is None or p["seed"] < 0:
+            p["seed"] = random.randint(0, 2**31 - 2)
+        blobs = [b for b in (ref_blobs or []) if b][: LIMITS["refs_max"]]
+        if p.get("edit_mask") and not blobs:
+            raise ValueError("局部改图缺少原图素材，请重新选择图片")
+        p["has_image"] = bool(blobs)
+        p["ref_count"] = len(blobs)
+        p["has_last_image"] = False
+        created = studio.enqueue_frozen([(reserved_job_id, p)], blobs, None, None)
+        return str(created[0]["id"])
+    created = studio.enqueue_with_refs(payload, ref_blobs=ref_blobs)
+    return str(created[0]["id"])
 
 
 def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
@@ -96,15 +133,29 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             if attach_job_id is not None:
                 job_id = attach_job_id
             else:
-                created = engine.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs)
-                job_id = created[0]["id"]
+                reserved_job_id = "j" + secrets.token_hex(12)
+                reservation = {
+                    "job_id": reserved_job_id,
+                    "round_id": None,
+                    "scene_index": sc_idx,
+                    "fingerprint": fp,
+                }
+                # Persist reservation BEFORE queue admission so ENOSPC/crash can never leave an untracked duplicate job.
                 if hasattr(engine, "_record_step_scene_job"):
-                    engine._record_step_scene_job(
-                        run["id"],
-                        step["id"],
-                        scene_key,
-                        {"job_id": job_id, "round_id": None, "scene_index": sc_idx, "fingerprint": fp},
-                    )
+                    if engine._record_step_scene_job(run["id"], step["id"], scene_key, reservation) is False:
+                        raise StepCanceled()
+                existing_jobs[scene_key] = dict(reservation)
+                job_id = _enqueue_preallocated_image(engine.studio, reserved_job_id, payload, ref_blobs)
+                if job_id != reserved_job_id and hasattr(engine, "_record_step_scene_job"):
+                    updated_res = {**reservation, "job_id": job_id}
+                    try:
+                        if engine._record_step_scene_job(run["id"], step["id"], scene_key, updated_res) is False:
+                            _best_effort_cancel(engine.studio, job_id)
+                            raise StepCanceled()
+                    except BaseException:
+                        _best_effort_cancel(engine.studio, job_id)
+                        raise
+                    existing_jobs[scene_key] = updated_res
             done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
             if done.get("status") == "canceled":
                 raise JobCanceled()

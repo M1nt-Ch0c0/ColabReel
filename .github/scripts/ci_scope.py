@@ -66,6 +66,18 @@ CONTRACT_TEST_FIXTURES = {
 WEB_FILES_READ_BY_CORE = {
     "web/src/features/workflow/agentCopy.ts",
 }
+REQUIRED_LIGHTWEIGHT_FILES = frozenset({
+    "AGENTS.md",
+    "README.md",
+    "docs/harness/tool-catalog.md",
+    "docs/harness/ui-motion-spec.md",
+    ".agents/install.sh",
+    "Dockerfile",
+    ".github/scripts/image_smoke.py",
+    "requirements-ci-browser.txt",
+    ".github/workflows/quality.yml",
+    ".github/workflows/build-and-deploy.yml",
+})
 
 _CPA_RE = re.compile(r"(?<![A-Za-z0-9_])CPA(?![A-Za-z0-9_])")
 _TOOL_NAME_RE = re.compile(r"\bstudio_[a-z][a-z0-9_]*\b")
@@ -147,6 +159,8 @@ def check_doc_and_packaging_redlines(paths: list[str], root: Path | None = None)
     for rel in paths:
         target = base / rel
         if not target.is_file():
+            if rel in REQUIRED_LIGHTWEIGHT_FILES:
+                violations.append(f"Required repository file was deleted or is missing: {rel}")
             continue
         parts = PurePosixPath(rel).parts
         if parts[:1] in {("docs",), ("benchmarks",)} and rel.endswith(".md"):
@@ -352,6 +366,8 @@ def validate_lightweight_inputs(paths: list[str], root: Path | None = None) -> N
     for rel in paths:
         target = base / rel
         if not target.is_file():
+            if rel in REQUIRED_LIGHTWEIGHT_FILES:
+                violations.append(f"Required repository file was deleted or is missing: {rel}")
             continue
         if is_browser_test(rel):
             violations.extend(_validate_browser_test_file(target, base))

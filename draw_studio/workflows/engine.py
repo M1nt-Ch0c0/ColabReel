@@ -34,9 +34,10 @@ from .run_repository import (
     list_run_summaries,
     pending_step,
     plan_run_start,
+    publish_uploaded_asset,
     recover_interrupted_runs,
     run_summary,
-    save_uploaded_asset,
+    stage_uploaded_asset,
 )
 from .steps import exec_asset_input, extract_json_object
 from .steps.image import exec_image_gen
@@ -170,19 +171,25 @@ class WorkflowEngine:
             self.log(f"分镜输出同步失败 ({type(exc).__name__})")
 
     def detach_harness(self, *, timeout: float = 15.0) -> bool:
-        """Stop run admission, cancel active workflow execution, join the worker thread, then close SQLite."""
+        """Stop run admission, cancel active workflow/FFmpeg execution, join worker, then detach & close SQLite."""
         with self._lock:
             self._closing = True
             self._cancel_event.set()
             thread = self._active_thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=max(0.1, float(timeout)))
-        drained = thread is None or not thread.is_alive()
+            thread.join(timeout=max(0.0, float(timeout)))
         with self._lock:
+            live_thread = self._active_thread
+            drained = (thread is None or not thread.is_alive()) and (
+                live_thread is None or not live_thread.is_alive() or live_thread is threading.current_thread()
+            )
+            if not drained:
+                # Never close or detach SQLite while a workflow worker thread is still alive.
+                return False
             store, self.harness_store = self.harness_store, None
         if store is not None:
             store.close()
-        return drained
+        return True
 
     def _recover_interrupted_runs(self) -> None:
         with self._lock:
@@ -301,17 +308,43 @@ class WorkflowEngine:
         return self._repo.build_asset_thumbnail(run_id, filename)
 
     def upload_asset(self, run_id: str, data: bytes, *, step_id: str = "", label: str = "upload") -> dict[str, Any]:
-        fname, ext = self._repo.validate_upload_image(data, step_id=step_id, label=label)
+        fname, _ext, width, height = self._repo.probe_upload_image(data, step_id=step_id, label=label)
+        # Phase 1: short lock snapshot to verify run existence, idle state, and target step.
         with self._lock:
-            run = self._read_run_locked(run_id)
+            run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
                 raise ValueError("运行记录不存在")
             if self._active_run_id == run_id:
                 raise StateConflict("请等待工作流暂停后再上传素材")
-            entry, dirty = save_uploaded_asset(self._repo, run, run_id, data, fname, ext, step_id)
-            if dirty:
-                self._write_run_locked(run)
-            assets = self._repo.list_assets(run_id)
+            if step_id and not any(
+                s["id"] == step_id and s["type"] in {"asset_input", "web_asset_fetch"}
+                for s in run["workflow"]["steps"]
+            ):
+                raise ValueError("请选择可接收素材的步骤")
+        # Phase 2 (UNLOCKED): write & fsync asset bytes outside WorkflowEngine._lock.
+        staged_tmp: Path | None = None
+        try:
+            try:
+                staged_tmp = stage_uploaded_asset(self._repo, run_id, data, fname)
+            except FileNotFoundError as exc:
+                raise ValueError("运行记录不存在") from exc
+            # Phase 3: reacquire _lock, revalidate, atomically replace staged file, and commit run.json if attached.
+            with self._lock:
+                run = self._read_run_locked(run_id)
+                if not run:
+                    raise ValueError("运行记录不存在")
+                if self._active_run_id == run_id:
+                    raise StateConflict("请等待工作流暂停后再上传素材")
+                entry, dirty = publish_uploaded_asset(
+                    self._repo, run, run_id, staged_tmp, fname, len(data), width, height, step_id,
+                )
+                staged_tmp = None
+                if dirty:
+                    self._write_run_locked(run)
+                assets = self._repo.list_assets(run_id)
+        finally:
+            if staged_tmp is not None:
+                staged_tmp.unlink(missing_ok=True)
         return {"asset": entry, "filename": fname, "assets": assets}
 
     def delete_asset(self, run_id: str, filename: str) -> list[dict[str, Any]]:
@@ -451,11 +484,11 @@ class WorkflowEngine:
             jobs = (run.get("step_states", {}).get(step_id) or {}).get("scene_jobs")
             return copy.deepcopy(jobs) if isinstance(jobs, dict) else {}
 
-    def _record_step_scene_job(self, run_id: str, step_id: str, scene_key: str, entry: dict[str, Any]) -> None:
+    def _record_step_scene_job(self, run_id: str, step_id: str, scene_key: str, entry: dict[str, Any]) -> bool:
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
-                return
+                return False
             state = run["step_states"].setdefault(step_id, {})
             scene_jobs = state.setdefault("scene_jobs", {})
             if not isinstance(scene_jobs, dict):
@@ -465,7 +498,8 @@ class WorkflowEngine:
             try:
                 self._write_run_locked(run)
             except FileNotFoundError:
-                pass
+                return False
+            return True
 
     def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future) -> None:
         state = run["step_states"][step["id"]]

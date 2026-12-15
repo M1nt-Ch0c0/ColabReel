@@ -1216,9 +1216,9 @@ def _with_lock_kind(ctx_expr: ast.AST) -> str | None:
             return "op_lock"
     if isinstance(ctx_expr, ast.Attribute) and ctx_expr.attr in {"_lock", "_work", "lock", "_release_lock"}:
         owner = ctx_expr.value
-        if isinstance(owner, ast.Name) and owner.id in {"studio", "self", "gallery", "store", "engine"}:
+        if isinstance(owner, ast.Name) and owner.id in {"studio", "self", "gallery", "store", "engine", "wf"}:
             return f"{owner.id}.{ctx_expr.attr}"
-        if isinstance(owner, ast.Attribute) and owner.attr in {"studio", "gallery", "store", "engine"}:
+        if isinstance(owner, ast.Attribute) and owner.attr in {"studio", "gallery", "store", "engine", "workflows"}:
             return f"{owner.attr}.{ctx_expr.attr}"
     return None
 
@@ -1255,39 +1255,65 @@ class _StateLockVisitor(ast.NodeVisitor):
         "cancel_job",
         "interrupt_active",
         "_ensure_frozen_inputs",
+        "_ensure_frozen_inputs_unlocked",
+        "_prepare_sources_unlocked",
         "probe_reference_video",
         "probe_media",
         "image_thumbnail",
+        "build_asset_thumbnail",
+        "validate_upload_image",
+        "probe_upload_image",
         "_image",
         "prefetch_lora_checks",
         "resolve_loras",
         "_enqueue_internal",
         "enqueue_internal",
         "on_job_finished",
+        "_fire_job_finished",
+        "fire_job_finished",
+        "record_terminal",
+        "on_forget",
         "copyfile",
+        "copyfileobj",
         "write_bytes",
+        "read_bytes",
+        "fsync",
+        "stage_bytes",
+        "stage_file",
+        "stage_uploaded_asset",
+        "save_uploaded_asset",
+        "_stage_frozen_unlocked",
     })
     FORBIDDEN_UNDER_STORE_TXN = frozenset({"find_job", "_gallery_result"})
 
-    def __init__(self, rel: str, extra_forbidden: set[str] | None = None):
+    def __init__(
+        self,
+        rel: str,
+        extra_forbidden: set[str] | None = None,
+        allowed_in_funcs: dict[str, set[str]] | None = None,
+    ):
         self.rel = rel
         self.forbidden = self.FORBIDDEN_UNDER_LOCKS | (extra_forbidden or set())
+        self.allowed_in_funcs = allowed_in_funcs or {}
+        self.current_func: str | None = None
         self.locks: list[str] = []
         self.violations: list[str] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
-        prev = self.locks
+        prev_locks, prev_func = self.locks, self.current_func
         self.locks = []
+        self.current_func = node.name
         for stmt in node.body:
             self.visit(stmt)
-        self.locks = prev
+        self.locks, self.current_func = prev_locks, prev_func
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
-        prev = self.locks
+        prev_locks, prev_func = self.locks, self.current_func
         self.locks = []
+        self.current_func = node.name
         for stmt in node.body:
             self.visit(stmt)
-        self.locks = prev
+        self.locks, self.current_func = prev_locks, prev_func
 
     def visit_Lambda(self, node: ast.Lambda):
         prev = self.locks
@@ -1314,7 +1340,8 @@ class _StateLockVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call):
         if self.locks:
             name = _call_name(node)
-            if name in self.forbidden:
+            allowed = self.allowed_in_funcs.get(self.current_func or "", ())
+            if name in self.forbidden and name not in allowed:
                 self.violations.append(
                     f"A10 {self.rel}:{node.lineno} calls blocking/callback `{name}()` while holding {self.locks}"
                 )
@@ -1383,30 +1410,88 @@ def test_a10_async_and_lock_discipline(architecture):
                         "must guard against running on an asyncio event loop via asyncio.get_running_loop()"
                     )
 
-    # 3. State lock discipline across Operations and Studio generation modules
-    callback_helpers: set[str] = set()
-    qs_path = DRAW_STUDIO / "generation" / "queue_state.py"
-    if qs_path in architecture["py_trees"]:
-        for fn in architecture["py_trees"][qs_path].body:
-            if isinstance(fn, ast.FunctionDef) and any(
-                isinstance(sub, ast.Call) and _call_name(sub) == "on_job_finished" for sub in ast.walk(fn)
-            ):
-                callback_helpers.add(fn.name)
+    # 3. State lock discipline across Operations, WorkflowEngine/RunRepository, and Studio generation modules
+    extra_forbidden: set[str] = set()
+    for mod_path in (
+        DRAW_STUDIO / "generation" / "queue_state.py",
+        DRAW_STUDIO / "generation" / "job_execution.py",
+        DRAW_STUDIO / "generation" / "studio.py",
+    ):
+        if mod_path in architecture["py_trees"]:
+            for fn in architecture["py_trees"][mod_path].body:
+                if isinstance(fn, ast.FunctionDef) and any(
+                    isinstance(sub, ast.Call) and _call_name(sub) == "on_job_finished" for sub in ast.walk(fn)
+                ):
+                    extra_forbidden.add(fn.name)
+
+    # Dynamically discover binary/upload staging helpers (calling fsync/copyfile/copyfileobj/write_bytes)
+    # in run_repository.py & references.py, excluding tiny JSON metadata commits.
+    metadata_commit_helpers = frozenset({
+        "write_run",
+        "save_definitions",
+        "atomic_write_json",
+        "save_refs_meta_locked",
+        "save_queue_locked",
+        "_save_queue_locked",
+        "_atomic_link_or_copy",
+    })
+    for helper_path in (
+        DRAW_STUDIO / "workflows" / "run_repository.py",
+        DRAW_STUDIO / "generation" / "references.py",
+    ):
+        if helper_path in architecture["py_trees"]:
+            for node in architecture["py_nodes"][helper_path]:
+                if isinstance(node, ast.FunctionDef) and node.name not in metadata_commit_helpers:
+                    if any(
+                        isinstance(sub, ast.Call)
+                        and _call_name(sub) in {"fsync", "copyfile", "copyfileobj", "write_bytes"}
+                        for sub in ast.walk(node)
+                    ):
+                        extra_forbidden.add(node.name)
 
     lock_checked_paths = (
         DRAW_STUDIO / "workflows" / "operation_service.py",
+        DRAW_STUDIO / "workflows" / "engine.py",
+        DRAW_STUDIO / "workflows" / "run_repository.py",
         DRAW_STUDIO / "generation" / "job_execution.py",
         DRAW_STUDIO / "generation" / "queue_state.py",
         DRAW_STUDIO / "generation" / "studio.py",
         DRAW_STUDIO / "generation" / "references.py",
     )
+    # Explicit read-only startup recovery & TOCTOU snapshot allowlist for read_bytes in generation modules.
+    allowed_read_bytes = {
+        "draw_studio/generation/queue_state.py": {"recover": {"read_bytes"}},
+        "draw_studio/generation/references.py": {
+            "read_last_ref_bytes": {"read_bytes"},
+            "ref_blobs": {"read_bytes"},
+        },
+    }
     for target_path in lock_checked_paths:
+        rel = target_path.relative_to(ROOT).as_posix()
         visitor = _StateLockVisitor(
-            target_path.relative_to(ROOT).as_posix(),
-            extra_forbidden=callback_helpers,
+            rel,
+            extra_forbidden=extra_forbidden,
+            allowed_in_funcs=allowed_read_bytes.get(rel),
         )
         visitor.visit(architecture["py_trees"][target_path])
         violations.extend(visitor.violations)
+
+    # 4. Self-check: _StateLockVisitor MUST reject locked fsync, read_bytes, staging, and callback calls.
+    synthetic_src = (
+        "def bad(self, path, fd):\n"
+        "    with self._lock:\n"
+        "        os.fsync(fd)\n"
+        "        path.read_bytes()\n"
+        "        stage_uploaded_asset(repo, run_id, b'x', 'a.png')\n"
+        "        stage_bytes(d, b'x')\n"
+        "        _fire_job_finished(self, job)\n"
+    )
+    synthetic_visitor = _StateLockVisitor("synthetic_a10_probe.py")
+    synthetic_visitor.visit(ast.parse(synthetic_src))
+    if len(synthetic_visitor.violations) < 5:
+        violations.append(
+            f"A10 self-check failed: expected >=5 locked violations on synthetic probe, got {synthetic_visitor.violations}"
+        )
 
     assert not violations, "\n".join(violations)
 
