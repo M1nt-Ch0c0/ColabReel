@@ -1,14 +1,17 @@
 """Persistent storage and state-transition helpers for workflow definitions, runs, and assets."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +20,7 @@ from ..gallery import Store, probe_image_dimensions
 from . import web_assets
 from .definitions import (
     BUILTIN_WORKFLOWS,
+    LEGACY_ROLLBACK_CONFIG_KEYS,
     normalize_workflow_def,
     upgrade_stored_workflow,
     without_run_assets,
@@ -92,6 +96,7 @@ def build_new_run(raw_wf: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
         "workflow": wf_obj,
         "status": "draft",
         "current_step_id": None,
+        "paused_step_id": "",
         "pause_reason": "",
         "error": "",
         "step_states": {st["id"]: pending_step() for st in wf_obj["steps"]},
@@ -118,6 +123,25 @@ def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str
         norm = normalize_workflow_def({**raw_wf, "id": ""})
         norm["id"] = str(raw_wf.get("id") or run["workflow"].get("id") or norm["id"])
         norm["builtin"] = bool(run["workflow"].get("builtin"))
+        # Preserve harmless legacy v0.10.0 rollback fields (lint/pose_guard/scene_lock) already present on disk.
+        raw_steps_by_id = {
+            s.get("id"): s for s in raw_wf.get("steps", ()) if isinstance(s, dict) and isinstance(s.get("id"), str)
+        }
+        for st in norm["steps"]:
+            compat_keys = LEGACY_ROLLBACK_CONFIG_KEYS.get(st["type"], ())
+            if not compat_keys:
+                continue
+            old = old_steps.get(st["id"])
+            if not old or old.get("type") != st["type"]:
+                continue
+            old_cfg = old.get("config") if isinstance(old.get("config"), dict) else {}
+            raw_step = raw_steps_by_id.get(st["id"])
+            raw_cfg = raw_step.get("config") if isinstance(raw_step, dict) and isinstance(raw_step.get("config"), dict) else {}
+            for key in compat_keys:
+                if key in raw_cfg:
+                    st["config"][key] = copy.deepcopy(raw_cfg[key])
+                elif key in old_cfg:
+                    st["config"][key] = copy.deepcopy(old_cfg[key])
         run["workflow"] = norm
         old_states = run.get("step_states") or {}
         new_states: dict[str, Any] = {}
@@ -143,9 +167,9 @@ def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str
         if affected or removed:
             run.pop("execution_scope", None)
             if run["status"] != "draft" and all(st["status"] in {"done", "skipped"} for st in new_states.values()):
-                run.update(status="done", error="", pause_reason="")
+                run.update(status="done", error="", pause_reason="", paused_step_id="")
             elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
-                run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤")
+                run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤", paused_step_id="")
     return removed
 
 
@@ -270,10 +294,15 @@ def plan_run_start(
             if missing:
                 raise StateConflict(f"步骤 {sid} 需要先完成上游步骤：{'、'.join(sorted(missing))}")
     for sid in reset:
-        states[sid] = pending_step(states[sid])
+        prev = states[sid]
+        next_state = pending_step(prev)
+        # Preserve persisted scene_jobs across crash-recovery resume so submitted GPU jobs reconcile instead of duplicating.
+        if not from_step_id and prev.get("status") == "pending" and isinstance(prev.get("scene_jobs"), dict) and prev["scene_jobs"]:
+            next_state["scene_jobs"] = copy.deepcopy(prev["scene_jobs"])
+        states[sid] = next_state
     if target:
         run["execution_scope"] = {"from_step_id": target, "single_step": single}
-    run.update(status="running", current_step_id=None, error="", pause_reason="")
+    run.update(status="running", current_step_id=None, error="", pause_reason="", paused_step_id="")
     action = "执行工作流"
     if target:
         action = f"单步执行 {target}" if single else f"执行 {target} 及下游步骤"
@@ -342,9 +371,17 @@ class RunRepository:
         return []
 
     def save_definitions(self, definitions: list[dict[str, Any]]) -> None:
-        tmp = self.defs_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(definitions, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.defs_path)
+        self.defs_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".definitions.", suffix=".json.tmp", dir=self.defs_path.parent)
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(definitions, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.defs_path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def run_dir(self, run_id: str) -> Path:
         if not RUN_ID_RE.fullmatch(run_id or ""):
@@ -387,10 +424,11 @@ class RunRepository:
             for step in workflow.get("steps", ()):
                 if step["id"] not in states:
                     states[step["id"]] = pending_step()
+        data.setdefault("paused_step_id", "")
         return data
 
     def write_run(self, run: dict[str, Any], *, touch: bool = True, create: bool = False) -> Path:
-        """Atomically persist `run.json`. Never recreates a deleted run directory unless `create=True`."""
+        """Atomically persist `run.json` via unique temp file. Never recreates a deleted run directory unless `create=True`."""
         if touch:
             run["updated_at"] = int(time.time())
         p = self.run_file(run["id"])
@@ -398,9 +436,16 @@ class RunRepository:
             p.parent.mkdir(parents=True, exist_ok=True)
         elif not p.parent.is_dir():
             raise FileNotFoundError(f"Workflow run directory was deleted: {run['id']}")
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
+        fd, tmp_name = tempfile.mkstemp(prefix=".run.", suffix=".json.tmp", dir=p.parent)
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(run, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        finally:
+            tmp.unlink(missing_ok=True)
         return p
 
     def delete_run_dir(self, run_id: str) -> bool:
@@ -450,7 +495,9 @@ class RunRepository:
         if dest.is_file() and dest.stat().st_mtime_ns >= src.stat().st_mtime_ns:
             return dest
         dest.parent.mkdir(exist_ok=True)
-        tmp = dest.with_suffix(".tmp")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+        os.close(fd)
+        tmp = Path(tmp_name)
         try:
             with Image.open(src) as original:
                 original.thumbnail((480, 480), Image.Resampling.LANCZOS)
@@ -458,6 +505,7 @@ class RunRepository:
                 background = Image.new("RGB", thumb.size, "white")
                 background.paste(thumb, mask=thumb.getchannel("A"))
         except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+            tmp.unlink(missing_ok=True)
             raise ValueError("素材无法解码为缩略图") from exc
         try:
             background.save(tmp, "JPEG", quality=82, optimize=True)
@@ -472,12 +520,25 @@ class RunRepository:
         ext = web_assets.image_extension(data)
         if not ext:
             raise ValueError("只接受 PNG、JPEG 或 WebP 图片")
-        from PIL import Image
+        from PIL import Image, UnidentifiedImageError
 
+        max_pixels = (
+            min(50_000_000, Image.MAX_IMAGE_PIXELS)
+            if isinstance(Image.MAX_IMAGE_PIXELS, int) and Image.MAX_IMAGE_PIXELS > 0
+            else 50_000_000
+        )
         try:
-            with Image.open(io.BytesIO(data)) as image:
+            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
+                w, h = image.size
+                if w <= 0 or h <= 0 or w * h > max_pixels:
+                    raise ValueError("pixels")
                 image.verify()
-        except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
+                w, h = image.size
+                if w <= 0 or h <= 0 or w * h > max_pixels:
+                    raise ValueError("pixels")
+                image.load()
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
             raise ValueError("图片数据损坏或尺寸过大") from exc
         safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", label or "asset")[:24] or "asset"
         digest = hashlib.sha256(step_id.encode() + b"\0" + data).hexdigest()
@@ -526,6 +587,7 @@ def finish_execution_state(
         status=status,
         error=message if status == "error" else "",
         pause_reason=message if status == "paused" else "",
+        paused_step_id=str(run.get("paused_step_id") or "") if status == "paused" else "",
         current_step_id=None,
     )
     return message
@@ -548,9 +610,16 @@ def save_uploaded_asset(
         raise ValueError("请选择可接收素材的步骤")
     dest = repo.assets_dir(run_id) / fname
     if not dest.exists():
-        tmp = dest.with_suffix(ext + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
     w, h = probe_image_dimensions(dest)
     entry = {"filename": fname, "bytes": len(data), "width": w, "height": h, "source": "upload"}
     if step_id:
@@ -571,10 +640,15 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
         if run.get("status") == "running":
             run["status"] = "paused"
             run["current_step_id"] = None
+            run["paused_step_id"] = ""
             run["pause_reason"] = "服务重启，工作流已暂停，可点击「继续」恢复执行"
             for sid, state in run.get("step_states", {}).items():
                 if state.get("status") == "running":
-                    run["step_states"][sid] = pending_step(state)
+                    preserved_jobs = state.get("scene_jobs")
+                    reset_state = pending_step(state)
+                    if isinstance(preserved_jobs, dict) and preserved_jobs:
+                        reset_state["scene_jobs"] = copy.deepcopy(preserved_jobs)
+                    run["step_states"][sid] = reset_state
             write_fn(run)
         elif run.get("status") == "paused":
             paused[run["id"]] = (repo.run_file(run["id"]).stat().st_mtime_ns, run_summary(run))

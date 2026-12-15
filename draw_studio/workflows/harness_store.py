@@ -36,6 +36,58 @@ TELEMETRY_TTL = 30 * 86400
 TELEMETRY_MAX = 20_000
 _GC_BATCH_LIMIT = 500
 _OP_DIR_RE = re.compile(r"^op_[a-f0-9]{24}$")
+_SQLITE_INT64_MAX = (1 << 63) - 1
+
+
+def _clamp_sqlite_int(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    try:
+        n = int(value)
+    except (ValueError, OverflowError):
+        return 0
+    if n <= 0:
+        return 0
+    return min(n, _SQLITE_INT64_MAX)
+
+
+def _frozen_has_complete_digests(frozen_raw: str | dict | None) -> bool:
+    if isinstance(frozen_raw, str):
+        try:
+            frozen = json.loads(frozen_raw)
+        except ValueError:
+            return False
+    elif isinstance(frozen_raw, dict):
+        frozen = frozen_raw
+    else:
+        return False
+    if not isinstance(frozen, dict):
+        return False
+    count = frozen.get("count", 0)
+    if type(count) is not int or count < 0:
+        return False
+    has_last = bool(frozen.get("last"))
+    has_video = bool(frozen.get("video"))
+    if count == 0 and not has_last and not has_video:
+        return True
+    digests = frozen.get("digests")
+    if not isinstance(digests, dict):
+        return False
+    if count > 0:
+        images = digests.get("images")
+        if not isinstance(images, list) or len(images) != count:
+            return False
+        if any(not isinstance(item, dict) or not isinstance(item.get("sha256"), str) or not item["sha256"] for item in images):
+            return False
+    if has_last:
+        last = digests.get("last")
+        if not isinstance(last, dict) or not isinstance(last.get("sha256"), str) or not last["sha256"]:
+            return False
+    if has_video:
+        video = digests.get("video")
+        if not isinstance(video, dict) or not isinstance(video.get("sha256"), str) or not video["sha256"]:
+            return False
+    return True
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS shots (
@@ -379,8 +431,11 @@ class HarnessStore:
 
     def tool_usage(self, metric_id, hit, miss):
         with self.transaction() as db:
-            db.execute("""UPDATE tool_telemetry SET cache_hit_tokens=?, cache_miss_tokens=?
-                          WHERE id=?""", (hit, miss, metric_id))
+            db.execute(
+                """UPDATE tool_telemetry SET cache_hit_tokens=?, cache_miss_tokens=?
+                   WHERE id=?""",
+                (_clamp_sqlite_int(hit), _clamp_sqlite_int(miss), metric_id),
+            )
 
     def turn_usage(self, *, turn_id, conversation_key, model, hit, miss, error_code=None):
         """Record prompt cache usage for turns that completed with zero tool calls."""
@@ -390,7 +445,16 @@ class HarnessStore:
                    (turn_id, conversation_key, call_seq, model, tool_name, op, ok, error_code, retry_in_turn,
                     latency_ms, cache_hit_tokens, cache_miss_tokens, proposal_outcome, created_at)
                    VALUES (?, ?, 0, ?, '_turn', NULL, ?, ?, 0, 0, ?, ?, NULL, ?)""",
-                (turn_id, conversation_key, model, 0 if error_code else 1, error_code, int(hit), int(miss), int(time.time())),
+                (
+                    turn_id,
+                    conversation_key,
+                    model,
+                    0 if error_code else 1,
+                    error_code,
+                    _clamp_sqlite_int(hit),
+                    _clamp_sqlite_int(miss),
+                    int(time.time()),
+                ),
             )
             return cursor.lastrowid
 
@@ -423,18 +487,20 @@ class HarnessStore:
         self,
         *,
         active_keys: Iterable[str] = (),
-        saved_run_check: Callable[[str], bool] | None = None,
+        is_saved_run: Callable[[str], bool] | None = None,
+        prune_history: bool = False,
         now: int | None = None,
     ) -> dict[str, int]:
-        """Run retention cleanup across masks, undo, proposals, operations, sessions, composers, and disk inputs."""
+        """Run retention cleanup across transient records and (only when `prune_history=True`) historical ops/sessions."""
         now_ts = int(time.time()) if now is None else int(now)
         active_set = {k for k in active_keys if k}
-        is_saved_run = saved_run_check or self._default_saved_run
+        saved_run_fn = is_saved_run or self._default_saved_run
 
         counts = {
             "masks": 0,
             "undo_records": 0,
             "proposals": 0,
+            "telemetry": 0,
             "expired_awaiting_ops": 0,
             "purged_operations": 0,
             "cleaned_binary_ops": 0,
@@ -466,11 +532,20 @@ class HarnessStore:
             ).rowcount
             counts["proposals"] = deleted_non_applied + deleted_applied
 
-            # 1. Expire stale awaiting_approval operations (>7d) with no active/unknown child items.
-            stale_awaiting = [
-                row["operation_id"]
-                for row in db.execute(
-                    """SELECT o.operation_id FROM operations o
+            deleted_tel_age = db.execute(
+                "DELETE FROM tool_telemetry WHERE created_at < ?",
+                (now_ts - TELEMETRY_TTL,),
+            ).rowcount
+            deleted_tel_cap = db.execute(
+                "DELETE FROM tool_telemetry WHERE id IN (SELECT id FROM tool_telemetry ORDER BY id DESC LIMIT -1 OFFSET ?)",
+                (TELEMETRY_MAX,),
+            ).rowcount
+            counts["telemetry"] = deleted_tel_age + deleted_tel_cap
+
+            if prune_history:
+                # 1. Expire stale awaiting_approval operations (>7d) with no active/unknown child items.
+                stale_awaiting = db.execute(
+                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
                        WHERE o.state = 'awaiting_approval'
                          AND o.updated_at < ?
                          AND NOT EXISTS (
@@ -481,51 +556,52 @@ class HarnessStore:
                        LIMIT ?""",
                     (now_ts - AWAITING_OP_TTL, _GC_BATCH_LIMIT),
                 ).fetchall()
-            ]
-            for op_id in stale_awaiting:
-                db.execute(
-                    """UPDATE operation_items SET state = 'canceled', updated_at = ?
-                       WHERE operation_id = ? AND state = 'awaiting_approval'""",
-                    (now_ts, op_id),
-                )
-                db.execute(
-                    """UPDATE operations
-                       SET state = 'canceled',
-                           cancel_reason = COALESCE(cancel_reason, 'expired'),
-                           updated_at = ?
-                       WHERE operation_id = ?""",
-                    (now_ts, op_id),
-                )
-                clean_binary_ops.append(op_id)
-            counts["expired_awaiting_ops"] = len(stale_awaiting)
+                for row in stale_awaiting:
+                    op_id = row["operation_id"]
+                    db.execute(
+                        """UPDATE operation_items SET state = 'canceled', updated_at = ?
+                           WHERE operation_id = ? AND state = 'awaiting_approval'""",
+                        (now_ts, op_id),
+                    )
+                    db.execute(
+                        """UPDATE operations
+                           SET state = 'canceled',
+                               cancel_reason = COALESCE(cancel_reason, 'expired'),
+                               updated_at = ?
+                           WHERE operation_id = ?""",
+                        (now_ts, op_id),
+                    )
+                    # Never delete frozen binaries for legacy records lacking SHA-256 digests.
+                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
+                        clean_binary_ops.append(op_id)
+                counts["expired_awaiting_ops"] = len(stale_awaiting)
 
-            # 2. Identify terminal operations (>30d) with zero active/unknown/awaiting children for full purge.
-            purge_rows = [
-                row["operation_id"]
-                for row in db.execute(
-                    """SELECT o.operation_id FROM operations o
-                       WHERE o.state IN ('done', 'failed', 'canceled', 'partial')
-                         AND o.updated_at < ?
-                         AND NOT EXISTS (
-                             SELECT 1 FROM operation_items i
-                             WHERE i.operation_id = o.operation_id
-                               AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
-                         )
-                       LIMIT ?""",
-                    (now_ts - TERMINAL_OP_TTL, _GC_BATCH_LIMIT),
-                ).fetchall()
-            ]
-            for op_id in purge_rows:
-                db.execute("DELETE FROM operation_items WHERE operation_id = ?", (op_id,))
-                db.execute("DELETE FROM operations WHERE operation_id = ?", (op_id,))
-                purge_op_dirs.append(op_id)
-            counts["purged_operations"] = len(purge_rows)
+                # 2. Identify terminal operations (>30d) with zero active/unknown/awaiting children for full purge.
+                purge_rows = [
+                    row["operation_id"]
+                    for row in db.execute(
+                        """SELECT o.operation_id FROM operations o
+                           WHERE o.state IN ('done', 'failed', 'canceled', 'partial')
+                             AND o.updated_at < ?
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM operation_items i
+                                 WHERE i.operation_id = o.operation_id
+                                   AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
+                             )
+                           LIMIT ?""",
+                        (now_ts - TERMINAL_OP_TTL, _GC_BATCH_LIMIT),
+                    ).fetchall()
+                ]
+                for op_id in purge_rows:
+                    db.execute("DELETE FROM operation_items WHERE operation_id = ?", (op_id,))
+                    db.execute("DELETE FROM operations WHERE operation_id = ?", (op_id,))
+                    purge_op_dirs.append(op_id)
+                counts["purged_operations"] = len(purge_rows)
 
-            # 3. Identify remaining terminal operations eligible for heavy binary cleanup (done immediately; failed/canceled/partial >7d).
-            binary_rows = [
-                row["operation_id"]
-                for row in db.execute(
-                    """SELECT o.operation_id FROM operations o
+                # 3. Identify remaining terminal operations eligible for heavy binary cleanup
+                # (done immediately; failed/canceled/partial >7d), skipping legacy records without digests.
+                binary_rows = db.execute(
+                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
                        WHERE (
                            o.state = 'done'
                            OR (o.state IN ('failed', 'canceled', 'partial') AND o.updated_at < ?)
@@ -538,70 +614,76 @@ class HarnessStore:
                        LIMIT ?""",
                     (now_ts - FAILED_INPUT_TTL, _GC_BATCH_LIMIT),
                 ).fetchall()
-            ]
-            clean_binary_ops.extend(binary_rows)
+                for row in binary_rows:
+                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
+                        clean_binary_ops.append(row["operation_id"])
 
-            # 4. Prune orphan draft sessions (7d) & inactive orphan sessions (30d), protecting active/saved/referenced/pending.
-            op_scopes = {
-                row["scope_key"]
-                for row in db.execute("SELECT DISTINCT scope_key FROM operations").fetchall()
-            }
-            pending_composers = {
-                row["key"]
-                for row in db.execute("SELECT key FROM agent_composers WHERE pending != '[]'").fetchall()
-            }
-            protected = active_set | op_scopes | pending_composers
-            session_rows = db.execute("SELECT key, scope, run_id, active, updated_at FROM agent_sessions").fetchall()
-            pruned_keys: list[str] = []
-            for row in session_rows:
-                key = row["key"]
-                scope = row["scope"]
-                run_id = row["run_id"] or ""
-                if (
-                    key in protected
-                    or scope in protected
-                    or (run_id and run_id in protected)
-                    or is_saved_run(key)
-                    or is_saved_run(scope)
-                    or (run_id and is_saved_run(run_id))
-                ):
-                    continue
-                updated_ts = _parse_iso_epoch(row["updated_at"])
-                if updated_ts is None:
-                    continue
-                is_draft_scope = scope.startswith(("wr_", "cr_"))
-                age = now_ts - updated_ts
-                if (is_draft_scope and age > ORPHAN_DRAFT_TTL) or (not row["active"] and age > ORPHAN_SESSION_TTL) or age > ORPHAN_SESSION_TTL:
-                    pruned_keys.append(key)
-            if pruned_keys:
-                pruned_keys = pruned_keys[:_GC_BATCH_LIMIT]
-                db.executemany("DELETE FROM agent_sessions WHERE key = ?", ((k,) for k in pruned_keys))
-                db.executemany(
-                    "DELETE FROM agent_composers WHERE key = ? AND pending = '[]'",
-                    ((k,) for k in pruned_keys),
-                )
-                counts["pruned_sessions"] = len(pruned_keys)
+                # 4. Prune inactive orphan draft sessions (7d) & inactive orphan sessions (30d),
+                # always protecting active_keys, selected/active sessions, saved runs, ops, and undelivered composer patches.
+                op_scopes = {
+                    row["scope_key"]
+                    for row in db.execute("SELECT DISTINCT scope_key FROM operations").fetchall()
+                }
+                pending_composers = {
+                    row["key"]
+                    for row in db.execute("SELECT key FROM agent_composers WHERE pending != '[]'").fetchall()
+                }
+                protected = active_set | op_scopes | pending_composers
+                session_rows = db.execute("SELECT key, scope, run_id, active, updated_at FROM agent_sessions").fetchall()
+                pruned_keys: list[str] = []
+                for row in session_rows:
+                    key = row["key"]
+                    scope = row["scope"]
+                    run_id = row["run_id"] or ""
+                    if (
+                        row["active"]
+                        or key in protected
+                        or scope in protected
+                        or (run_id and run_id in protected)
+                        or saved_run_fn(key)
+                        or saved_run_fn(scope)
+                        or (run_id and saved_run_fn(run_id))
+                    ):
+                        continue
+                    updated_ts = _parse_iso_epoch(row["updated_at"])
+                    if updated_ts is None:
+                        continue
+                    is_draft_scope = scope.startswith(("wr_", "cr_"))
+                    age = now_ts - updated_ts
+                    if (is_draft_scope and age > ORPHAN_DRAFT_TTL) or age > ORPHAN_SESSION_TTL:
+                        pruned_keys.append(key)
+                if pruned_keys:
+                    pruned_keys = pruned_keys[:_GC_BATCH_LIMIT]
+                    db.executemany("DELETE FROM agent_sessions WHERE key = ?", ((k,) for k in pruned_keys))
+                    db.executemany(
+                        "DELETE FROM agent_composers WHERE key = ? AND pending = '[]'",
+                        ((k,) for k in pruned_keys),
+                    )
+                    counts["pruned_sessions"] = len(pruned_keys)
 
-            remaining_sessions = {
-                row["key"] for row in db.execute("SELECT key FROM agent_sessions").fetchall()
-            }
-            composer_rows = db.execute("SELECT key, last_seen, pending FROM agent_composers").fetchall()
-            stale_composers: list[str] = []
-            for crow in composer_rows:
-                ckey = crow["key"]
-                if (
-                    ckey in protected
-                    or ckey in remaining_sessions
-                    or is_saved_run(ckey)
-                    or crow["pending"] != "[]"
-                ):
-                    continue
-                if int(crow["last_seen"] or 0) < now_ts - ORPHAN_DRAFT_TTL:
-                    stale_composers.append(ckey)
-            if stale_composers:
-                stale_composers = stale_composers[:_GC_BATCH_LIMIT]
-                db.executemany("DELETE FROM agent_composers WHERE key = ? AND pending = '[]'", ((k,) for k in stale_composers))
-                counts["pruned_composers"] = len(stale_composers)
+                remaining_sessions = {
+                    row["key"] for row in db.execute("SELECT key FROM agent_sessions").fetchall()
+                }
+                composer_rows = db.execute("SELECT key, last_seen, pending FROM agent_composers").fetchall()
+                stale_composers: list[str] = []
+                for crow in composer_rows:
+                    ckey = crow["key"]
+                    if (
+                        ckey in protected
+                        or ckey in remaining_sessions
+                        or saved_run_fn(ckey)
+                        or crow["pending"] != "[]"
+                    ):
+                        continue
+                    if int(crow["last_seen"] or 0) < now_ts - ORPHAN_DRAFT_TTL:
+                        stale_composers.append(ckey)
+                if stale_composers:
+                    stale_composers = stale_composers[:_GC_BATCH_LIMIT]
+                    db.executemany(
+                        "DELETE FROM agent_composers WHERE key = ? AND pending = '[]'",
+                        ((k,) for k in stale_composers),
+                    )
+                    counts["pruned_composers"] = len(stale_composers)
 
             existing_op_ids = {
                 row["operation_id"] for row in db.execute("SELECT operation_id FROM operations").fetchall()
@@ -698,6 +780,15 @@ class HarnessStore:
         with self.transaction() as db:
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row) if row else None
+
+    def session_keys_for_run(self, run_id: str) -> list[str]:
+        """Return every session key bound to `run_id` via `scope` or `run_id`, with no row cap."""
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?",
+                (run_id, run_id),
+            ).fetchall()
+        return [row["key"] for row in rows]
 
     def prompt_session(self, scope: str, workspace: str, run_id: str | None, selected: str | None = None) -> str:
         with self.transaction() as db:

@@ -67,6 +67,7 @@ class WorkflowEngine:
         self._active_run_id: str | None = None
         self._active_thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
+        self._closing = False
         self._paused: dict[str, tuple[int, dict[str, Any]]] = {}
         self.harness_store: HarnessStore | None = None
         self._recover_interrupted_runs()
@@ -168,17 +169,20 @@ class WorkflowEngine:
         except OSError as exc:
             self.log(f"分镜输出同步失败 ({type(exc).__name__})")
 
-    def detach_harness(self, *, timeout: float = 10.0) -> None:
-        """Stop active workflow execution and join the worker thread before detaching/closing SQLite."""
+    def detach_harness(self, *, timeout: float = 15.0) -> bool:
+        """Stop run admission, cancel active workflow execution, join the worker thread, then close SQLite."""
         with self._lock:
+            self._closing = True
             self._cancel_event.set()
             thread = self._active_thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.1, float(timeout)))
+        drained = thread is None or not thread.is_alive()
         with self._lock:
             store, self.harness_store = self.harness_store, None
         if store is not None:
             store.close()
+        return drained
 
     def _recover_interrupted_runs(self) -> None:
         with self._lock:
@@ -356,6 +360,8 @@ class WorkflowEngine:
         if_revision: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            if self._closing:
+                raise StateConflict("服务正在关闭，无法启动工作流")
             if self._active_run_id and self._active_thread and self._active_thread.is_alive():
                 if if_revision is not None and self._active_run_id == run_id:
                     raise HarnessError("running_locked")
@@ -365,6 +371,7 @@ class WorkflowEngine:
                 self._check_revision_locked(run_id, run, if_revision)
             if not run:
                 raise ValueError("运行记录不存在")
+            previous_run = copy.deepcopy(run)
             graph, scope, action = plan_run_start(
                 run, from_step_id=from_step_id, single_step=single_step, draft_only=draft_only
             )
@@ -374,7 +381,16 @@ class WorkflowEngine:
             self._cancel_event.clear()
             t = threading.Thread(target=self._execute_run_loop, args=(run_id, graph, scope), daemon=True)
             self._active_thread = t
-            t.start()
+            try:
+                t.start()
+            except BaseException:
+                self._active_run_id = None
+                self._active_thread = None
+                try:
+                    self._write_run_locked(previous_run)
+                except OSError:
+                    pass
+                raise
             run["assets"] = self._repo.list_assets(run_id)
             return copy.deepcopy(run)
 
@@ -389,6 +405,7 @@ class WorkflowEngine:
                 self._write_run_locked(run)
             elif run.get("status") in {"paused", "running"}:
                 run["status"] = "canceled"
+                run["paused_step_id"] = ""
                 self._append_log_locked(run, "工作流已终止")
                 self._write_run_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
@@ -426,6 +443,30 @@ class WorkflowEngine:
             except FileNotFoundError:
                 pass
 
+    def _get_step_scene_jobs(self, run_id: str, step_id: str) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            run = self._read_run_locked(run_id, sync_shots=False)
+            if not run:
+                return {}
+            jobs = (run.get("step_states", {}).get(step_id) or {}).get("scene_jobs")
+            return copy.deepcopy(jobs) if isinstance(jobs, dict) else {}
+
+    def _record_step_scene_job(self, run_id: str, step_id: str, scene_key: str, entry: dict[str, Any]) -> None:
+        with self._lock:
+            run = self._read_run_locked(run_id, sync_shots=False)
+            if not run:
+                return
+            state = run["step_states"].setdefault(step_id, {})
+            scene_jobs = state.setdefault("scene_jobs", {})
+            if not isinstance(scene_jobs, dict):
+                scene_jobs = {}
+                state["scene_jobs"] = scene_jobs
+            scene_jobs[scene_key] = dict(entry)
+            try:
+                self._write_run_locked(run)
+            except FileNotFoundError:
+                pass
+
     def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future) -> None:
         state = run["step_states"][step["id"]]
         state["finished_at"] = int(time.time())
@@ -443,11 +484,13 @@ class WorkflowEngine:
             state.update(status="canceled", progress="已终止", error="")
             return
         state.update(status="done", output=output, progress="已完成", error="")
+        state.pop("scene_jobs", None)
         if self.harness_store and step["type"] in SHOT_LISTS:
             stamp_shots(state, step["type"], replace=True)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
         if step.get("pause_after") and not run["pause_reason"]:
             run["pause_reason"] = f"已在「{step['name']}」后暂停，请检查或编辑结果后继续"
+            run["paused_step_id"] = step["id"]
 
     def _finish_execution(self, run: dict[str, Any], scope: set[str], graph: WorkflowGraph) -> None:
         message = finish_execution_state(run, scope, graph, canceled=self._cancel_event.is_set())
@@ -500,7 +543,7 @@ class WorkflowEngine:
                 run = self._read_run_locked(run_id, sync_shots=False)
                 if run:
                     message = redact_secrets(f"工作流调度失败：{exc}")
-                    run.update(status="error", error=message, current_step_id=None)
+                    run.update(status="error", error=message, current_step_id=None, paused_step_id="")
                     for state in run["step_states"].values():
                         if state["status"] == "running":
                             state.update(status="error", error=message, finished_at=int(time.time()))

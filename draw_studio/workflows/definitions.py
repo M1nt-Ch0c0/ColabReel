@@ -32,7 +32,7 @@ def normalize_auto_chain(raw: Any) -> dict[str, Any]:
 
 
 def normalize_scene_index(raw: Any) -> int | None:
-    if raw is None or raw == "":
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
     if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= 8:
         raise ValueError("scene_index 须为 1–8 的整数或 null")
@@ -590,6 +590,11 @@ _LEGACY_SOURCES = {
     "video_stitch": {"clips_from": "clips"},
 }
 
+LEGACY_ROLLBACK_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
+    "image_gen": ("lint", "pose_guard"),
+    "h3_prompt": ("scene_lock",),
+}
+
 
 def upgrade_stored_workflow(workflow: dict) -> dict:
     """Repair old form values in memory, preserving run IDs, outputs and timestamps."""
@@ -610,6 +615,11 @@ def upgrade_stored_workflow(workflow: dict) -> dict:
             _align_options(step["type"], cfg, cat["default_config"])
             for key in cat["default_config"].keys() - cfg.keys():
                 cfg[key] = copy.deepcopy(cat["default_config"][key])
+            if step["type"] in ("image_gen", "h3_prompt", "video_gen"):
+                try:
+                    cfg["scene_index"] = normalize_scene_index(cfg.get("scene_index"))
+                except ValueError:
+                    cfg["scene_index"] = None
             if legacy:
                 # Older clients sometimes submitted another node type's extra ports.
                 for field in (SOURCE_TYPES.keys() & cfg.keys()) - set(INPUT_FIELDS.get(step["type"], ())):

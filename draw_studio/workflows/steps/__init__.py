@@ -1,6 +1,7 @@
 """Shared helpers and step executors for WorkflowEngine."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -293,15 +294,96 @@ def upstream_video_shots(run: dict, step: dict) -> dict[int, dict]:
     raise ValueError(f"上游步骤 {source} 没有可用的视频产出，请检查所选步骤及运行结果")
 
 
-def video_reference(cfg: dict, shots: dict[int, dict], scene_index: int, inherited: dict | None = None) -> dict:
+def video_reference(
+    cfg: dict,
+    shots: dict[int, dict],
+    scene_index: int,
+    inherited: dict | None = None,
+    *,
+    allow_previous_fallback: bool = False,
+) -> dict:
     if cfg.get("workflow") != "ref2va":
         return {}
     if not shots:
         return cfg if cfg.get("video_round_id") else (inherited or {})
-    shot = next(iter(shots.values())) if len(shots) == 1 else (shots.get(scene_index) or shots.get(scene_index - 1))
+    if len(shots) == 1:
+        shot = next(iter(shots.values()))
+    else:
+        shot = shots.get(scene_index)
+        if shot is None and allow_previous_fallback:
+            shot = shots.get(scene_index - 1)
     if not shot or not shot.get("round_id"):
         raise ValueError(f"上游视频步骤没有镜头 {scene_index} 的片段")
     return {**cfg, "video_round_id": shot["round_id"]}
+
+
+def scene_job_fingerprint(
+    payload: dict[str, Any],
+    ref_blobs: list[bytes] | tuple[bytes, ...] = (),
+    last_ref: bytes | None = None,
+) -> str:
+    """Deterministic digest of a scene generation payload + ref bytes for restart reconciliation."""
+    canonical = {
+        k: v
+        for k, v in payload.items()
+        if k not in {"gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea"}
+    }
+    hasher = hashlib.sha256()
+    hasher.update(json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+    for blob in ref_blobs or ():
+        hasher.update(b"\0ref:")
+        hasher.update(hashlib.sha256(blob).digest())
+    if last_ref:
+        hasher.update(b"\0last:")
+        hasher.update(hashlib.sha256(last_ref).digest())
+    return hasher.hexdigest()
+
+
+def reconcile_scene_job(
+    engine: Any,
+    prev_entry: dict[str, Any] | None,
+    *,
+    expected_kind: str,
+    fingerprint: str,
+) -> tuple[str | None, Any, str | None]:
+    """Return `(completed_round_id, seed, existing_job_id_to_wait)` from persisted per-scene state."""
+    if not isinstance(prev_entry, dict) or prev_entry.get("fingerprint") != fingerprint:
+        return None, None, None
+
+    prev_rid = str(prev_entry.get("round_id") or "").strip()
+    if prev_rid:
+        found = engine.store.media_path(prev_rid)
+        if found and found[0] == expected_kind:
+            return prev_rid, prev_entry.get("seed"), None
+
+    prev_jid = str(prev_entry.get("job_id") or "").strip()
+    if not prev_jid:
+        return None, None, None
+
+    list_fn = getattr(engine.store, "list", None)
+    if callable(list_fn):
+        try:
+            rounds = (list_fn() or {}).get("rounds") or []
+        except Exception:
+            rounds = []
+        for asset in rounds:
+            if asset.get("job_id") == prev_jid and asset.get("kind") == expected_kind and asset.get("id"):
+                return str(asset["id"]), asset.get("seed"), None
+
+    find_job = getattr(engine.studio, "find_job", None)
+    if callable(find_job):
+        job = find_job(prev_jid)
+        if isinstance(job, dict):
+            status = job.get("status")
+            if status == "done" and job.get("round_id"):
+                rid = str(job["round_id"])
+                found = engine.store.media_path(rid)
+                if found and found[0] == expected_kind:
+                    return rid, job.get("seed"), None
+            if status in {"queued", "running"}:
+                return None, None, prev_jid
+
+    return None, None, None
 
 
 def exec_asset_input(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:

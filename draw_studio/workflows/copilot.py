@@ -42,6 +42,7 @@ class TurnLease:
     cancel: threading.Event
     done_event: threading.Event = field(default_factory=threading.Event)
     has_worker: bool = False
+    thread: threading.Thread | None = None
 
 
 def recent_exchanges(root, key):
@@ -122,6 +123,7 @@ class HarnessSessions:
         self._generations: dict[str, int] = {}
         self._deleted_generations: dict[str, int] = {}
         self._deleting: Counter[str] = Counter()
+        self._closing: bool = False
         self._fin_locks_guard = threading.Lock()
         self._fin_locks: dict[str, list] = {}
 
@@ -157,6 +159,8 @@ class HarnessSessions:
     ) -> TurnLease:
         eff_scope = scope or key
         with self.lock:
+            if self._closing:
+                raise HarnessError("busy", message="服务正在关闭，请稍后再试")
             if self._deleting.get(key, 0) > 0 or self._deleting.get(eff_scope, 0) > 0:
                 raise HarnessError("session_busy")
             if key in self.active_turns:
@@ -180,6 +184,8 @@ class HarnessSessions:
     def track_shot_rewrite(self, key: str, *, scope: str | None = None):
         eff_scope = scope or key
         with self.lock:
+            if self._closing:
+                raise HarnessError("busy", message="服务正在关闭，请稍后再试")
             if self._deleting.get(key, 0) > 0 or self._deleting.get(eff_scope, 0) > 0:
                 raise HarnessError("session_busy")
             self.shot_rewrites[key] += 1
@@ -322,20 +328,19 @@ class HarnessSessions:
                     self._deleted_generations.get(key, 0),
                     self._generations.get(key, 0),
                 )
-        timed_out = False
         try:
             if lease is not None and lease.has_worker:
-                if not lease.done_event.wait(timeout=max(0.0, float(wait_timeout))):
-                    timed_out = True
+                lease.done_event.wait(timeout=max(0.0, float(wait_timeout)))
             with self.finalization_gate(key):
                 if folder.is_dir():
                     shutil.rmtree(folder, ignore_errors=True)
         finally:
-            if not timed_out:
-                with self.lock:
-                    self._deleting[key] -= 1
-                    if self._deleting[key] <= 0:
-                        self._deleting.pop(key, None)
+            # Always release _deleting even if wait_timeout expires; _deleted_generations
+            # already blocks the slow worker from resurrecting this key.
+            with self.lock:
+                self._deleting[key] -= 1
+                if self._deleting[key] <= 0:
+                    self._deleting.pop(key, None)
         if on_forget is not None:
             on_forget(key)
 
@@ -349,19 +354,28 @@ class HarnessSessions:
                 if regex.fullmatch(draft.name) and draft.is_dir():
                     self.forget(root, draft.name, expired=cutoff, saved=saved, on_forget=on_forget)
 
-    def shutdown(self, *, wait_timeout: float = 5.0):
+    def shutdown(self, *, wait_timeout: float = 15.0) -> bool:
         with self.lock:
+            self._closing = True
             leases = list(self.active_turns.values())
             for lease in leases:
                 lease.cancel.set()
         deadline = time.monotonic() + max(0.0, float(wait_timeout))
+        drained = True
         for lease in leases:
             if not lease.has_worker:
                 continue
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            lease.done_event.wait(timeout=remaining)
+            if remaining <= 0 or not lease.done_event.wait(timeout=remaining):
+                drained = False
+                continue
+            thread = lease.thread
+            if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+                rem_join = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=rem_join)
+                if thread.is_alive():
+                    drained = False
+        return drained
 
 
 def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple[str, ...]]:
@@ -556,20 +570,35 @@ async def turn_events(
     eff_scope = session_scope or editor.run_id or session_key
     editor.cancel = cancel
 
-    # Pre-validate & register TurnLease synchronously BEFORE Thread.start() so there is zero is_turn_active gap.
+    # Register TurnLease FIRST (blocking concurrent deletion), then offload SQLite/run validation off the event loop.
     try:
-        dsh_provider, dsh_model, display_model, secrets_tuple = _resolve_model_for_turn(runtime)
-        if editor.run_id:
-            if not runtime.workflows.get_run(editor.run_id):
-                raise HarnessError("not_found")
-        elif conversation_key and editor.workspace == "workflow" and runtime.workflows.get_run(conversation_key):
-            raise HarnessError("draft_already_saved", details={"run_id": conversation_key})
         lease = runtime.harness_sessions.register_turn(
             session_key, exchange_id, cancel, scope=eff_scope, has_worker=True,
         )
     except HarnessError as exc:
         yield exc.event()
         return
+
+    def _validate_and_resolve_turn():
+        resolved = _resolve_model_for_turn(runtime)
+        if editor.run_id:
+            if not runtime.workflows.get_run(editor.run_id):
+                raise HarnessError("not_found")
+        elif conversation_key and editor.workspace == "workflow" and runtime.workflows.get_run(conversation_key):
+            raise HarnessError("draft_already_saved", details={"run_id": conversation_key})
+        if not runtime.harness_sessions.can_persist(lease):
+            raise HarnessError("session_busy")
+        return resolved
+
+    try:
+        dsh_provider, dsh_model, display_model, secrets_tuple = await asyncio.to_thread(_validate_and_resolve_turn)
+    except HarnessError as exc:
+        runtime.harness_sessions.clear_turn(lease)
+        yield exc.event()
+        return
+    except BaseException:
+        runtime.harness_sessions.clear_turn(lease)
+        raise
 
     def worker():
         tools_used = []
@@ -745,65 +774,79 @@ async def turn_events(
             runtime.log(f"助手未完成 ({type(exc).__name__})")
             result = HarnessError("internal_error").event()
         finally:
-            if result.get("type") == "error":
-                if editor.run_updates:
-                    result["run_updated"] = editor.run_updates
-                if editor.refresh_run:
-                    result["refresh_run"] = True
-                if editor.refresh_library:
-                    result["refresh_library"] = True
-                if getattr(editor, "created_run_id", None):
-                    result["created_run_id"] = editor.created_run_id
-                    if editor.created_run_id != editor.run_id:
-                        result["open_run_id"] = editor.created_run_id
+            try:
+                if result.get("type") == "error":
+                    if editor.run_updates:
+                        result["run_updated"] = editor.run_updates
+                    if editor.refresh_run:
+                        result["refresh_run"] = True
+                    if editor.refresh_library:
+                        result["refresh_library"] = True
+                    if getattr(editor, "created_run_id", None):
+                        result["created_run_id"] = editor.created_run_id
+                        if editor.created_run_id != editor.run_id:
+                            result["open_run_id"] = editor.created_run_id
 
-            if conversation_key:
-                if result["type"] == "done":
-                    row.update(state="done", answer=result["message"])
-                    if not editor.run_id and editor.workspace == "workflow" and result.get("editor") is not None:
-                        row["editor"] = result["editor"]
-                    elif result.get("editor_conflict") and result.get("editor") is not None:
-                        row["editor"] = result["editor"]
-                    for key_name in ("editor_saved", "editor_conflict", "editor_revision", "editor_error_code"):
-                        if key_name in result:
-                            row[key_name] = result[key_name]
-                    if result.get("run_request") is not None:
-                        row["run_request"] = result["run_request"]
-                else:
-                    row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
-                record_operations()
-                row["proposal_ids"] = list(dict.fromkeys(editor.proposal_ids))[-2:]
-                if live_questions:
-                    row["questions"] = [
-                        dict(batch) if batch.get("outcome") else {**batch, "outcome": "cancelled"}
-                        for batch in live_questions
-                    ]
-                if getattr(editor, "created_run_id", None):
-                    row["created_run_id"] = editor.created_run_id
+                if conversation_key:
+                    if result["type"] == "done":
+                        row.update(state="done", answer=result["message"])
+                        if not editor.run_id and editor.workspace == "workflow" and result.get("editor") is not None:
+                            row["editor"] = result["editor"]
+                        elif result.get("editor_conflict") and result.get("editor") is not None:
+                            row["editor"] = result["editor"]
+                        for key_name in ("editor_saved", "editor_conflict", "editor_revision", "editor_error_code"):
+                            if key_name in result:
+                                row[key_name] = result[key_name]
+                        if result.get("run_request") is not None:
+                            row["run_request"] = result["run_request"]
+                    else:
+                        row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
+                    record_operations()
+                    row["proposal_ids"] = list(dict.fromkeys(editor.proposal_ids))[-2:]
+                    if live_questions:
+                        row["questions"] = [
+                            dict(batch) if batch.get("outcome") else {**batch, "outcome": "cancelled"}
+                            for batch in live_questions
+                        ]
+                    if getattr(editor, "created_run_id", None):
+                        row["created_run_id"] = editor.created_run_id
+                    try:
+                        with runtime.harness_sessions.finalization_gate(conversation_key):
+                            if runtime.harness_sessions.can_persist(lease):
+                                _remember(runtime.root, conversation_key, row)
+                                if row.get("attachments"):
+                                    result["attachments"] = row["attachments"]
+                                store = getattr(runtime, "harness_store", None)
+                                if store is not None:
+                                    touched = store.touch_session(
+                                        conversation_key, scope=eff_scope,
+                                        workspace=editor.workspace, run_id=editor.run_id, title=prompt.strip()[:48],
+                                        preview=row["answer"], increment_count=True, activate=True,
+                                    )
+                                    emit({"type": "session", "key": conversation_key, "title": touched["title"]})
+                    except Exception as exc:
+                        runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
+                if metrics is not None:
+                    try:
+                        metrics.finish(result.get("code"))
+                    except Exception as exc:
+                        runtime.log(f"助手统计收尾失败 ({type(exc).__name__})")
+            except Exception as exc:
+                runtime.log(f"助手收尾异常 ({type(exc).__name__})")
+                if result.get("type") not in ("done", "error"):
+                    result = HarnessError("internal_error").event()
+            finally:
                 try:
-                    with runtime.harness_sessions.finalization_gate(conversation_key):
-                        if runtime.harness_sessions.can_persist(lease):
-                            _remember(runtime.root, conversation_key, row)
-                            if row.get("attachments"):
-                                result["attachments"] = row["attachments"]
-                            store = getattr(runtime, "harness_store", None)
-                            if store is not None:
-                                touched = store.touch_session(
-                                    conversation_key, scope=eff_scope,
-                                    workspace=editor.workspace, run_id=editor.run_id, title=prompt.strip()[:48],
-                                    preview=row["answer"], increment_count=True, activate=True,
-                                )
-                                emit({"type": "session", "key": conversation_key, "title": touched["title"]})
+                    if not conversation_key and getattr(runtime, "dsh", None) is not None:
+                        runtime.dsh.forget(session_key)
                 except Exception as exc:
-                    runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
-            if metrics is not None:
-                metrics.finish(result.get("code"))
-            emit(result)
-            runtime.harness_sessions.clear_turn(lease)
-            if not conversation_key and getattr(runtime, "dsh", None) is not None:
-                runtime.dsh.forget(session_key)
+                    runtime.log(f"清理临时对话失败 ({type(exc).__name__})")
+                finally:
+                    runtime.harness_sessions.clear_turn(lease)
+                    emit(result)
 
     thread = threading.Thread(target=worker, name="studio-dsh", daemon=True)
+    lease.thread = thread
     try:
         thread.start()
     except BaseException:
@@ -824,7 +867,7 @@ async def turn_events(
                 break
     finally:
         disconnected.set()
-        if not done_sent:
+        if not done_sent and conversation_key and editor.composer_patch:
             await asyncio.to_thread(stage_composer_if_needed, from_worker=False)
         if not conversation_key:
             cancel.set()

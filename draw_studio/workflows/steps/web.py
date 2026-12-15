@@ -24,11 +24,12 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
     candidates: list[dict[str, Any]] = []
     page_summary = ""
     search_failures: list[str] = []
+    transport = getattr(engine.studio, "proxies", None)
 
     if direct_url:
         engine._set_step_progress(run["id"], step["id"], f"正在抓取网页：{direct_url[:60]}…")
         raw, ctype, final_url = web_assets.fetch_public_bytes(
-            direct_url, max_bytes=web_assets.MAX_WEB_HTML_BYTES, timeout=25,
+            direct_url, max_bytes=web_assets.MAX_WEB_HTML_BYTES, timeout=25, transport=transport,
         )
         if web_assets.image_extension(raw) or ctype.startswith("image/"):
             candidates.append({"url": final_url, "alt": "direct image", "page_url": final_url, "source": "direct"})
@@ -51,7 +52,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 if q not in query_cache:
                     engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索第 {sc_idx} 镜图库：{q[:45]}…")
                     try:
-                        query_cache[q] = web_assets.search_wikimedia_images(q, limit=10)
+                        query_cache[q] = web_assets.search_wikimedia_images(q, limit=10, transport=transport)
                     except Exception as exc:
                         query_cache[q] = []
                         detail = redact_secrets(f"第 {sc_idx} 镜检索「{q[:40]}」失败：{exc}")
@@ -63,7 +64,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{search_query[:50]}…")
                 try:
                     first_sc_idx = safe_int(scene_list[0].get("index"), 1, low=1)
-                    for cand in web_assets.search_wikimedia_images(search_query, limit=10):
+                    for cand in web_assets.search_wikimedia_images(search_query, limit=10, transport=transport):
                         candidates.append({**cand, "scene_index": first_sc_idx})
                 except Exception as exc:
                     detail = redact_secrets(f"兜底检索「{search_query[:40]}」失败：{exc}")
@@ -76,7 +77,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                     raise StepCanceled()
                 engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{q[:50]}…")
                 try:
-                    found = web_assets.search_wikimedia_images(q, limit=10)
+                    found = web_assets.search_wikimedia_images(q, limit=10, transport=transport)
                     candidates.extend(found)
                 except Exception as exc:
                     detail = redact_secrets(f"检索「{q[:40]}」失败：{exc}")
@@ -152,7 +153,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
         engine._set_step_progress(run["id"], step["id"], f"下载参考图 {len(saved) + 1}/{max_images}…")
         try:
             img_bytes, _, final_img_url = web_assets.fetch_public_bytes(
-                cand["url"], max_bytes=web_assets.MAX_WEB_IMAGE_BYTES, timeout=30, accept="image/*",
+                cand["url"], max_bytes=web_assets.MAX_WEB_IMAGE_BYTES, timeout=30, accept="image/*", transport=transport,
             )
             ext = web_assets.image_extension(img_bytes)
             if not ext:

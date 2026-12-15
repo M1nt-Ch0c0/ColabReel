@@ -122,10 +122,6 @@ def tools_payload() -> list[dict]:
     ]
 
 
-def dsh_home(root: Path) -> Path:
-    return Path(root).resolve() / "private" / "dsh-home"
-
-
 def _private_dir(path: Path) -> Path:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.chmod(0o700)
@@ -180,6 +176,7 @@ class DshBridge:
         self._lock = threading.RLock()
         self._token_path = self.root / "private" / "dsh-bridge.json"
         self._bridge_token = self._load_or_create_token()
+        self._token_generation: int = 0
 
         self._bridge = ToolBridge(runtime=self.runtime)
 
@@ -242,6 +239,7 @@ class DshBridge:
         old_ws, old_loop = None, None
         with self._lock:
             self._bridge_token = new_token
+            self._token_generation += 1
             old_ws = self._ws
             old_loop = self._loop
             self._ws = None
@@ -351,7 +349,9 @@ class DshBridge:
             return
 
         provided = str(hello.get("token") or "")
-        expected = self.bridge_token
+        with self._lock:
+            expected = self._bridge_token
+            verified_gen = self._token_generation
         if not expected or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
             try:
                 await self._send_json(websocket, send_lock, {"type": "hello_ack", "ok": False, "error": "invalid token"})
@@ -379,16 +379,37 @@ class DshBridge:
             "connected_at": _now_iso(),
         }
 
+        stale_token = False
+        closing = False
         with self._lock:
-            old_ws = self._ws
-            old_loop = self._loop
-            self._ws = websocket
-            self._ws_lock = send_lock
-            self._loop = loop
-            self._host_meta = host_meta
-            self._host_status = status_snapshot
-            self._last_error = ""
-            registered = True
+            if self._closing:
+                closing = True
+            elif (
+                self._token_generation != verified_gen
+                or not hmac.compare_digest(provided.encode("utf-8"), self._bridge_token.encode("utf-8"))
+            ):
+                stale_token = True
+            else:
+                old_ws = self._ws
+                old_loop = self._loop
+                self._ws = websocket
+                self._ws_lock = send_lock
+                self._loop = loop
+                self._host_meta = host_meta
+                self._host_status = status_snapshot
+                self._last_error = ""
+                registered = True
+
+        if closing:
+            await self._safe_close(websocket, code=1001, reason="server shutting down")
+            return
+        if stale_token:
+            try:
+                await self._send_json(websocket, send_lock, {"type": "hello_ack", "ok": False, "error": "invalid token"})
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                log.debug("Socket closed before stale-token ack")
+            await self._safe_close(websocket, code=4401, reason="token rotated")
+            return
 
         if old_ws is not None and old_ws is not websocket:
             self._fail_socket_waiters(old_ws)

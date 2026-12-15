@@ -24,6 +24,7 @@ from ..network.routes import ProxyTransport, RouteSnapshot
 
 MAX_WEB_HTML_BYTES = 2 * 1024 * 1024
 MAX_WEB_IMAGE_BYTES = 12 * 1024 * 1024
+_REAL_REQUESTS_SESSION = requests.Session
 
 
 def fetch_public_bytes(
@@ -35,6 +36,7 @@ def fetch_public_bytes(
     transport: ProxyTransport | None = None,
     route: RouteSnapshot | None = None,
 ) -> tuple[bytes, str, str]:
+    factory = None if requests.Session is _REAL_REQUESTS_SESSION else requests.Session
     return _fetch_public_bytes(
         url,
         max_bytes=max_bytes,
@@ -42,7 +44,7 @@ def fetch_public_bytes(
         accept=accept,
         transport=transport,
         route=route,
-        session_factory=requests.Session,
+        session_factory=factory,
     )
 
 
@@ -150,7 +152,13 @@ class PageImageExtractor(HTMLParser):
             self.text_parts.append(txt[:200])
 
 
-def search_wikimedia_images(query: str, limit: int = 10) -> list[dict[str, str]]:
+def search_wikimedia_images(
+    query: str,
+    limit: int = 10,
+    *,
+    transport: ProxyTransport | None = None,
+    route: RouteSnapshot | None = None,
+) -> list[dict[str, str]]:
     """Query Wikimedia Commons public API (no API key, no CAPTCHA, reliable thumbnails)."""
     q = str(query or "").strip()
     if not q:
@@ -167,7 +175,14 @@ def search_wikimedia_images(query: str, limit: int = 10) -> list[dict[str, str]]
         "iiurlwidth": "1280",
     })
     url = f"https://commons.wikimedia.org/w/api.php?{params}"
-    raw, _, _ = fetch_public_bytes(url, max_bytes=MAX_WEB_HTML_BYTES, timeout=25, accept="application/json")
+    raw, _, _ = fetch_public_bytes(
+        url,
+        max_bytes=MAX_WEB_HTML_BYTES,
+        timeout=25,
+        accept="application/json",
+        transport=transport,
+        route=route,
+    )
     data = json.loads(raw.decode("utf-8", errors="replace"))
     pages = (data.get("query") or {}).get("pages") or {}
     out: list[dict[str, str]] = []

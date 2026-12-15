@@ -22,15 +22,23 @@ def exec_video_stitch(engine: Any, engine_mod: Any, run: dict[str, Any], step: d
     else:
         clip_rids = [str(r).strip() for r in cfg["clip_round_ids"] if str(r).strip()]
 
+    if not clip_rids:
+        raise RuntimeError("没有找到可拼接的视频作品（请确认上一步视频生成已完成或手动填入作品 ID）")
+
     clip_paths: list[Path] = []
     valid_rids: list[str] = []
+    missing_rids: list[str] = []
     for rid in clip_rids:
         found = engine.store.media_path(rid)
         if found and found[0] == "video":
             clip_paths.append(found[1])
             valid_rids.append(rid)
-    if not clip_paths:
-        raise RuntimeError("没有找到可拼接的视频作品（请确认上一步视频生成已完成或手动填入作品 ID）")
+        else:
+            missing_rids.append(rid)
+    if missing_rids:
+        raise RuntimeError(
+            f"部分待拼接的视频片段缺失或非视频作品，已中止合成：{', '.join(missing_rids)}"
+        )
 
     engine._set_step_progress(run["id"], step["id"], f"FFmpeg 正在剪辑合成 {len(clip_paths)} 段视频…")
     with tempfile.TemporaryDirectory(prefix=".stitch-", dir=engine._run_dir(run["id"])) as stage:
@@ -45,6 +53,7 @@ def exec_video_stitch(engine: Any, engine_mod: Any, run: dict[str, Any], step: d
             fps=safe_int(cfg.get("fps"), 24, low=12, high=60),
             transition=cfg.get("transition", "fade"),
             fade_s=float(cfg.get("fade_s") or 0.35),
+            cancel=engine._cancel_event,
         )
         if engine._cancel_event.is_set():
             raise StepCanceled()

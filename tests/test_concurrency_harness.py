@@ -9,15 +9,15 @@ import json
 import os
 import select
 import socket
+import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import requests
+from pydantic import ValidationError
 
 from draw_studio.errors import JobCanceled, LlmError, StateConflict, StepCanceled
 from draw_studio.generation.parameters import normalize_job
@@ -27,14 +27,16 @@ from draw_studio.workflows import (
     chat_images,
     composer_sessions,
     copilot,
+    creative_service,
     dsh_daemon,
+    operation_service,
     shot_service,
     video,
     web_assets,
 )
 from draw_studio.workflows.agent_tools import EditorTools, editor_revision
 from draw_studio.workflows.definitions import normalize_workflow_def
-from draw_studio.workflows.engine import WorkflowEngine, _extract_json_object
+from draw_studio.workflows.engine import _extract_json_object
 from draw_studio.workflows.harness_errors import HarnessError
 from draw_studio.workflows.harness_paths import profile_home
 from draw_studio.workflows.harness_store import HarnessStore
@@ -107,7 +109,7 @@ def test_copilot_turn_events_offloads_stage_composer_to_worker_thread(tmp_path):
 # ── P0-03: TurnLease, deletion_guard, forced forget & non-resurrection ─
 
 
-def test_turn_lease_deletion_guard_blocks_active_turn_scope_and_rewrites(tmp_path):
+def test_turn_lease_deletion_guard_blocks_active_turn_scope_and_rewrites():
     sessions = copilot.HarnessSessions()
     run_id = "wr_" + "a" * 32
     sub_key = "as_" + "b" * 24
@@ -152,13 +154,16 @@ def test_forced_forget_waits_for_worker_and_prevents_resurrection(tmp_path):
         cancel = threading.Event()
         lease = sessions.register_turn(key, "t-race", cancel, scope=key, has_worker=True)
         started = threading.Event()
+        cancel_seen = threading.Event()
+        release_worker = threading.Event()
         worker_done_trying = threading.Event()
         observed_lock_free = threading.Event()
 
         def worker():
             started.set()
-            cancel.wait(5.0)
-            time.sleep(0.08)
+            assert cancel.wait(5.0)
+            cancel_seen.set()
+            assert release_worker.wait(5.0)
             try:
                 with sessions.finalization_gate(key):
                     if sessions.can_persist(lease):
@@ -173,10 +178,12 @@ def test_forced_forget_waits_for_worker_and_prevents_resurrection(tmp_path):
         assert started.wait(2.0)
 
         def probe_lock_not_held():
-            time.sleep(0.02)
-            # If forget() held sessions.lock while joining done_event, this would stall.
+            # Wait deterministically until forget() has signaled cancel and entered its unlocked wait.
+            assert cancel_seen.wait(2.0)
+            # If forget() held sessions.lock while joining done_event, this would deadlock.
             _ = sessions.active_keys()
             observed_lock_free.set()
+            release_worker.set()
 
         p = threading.Thread(target=probe_lock_not_held, daemon=True)
         p.start()
@@ -218,15 +225,15 @@ def test_workflow_engine_no_resurrect_deleted_run_and_detach_joins_worker(tmp_pa
 
         def blocking_step(_r, _s):
             entered.set()
-            engine._cancel_event.wait(5.0)
-            time.sleep(0.05)
+            assert engine._cancel_event.wait(5.0)
             exited.set()
             raise StepCanceled()
 
         with patch.object(engine, "_run_step", side_effect=blocking_step):
             engine.start_run(run2["id"])
             assert entered.wait(2.0)
-            engine.detach_harness(timeout=5.0)
+            drained = engine.detach_harness(timeout=5.0)
+            assert drained is True
             assert exited.is_set()
             assert engine.harness_store is None
 
@@ -673,13 +680,18 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
         old_8d = now - 8 * 86400
         old_2d = now - 2 * 86400
 
-        def seed_op(oid: str, scope_k: str, state: str, ts: int) -> None:
+        def seed_op(oid: str, scope_k: str, state: str, ts: int, *, with_digest: bool = True) -> None:
+            frozen = (
+                {"count": 1, "last": False, "video": False, "references": [], "digests": {"images": [{"id": "001", "sha256": "abc"}], "last": None, "video": None}}
+                if with_digest
+                else {"count": 1, "last": False, "video": False, "references": []}
+            )
             with store.transaction() as db:
                 db.execute(
                     """INSERT INTO operations (operation_id, scope_key, tool, idempotency_key, spec_hash, state,
                        spec_json, frozen_refs_json, executor_ids_json, result_json, created_at, updated_at)
-                       VALUES (?, ?, 'studio_generation', ?, 'h', ?, '{}', '{}', '[]', '{}', ?, ?)""",
-                    (oid, scope_k, oid, state, ts, ts),
+                       VALUES (?, ?, 'studio_generation', ?, 'h', ?, '{}', ?, '[]', '{}', ?, ?)""",
+                    (oid, scope_k, oid, state, json.dumps(frozen), ts, ts),
                 )
                 db.execute(
                     """INSERT INTO operation_items (operation_id, item_key, seq, frozen_input_json, state, updated_at)
@@ -687,24 +699,27 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
                     (oid, f"{oid}:0", state, ts),
                 )
 
-        # Seed: old done op (31d -> purge), failed op (8d -> prune bins), awaiting op (8d -> expire), active running op (keep).
+        # Seed: old done op (31d -> purge on prune_history=True), failed op w/ digest (8d -> prune bins),
+        # legacy failed op without digest (8d -> KEEP bins!), awaiting op (8d -> expire), active running op (keep).
         op_purge = "op_" + "1" * 24
         op_failed = "op_" + "2" * 24
+        op_legacy_failed = "op_" + "6" * 24
         op_await = "op_" + "3" * 24
         op_active = "op_" + "4" * 24
-        for oid, state, ts in (
-            (op_purge, "done", old_31d),
-            (op_failed, "failed", old_8d),
-            (op_await, "awaiting_approval", old_8d),
-            (op_active, "running", old_31d),
+        for oid, state, ts, with_digest in (
+            (op_purge, "done", old_31d, True),
+            (op_failed, "failed", old_8d, True),
+            (op_legacy_failed, "failed", old_8d, False),
+            (op_await, "awaiting_approval", old_8d, True),
+            (op_active, "running", old_31d, True),
         ):
-            seed_op(oid, "cr_" + "a" * 32, state, ts)
+            seed_op(oid, "cr_" + "a" * 32, state, ts, with_digest=with_digest)
             d = store.inputs_dir / oid
             d.mkdir(parents=True, exist_ok=True)
             (d / "image0.bin").write_bytes(b"heavy-binary")
             (d / "image0.jpg").write_bytes(b"thumb")
 
-        # Orphan input dir older than 60s -> removed.
+        # Orphan input dir older than 60s -> removed even when prune_history=False.
         orphan_dir = store.inputs_dir / ("op_" + "9" * 24)
         orphan_dir.mkdir(parents=True, exist_ok=True)
         os.utime(orphan_dir, (old_2d, old_2d))
@@ -729,19 +744,45 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
             "expires_at": old_8d,
         })
 
-        # Seed orphan draft session (>7d) vs protected saved run session vs active session.
+        # Seed inactive orphan draft (>7d), selected/active draft (>31d -> MUST survive!), saved run, active_keys, pending composer.
         orphan_draft = "wr_" + "d" * 32
+        selected_active = "cr_" + "b" * 32
         saved_run = "wr_" + "e" * 32
         active_sess = "wr_" + "f" * 32
         old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_8d))
-        for k in (orphan_draft, saved_run, active_sess):
-            store.touch_session(k, scope=k, workspace="workflow", title="t")
+        very_old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_31d))
+        for k, is_active, ts_iso in (
+            (orphan_draft, 0, old_iso),
+            (selected_active, 1, very_old_iso),
+            (saved_run, 0, very_old_iso),
+            (active_sess, 0, very_old_iso),
+        ):
+            store.touch_session(k, scope=k, workspace="workflow", title="t", activate=bool(is_active))
             with store.transaction() as db:
-                db.execute("UPDATE agent_sessions SET updated_at=? WHERE key=?", (old_iso, k))
+                db.execute("UPDATE agent_sessions SET active=?, updated_at=? WHERE key=?", (is_active, ts_iso, k))
 
+        # 1. Default prune_history=False (CPA boot safety): ONLY cleans expired transient records & orphan dirs.
+        boot_stats = store.prune_expired(
+            active_keys={active_sess},
+            is_saved_run=lambda k: k == saved_run,
+            now=now,
+        )
+        assert boot_stats["purged_operations"] == 0
+        assert boot_stats["expired_awaiting_ops"] == 0
+        assert boot_stats["pruned_sessions"] == 0
+        assert boot_stats["removed_orphan_dirs"] == 1
+        assert store.get_proposal("pr_" + "a" * 24) is None
+        assert not orphan_dir.exists()
+        assert (store.inputs_dir / op_purge / "image0.bin").exists()
+        assert (store.inputs_dir / op_failed / "image0.bin").exists()
+        assert store.get_session(orphan_draft) is not None
+        assert store.get_session(selected_active) is not None
+
+        # 2. Opt-in prune_history=True cleans expired history while protecting active/selected/saved/legacy-digestless!
         stats = store.prune_expired(
             active_keys={active_sess},
-            saved_run_check=lambda k: k == saved_run,
+            is_saved_run=lambda k: k == saved_run,
+            prune_history=True,
             now=now,
         )
         assert stats["purged_operations"] >= 1
@@ -753,14 +794,16 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
 
             assert op_state(op_purge) is None
             assert op_state(op_failed) == "failed"
+            assert op_state(op_legacy_failed) == "failed"
             assert op_state(op_await) == "canceled"
             assert op_state(op_active) == "running"
         assert not (store.inputs_dir / op_purge).exists()
         assert not (store.inputs_dir / op_failed / "image0.bin").exists()
         assert (store.inputs_dir / op_failed / "image0.jpg").exists()
-        assert not orphan_dir.exists()
-        assert store.get_proposal("pr_" + "a" * 24) is None
+        # Legacy v0.10.0 record lacking SHA-256 digests keeps its frozen binary intact!
+        assert (store.inputs_dir / op_legacy_failed / "image0.bin").exists()
         assert store.get_session(orphan_draft) is None
+        assert store.get_session(selected_active) is not None
         assert store.get_session(saved_run) is not None
         assert store.get_session(active_sess) is not None
 
@@ -1027,3 +1070,346 @@ def test_agent_tools_fixes_conflicts_auto_confirm_draft_id_gpu_scope_and_watch_c
                 "op": "watch", "run_id": run["id"], "wait_until": "terminal", "timeout_ms": 5000,
             }, cancel=ev_cancel)
         assert stopped_err.value.code == "turn_stopped"
+
+
+# ── Wash-1 Regression Coverage (W1-P0-02, W1-P0-08, W1-P0-10, W1-P1-01..09, W1-P1-36/37, W1-P2-07/08/13) ──
+
+
+def test_legacy_digestless_operation_missing_binary_fails_closed(tmp_path):
+    """W1-P0-02: Legacy v0.10.0 ops lacking digests MUST fail closed when frozen bytes are missing."""
+    with instrumented_operation_env(tmp_path) as (rt, ops, checker):
+        scope = "cr_" + "7" * 32
+        img_a = make_png_bytes(color=(10, 20, 30))
+        img_b = make_png_bytes(color=(240, 230, 220))
+        rt.studio.set_ref("first", img_a, "upload")
+        spec = normalize_job({"mode": "image", "prompt": "Legacy retry", "has_image": True})
+        op = ops.create(scope, "k-legacy-no-digest", spec)
+        oid = op["operation_id"]
+
+        # Strip digests to emulate a v0.10.0 record and remove frozen binary.
+        with rt.harness_store.transaction() as db:
+            row = db.execute("SELECT frozen_refs_json FROM operations WHERE operation_id=?", (oid,)).fetchone()
+            legacy_frozen = json.loads(row["frozen_refs_json"])
+            legacy_frozen.pop("digests", None)
+            db.execute("UPDATE operations SET frozen_refs_json=? WHERE operation_id=?", (json.dumps(legacy_frozen), oid))
+        for bin_file in (ops.inputs / oid).glob("*.bin"):
+            bin_file.unlink()
+
+        # User replaces the active reference slot with image B; approval/retry MUST fail closed!
+        rt.studio.set_ref("first", img_b, "upload")
+        with pytest.raises(HarnessError) as err:
+            ops.approve(oid)
+        assert err.value.code == "media_invalid"
+        assert err.value.details.get("reason") == "frozen_input_unverifiable"
+        assert checker.violations == []
+
+
+def test_dsh_bridge_token_rotation_rejects_inflight_handshake(tmp_path):
+    """W1-P0-08: Rotating pairing token mid-handshake rejects stale generation with 4401."""
+    with local_runtime(tmp_path) as rt:
+        bridge = rt.dsh
+        bridge.enabled = True
+        old_token = bridge.bridge_token
+
+        class FakeWebSocket:
+            def __init__(self, hello_payload: dict):
+                self.hello_payload = hello_payload
+                self.sent: list[dict] = []
+                self.closed: list[tuple[int, str]] = []
+                self._received = False
+
+            async def accept(self):
+                return None
+
+            async def receive_text(self):
+                if not self._received:
+                    self._received = True
+                    return json.dumps(self.hello_payload)
+                raise RuntimeError("should not reach message loop")
+
+            async def send_text(self, text: str):
+                self.sent.append(json.loads(text))
+
+            async def close(self, code: int = 1000, reason: str = ""):
+                self.closed.append((code, reason))
+
+        fake_ws = FakeWebSocket({"type": "hello", "token": old_token, "status": {"ready": True}})
+        rotated = False
+        orig_now_iso = dsh_daemon._now_iso
+
+        def rotate_during_handshake():
+            nonlocal rotated
+            if not rotated:
+                rotated = True
+                bridge.rotate_token()
+            return orig_now_iso()
+
+        with patch.object(dsh_daemon, "_now_iso", side_effect=rotate_during_handshake):
+            asyncio.run(bridge.handle_websocket(fake_ws))
+
+        assert rotated is True
+        assert bridge.connected is False
+        assert fake_ws.closed and fake_ws.closed[-1][0] == 4401
+        assert fake_ws.sent and fake_ws.sent[-1].get("ok") is False
+
+
+def test_video_ffmpeg_popen_interruptible_and_unique_run_tempfiles(tmp_path):
+    """W1-P0-10: _run_ffmpeg terminates child immediately on cancel; run.json uses unique tempfiles."""
+    cancel = threading.Event()
+    started_at = time.monotonic()
+    threading.Timer(0.05, cancel.set).start()
+    with pytest.raises(StepCanceled):
+        video._run_ffmpeg(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=30.0,
+            cancel=cancel,
+            poll_interval=0.02,
+        )
+    assert time.monotonic() - started_at < 3.0
+
+    with local_runtime(tmp_path) as rt:
+        run = rt.workflows.create_run({"topic": "tmp", "workflow": {"name": "Tmp", "steps": [{"id": "s1", "type": "asset_input"}]}})
+        seen_names: list[str] = []
+        orig_replace = os.replace
+
+        def spy_replace(src, dst):
+            seen_names.append(os.path.basename(str(src)))
+            return orig_replace(src, dst)
+
+        with patch("draw_studio.workflows.run_repository.os.replace", side_effect=spy_replace):
+            rt.workflows.update_run_config(run["id"], {"topic": "tmp-1"})
+            rt.workflows.update_run_config(run["id"], {"topic": "tmp-2"})
+        assert len(seen_names) == 2
+        assert seen_names[0] != seen_names[1]
+        assert all(name != "run.json.tmp" for name in seen_names)
+
+
+def test_turn_events_registers_lease_before_run_read_and_offloads_off_event_loop(tmp_path):
+    """W1-P1-01 & W1-P1-03: Lease registered first, validation offloaded via to_thread, released on error."""
+    with local_runtime(tmp_path) as rt, stateful_model(tmp_path, runtime=rt) as (_, _host):
+        run = rt.workflows.create_run({"topic": "LeaseFirst", "workflow": {"name": "W", "steps": [{"id": "s1", "type": "asset_input"}]}})
+        rid = run["id"]
+        observed: dict[str, object] = {}
+        orig_get_run = rt.workflows.get_run
+        orig_resolve = copilot._resolve_model_for_turn
+
+        def spy_resolve(runtime):
+            observed["resolve_tid"] = threading.get_ident()
+            observed["active_during_resolve"] = runtime.harness_sessions.is_turn_active(rid)
+            return orig_resolve(runtime)
+
+        def spy_get_run(run_id):
+            observed["get_run_tid"] = threading.get_ident()
+            observed["active_during_get_run"] = rt.harness_sessions.is_turn_active(run_id)
+            # Concurrent deletion_guard MUST see session_busy while get_run is validating!
+            with pytest.raises(HarnessError) as busy:
+                with rt.harness_sessions.deletion_guard([run_id]):
+                    pass
+            observed["deletion_blocked_code"] = busy.value.code
+            return orig_get_run(run_id)
+
+        ed = EditorTools(rt, {"topic": run["topic"], "workflow": copy.deepcopy(run["workflow"])}, run_id=rid, scope=rid)
+
+        async def run_ok():
+            loop_tid = threading.get_ident()
+            with patch.object(copilot, "_resolve_model_for_turn", side_effect=spy_resolve), \
+                 patch.object(rt.workflows, "get_run", side_effect=spy_get_run):
+                events = [ev async for ev in copilot.turn_events(ed, "hi", None, rid, "1" * 32, session_scope=rid)]
+            return loop_tid, events
+
+        loop_tid, events = asyncio.run(run_ok())
+        assert events[-1]["type"] == "done"
+        assert observed["resolve_tid"] != loop_tid
+        assert observed["get_run_tid"] != loop_tid
+        assert observed["active_during_resolve"] is True
+        assert observed["active_during_get_run"] is True
+        assert observed["deletion_blocked_code"] == "session_busy"
+        assert not rt.harness_sessions.is_turn_active(rid)
+
+        # Validation error (missing run) releases the TurnLease cleanly.
+        ed_missing = EditorTools(rt, {"topic": "", "workflow": {"name": "W", "steps": []}}, run_id="wr_" + "0" * 32, scope="wr_" + "0" * 32)
+
+        async def run_missing():
+            return [ev async for ev in copilot.turn_events(ed_missing, "hi", None, "wr_" + "0" * 32, "2" * 32)]
+
+        err_events = asyncio.run(run_missing())
+        assert err_events[-1]["type"] == "error"
+        assert err_events[-1]["code"] == "not_found"
+        assert not rt.harness_sessions.is_turn_active("wr_" + "0" * 32)
+
+
+def test_telemetry_clamps_int64_preserves_agent_codes_and_never_leaks_turn_lease(tmp_path):
+    """W1-P1-04 & W1-P2-08: Clamp overflow counters, preserve host_disconnected/session_busy, always release lease."""
+    store = HarnessStore(tmp_path)
+    try:
+        t1 = TurnTelemetry(SimpleNamespace(harness_store=store), "1" * 32, "wr_" + "a" * 32, "m")
+        t1.observe({"type": "_usage", "hit": 10**30, "miss": 10**30})
+        t1.finish("host_disconnected")
+
+        t2 = TurnTelemetry(SimpleNamespace(harness_store=store), "2" * 32, "wr_" + "a" * 32, "m")
+        t2.observe({"type": "_usage", "hit": 5, "miss": 7})
+        t2.finish("session_busy")
+
+        with store.transaction() as db:
+            rows = db.execute("SELECT error_code, cache_hit_tokens, cache_miss_tokens FROM tool_telemetry ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert rows[0]["error_code"] == "host_disconnected"
+        assert rows[0]["cache_hit_tokens"] == (1 << 63) - 1
+        assert rows[0]["cache_miss_tokens"] == (1 << 63) - 1
+        assert rows[1]["error_code"] == "session_busy"
+    finally:
+        store.close()
+
+    # Even if metrics.finish raises unexpectedly, turn_events emits terminal event and clears TurnLease!
+    rt_dir = tmp_path / "rt"
+    rt_dir.mkdir()
+    with local_runtime(rt_dir) as rt, stateful_model(rt_dir, runtime=rt):
+        key = "cr_" + "f" * 32
+        ed = EditorTools(rt, {"topic": "", "workflow": {"name": "", "steps": []}}, scope=key, workspace="image")
+
+        async def collect():
+            with patch.object(TurnTelemetry, "finish", side_effect=RuntimeError("telemetry boom")):
+                return [ev async for ev in copilot.turn_events(ed, "hello", None, key, "3" * 32, session_scope=key)]
+
+        events = asyncio.run(collect())
+        assert events[-1]["type"] == "done"
+        assert not rt.harness_sessions.is_turn_active(key)
+
+
+def test_forget_wait_timeout_does_not_wedge_session_busy_and_shutdown_drains(tmp_path):
+    """W1-P1-05 & W1-P0-10: Timed-out forget() releases _deleting[key]; shutdown() stops admission and drains."""
+    sessions = copilot.HarnessSessions()
+    key = "wr_" + "e" * 32
+    cancel = threading.Event()
+    lease = sessions.register_turn(key, "t-slow", cancel, scope=key, has_worker=True)
+
+    # Forced forget times out while slow worker is still running.
+    sessions.forget(tmp_path, key, wait_timeout=0.01)
+    assert cancel.is_set()
+    assert not sessions.can_persist(lease)
+
+    # Once the slow worker exits, the key MUST NOT stay permanently wedged in 409 session_busy!
+    sessions.clear_turn(lease)
+    next_lease = sessions.register_turn(key, "t-next", threading.Event(), scope=key, has_worker=True)
+    assert sessions.is_turn_active(key)
+
+    worker_released = threading.Event()
+
+    def slow_worker():
+        assert next_lease.cancel.wait(2.0)
+        sessions.clear_turn(next_lease)
+        worker_released.set()
+
+    t = threading.Thread(target=slow_worker, daemon=True)
+    next_lease.thread = t
+    t.start()
+    assert sessions.shutdown(wait_timeout=3.0) is True
+    assert worker_released.is_set()
+    with pytest.raises(HarnessError) as closed_err:
+        sessions.register_turn(key, "t-after-shutdown", threading.Event(), scope=key)
+    assert closed_err.value.code == "busy"
+
+
+def test_engine_start_run_rollback_on_thread_start_failure_and_paused_step_id(tmp_path):
+    """W1-P1-07 & W1-P2-13: Thread.start failure rolls back run state; paused_step_id persisted and cleared."""
+    with local_runtime(tmp_path) as rt:
+        engine = rt.workflows
+        run = engine.create_run({
+            "topic": "Rollback",
+            "workflow": {
+                "name": "PauseAndRollback",
+                "steps": [
+                    {"id": "s1", "type": "llm_script", "pause_after": True},
+                    {"id": "s2", "type": "image_gen", "config": {"scenes_from": "s1"}},
+                ],
+            },
+        })
+        rid = run["id"]
+
+        # 1. Thread.start raising rolls back active pointers and restores on-disk draft state.
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")):
+            with pytest.raises(RuntimeError, match="thread limit"):
+                engine.start_run(rid)
+        assert engine._active_run_id is None
+        assert engine._active_thread is None
+        restored = engine.get_run(rid)
+        assert restored["status"] == "draft"
+        assert restored["paused_step_id"] == ""
+
+        # 2. Normal execution pauses after s1 and persists paused_step_id="s1", then clears on completion.
+        with patch.object(engine, "_run_step", return_value={"scenes": [{"index": 1, "keyframe_prompt": "k"}], "count": 1}):
+            engine.start_run(rid)
+            deadline = time.monotonic() + 5.0
+            while (paused := engine.get_run(rid))["status"] == "running" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert paused["status"] == "paused"
+            assert paused["paused_step_id"] == "s1"
+
+            engine.start_run(rid)
+            deadline = time.monotonic() + 5.0
+            while (done := engine.get_run(rid))["status"] == "running" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert done["status"] == "done"
+            assert done["paused_step_id"] == ""
+
+
+def test_operations_submit_and_creative_references_run_unlocked(tmp_path):
+    """W1-P1-09 & W1-P1-36: enqueue_frozen and creative use_round run outside ranked locks; OperationApproval forbids extras."""
+    with pytest.raises(ValidationError):
+        operation_service.OperationApproval.model_validate({"held_onyl": True})
+
+    with instrumented_operation_env(tmp_path) as (rt, ops, checker):
+        rid = seed_image_round(rt)
+        scope = "cr_" + "6" * 32
+        spec = normalize_job({"mode": "image", "prompt": "Unlocked submit", "has_image": True, "reference_round_ids": [rid]})
+        created = ops.create(scope, "k-unlocked-enqueue", spec)
+
+        orig_enqueue = rt.studio.enqueue_frozen
+        orig_use_round = rt.studio.use_round
+        seen: list[str] = []
+
+        def checked_enqueue(*args, **kwargs):
+            checker.assert_unlocked("studio.enqueue_frozen")
+            seen.append("enqueue_frozen")
+            with patch.object(rt.studio, "_start_runner_locked", return_value=None):
+                return orig_enqueue(*args, **kwargs)
+
+        def checked_use_round(*args, **kwargs):
+            checker.assert_unlocked("studio.use_round")
+            seen.append("use_round")
+            return orig_use_round(*args, **kwargs)
+
+        with patch.object(rt.studio, "enqueue_frozen", side_effect=checked_enqueue), \
+             patch.object(rt.studio, "use_round", side_effect=checked_use_round):
+            approved = ops.approve(created["operation_id"])
+            assert approved["state"] == "queued"
+            creative_service.references(rt, creative_service.ReferencesAction(op="use_round", slot="first", round_id=rid))
+
+        assert seen == ["enqueue_frozen", "use_round"]
+        assert checker.violations == []
+
+
+def test_session_keys_for_run_unbounded_and_fixture_records_real_hello_ack_tools(tmp_path):
+    """W1-P2-07 & W1-P1-37: session_keys_for_run returns >100 scope/run_id keys; fixture records real hello_ack.tools."""
+    store = HarnessStore(tmp_path / "store")
+    try:
+        run_id = "wr_" + "1" * 32
+        for i in range(110):
+            store.create_session(scope=run_id, run_id=run_id, title=f"s{i}", activate=(i == 0))
+        # Also add a session bound via run_id with a different scope.
+        extra = store.create_session(scope="cr_" + "2" * 32, run_id=run_id, title="cross-scope", activate=True)
+        keys = store.session_keys_for_run(run_id)
+        assert len(keys) == 111
+        assert extra["key"] in keys
+    finally:
+        store.close()
+
+    rt_dir = tmp_path / "rt"
+    rt_dir.mkdir()
+    with local_runtime(rt_dir) as rt:
+        sentinel_tools = [{"name": "wire_probe_tool", "description": "probe", "parameters": {"type": "object"}}]
+        with patch.object(dsh_daemon, "tools_payload", return_value=sentinel_tools):
+            with stateful_model(rt_dir, runtime=rt) as (_, host):
+                assert host.hello_ack is not None
+                assert host.hello_ack["tools"] == sentinel_tools
+                assert host.registered_tools == sentinel_tools

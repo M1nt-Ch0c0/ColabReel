@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import StateConflict
@@ -82,6 +82,7 @@ class OperationList(BaseModel):
 
 
 class OperationApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     grab: dict | None = None
     wait_for_gpu: bool = False
     held_only: bool = False
@@ -177,25 +178,31 @@ def round_media(store, rid, kind):
     return found[1]
 
 
+_MAX_VERIFY_PIXELS = 50_000_000
+
+
 def _verify_image_bytes(raw: bytes) -> bytes:
+    max_pixels = (
+        min(_MAX_VERIFY_PIXELS, Image.MAX_IMAGE_PIXELS)
+        if isinstance(Image.MAX_IMAGE_PIXELS, int) and Image.MAX_IMAGE_PIXELS > 0
+        else _MAX_VERIFY_PIXELS
+    )
     try:
         if not 0 < len(raw) <= LIMITS["upload_max_mb"] * 1048576:
             raise ValueError("size")
         with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0 or w * h > max_pixels:
+                raise ValueError("pixels")
             img.verify()
+        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0 or w * h > max_pixels:
+                raise ValueError("pixels")
+            img.load()
         return raw
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
         raise HarnessError("media_invalid") from exc
-
-
-def _image(path: Path) -> bytes:
-    try:
-        if not 0 < path.stat().st_size <= LIMITS["upload_max_mb"] * 1048576:
-            raise ValueError("size")
-        raw = path.read_bytes()
-    except (OSError, ValueError) as exc:
-        raise HarnessError("media_invalid") from exc
-    return _verify_image_bytes(raw)
 
 
 def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
@@ -534,32 +541,59 @@ class Operations:
             raise
 
     @staticmethod
+    def _has_complete_digests(frozen: dict) -> bool:
+        count = frozen.get("count", 0)
+        if type(count) is not int or count < 0:
+            return False
+        has_last = bool(frozen.get("last"))
+        has_video = bool(frozen.get("video"))
+        if count == 0 and not has_last and not has_video:
+            return True
+        digests = frozen.get("digests")
+        if not isinstance(digests, dict):
+            return False
+        if count > 0:
+            images = digests.get("images")
+            if not isinstance(images, list) or len(images) != count:
+                return False
+            if any(not isinstance(item, dict) or not isinstance(item.get("sha256"), str) or not item["sha256"] for item in images):
+                return False
+        if has_last:
+            last = digests.get("last")
+            if not isinstance(last, dict) or not isinstance(last.get("sha256"), str) or not last["sha256"]:
+                return False
+        if has_video:
+            video = digests.get("video")
+            if not isinstance(video, dict) or not isinstance(video.get("sha256"), str) or not video["sha256"]:
+                return False
+        return True
+
+    @staticmethod
     def _digests_match(expected: dict, refs: list[_PreparedImage], last: _PreparedImage | None, video: _PreparedVideo | None) -> bool:
         exp_images = expected.get("images")
-        if isinstance(exp_images, list):
-            if len(exp_images) != len(refs):
+        if not isinstance(exp_images, list) or len(exp_images) != len(refs):
+            return False
+        for exp, actual in zip(exp_images, refs, strict=True):
+            if not isinstance(exp, dict) or not isinstance(exp.get("sha256"), str) or exp["sha256"] != actual.sha256:
                 return False
-            for exp, actual in zip(exp_images, refs, strict=True):
-                if exp.get("sha256") != actual.sha256:
-                    return False
         exp_last = expected.get("last")
         if exp_last is None:
             if last is not None:
                 return False
         else:
-            if last is None or exp_last.get("sha256") != last.sha256:
+            if last is None or not isinstance(exp_last, dict) or not isinstance(exp_last.get("sha256"), str) or exp_last["sha256"] != last.sha256:
                 return False
         exp_video = expected.get("video")
         if exp_video is None:
             if video is not None:
                 return False
         else:
-            if video is None or exp_video.get("sha256") != video.sha256:
+            if video is None or not isinstance(exp_video, dict) or not isinstance(exp_video.get("sha256"), str) or exp_video["sha256"] != video.sha256:
                 return False
         return True
 
     def _ensure_frozen_inputs_unlocked(self, op: dict, operation_id: str) -> None:
-        """Reconstruct missing frozen binaries UNLOCKED only when live source digests match."""
+        """Reconstruct missing frozen binaries UNLOCKED only when complete SHA-256 digests match."""
         frozen = json.loads(op["frozen_refs_json"])
         folder = self.inputs / operation_id
         need_refs = any(not (folder / f"image{i}.bin").is_file() for i in range(frozen["count"]))
@@ -567,24 +601,24 @@ class Operations:
         need_video = frozen["video"] and not (folder / "video.mp4").is_file()
         if not (need_refs or need_last or need_video):
             return
+        if not self._has_complete_digests(frozen):
+            # Legacy v0.10.0 records without content digests MUST fail closed instead of substituting current slots.
+            raise HarnessError(
+                "media_invalid",
+                message="原始冻结素材已缺失且缺少内容摘要校验，请重新发起生成确认",
+                details={"reason": "frozen_input_unverifiable", "operation_id": operation_id},
+            )
         spec = json.loads(op["spec_json"])
         mask_id = spec.pop("mask_id", None)
         snapshot = self._snapshot_sources(spec, mask_id)
         _, refs, last, video = self._prepare_sources_unlocked(snapshot)
         try:
-            expected_digests = frozen.get("digests")
-            if isinstance(expected_digests, dict):
-                if not self._digests_match(expected_digests, refs, last, video):
-                    raise HarnessError(
-                        "media_invalid",
-                        details={"reason": "frozen_input_changed", "operation_id": operation_id},
-                    )
-            else:
-                if len(refs) != frozen["count"] or bool(last) != bool(frozen["last"]) or bool(video) != bool(frozen["video"]):
-                    raise HarnessError(
-                        "media_invalid",
-                        details={"reason": "frozen_input_changed", "operation_id": operation_id},
-                    )
+            expected_digests = frozen["digests"]
+            if not self._digests_match(expected_digests, refs, last, video):
+                raise HarnessError(
+                    "media_invalid",
+                    details={"reason": "frozen_input_changed", "operation_id": operation_id},
+                )
             _, stage_dir = self._stage_frozen_unlocked(operation_id, refs, last, video)
             if stage_dir is not None:
                 dest_dir = private_dir(folder)
@@ -1174,7 +1208,7 @@ class Operations:
         if any(p.get("loras") and studio._lora_key(p) not in checks for _, p in jobs):
             checks.update(studio.prefetch_lora_checks(p for _, p in jobs if p.get("loras")))
 
-        # Phase 3 (commit): rank 5 (op_lock) -> rank 30 (studio._lock) -> rank 50 (store.transaction).
+        # Phase 3a (short reservation): revalidate item states and reserve job IDs without holding locks across enqueue/staging.
         reconcile_after_error = False
         stale_snapshot: tuple[dict, list[dict]] | None = None
         captured_cancel_reason: str | None = None
@@ -1188,51 +1222,56 @@ class Operations:
                 if len(studio._queue) + len(captured_targets) > LIMITS["queue_max"]:
                     raise HarnessError("queue_full")
 
-                with self.store.transaction() as db:
-                    cur_op, cur_items = self._rows(db, operation_id)
-                    cur_by_key = {row["item_key"]: row for row in cur_items}
-                    captured_cancel_reason = cur_op.get("cancel_reason")
-                    # Revalidate captured item states before reserving IDs.
-                    for item in captured_targets:
-                        live = cur_by_key.get(item["item_key"])
-                        if (
-                            not live
-                            or live["state"] != item["state"]
-                            or live["job_id"] != item["job_id"]
-                            or int(live.get("retry_count") or 0) != int(item.get("retry_count") or 0)
-                        ):
-                            stale_snapshot = (cur_op, cur_items)
-                            break
-                    if stale_snapshot is None:
-                        now = _now()
-                        for item, (job_id, _) in zip(captured_targets, jobs, strict=True):
-                            next_retries = int(item.get("retry_count") or 0) + (1 if retry else 0)
-                            db.execute(
-                                """UPDATE operation_items
-                                   SET job_id=?,state='unknown',error=NULL,error_detail=NULL,retry_count=?,updated_at=?
-                                   WHERE operation_id=? AND item_key=? AND state=?""",
-                                (job_id, next_retries, now, operation_id, item["item_key"], item["state"]),
-                            )
-                        if retry:
-                            db.execute("UPDATE operations SET cancel_reason=NULL WHERE operation_id=?", (operation_id,))
-                        self._aggregate_db(db, *self._rows(db, operation_id))
-
+            with self.store.transaction() as db:
+                cur_op, cur_items = self._rows(db, operation_id)
+                cur_by_key = {row["item_key"]: row for row in cur_items}
+                captured_cancel_reason = cur_op.get("cancel_reason")
+                # Revalidate captured item states before reserving IDs.
+                for item in captured_targets:
+                    live = cur_by_key.get(item["item_key"])
+                    if (
+                        not live
+                        or live["state"] != item["state"]
+                        or live["job_id"] != item["job_id"]
+                        or int(live.get("retry_count") or 0) != int(item.get("retry_count") or 0)
+                    ):
+                        stale_snapshot = (cur_op, cur_items)
+                        break
                 if stale_snapshot is None:
-                    try:
-                        studio.enqueue_frozen(jobs, refs, last, video, lora_checks=checks, grab=grab, wait_for_gpu=wait_for_gpu)
-                    except Exception as exc:
-                        enqueue_exc = exc
+                    now = _now()
+                    for item, (job_id, _) in zip(captured_targets, jobs, strict=True):
+                        next_retries = int(item.get("retry_count") or 0) + (1 if retry else 0)
+                        db.execute(
+                            """UPDATE operation_items
+                               SET job_id=?,state='unknown',error=NULL,error_detail=NULL,retry_count=?,updated_at=?
+                               WHERE operation_id=? AND item_key=? AND state=?""",
+                            (job_id, next_retries, now, operation_id, item["item_key"], item["state"]),
+                        )
+                    if retry:
+                        db.execute("UPDATE operations SET cancel_reason=NULL WHERE operation_id=?", (operation_id,))
+                    self._aggregate_db(db, *self._rows(db, operation_id))
 
-            if enqueue_exc is not None:
-                # studio._lock released; distinguish pre-commit failure from post-durable-commit error.
-                durable = any(studio.find_job(jid) is not None for jid, _ in jobs)
-                if durable:
-                    reconcile_after_error = True
-                    studio.log(f"操作 {operation_id} 队列已提交但后续通知异常 ({type(enqueue_exc).__name__})")
-                else:
+        if stale_snapshot is not None:
+            return self._public(*stale_snapshot)
+
+        # Phase 3b (UNLOCKED): enqueue & reference staging execute with zero Operations/Studio/Gallery/SQLite locks held.
+        try:
+            studio.enqueue_frozen(jobs, refs, last, video, lora_checks=checks, grab=grab, wait_for_gpu=wait_for_gpu)
+        except Exception as exc:
+            enqueue_exc = exc
+
+        # Phase 3c: roll back failed pre-commit reservations, or reconcile post-commit / concurrent cancellation.
+        if enqueue_exc is not None:
+            durable = any(studio.find_job(jid) is not None for jid, _ in jobs)
+            if durable:
+                reconcile_after_error = True
+                studio.log(f"操作 {operation_id} 队列已提交但后续通知异常 ({type(enqueue_exc).__name__})")
+            else:
+                with self._op_lock(operation_id):
                     with self.store.transaction() as db:
+                        rolled_back = 0
                         for item, (reserved_jid, _) in zip(captured_targets, jobs, strict=True):
-                            db.execute(
+                            cur = db.execute(
                                 """UPDATE operation_items
                                    SET job_id=?,state=?,round_id=?,error=?,error_detail=?,retry_count=?,updated_at=?
                                    WHERE operation_id=? AND item_key=? AND job_id=? AND state='unknown'""",
@@ -1242,26 +1281,41 @@ class Operations:
                                     item["updated_at"], operation_id, item["item_key"], reserved_jid,
                                 ),
                             )
-                        db.execute(
-                            "UPDATE operations SET cancel_reason=? WHERE operation_id=?",
-                            (captured_cancel_reason, operation_id),
-                        )
+                            rolled_back += cur.rowcount
+                        if rolled_back == len(captured_targets):
+                            db.execute(
+                                "UPDATE operations SET cancel_reason=? WHERE operation_id=?",
+                                (captured_cancel_reason, operation_id),
+                            )
                         self._aggregate_db(db, *self._rows(db, operation_id))
-                    if isinstance(enqueue_exc, HarnessError):
-                        raise enqueue_exc
-                    if isinstance(enqueue_exc, LoraMismatch):
-                        raise HarnessError("invalid_argument", message=str(enqueue_exc), details={"fields": ["loras"]}) from enqueue_exc
-                    if isinstance(enqueue_exc, StateConflict):
-                        raise HarnessError("busy", message=str(enqueue_exc)) from enqueue_exc
-                    if isinstance(enqueue_exc, ValueError):
-                        raise HarnessError("media_invalid", details={"reason": str(enqueue_exc)} if str(enqueue_exc) else None) from enqueue_exc
-                    raise HarnessError("internal_error") from enqueue_exc
+                if isinstance(enqueue_exc, HarnessError):
+                    raise enqueue_exc
+                if isinstance(enqueue_exc, LoraMismatch):
+                    raise HarnessError("invalid_argument", message=str(enqueue_exc), details={"fields": ["loras"]}) from enqueue_exc
+                if isinstance(enqueue_exc, StateConflict):
+                    with studio._lock:
+                        queue_full = len(studio._queue) + len(captured_targets) > LIMITS["queue_max"]
+                    if queue_full:
+                        raise HarnessError("queue_full") from enqueue_exc
+                    raise HarnessError("busy", message=str(enqueue_exc)) from enqueue_exc
+                if isinstance(enqueue_exc, ValueError):
+                    raise HarnessError("media_invalid", details={"reason": str(enqueue_exc)} if str(enqueue_exc) else None) from enqueue_exc
+                raise HarnessError("internal_error") from enqueue_exc
 
-            if stale_snapshot is not None:
-                return self._public(*stale_snapshot)
-            if reconcile_after_error:
-                self._reconcile_operation(operation_id)
-                return self.get(operation_id)
+        # If a concurrent cancel() marked any reserved item canceled during unlocked enqueue, cancel the queued job now.
+        canceled_jids: list[str] = []
+        reserved_jids = {jid for jid, _ in jobs}
+        with self._op_lock(operation_id):
+            with self.store.transaction() as db:
+                _, cur_items = self._rows(db, operation_id)
+                canceled_jids = [
+                    row["job_id"] for row in cur_items
+                    if row["job_id"] in reserved_jids and row["state"] == "canceled"
+                ]
+        for jid in canceled_jids:
+            studio.cancel_job(jid)
+        if reconcile_after_error:
+            self._reconcile_operation(operation_id)
         return self.get(operation_id)
 
     def cancel(self, operation_id, *, reason: str = "user_canceled"):

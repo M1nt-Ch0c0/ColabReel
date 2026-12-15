@@ -478,9 +478,10 @@ class HarnessRuntimeTests(unittest.TestCase):
 
             def fail_after_started(fn, *args):
                 nonlocal calls
-                calls += 1
-                if calls >= 2:
-                    raise RuntimeError("closed")
+                if args and isinstance(args[0], dict) and "type" in args[0]:
+                    calls += 1
+                    if calls >= 2:
+                        raise RuntimeError("closed")
                 return real_call_soon(fn, *args)
 
             with patch.object(loop, "call_soon_threadsafe", side_effect=fail_after_started):

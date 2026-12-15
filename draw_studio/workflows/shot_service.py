@@ -5,7 +5,6 @@ import copy
 import json
 import secrets
 import time
-from collections import defaultdict
 from typing import Annotated, Literal
 from urllib.parse import quote
 

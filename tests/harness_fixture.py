@@ -14,7 +14,6 @@ from fastapi import FastAPI, WebSocket
 import websockets
 
 from draw_studio.runtime import Runtime
-from draw_studio.workflows.agent_tools import TOOLS
 from tests.http_fixture import serving
 
 
@@ -61,6 +60,8 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
         connected=threading.Event(),
         requests=[],
         turn_notes=[],
+        hello_ack=None,
+        registered_tools=[],
         tools=[],
         models=[],
         commands=[],
@@ -204,7 +205,12 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                     {"role": "user", "content": message},
                 ]
                 state.requests.append(full_msgs)
-                state.tools.append([*TOOLS.keys(), "skill", "working_directory", "test_counter"])
+                studio_tool_names = [
+                    str(tool["name"])
+                    for tool in state.registered_tools
+                    if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+                ]
+                state.tools.append([*studio_tool_names, "skill", "working_directory", "test_counter"])
 
                 cancel_ev = threading.Event()
                 with state.cancel_lock:
@@ -417,6 +423,8 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                 ack = json.loads(await sock.recv())
                 if not ack.get("ok"):
                     raise RuntimeError(f"Fixture bridge rejected hello: {ack}")
+                state.hello_ack = ack
+                state.registered_tools = list(ack.get("tools") or [])
                 loop = asyncio.get_running_loop()
 
                 def tool(session_id, name, args, turn_epoch=1):

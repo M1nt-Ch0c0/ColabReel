@@ -14,7 +14,9 @@ from . import (
     keyframe_items,
     load_keyframe_blob,
     match_item_for_scene,
+    reconcile_scene_job,
     safe_int,
+    scene_job_fingerprint,
     select_scenes,
     upstream_video_shots,
     video_images,
@@ -52,6 +54,7 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
     else:
         scenes = script_scenes or pr_items or kf_items or list(upstream.values())
         total = max(len(pr_items), len(kf_items), len(scenes), 1)
+    existing_jobs = engine._get_step_scene_jobs(run["id"], step["id"]) if hasattr(engine, "_get_step_scene_jobs") else {}
     items: list[dict[str, Any]] = []
     round_ids: list[str] = []
 
@@ -65,6 +68,8 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
         pr = match_item_for_scene(pr_items, sc_idx, idx, explicit_scene=target_scene is not None)
         if target_scene is None and pr.get("scene_index") is not None:
             sc_idx = safe_int(pr.get("scene_index"), sc_idx, low=1)
+        scene_key = f"{idx + 1}:{sc_idx}"
+        prev_entry = existing_jobs.get(scene_key)
         kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
         title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
         engine._set_step_progress(run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}")
@@ -82,19 +87,30 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
 
         # auto_chain extracts the previous segment's last frame as this segment's first frame.
         if auto_chain["enabled"] and wf != "t2va" and not kf_rid and kf_blob is None and upstream:
-            prev_shot = (
-                next(iter(upstream.values()))
-                if len(upstream) == 1
-                else (upstream.get(sc_idx - 1) or upstream.get(sc_idx) or list(upstream.values())[-1])
-            )
-            prev_vid_rid = str((prev_shot or {}).get("round_id") or "")
-            found_prev = engine.store.media_path(prev_vid_rid) if prev_vid_rid else None
-            if not found_prev or found_prev[0] != "video":
-                raise ValueError(f"auto_chain 未找到上游视频片段 {prev_vid_rid or '(空)'}")
-            kf_rid = str(media.video_frame(engine.store, prev_vid_rid, found_prev[1], "last", 0.0))
-            engine._append_run_log(run, f"auto_chain 已从上游片段 {prev_vid_rid} 抽取末帧 {kf_rid} 作为第 {sc_idx} 镜首帧")
+            reused_kf = str((prev_entry or {}).get("keyframe_round_id") or "") if isinstance(prev_entry, dict) else ""
+            found_reused = engine.store.media_path(reused_kf) if reused_kf else None
+            if found_reused and found_reused[0] == "image":
+                kf_rid = reused_kf
+            else:
+                prev_shot = (
+                    next(iter(upstream.values()))
+                    if len(upstream) == 1
+                    else (upstream.get(sc_idx - 1) or upstream.get(sc_idx) or list(upstream.values())[-1])
+                )
+                prev_vid_rid = str((prev_shot or {}).get("round_id") or "")
+                found_prev = engine.store.media_path(prev_vid_rid) if prev_vid_rid else None
+                if not found_prev or found_prev[0] != "video":
+                    raise ValueError(f"auto_chain 未找到上游视频片段 {prev_vid_rid or '(空)'}")
+                kf_rid = str(media.video_frame(engine.store, prev_vid_rid, found_prev[1], "last", 0.0))
+                engine._append_run_log(run, f"auto_chain 已从上游片段 {prev_vid_rid} 抽取末帧 {kf_rid} 作为第 {sc_idx} 镜首帧")
 
-        reference = video_reference(cfg, upstream, sc_idx, pr)
+        reference = video_reference(
+            cfg,
+            upstream,
+            sc_idx,
+            pr,
+            allow_previous_fallback=bool(auto_chain["enabled"]),
+        )
         clip_id = reference.get("video_round_id")
         task = (reference.get("video_task") or "edit") if clip_id else None
         sources = (extra_refs or (reference.get("extra_ref_sources") if clip_id else [])) if use_extra_refs else []
@@ -135,14 +151,50 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
             held_only=True,
             runtime_endpoint=cfg.get("runtime_endpoint", ""),
         )
-        created = engine.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs, last_ref=tail)
-        job_id = created[0]["id"]
-        done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
-        if done.get("status") == "canceled":
-            raise JobCanceled()
-        if done.get("status") != "done" or not done.get("round_id"):
-            raise RuntimeError(f"第 {idx + 1} 镜视频生成失败：{done.get('error') or done.get('status')}")
-        rid = str(done["round_id"])
+        fp = scene_job_fingerprint(payload, ref_blobs, tail)
+        rid, seed_val, attach_job_id = reconcile_scene_job(
+            engine, prev_entry, expected_kind="video", fingerprint=fp,
+        )
+        if rid is None:
+            if attach_job_id is not None:
+                job_id = attach_job_id
+            else:
+                created = engine.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs, last_ref=tail)
+                job_id = created[0]["id"]
+                if hasattr(engine, "_record_step_scene_job"):
+                    engine._record_step_scene_job(
+                        run["id"],
+                        step["id"],
+                        scene_key,
+                        {
+                            "job_id": job_id,
+                            "round_id": None,
+                            "scene_index": sc_idx,
+                            "keyframe_round_id": kf_rid,
+                            "fingerprint": fp,
+                        },
+                    )
+            done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
+            if done.get("status") == "canceled":
+                raise JobCanceled()
+            if done.get("status") != "done" or not done.get("round_id"):
+                raise RuntimeError(f"第 {idx + 1} 镜视频生成失败：{done.get('error') or done.get('status')}")
+            rid = str(done["round_id"])
+            seed_val = done.get("seed")
+            if hasattr(engine, "_record_step_scene_job"):
+                engine._record_step_scene_job(
+                    run["id"],
+                    step["id"],
+                    scene_key,
+                    {
+                        "job_id": job_id,
+                        "round_id": rid,
+                        "scene_index": sc_idx,
+                        "keyframe_round_id": kf_rid,
+                        "fingerprint": fp,
+                        "seed": seed_val,
+                    },
+                )
         round_ids.append(rid)
         items.append({
             "scene_index": sc_idx,
@@ -150,7 +202,7 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
             "keyframe_round_id": kf_rid,
             "prompt": prompt[:400],
             "round_id": rid,
-            "seed": done.get("seed"),
+            "seed": seed_val,
         })
 
     return {"items": items, "round_ids": round_ids, "count": len(items)}

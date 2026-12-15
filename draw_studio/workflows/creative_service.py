@@ -1,6 +1,7 @@
 """Creative only adapters for media, references, presets and generation."""
 from __future__ import annotations
 
+import os
 import re
 import time
 from typing import Annotated, Any, Literal
@@ -12,7 +13,7 @@ from ..errors import StateConflict
 from ..generation.catalog import COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS
 from ..generation.parameters import normalize_job, normalize_loras, parse_model_link
 from .harness_errors import HarnessError, invalid_argument
-from .operation_service import MaskId, MaskInput, round_media
+from .operation_service import MaskId, MaskInput, _read_fd_bounded, round_media
 from .shot_service import RoundId
 from .watch import watch_until
 
@@ -131,17 +132,6 @@ class ComposerContext(GenerationSpec):
         return out
 
 
-class ComposerPatch(BaseModel):
-    workspace: Mode
-    base_revision: str | None
-    changes: GenerationSpec
-
-
-class MaskEditorHint(BaseModel):
-    source_id: RoundId
-    mask_id: MaskId | None = None
-
-
 class MediaEdit(StrictInput):
     op: Literal["crop", "extract_frame", "clip_video"]
     round_id: RoundId
@@ -199,20 +189,36 @@ def references(runtime, data: ReferencesAction):
     if not slot:
         raise invalid_argument("修改参考素材需要指定槽位", "slot",
                                hint="首帧或有序参考图用 first，尾帧用 last，视频用 video。追加图片用 slot=first, append=true")
-    with studio._lock:
-        try:
-            if op == "use_round" and data.round_id:
-                with runtime.store._lock:
-                    if data.reference_id:
-                        if slot != "first" or data.append is not None:
-                            raise invalid_argument("原位替换仅适用于 first 槽，需省略 append", "slot", "append")
+    try:
+        if op == "use_round" and data.round_id:
+            if data.reference_id:
+                if slot != "first" or data.append is not None:
+                    raise invalid_argument("原位替换仅适用于 first 槽，需省略 append", "slot", "append")
+                fd = -1
+                try:
+                    with runtime.store._lock:
                         path = round_media(runtime.store, data.round_id, "image")
-                        studio.replace_ref(data.reference_id, path.read_bytes(), f"round:{data.round_id}")
-                    else:
-                        if slot != "first" and data.append is not None:
-                            raise invalid_argument("只有 first 槽支持 append", "append")
-                        studio.use_round(data.round_id, slot, append=bool(data.append))
-            elif op in ("remove", "clear") and not data.round_id and data.append is None:
+                        try:
+                            fd = os.open(path, os.O_RDONLY)
+                        except OSError as exc:
+                            raise HarnessError("media_invalid") from exc
+                    raw = _read_fd_bounded(fd, LIMITS["upload_max_mb"] * 1048576)
+                finally:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                studio.replace_ref(data.reference_id, raw, f"round:{data.round_id}")
+            else:
+                if slot != "first" and data.append is not None:
+                    raise invalid_argument("只有 first 槽支持 append", "append")
+                expected_kind = "video" if slot == "video" else "image"
+                with runtime.store._lock:
+                    round_media(runtime.store, data.round_id, expected_kind)
+                studio.use_round(data.round_id, slot, append=bool(data.append))
+        elif op in ("remove", "clear") and not data.round_id and data.append is None:
+            with studio._lock:
                 if slot == "video":
                     entry = studio.refs_report().get("video")
                     if op == "remove" and (not data.reference_id or not entry):
@@ -230,15 +236,15 @@ def references(runtime, data: ReferencesAction):
                     studio.clear_ref(slot)
                 else:
                     raise invalid_argument(f"{slot} 槽的 {op} 操作无需 reference_id", "reference_id")
-            else:
-                raise invalid_argument(f"{op} 的参考素材参数无效", "op", "round_id", "slot")
-        except HarnessError:
-            raise
-        except StateConflict as exc:
-            raise HarnessError("revision_conflict") from exc
-        except (RuntimeError, ValueError, OSError) as exc:
-            raise HarnessError("media_invalid") from exc
-        return studio.refs_report()
+        else:
+            raise invalid_argument(f"{op} 的参考素材参数无效", "op", "round_id", "slot")
+    except HarnessError:
+        raise
+    except StateConflict as exc:
+        raise HarnessError("revision_conflict") from exc
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise HarnessError("media_invalid") from exc
+    return studio.refs_report()
 
 
 class LibraryAction(StrictInput):

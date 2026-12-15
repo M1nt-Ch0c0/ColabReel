@@ -1069,12 +1069,16 @@ class StudioV3Tests(unittest.TestCase):
         img_s1 = make_png(256, 256, (250, 10, 10))
         img_s2 = make_png(256, 256, (10, 10, 250))
 
-        def fake_search(q: str, limit: int = 10):
+        seen_transports: list[object] = []
+
+        def fake_search(q: str, limit: int = 10, **kwargs):
+            seen_transports.append(kwargs.get("transport"))
             if "lantern" in q:
                 return [{"url": "https://commons.example/s1_a.png", "alt": "lantern", "page_url": "https://commons.example/1"}]
             return [{"url": "https://commons.example/s2_a.png", "alt": "sunset", "page_url": "https://commons.example/2"}]
 
         def fake_fetch(url: str, **kwargs):
+            seen_transports.append(kwargs.get("transport"))
             return (img_s1 if "s1_" in url else img_s2), "image/png", url
 
         seen_refs: list[list[bytes]] = []
@@ -1096,6 +1100,8 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual([it["ref_count"] for it in done["step_states"]["keyframes"]["output"]["items"]], [2, 2])
         self.assertEqual(seen_refs[0], [img_s1, char_png])
         self.assertEqual(seen_refs[1], [img_s2, char_png])
+        self.assertTrue(seen_transports)
+        self.assertTrue(all(t is self.studio.proxies for t in seen_transports))
 
     def test_h3_prompt_normalizes_chinese_alignment_headers(self) -> None:
         from draw_studio.workflows.prompt_rules import build_rewrite_prompt, normalize_h3_prompt
@@ -1171,6 +1177,8 @@ class StudioV3Tests(unittest.TestCase):
             "http://0/",
             "http://100.64.0.1/",
             "http://[::ffff:100.64.0.1]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::10.0.0.1]/",
             "https://user:pass@example.com/image.png",
         ]
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5h://127.0.0.1:1080", "HTTP_PROXY": "socks5h://127.0.0.1:1080"}, clear=False):
@@ -1378,6 +1386,202 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual(seen_payloads[1].get("mode"), "video")
         self.assertEqual(seen_payloads[1].get("workflow_run_id"), run["id"])
         self.assertEqual(seen_payloads[1].get("workflow_step_id"), "videos")
+
+    def test_video_stitch_fails_explicitly_with_missing_clip_ids(self) -> None:
+        """W1-P1-23: video_stitch fails listing missing clip IDs instead of silently shortening."""
+        v1 = self.store.save(self.tmp / "c1.mp4" if (self.tmp / "c1.mp4").exists() else self._make_tiny_mp4("c1.mp4"), "video", {"prompt": "clip1"})
+        run = self.wf.create_run({
+            "topic": "Missing clip",
+            "workflow": {
+                "name": "Missing Clip Stitch",
+                "steps": [
+                    {"id": "stitch", "type": "video_stitch", "config": {"clips_from": [], "clip_round_ids": [v1, "9999", "8888"]}},
+                ],
+            },
+        })
+        self.wf.start_run(run["id"])
+        after = self._wait_run_not_running(run["id"])
+        self.assertEqual(after["status"], "error")
+        self.assertIn("9999", after["step_states"]["stitch"]["error"])
+        self.assertIn("8888", after["step_states"]["stitch"]["error"])
+
+    def _make_tiny_mp4(self, name: str) -> Path:
+        p = self.tmp / name
+        p.write_bytes(b"\x00\x00\x00\x20ftypisom" + (b"\x01" * 1024))
+        return p
+
+    def test_upload_asset_rejects_truncated_jpeg(self) -> None:
+        """W1-P2-02: validate_upload_image runs bounded img.load() so truncated JPEGs are rejected."""
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (120, 80, 40)).save(buf, format="JPEG", quality=90)
+        full_jpeg = buf.getvalue()
+        truncated_jpeg = full_jpeg[: len(full_jpeg) // 2]
+        run = self.wf.create_run({
+            "topic": "Truncated JPEG",
+            "workflow": {"name": "Upload", "steps": [{"id": "assets", "type": "asset_input"}]},
+        })
+        with self.assertRaises(ValueError):
+            self.wf.upload_asset(run["id"], truncated_jpeg, step_id="assets", label="trunc")
+
+    def test_legacy_scene_index_and_v010_rollback_fields_preserved(self) -> None:
+        """W1-P2-03: scene_index='' normalizes to None; disk lint/pose_guard/scene_lock survive round-trip."""
+        from draw_studio.workflows.definitions import normalize_workflow_def
+
+        wf = normalize_workflow_def({
+            "name": "Empty Scene Index",
+            "steps": [{"id": "ig", "type": "image_gen", "config": {"scene_index": ""}}],
+        })
+        self.assertIsNone(wf["steps"][0]["config"]["scene_index"])
+
+        run = self.wf.create_run({
+            "topic": "Legacy v0.10.0",
+            "workflow": {
+                "name": "Rollback",
+                "steps": [
+                    {"id": "ig", "type": "image_gen"},
+                    {"id": "hp", "type": "h3_prompt", "config": {"keyframe_from": "ig"}},
+                ],
+            },
+        })
+        # Inject v0.10.0 legacy fields directly onto run.json on disk.
+        run_path = self.wf._run_file(run["id"])
+        raw = json.loads(run_path.read_text(encoding="utf-8"))
+        raw["workflow"]["steps"][0]["config"]["lint"] = {"enabled": True, "block": False}
+        raw["workflow"]["steps"][0]["config"]["pose_guard"] = {"enabled": True}
+        raw["workflow"]["steps"][0]["config"]["scene_index"] = ""
+        raw["workflow"]["steps"][1]["config"]["scene_lock"] = {"enabled": True, "source": "first_frame"}
+        run_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+        loaded = self.wf.get_run(run["id"])
+        self.assertIsNone(loaded["workflow"]["steps"][0]["config"]["scene_index"])
+        self.assertEqual(loaded["workflow"]["steps"][0]["config"]["lint"], {"enabled": True, "block": False})
+        self.assertEqual(loaded["workflow"]["steps"][0]["config"]["pose_guard"], {"enabled": True})
+        self.assertEqual(loaded["workflow"]["steps"][1]["config"]["scene_lock"], {"enabled": True, "source": "first_frame"})
+
+        updated = self.wf.update_run_config(run["id"], {"topic": "Updated Topic", "workflow": loaded["workflow"]})
+        self.assertEqual(updated["workflow"]["steps"][0]["config"]["lint"], {"enabled": True, "block": False})
+        self.assertEqual(updated["workflow"]["steps"][0]["config"]["pose_guard"], {"enabled": True})
+        self.assertEqual(updated["workflow"]["steps"][1]["config"]["scene_lock"], {"enabled": True, "source": "first_frame"})
+
+    def test_multi_scene_video_reference_requires_exact_match_unless_auto_chain(self) -> None:
+        """W1-P2-04: Multi-scene video_reference fails on missing scene unless allow_previous_fallback=True."""
+        from draw_studio.workflows.steps import video_reference
+
+        shots = {
+            1: {"scene_index": 1, "round_id": "001"},
+            2: {"scene_index": 2, "round_id": "002"},
+        }
+        cfg = {"workflow": "ref2va", "video_task": "edit"}
+        self.assertEqual(video_reference(cfg, shots, 2)["video_round_id"], "002")
+        with self.assertRaises(ValueError):
+            video_reference(cfg, shots, 3)
+        self.assertEqual(video_reference(cfg, shots, 3, allow_previous_fallback=True)["video_round_id"], "002")
+
+    def test_web_assets_search_wikimedia_forwards_transport_and_route(self) -> None:
+        """W1-P1-11: search_wikimedia_images forwards transport/route into fetch_public_bytes."""
+        from draw_studio.workflows import web_assets
+
+        sentinel_transport = object()
+        sentinel_route = object()
+        captured: dict[str, object] = {}
+
+        def fake_fetch(url: str, **kwargs):
+            captured["url"] = url
+            captured["transport"] = kwargs.get("transport")
+            captured["route"] = kwargs.get("route")
+            return b'{"query":{"pages":{}}}', "application/json", url
+
+        with mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch):
+            res = web_assets.search_wikimedia_images(
+                "white clay statue",
+                limit=5,
+                transport=sentinel_transport,  # type: ignore[arg-type]
+                route=sentinel_route,  # type: ignore[arg-type]
+            )
+        self.assertEqual(res, [])
+        self.assertIs(captured["transport"], sentinel_transport)
+        self.assertIs(captured["route"], sentinel_route)
+
+    def test_workflow_restart_reconciles_persisted_scene_jobs_without_duplicate_enqueue(self) -> None:
+        """W1-P1-08: Persisted per-scene job_id reconciles queued/gallery results on restart without duplicate GPU jobs."""
+        run = self.wf.create_run({
+            "topic": "Restart dedup",
+            "workflow": {
+                "name": "Restart Dedup",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                    {"id": "keyframes", "type": "image_gen", "config": {"scenes_from": "script"}},
+                ],
+            },
+        })
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [
+                {"index": 1, "title": "S1", "keyframe_prompt": "harbor dawn"},
+                {"index": 2, "title": "S2", "keyframe_prompt": "harbor dusk"},
+            ],
+        })
+
+        submitted_prompts: list[str] = []
+        created_jobs: dict[str, dict] = {}
+
+        def fake_enqueue(payload, ref_blobs=None, last_ref=None):
+            jid = f"j{len(submitted_prompts) + 1:024x}"
+            submitted_prompts.append(payload["prompt"])
+            created_jobs[jid] = {"id": jid, "status": "queued", "payload": dict(payload)}
+            return [{"id": jid}]
+
+        call_no = {"n": 0}
+
+        def crash_on_second_wait(jid, *, cancel_check=None, timeout=7200):
+            call_no["n"] += 1
+            if call_no["n"] == 1:
+                # Scene 1 completes and saves to gallery.
+                p = self.tmp / f"{jid}.png"
+                p.write_bytes(make_png(128, 128, (30, 60, 90)))
+                rid = self.store.save(p, "image", {"prompt": "harbor dawn", "job_id": jid})
+                created_jobs[jid].update(status="done", round_id=rid, seed=11)
+                return dict(created_jobs[jid])
+            if call_no["n"] == 2:
+                # Simulate crash while Scene 2's job is still running in queue!
+                created_jobs[jid]["status"] = "running"
+                raise RuntimeError("simulated crash during wait")
+            # On resume, Scene 2 attaches to the existing job and finishes without re-enqueuing!
+            p = self.tmp / f"{jid}.png"
+            p.write_bytes(make_png(128, 128, (90, 60, 30)))
+            rid = self.store.save(p, "image", {"prompt": "harbor dusk", "job_id": jid})
+            created_jobs[jid].update(status="done", round_id=rid, seed=22)
+            return dict(created_jobs[jid])
+
+        with mock.patch.object(self.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
+             mock.patch.object(self.studio, "wait_for_job", side_effect=crash_on_second_wait), \
+             mock.patch.object(self.studio, "find_job", side_effect=lambda jid: created_jobs.get(jid)):
+            self.wf.start_run(run["id"], from_step_id="keyframes")
+            failed = self._wait_run_not_running(run["id"])
+            self.assertEqual(failed["status"], "error")
+            self.assertEqual(len(submitted_prompts), 2)
+
+            # Emulate server crash recovery leaving the running step paused/pending with persisted scene_jobs.
+            with self.wf._lock:
+                raw_run = self.wf._read_run_locked(run["id"], sync_shots=False)
+                raw_run["status"] = "running"
+                raw_run["step_states"]["keyframes"]["status"] = "running"
+                self.wf._write_run_locked(raw_run)
+            self.wf._recover_interrupted_runs()
+            recovered = self.wf.get_run(run["id"])
+            self.assertEqual(recovered["status"], "paused")
+            self.assertEqual(recovered["step_states"]["keyframes"]["status"], "pending")
+            self.assertIn("1:1", recovered["step_states"]["keyframes"].get("scene_jobs", {}))
+            self.assertIn("2:2", recovered["step_states"]["keyframes"].get("scene_jobs", {}))
+
+            # Resume: Scene 1 reuses saved gallery round & Scene 2 attaches to running job -> ZERO duplicate enqueues!
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+            self.assertEqual(done["status"], "done", done["error"])
+            self.assertEqual(len(submitted_prompts), 2)
+            self.assertEqual(done["step_states"]["keyframes"]["output"]["count"], 2)
 
 
 if __name__ == "__main__":

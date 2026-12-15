@@ -2,12 +2,25 @@
 from __future__ import annotations
 
 import re
-import sqlite3
 import threading
 import time
 
 from .agent_tools import TOOLS
-from .harness_errors import HARNESS_ERROR_CODES
+from .harness_errors import AGENT_ERROR_CODES
+
+_SQLITE_INT64_MAX = (1 << 63) - 1
+
+
+def _clamp_token_count(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    try:
+        n = int(value)
+    except (ValueError, OverflowError):
+        return 0
+    if n <= 0:
+        return 0
+    return min(n, _SQLITE_INT64_MAX)
 
 
 def safe_model(name, secrets=()):
@@ -16,29 +29,6 @@ def safe_model(name, secrets=()):
             and not any(isinstance(secret, str) and secret and secret in name for secret in secrets)):
         return name
     return ""
-
-
-def cache_usage(usage):
-    """Normalize aggregate usage supplied by the pinned SDK and compatible model providers."""
-    if not isinstance(usage, dict):
-        return None
-
-    def number(source, *names):
-        return next((source[name] for name in names if type(source.get(name)) is int and 0 <= source[name] <= 10**9), None)
-
-    hit = number(usage, "cacheReadTokens", "prompt_cache_hit_tokens", "cache_hit_tokens", "cacheRead",
-                 "cache_read_input_tokens", "cachedContentTokenCount")
-    miss = number(usage, "prompt_cache_miss_tokens", "cache_miss_tokens")
-    details = usage.get("prompt_tokens_details")
-    if hit is None and isinstance(details, dict):
-        hit = number(details, "cached_tokens")
-    total = number(usage, "prompt_tokens", "promptTokenCount")
-    uncached = number(usage, "inputTokens", "input", "input_tokens")
-    if miss is None and total is not None:
-        miss = max(0, total - (hit or 0))
-    if miss is None and uncached is not None:
-        miss = uncached + (number(usage, "cacheWriteTokens", "cacheWrite", "cache_creation_input_tokens") or 0)
-    return None if hit is None and miss is None else (hit or 0, miss or 0)
 
 
 class TurnTelemetry:
@@ -64,8 +54,8 @@ class TurnTelemetry:
             if self.closed:
                 return
             if event["type"] == "_usage":
-                self.hit += event["hit"]
-                self.miss += event["miss"]
+                self.hit = min(_SQLITE_INT64_MAX, self.hit + _clamp_token_count(event.get("hit")))
+                self.miss = min(_SQLITE_INT64_MAX, self.miss + _clamp_token_count(event.get("miss")))
                 return
             call_id = event["call_id"]
             if event["ok"] is None:
@@ -90,11 +80,11 @@ class TurnTelemetry:
         try:
             self.last_metric_id = self.store.tool_metric(
                 turn_id=self.turn_id, conversation_key=self.scope, call_seq=sequence, model=self.model,
-                tool_name=name, op=op, ok=ok, error_code=None if ok else code if code in HARNESS_ERROR_CODES else "internal_error",
+                tool_name=name, op=op, ok=ok, error_code=None if ok else code if code in AGENT_ERROR_CODES else "internal_error",
                 retry_in_turn=int(retry), latency_ms=max(0, round(1000 * (time.monotonic() - started_at))),
                 proposal_id=proposal_id,
             )
-        except sqlite3.Error as exc:
+        except Exception as exc:
             self.log(f"助手统计写入失败 ({type(exc).__name__})")
 
     def record_model(self, model, key=None):
@@ -104,21 +94,27 @@ class TurnTelemetry:
         if not self.store:
             return
         with self.lock:
-            for call_id in list(self.started):
-                self._complete(call_id, False, error_code)
-            if self.hit or self.miss:
-                try:
-                    if self.last_metric_id is not None:
-                        self.store.tool_usage(self.last_metric_id, self.hit, self.miss)
-                    elif hasattr(self.store, "turn_usage"):
-                        self.store.turn_usage(
-                            turn_id=self.turn_id,
-                            conversation_key=self.scope,
-                            model=self.model,
-                            hit=self.hit,
-                            miss=self.miss,
-                            error_code=error_code if error_code in HARNESS_ERROR_CODES else None,
-                        )
-                except sqlite3.Error as exc:
-                    self.log(f"助手统计写入失败 ({type(exc).__name__})")
-            self.closed = True
+            try:
+                for call_id in list(self.started):
+                    self._complete(call_id, False, error_code)
+                hit = _clamp_token_count(self.hit)
+                miss = _clamp_token_count(self.miss)
+                if hit or miss:
+                    try:
+                        if self.last_metric_id is not None:
+                            self.store.tool_usage(self.last_metric_id, hit, miss)
+                        elif hasattr(self.store, "turn_usage"):
+                            self.store.turn_usage(
+                                turn_id=self.turn_id,
+                                conversation_key=self.scope,
+                                model=self.model,
+                                hit=hit,
+                                miss=miss,
+                                error_code=error_code if error_code in AGENT_ERROR_CODES else None,
+                            )
+                    except Exception as exc:
+                        self.log(f"助手统计写入失败 ({type(exc).__name__})")
+            except Exception as exc:
+                self.log(f"助手统计收尾失败 ({type(exc).__name__})")
+            finally:
+                self.closed = True

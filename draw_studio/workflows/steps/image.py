@@ -7,7 +7,15 @@ from ...errors import JobCanceled, StepCanceled
 from ...generation.catalog import DEFAULTS
 from ...generation.parameters import normalize_job
 from ..definitions import normalize_scene_index, render_template
-from . import collect_ref_blobs_from_sources, get_scenes, safe_int, select_scenes, template_ctx
+from . import (
+    collect_ref_blobs_from_sources,
+    get_scenes,
+    reconcile_scene_job,
+    safe_int,
+    scene_job_fingerprint,
+    select_scenes,
+    template_ctx,
+)
 
 
 def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
@@ -31,6 +39,7 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
     ref_sources = cfg.get("ref_sources") or []
     prompt_tpl = str(cfg.get("prompt_template") or "{{scene.keyframe_prompt}}")
     prefix = str(cfg.get("prompt_prefix") or "").strip()
+    existing_jobs = engine._get_step_scene_jobs(run["id"], step["id"]) if hasattr(engine, "_get_step_scene_jobs") else {}
     items: list[dict[str, Any]] = []
     round_ids: list[str] = []
 
@@ -38,6 +47,7 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
         if engine._cancel_event.is_set():
             raise StepCanceled()
         sc_idx = target_scene if target_scene is not None else safe_int(sc.get("index"), pos, low=1)
+        scene_key = f"{pos}:{sc_idx}"
         engine._set_step_progress(run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}")
         ctx = template_ctx(run, {"scene": sc})
         prompt = render_template(prompt_tpl, ctx).strip()
@@ -77,14 +87,38 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             held_only=True,
             runtime_endpoint=cfg.get("runtime_endpoint", ""),
         )
-        created = engine.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs)
-        job_id = created[0]["id"]
-        done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
-        if done.get("status") == "canceled":
-            raise JobCanceled()
-        if done.get("status") != "done" or not done.get("round_id"):
-            raise RuntimeError(f"第 {pos} 镜关键帧生成失败：{done.get('error') or done.get('status')}")
-        rid = str(done["round_id"])
+        fp = scene_job_fingerprint(payload, ref_blobs)
+        prev_entry = existing_jobs.get(scene_key)
+        rid, seed_val, attach_job_id = reconcile_scene_job(
+            engine, prev_entry, expected_kind="image", fingerprint=fp,
+        )
+        if rid is None:
+            if attach_job_id is not None:
+                job_id = attach_job_id
+            else:
+                created = engine.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs)
+                job_id = created[0]["id"]
+                if hasattr(engine, "_record_step_scene_job"):
+                    engine._record_step_scene_job(
+                        run["id"],
+                        step["id"],
+                        scene_key,
+                        {"job_id": job_id, "round_id": None, "scene_index": sc_idx, "fingerprint": fp},
+                    )
+            done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
+            if done.get("status") == "canceled":
+                raise JobCanceled()
+            if done.get("status") != "done" or not done.get("round_id"):
+                raise RuntimeError(f"第 {pos} 镜关键帧生成失败：{done.get('error') or done.get('status')}")
+            rid = str(done["round_id"])
+            seed_val = done.get("seed")
+            if hasattr(engine, "_record_step_scene_job"):
+                engine._record_step_scene_job(
+                    run["id"],
+                    step["id"],
+                    scene_key,
+                    {"job_id": job_id, "round_id": rid, "scene_index": sc_idx, "fingerprint": fp, "seed": seed_val},
+                )
         round_ids.append(rid)
         items.append({
             "scene_index": sc_idx,
@@ -92,7 +126,7 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             "prompt": prompt,
             "round_id": rid,
             "ref_count": len(ref_blobs),
-            "seed": done.get("seed"),
+            "seed": seed_val,
         })
 
     return {"items": items, "round_ids": round_ids, "count": len(items)}

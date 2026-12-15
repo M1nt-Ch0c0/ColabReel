@@ -285,7 +285,3 @@ class ToolBridge:
                     if self._ephemeral_in_flight[tracked_ephemeral_key] <= 0:
                         self._ephemeral_in_flight.pop(tracked_ephemeral_key, None)
                     self._evict_ephemeral_locked()
-
-
-def reject_constant(value):
-    raise ValueError(f"Invalid JSON constant: {value}")
