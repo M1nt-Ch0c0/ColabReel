@@ -670,7 +670,6 @@ class EditorTools:
                         if policy.get("auto_confirm"):
                             engine = self.runtime.workflows
                             target_rid = self.run_id
-                            revision_matches = True
                             if target_rid:
                                 if self.editor != self.original:
                                     patch = {"topic": self.editor["topic"], "workflow": self.editor["workflow"]}
@@ -679,10 +678,6 @@ class EditorTools:
                                     saved = engine.update_run_config(target_rid, patch)
                                     self.original = copy.deepcopy(self.editor)
                                     self.revision = editor_revision(saved)
-                                else:
-                                    revision_matches = self.revision is None or (
-                                        run is not None and editor_revision(run) == self.revision
-                                    )
                             else:
                                 saved = engine.create_run({
                                     "workflow": without_run_assets(self.editor["workflow"]),
@@ -694,11 +689,14 @@ class EditorTools:
                                 self.editor = {"topic": saved["topic"], "workflow": copy.deepcopy(saved["workflow"])}
                                 self.original = copy.deepcopy(self.editor)
                                 self.revision = editor_revision(saved)
-                            started = engine.start_run(target_rid, from_step_id=sid or None, single_step=request["single_step"])
+                            start_kwargs = {"from_step_id": sid or None, "single_step": request["single_step"]}
+                            if self.revision is not None:
+                                start_kwargs["if_revision"] = self.revision
+                            started = engine.start_run(target_rid, **start_kwargs)
                             started_rec = (
                                 started if isinstance(started, dict) and "workflow" in started else engine.get_run(target_rid)
                             )
-                            if revision_matches and isinstance(started_rec, dict) and "workflow" in started_rec:
+                            if isinstance(started_rec, dict) and "workflow" in started_rec:
                                 self.revision = editor_revision(started_rec)
                                 self._managed_lifecycle = (
                                     (target_rid, editor_value(started_rec)) if started_rec.get("status") == "running" else None

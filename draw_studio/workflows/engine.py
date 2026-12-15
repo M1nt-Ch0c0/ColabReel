@@ -674,11 +674,20 @@ class WorkflowEngine:
             return copy.deepcopy(run)
 
     def start_run(self, run_id: str, *, from_step_id: str | None = None, single_step: bool = False,
-                  draft_only: bool = False) -> dict[str, Any]:
+                  draft_only: bool = False, if_revision: str | None = None) -> dict[str, Any]:
         with self._lock:
             if self._active_run_id and self._active_thread and self._active_thread.is_alive():
+                if if_revision is not None and self._active_run_id == run_id:
+                    raise HarnessError("running_locked")
                 raise StateConflict(f"已有工作流正在执行（{self._active_run_id}），请等待或先终止")
             run = self._read_run_locked(run_id)
+            if if_revision is not None:
+                from .agent_tools import editor_revision
+                if not run:
+                    raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": run_id})
+                current_revision = editor_revision(run)
+                if if_revision != current_revision:
+                    raise HarnessError("revision_conflict", details={"current_revision": current_revision})
             if not run:
                 raise ValueError("运行记录不存在")
             if draft_only and run["status"] != "draft":

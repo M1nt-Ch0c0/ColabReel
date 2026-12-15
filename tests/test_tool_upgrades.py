@@ -611,7 +611,9 @@ class ToolUpgradeTests(unittest.TestCase):
                     self.assertTrue(run_ok["auto_confirmed"])
                     self.assertTrue(run_ok["started"])
                     self.assertEqual(run_ok["state"], "running")
-                    mock_start.assert_called_once_with(run["id"], from_step_id=None, single_step=False)
+                    mock_start.assert_called_once_with(
+                        run["id"], from_step_id=None, single_step=False, if_revision=editor_revision(run),
+                    )
 
     # ── Codex Review Regressions: H3 repo cache key & asset_file handoff ─
 
@@ -1020,6 +1022,21 @@ class ToolUpgradeTests(unittest.TestCase):
             with self.assertRaises(HarnessError) as ctx:
                 editor.call("studio_request_run", {"auto_confirm": True})
             self.assertEqual(ctx.exception.code, "revision_conflict")
+
+            # 4. Even with NO staged edits, a concurrent external update must block auto-start atomically.
+            fresh_run = runtime.workflows.create_run({"workflow": wf, "topic": "Before external change"})
+            fresh_rid = fresh_run["id"]
+            stale_editor = EditorTools(
+                runtime,
+                {"topic": fresh_run["topic"], "workflow": copy.deepcopy(fresh_run["workflow"])},
+                run_id=fresh_rid,
+                revision=editor_revision(fresh_run),
+            )
+            runtime.workflows.update_run_config(fresh_rid, {"topic": "Changed by another tab"})
+            with self.assertRaises(HarnessError) as ctx2:
+                stale_editor.call("studio_request_run", {"auto_confirm": True})
+            self.assertEqual(ctx2.exception.code, "revision_conflict")
+            self.assertEqual(runtime.workflows.get_run(fresh_rid)["status"], "draft")
 
 
 if __name__ == "__main__":
