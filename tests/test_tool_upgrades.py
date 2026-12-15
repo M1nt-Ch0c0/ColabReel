@@ -881,6 +881,27 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertEqual(v_out["round_ids"], ["041"])
             self.assertEqual(captured, [("Camera glides forward along the corridor", 1)])
 
+    def test_studio_recover_preserves_expanded_history_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with local_runtime(root) as rt:
+                for i in range(45):
+                    rt.studio._remember_job({
+                        "id": f"j{i:024x}",
+                        "status": "done",
+                        "created_at": 1700000000 + i,
+                        "finished_at": 1700000010 + i,
+                        "payload": normalize_job({"mode": "image", "prompt": f"Job #{i}"}),
+                    })
+                with rt.studio._lock:
+                    rt.studio._save_state_locked(strict=True)
+
+            with local_runtime(root) as restarted:
+                restarted.studio.recover()
+                rows, total = restarted.studio.list_history(limit=20, offset=30)
+                self.assertEqual(total, 45)
+                self.assertEqual(len(rows), 15)
+
 
 if __name__ == "__main__":
     unittest.main()

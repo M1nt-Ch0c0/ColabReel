@@ -626,7 +626,7 @@ class Studio:
 
             # Restore history oldest-to-newest so appendleft ends with newest first
             self._history.clear()
-            for item in reversed((data.get("history") or [])[:30]):
+            for item in reversed((data.get("history") or [])[:self._history.maxlen]):
                 if isinstance(item, dict) and isinstance(item.get("payload"), dict) and item.get("id"):
                     item.setdefault("progress", None)
                     self._history.appendleft(item)
