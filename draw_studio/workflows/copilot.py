@@ -15,7 +15,7 @@ from functools import cache
 from pathlib import Path
 
 from . import agent_plugins
-from .agent_tools import EditorTools
+from .agent_tools import EditorTools, editor_revision
 from .chat_images import prune_images, save_images
 from .composer_sessions import stage_composer
 from .harness_errors import HarnessError, host_disconnected_error
@@ -323,6 +323,29 @@ async def turn_events(
     loop = asyncio.get_running_loop()
     queue = asyncio.Queue()
     cancel, disconnected = threading.Event(), threading.Event()
+    composer_lock = threading.Lock()
+    composer_ready = False
+    composer_staged = False
+
+    def stage_composer_if_needed(*, from_worker=False):
+        nonlocal composer_ready, composer_staged
+        store = getattr(editor.runtime, "harness_store", None)
+        if not (conversation_key and editor.composer_patch and store is not None):
+            return None
+        with composer_lock:
+            if from_worker:
+                composer_ready = True
+                if composer_staged or not (getattr(editor, "composer_client", "") or disconnected.is_set()):
+                    return None
+            else:
+                if composer_staged or not composer_ready:
+                    return None
+            composer_staged = True
+        try:
+            return stage_composer(store, conversation_key, editor.composer_patch)
+        except Exception as exc:
+            editor.runtime.log(f"后台同步创作台修改失败 ({type(exc).__name__})")
+            return None
 
     def emit(event):
         if not disconnected.is_set():
@@ -460,37 +483,37 @@ async def turn_events(
             operations = [runtime.operations.get(oid) for oid in row["operation_ids"]]
             created_run_id = getattr(editor, "created_run_id", None)
             open_run_id = created_run_id if created_run_id and created_run_id != editor.run_id else None
-            # When the client stream detached mid-turn, persist draft/composer edits on the server
-            # before clearing active state so returning clients or other devices observe them immediately.
-            if disconnected.is_set():
-                if editor.run_id and editor.editor != editor.original:
-                    config_update = {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]}
-                    if (rev := editor.revision or base_revision) is not None:
-                        config_update["if_revision"] = rev
-                    try:
-                        runtime.workflows.update_run_config(editor.run_id, config_update)
-                    except Exception as exc:
-                        runtime.log(f"后台保存工作流修改跳过 ({type(exc).__name__})")
-                if conversation_key and editor.composer_patch and store is not None:
-                    try:
-                        stage_composer(store, conversation_key, editor.composer_patch)
-                    except Exception as exc:
-                        runtime.log(f"后台同步创作台修改失败 ({type(exc).__name__})")
+            # Persist workflow edits and stage composer patches before publishing completion so
+            # returning clients or other devices never lose edits regardless of disconnect timing.
+            saved_run = None
+            if conversation_key and editor.run_id and editor.editor != editor.original:
+                config_update = {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]}
+                if (rev := editor.revision or base_revision) is not None:
+                    config_update["if_revision"] = rev
+                try:
+                    saved_run = runtime.workflows.update_run_config(editor.run_id, config_update)
+                except HarnessError as exc:
+                    if exc.code != "revision_conflict":
+                        runtime.log(f"保存工作流修改跳过 ({exc.code})")
+                except Exception as exc:
+                    runtime.log(f"保存工作流修改跳过 ({type(exc).__name__})")
+            composer_patch_revision = stage_composer_if_needed(from_worker=True)
             result = {
                 "type": "done",
                 "message": answer,
                 "proposals": proposals,
                 "operations": operations,
                 "composer_patch": editor.composer_patch,
+                **({"composer_patch_revision": composer_patch_revision} if composer_patch_revision else {}),
                 "mask_editor": editor.mask_editor,
                 "run_updated": editor.run_updates,
-                "refresh_run": editor.refresh_run,
-                "refresh_library": editor.refresh_library,
+                "refresh_run": editor.refresh_run or saved_run is not None,
+                "refresh_library": editor.refresh_library or saved_run is not None,
                 "created_run_id": created_run_id,
                 "open_run_id": open_run_id,
-                "editor": editor.editor if editor.editor != editor.original else None,
+                "editor": None if saved_run is not None else (editor.editor if editor.editor != editor.original else None),
                 "run_request": editor.final_run_request(),
-                "base_revision": editor.revision or base_revision,
+                "base_revision": editor_revision(saved_run) if saved_run is not None else (editor.revision or base_revision),
             }
         except HarnessError as exc:
             result = exc.event()
@@ -553,6 +576,7 @@ async def turn_events(
         emit(result)
 
     threading.Thread(target=worker, name="studio-dsh", daemon=True).start()
+    done_sent = False
     try:
         while True:
             try:
@@ -562,8 +586,11 @@ async def turn_events(
                 continue
             yield event
             if event["type"] in ("error", "done"):
+                done_sent = event["type"] == "done"
                 break
     finally:
         disconnected.set()
+        if not done_sent:
+            stage_composer_if_needed(from_worker=False)
         if not conversation_key:
             cancel.set()

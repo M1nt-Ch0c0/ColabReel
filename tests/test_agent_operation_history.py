@@ -275,3 +275,92 @@ def test_unsaved_workflow_edits_and_resolved_questions_persist_on_timeline(tmp_p
             {"id": "note", "selected": [], "custom": "电影质感"},
         ]
 
+
+def test_edits_and_composer_patches_survive_disconnect_after_worker_finishes(tmp_path):
+    from draw_studio.workflows.agent_tools import EditorTools, editor_revision
+    from draw_studio.workflows.composer_sessions import sync_composer
+    from draw_studio.workflows.copilot import turn_events
+
+    async def reply(payload, _emit):
+        if payload["message"] == "EDIT_SAVED_RUN":
+            await asyncio.to_thread(host.tool, payload["session_id"], "studio_edit_workflow", {
+                "operations": [{"op": "set_topic", "text": "断流竞态不丢失主题"}],
+            })
+            return "已修改保存的工作流。"
+        await asyncio.to_thread(host.tool, payload["session_id"], "studio_generation", {
+            "op": "edit_composer", "spec": {"prompt": "雨夜霓虹", "width": 768},
+        })
+        return "已修改创作台。"
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=fixture\ntoken=fixture-only\n")
+    app = create_app(root=tmp_path)
+
+    with (patch_env({"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), serving(app) as url,
+          stateful_model(tmp_path, runtime=app.state.runtime, url=url, turn_reply=reply) as (_, host)):
+        rt = app.state.runtime
+        # 1. Existing run: worker completes while stream is still open, then generator closes before consuming `done`.
+        run = rt.workflows.create_run({
+            "topic": "原始保存主题",
+            "workflow": {"name": "竞态测试", "steps": [{"id": "refs", "type": "asset_input"}]},
+        })
+        run_rev = editor_revision(run)
+        run_editor = EditorTools(
+            rt, {"workflow": run["workflow"], "topic": run["topic"]},
+            run_id=run["id"], scope=run["id"], revision=run_rev, workspace="workflow",
+        )
+
+        async def drop_after_worker_done(ed, prompt, rev, key, tid):
+            gen = turn_events(ed, prompt, rev, key, tid, session_scope=key)
+            first = await gen.__anext__()
+            assert first["type"] == "started"
+            deadline = time.monotonic() + 8
+            while rt.harness_sessions.is_turn_active(key) and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert not rt.harness_sessions.is_turn_active(key)
+            await gen.aclose()
+
+        asyncio.run(drop_after_worker_done(run_editor, "EDIT_SAVED_RUN", run_rev, run["id"], "1" * 32))
+        assert rt.workflows.get_run(run["id"])["topic"] == "断流竞态不丢失主题"
+
+        # 2. Composer patch (both with and without composer_client): closing before `done` preserves patch in sync_composer.
+        for idx, client_id in enumerate(("a" * 32, "")):
+            scope = f"cr_{str(idx + 2) * 32}"
+            rev0 = f"{idx + 4}" * 32
+            composer_ctx = {"mode": "image", "revision": rev0, "prompt": "旧提示词"}
+            comp_editor = EditorTools(
+                rt, {"workflow": {"name": "工作流", "description": "", "default_topic": "", "steps": []}, "topic": ""},
+                scope=scope, workspace="image", composer=composer_ctx,
+            )
+            comp_editor.composer_client = client_id
+            asyncio.run(drop_after_worker_done(comp_editor, "EDIT_COMPOSER", None, scope, f"{idx + 6}" * 32))
+            sync_client = client_id or ("9" * 32)
+            synced = sync_composer(rt.harness_store, scope, sync_client, rev0, "image", composer_ctx, claim=True)
+            assert "patch" in synced, synced
+            assert synced["patch"]["changes"]["prompt"] == "雨夜霓虹"
+            assert synced["patch"]["changes"]["width"] == 768
+            assert sync_composer(rt.harness_store, scope, sync_client, synced["patch"]["revision"], "image") == {}
+
+        # 3. Connected browser client receives composer_patch_revision and acknowledges it cleanly with zero duplicate delivery.
+        scope_ok = "cr_" + "8" * 32
+        client_ok = "b" * 32
+        rev_ok = "c" * 32
+        ctx_ok = {"mode": "image", "revision": rev_ok, "prompt": "旧提示词"}
+        ed_ok = EditorTools(
+            rt, {"workflow": {"name": "工作流", "description": "", "default_topic": "", "steps": []}, "topic": ""},
+            scope=scope_ok, workspace="image", composer=ctx_ok,
+        )
+        ed_ok.composer_client = client_ok
+
+        async def collect_done():
+            events = [ev async for ev in turn_events(ed_ok, "EDIT_COMPOSER", None, scope_ok, "7" * 32, session_scope=scope_ok)]
+            return events[-1]
+
+        done_ev = asyncio.run(collect_done())
+        assert done_ev["type"] == "done"
+        assert done_ev["composer_patch"]["changes"]["prompt"] == "雨夜霓虹"
+        staged_rev = done_ev.get("composer_patch_revision")
+        assert isinstance(staged_rev, str) and len(staged_rev) == 32
+        assert sync_composer(rt.harness_store, scope_ok, client_ok, staged_rev, "image") == {}
+
+

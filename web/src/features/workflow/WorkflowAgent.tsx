@@ -567,8 +567,17 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             const refreshed = await latest.current.refresh?.().catch(() => undefined)
             if (refreshed) {
               for (const { row, handoff } of resolvedDetached) {
-                if (row.state === 'done' && handoff.runId && row.run_request && activeKeyRef.current === handoff.key) {
-                  amend(row.id, { action: row.run_request, version: version(refreshed) })
+                if (row.state === 'done' && handoff.runId && activeKeyRef.current === handoff.key) {
+                  const applied = version(refreshed) !== handoff.original
+                    ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? chat.applied.workflow)
+                    : undefined
+                  if (applied || row.run_request) {
+                    amend(row.id, {
+                      ...(applied ? { applied } : {}),
+                      ...(row.run_request ? { action: row.run_request } : {}),
+                      version: version(refreshed),
+                    })
+                  }
                 }
               }
             }
@@ -1034,7 +1043,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       let composerUpdated = false
       if (done.composer_patch) {
         try {
-          composerUpdated = await applyAssistantComposerPatch(done.composer_patch)
+          composerUpdated = await applyAssistantComposerPatch(done.composer_patch, done.composer_patch_revision ?? undefined)
           if (!composerUpdated) toast(C.conflict.changed, 'err')
         } catch (err) {
           toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
@@ -1069,7 +1078,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       const numbers = [...new Set(updates.filter(update => update.run_id === base.runId)
         .flatMap(update => update.changes.map(change => change.n)))].sort((a, b) => a - b)
       const applied = sceneCountLabel(base.editor, next)
-        ?? (done.editor ? chat.applied.workflow : numbers.length ? chat.applied.shots(numbers) : composerUpdated ? C.toast.applied : undefined)
+        ?? ((done.editor || (done.refresh_run && version(next) !== original))
+          ? chat.applied.workflow
+          : numbers.length ? chat.applied.shots(numbers) : composerUpdated ? C.toast.applied : undefined)
       amend(id, { state: 'done', applied, action: done.run_request, version: version(next), ...(createdRunId ? { created_run_id: createdRunId } : {}) })
       if (openRunId && !base.runId && !base.workspace) {
         controller.signal.throwIfAborted()

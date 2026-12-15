@@ -249,7 +249,8 @@ export type AgentEvent =
   | { type: 'done'; message: string; editor: EditorSnapshot | null; run_request: AgentRunRequest | null; base_revision: string | null;
       proposals?: Proposal[]; run_updated?: RunShotUpdate[]; refresh_run?: boolean; refresh_library?: boolean;
       created_run_id?: string | null; open_run_id?: string | null;
-      operations?: Operation[]; composer_patch?: ComposerPatch | null; mask_editor?: MaskEditorHint | null; attachments?: ChatImageRef[] }
+      operations?: Operation[]; composer_patch?: ComposerPatch | null; composer_patch_revision?: string | null;
+      mask_editor?: MaskEditorHint | null; attachments?: ChatImageRef[] }
 export interface StepState { status: StepStatus; started_at: number | null; finished_at: number | null; progress: string; output: Record<string, any>; error: string }
 export interface WfRun {
   id: string; topic: string; workflow: WfDef; status: RunStatus; current_step_id: string | null
