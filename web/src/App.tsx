@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import { selectPollInterval, useStore } from './store/store'
 import { Topbar } from './ui/Topbar'
 import { ConfirmHost, useConfirm } from './ui/Overlay'
+import { hasActiveDismissibleLayer } from './ui/useDismissiblePopover'
 import { instant, spring } from './ui/motion'
 import { ResizeHandle, syncSavedPanelWidths, useResizablePanelsSync } from './ui/ResizeHandle'
 import { Composer } from './features/studio/Composer'
@@ -163,14 +164,22 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
 }
 
 function Toasts() {
+  const reduce = useReducedMotion()
   const toasts = useStore(s => s.toasts)
   const dismiss = useStore(s => s.dismissToast)
   return (
     <div className="toasts" aria-live="polite">
       <AnimatePresence>
         {toasts.map(t => (
-          <motion.div key={t.id} layout="position" className={cx('toast glass', t.kind)} initial={false} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            transition={{ duration: 0.12 }}>
+          <motion.div
+            key={t.id}
+            layout={reduce ? false : 'position'}
+            className={cx('toast glass', t.kind)}
+            initial={false}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={reduce ? instant : { duration: 0.12 }}
+          >
             <i className={cx('dot', t.kind === 'ok' ? 'ok' : t.kind === 'err' ? 'bad' : '')} />
             <span>{t.text}</span>
             {t.undo && <button className="undo" onClick={() => { t.undo!.fn(); dismiss(t.id) }}>{t.undo.label}</button>}
@@ -187,7 +196,15 @@ function useShortcuts() {
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
       const s = useStore.getState()
-      if (s.sheet || document.querySelector('.scrim:not([inert])') || useConfirm.getState().open || e.defaultPrevented || e.isComposing) return
+      if (
+        s.sheet
+        || hasActiveDismissibleLayer()
+        || document.querySelector('.scrim:not([inert])')
+        || useConfirm.getState().open
+        || e.defaultPrevented
+        || e.isComposing
+        || e.keyCode === 229
+      ) return
       const target = e.target instanceof Element ? e.target : null
       if (target?.closest('[contenteditable], .workflow-agent, [role="dialog"]')) return
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && s.workspace !== 'workflow') {

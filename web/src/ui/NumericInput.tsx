@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useRef, useState, type InputHTMLAttributes } from 'react'
+import { forwardRef, useCallback, useRef, useState, type InputHTMLAttributes, type KeyboardEvent } from 'react'
 
 export interface NumericInputProps
   extends Omit<
@@ -11,6 +11,7 @@ export interface NumericInputProps
   step?: number
   integer?: boolean
   emptyValue?: number
+  preserveOnEmpty?: boolean
   onCommit: (value: number | undefined) => void
 }
 
@@ -18,13 +19,75 @@ function formatCommitted(value: number | undefined): string {
   return value === undefined || !Number.isFinite(value) ? '' : String(value)
 }
 
-function roundToStep(value: number, step: number | undefined): number {
-  if (!step || !Number.isFinite(step) || step <= 0) return value
-  const text = String(step)
-  const decimals = text.includes('.') ? text.split('.')[1].length : 0
-  if (decimals <= 0) return value
-  const factor = 10 ** decimals
-  return Math.round(value * factor) / factor
+function decimalPlaces(value: number): number {
+  const text = value.toString().toLowerCase()
+  const [coeff, expPart] = text.split('e')
+  const frac = coeff.includes('.') ? coeff.split('.')[1].length : 0
+  const exp = expPart ? Number(expPart) : 0
+  return Math.max(0, frac - exp)
+}
+
+function roundToDecimals(value: number, decimals: number): number {
+  if (decimals <= 0) return Math.round(value)
+  return Number(value.toFixed(Math.min(decimals, 12)))
+}
+
+function normalizeValue(
+  parsed: number,
+  { min, max, step, integer }: { min?: number; max?: number; step?: number; integer: boolean },
+): number {
+  const hasMin = min !== undefined && Number.isFinite(min)
+  const hasMax = max !== undefined && Number.isFinite(max)
+  const hasStep = step !== undefined && Number.isFinite(step) && step > 0
+
+  let normalized = parsed
+  if (hasMin && normalized < min) normalized = min
+  if (hasMax && normalized > max) normalized = max
+
+  if (hasStep) {
+    const base = hasMin ? min : 0
+    const decimals = Math.max(decimalPlaces(step), hasMin ? decimalPlaces(min) : 0)
+    const scale = decimals > 0 ? 10 ** Math.min(decimals, 12) : 1
+    const stepUnits = Math.round(step * scale)
+    if (
+      stepUnits > 0
+      && Number.isFinite(scale)
+      && Math.abs(normalized * scale) < Number.MAX_SAFE_INTEGER
+      && Math.abs(base * scale) < Number.MAX_SAFE_INTEGER
+    ) {
+      const baseUnits = Math.round(base * scale)
+      const valUnits = normalized * scale
+      let steps = Math.round((valUnits - baseUnits) / stepUnits)
+      let snappedUnits = baseUnits + steps * stepUnits
+      if (hasMin) {
+        const minUnits = Math.round(min * scale)
+        if (snappedUnits < minUnits) {
+          steps = Math.ceil((minUnits - baseUnits) / stepUnits)
+          snappedUnits = baseUnits + steps * stepUnits
+        }
+      }
+      if (hasMax) {
+        const maxUnits = Math.round(max * scale)
+        if (snappedUnits > maxUnits) {
+          steps = Math.floor((maxUnits - baseUnits) / stepUnits)
+          snappedUnits = baseUnits + steps * stepUnits
+        }
+      }
+      normalized = roundToDecimals(snappedUnits / scale, decimals)
+    } else {
+      const steps = Math.round((normalized - base) / step)
+      normalized = roundToDecimals(base + steps * step, decimals)
+    }
+  }
+
+  if (integer) normalized = Math.round(normalized)
+  if (hasMin && normalized < min) normalized = min
+  if (hasMax && normalized > max) normalized = max
+  return Object.is(normalized, -0) ? 0 : normalized
+}
+
+function isImeComposing(event: KeyboardEvent<HTMLInputElement>): boolean {
+  return event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process'
 }
 
 /**
@@ -39,23 +102,38 @@ export function flushActiveNumericInput(): void {
 }
 
 export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(function NumericInput(
-  { value, min, max, step, integer = false, emptyValue, onCommit, onFocus, onBlur, onKeyDown, inputMode, ...rest },
+  {
+    value,
+    min,
+    max,
+    step,
+    integer = false,
+    emptyValue,
+    preserveOnEmpty = false,
+    onCommit,
+    onFocus,
+    onBlur,
+    onKeyDown,
+    inputMode,
+    ...rest
+  },
   forwardedRef,
 ) {
+  const [focused, setFocused] = useState(false)
   const [draft, setDraft] = useState<string>(() => formatCommitted(value))
-  const focusedRef = useRef(false)
   const revertedRef = useRef(false)
-
-  useEffect(() => {
-    if (!focusedRef.current) {
-      setDraft(formatCommitted(value))
-    }
-  }, [value])
+  const committedText = formatCommitted(value)
+  const displayValue = focused ? draft : committedText
+  const isDirty = focused && draft !== committedText
 
   const commitText = useCallback(
     (rawText: string) => {
       const trimmed = rawText.trim()
       if (!trimmed) {
+        if (preserveOnEmpty || rest.required) {
+          setDraft(formatCommitted(value))
+          return
+        }
         const next = emptyValue
         setDraft(formatCommitted(next))
         if (next !== value) onCommit(next)
@@ -66,14 +144,11 @@ export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(func
         setDraft(formatCommitted(value))
         return
       }
-      let normalized = integer ? Math.round(parsed) : parsed
-      if (min !== undefined && normalized < min) normalized = min
-      if (max !== undefined && normalized > max) normalized = max
-      if (!integer) normalized = roundToStep(normalized, step)
+      const normalized = normalizeValue(parsed, { min, max, step, integer })
       setDraft(formatCommitted(normalized))
       if (normalized !== value) onCommit(normalized)
     },
-    [emptyValue, integer, max, min, onCommit, step, value],
+    [emptyValue, integer, max, min, onCommit, preserveOnEmpty, rest.required, step, value],
   )
 
   return (
@@ -83,18 +158,20 @@ export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(func
       type="text"
       inputMode={inputMode ?? (integer ? 'numeric' : 'decimal')}
       data-numeric-input="true"
-      value={draft}
+      data-numeric-dirty={isDirty ? 'true' : undefined}
+      value={displayValue}
       onChange={e => {
         revertedRef.current = false
         setDraft(e.target.value)
       }}
       onFocus={e => {
-        focusedRef.current = true
+        setFocused(true)
+        setDraft(committedText)
         revertedRef.current = false
         onFocus?.(e)
       }}
       onBlur={e => {
-        focusedRef.current = false
+        setFocused(false)
         if (!revertedRef.current) {
           commitText(e.currentTarget.value)
         }
@@ -102,14 +179,17 @@ export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(func
         onBlur?.(e)
       }}
       onKeyDown={e => {
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          revertedRef.current = true
-          setDraft(formatCommitted(value))
-          e.currentTarget.blur()
-        } else if (e.key === 'Enter') {
-          e.preventDefault()
-          commitText(e.currentTarget.value)
+        if (!isImeComposing(e)) {
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            revertedRef.current = true
+            setDraft(committedText)
+            e.currentTarget.blur()
+          } else if (e.key === 'Enter') {
+            e.preventDefault()
+            commitText(e.currentTarget.value)
+          }
         }
         onKeyDown?.(e)
       }}

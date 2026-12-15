@@ -127,9 +127,18 @@ function MaskEditor({ round }: { round: Round }) {
   )
   const [loaded, setLoaded] = useState(false)
   const [loadError, setLoadError] = useState(false)
+  const svgRef = useRef<SVGSVGElement>(null)
   const pointer = useRef<number | null>(null)
   const count = useRef(strokes.reduce((n, s) => n + s.points.length, 0))
   const edited = useRef(false)
+
+  const clearPointer = () => {
+    const activePointer = pointer.current
+    pointer.current = null
+    if (activePointer !== null && svgRef.current?.hasPointerCapture?.(activePointer)) {
+      try { svgRef.current.releasePointerCapture(activePointer) } catch { /* already released */ }
+    }
+  }
 
   useEffect(() => () => { pointer.current = null }, [])
 
@@ -176,22 +185,27 @@ function MaskEditor({ round }: { round: Round }) {
     return [clamp((e.clientX - bounds.left) / bounds.width, 0, 1), clamp((e.clientY - bounds.top) / bounds.height, 0, 1)]
   }
   const start = (e: PointerEvent<SVGSVGElement>) => {
-    if (!loaded || !dims || e.button !== 0 || pointer.current !== null) return
+    if (saving || !loaded || !dims || e.button !== 0 || pointer.current !== null) return
     if (strokes.length >= 256 || count.current >= 12000) { toast('笔迹已满，请撤销部分笔迹', 'err'); return }
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* synthetic pointer */ }
     pointer.current = e.pointerId
     const first = point(e)
     edited.current = true
-    count.current++
-    setStrokes(old => [...old, { size: size / 100, points: [first] }])
+    setStrokes(old => {
+      const updated = [...old, { size: size / 100, points: [first] }]
+      count.current = updated.reduce((n, s) => n + s.points.length, 0)
+      return updated
+    })
   }
   const move = (e: PointerEvent<SVGSVGElement>) => {
-    if (pointer.current !== e.pointerId || count.current >= 12000) return
+    if (saving || pointer.current !== e.pointerId || count.current >= 12000) return
     const next = point(e)
-    count.current++
     setStrokes(old => {
       const last = old[old.length - 1]
-      return [...old.slice(0, -1), { ...last, points: [...last.points, next] }]
+      if (!last) return old
+      const updated = [...old.slice(0, -1), { ...last, points: [...last.points, next] }]
+      count.current = updated.reduce((n, s) => n + s.points.length, 0)
+      return updated
     })
   }
   const finishStroke = (e: PointerEvent<SVGSVGElement>) => {
@@ -201,8 +215,20 @@ function MaskEditor({ round }: { round: Round }) {
       try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* already released */ }
     }
   }
+  const undo = () => {
+    if (saving) return
+    clearPointer()
+    edited.current = true
+    setStrokes(old => {
+      if (!old.length) return old
+      const next = old.slice(0, -1)
+      count.current = next.reduce((n, s) => n + s.points.length, 0)
+      return next
+    })
+  }
   const apply = async () => {
     if (saving || !loaded || !dims || !strokes.length) return
+    clearPointer()
     const editMask = { source_id: round.id, strokes }
     const sheetArgs = useStore.getState().sheetArgs
     setSaving(true)
@@ -224,7 +250,7 @@ function MaskEditor({ round }: { round: Round }) {
     foot={<><button className="btn" onClick={close}>取消</button><button className="btn primary" disabled={!loaded || !dims || !strokes.length || saving} onClick={() => void apply()}>使用这个选区</button></>}>
     <div className="edit-surface">
       {dims ? (
-        <svg className="mask-canvas" style={{ width: `min(100%, ${46 * dims.width / dims.height}dvh)` }} viewBox={`0 0 ${dims.width} ${dims.height}`} aria-label="在原图上涂抹修改区域"
+        <svg ref={svgRef} className="mask-canvas" style={{ width: `min(100%, ${46 * dims.width / dims.height}dvh)` }} viewBox={`0 0 ${dims.width} ${dims.height}`} aria-label="在原图上涂抹修改区域"
           onPointerDown={start} onPointerMove={move} onPointerUp={finishStroke} onPointerCancel={finishStroke} onLostPointerCapture={() => { pointer.current = null }}>
           <image href={media.round(round.id, round.mtime)} width={dims.width} height={dims.height} onLoad={() => setLoaded(true)}
             onError={() => { setLoaded(false); setLoadError(true) }} />
@@ -244,11 +270,8 @@ function MaskEditor({ round }: { round: Round }) {
       )}
     </div>
     <div className="edit-toolbar">
-      <label className="brush-width">笔刷 <input type="range" min="1" max="40" value={size} onChange={e => setSize(+e.target.value)} /> <output>{size}%</output></label>
-      <button className="btn sm" disabled={!strokes.length} onClick={() => {
-        count.current -= strokes[strokes.length - 1].points.length
-        setStrokes(strokes.slice(0, -1))
-      }}><Undo2 size={14} />撤销一笔</button>
+      <label className="brush-width">笔刷 <input type="range" min="1" max="40" disabled={saving} value={size} onChange={e => setSize(+e.target.value)} /> <output>{size}%</output></label>
+      <button className="btn sm" disabled={saving || !strokes.length} onClick={undo}><Undo2 size={14} />撤销一笔</button>
     </div>
     <p className="help">涂出要修改的位置，成图沿用原图尺寸。</p>
   </Modal>

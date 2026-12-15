@@ -1,10 +1,92 @@
 import { useEffect, useRef, type RefObject } from 'react'
 
-const openPopoverStack: symbol[] = []
+interface DismissibleLayerEntry {
+  readonly id: symbol
+  readonly priority: number
+  onEscape: (event: KeyboardEvent) => void
+}
 
-function removeToken(token: symbol) {
-  const index = openPopoverStack.lastIndexOf(token)
-  if (index >= 0) openPopoverStack.splice(index, 1)
+const dismissibleLayers: DismissibleLayerEntry[] = []
+let escapeListenerInstalled = false
+
+function isImeKeyEvent(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229 || event.key === 'Process'
+}
+
+function getTopmostDismissibleLayer(): DismissibleLayerEntry | undefined {
+  let top: DismissibleLayerEntry | undefined
+  for (const entry of dismissibleLayers) {
+    if (!top || entry.priority >= top.priority) {
+      top = entry
+    }
+  }
+  return top
+}
+
+function handleDocumentEscape(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || event.defaultPrevented || isImeKeyEvent(event)) return
+  const top = getTopmostDismissibleLayer()
+  if (!top) return
+  const target = event.target
+  if (
+    target instanceof HTMLInputElement
+    && target.dataset.numericInput === 'true'
+    && target.dataset.numericDirty === 'true'
+  ) {
+    return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  event.stopImmediatePropagation()
+  top.onEscape(event)
+}
+
+function ensureEscapeListener(): void {
+  if (escapeListenerInstalled || typeof document === 'undefined') return
+  document.addEventListener('keydown', handleDocumentEscape, true)
+  escapeListenerInstalled = true
+}
+
+function teardownEscapeListenerIfEmpty(): void {
+  if (!escapeListenerInstalled || dismissibleLayers.length > 0 || typeof document === 'undefined') return
+  document.removeEventListener('keydown', handleDocumentEscape, true)
+  escapeListenerInstalled = false
+}
+
+/**
+ * Register a dismissible overlay or popover on the shared capture-phase Escape stack.
+ * Escape always dismisses only the topmost active layer (highest priority, then latest mounted).
+ */
+export function registerDismissibleLayer(
+  onEscape: (event: KeyboardEvent) => void,
+  priority = 0,
+): () => void {
+  const entry: DismissibleLayerEntry = { id: Symbol('dismissible-layer'), priority, onEscape }
+  dismissibleLayers.push(entry)
+  ensureEscapeListener()
+  return () => {
+    const index = dismissibleLayers.lastIndexOf(entry)
+    if (index >= 0) dismissibleLayers.splice(index, 1)
+    teardownEscapeListenerIfEmpty()
+  }
+}
+
+export function hasActiveDismissibleLayer(): boolean {
+  return dismissibleLayers.length > 0
+}
+
+export function useDismissibleLayer(
+  active: boolean,
+  onEscape: (event: KeyboardEvent) => void,
+  priority = 0,
+): void {
+  const onEscapeRef = useRef(onEscape)
+  onEscapeRef.current = onEscape
+
+  useEffect(() => {
+    if (!active) return
+    return registerDismissibleLayer(event => onEscapeRef.current(event), priority)
+  }, [active, priority])
 }
 
 export interface DismissiblePopoverOptions {
@@ -24,10 +106,15 @@ export function useDismissiblePopover(
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
 
+  useDismissibleLayer(open, () => {
+    onCloseRef.current()
+    requestAnimationFrame(() => {
+      if (triggerRef.current?.isConnected) triggerRef.current.focus()
+    })
+  })
+
   useEffect(() => {
     if (!open) return
-    const token = Symbol('popover')
-    openPopoverStack.push(token)
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target
@@ -36,23 +123,9 @@ export function useDismissiblePopover(
       onCloseRef.current()
     }
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
-      if (openPopoverStack[openPopoverStack.length - 1] !== token) return
-      event.preventDefault()
-      event.stopPropagation()
-      onCloseRef.current()
-      requestAnimationFrame(() => {
-        if (triggerRef.current?.isConnected) triggerRef.current.focus()
-      })
-    }
-
     document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
     return () => {
-      removeToken(token)
       document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
     }
   }, [open, triggerRef, contentRef])
 }

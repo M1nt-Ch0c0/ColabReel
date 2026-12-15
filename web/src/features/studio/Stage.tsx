@@ -2,7 +2,7 @@ import scene from '../../assets/shot.svg'
 import { adjacentRound, galleryResults } from '../library/gallery'
 import { ImportMedia } from '../library/ImportMedia'
 import './stage.css'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { Brush, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, Download, Expand, Film, Frame, Images, PenLine, GitCompare, ImageIcon, RefreshCw, Scissors, Star, Trash2, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, media } from '../../api/client'
@@ -11,6 +11,7 @@ import type { EditMask, Job, Round, VideoWorkflow } from '../../api/types'
 import { normalizeVideoModel } from '../../lib/hfLinks'
 import { ago, clock, cx, now, ratio, rid } from '../../lib/util'
 import { comfyDraftFields, useStore } from '../../store/store'
+import { fade, instant } from '../../ui/motion'
 import { useConfirm, useTick } from '../../ui/Overlay'
 
 const STAGES: [Job['stage'], string][] = [['provisioning', '申请实例'], ['uploading', '上传参数'], ['generating', '采样'], ['downloading', '回传']]
@@ -62,6 +63,7 @@ export function Stage() {
 }
 
 function EmptyStage({ hasHistory }: { hasHistory: boolean }) {
+  const reduce = useReducedMotion()
   const video = useStore(s => s.workspace === 'video')
   const focusPrompt = () => {
     const prompt = document.getElementById('studio-prompt')
@@ -69,7 +71,13 @@ function EmptyStage({ hasHistory }: { hasHistory: boolean }) {
     prompt?.scrollIntoView({ block: 'center' })
   }
   return (
-    <motion.div className="stage-empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+    <motion.div
+      className="stage-empty"
+      initial={reduce ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={reduce ? instant : fade}
+    >
       <div className="sample-frame"><img src={scene} alt="" /></div>
       <h3>{video ? '构思下一个镜头' : '从一句描述开始'}</h3>
       <p>{hasHistory ? '选择下方作品继续编辑，或填写提示词生成新作品。' :
@@ -134,13 +142,20 @@ function Filmstrip({ results, filtered }: { results: Round[]; filtered: boolean 
 }
 
 function Viewer({ round, onStep, hasNav }: { round: Round; onStep: (d: number) => void; hasNav: boolean }) {
+  const reduce = useReducedMotion()
   const open = useStore(s => s.openSheet)
   const sheet = useStore(s => s.sheet)
   const player = useRef<HTMLVideoElement>(null)
   useEffect(() => { if (sheet === 'clip' || sheet === 'lightbox') player.current?.pause() }, [sheet])
   const src = media.round(round.id, round.mtime)
   return (
-    <motion.div className="viewer" initial={{ opacity: 0, scale: 0.985 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.25 }}>
+    <motion.div
+      className="viewer"
+      initial={reduce ? false : { opacity: 0, scale: 0.985 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0 }}
+      transition={reduce ? instant : { duration: 0.25 }}
+    >
       {round.kind === 'video' && !__MOCK__
         ? <video ref={player} src={src} controls autoPlay loop playsInline poster={round.has_thumb ? media.thumb(round) : undefined} />
         : <img src={src} alt={round.prompt.slice(0, 80)} />}
@@ -154,6 +169,7 @@ function Viewer({ round, onStep, hasNav }: { round: Round; onStep: (d: number) =
 }
 
 function Progress({ job, compact }: { job: Job; compact?: boolean }) {
+  const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
   const [canceling, setCanceling] = useState(false)
   const pr = job.progress
@@ -173,7 +189,13 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
   }
   const elapsed = job.started_at ? clock(now() - job.started_at) : ''
   return (
-    <motion.div className={cx('progress', compact && 'compact')} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <motion.div
+      className={cx('progress', compact && 'compact')}
+      initial={reduce ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={reduce ? instant : fade}
+    >
       {!compact && <div className="progress-art"><span className="spinner lg" /></div>}
       <div className="progress-body">
         <div className="row between">

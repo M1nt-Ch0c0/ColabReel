@@ -98,12 +98,14 @@ export function TrashSheet() {
   const [data, setData] = useState<TrashResponse | null>(null)
   const [sel, setSel] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
+  const inFlight = useRef(false)
   const reload = useCallback(() => {
     void api.trash().then(setData).catch(e => toast(e instanceof Error ? e.message : '读取回收站失败', 'err'))
   }, [toast])
   useEffect(() => { reload() }, [reload])
   const restore = async (ids: string[]) => {
-    if (!ids.length || busy) return
+    if (!ids.length || busy || inFlight.current) return
+    inFlight.current = true
     setBusy(true)
     try {
       const r = await api.restore(ids)
@@ -112,21 +114,31 @@ export function TrashSheet() {
       reload()
       await load()
     } catch (e) { toast(e instanceof Error ? e.message : '恢复失败', 'err') }
-    finally { setBusy(false) }
+    finally { inFlight.current = false; setBusy(false) }
   }
-  const purge = async (ids: string[] | 'all') => {
-    if (busy) return
-    const n = ids === 'all' ? data?.count : ids.length
-    if (!n) return
-    if (!(await ask({ title: `彻底删除 ${n} 个作品？`, body: '删除后无法恢复。', ok: '彻底删除', danger: true }))) return
+  const purge = async (ids: string[]) => {
+    const snapshot = [...ids]
+    if (busy || inFlight.current || !snapshot.length) return
+    if (!(await ask({ title: `彻底删除 ${snapshot.length} 个作品？`, body: '删除后无法恢复。', ok: '彻底删除', danger: true }))) return
+    if (inFlight.current) return
+    inFlight.current = true
     setBusy(true)
+    let bytes = 0
+    let purgedAny = false
     try {
-      const r = await api.purge(ids === 'all' ? { all: true } : { ids })
-      toast(`已彻底删除，释放 ${fmtBytes(r.bytes)}`, 'ok')
+      for (let i = 0; i < snapshot.length; i += 2000) {
+        const r = await api.purge({ ids: snapshot.slice(i, i + 2000) })
+        bytes += r.bytes
+        purgedAny = true
+      }
+      toast(`已彻底删除，释放 ${fmtBytes(bytes)}`, 'ok')
       setSel([])
       reload()
-    } catch (e) { toast(e instanceof Error ? e.message : '清除失败', 'err') }
-    finally { setBusy(false) }
+    } catch (e) {
+      if (purgedAny) reload()
+      toast(e instanceof Error ? e.message : '清除失败', 'err')
+    }
+    finally { inFlight.current = false; setBusy(false) }
   }
   const items = data?.items || []
   return (
@@ -135,7 +147,7 @@ export function TrashSheet() {
         <span className="dim grow">{data ? `${data.count} 个 · ${fmtBytes(data.bytes)} · 保留 ${data.retention_days} 天` : ''}</span>
         <button className="btn" disabled={busy || !sel.length} onClick={() => void restore(sel)}><RotateCcw size={14} />恢复所选</button>
         <button className="btn danger" disabled={busy || !sel.length} onClick={() => void purge(sel)}>彻底删除所选</button>
-        <button className="btn solid-danger" disabled={busy || !items.length} onClick={() => void purge('all')}>清空回收站</button>
+        <button className="btn solid-danger" disabled={busy || !items.length} onClick={() => void purge(items.map(i => i.id))}>清空回收站</button>
       </>}>
       {!items.length ? <div className="empty"><Trash2 size={20} /><b>回收站是空的</b><span>删除的作品会在这里保留 7 天。</span></div> : (
         <>
@@ -166,9 +178,7 @@ export function Lightbox() {
   const setViewing = useStore(s => s.setViewing)
   const filter = useStore(s => s.galleryFilter)
   const [id, setId] = useState(String(args.id || ''))
-  const openerRef = useRef<HTMLElement | null>(
-    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null,
-  )
+  const dialogRef = useRef<HTMLDivElement>(null)
 
   const results = useMemo(() => galleryResults(rounds, filter), [rounds, filter])
   const r = useMemo(() => rounds.find(x => x.id === id), [rounds, id])
@@ -187,19 +197,11 @@ export function Lightbox() {
     }
   }, [roundsRev, r, close])
 
-  useEffect(() => () => {
-    const opener = openerRef.current
-    if (opener && opener.isConnected) {
-      requestAnimationFrame(() => {
-        if (opener.isConnected) opener.focus()
-      })
-    }
-  }, [])
-
   useEffect(() => {
     if (!present || !r) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey) return
+      if (useConfirm.getState().open) return
       if (e.target instanceof HTMLVideoElement) return
       if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]')) return
       if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1) }
@@ -211,8 +213,8 @@ export function Lightbox() {
 
   if (!r) return null
   return (
-    <Scrim onClose={close}>
-      <div className="lightbox">
+    <Scrim onClose={close} dialogRef={dialogRef}>
+      <div ref={dialogRef} tabIndex={-1} className="lightbox" role="dialog" aria-modal="true" aria-label={`全屏预览 ${rid(r.id)}`}>
         <motion.div
           key={r.id}
           className="lb-media"
@@ -227,7 +229,7 @@ export function Lightbox() {
           <b>{rid(r.id)}</b><span className="dim">{r.width}×{r.height} · {ago(r.created_at)}</span>
           <span className="grow" />
           <a className="iconbtn" href={media.download(r.id)} download aria-label="下载"><Download size={16} /></a>
-          <button className="iconbtn" onClick={close} aria-label="关闭"><X size={16} /></button>
+          <button className="iconbtn" data-autofocus="" onClick={close} aria-label="关闭"><X size={16} /></button>
         </div>
         {results.some(item => item.id !== id) && <>
           <button className="vnav l" onClick={() => go(-1)} aria-label="上一张"><ChevronLeft size={22} /></button>
