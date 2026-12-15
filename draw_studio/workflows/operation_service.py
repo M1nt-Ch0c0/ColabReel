@@ -156,6 +156,8 @@ class Operations:
         self.studio = studio
         self.gallery = studio.store
         self.inputs = store.path.parent / "operation-inputs"
+        self._auto_retry_lock = threading.Lock()
+        self._auto_retried: set[tuple[str, str, str]] = set()
 
     def create_mask(self, body: MaskInput):
         data = body.model_dump()
@@ -421,9 +423,24 @@ class Operations:
                     held.append(gpu)
         return held
 
-    def _schedule_auto_retry(self, operation_id: str, item_key: str, *, held_only: bool = False):
+    def _schedule_auto_retry(self, operation_id: str, item_key: str, job_id: str, *, held_only: bool = False):
+        if not job_id:
+            return
+        claim = (operation_id, item_key, job_id)
+        with self._auto_retry_lock:
+            if claim in self._auto_retried:
+                return
+            self._auto_retried.add(claim)
+
         def _run():
             try:
+                with self.store.transaction() as db:
+                    row = db.execute(
+                        "SELECT state, job_id, retry_count FROM operation_items WHERE operation_id=? AND item_key=?",
+                        (operation_id, item_key),
+                    ).fetchone()
+                if not row or row["state"] != "failed" or row["job_id"] != job_id or int(row["retry_count"] or 0) >= 1:
+                    return
                 self.studio.log(f"操作 {operation_id} 项 #{item_key} 触发自动重试（retry_once）")
                 self.retry(operation_id, [item_key], held_only=held_only)
             except Exception as exc:
@@ -431,12 +448,17 @@ class Operations:
 
         threading.Thread(target=_run, name=f"op-retry-{operation_id[-6:]}", daemon=True).start()
 
+    def _schedule_auto_retries(self, candidates: list[tuple[str, str, str, bool]]):
+        for op_id, item_key, job_id, held_only in candidates:
+            self._schedule_auto_retry(op_id, item_key, job_id, held_only=held_only)
+
     def record_terminal(self, job):
         state = JOB_STATES.get(job.get("status"))
         jid = job["id"]
         if state not in TERMINAL or not re.fullmatch(r"j[a-f0-9]{24}", jid):
             return
-        auto_retry: tuple[str, str, bool] | None = None
+        pending_retries: list[tuple[str, str, str, bool]] = []
+        held_only = bool((job.get("payload") or {}).get("held_only"))
         try:
             with self.store.transaction() as db:
                 rid = job.get("round_id")
@@ -448,17 +470,28 @@ class Operations:
                     op, items = self._rows(db, row["operation_id"])
                     self._aggregate(db, op, items)
                     if state == "failed" and op.get("retry_once") and int(row["retry_count"] or 0) < 1:
-                        held_only = bool((job.get("payload") or {}).get("held_only"))
-                        auto_retry = (row["operation_id"], row["item_key"], held_only)
+                        pending_retries.append((row["operation_id"], row["item_key"], jid, held_only))
+                elif state == "failed":
+                    # _reconcile may have persisted the failed status before record_terminal ran.
+                    existing = db.execute(
+                        "SELECT operation_id, item_key, retry_count FROM operation_items WHERE job_id=? AND state='failed'",
+                        (jid,),
+                    ).fetchone()
+                    if existing and int(existing["retry_count"] or 0) < 1:
+                        op_row = db.execute(
+                            "SELECT retry_once FROM operations WHERE operation_id=?",
+                            (existing["operation_id"],),
+                        ).fetchone()
+                        if op_row and op_row["retry_once"]:
+                            pending_retries.append((existing["operation_id"], existing["item_key"], jid, held_only))
         except (sqlite3.Error, OSError) as exc:
             self.studio.log(f"操作状态写入失败 ({type(exc).__name__})")
-        if auto_retry:
-            self._schedule_auto_retry(auto_retry[0], auto_retry[1], held_only=auto_retry[2])
+        self._schedule_auto_retries(pending_retries)
 
     def _gallery_result(self, job_id):
         return next((asset for asset in self.gallery.list()["rounds"] if asset.get("job_id") == job_id), None)
 
-    def _reconcile(self, db, operation_id):
+    def _reconcile(self, db, operation_id, *, retry_queue: list[tuple[str, str, str, bool]] | None = None):
         op, items = self._rows(db, operation_id)
         for item in items:
             if item["state"] not in ACTIVE or not item["job_id"]:
@@ -481,6 +514,14 @@ class Operations:
                     error_detail=detail,
                     updated_at=_now(),
                 )
+            if (retry_queue is not None and state == "failed" and op.get("retry_once")
+                    and int(item.get("retry_count") or 0) < 1 and item.get("job_id")):
+                retry_queue.append((
+                    operation_id,
+                    item["item_key"],
+                    item["job_id"],
+                    bool((job or {}).get("held_only")),
+                ))
         if any(item["updated_at"] > op["updated_at"] for item in items) or _state(items) != op["state"]:
             op = self._aggregate(db, op, items)
         return op, items
@@ -522,13 +563,17 @@ class Operations:
         }
 
     def get(self, operation_id, *, scope=None):
+        pending_retries: list[tuple[str, str, str, bool]] = []
         with self.studio._lock, self.store.transaction() as db:
-            op, items = self._reconcile(db, operation_id)
+            op, items = self._reconcile(db, operation_id, retry_queue=pending_retries)
             if scope is not None and scope != op["scope_key"]:
                 raise HarnessError("not_found", details={"reason": "scope_mismatch", "operation_id": operation_id})
-            return self._public(op, items)
+            result = self._public(op, items)
+        self._schedule_auto_retries(pending_retries)
+        return result
 
     def list(self, scope=None, limit=24, *, offset=0, status=None):
+        pending_retries: list[tuple[str, str, str, bool]] = []
         with self.studio._lock, self.store.transaction() as db:
             if status:
                 rows = db.execute(
@@ -542,7 +587,9 @@ class Operations:
                        ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?""",
                     (scope, scope, limit, offset),
                 ).fetchall()
-            return [self._public(*self._reconcile(db, row["operation_id"])) for row in rows]
+            result = [self._public(*self._reconcile(db, row["operation_id"], retry_queue=pending_retries)) for row in rows]
+        self._schedule_auto_retries(pending_retries)
+        return result
 
     def for_job(self, job_id, *, scope=None):
         with self.store.transaction() as db:

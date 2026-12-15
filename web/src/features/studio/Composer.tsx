@@ -69,7 +69,8 @@ export function Composer() {
   const promptRef = useRef<HTMLTextAreaElement>(null)
   const modelRef = useRef<HTMLElement>(null)
   const frameRef = useRef<HTMLElement>(null)
-  const model = video ? 'MiniMax-H3' : draft.engine === 'comfyui' ? draft.comfyTemplate :
+  const videoModelLabel = cfg?.video_models?.find(m => m.id === draft.videoModel)?.label || draft.videoModel || 'MiniMax-H3'
+  const model = video ? videoModelLabel : draft.engine === 'comfyui' ? draft.comfyTemplate :
     cfg?.image_models.find(m => m.id === draft.model)?.label || draft.model || '选择模型'
   const promptLimit = lim?.prompt_max ?? 12000
 
@@ -142,7 +143,7 @@ export function Composer() {
       const r = await api.presets.save({
         name, mode: video ? 'video' : 'image', gpu: draft.gpu, width: draft.width, height: draft.height,
         steps: draft.steps, cfg: draft.cfg, loras: draft.loras.filter(l => l.repo_id),
-        ...(video ? { workflow: draft.workflow, video_task: videoTask, num_frames: draft.frames, offload_mode: draft.offload, h3_precision: draft.precision } : draft.engine === 'comfyui' ? {
+        ...(video ? { model: draft.videoModel || 'minimax-h3', workflow: draft.workflow, video_task: videoTask, num_frames: draft.frames, offload_mode: draft.offload, h3_precision: draft.precision } : draft.engine === 'comfyui' ? {
           engine: draft.engine, comfy: comfyPayload(draft),
         } : { engine: draft.engine, model: draft.model }),
       })
@@ -247,7 +248,7 @@ export function Composer() {
             onChange={precision => patch({ offload: 'auto', precision })} /> : <OffloadField kind="image" engine={draft.engine} />}
         </section>
 
-        <LoraField target={{ mode: video ? 'video' : 'image', model: draft.model, engine: draft.engine, comfy: comfyPayload(draft) }}
+        <LoraField target={{ mode: video ? 'video' : 'image', model: video ? (draft.videoModel || 'minimax-h3') : draft.model, engine: draft.engine, comfy: comfyPayload(draft) }}
           value={draft.loras} onChange={loras => patch({ loras })} onBlockedChange={setLoraBlocked} />
 
         <section className="block">
@@ -486,11 +487,12 @@ function VideoMode({ ref }: { ref: React.Ref<HTMLElement> }) {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
+  const modelLabel = cfg?.video_models?.find(m => m.id === draft.videoModel)?.label || draft.videoModel || 'MiniMax-H3'
   return (
     <section ref={ref} tabIndex={-1} className="block video-mode" aria-labelledby="video-mode-title">
       <header className="block-h">
         <h2 id="video-mode-title"><Clapperboard size={16} />视频工作流</h2>
-        <small>MiniMax-H3 · 24 fps</small>
+        <small>{modelLabel} · 24 fps</small>
       </header>
       <VideoModes options={cfg?.video_workflows ?? []} value={draft.workflow} change={workflow => patch({ workflow })} />
 
@@ -504,6 +506,14 @@ function VideoMode({ ref }: { ref: React.Ref<HTMLElement> }) {
           ))}
         </div>
       </fieldset>}
+
+      <Field label="视频模型" hint="内置名或 HF 仓库 ID">
+        <input type="text" list="video-model-suggest" aria-label="视频模型" value={draft.videoModel || ''}
+          placeholder="minimax-h3" onChange={e => patch({ videoModel: e.target.value })} />
+        <datalist id="video-model-suggest">
+          {(cfg?.video_models ?? []).map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+        </datalist>
+      </Field>
 
       <FramePresets value={draft.frames} change={frames => patch({ frames })} hint={draft.workflow === 'ref2va' && draft.videoTask === 'continue'
         ? '时长仅指续拍片段。原片和新片段分别保存到作品库。'

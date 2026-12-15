@@ -703,6 +703,50 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertEqual(vid_out["round_ids"], ["077"])
             self.assertEqual(captured_refs, [[hero_bytes]])
 
+    def test_retry_once_triggers_even_when_reconcile_persists_failure_first(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            with patch.object(runtime.colab, "has_credentials", return_value=True):
+                spec = normalize_job({"mode": "image", "prompt": "Reconcile race"})
+                op = runtime.operations.create("once-" + "a" * 32, "race-k1", spec, retry_once=True)
+                oid = op["operation_id"]
+                with patch.object(runtime.studio, "_start_runner_locked", return_value=False):
+                    approved = runtime.operations.approve(oid)
+                first_jid = approved["items"][0]["job_id"]
+
+                # Simulate _run_job marking the job failed in history BEFORE record_terminal runs.
+                with runtime.studio._lock:
+                    raw_job = runtime.studio._queue.popleft()
+                    raw_job["status"] = "error"
+                    raw_job["error"] = "simulated transient failure"
+                    runtime.studio._history.appendleft(raw_job)
+
+                retried_jobs: list[str] = []
+                orig_retry = runtime.operations.retry
+
+                def spy_retry(op_id, item_keys=None, **kw):
+                    retried_jobs.append(f"{op_id}:{item_keys}:{kw.get('held_only')}")
+                    with patch.object(runtime.studio, "_start_runner_locked", return_value=False):
+                        return orig_retry(op_id, item_keys, **kw)
+
+                with patch.object(runtime.operations, "retry", side_effect=spy_retry):
+                    # First path: status read / watch reconciles the failure BEFORE record_terminal.
+                    polled = runtime.operations.get(oid)
+                    self.assertEqual(polled["state"], "failed")
+                    # Second path: record_terminal arrives late for the already-reconciled job.
+                    runtime.operations.record_terminal(raw_job)
+
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and not retried_jobs:
+                        time.sleep(0.02)
+                    # Give any hypothetical duplicate thread a moment to settle.
+                    time.sleep(0.1)
+
+                self.assertEqual(len(retried_jobs), 1)
+                self.assertEqual(retried_jobs[0], f"{oid}:['1']:False")
+                after = runtime.operations.get(oid)
+                self.assertEqual(after["items"][0]["retry_count"], 1)
+                self.assertNotEqual(after["items"][0]["job_id"], first_jid)
+
 
 if __name__ == "__main__":
     unittest.main()
