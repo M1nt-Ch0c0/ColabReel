@@ -2,12 +2,21 @@
 from __future__ import annotations
 
 import io
+import math
 from typing import Annotated
 
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field, ValidationError
 
+from .catalog import LIMITS
+
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+
+
+def _snap_size(v: int) -> int:
+    step = LIMITS["size_step"]
+    snapped = int(round(v / step) * step)
+    return int(max(LIMITS["size_min"], min(LIMITS["size_max"], snapped)))
 
 
 class BrushStroke(BaseModel):
@@ -40,10 +49,49 @@ def source_image(store, rid: str) -> bytes:
         raise ValueError(f"图片作品 #{rid} 已移除，请重新选择") from exc
 
 
+def _shift_interval(start: int, end: int, limit: int) -> tuple[int, int]:
+    """Shift [start, end) inside [0, limit] without shrinking unless span > limit."""
+    span = end - start
+    if span >= limit:
+        return 0, limit
+    if start < 0:
+        return 0, span
+    if end > limit:
+        return limit - span, limit
+    return start, end
+
+
+def _pad_edge_replicate(crop: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Pad right/bottom to (target_w, target_h) by replicating edge pixels, keeping origin at (0, 0)."""
+    cw, ch = crop.size
+    if target_w <= cw and target_h <= ch:
+        return crop
+    canvas = Image.new(crop.mode, (target_w, target_h))
+    canvas.paste(crop, (0, 0))
+    if target_w > cw:
+        right_edge = crop.crop((cw - 1, 0, cw, ch)).resize((target_w - cw, ch), Image.Resampling.NEAREST)
+        canvas.paste(right_edge, (cw, 0))
+    if target_h > ch:
+        bottom_edge = canvas.crop((0, ch - 1, target_w, ch)).resize((target_w, target_h - ch), Image.Resampling.NEAREST)
+        canvas.paste(bottom_edge, (0, ch))
+    return canvas
+
+
 class MaskedEdit:
-    def __init__(self, source: bytes, mask: dict):
+    def __init__(
+        self,
+        source: bytes,
+        mask: dict,
+        *,
+        target_width: int | None = None,
+        target_height: int | None = None,
+    ):
+        if not source:
+            raise ValueError("局部改图缺少原图素材，请重新选择图片")
         with Image.open(io.BytesIO(source)) as original:
-            self.original = original.convert("RGBA" if "A" in original.getbands() or "transparency" in original.info else "RGB")
+            self.original = original.convert(
+                "RGBA" if "A" in original.getbands() or "transparency" in original.info else "RGB"
+            )
         w, h = self.original.size
         self.mask = Image.new("L", (w, h))
         draw = ImageDraw.Draw(self.mask)
@@ -59,18 +107,57 @@ class MaskedEdit:
             after = diameter - before - 1
             for x, y in points:
                 draw.ellipse((x - before, y - before, x + after, y + after), fill=255)
-        x0, y0, x1, y1 = self.mask.getbbox()
+        bbox = self.mask.getbbox()
+        if bbox is None:
+            raise ValueError("蒙版选区为空，请重新涂抹要修改的位置")
+        x0, y0, x1, y1 = bbox
         pad = max(24, round(max(x1 - x0, y1 - y0) * 0.3))
-        self.box = (max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad))
+        # Compute the desired padded rectangle first, then shift inside source bounds
+        # so edge strokes preserve their aspect ratio instead of getting asymmetrically clipped.
+        bx0, bx1 = _shift_interval(x0 - pad, x1 + pad, w)
+        by0, by1 = _shift_interval(y0 - pad, y1 + pad, h)
+        self.box = (bx0, by0, bx1, by1)
         self.crop = self.original.crop(self.box)
+        self.canvas_size: tuple[int, int] = self.crop.size
+        self.sampling_width: int = self.crop.width
+        self.sampling_height: int = self.crop.height
+        if target_width is not None and target_height is not None:
+            self.prepare_sampling(target_width, target_height)
+
+    def prepare_sampling(self, requested_width: int, requested_height: int) -> tuple[int, int]:
+        """Compute aligned remote sampling dimensions and lossless letterbox canvas size."""
+        cw, ch = self.crop.size
+        scale = max(int(requested_width), int(requested_height)) / max(cw, ch)
+        sw = _snap_size(round(cw * scale))
+        sh = _snap_size(round(ch * scale))
+        self.sampling_width = sw
+        self.sampling_height = sh
+
+        crop_ratio = cw / ch
+        target_ratio = sw / sh
+        if abs(crop_ratio - target_ratio) / target_ratio <= 0.02:
+            self.canvas_size = (cw, ch)
+        elif crop_ratio > target_ratio:
+            self.canvas_size = (cw, max(ch, math.ceil(cw / target_ratio)))
+        else:
+            self.canvas_size = (max(cw, math.ceil(ch * target_ratio)), ch)
+        return sw, sh
 
     def reference(self) -> bytes:
+        image = _pad_edge_replicate(self.crop, *self.canvas_size)
         buffer = io.BytesIO()
-        self.crop.save(buffer, format="PNG")
+        image.save(buffer, format="PNG")
         return buffer.getvalue()
 
-    def composite(self, generated) -> Image.Image:
-        patch = generated.convert(self.original.mode).resize(self.crop.size, Image.Resampling.LANCZOS)
+    def composite(self, generated: Image.Image) -> Image.Image:
+        cw, ch = self.crop.size
+        canvas_w, canvas_h = self.canvas_size
+        src = generated.convert(self.original.mode)
+        if canvas_w != cw or canvas_h != ch:
+            active_w = max(1, min(src.width, round(src.width * cw / canvas_w)))
+            active_h = max(1, min(src.height, round(src.height * ch / canvas_h)))
+            src = src.crop((0, 0, active_w, active_h))
+        patch = src.resize((cw, ch), Image.Resampling.LANCZOS)
         result = self.original.copy()
         result.paste(patch, self.box, self.mask.crop(self.box))
         return result

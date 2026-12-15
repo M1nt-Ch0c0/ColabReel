@@ -1,159 +1,41 @@
-"""Saved outbound proxy routes and private network handling for model requests."""
+"""Saved outbound proxy routes and per-request route snapshots (zero os.environ mutations)."""
 from __future__ import annotations
 
 import ipaddress
 import json
 import os
 import re
-import socket
 import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 
+from .network.routes import RouteSnapshot
+from .network.transport import (
+    DEFAULT_BYPASS,
+    RouteTransport,
+    build_session,
+    is_local_or_private_host,
+    parse_bypass_list,
+    proxies_for_url,
+    should_bypass_url,
+    system_route_snapshot,
+)
+
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
 BYPASS_ENV = ("NO_PROXY", "no_proxy")
-_WS_SOCKS_LOCK = threading.Lock()
-_WS_SOCKS_PATCHED = False
+_PROFILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_DEGRADED_PROXY_URL = "http://127.0.0.1:0"
 
 
-def install_websocket_socks_support() -> None:
-    """Patch websocket-client to route SOCKS4/5/5H proxies through PySocks."""
-    global _WS_SOCKS_PATCHED
-    with _WS_SOCKS_LOCK:
-        if _WS_SOCKS_PATCHED:
-            return
-        try:
-            import socks
-            import websocket._core as ws_core
-            import websocket._exceptions as ws_exc
-            import websocket._http as ws_http
-            import websocket._url as ws_url
-        except ImportError:
-            return
-
-        orig_connect = ws_http.connect
-
-        def _connect_with_socks(url, options, proxy, sock):
-            if sock is not None:
-                return orig_connect(url, options, proxy, sock)
-            hostname, port, resource, is_secure = ws_http.parse_url(url)
-            if ws_url._is_no_proxy_host(hostname, proxy.no_proxy):
-                return orig_connect(url, options, proxy, sock)
-
-            if proxy.proxy_host:
-                if proxy.proxy_protocol not in {"socks4", "socks4a", "socks5", "socks5h"}:
-                    return orig_connect(url, options, proxy, sock)
-                scheme = proxy.proxy_protocol
-                phost = proxy.proxy_host
-                pport = int(proxy.proxy_port or 0)
-                username = proxy.auth[0] if proxy.auth else None
-                password = proxy.auth[1] if proxy.auth else None
-            else:
-                env_key = "https_proxy" if is_secure else "http_proxy"
-                raw = (
-                    os.environ.get(env_key)
-                    or os.environ.get(env_key.upper())
-                    or os.environ.get("all_proxy")
-                    or os.environ.get("ALL_PROXY")
-                    or ""
-                ).strip()
-                if not raw:
-                    return orig_connect(url, options, proxy, sock)
-                u = urlsplit(raw)
-                scheme = u.scheme.lower()
-                if scheme not in {"socks4", "socks4a", "socks5", "socks5h"} or not u.hostname:
-                    return orig_connect(url, options, proxy, sock)
-                phost = u.hostname
-                pport = int(u.port or 1080)
-                username = unquote(u.username) if u.username is not None else None
-                password = unquote(u.password) if u.password is not None else None
-
-            if pport <= 0:
-                raise ws_exc.WebSocketProxyException("Cannot use port 0 when proxy_host specified")
-
-            try:
-                addrinfos = socket.getaddrinfo(phost.strip("[]"), pport, 0, socket.SOCK_STREAM, socket.SOL_TCP)
-            except socket.gaierror as exc:
-                raise ws_exc.WebSocketAddressException(exc) from exc
-            if not addrinfos:
-                raise ws_exc.WebSocketException(f"Host not found.: {phost}:{pport}")
-
-            ptype = socks.SOCKS5 if scheme.startswith("socks5") else socks.SOCKS4
-            rdns = scheme in {"socks5h", "socks4a"}
-            timeout = proxy.proxy_timeout if proxy.proxy_timeout is not None else options.timeout
-            last_err: BaseException | None = None
-            sk = None
-            for family, socktype, proto, _, sockaddr in addrinfos:
-                candidate = socks.socksocket(family, socktype, proto)
-                try:
-                    candidate.settimeout(timeout)
-                    for opts in ws_http.DEFAULT_SOCKET_OPTION:
-                        candidate.setsockopt(*opts)
-                    for opts in getattr(options, "sockopt", ()) or ():
-                        candidate.setsockopt(*opts)
-                    candidate.set_proxy(ptype, sockaddr[0], pport, rdns=rdns, username=username, password=password)
-                    candidate.connect((hostname, port))
-                    sk = candidate
-                    break
-                except socks.GeneralProxyError:
-                    try:
-                        candidate.close()
-                    except Exception:
-                        pass
-                    raise
-                except (socks.ProxyConnectionError, OSError) as exc:
-                    last_err = exc
-                    try:
-                        candidate.close()
-                    except Exception:
-                        pass
-                except Exception:
-                    try:
-                        candidate.close()
-                    except Exception:
-                        pass
-                    raise
-
-            if sk is None:
-                assert last_err is not None
-                raise last_err
-
-            try:
-                if is_secure:
-                    if ws_http.HAVE_SSL:
-                        sk = ws_http._ssl_socket(sk, options.sslopt, hostname)
-                    else:
-                        raise ws_exc.WebSocketException("SSL not available.")
-                return sk, (hostname, port, resource)
-            except Exception:
-                try:
-                    sk.close()
-                except Exception:
-                    pass
-                raise
-
-        ws_http.connect = _connect_with_socks
-        ws_core.connect = _connect_with_socks
-        _WS_SOCKS_PATCHED = True
-
-
-def is_local_or_private_host(host: str) -> bool:
-    h = host.strip().lower().strip("[]")
-    if h in {"localhost", "host.docker.internal", "gateway.docker.internal"} or h.endswith(".local"):
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-    except ValueError:
-        return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local
+def install_websocket_socks_support() -> None:  # WAVE3-DELETE
+    """No-op compatibility stub until W2-B colab/client.py drops the legacy import."""
 
 
 def _in_docker() -> bool:
@@ -181,56 +63,160 @@ class Route:
     url: str = field(repr=False)
 
     def __post_init__(self):
+        if not isinstance(self.id, str) or not _PROFILE_ID_RE.fullmatch(self.id):
+            raise ValueError("代理线路 ID 格式无效")
+        if not isinstance(self.url, str):
+            raise ValueError("请输入有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址")
         try:
             u = urlsplit(self.url)
-            valid = (u.scheme in {"http", "https", "socks5", "socks5h"} and u.hostname and
-                     u.path in ("", "/") and not u.query and not u.fragment and
-                     not any(ch.isspace() or ord(ch) < 32 for ch in self.url))
+            valid = (
+                u.scheme in {"http", "https", "socks5", "socks5h"}
+                and u.hostname
+                and u.path in ("", "/")
+                and not u.query
+                and not u.fragment
+                and not any(ch.isspace() or ord(ch) < 32 for ch in self.url)
+            )
             _ = u.port
         except ValueError:
             valid = False
         if not valid:
             raise ValueError("请输入有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址")
-        if not self.label.strip() or len(self.label) > 80 or not self.label.isprintable():
+        if (
+            not isinstance(self.label, str)
+            or not self.label.strip()
+            or len(self.label) > 80
+            or not self.label.isprintable()
+        ):
             raise ValueError("代理名称须为 1 到 80 个字符")
 
     def public(self) -> dict:
         u = urlsplit(self.url)
-        host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+        host = f"[{u.hostname}]" if ":" in (u.hostname or "") else u.hostname
         auth = "***@" if u.username is not None or u.password is not None else ""
         port = f":{u.port}" if u.port is not None else ""
-        return {"id": self.id, "label": self.label, "configured": True, "hint": "",
-                "masked": f"{u.scheme}://{auth}{host}{port}"}
+        return {
+            "id": self.id,
+            "label": self.label,
+            "configured": True,
+            "hint": "",
+            "masked": f"{u.scheme}://{auth}{host}{port}",
+        }
+
+
+class AllocationRoutes(list[tuple[str, RouteSnapshot]]):
+    """Immutable list of (label, RouteSnapshot) candidates, usable directly or via ``with``."""
+
+    def __init__(self, items: list[tuple[str, RouteSnapshot]], revision: int) -> None:
+        super().__init__(items)
+        self.revision = revision
+
+    def __enter__(self) -> AllocationRoutes:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+
+def _validate_store_payload(raw_text: str) -> tuple[dict[str, Route], str]:
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        raise ValueError("代理配置顶层必须是 JSON 对象")
+    profiles = data.get("profiles")
+    active = data.get("active")
+    if not isinstance(profiles, list) or not isinstance(active, str):
+        raise ValueError("代理配置缺少有效的 profiles 或 active 字段")
+    routes: dict[str, Route] = {}
+    for row in profiles:
+        if not isinstance(row, dict) or set(row.keys()) != {"id", "label", "url"}:
+            raise ValueError("代理配置条目格式无效")
+        route = Route(row["id"], row["label"], row["url"])
+        if route.id in routes:
+            raise ValueError(f"代理配置存在重复的线路 ID: {route.id}")
+        routes[route.id] = route
+    if active and active not in routes:
+        raise ValueError("代理配置中的当前线路不存在")
+    return routes, active
 
 
 class ProxyProfiles:
-    def __init__(self, root: Path, secret: dict, queue_path: Path, *, on_change: Callable[[], None],
-                 log: Callable[[str], None]):
-        install_websocket_socks_support()
+    """Thread-safe proxy profile store implementing ProxyTransport without mutating os.environ."""
+
+    def __init__(
+        self,
+        root: Path,
+        secret: dict,
+        queue_path: Path,
+        *,
+        on_change: Callable[[], None],
+        log: Callable[[str], None],
+    ):
         directory = root / "private"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "proxies.json"
+        self.backup_path = directory / ".proxies.json.bak"
         self._lock = threading.RLock()
         self._selection_revision = 0
         self._on_change = on_change
         self._log = log
+        # Read-only snapshot of ambient environment variables at boot. Never written back to os.environ.
         self._environment = {name: os.environ.get(name) for name in (*PROXY_ENV, *BYPASS_ENV)}
         self._last_test: dict | None = None
+        self._degraded = False
+        self._boot_error = ""
+        self._routes: dict[str, Route] = {}
+        self._active: str = ""
+        self.transport = RouteTransport(self.snapshot)
+
         if self.path.exists():
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            self._routes = {row["id"]: Route(**row) for row in data["profiles"]}
-            self._active = data["active"]
-            if self._active and self._active not in self._routes:
-                raise ValueError("代理配置中的当前线路不存在")
-            self.path.chmod(0o600)
+            self._load_existing()
         else:
             self._routes, self._active = self._import_routes(root, secret, queue_path)
             self._write(self._routes, self._active)
-        if self._active:
-            self._apply(self._routes[self._active].url)
+
+    @property
+    def degraded(self) -> bool:
+        with self._lock:
+            return self._degraded
+
+    @property
+    def boot_error(self) -> str:
+        with self._lock:
+            return self._boot_error
+
+    def _load_existing(self) -> None:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            routes, active = _validate_store_payload(raw)
+        except (OSError, ValueError, TypeError) as exc:
+            self._log(f"代理配置 {self.path.name} 读取或校验失败（{type(exc).__name__}）：{exc}")
+            if self.backup_path.is_file():
+                try:
+                    bak_raw = self.backup_path.read_text(encoding="utf-8")
+                    routes, active = _validate_store_payload(bak_raw)
+                except (OSError, ValueError, TypeError) as bak_exc:
+                    self._degraded = True
+                    self._boot_error = f"代理配置与备份均损坏，已禁用直连回退：{exc}"
+                    self._log(f"代理备份 {self.backup_path.name} 亦无效（{type(bak_exc).__name__}），保持降级阻断状态")
+                    return
+                self._routes, self._active = routes, active
+                self._log(f"已从最近有效备份 {self.backup_path.name} 恢复代理配置（未覆盖原损坏文件）")
+                return
+            self._degraded = True
+            self._boot_error = f"代理配置文件损坏且无有效备份，已禁用直连回退：{exc}"
+            self._log("代理配置文件损坏且无有效备份，已进入降级保护状态（不会静默改为直连或清空原文件）")
+            return
+
+        self._routes, self._active = routes, active
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
+        if not self.backup_path.exists():
+            self._write_backup_best_effort(self._routes, self._active)
 
     def _import_routes(self, root: Path, secret: dict, queue_path: Path) -> tuple[dict[str, Route], str]:
-        routes = {}
+        routes: dict[str, Route] = {}
         for key, raw in secret.items():
             if not raw or (key != "proxy_url" and not key.startswith("proxy_url_")):
                 continue
@@ -251,66 +237,127 @@ class ProxyProfiles:
                 self._log("旧代理选择读取失败，使用第一条已导入线路")
         return routes, selected if selected in routes else next(iter(routes), "")
 
-    def _write(self, routes: dict[str, Route], active: str) -> None:
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".proxies-")
+    def _write_file_atomic(self, dest: Path, payload: dict) -> None:
+        fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".proxies-")
         try:
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"profiles": [asdict(r) for r in routes.values()], "active": active}, f, ensure_ascii=False)
+                json.dump(payload, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, self.path)
+            os.replace(tmp, dest)
         finally:
             Path(tmp).unlink(missing_ok=True)
 
-    def _apply(self, url: str) -> None:
-        if not url:
-            for name, value in self._environment.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
-            return
-        for name in PROXY_ENV:
-            os.environ[name] = url
-        bypass = self._environment["NO_PROXY"] or self._environment["no_proxy"] or ""
-        hosts = [s.strip() for s in bypass.split(",") if s.strip()]
-        hosts.extend(("localhost", "127.0.0.1", "::1", "host.docker.internal", "gateway.docker.internal"))
-        for name in BYPASS_ENV:
-            os.environ[name] = ",".join(dict.fromkeys(hosts))
+    def _write_backup_best_effort(self, routes: dict[str, Route], active: str) -> None:
+        try:
+            self._write_file_atomic(
+                self.backup_path,
+                {"profiles": [asdict(r) for r in routes.values()], "active": active},
+            )
+        except OSError as exc:
+            self._log(f"更新代理配置备份失败：{exc}")
+
+    def _write(self, routes: dict[str, Route], active: str) -> None:
+        payload = {"profiles": [asdict(r) for r in routes.values()], "active": active}
+        self._write_file_atomic(self.path, payload)
+        self._write_backup_best_effort(routes, active)
 
     def close(self) -> None:
+        return None
+
+    # ── ProxyTransport protocol ──────────────────────────────────────
+
+    def _bypass_tuple_locked(self) -> tuple[str, ...]:
+        raw = self._environment.get("NO_PROXY") or self._environment.get("no_proxy") or ""
+        return parse_bypass_list((*parse_bypass_list(raw), *DEFAULT_BYPASS))
+
+    def _snapshot_for_locked(self, pid: str, revision: int) -> RouteSnapshot:
+        if pid and pid in self._routes:
+            url = self._routes[pid].url
+            return RouteSnapshot(
+                profile_id=pid,
+                revision=revision,
+                http=url,
+                https=url,
+                bypass=self._bypass_tuple_locked(),
+            )
+        if self._degraded:
+            return RouteSnapshot(
+                profile_id="__degraded__",
+                revision=revision,
+                http=_DEGRADED_PROXY_URL,
+                https=_DEGRADED_PROXY_URL,
+                bypass=self._bypass_tuple_locked(),
+            )
+        return system_route_snapshot(self._environment, revision=revision)
+
+    def snapshot(self) -> RouteSnapshot:
         with self._lock:
-            if self._active:
-                self._apply("")
+            return self._snapshot_for_locked(self._active, self._selection_revision)
+
+    def should_bypass(self, url: str, route: RouteSnapshot | None = None) -> bool:
+        return should_bypass_url(url, self.snapshot() if route is None else route)
+
+    def proxies_for(self, url: str, route: RouteSnapshot | None = None) -> dict[str, str]:
+        return proxies_for_url(url, self.snapshot() if route is None else route)
+
+    def session(
+        self,
+        route: RouteSnapshot | None = None,
+        *,
+        verify: bool | str = True,
+    ) -> requests.Session:
+        return build_session(self.snapshot() if route is None else route, verify=verify)
+
+    # ── CRUD & selection ─────────────────────────────────────────────
+
+    def _state_locked(self) -> dict:
+        return {
+            "active": self._active,
+            "profiles": [r.public() for r in self._routes.values()],
+            "last_test": dict(self._last_test) if self._last_test else None,
+        }
 
     def state(self) -> dict:
         with self._lock:
-            return {"active": self._active, "profiles": [r.public() for r in self._routes.values()],
-                    "last_test": dict(self._last_test) if self._last_test else None}
+            return self._state_locked()
 
-    def _commit(self, routes: dict[str, Route], active: str, *, notify: bool = True) -> dict:
+    def _commit_locked(
+        self,
+        routes: dict[str, Route],
+        active: str,
+        *,
+        notify: bool = True,
+    ) -> tuple[dict, bool, str]:
         if active and active not in routes:
             raise ProxyNotFound("所选代理线路不存在")
         before = self._routes.get(self._active)
         after = routes.get(active)
-        if self._active == active and self._routes == routes:
+        if self._active == active and self._routes == routes and not self._degraded:
             if notify:
                 self._selection_revision += 1
-            return self.state()
+            return self._state_locked(), False, ""
         self._write(routes, active)
         if self._last_test:
             pid = self._last_test["profile"]
             if self._routes.get(pid) != routes.get(pid):
                 self._last_test = None
         self._routes, self._active = routes, active
+        self._degraded = False
+        self._boot_error = ""
         if notify:
             self._selection_revision += 1
-        if (before.url if before else None) != (after.url if after else None):
-            self._apply(after.url if after else "")
-            if notify:
-                self._on_change()
-                self._log(f"出站线路已切换为{after.label if after else '系统网络'}")
-        return self.state()
+        changed_url = (before.url if before else None) != (after.url if after else None)
+        if notify and changed_url:
+            return self._state_locked(), True, f"出站线路已切换为{after.label if after else '系统网络'}"
+        return self._state_locked(), False, ""
+
+    def _notify_after_commit(self, changed: bool, message: str) -> None:
+        if changed:
+            self._on_change()
+            if message:
+                self._log(message)
 
     def save(self, label: str, url: str, profile_id: str | None = None) -> dict:
         with self._lock:
@@ -324,7 +371,12 @@ class ProxyProfiles:
             if not value and pid in self._routes:
                 value = self._routes[pid].url
             route = Route(pid, label.strip(), value)
-            return self._commit({**self._routes, pid: route}, self._active if self._routes else pid)
+            result, changed, message = self._commit_locked(
+                {**self._routes, pid: route},
+                self._active if self._routes else pid,
+            )
+        self._notify_after_commit(changed, message)
+        return result
 
     def delete(self, profile_id: str) -> dict:
         with self._lock:
@@ -333,7 +385,9 @@ class ProxyProfiles:
             routes = dict(self._routes)
             del routes[profile_id]
             active = next(iter(routes), "") if self._active == profile_id else self._active
-            return self._commit(routes, active)
+            result, changed, message = self._commit_locked(routes, active)
+        self._notify_after_commit(changed, message)
+        return result
 
     def configure(self, active: str | None, custom_url: str | None = None) -> dict:
         """Select a route; accept the original single-custom-URL request from existing clients."""
@@ -347,7 +401,11 @@ class ProxyProfiles:
             target = active if active is not None else self._active
             if active is None and target and target not in routes:
                 target = next(iter(routes), "")
-            return self._commit(routes, target)
+            result, changed, message = self._commit_locked(routes, target)
+        self._notify_after_commit(changed, message)
+        return result
+
+    # ── Multi-proxy allocation candidates & CAS winner commit ────────
 
     def polling_routes(self, *, all_routes: bool) -> list[tuple[str, str]]:
         with self._lock:
@@ -356,29 +414,32 @@ class ProxyProfiles:
             rows = sorted(self._routes.values(), key=lambda r: r.id != self._active)
             return [(r.id, r.label) for r in rows]
 
-    @contextmanager
-    def allocation_routes(self, *, all_routes: bool):
+    def allocation_routes(self, *, all_routes: bool) -> AllocationRoutes:
+        """Return immutable (label, RouteSnapshot) candidates tagged with the current selection revision."""
         with self._lock:
-            original = self._active
             revision = self._selection_revision
-            routes = self.polling_routes(all_routes=all_routes)
-        if not all_routes or not routes:
-            yield [(routes[0][1], None)] if routes else None
-            return
+            pairs = self.polling_routes(all_routes=all_routes)
+            if not pairs:
+                return AllocationRoutes([("", self._snapshot_for_locked("", revision))], revision)
+            if not all_routes:
+                pid, label = pairs[0]
+                return AllocationRoutes([(label, self._snapshot_for_locked(pid, revision))], revision)
+            items = [(label, self._snapshot_for_locked(pid, revision)) for pid, label in pairs]
+            return AllocationRoutes(items, revision)
 
-        def switch(pid: str) -> None:
-            with self._lock:
-                if revision != self._selection_revision:
-                    raise RuntimeError("出口配置已更改，请按当前线路重新申请算力。")
-                self._commit(self._routes, pid, notify=False)
-
-        try:
-            yield [(label, lambda pid=pid: switch(pid)) for pid, label in routes]
-        except Exception:
-            with self._lock:
-                if revision == self._selection_revision:
-                    self._commit(self._routes, original, notify=False)
-            raise
+    def commit_allocation_route(self, route: RouteSnapshot | None) -> bool:
+        """Compare-and-swap winning allocation route into active selection if revision is unchanged."""
+        if route is None or not route.profile_id or route.profile_id == "__degraded__":
+            return False
+        with self._lock:
+            if route.revision != self._selection_revision:
+                return False
+            if route.profile_id not in self._routes:
+                return False
+            if self._active == route.profile_id:
+                return True
+            self._commit_locked(self._routes, route.profile_id, notify=False)
+            return True
 
     def test(self, profile_id: str | None = None) -> dict:
         with self._lock:
@@ -391,8 +452,12 @@ class ProxyProfiles:
         try:
             with requests.Session() as session:
                 session.trust_env = False
-                with session.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=12, allow_redirects=False,
-                                 proxies={"http": route.url, "https": route.url}) as response:
+                with session.get(
+                    "https://www.cloudflare.com/cdn-cgi/trace",
+                    timeout=12,
+                    allow_redirects=False,
+                    proxies={"http": route.url, "https": route.url},
+                ) as response:
                     if response.status_code != 200:
                         error = f"代理测试返回 HTTP {response.status_code}"
                     else:
@@ -410,9 +475,28 @@ class ProxyProfiles:
                 error = "代理连接失败或超时：socks5:// 会在本机解析 DNS（在 Clash Fake-IP 或 DNS 污染环境下易超时），建议改用 socks5h:// 由代理端解析，并核对地址、端口与凭据"
             else:
                 error = "代理连接失败或超时，请检查地址与凭据"
-        result = {"profile": pid, "ok": not error, "loc": loc, "colo": colo,
-                  "ms": round((time.monotonic() - start) * 1000), "at": int(time.time()), "error": error}
+        result = {
+            "profile": pid,
+            "ok": not error,
+            "loc": loc,
+            "colo": colo,
+            "ms": round((time.monotonic() - start) * 1000),
+            "at": int(time.time()),
+            "error": error,
+        }
         with self._lock:
             if self._routes.get(pid) == route:
                 self._last_test = result
         return result
+
+
+__all__ = [
+    "AllocationRoutes",
+    "BYPASS_ENV",
+    "PROXY_ENV",
+    "ProxyNotFound",
+    "ProxyProfiles",
+    "Route",
+    "install_websocket_socks_support",
+    "is_local_or_private_host",
+]

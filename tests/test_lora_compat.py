@@ -163,11 +163,16 @@ def test_generate_workflow_and_agent_approval_share_atomic_gate(tmp_path, monkey
             return response.json()
 
         video = {"mode": "video", "loras": [ROW], "prompt": "mount", "workflow": "t2va"}
-        checks = post("loras/check", {**video, "status": "compatible"})["checks"]
+        post("loras/check", {**video, "status": "compatible"}, 400)
+        checks = post("loras/check", {"mode": "video", "loras": [ROW]})["checks"]
         assert checks[0]["status"] == "mismatch"
         assert "不匹配" in post("generate", {**video, "count": 2}, 400)["error"]
         hub.repo("demo/video", base="MiniMaxAI/MiniMax-H3")
-        comfy = {"mode": "image", "engine": "comfyui", "comfy": COMFY_BUILTIN_PRESETS[0], "prompt": "model only"}
+        comfy_cfg = {
+            k: v for k, v in COMFY_BUILTIN_PRESETS[0].items()
+            if k in ("template", "clip_type", "diffusion", "text_encoder", "vae", "sampler", "scheduler", "denoise")
+        }
+        comfy = {"mode": "image", "engine": "comfyui", "comfy": comfy_cfg, "prompt": "model only"}
         assert "不匹配" in post("generate", {**comfy, "loras": [{**ROW, "repo_id": "demo/video"}]}, 400)["error"]
         assert rt.studio.recent_loras() == []
         create = post("workflows/runs", {"topic": "scene", "workflow": {"steps": [
@@ -207,7 +212,7 @@ def test_generate_workflow_and_agent_approval_share_atomic_gate(tmp_path, monkey
         saved = rt.studio._queue[0]["payload"]["loras"][0]
         assert saved == {**ROW, "revision": SHA}
         unknown = {**ROW, "repo_id": "demo/unknown"}
-        assert post("loras/check", {**video, "loras": [unknown]})["checks"][0]["status"] == "unknown"
+        assert post("loras/check", {"mode": "video", "loras": [unknown]})["checks"][0]["status"] == "unknown"
         post("generate", {**video, "loras": [unknown]}, 202)
         data = post("loras/recent", {**ROW, "scale": 0})
         assert data["recent_loras"] == [{**ROW, "scale": 0}, unknown]
@@ -217,3 +222,96 @@ def test_generate_workflow_and_agent_approval_share_atomic_gate(tmp_path, monkey
         rt.studio._recent_loras = []
         rt.studio.recover()
         assert rt.studio.recent_loras() == data["recent_loras"]
+
+
+def test_p1_04_token_hashing_transient_no_cache_unet_sd3_flux2_and_comfy_filter(hub, monkeypatch):
+    # 1. Plaintext token must never appear in cache keys.
+    secret_token = "hf_super_secret_token_value_12345"
+    hub.repo("demo/secret-check", base=QWEN_BASE)
+    res = compat.inspect_loras({"mode": "image", "loras": [{"repo_id": "demo/secret-check", "weight_name": FILE}]}, secret_token)
+    assert res[0]["status"] == "compatible"
+    for cached_fn in (compat._repo_info, compat._adapter, compat._custom_target, compat._comfy_target):
+        keys = cached_fn._cache.keys_snapshot()
+        assert all(secret_token not in repr(k) for k in keys)
+
+    # 2. Transient timeout/error is never cached; subsequent call succeeds immediately.
+    attempts = {"n": 0}
+    orig_read = hub_metadata.read_detailed
+
+    def flaky_read(path, token, *args, **kwargs):
+        if "demo/flaky" in path and attempts["n"] == 0:
+            attempts["n"] += 1
+            return hub_metadata.ReadResult(None, status=None, error="timeout", transient=True)
+        return orig_read(path, token, *args, **kwargs)
+
+    hub.repo("demo/flaky", base=QWEN_BASE)
+    monkeypatch.setattr(hub_metadata, "read_detailed", flaky_read)
+    first = compat.inspect_loras({"mode": "image", "loras": [{"repo_id": "demo/flaky", "weight_name": FILE}]}, "")
+    assert first[0]["status"] == "unknown"
+    second = compat.inspect_loras({"mode": "image", "loras": [{"repo_id": "demo/flaky", "weight_name": FILE}]}, "")
+    assert second[0]["status"] == "compatible"
+    monkeypatch.setattr(hub_metadata, "read_detailed", orig_read)
+
+    # 3. _custom_target inspects unet/config.json (SDXL & SD 1.x) and SD3Transformer2DModel.
+    hub.docs["demo/sdxl-custom/resolve/main/unet/config.json"] = {
+        "_class_name": "UNet2DConditionModel",
+        "cross_attention_dim": 2048,
+        "addition_embed_type": "text_time",
+    }
+    hub.docs["demo/sd3-custom/resolve/main/transformer/config.json"] = {
+        "_class_name": "SD3Transformer2DModel",
+        "num_attention_heads": 24,
+        "attention_head_dim": 64,
+    }
+    hub.repo("demo/sdxl-lora", base="stabilityai/stable-diffusion-xl-base-1.0")
+    hub.repo("demo/sd3-lora", head={"__metadata__": {"modelspec.architecture": "sd3.5"}})
+    assert compat.inspect_loras(
+        {"mode": "image", "model": "demo/sdxl-custom", "loras": [{"repo_id": "demo/sdxl-lora", "weight_name": FILE}]}, ""
+    )[0]["status"] == "compatible"
+    assert compat.inspect_loras(
+        {"mode": "image", "model": "demo/sdxl-custom", "loras": [{"repo_id": "demo/sd3-lora", "weight_name": FILE}]}, ""
+    )[0]["status"] == "mismatch"
+    assert compat.inspect_loras(
+        {"mode": "image", "model": "demo/sd3-custom", "loras": [{"repo_id": "demo/sd3-lora", "weight_name": FILE}]}, ""
+    )[0]["status"] == "compatible"
+
+    # 4. FLUX.2: generic "FLUX.2" + explicit Klein 4B (3072) must report mismatch against FLUX.2-dev (6144).
+    hub.repo(
+        "demo/flux2-mixed",
+        head={"__metadata__": {"modelspec.architecture": "flux.2", "base_model": "black-forest-labs/FLUX.2-klein-4B"}},
+    )
+    flux_res = compat.inspect_loras(
+        {"mode": "image", "model": "flux2-dev", "loras": [{"repo_id": "demo/flux2-mixed", "weight_name": FILE}]}, ""
+    )[0]
+    assert flux_res["status"] == "mismatch", flux_res
+
+    # 5. ComfyUI auto-selection skips non-LoRA files (scheduler/optimizer/checkpoint).
+    hub.repo(
+        "demo/comfy-multi",
+        files=("optimizer.safetensors", "checkpoint-100.safetensors", "real_style.safetensors"),
+    )
+    hub.headers[f"demo/comfy-multi/resolve/{SHA}/real_style.safetensors"] = tensor_pair(
+        "transformer.transformer_blocks.0.img_mlp.gate_layer", 4096, 12288
+    )
+    comfy_res = compat.inspect_loras(
+        {
+            "mode": "image",
+            "engine": "comfyui",
+            "comfy": {"template": "qwen-image-2.1", "diffusion": COMFY_BUILTIN_PRESETS[0]["diffusion"]},
+            "loras": [{"repo_id": "demo/comfy-multi", "weight_name": ""}],
+        },
+        "",
+    )[0]
+    assert comfy_res["weight_name"] == "real_style.safetensors"
+    assert comfy_res["status"] == "compatible"
+
+    # 6. Custom video repo resolves via _custom_target instead of forcing MiniMax-H3.
+    hub.docs["demo/custom-video/resolve/main/transformer/config.json"] = {
+        "_class_name": "QwenImage21Transformer2DModel",
+        "hidden_size": 4096,
+    }
+    hub.repo("demo/qwen-card", base=QWEN_BASE)
+    custom_vid = compat.inspect_loras(
+        {"mode": "video", "model": "demo/custom-video", "loras": [{"repo_id": "demo/qwen-card", "weight_name": FILE}]}, ""
+    )[0]
+    assert custom_vid["status"] == "compatible"

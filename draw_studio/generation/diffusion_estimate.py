@@ -2,57 +2,114 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import hashlib
 import math
 import re
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 import time
 
 from ..colab.diffusion_estimate import DiffusionEstimate, EstimateInput, Metadata, estimate_from_metadata
+from ..colab.model_registry import (
+    BUILTIN_MODEL_SPECS,
+    MODEL_SPECS_BY_ID,
+    resolve_model_spec,
+    resolve_video_repo,
+)
+from ..network.routes import ProxyTransport, RouteSnapshot
 from . import hub_metadata as hub
-from .parameters import REPO_RE
+from .hf_links import is_repository_id
 
-
-BUILTINS = {"qwen-2.1-bf16": "Qwen/Qwen-Image-2.1", "qwen-2.1-q5": "Qwen/Qwen-Image-2.1",
-            "flux2-dev": "black-forest-labs/FLUX.2-dev"}
-# Bound both the number of network requests per preview and concurrent reads across all callers.
-_READERS = ThreadPoolExecutor(max_workers=5, thread_name_prefix="diffusion-metadata")
+BUILTINS: dict[str, str] = {spec.id: spec.repo for spec in BUILTIN_MODEL_SPECS}
+# Bound both worker concurrency and total queued pending submissions across all callers.
+_MAX_WORKERS = 5
+_MAX_PENDING = 24
+_READERS = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="diffusion-metadata")
+_PENDING = BoundedSemaphore(_MAX_PENDING)
 _MAX_FILES = 48
-_ROLE = {"transformer": "denoise", "unet": "denoise", "denoiser": "denoise", "vae": "vae",
-         "text_encoder": "encode", "image_encoder": "encode", "audio_encoder": "encode"}
+
+_ROLE = {
+    "transformer": "denoise",
+    "transformer_ref": "denoise",
+    "unet": "denoise",
+    "denoiser": "denoise",
+    "vae": "vae",
+    "audio_vae": "vae",
+    "text_encoder": "encode",
+    "image_encoder": "encode",
+    "audio_encoder": "encode",
+}
+_SKIP_COMPONENTS = frozenset({
+    "scheduler",
+    "tokenizer",
+    "processor",
+    "feature_extractor",
+    "image_processor",
+    "video_processor",
+})
+_DTYPE_BYTES: dict[str, int] = {
+    "F16": 2,
+    "BF16": 2,
+    "F32": 4,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I8": 1,
+    "U8": 1,
+    "I64": 8,
+    "I32": 4,
+    "I16": 2,
+    "BOOL": 1,
+}
+_SUBFOLDER_SEG_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 
-def _repository(name):
-    if not REPO_RE.fullmatch(name) or any(p in {".", ".."} for p in name.split("/")):
+def _repository(name: str) -> str:
+    clean = str(name or "").strip()
+    if not is_repository_id(clean):
         raise ValueError("请输入 Hugging Face 扩散模型仓库名（owner/repo）")
-    return name
+    return clean
 
 
-def _weights(header, expected):
-    """Dense floating parameters are cast to 16 bits by our loader. Reject opaque/packed layouts."""
+def _validate_subfolder(raw: str) -> str:
+    clean = str(raw or "").strip().strip("/")
+    if not clean or "\\" in clean or len(clean) > 160:
+        raise ValueError("模型组件路径无效")
+    parts = clean.split("/")
+    if any(p in {"", ".", ".."} or not _SUBFOLDER_SEG_RE.fullmatch(p) for p in parts):
+        raise ValueError("模型组件路径无效")
+    return "/".join(parts)
+
+
+def _weights(header: dict, expected: set[str] | None) -> int | None:
+    """Validate safetensors header geometry, exact byte offsets, and supported dtypes."""
     if expected is not None and set(header).difference({"__metadata__"}) != expected:
         return None
     total = 0
-    intervals = []
+    intervals: list[list[int]] = []
     for name, tensor in header.items():
         if name == "__metadata__":
             continue
         if not isinstance(tensor, dict):
             return None
         shape, offsets, dtype = tensor.get("shape"), tensor.get("data_offsets"), tensor.get("dtype")
-        if (not isinstance(shape, list) or len(shape) > 12 or
-                not all(type(n) is int and 0 <= n <= 2**32 for n in shape) or
-                not isinstance(offsets, list) or len(offsets) != 2 or
-                not all(type(n) is int and n >= 0 for n in offsets)):
+        if (
+            not isinstance(shape, list)
+            or len(shape) > 12
+            or not all(type(n) is int and 0 <= n <= 2**32 for n in shape)
+            or not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(type(n) is int and n >= 0 for n in offsets)
+        ):
             return None
-        if dtype not in ("F16", "BF16", "F32", "I64", "I32", "BOOL"):
+        size = _DTYPE_BYTES.get(dtype)
+        if size is None:
             return None
         elements = math.prod(shape)
-        size = {"F16": 2, "BF16": 2, "F32": 4, "I64": 8, "I32": 4, "BOOL": 1}[dtype]
         if offsets[1] - offsets[0] != elements * size:
             return None
         intervals.append(offsets)
+        # Dense floating weights (F32/F16/BF16) run at 16 bits in our loader; 1-byte quantized
+        # weights (F8_E4M3/F8_E5M2/I8/U8) and integer/bool buffers count at stored byte width.
         total += elements * (2 if dtype in ("F16", "BF16", "F32") else size)
     end = 0
     for start, stop in sorted(intervals):
@@ -62,10 +119,8 @@ def _weights(header, expected):
     return total or None
 
 
-def _files(files, name, library, config):
-    """Only the default checkpoint is selected. Tie every sharded tensor to its declared file."""
-    prefix = name + "/"
-    stem = prefix + ("diffusion_pytorch_model" if library == "diffusers" else "model")
+def _files_for_stem(files: dict[str, int | None], prefix: str, stem_name: str, config) -> dict[str, set[str] | None]:
+    stem = prefix + stem_name
     direct, index = stem + ".safetensors", stem + ".safetensors.index.json"
     if direct in files:
         return {direct: None}
@@ -74,18 +129,56 @@ def _files(files, name, library, config):
     mapping = config(index).get("weight_map")
     if not isinstance(mapping, dict):
         return {}
-    shards = {}
+    shards: dict[str, set[str]] = {}
     for tensor, part in mapping.items():
-        if (not isinstance(part, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}\.safetensors", part)
-                or prefix + part not in files):
+        if (
+            not isinstance(part, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}\.safetensors", part)
+            or prefix + part not in files
+        ):
             return {}
         shards.setdefault(prefix + part, set()).add(tensor)
     return shards
 
 
-def _resolve(tasks, deadline):
+def _files(
+    files: dict[str, int | None],
+    subfolder: str,
+    library: str,
+    config,
+    modular: bool = False,
+) -> dict[str, set[str] | None]:
+    """Only the default checkpoint is selected. Tie every sharded tensor to its declared file."""
+    prefix = subfolder + "/"
+    primary = "diffusion_pytorch_model" if library == "diffusers" else "model"
+    found = _files_for_stem(files, prefix, primary, config)
+    if found or not modular:
+        return found
+    fallback = "model" if primary == "diffusion_pytorch_model" else "diffusion_pytorch_model"
+    return _files_for_stem(files, prefix, fallback, config)
+
+
+def _submit_bounded(deadline: float, fn, *args) -> Future:
+    remaining = max(0.0, deadline - time.monotonic())
+    if not _PENDING.acquire(timeout=remaining):
+        raise ValueError("读取模型元数据超时，请稍后重试")
+
+    def _run():
+        try:
+            return fn(*args)
+        finally:
+            _PENDING.release()
+
+    try:
+        return _READERS.submit(_run)
+    except Exception:
+        _PENDING.release()
+        raise
+
+
+def _resolve(tasks: list[Future], deadline: float) -> list:
     if tasks:
-        _, pending = wait(tasks, timeout=max(0, deadline - time.monotonic()))
+        _, pending = wait(tasks, timeout=max(0.0, deadline - time.monotonic()))
         if pending:
             for task in pending:
                 task.cancel()
@@ -93,28 +186,48 @@ def _resolve(tasks, deadline):
     return [task.result() for task in tasks]
 
 
-def _info(repo, token):
-    info = hub.parse_object(hub.read(f"/api/models/{repo}/revision/main?blobs=true", token))
+def _info(
+    repo: str,
+    token: str,
+    *,
+    route: RouteSnapshot | None = None,
+    transport: ProxyTransport | None = None,
+) -> tuple[str, dict[str, int | None]]:
+    info = hub.parse_object(
+        hub.read(f"/api/models/{repo}/revision/main?blobs=true", token, route=route, transport=transport)
+    )
     sha = info.get("sha")
     if not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha) or not isinstance(info.get("siblings"), list):
         raise ValueError("无法读取仓库元数据，请检查仓库名、访问权限或稍后重试")
-    return sha, {s["rfilename"]: s.get("size") for s in info["siblings"]
-                 if isinstance(s, dict) and isinstance(s.get("rfilename"), str)}
+    return sha, {
+        s["rfilename"]: s.get("size")
+        for s in info["siblings"]
+        if isinstance(s, dict) and isinstance(s.get("rfilename"), str)
+    }
 
 
 _CACHE: OrderedDict[tuple, tuple[float, Metadata]] = OrderedDict()
 _CACHE_LOCK = Lock()
 
 
-def _metadata(repo, gguf_repo, gguf_file, token):
+def _metadata(
+    repo: str,
+    gguf_repo: str,
+    gguf_file: str,
+    token: str,
+    *,
+    workflow: str = "",
+    route: RouteSnapshot | None = None,
+    transport: ProxyTransport | None = None,
+) -> Metadata:
     # Never retain a credential, and allow immediate retry of missing headers and configs.
-    key = (repo, gguf_repo, gguf_file, hashlib.sha256(token.encode()).digest())
+    key = (repo, gguf_repo, gguf_file, workflow, hashlib.sha256(token.encode()).digest())
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
         if hit and hit[0] > time.monotonic():
             _CACHE.move_to_end(key)
             return hit[1]
-    data = _inspect(repo, gguf_repo, gguf_file, token)
+    data = _inspect(repo, gguf_repo, gguf_file, token, workflow=workflow, route=route, transport=transport)
     if data.sizes.keys() == data.roles.keys() and all(data.configs.values()):
         with _CACHE_LOCK:
             _CACHE[key] = (time.monotonic() + 180, data)
@@ -123,63 +236,125 @@ def _metadata(repo, gguf_repo, gguf_file, token):
     return data
 
 
-def _inspect(repo, gguf_repo, gguf_file, token):
-    revision, files = _info(repo, token)
+def _parse_component_declaration(name: str, declaration, *, modular: bool) -> tuple[str, str, str] | None:
+    if name.startswith("_") or not isinstance(declaration, list):
+        return None
+    if modular:
+        if len(declaration) not in (2, 3) or not declaration[1]:
+            return None
+        lib = str(declaration[0] or "")
+        cls_name = str(declaration[1] or "")
+        extra = declaration[2] if len(declaration) == 3 and isinstance(declaration[2], dict) else {}
+        raw_sub = extra.get("subfolder")
+        subfolder = _validate_subfolder(str(raw_sub)) if isinstance(raw_sub, str) and raw_sub.strip() else name
+        return lib, cls_name, subfolder
+    if len(declaration) != 2 or not declaration[1]:
+        return None
+    return str(declaration[0] or ""), str(declaration[1] or ""), name
 
-    def config(name):
+
+def _inspect(
+    repo: str,
+    gguf_repo: str,
+    gguf_file: str,
+    token: str,
+    *,
+    workflow: str = "",
+    route: RouteSnapshot | None = None,
+    transport: ProxyTransport | None = None,
+) -> Metadata:
+    revision, files = _info(repo, token, route=route, transport=transport)
+
+    def config(name: str) -> dict:
         path = hub.file_url(repo, revision, name)
         if name not in files:
             return {}
-        return hub.parse_object(hub.read(path, token) or hub.read(path, token))
+        return hub.parse_object(
+            hub.read(path, token, route=route, transport=transport)
+            or hub.read(path, token, route=route, transport=transport)
+        )
 
-    if "model_index.json" not in files:
-        raise ValueError("需要包含 model_index.json 的 Diffusers 扩散管线，单文件或独立语言模型暂不支持")
-    index = config("model_index.json")
+    modular = False
+    if "model_index.json" in files:
+        index_name = "model_index.json"
+    elif "modular_model_index.json" in files:
+        index_name = "modular_model_index.json"
+        modular = True
+    else:
+        raise ValueError("需要包含 model_index.json 或 modular_model_index.json 的 Diffusers 扩散管线，单文件或独立语言模型暂不支持")
+
+    index = config(index_name)
     pipeline = index.get("_class_name")
-    if not isinstance(pipeline, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,120}Pipeline", pipeline):
+    if not isinstance(pipeline, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,120}(?:Modular)?Pipeline", pipeline):
         raise ValueError("无法识别 Diffusers 管线，请检查仓库权限或模型索引")
-    roles, libraries, notes = {}, {}, []
+
+    has_both_h3_denoisers = "transformer" in index and "transformer_ref" in index
+    preferred_h3_denoiser = "transformer_ref" if workflow == "ref2va" else "transformer"
+
+    roles: dict[str, str] = {}
+    libraries: dict[str, str] = {}
+    subfolders: dict[str, str] = {}
+    notes: list[str] = []
+
     for name, declaration in index.items():
-        if name.startswith("_") or not isinstance(declaration, list) or len(declaration) != 2 or not declaration[1]:
+        parsed = _parse_component_declaration(name, declaration, modular=modular)
+        if parsed is None:
             continue
+        lib, cls_name, subfolder = parsed
         base = re.sub(r"_\d+$", "", name)
-        if base in ("scheduler", "tokenizer", "processor", "feature_extractor", "image_processor", "video_processor"):
+        if base in _SKIP_COMPONENTS:
+            continue
+        if has_both_h3_denoisers and name in ("transformer", "transformer_ref") and name != preferred_h3_denoiser:
             continue
         if not re.fullmatch(r"[a-zA-Z0-9_]{1,64}", name) or len(roles) >= 12:
             raise ValueError("模型组件超出预估范围")
-        roles[name] = _ROLE.get(base, "other")
-        if roles[name] == "denoise" and declaration[0] != "diffusers":
-            raise ValueError("需要由 Diffusers 声明的扩散去噪器")
-        libraries[name] = declaration[0]
+        role = _ROLE.get(base, "other")
+        if role == "denoise":
+            if lib == "transformers" or (not modular and lib != "diffusers"):
+                raise ValueError("需要由 Diffusers 声明的扩散去噪器")
+            if modular and lib != "diffusers" and "transformer" not in cls_name.lower() and "unet" not in cls_name.lower():
+                raise ValueError("需要由 Diffusers 声明的扩散去噪器")
+        roles[name] = role
+        libraries[name] = lib
+        subfolders[name] = subfolder
+
     if "denoise" not in roles.values():
         raise ValueError("未找到扩散去噪器，无法预估该仓库")
-    sizes = {}
+
+    sizes: dict[str, int] = {}
     if gguf_repo:
         if "transformer" not in libraries:
             raise ValueError("该管线没有可替换的去噪器")
-        gguf_rev, ggufs = _info(gguf_repo, token)
+        gguf_rev, ggufs = _info(gguf_repo, token, route=route, transport=transport)
         size = ggufs.get(gguf_file)
         if not gguf_file.endswith(".gguf") or type(size) is not int or size <= 0:
             raise ValueError("未找到所选 GGUF 文件的大小，无法预估")
         sizes["transformer"] = size
         del libraries["transformer"]
         notes.append(f"去噪器按 {gguf_repo}@{gguf_rev[:8]} 的 {gguf_file} 文件大小近似，未计解量化缓冲。")
+
     deadline = time.monotonic() + 30
-    config_tasks = [_READERS.submit(config, name + "/config.json") for name in roles]
-    file_tasks = [_READERS.submit(_files, files, name, lib, config) for name, lib in libraries.items()]
+    config_tasks = [_submit_bounded(deadline, config, subfolders[name] + "/config.json") for name in roles]
+    file_tasks = [
+        _submit_bounded(deadline, _files, files, subfolders[name], lib, config, modular)
+        for name, lib in libraries.items()
+    ]
     configs = dict(zip(roles, _resolve(config_tasks, deadline)))
     parts = dict(zip(libraries, _resolve(file_tasks, deadline)))
     if sum(map(len, parts.values())) > _MAX_FILES:
         raise ValueError("分片过多，无法在元数据读取预算内完成预估")
 
-    def measure(file, expected):
-        header = hub.safetensors_header(repo, revision, file, token)
+    def measure(file: str, expected: set[str] | None) -> int | None:
+        header = hub.safetensors_header(repo, revision, file, token, route=route, transport=transport)
         if not header and time.monotonic() < deadline:
-            header = hub.safetensors_header(repo, revision, file, token)
+            header = hub.safetensors_header(repo, revision, file, token, route=route, transport=transport)
         return _weights(header, expected)
 
-    tasks = {file: _READERS.submit(measure, file, expected)
-             for group in parts.values() for file, expected in group.items()}
+    tasks = {
+        file: _submit_bounded(deadline, measure, file, expected)
+        for group in parts.values()
+        for file, expected in group.items()
+    }
     measured = dict(zip(tasks, _resolve(list(tasks.values()), deadline)))
     for name, group in parts.items():
         values = [measured[f] for f in group]
@@ -190,10 +365,34 @@ def _inspect(repo, gguf_repo, gguf_file, token):
     return Metadata(revision, pipeline, roles, configs, sizes, tuple(notes))
 
 
-def estimate(params: EstimateInput, token: str = "") -> DiffusionEstimate:
-    repo = _repository(BUILTINS.get(params.model, params.model))
-    gguf = params.model == "qwen-2.1-q5"
-    gguf_repo = _repository(params.gguf_repo or "unsloth/Qwen-Image-2.1-GGUF") if gguf else ""
-    gguf_file = (params.gguf_file or "qwen-image-2.1-Q5_K_M.gguf") if gguf else ""
-    meta = _metadata(repo, gguf_repo, gguf_file, token)
+def estimate(
+    params: EstimateInput,
+    token: str = "",
+    *,
+    workflow: str = "",
+    route: RouteSnapshot | None = None,
+    transport: ProxyTransport | None = None,
+) -> DiffusionEstimate:
+    if params.mode == "video":
+        repo = _repository(resolve_video_repo(params.model))
+        gguf = False
+        gguf_repo = ""
+        gguf_file = ""
+    else:
+        spec = resolve_model_spec(params.model, mode="image")
+        repo = _repository(spec.repo if spec is not None else params.model)
+        gguf = params.model == "qwen-2.1-q5"
+        q5 = MODEL_SPECS_BY_ID["qwen-2.1-q5"]
+        gguf_repo = _repository(params.gguf_repo or q5.gguf_default_repo) if gguf else ""
+        gguf_file = (params.gguf_file or q5.gguf_default_file) if gguf else ""
+    active_workflow = workflow or str(getattr(params, "workflow", "") or "")
+    meta = _metadata(
+        repo,
+        gguf_repo,
+        gguf_file,
+        token,
+        workflow=active_workflow,
+        route=route,
+        transport=transport,
+    )
     return estimate_from_metadata(params, repo, meta)

@@ -218,3 +218,84 @@ def test_authenticated_backend_estimates_without_queue_or_gpu(hub, tmp_path, mon
             assert data["component_headroom_gib"] == 24 - data["component_gib"]
             acquire.assert_not_called()
             submit.assert_not_called()
+
+
+def test_modular_minimax_h3_index_and_ref2va_transformer_selection(hub):
+    preview._CACHE.clear()
+    repo = "MiniMaxAI/MiniMax-H3"
+    root = f"{repo}/resolve/{SHA}/"
+    files = [
+        "modular_model_index.json",
+        "transformer/config.json",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "transformer_ref/config.json",
+        "transformer_ref/diffusion_pytorch_model.safetensors",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+        "audio_vae/config.json",
+        "audio_vae/diffusion_pytorch_model.safetensors",
+    ]
+    hub.repo(repo, files=files)
+    hub.docs[root + "modular_model_index.json"] = {
+        "_class_name": "MiniMaxH3ModularPipeline",
+        "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler", {"subfolder": "scheduler"}],
+        "tokenizer": ["transformers", "Qwen2Tokenizer", {"subfolder": "tokenizer"}],
+        "text_encoder": ["transformers", "Qwen3Model", {"subfolder": "text_encoder"}],
+        "vae": ["diffusers", "AutoencoderKLWan", {"subfolder": "vae"}],
+        "audio_vae": ["diffusers", "AutoencoderOobleck", {"subfolder": "audio_vae"}],
+        "transformer": ["diffusers", "MiniMaxH3Transformer3DModel", {"subfolder": "transformer"}],
+        "transformer_ref": ["diffusers", "MiniMaxH3Transformer3DModel", {"subfolder": "transformer_ref"}],
+    }
+    hub.docs[root + "text_encoder/config.json"] = {"hidden_size": 4096}
+    hub.docs[root + "vae/config.json"] = {"_class_name": "AutoencoderKLWan", "temperal_downsample": [False, True, True]}
+    hub.docs[root + "audio_vae/config.json"] = {"hidden_size": 512}
+    hub.docs[root + "transformer/config.json"] = {
+        "_class_name": "MiniMaxH3Transformer3DModel",
+        "hidden_size": 5376,
+        "patch_size": [1, 2, 2],
+    }
+    hub.docs[root + "transformer_ref/config.json"] = {
+        "_class_name": "MiniMaxH3Transformer3DModel",
+        "hidden_size": 5376,
+        "patch_size": [1, 2, 2],
+    }
+
+    def header_gib(gib: int, dtype: str = "BF16"):
+        bpe = {"BF16": 2, "F8_E4M3": 1, "F8_E5M2": 1, "I8": 1, "U8": 1}[dtype]
+        elems = gib * (2**30) // bpe
+        return {"__metadata__": {"format": "pt"}, "w": {"dtype": dtype, "shape": [1024, elems // 1024], "data_offsets": [0, gib * (2**30)]}}
+
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = header_gib(2, "BF16")
+    hub.headers[root + "transformer_ref/diffusion_pytorch_model.safetensors"] = header_gib(3, "BF16")
+    hub.headers[root + "text_encoder/model.safetensors"] = header_gib(1, "F8_E4M3")
+    hub.headers[root + "vae/diffusion_pytorch_model.safetensors"] = header_gib(1, "BF16")
+    hub.headers[root + "audio_vae/diffusion_pytorch_model.safetensors"] = header_gib(1, "I8")
+
+    # Built-in alias minimax-h3 resolves to MiniMaxAI/MiniMax-H3 and selects transformer for t2va.
+    t2va = estimate(image(mode="video", model="minimax-h3", width=1280, height=768, frames=124), workflow="t2va")
+    assert t2va.repo == repo and t2va.pipeline == "MiniMaxH3ModularPipeline"
+    assert set(t2va.components_gib) == {"transformer", "text_encoder", "vae", "audio_vae"}
+    assert t2va.weights_gib == pytest.approx(5.0)
+    assert t2va.scope == "video_denoise" and t2va.resident_gib is not None
+
+    # ref2va selects transformer_ref instead of transformer.
+    ref2va = estimate(image(mode="video", model="minimax-h3", width=1280, height=768, frames=124), workflow="ref2va")
+    assert set(ref2va.components_gib) == {"transformer_ref", "text_encoder", "vae", "audio_vae"}
+    assert ref2va.components_gib["transformer_ref"] == pytest.approx(3.0)
+    assert ref2va.weights_gib == pytest.approx(6.0)
+
+
+@pytest.mark.parametrize("dtype", ["F8_E4M3", "F8_E5M2", "I8", "U8"])
+def test_one_byte_quantized_dtypes_succeed_when_offsets_exact(hub, dtype):
+    root = pipeline(hub)
+    # Replace SHARD2 with exact 1-byte offsets (512 MiB = 2**29 elements * 1 byte).
+    hub.headers[root + SHARD2] = {
+        "__metadata__": {"format": "pt"},
+        "y": {"dtype": dtype, "shape": [1024, 524288], "data_offsets": [0, 2**29]},
+    }
+    res = estimate(image())
+    assert res.components_gib["transformer"] == pytest.approx(1.5)
+    assert res.weights_gib == pytest.approx(3.5)
+    assert res.resident_gib is not None

@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import struct
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -29,7 +30,19 @@ from .media import video_info
 
 ID_RE = re.compile(r"\d{3,7}")
 MEDIA_RE = re.compile(r"(\d{3,7})\.(png|mp4)")
-TRASH_DAYS = int(os.environ.get("QP_TRASH_DAYS", "7"))
+
+
+def _parse_trash_days(raw: str | None, default: int = 7) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+        return max(1, value)
+    except ValueError:
+        return default
+
+
+TRASH_DAYS = _parse_trash_days(os.environ.get("QP_TRASH_DAYS"))
 META_KEEP = (
     "prompt", "prompt_template", "negative", "engine", "model", "comfy",
     "custom_transformer_repo", "custom_transformer_file",
@@ -43,6 +56,44 @@ META_KEEP = (
 
 def _size(n: int) -> str:
     return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, n // 1024)} KB"
+
+
+def _atomic_copy(src: Path, dest: Path) -> None:
+    """Copy ``src`` to ``dest`` atomically via a unique temp file in ``dest.parent`` + fsync + os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, 0o644)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as dst_f, src.open("rb") as src_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    """Write UTF-8 text to ``dest`` atomically via a unique temp file + fsync + os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, 0o644)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as dst_f:
+            dst_f.write(content)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def probe_image_dimensions(path: Path) -> tuple[int | None, int | None]:
@@ -146,9 +197,7 @@ class Store:
 
     @staticmethod
     def _write_meta(path: Path, meta: dict) -> None:
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_text(path, json.dumps(meta, ensure_ascii=False, indent=2))
 
     def _item(self, folder: Path, rid: str, media: Path) -> dict:
         meta = self._read_meta(folder / f"{rid}.json")
@@ -198,9 +247,7 @@ class Store:
             int(r) for r in self._media_in(self.trash)
         ]
         nxt = max([last, *existing]) + 1
-        tmp = seq_file.with_name(".seq.tmp")
-        tmp.write_text(str(nxt), encoding="utf-8")
-        os.replace(tmp, seq_file)
+        _atomic_write_text(seq_file, str(nxt))
         return f"{nxt:03d}"
 
     # ── queries ───────────────────────────────────────────────────────
@@ -319,30 +366,39 @@ class Store:
     # ── mutations ─────────────────────────────────────────────────────
 
     def save(self, src: Path, kind: str, meta: dict, thumb: Path | None = None) -> str:
+        # Probe outside the gallery commit lock (no ffprobe/I/O under Store._lock).
         if kind == "video" and not meta.get("media_duration_s"):
             try:
                 meta = {**meta, **video_info(src)}
             except ValueError:
                 pass  # Keep generated media when the local FFmpeg installation is unavailable.
+        probed_dims: tuple[int | None, int | None] = (None, None)
+        if kind == "image" and (not meta.get("width") or not meta.get("height")):
+            probed_dims = probe_image_dimensions(src)
+        has_thumb = thumb is not None and thumb.exists() and thumb.stat().st_size > 64
+
         with self._lock:
             rid = self._next_id()
             ext = ".mp4" if kind == "video" else ".png"
             dest = self.rounds / f"{rid}{ext}"
-            shutil.copyfile(src, dest)
-            if thumb is not None and thumb.exists() and thumb.stat().st_size > 64:
-                shutil.copyfile(thumb, self.rounds / f"{rid}.thumb.jpg")
+            _atomic_copy(src, dest)
+            if has_thumb and thumb is not None:
+                _atomic_copy(thumb, self.rounds / f"{rid}.thumb.jpg")
             data = {k: v for k, v in meta.items() if v is not None}
             data["kind"] = kind
             data["created_at"] = int(time.time())
             data.setdefault("starred", False)
             if kind == "image" and (not data.get("width") or not data.get("height")):
-                pw, ph = probe_image_dimensions(dest)
+                pw, ph = probed_dims if all(probed_dims) else probe_image_dimensions(dest)
                 if pw and ph:
                     data["width"] = pw
                     data["height"] = ph
             self._write_meta(self.rounds / f"{rid}.json", data)
             latest = self.out / ("latest.mp4" if kind == "video" else "latest.png")
-            shutil.copyfile(dest, latest)
+            try:
+                _atomic_copy(dest, latest)
+            except OSError as exc:
+                self.log(f"更新最新作品缓存失败（作品 #{rid} 已保存）：{exc}")
             self._bump()
         return rid
 
@@ -364,7 +420,10 @@ class Store:
             if latest:
                 src = self.rounds / f"{latest['id']}{ext}"
                 if src.exists():
-                    shutil.copyfile(src, target)
+                    try:
+                        _atomic_copy(src, target)
+                    except OSError as exc:
+                        self.log(f"刷新 {fname} 失败：{exc}")
             else:
                 target.unlink(missing_ok=True)
 

@@ -15,13 +15,22 @@ from .colab.client import ColabBackend
 from .gallery import Store
 from .generation.studio import Studio
 from .logs import LogBuffer
-from .workflows.harness_paths import prune_profiles
 from .workflows.copilot import HarnessSessions, run_prompt_turn
 from .workflows.dsh_daemon import DshWebDaemon
 from .workflows.engine import WorkflowEngine
 from .workflows.harness_errors import HarnessError
+from .workflows.harness_paths import prune_profiles
 from .workflows.harness_store import HarnessStore
 from .workflows.operation_service import Operations
+
+
+def _parse_idle_seconds(raw: str | None, default: int = 600) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(0, int(str(raw).strip()))
+    except ValueError:
+        return default
 
 
 @dataclass
@@ -50,8 +59,16 @@ class Runtime:
     @classmethod
     def open(cls, root: Path) -> Runtime:
         secret_path = Path(os.environ.get("QP_SECRET", root / "secret.env"))
+        if not secret_path.is_file():
+            raise RuntimeError(
+                f"找不到认证配置文件 {secret_path}，请创建 secret.env（包含 password=... 和 token=...）或通过 QP_SECRET 指定路径"
+            )
+        try:
+            raw_secret = secret_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise RuntimeError(f"无法读取认证配置文件 {secret_path}：{exc}") from exc
         secret = {}
-        for line in secret_path.read_text(encoding="utf-8").splitlines():
+        for line in raw_secret.splitlines():
             if line.strip() and not line.lstrip().startswith("#") and "=" in line:
                 key, value = line.split("=", 1)
                 secret[key.strip()] = value.strip()
@@ -60,12 +77,16 @@ class Runtime:
         log = LogBuffer()
         colab = ColabBackend(root, log)
         store = Store(root / "out", log)
-        studio = Studio(root, secret, colab, store, log, int(os.environ.get("QP_IDLE_SECONDS", "600")))
+        studio = Studio(root, secret, colab, store, log, _parse_idle_seconds(os.environ.get("QP_IDLE_SECONDS")))
         return cls(root, secret, log, colab, store, studio, WorkflowEngine(root, studio, store, log))
 
     def agent_settings(self) -> dict:
         defaults = {"auto_confirm": False, "auto_confirm_held_only": True}
-        stored = self.harness_store.get_setting("assistant_capabilities", {}) if getattr(self, "harness_store", None) else {}
+        stored = (
+            self.harness_store.get_setting("assistant_capabilities", {})
+            if getattr(self, "harness_store", None)
+            else {}
+        )
         if not isinstance(stored, dict):
             stored = {}
         return {
@@ -88,6 +109,8 @@ class Runtime:
         self.dsh.start_async()
 
     def shutdown(self) -> None:
+        # Strict teardown order: stop admission & join turns -> drain DSH -> stop Studio
+        # -> clear callbacks & stop operation executors -> detach/join WorkflowEngine -> close HarnessStore.
         try:
             self.harness_sessions.shutdown()
         finally:
@@ -95,11 +118,24 @@ class Runtime:
                 self.dsh.shutdown()
             finally:
                 try:
-                    with self.studio._lock:
-                        self.studio.on_job_finished = None
-                    self.workflows.detach_harness()
-                finally:
                     self.studio.shutdown()
+                finally:
+                    try:
+                        with self.studio._lock:
+                            self.studio.on_job_finished = None
+                        ops = getattr(self, "operations", None)
+                        if ops is not None and hasattr(ops, "shutdown"):
+                            ops.shutdown()
+                    finally:
+                        try:
+                            self.workflows.detach_harness()
+                        finally:
+                            store = getattr(self, "harness_store", None)
+                            if store is not None:
+                                try:
+                                    store.close()
+                                except sqlite3.Error:
+                                    pass
 
 
 @asynccontextmanager
@@ -139,8 +175,8 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
                 try:
                     s.harness_store.prune_telemetry()
                     s.harness_store.prune_expired()
-                except sqlite3.Error as exc:
-                    s.log(f"助手统计未能清理 ({type(exc).__name__})")
+                except (sqlite3.Error, OSError) as exc:
+                    s.log(f"助手存储未能清理 ({type(exc).__name__})")
                 stop.wait(3600)
 
         cleaner = threading.Thread(target=housekeeping, daemon=True)
