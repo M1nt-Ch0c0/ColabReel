@@ -17,7 +17,7 @@ from ..generation.catalog import LIMITS, VIDEO_WORKFLOWS
 from ..generation.video_reference import VIDEO_TASKS
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_store import PROPOSAL_TTL, SHOT_FIELDS, SHOT_LISTS, UNDO_TTL, dump, shot_seq
-from .prompt_rules import PromptConversation, build_rewrite_prompt
+from .prompt_rules import PromptConversation, build_rewrite_prompt, normalize_h3_prompt
 
 ShotId = Annotated[str, Field(pattern=r"^sh_[a-f0-9]{12}$")]
 RoundId = Annotated[str, Field(pattern=r"^[0-9]{3,7}$")]
@@ -123,7 +123,7 @@ class Proposal(BaseModel):
     after: list[ProposalText]
     references_used: list[ReferenceUsed]
     model: str
-    status: Literal["pending", "applied", "rejected", "undone", "expired"]
+    status: Literal["writing", "pending", "applied", "rejected", "undone", "expired"]
     undo_id: str | None
     created_at: int
     expires_at: int
@@ -350,6 +350,16 @@ def _composer_images(runtime, options, mode, explicit):
             return _slot_reference(runtime, runtime.studio.ref_file("last"), ref_id="last",
                                    source=info.get("source", ""), updated_at=info.get("updated_at", 0), slot="last")
 
+    def read_option_refs():
+        raw_ids = options.get("reference_round_ids")
+        if not isinstance(raw_ids, list):
+            return []
+        out = []
+        for rid in dict.fromkeys(raw_ids):
+            if isinstance(rid, str) and Store.valid_id(rid) and (resolved := _reference(runtime, rid)):
+                out.append((rid, resolved))
+        return out[:limit]
+
     if mode == "image":
         if explicit:
             for rid, (item, data) in list(explicit.items())[:limit]:
@@ -366,6 +376,11 @@ def _composer_images(runtime, options, mode, explicit):
                 used_refs[mask["source_id"]] = item
                 attached.append(("局部改图原图", data))
                 return attached, used_refs, {"editing": True, "chain": False, "has_image": True, "has_last_image": False}
+        if opt_refs := read_option_refs():
+            for rid, (item, data) in opt_refs:
+                used_refs[rid] = item
+                attached.append((f"图{len(attached) + 1}", data))
+            return attached, used_refs, {"editing": True, "chain": False, "has_image": True, "has_last_image": False}
         if options.get("chain"):
             latest = runtime.store.latest("image")
             if latest and (ref := _reference(runtime, latest["id"])):
@@ -380,10 +395,11 @@ def _composer_images(runtime, options, mode, explicit):
                 attached.append((f"图{len(attached) + 1}", data))
         return attached, used_refs, {"editing": bool(attached), "chain": False, "has_image": bool(attached), "has_last_image": False}
 
+    effective_video_refs = list(explicit.items()) or read_option_refs()
     workflow = options.get("workflow") if options.get("workflow") in {row["id"] for row in VIDEO_WORKFLOWS} else "t2va"
     if workflow == "fl2va":
         has_first = has_last = False
-        explicit_items = list(explicit.items())
+        explicit_items = effective_video_refs
         last_rid = options.get("last_frame_round_id")
         want_first = bool(explicit_items) if "has_image" not in options else bool(options.get("has_image")) or bool(explicit_items)
         if options.get("has_image") is False and options.get("has_last_image") and not explicit_items:
@@ -416,8 +432,8 @@ def _composer_images(runtime, options, mode, explicit):
         return attached, used_refs, {"editing": False, "chain": False, "has_image": has_first, "has_last_image": has_last}
 
     if workflow == "ref2va":
-        if explicit:
-            for rid, (item, data) in list(explicit.items())[:limit]:
+        if effective_video_refs:
+            for rid, (item, data) in effective_video_refs[:limit]:
                 used_refs[rid] = item
                 attached.append((f"<Picture {len(attached) + 1}>", data))
         elif options.get("has_image"):
@@ -426,7 +442,7 @@ def _composer_images(runtime, options, mode, explicit):
                 attached.append((f"<Picture {len(attached) + 1}>", data))
         return attached, used_refs, {"editing": False, "chain": False, "has_image": bool(attached), "has_last_image": False}
 
-    for rid, (item, data) in list(explicit.items())[:limit]:
+    for rid, (item, data) in effective_video_refs[:limit]:
         used_refs[rid] = item
         attached.append((f"<Picture {len(attached) + 1}>", data))
     return attached, used_refs, {"editing": False, "chain": False, "has_image": bool(attached), "has_last_image": False}
@@ -540,12 +556,24 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
                           "expected_version": shot["field_versions"][field]})
     if cancel and cancel.is_set():
         raise HarnessError("turn_stopped")
+    h3_norm_specs = []
+    for _, params in jobs:
+        if params["mode"] == "video":
+            h3_norm_specs.append({
+                "workflow": params["workflow"],
+                "num_frames": params["num_frames"],
+                "has_first_image": bool(params["has_image"]),
+                "has_last_image": bool(params["has_last_image"]),
+            })
+        else:
+            h3_norm_specs.append(None)
     now = int(time.time())
     proposal = {"proposal_id": "pr_" + secrets.token_hex(12), "scope_key": scope,
                 "kind": "composer" if composer is not None else "shots", "run_id": run_id, "step_id": step_id,
                 "target": {"shot_ids": [item["shot_id"] for item in reads], "field": field, "instruction": instruction,
                            **({"workspace": composer["mode"]} if composer is not None else {}),
-                           "reference_round_ids": list(explicit), "conflicts": []},
+                           "reference_round_ids": list(explicit), "conflicts": [],
+                           **({"_h3_norm": h3_norm_specs} if any(h3_norm_specs) else {})},
                 "readset": reads, "before": before,
                 "references_used": list(refs.values()), "status": "pending", "undo_id": None,
                 "created_at": now, "expires_at": now + PROPOSAL_TTL}
@@ -557,18 +585,44 @@ def finish_rewrite(runtime, proposal, texts, model):
     if not isinstance(texts, list) or len(texts) != expected or not all(isinstance(t, str) for t in texts):
         raise HarnessError("invalid_argument", message=f"texts 需要正好 {expected} 段提示词，每个任务依次对应一段",
                            details={"fields": ["texts"], "required_text_count": expected})
+    target = proposal.get("target") or {}
+    norm_specs = target.get("_h3_norm") if isinstance(target.get("_h3_norm"), list) else None
+    is_video_proposal = target.get("field") == "video_prompt" or (
+        proposal.get("kind") == "composer" and target.get("workspace") == "video"
+    )
     try:
-        values = [runtime.studio.clean_rewrite(text) for text in texts]
+        values = []
+        for idx, text in enumerate(texts):
+            cleaned = runtime.studio.clean_rewrite(text)
+            spec = norm_specs[idx] if norm_specs and idx < len(norm_specs) else None
+            if isinstance(spec, dict):
+                cleaned = normalize_h3_prompt(
+                    cleaned,
+                    workflow=spec.get("workflow", "fl2va"),
+                    num_frames=spec.get("num_frames", 124),
+                    has_first_image=bool(spec.get("has_first_image", True)),
+                    has_last_image=bool(spec.get("has_last_image", False)),
+                )
+            elif is_video_proposal:
+                cleaned = normalize_h3_prompt(
+                    cleaned,
+                    workflow="fl2va",
+                    num_frames=124,
+                    has_first_image=bool(proposal.get("references_used")),
+                    has_last_image=False,
+                )
+            values.append(cleaned)
     except RuntimeError as exc:
         raise HarnessError("model_error", message=str(exc)) from exc
-    proposal = {**proposal, "model": model,
+    clean_target = {k: v for k, v in target.items() if k != "_h3_norm"}
+    proposal = {**proposal, "target": clean_target, "model": model,
                 "after": [{**old, "text": text} for old, text in zip(proposal["before"], values)],
                 "writeset": [{**version, "value": text} for version, text in zip(proposal["readset"], values)]}
     if proposal["status"] == "writing":
         with runtime.harness_store.transaction() as db:
-            updated = db.execute("""UPDATE proposals SET status='pending', model=?, after_json=?, writeset_json=?
+            updated = db.execute("""UPDATE proposals SET status='pending', model=?, target_json=?, after_json=?, writeset_json=?
                                  WHERE proposal_id=? AND status='writing' AND expires_at>?""",
-                                 (model, dump(proposal["after"]), dump(proposal["writeset"]),
+                                 (model, dump(clean_target), dump(proposal["after"]), dump(proposal["writeset"]),
                                   proposal["proposal_id"], int(time.time())))
             if not updated.rowcount:
                 raise HarnessError("revision_conflict")
@@ -712,8 +766,8 @@ def apply_shot_edits(runtime, *, atomicity="all", proposal_id=None, run_id=None,
             conflicts = _diff(patches, rows, numbers)
             if conflicts and atomicity == "all":
                 raise _conflict(conflicts)
-            skipped = {conflict["shot_id"] for conflict in conflicts}
-            accepted = [patch for patch in patches if patch["shot_id"] not in skipped]
+            skipped = {(conflict["shot_id"], conflict["field"]) for conflict in conflicts}
+            accepted = [patch for patch in patches if (patch["shot_id"], patch["field"]) not in skipped]
             if not accepted:
                 raise _conflict(conflicts)
             changes, inverse, expected = _write(db, store, rows, accepted)

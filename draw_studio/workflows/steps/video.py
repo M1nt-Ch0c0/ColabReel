@@ -1,0 +1,156 @@
+"""Executor for the `video_gen` workflow step."""
+from __future__ import annotations
+
+from typing import Any
+
+from ...errors import JobCanceled, StepCanceled
+from ...generation.catalog import DEFAULTS, VIDEO_WORKFLOWS
+from ...generation.masked_edit import source_image
+from ...generation.parameters import normalize_job
+from ..definitions import normalize_auto_chain, normalize_scene_index
+from ..graph import active_port
+from . import (
+    get_scenes,
+    keyframe_items,
+    load_keyframe_blob,
+    match_item_for_scene,
+    safe_int,
+    select_scenes,
+    upstream_video_shots,
+    video_images,
+    video_reference,
+)
+
+
+def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+    media = engine_mod.media
+    if not engine.studio.colab.has_credentials():
+        raise RuntimeError("尚未完成 Google Colab 授权，无法执行生视频步骤")
+    cfg = step["config"]
+    wf = str(cfg.get("workflow") or "fl2va")
+    if wf not in {w["id"] for w in VIDEO_WORKFLOWS}:
+        wf = "fl2va"
+    target_scene = normalize_scene_index(cfg.get("scene_index"))
+    auto_chain = normalize_auto_chain(cfg.get("auto_chain"))
+    upstream = upstream_video_shots(run, step)
+    kf_items = keyframe_items(run, str(cfg.get("keyframe_from") or ""))
+    pr_items = ((run.get("step_states") or {}).get(str(cfg.get("prompts_from") or "")) or {}).get("output", {}).get("items") or []
+    script_scenes = get_scenes(run, str(cfg.get("scenes_from") or ""))
+    extra_refs = cfg.get("extra_ref_sources") or []
+    use_extra_refs = active_port("extra_ref_sources", cfg)
+
+    if target_scene is not None:
+        if script_scenes:
+            scenes = select_scenes(script_scenes, target_scene)
+        elif len(pr_items) > 1:
+            scenes = select_scenes(pr_items, target_scene)
+        elif not pr_items and len(kf_items) > 1:
+            scenes = select_scenes(kf_items, target_scene)
+        else:
+            scenes = [{"index": target_scene, "title": f"镜头 {target_scene}"}]
+        total = 1
+    else:
+        scenes = script_scenes or pr_items or kf_items or list(upstream.values())
+        total = max(len(pr_items), len(kf_items), len(scenes), 1)
+    items: list[dict[str, Any]] = []
+    round_ids: list[str] = []
+
+    for idx in range(total):
+        if engine._cancel_event.is_set():
+            raise StepCanceled()
+        sc = scenes[idx] if idx < len(scenes) else {"index": idx + 1, "title": f"镜头 {idx + 1}"}
+        sc_idx = target_scene if target_scene is not None else safe_int(
+            sc.get("index", sc.get("scene_index")), idx + 1, low=1,
+        )
+        pr = match_item_for_scene(pr_items, sc_idx, idx, explicit_scene=target_scene is not None)
+        if target_scene is None and pr.get("scene_index") is not None:
+            sc_idx = safe_int(pr.get("scene_index"), sc_idx, low=1)
+        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
+        title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
+        engine._set_step_progress(run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}")
+
+        prompt = str(pr.get("video_prompt") or sc.get("video_prompt") or sc.get("keyframe_prompt") or run.get("topic") or "").strip()
+        if not prompt:
+            raise RuntimeError(f"第 {idx + 1} 镜缺少视频提示词")
+
+        kf_rid = str(pr.get("keyframe_round_id") or "")
+        kf_blob: bytes | None = None
+        if not kf_rid and pr.get("keyframe_asset_file"):
+            kf_rid, kf_blob = load_keyframe_blob(engine, run["id"], {"asset_file": pr["keyframe_asset_file"]})
+        if not kf_rid and kf_blob is None and kf:
+            kf_rid, kf_blob = load_keyframe_blob(engine, run["id"], kf)
+
+        # auto_chain extracts the previous segment's last frame as this segment's first frame.
+        if auto_chain["enabled"] and wf != "t2va" and not kf_rid and kf_blob is None and upstream:
+            prev_shot = (
+                next(iter(upstream.values()))
+                if len(upstream) == 1
+                else (upstream.get(sc_idx - 1) or upstream.get(sc_idx) or list(upstream.values())[-1])
+            )
+            prev_vid_rid = str((prev_shot or {}).get("round_id") or "")
+            found_prev = engine.store.media_path(prev_vid_rid) if prev_vid_rid else None
+            if not found_prev or found_prev[0] != "video":
+                raise ValueError(f"auto_chain 未找到上游视频片段 {prev_vid_rid or '(空)'}")
+            kf_rid = str(media.video_frame(engine.store, prev_vid_rid, found_prev[1], "last", 0.0))
+            engine._append_run_log(run, f"auto_chain 已从上游片段 {prev_vid_rid} 抽取末帧 {kf_rid} 作为第 {sc_idx} 镜首帧")
+
+        reference = video_reference(cfg, upstream, sc_idx, pr)
+        clip_id = reference.get("video_round_id")
+        task = (reference.get("video_task") or "edit") if clip_id else None
+        sources = (extra_refs or (reference.get("extra_ref_sources") if clip_id else [])) if use_extra_refs else []
+        ref_blobs = video_images(engine, run, wf, kf_rid, sources, sc_idx, task, keyframe_blob=kf_blob)
+        tail_id = (cfg.get("last_frame_round_id") or pr.get("last_frame_round_id")) if wf == "fl2va" else None
+        tail = source_image(engine.store, tail_id) if tail_id else None
+        if wf != "t2va" and not (ref_blobs or clip_id or tail):
+            raise ValueError(f"第 {idx + 1} 镜缺少参考素材，请选择关键帧、参考素材或文生视频模式")
+        raw_body: dict[str, Any] = {
+            "mode": "video",
+            "model": cfg.get("model") or DEFAULTS["video"]["model"],
+            "workflow": wf,
+            **({"video_round_id": clip_id, "video_task": task} if clip_id else {}),
+            **({"last_frame_round_id": tail_id} if tail else {}),
+            "prompt": prompt,
+            "negative": cfg.get("negative") or "",
+            "width": cfg.get("width") or 1280,
+            "height": cfg.get("height") or 768,
+            "num_frames": cfg.get("num_frames") or 124,
+            "steps": cfg.get("steps") or 30,
+            "cfg": cfg.get("cfg") or 5.0,
+            "seed": cfg.get("seed", -1),
+            "auto_offload": cfg.get("auto_offload", True),
+            "offload_mode": cfg.get("offload_mode"),
+            "h3_precision": cfg.get("h3_precision", "bf16"),
+            "gpu": cfg.get("gpu") or DEFAULTS["gpu"],
+            "gpu_pool": cfg.get("gpu_pool") or [cfg.get("gpu") or DEFAULTS["gpu"]],
+            "poll_rounds": cfg.get("poll_rounds") or 2,
+            "poll_all_proxies": cfg.get("poll_all_proxies", False),
+            "loras": cfg.get("loras") or [],
+            "has_image": bool(ref_blobs),
+            "idea": f"[工作流 {run['id']}] {title}",
+        }
+        payload = normalize_job(raw_body)
+        payload.update(
+            workflow_run_id=run["id"],
+            workflow_step_id=step["id"],
+            held_only=True,
+            runtime_endpoint=cfg.get("runtime_endpoint", ""),
+        )
+        created = engine.studio.enqueue_with_refs(payload, ref_blobs=ref_blobs, last_ref=tail)
+        job_id = created[0]["id"]
+        done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
+        if done.get("status") == "canceled":
+            raise JobCanceled()
+        if done.get("status") != "done" or not done.get("round_id"):
+            raise RuntimeError(f"第 {idx + 1} 镜视频生成失败：{done.get('error') or done.get('status')}")
+        rid = str(done["round_id"])
+        round_ids.append(rid)
+        items.append({
+            "scene_index": sc_idx,
+            "title": title,
+            "keyframe_round_id": kf_rid,
+            "prompt": prompt[:400],
+            "round_id": rid,
+            "seed": done.get("seed"),
+        })
+
+    return {"items": items, "round_ids": round_ids, "count": len(items)}

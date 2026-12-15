@@ -70,7 +70,7 @@ def resolve_images(root, key, images):
                 raw = (image_folder(root, key) / item.id).read_bytes()
             except FileNotFoundError as exc:
                 raise HarnessError("media_invalid") from exc
-            if len(raw) != item.size:
+            if len(raw) != item.size or hashlib.sha256(raw).hexdigest() != item.id:
                 raise HarnessError("media_invalid")
             ref = item
         total += len(raw)

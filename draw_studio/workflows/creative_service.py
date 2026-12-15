@@ -14,6 +14,7 @@ from ..generation.parameters import normalize_job, normalize_loras, parse_model_
 from .harness_errors import HarnessError, invalid_argument
 from .operation_service import MaskId, MaskInput, round_media
 from .shot_service import RoundId
+from .watch import watch_until
 
 Mode = Literal["image", "video"]
 VideoMode = Literal["t2va", "fl2va", "ref2va"]
@@ -161,20 +162,22 @@ def edit_media(runtime, data: MediaEdit):
     kind = "image" if op == "crop" else "video"
     with runtime.store._lock:
         source = round_media(runtime.store, rid, kind)
-        try:
-            if op == "crop" and set(args) == {"x", "y", "width", "height"}:
-                new_id = media.image_crop(runtime.store, rid, source, **args)
-            elif op == "extract_frame" and set(args) <= {"position", "time_s"}:
-                position = args.get("position", "time" if "time_s" in args else "first")
-                if position == "time" and "time_s" not in args:
-                    raise invalid_argument("按时间取帧需要 time_s", "time_s")
-                new_id = media.video_frame(runtime.store, rid, source, position, args.get("time_s", 0))
-            elif op == "clip_video" and {"start_s", "end_s"} <= set(args) <= {"start_s", "end_s", "mute"}:
-                new_id = media.video_clip(runtime.store, rid, source, args["start_s"], args["end_s"], args.get("mute", False))
-            else:
-                raise invalid_argument(f"{op} 的字段组合无效", "op", *sorted(args))
-        except (ValueError, OSError) as exc:
-            raise HarnessError("media_invalid") from exc
+    try:
+        if op == "crop" and set(args) == {"x", "y", "width", "height"}:
+            new_id = media.image_crop(runtime.store, rid, source, **args)
+        elif op == "extract_frame" and set(args) <= {"position", "time_s"}:
+            position = args.get("position", "time" if "time_s" in args else "first")
+            if position == "time" and "time_s" not in args:
+                raise invalid_argument("按时间取帧需要 time_s", "time_s")
+            new_id = media.video_frame(runtime.store, rid, source, position, args.get("time_s", 0))
+        elif op == "clip_video" and {"start_s", "end_s"} <= set(args) <= {"start_s", "end_s", "mute"}:
+            new_id = media.video_clip(runtime.store, rid, source, args["start_s"], args["end_s"], args.get("mute", False))
+        else:
+            raise invalid_argument(f"{op} 的字段组合无效", "op", *sorted(args))
+    except HarnessError:
+        raise
+    except (ValueError, OSError) as exc:
+        raise HarnessError("media_invalid", details={"reason": str(exc)} if str(exc) else None) from exc
     return {"round_id": new_id}
 
 
@@ -410,6 +413,8 @@ def generation(editor, args):
     if "chain" not in changes and (changes.get("mask_id") or "reference_round_ids" in changes
                                    or (active.get("mask_id") and active.get("chain") is not True)):
         raw.pop("chain", None)
+    if "reference_round_ids" not in changes and raw.get("mask_id"):
+        raw.pop("reference_round_ids", None)
     if "video_round_id" in changes and "video_reference_id" not in changes:
         raw.pop("video_reference_id", None)
     if changes.keys() & {"video_round_id", "video_reference_id"}:
@@ -535,7 +540,6 @@ def jobs(editor, args: JobAction, *, cancel=None):
     if op == "watch":
         wait_until = args.wait_until or "terminal"
         timeout_ms = 15_000 if args.timeout_ms is None else args.timeout_ms
-        deadline = time.monotonic() + timeout_ms / 1000.0
 
         def snapshot_target():
             op_rec = operations.get(operation_id, scope=editor.scope) if operation_id else operations.for_job(job_id, scope=editor.scope)
@@ -546,29 +550,24 @@ def jobs(editor, args: JobAction, *, cancel=None):
                 return "job", summary(job_rec), job_rec["status"]
             raise HarnessError("not_found", details={"reason": "job_not_found", "job_id": job_id})
 
-        kind_key, initial_payload, initial_state = snapshot_target()
+        initial_state: list[str] = []
 
-        def is_matched(state_val: str) -> bool:
+        def is_matched(snap) -> bool:
+            _, _, state_val = snap
+            if not initial_state:
+                initial_state.append(state_val)
             if wait_until == "terminal":
                 return state_val in {"done", "failed", "canceled", "partial", "error"}
             if wait_until == "running":
                 return state_val in {"running", "done", "failed", "canceled", "partial", "error"}
-            return state_val != initial_state
+            return state_val != initial_state[0]
 
-        payload, cur_state = initial_payload, initial_state
-        matched = is_matched(cur_state)
-        while not matched and time.monotonic() < deadline:
-            if (cancel is not None and cancel.is_set()) or (editor.cancel is not None and editor.cancel.is_set()):
-                break
-            sleep_s = min(0.25, max(0.0, deadline - time.monotonic()))
-            if cancel is not None:
-                cancel.wait(sleep_s)
-            elif editor.cancel is not None:
-                editor.cancel.wait(sleep_s)
-            else:
-                time.sleep(sleep_s)
-            _, payload, cur_state = snapshot_target()
-            matched = is_matched(cur_state)
+        (kind_key, payload, _), matched = watch_until(
+            snapshot_target,
+            is_matched,
+            timeout_ms=timeout_ms,
+            cancels=(cancel, editor.cancel),
+        )
         return {kind_key: payload, "matched": matched, "timed_out": not matched, "wait_until": wait_until}
 
     operation = operations.get(operation_id, scope=editor.scope) if operation_id else operations.for_job(job_id, scope=editor.scope)

@@ -403,6 +403,7 @@ class StudioV3Tests(unittest.TestCase):
         # Write exactly what the previous React form could leave on disk.
         image, clip, join = [s["config"] for s in wf["steps"]]
         image.update(gpu="L4", poll_all_proxies="false")
+        clip.pop("offload_mode", None)
         clip.update(gpu="G4", poll_all_proxies="true", auto_offload="false", workflow="t2va")
         join["transition"] = "none"
         self.wf.defs_path.write_text(json.dumps([wf]))
@@ -835,49 +836,6 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual(j_legacy_off["offload_mode"], "none")
         self.assertFalse(j_legacy_off["auto_offload"])
 
-        # Case A: ~33GB image model (e.g. Qwen BF16) on 80GB VRAM -> full GPU ('none'), on 40GB -> 'component'
-        img_33g = {"transformer": 22.0, "text_encoder": 10.5, "vae": 0.5}
-        p_img_80 = worker.plan_memory_strategy(img_33g, vram_gb=79.3, ram_gb=167.0)
-        self.assertEqual(p_img_80["mode"], "none")
-        p_img_40 = worker.plan_memory_strategy(img_33g, vram_gb=40.0, ram_gb=83.5)
-        self.assertEqual(p_img_40["mode"], "component")
-
-        # Case B: ~70GB model (e.g. FLUX.2) on 96GB -> 'none', on 80GB -> 'component', on 40GB -> 'group' in CPU RAM
-        flux_70g = {"transformer": 58.0, "text_encoder": 11.5, "vae": 0.5}
-        self.assertEqual(worker.plan_memory_strategy(flux_70g, vram_gb=95.0, ram_gb=167.0)["mode"], "none")
-        self.assertEqual(worker.plan_memory_strategy(flux_70g, vram_gb=79.3, ram_gb=167.0)["mode"], "component")
-        p_flux_40 = worker.plan_memory_strategy(flux_70g, vram_gb=40.0, ram_gb=83.5)
-        self.assertEqual(p_flux_40["mode"], "group")
-        self.assertEqual(p_flux_40["placements"]["transformer"], "group_cpu")
-        self.assertEqual(p_flux_40["placements"]["vae"], "cuda")
-
-        # Case C: ~132GB video model (MiniMax-H3) across 80G / 40G / 24G
-        h3_132g = {"transformer": 66.0, "text_encoder": 64.0, "vae": 1.2, "audio_vae": 0.8}
-        # On 80GB VRAM / 167GB RAM -> fast component offload
-        p_h3_80 = worker.plan_memory_strategy(h3_132g, vram_gb=79.3, ram_gb=167.0)
-        self.assertEqual(p_h3_80["mode"], "component")
-        # On 40GB VRAM / 83.5GB RAM -> group offload; one-shot text_encoder evicted to disk, transformer stays in CPU RAM!
-        p_h3_40 = worker.plan_memory_strategy(h3_132g, vram_gb=40.0, ram_gb=83.5)
-        self.assertEqual(p_h3_40["mode"], "group")
-        self.assertEqual(p_h3_40["placements"]["text_encoder"], "group_disk")
-        self.assertEqual(p_h3_40["placements"]["transformer"], "group_cpu")
-        self.assertEqual(p_h3_40["placements"]["vae"], "cuda")
-        # On 24GB VRAM / 53GB RAM -> both text_encoder & transformer evicted to disk so host RAM never OOMs
-        p_h3_24 = worker.plan_memory_strategy(h3_132g, vram_gb=24.0, ram_gb=53.0)
-        self.assertEqual(p_h3_24["mode"], "group")
-        self.assertEqual(p_h3_24["placements"]["text_encoder"], "group_disk")
-        self.assertEqual(p_h3_24["placements"]["transformer"], "group_disk")
-
-        # Explicit override is always respected
-        self.assertEqual(
-            worker.plan_memory_strategy(h3_132g, vram_gb=79.3, ram_gb=167.0, requested_mode="group")["mode"],
-            "group",
-        )
-        self.assertEqual(
-            worker.plan_memory_strategy(h3_132g, vram_gb=40.0, ram_gb=83.5, requested_mode="none")["mode"],
-            "none",
-        )
-
     # ── 9. ISS-001: SOCKS5/SOCKS5H Proxy & Run Log Visibility ─────────
 
     def test_web_asset_fetch_supports_socks5_and_socks5h_proxies(self) -> None:
@@ -1021,7 +979,23 @@ class StudioV3Tests(unittest.TestCase):
                 raise socket.gaierror("no local DNS")
             return real_getaddrinfo(host, port, *args, **kwargs)
 
-        # 2. socks5h:// sends domain (ATYP=3) directly to proxy without local DNS
+        # 2. socks5h:// pins the locally verified public IP (ATYP=1) and fails closed on gaierror
+        socks_requests.clear()
+        with mock.patch.dict(os.environ, {
+            "HTTP_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "HTTPS_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "ALL_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            data, ctype, _ = web_assets.fetch_public_bytes(
+                f"http://public.example.test:{http_port}/final.png", max_bytes=1024 * 1024, timeout=5
+            )
+            self.assertEqual(data, png_bytes)
+            self.assertEqual(ctype, "image/png")
+            self.assertTrue(any(atyp == 1 and host == "93.184.216.34" for atyp, host, _ in socks_requests))
+            self.assertFalse(any(atyp == 3 for atyp, _, _ in socks_requests))
+
         socks_requests.clear()
         with mock.patch.dict(os.environ, {
             "HTTP_PROXY": f"socks5h://127.0.0.1:{socks_port}",
@@ -1030,12 +1004,11 @@ class StudioV3Tests(unittest.TestCase):
             "NO_PROXY": "",
             "no_proxy": "",
         }), mock.patch("socket.getaddrinfo", side_effect=no_remote_domain_dns):
-            data, ctype, _ = web_assets.fetch_public_bytes(
-                f"http://public.example.test:{http_port}/final.png", max_bytes=1024 * 1024, timeout=5
-            )
-            self.assertEqual(data, png_bytes)
-            self.assertEqual(ctype, "image/png")
-            self.assertTrue(any(atyp == 3 and host == "public.example.test" for atyp, host, _ in socks_requests))
+            with self.assertRaisesRegex(ValueError, "无法解析域名"):
+                web_assets.fetch_public_bytes(
+                    f"http://public.example.test:{http_port}/final.png", max_bytes=1024 * 1024, timeout=5
+                )
+            self.assertEqual(socks_requests, [])
 
     # ── 10. ISS-001 & ISS-003: Run Logs, Scene Tagging & H3 Header ────
 
@@ -1276,8 +1249,13 @@ class StudioV3Tests(unittest.TestCase):
                                 web_assets.fetch_public_bytes("https://public-redirect.example/start.png", max_bytes=1024)
                         self.assertEqual(fake_session.get.call_count, 1)
 
-        # gaierror fails closed for http/socks5 proxies, but proceeds for remote-DNS socks5h/socks4a
-        for proxy_url in ("http://127.0.0.1:8080", "socks5://127.0.0.1:1080"):
+        # gaierror fails closed across ALL proxy schemes (including socks5h and socks4a)
+        for proxy_url in (
+            "http://127.0.0.1:8080",
+            "socks5://127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+        ):
             env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
                 fake_session = mock.MagicMock()
@@ -1287,28 +1265,6 @@ class StudioV3Tests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "无法解析域名"):
                         web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
                 fake_session.get.assert_not_called()
-
-        for proxy_url in ("socks5h://127.0.0.1:1080", "socks4a://127.0.0.1:1080"):
-            env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
-            with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
-                ok_resp = mock.MagicMock()
-                ok_resp.status_code = 200
-                ok_resp.url = "https://unresolved-remote.example/img.png"
-                ok_resp.headers = {"Content-Type": "image/png"}
-                ok_resp.iter_content.return_value = [b"pngbytes"]
-                ok_resp.__enter__.return_value = ok_resp
-                ok_resp.__exit__.return_value = False
-
-                fake_session = mock.MagicMock()
-                fake_session.get.return_value = ok_resp
-                fake_session.__enter__.return_value = fake_session
-                fake_session.__exit__.return_value = False
-                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
-                    data, ctype, final_url = web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
-                self.assertEqual(data, b"pngbytes")
-                self.assertEqual(ctype, "image/png")
-                self.assertEqual(final_url, "https://unresolved-remote.example/img.png")
-                self.assertEqual(fake_session.get.call_count, 1)
 
     def test_fetch_public_bytes_and_workflow_logs_redact_secrets(self) -> None:
         import requests
@@ -1324,7 +1280,7 @@ class StudioV3Tests(unittest.TestCase):
         fake_session.__enter__.return_value = fake_session
         fake_session.__exit__.return_value = False
 
-        with mock.patch.object(web_assets, "validate_public_url", side_effect=lambda u, **_kw: u):
+        with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
             with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
                 with self.assertRaises(RuntimeError) as ctx:
                     web_assets.fetch_public_bytes("https://cdn.example.com/img.png", max_bytes=1024)

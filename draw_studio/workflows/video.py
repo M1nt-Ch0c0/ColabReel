@@ -1,12 +1,13 @@
 """Local FFmpeg helpers for the final video stitching step."""
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from ..media import probe_media
 
 
 TRANSITIONS = {"cut": "cut", "none": "cut", "fade": "fade"}
@@ -23,28 +24,9 @@ def ffmpeg_available() -> bool:
 
 
 def _probe_video_info(path: Path) -> tuple[float, bool]:
-    """Return (duration_seconds, has_audio) using ffprobe (or safe defaults)."""
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return 5.0, True
-    try:
-        proc = subprocess.run(
-            [
-                ffprobe, "-v", "error",
-                "-show_entries", "format=duration:stream=codec_type",
-                "-of", "json", str(path),
-            ],
-            capture_output=True, text=True, timeout=20,
-        )
-        if proc.returncode != 0:
-            return 5.0, True
-        info = json.loads(proc.stdout or "{}")
-        dur = float((info.get("format") or {}).get("duration") or 5.0)
-        streams = info.get("streams") or []
-        has_audio = any(s.get("codec_type") == "audio" for s in streams)
-        return max(0.2, dur), has_audio
-    except Exception:
-        return 5.0, True
+    """Return (duration_seconds, has_audio) via shared draw_studio.media.probe_media."""
+    probe = probe_media(path)
+    return max(0.2, float(probe.duration_s)), bool(probe.has_audio)
 
 
 def stitch_videos(

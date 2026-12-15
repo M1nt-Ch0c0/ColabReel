@@ -9,8 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from draw_studio.workflows.agent_plugins import inventory
-from draw_studio.workflows.agent_tools import TOOLS, EditorTools, editor_revision
+from draw_studio.workflows.agent_tools import TOOL_LABELS, TOOLS, EditorTools, editor_revision
 from draw_studio.workflows.definitions import normalize_workflow_def
 from draw_studio.workflows.harness_errors import AGENT_ERROR_CODES, ERROR_DEFAULTS, HARNESS_ERROR_CODES, HarnessError
 from tests.harness_fixture import local_runtime
@@ -257,9 +256,12 @@ class HarnessToolTests(unittest.TestCase):
         self.assertNotEqual(editor_revision(tools.original), editor_revision(tools.editor))
 
     def test_error_contract_has_all_standard_codes(self):
+        from draw_studio.api.error_models import ERROR_CODES
+
         self.assertEqual(len(HARNESS_ERROR_CODES), 18)
         self.assertEqual(len(AGENT_ERROR_CODES), 20)
-        self.assertEqual(set(AGENT_ERROR_CODES), set(ERROR_DEFAULTS))
+        self.assertTrue(set(AGENT_ERROR_CODES) <= set(ERROR_DEFAULTS))
+        self.assertEqual(set(ERROR_DEFAULTS), set(ERROR_CODES))
         error = HarnessError("revision_conflict", details={"current_revision": "abc"})
         self.assertEqual(error.status, 409)
         self.assertEqual(error.body(), {"error": error.message, "code": "revision_conflict", "details": {"current_revision": "abc"}})
@@ -277,8 +279,7 @@ class HarnessToolTests(unittest.TestCase):
             "studio_presets", "studio_generation", "studio_jobs",
         )
         self.assertEqual(tuple(TOOLS), expected)
-        with tempfile.TemporaryDirectory() as tmp:
-            labels = inventory(Path(tmp))["builtin_tools"]
+        labels = TOOL_LABELS
         self.assertEqual(tuple(labels), expected)
         copy_source = (Path(__file__).resolve().parents[1] / "web/src/features/workflow/agentCopy.ts").read_text()
         for name, label in labels.items():
@@ -505,7 +506,7 @@ class HarnessToolTests(unittest.TestCase):
             self.assert_code("invalid_argument", tools.call, "studio_generation", {"op": "edit_composer",
                              "spec": {"workflow": "ref2va"}})
             self.assert_code("invalid_argument", tools.call, "studio_generation", {"op": "submit_video", "idempotency_key": "z",
-                             "spec": {"model": "MiniMax-H3", "prompt": "Fog"}})
+                             "spec": {"model": "not-a-valid-video-model", "prompt": "Fog"}})
             self.assert_code("invalid_argument", tools.call, "studio_generation", {"op": "submit_image", "idempotency_key": "z",
                              "spec": {"poll_all_proxies": True}})
             self.assertFalse(runtime.studio.snapshot()["queue"])

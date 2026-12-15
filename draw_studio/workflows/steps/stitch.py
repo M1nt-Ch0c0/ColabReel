@@ -1,0 +1,68 @@
+"""Executor for the `video_stitch` workflow step."""
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from ...errors import StepCanceled
+from ..graph import active_port, clips_from_list
+from . import safe_int
+
+
+def exec_video_stitch(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+    video = engine_mod.video
+    cfg = step["config"]
+    if active_port("clips_from", cfg):
+        src_ids = clips_from_list(cfg.get("clips_from"))
+        clip_rids: list[str] = []
+        for src_id in src_ids:
+            src_out = ((run.get("step_states") or {}).get(src_id) or {}).get("output") or {}
+            clip_rids.extend(str(r) for r in (src_out.get("round_ids") or []))
+    else:
+        clip_rids = [str(r).strip() for r in cfg["clip_round_ids"] if str(r).strip()]
+
+    clip_paths: list[Path] = []
+    valid_rids: list[str] = []
+    for rid in clip_rids:
+        found = engine.store.media_path(rid)
+        if found and found[0] == "video":
+            clip_paths.append(found[1])
+            valid_rids.append(rid)
+    if not clip_paths:
+        raise RuntimeError("没有找到可拼接的视频作品（请确认上一步视频生成已完成或手动填入作品 ID）")
+
+    engine._set_step_progress(run["id"], step["id"], f"FFmpeg 正在剪辑合成 {len(clip_paths)} 段视频…")
+    with tempfile.TemporaryDirectory(prefix=".stitch-", dir=engine._run_dir(run["id"])) as stage:
+        out_mp4 = Path(stage) / "final.mp4"
+        out_thumb = Path(stage) / "thumb.jpg"
+        info = video.stitch_videos(
+            clip_paths,
+            out_mp4,
+            out_thumb,
+            target_width=safe_int(cfg.get("target_width"), 1280, low=256),
+            target_height=safe_int(cfg.get("target_height"), 768, low=256),
+            fps=safe_int(cfg.get("fps"), 24, low=12, high=60),
+            transition=cfg.get("transition", "fade"),
+            fade_s=float(cfg.get("fade_s") or 0.35),
+        )
+        if engine._cancel_event.is_set():
+            raise StepCanceled()
+        meta = {
+            "prompt": f"[长视频工作流成片] {run.get('topic') or run['workflow'].get('name')}",
+            "model": "Workflow Studio · FFmpeg",
+            "workflow": "stitch",
+            "width": info["width"],
+            "height": info["height"],
+            "duration_s": info["duration_s"],
+            "workflow_run_id": run["id"],
+            "workflow_step_id": step["id"],
+            "source_rounds": valid_rids,
+            "transition": info["transition"],
+        }
+        final_rid = engine.store.save(out_mp4, "video", meta, out_thumb if out_thumb.exists() else None)
+    return {
+        "final_round_id": final_rid,
+        "source_rounds": valid_rids,
+        **info,
+    }

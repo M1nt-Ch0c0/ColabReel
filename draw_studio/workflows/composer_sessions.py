@@ -1,4 +1,4 @@
-"""The browser draft and outstanding DSH edits for a Studio conversation."""
+"""The browser draft and outstanding assistant edits for a Studio conversation."""
 from __future__ import annotations
 
 import json
@@ -20,47 +20,85 @@ def read_composer(store, key):
 
 
 def sync_composer(store, key, client, revision, workspace, snapshot=None, *, bind=False, claim=False):
-    """Acknowledge by revision. Keep a delivered patch until its revision comes back."""
+    """Acknowledge by revision. Keep a delivered patch until its revision comes back.
+
+    - Empty ``client`` may initialize an unowned composer, but never steals an active client lease.
+    - ``bind=True`` validates and synchronizes turn start without marking patches delivered or
+      overwriting ownership when an unapplied patch blocks the turn.
+    - Conflict checks precede delivery marking so diverged snapshots never mark patches delivered.
+    """
     now = int(time())
+    incoming_client = client or ""
     with store.transaction() as db:
         row = db.execute("SELECT * FROM agent_composers WHERE key = ?", (key,)).fetchone()
         if row is None:
             if snapshot is None:
                 return {"needs_snapshot": True}
-            db.execute("INSERT INTO agent_composers (key, client, last_seen, context, pending) VALUES (?, ?, ?, ?, '[]')",
-                       (key, client, now, dump(snapshot)))
+            db.execute(
+                "INSERT INTO agent_composers (key, client, last_seen, context, pending) VALUES (?, ?, ?, ?, '[]')",
+                (key, incoming_client, now, dump(snapshot)),
+            )
             return {}
 
         context = json.loads(row["context"])
         pending = json.loads(row["pending"])
-        if row["client"] != client:
-            # Only the current saved draft may claim an abandoned tab's conversation.
-            lease_left = row["last_seen"] + CLIENT_LEASE_SECONDS - now
-            if row["client"] and not bind and (not claim or lease_left > 0):
-                return {"retry_after_ms": 1000 * max(1, min(CLIENT_LEASE_SECONDS, lease_left))}
-            if snapshot is None:
-                return {"needs_snapshot": True}
-            db.execute("UPDATE agent_composers SET client = ?, last_seen = ? WHERE key = ?", (client, now, key))
-        elif (bind or claim) and now - row["last_seen"] >= CLIENT_LEASE_SECONDS // 3:
-            db.execute("UPDATE agent_composers SET last_seen = ? WHERE key = ?", (now, key))
+        existing_client = row["client"] or ""
 
-        if workspace == context["mode"]:
+        # Lease enforcement for browser sync calls (bind=False).
+        lease_change_client: str | None = None
+        touch_seen = False
+        if not bind:
+            if existing_client and existing_client != incoming_client:
+                lease_left = row["last_seen"] + CLIENT_LEASE_SECONDS - now
+                if not incoming_client or not claim or lease_left > 0:
+                    return {"retry_after_ms": 1000 * max(1, min(CLIENT_LEASE_SECONDS, lease_left))}
+                if snapshot is None:
+                    return {"needs_snapshot": True}
+                lease_change_client = incoming_client
+            elif not existing_client and incoming_client:
+                lease_change_client = incoming_client
+            elif claim and now - row["last_seen"] >= CLIENT_LEASE_SECONDS // 3:
+                touch_seen = True
+        else:
+            # bind=True: empty client never replaces an active lease.
+            if incoming_client and existing_client != incoming_client:
+                lease_change_client = incoming_client
+            elif incoming_client and existing_client == incoming_client and now - row["last_seen"] >= CLIENT_LEASE_SECONDS // 3:
+                touch_seen = True
+
+        def _commit_lease() -> None:
+            if lease_change_client is not None:
+                db.execute(
+                    "UPDATE agent_composers SET client = ?, last_seen = ? WHERE key = ?",
+                    (lease_change_client, now, key),
+                )
+            elif touch_seen:
+                db.execute("UPDATE agent_composers SET last_seen = ? WHERE key = ?", (now, key))
+
+        had_pending = bool(pending)
+        if workspace == context.get("mode"):
             if pending and revision == pending[0]["revision"]:
                 pending.pop(0)
                 db.execute("UPDATE agent_composers SET pending = ? WHERE key = ?", (dump(pending), key))
             if pending and revision == pending[0]["base_revision"]:
+                if bind:
+                    # Validation only: do not steal lease or mark delivered before actual browser delivery.
+                    return {"patch": {k: v for k, v in pending[0].items() if k != "delivered"}}
+                _commit_lease()
                 if not pending[0].get("delivered"):
                     pending[0]["delivered"] = True
                     db.execute("UPDATE agent_composers SET pending = ? WHERE key = ?", (dump(pending), key))
                 return {"patch": {k: v for k, v in pending[0].items() if k != "delivered"}}
-            if revision == context["revision"] and (snapshot is None or snapshot == context):
+            if revision == context.get("revision") and (snapshot is None or snapshot == context):
+                _commit_lease()
                 return {}
 
         # A manual edit or a workspace switch wins over changes based on the old draft.
         if snapshot is None:
             return {"needs_snapshot": True}
+        _commit_lease()
         db.execute("UPDATE agent_composers SET context = ?, pending = '[]' WHERE key = ?", (dump(snapshot), key))
-        return {"conflict": True} if pending else {}
+        return {"conflict": True} if had_pending else {}
 
 
 def stage_composer(store, key, patch):
@@ -78,6 +116,8 @@ def stage_composer(store, key, patch):
         else:
             pending.append({**patch, "revision": revision})
         context = merge_spec(context, changes, {"revision": revision})
-        db.execute("UPDATE agent_composers SET context = ?, pending = ? WHERE key = ?",
-                   (dump(context), dump(pending), key))
+        db.execute(
+            "UPDATE agent_composers SET context = ?, pending = ? WHERE key = ?",
+            (dump(context), dump(pending), key),
+        )
         return revision

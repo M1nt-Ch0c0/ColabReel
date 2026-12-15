@@ -106,9 +106,19 @@ class TurnTelemetry:
         with self.lock:
             for call_id in list(self.started):
                 self._complete(call_id, False, error_code)
-            if self.last_metric_id is not None and (self.hit or self.miss):
+            if self.hit or self.miss:
                 try:
-                    self.store.tool_usage(self.last_metric_id, self.hit, self.miss)
+                    if self.last_metric_id is not None:
+                        self.store.tool_usage(self.last_metric_id, self.hit, self.miss)
+                    elif hasattr(self.store, "turn_usage"):
+                        self.store.turn_usage(
+                            turn_id=self.turn_id,
+                            conversation_key=self.scope,
+                            model=self.model,
+                            hit=self.hit,
+                            miss=self.miss,
+                            error_code=error_code if error_code in HARNESS_ERROR_CODES else None,
+                        )
                 except sqlite3.Error as exc:
                     self.log(f"助手统计写入失败 ({type(exc).__name__})")
             self.closed = True
