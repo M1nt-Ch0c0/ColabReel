@@ -11,6 +11,7 @@ VAR_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
 IMAGE_SOURCES = ("asset_input", "web_asset_fetch", "image_gen")
 REF_LISTS = ("ref_sources", "extra_ref_sources")
 MULTI_PORTS = ("ref_sources", "extra_ref_sources", "clips_from")
+INFRA_CONFIG_FIELDS = frozenset({"gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "auto_fallback"})
 SOURCE_TYPES = {
     "scenes_from": ("llm_script",),
     "keyframe_from": ("image_gen", "asset_input"),
@@ -83,6 +84,15 @@ def input_values(step: dict) -> dict:
     return {f: cfg[f] for f in fields if cfg.get(f) and active_port(f, cfg)}
 
 
+def clips_from_list(value) -> list[str]:
+    """Project canonical list or legacy scalar `clips_from` into an ordered list of step IDs."""
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str) and item]
+    if isinstance(value, str) and value:
+        return [value]
+    return []
+
+
 def disconnect_source(steps: list[dict], source: str) -> None:
     for step in steps:
         kind, cfg = step["type"], step["config"]
@@ -93,7 +103,7 @@ def disconnect_source(steps: list[dict], source: str) -> None:
             if isinstance(value, list) and source in value:
                 cfg[field] = [ref for ref in value if ref != source]
             elif value == source:
-                cfg[field] = ""
+                cfg[field] = [] if field in MULTI_PORTS else ""
         for field in TEMPLATE_FIELDS.get(kind, ()):
             if isinstance(cfg.get(field), str):
                 cfg[field] = VAR_RE.sub(

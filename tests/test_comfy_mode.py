@@ -311,7 +311,7 @@ def test_stop_comfy_server_terminates_process_and_cleans_pidfile():
             worker.COMFY_PID_PATH = pid_path
             worker._COMFY_PROC = proc
             worker._CACHE["comfy_sig"] = ("d", "t", "v", ())
-            worker._comfy_is_up = lambda: True
+            worker._comfy_is_up = lambda: proc.poll() is None
 
             def fake_http(path, data=None, timeout=20.0):
                 http_calls.append((path, data))
@@ -326,6 +326,10 @@ def test_stop_comfy_server_terminates_process_and_cleans_pidfile():
             assert not pid_path.exists()
             assert worker._COMFY_PROC is None
             assert worker._CACHE["comfy_sig"] is None
+
+            # W2A-P1-15: stop_comfy_server must return False if ComfyUI remains up (e.g. unknown PID).
+            worker._comfy_is_up = lambda: True
+            assert worker._stop_comfy_server(reason="verify-still-up", wait_s=0.2) is False
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -424,107 +428,76 @@ def test_clear_cache_detaches_hooks_and_clears_last_exc():
             sys.modules["torch"] = orig_torch
 
 
-def test_apply_universal_offload_uses_usable_vram_and_cpu_fallback():
-    class DummyOutOfMemoryError(RuntimeError):
-        pass
+def test_ensure_comfy_env_preserves_conservative_hf_xet_policy(tmp_path, monkeypatch):
+    import os
 
+    marker = tmp_path / ".comfy_env_v1"
+    comfy_dir = tmp_path / "ComfyUI"
+    comfy_dir.mkdir()
+    (comfy_dir / "main.py").write_text("# stub\n", encoding="utf-8")
+    marker.write_text("ok\n", encoding="utf-8")
+
+    monkeypatch.setattr(worker, "COMFY_ENV_MARKER", marker)
+    monkeypatch.setattr(worker, "COMFY_DIR", comfy_dir)
+    monkeypatch.setenv("HF_XET_HIGH_PERFORMANCE", "1")
+    monkeypatch.delenv("HF_XET_NUM_CONCURRENT_RANGE_GETS", raising=False)
+
+    worker.ensure_comfy_env()
+    assert "HF_XET_HIGH_PERFORMANCE" not in os.environ
+    assert os.environ.get("HF_XET_NUM_CONCURRENT_RANGE_GETS") == "8"
+
+
+def test_clear_cache_skips_cpu_move_for_h3_v2_and_cleans_spool(tmp_path):
     class DummyMod:
         def __init__(self):
-            self.devices = []
+            self.moved_to = []
 
         def parameters(self):
             return []
 
         def to(self, dev):
-            self.devices.append(dev)
-            return self
-
-        def requires_grad_(self, _flag):
+            self.moved_to.append(dev)
             return self
 
     class DummyPipe:
-        def __init__(self, fail_to_cuda=False):
-            self.fail_to_cuda = fail_to_cuda
-            self.offload_enabled = False
-            self.mod_tr = DummyMod()
-            self.mod_te = DummyMod()
-            self.mod_vae = DummyMod()
-            self.components = {
-                "transformer": self.mod_tr,
-                "text_encoder": self.mod_te,
-                "vae": self.mod_vae,
-            }
+        def __init__(self):
+            self.freed = False
+            self.mod = DummyMod()
+            self.components = {"transformer": self.mod}
 
-        def to(self, dev):
-            if self.fail_to_cuda and dev == "cuda":
-                raise DummyOutOfMemoryError("CUDA out of memory")
-            return self
+        def maybe_free_model_hooks(self):
+            self.freed = True
 
-        def enable_model_cpu_offload(self):
-            self.offload_enabled = True
-
+    spool = tmp_path / "h3-groups-stray"
+    spool.mkdir()
+    (spool / "stale.bin").write_bytes(b"123")
+    pipe = DummyPipe()
+    orig_cache = dict(worker._CACHE)
     orig_torch = sys.modules.get("torch")
-    orig_diffusers_hooks = sys.modules.get("diffusers.hooks")
-    orig_vram = worker._gpu_vram_gb
-    orig_ram = worker._sys_ram_gb
-    orig_measure = worker._measure_pipeline_components
-
     fake_torch = types.ModuleType("torch")
-    fake_torch.OutOfMemoryError = DummyOutOfMemoryError
-    fake_torch.device = lambda d: d
-    fake_torch.cuda = types.SimpleNamespace(
-        is_available=lambda: True,
-        is_initialized=lambda: True,
-        memory_reserved=lambda _idx=0: 0,
-        empty_cache=lambda: None,
-        ipc_collect=lambda: None,
-    )
-    fake_hooks = types.ModuleType("diffusers.hooks")
-    fake_hooks.apply_group_offloading = lambda *a, **kw: None
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False, is_initialized=lambda: False)
     sys.modules["torch"] = fake_torch
-    sys.modules["diffusers.hooks"] = fake_hooks
-
     try:
-        # 1. External process holds 30.75 GiB on 79.25 GiB GPU -> only 48.5 GiB free.
-        # H3 (66G transformer, 64G text_encoder) must downgrade from 'component' to 'group'!
-        worker._gpu_vram_gb = lambda: (79.25, 48.5)
-        worker._sys_ram_gb = lambda: (167.0, 120.0)
-        worker._measure_pipeline_components = lambda _p: {
-            "transformer": 66.0,
-            "text_encoder": 64.0,
-            "vae": 1.2,
-        }
-        p_h3 = DummyPipe()
-        plan = worker._apply_universal_offload(p_h3, requested_mode="auto")
-        assert plan["mode"] == "group", plan
-        assert plan["vram_gb"] == 48.5, plan
-
-        # 2. If 'none' OOMs on pipe.to('cuda'), modules must be returned to CPU before enable_model_cpu_offload()
-        worker._gpu_vram_gb = lambda: (79.25, 79.25)
-        worker._measure_pipeline_components = lambda _p: {
-            "transformer": 22.0,
-            "text_encoder": 10.5,
-            "vae": 0.5,
-        }
-        p_img = DummyPipe(fail_to_cuda=True)
-        plan2 = worker._apply_universal_offload(p_img, requested_mode="auto")
-        assert plan2["mode"] == "component", plan2
-        assert p_img.offload_enabled is True
-        assert "cpu" in p_img.mod_tr.devices
-        assert "cpu" in p_img.mod_te.devices
-        assert "cpu" in p_img.mod_vae.devices
+        worker._CACHE.update({
+            "key": "video:h3:v2:MiniMaxAI/MiniMax-H3:t2va:bf16:rev",
+            "pipe": pipe,
+            "manager": None,
+            "plan": None,
+            "loras": [],
+            "h3_owner": True,
+            "h3_spool": spool,
+        })
+        worker._clear_cache()
+        assert pipe.freed is False
+        assert pipe.mod.moved_to == []
+        assert not spool.exists()
+        assert worker._CACHE["pipe"] is None
     finally:
-        worker._gpu_vram_gb = orig_vram
-        worker._sys_ram_gb = orig_ram
-        worker._measure_pipeline_components = orig_measure
+        worker._CACHE.update(orig_cache)
         if orig_torch is None:
             sys.modules.pop("torch", None)
         else:
             sys.modules["torch"] = orig_torch
-        if orig_diffusers_hooks is None:
-            sys.modules.pop("diffusers.hooks", None)
-        else:
-            sys.modules["diffusers.hooks"] = orig_diffusers_hooks
 
 
 def test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile():
@@ -582,6 +555,200 @@ def test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile():
             worker._CACHE["comfy_sig"] = orig_sig
 
 
+def test_comfy_asset_name_prevents_slash_underscore_collisions():
+    a = {"source": "hf", "repo_id": "demo/model", "revision": "main", "filename": "styles/a.safetensors"}
+    b = {"source": "hf", "repo_id": "demo/model", "revision": "main", "filename": "styles__a.safetensors"}
+    name_a = worker._comfy_asset_name(a)
+    name_b = worker._comfy_asset_name(b)
+    assert name_a != name_b
+    assert name_a.endswith(".safetensors") and name_b.endswith(".safetensors")
+
+    r1 = {"source": "hf", "repo_id": "a/b__c", "revision": "main", "filename": "m.gguf"}
+    r2 = {"source": "hf", "repo_id": "a__b/c", "revision": "main", "filename": "m.gguf"}
+    name_r1 = worker._comfy_asset_name(r1)
+    name_r2 = worker._comfy_asset_name(r2)
+    assert name_r1 != name_r2
+    assert name_r1.endswith(".gguf") and name_r2.endswith(".gguf")
+
+
+def test_comfy_gguf_marker_separated_from_core_marker(tmp_path, monkeypatch):
+    core_marker = tmp_path / ".comfy_env_v1"
+    gguf_marker = tmp_path / ".comfy_gguf_v1"
+    comfy_dir = tmp_path / "ComfyUI"
+    req_filtered = tmp_path / ".comfy_requirements_filtered.txt"
+
+    monkeypatch.setattr(worker, "COMFY_ENV_MARKER", core_marker)
+    monkeypatch.setattr(worker, "COMFY_GGUF_MARKER", gguf_marker)
+    monkeypatch.setattr(worker, "COMFY_DIR", comfy_dir)
+    orig_path = worker.Path
+    monkeypatch.setattr(
+        worker,
+        "Path",
+        lambda p: req_filtered if str(p) == "/content/.comfy_requirements_filtered.txt" else orig_path(p),
+    )
+
+    calls = []
+    gguf_attempts = {"n": 0}
+    stopped_reasons = []
+    server_state = {"up": True, "has_gguf_node": False, "can_stop": False}
+
+    def fake_sh(cmd):
+        calls.append(cmd)
+        if "ComfyUI.git" in " ".join(cmd):
+            comfy_dir.mkdir(parents=True, exist_ok=True)
+            (comfy_dir / "main.py").write_text("# comfy\n", encoding="utf-8")
+        elif "ComfyUI-GGUF.git" in " ".join(cmd):
+            gguf_attempts["n"] += 1
+            if gguf_attempts["n"] == 1:
+                raise RuntimeError("transient git clone error")
+            target = Path(cmd[-1])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "__init__.py").write_text("# gguf nodes\n", encoding="utf-8")
+
+    def fake_stop(reason="", wait_s=8.0):
+        stopped_reasons.append(reason)
+        if server_state["can_stop"]:
+            server_state["up"] = False
+            return True
+        return False
+
+    def fake_http(path, data=None, timeout=20.0):
+        if path == "/object_info/UnetLoaderGGUF":
+            return {"UnetLoaderGGUF": {"input": {}}} if server_state["has_gguf_node"] else {}
+        return {}
+
+    monkeypatch.setattr(worker, "_sh", fake_sh)
+    monkeypatch.setattr(worker, "_comfy_is_up", lambda: server_state["up"])
+    monkeypatch.setattr(worker, "_stop_comfy_server", fake_stop)
+    monkeypatch.setattr(worker, "_comfy_http", fake_http)
+    monkeypatch.setattr(worker, "COMFY_LOG_PATH", tmp_path / "comfy.log")
+    monkeypatch.setattr(worker, "COMFY_PID_PATH", tmp_path / "comfy.pid")
+
+    # 1. Initial install: core succeeds, GGUF fails -> core marker written, GGUF marker absent.
+    worker.ensure_comfy_env(require_gguf=False)
+    assert core_marker.exists()
+    assert not gguf_marker.exists()
+    assert gguf_attempts["n"] == 1
+
+    # 2. Subsequent safetensors call skips everything without re-cloning GGUF.
+    prev_calls = len(calls)
+    worker.ensure_comfy_env(require_gguf=False)
+    assert len(calls) == prev_calls
+
+    # 3. W2A-P1-15: GGUF call clones files, but if old ComfyUI server refuses to stop,
+    #    ensure_comfy_env MUST raise and MUST NOT write COMFY_GGUF_MARKER!
+    try:
+        worker.ensure_comfy_env(require_gguf=True)
+        raise AssertionError("Expected RuntimeError when old ComfyUI server fails to stop")
+    except RuntimeError as exc:
+        assert "未能停止" in str(exc)
+    assert not gguf_marker.exists()
+    assert gguf_attempts["n"] == 2
+    assert len(stopped_reasons) == 1
+
+    # 4. Once old ComfyUI server actually stops, ensure_comfy_env succeeds without re-cloning,
+    #    and STILL waits to write COMFY_GGUF_MARKER until the restarted server exposes UnetLoaderGGUF.
+    server_state["can_stop"] = True
+    worker.ensure_comfy_env(require_gguf=True)
+    assert not server_state["up"]
+    assert not gguf_marker.exists()
+    assert gguf_attempts["n"] == 2
+    assert len(stopped_reasons) == 2
+
+    # 5. Restarting ComfyUI without UnetLoaderGGUF available MUST fail and keep COMFY_GGUF_MARKER absent.
+    from draw_studio.colab import worker_comfy
+
+    class FakePopen:
+        pid = 999999
+        returncode = None
+
+        def __init__(self, *_a, **_kw):
+            server_state["up"] = True
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(worker_comfy.subprocess, "Popen", FakePopen)
+    try:
+        worker_comfy.ensure_comfy_server(worker, 24.0, require_gguf=True)
+        raise AssertionError("Expected RuntimeError when UnetLoaderGGUF node is unavailable")
+    except RuntimeError as exc:
+        assert "UnetLoaderGGUF" in str(exc)
+    assert not gguf_marker.exists()
+
+    # 6. Once restarted server exposes UnetLoaderGGUF, COMFY_GGUF_MARKER is written!
+    server_state["up"] = False
+    server_state["has_gguf_node"] = True
+    worker_comfy.ensure_comfy_server(worker, 24.0, require_gguf=True)
+    assert gguf_marker.exists()
+
+    # 7. Once GGUF marker + node exist and running server exposes UnetLoaderGGUF, GGUF call is a fast no-op.
+    prev_calls2 = len(calls)
+    prev_stops = len(stopped_reasons)
+    worker.ensure_comfy_env(require_gguf=True)
+    assert len(calls) == prev_calls2
+    assert len(stopped_reasons) == prev_stops
+
+
+def test_download_comfy_asset_strips_query_string_from_logs(tmp_path, monkeypatch, capsys):
+    import urllib.error
+    from draw_studio.colab import worker_comfy
+
+    comfy_dir = tmp_path / "ComfyUI"
+    monkeypatch.setattr(worker, "COMFY_DIR", comfy_dir)
+
+    class FakeResp:
+        headers = {"Content-Length": "2048"}
+
+        def __init__(self):
+            self._sent = False
+
+        def read(self, _n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return b"A" * 2048
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(worker_comfy.urllib.request, "urlopen", lambda req, timeout=300: FakeResp())
+    spec = {
+        "source": "url",
+        "url": "https://cdn.example.com/weights/model.gguf?apiKey=SECRET_KEY_123&token=SECRET_TOK#frag",
+        "basename": "model.gguf",
+    }
+    name = worker._download_comfy_asset(spec, "diffusion_models", "扩散模型", None)
+    assert name.endswith(".gguf")
+    out = capsys.readouterr().out
+    assert "https://cdn.example.com/weights/model.gguf" in out
+    assert "SECRET_KEY_123" not in out
+    assert "SECRET_TOK" not in out
+    assert "apiKey" not in out
+
+    # Also verify HTTP errors strip query strings and clean up .part files.
+    def fail_open(req, timeout=300):
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(worker_comfy.urllib.request, "urlopen", fail_open)
+    spec2 = {
+        "source": "url",
+        "url": "https://cdn.example.com/weights/other.gguf?apiKey=LEAK_ME_NOT",
+        "basename": "other.gguf",
+    }
+    try:
+        worker._download_comfy_asset(spec2, "diffusion_models", "扩散模型", None)
+        raise AssertionError("Expected RuntimeError on HTTP 403")
+    except RuntimeError as exc:
+        assert "HTTP 403" in str(exc)
+        assert "LEAK_ME_NOT" not in str(exc)
+        assert "https://cdn.example.com/weights/other.gguf" in str(exc)
+    assert not list((comfy_dir / "models" / "diffusion_models").glob("*.part"))
+
+
 if __name__ == "__main__":
     test_parse_model_link()
     test_normalize_job_comfy_and_loras()
@@ -590,6 +757,5 @@ if __name__ == "__main__":
     test_minimax_h3_comfy_lora_conversion()
     test_stop_comfy_server_terminates_process_and_cleans_pidfile()
     test_clear_cache_detaches_hooks_and_clears_last_exc()
-    test_apply_universal_offload_uses_usable_vram_and_cpu_fallback()
     test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile()
     print("ALL_COMFY_UNIT_TESTS_PASSED")

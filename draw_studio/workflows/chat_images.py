@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import io
+import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated
@@ -9,7 +10,7 @@ from typing import Annotated
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .agent_plugins import private_dir, profile_home
+from .harness_paths import private_dir, profile_home
 from .harness_errors import HarnessError
 
 MAX_IMAGES = 4
@@ -70,7 +71,7 @@ def resolve_images(root, key, images):
                 raw = (image_folder(root, key) / item.id).read_bytes()
             except FileNotFoundError as exc:
                 raise HarnessError("media_invalid") from exc
-            if len(raw) != item.size:
+            if len(raw) != item.size or hashlib.sha256(raw).hexdigest() != item.id:
                 raise HarnessError("media_invalid")
             ref = item
         total += len(raw)
@@ -95,10 +96,33 @@ def save_images(root, key, images):
                     pending.unlink(missing_ok=True)
 
 
-def prune_images(root, key, rows):
+def prune_images(root, key, rows, *, history_loaded: bool = True) -> bool:
+    if not history_loaded or not isinstance(rows, list):
+        return False
+    recent_path = profile_home(root) / "conversations" / key / "recent.json"
+    try:
+        persisted = json.loads(recent_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        return False
+    else:
+        if not isinstance(persisted, list):
+            return False
+    keep: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        attachments = row.get("attachments", [])
+        if not isinstance(attachments, list):
+            return False
+        for ref in attachments:
+            if not isinstance(ref, dict) or not isinstance(ref.get("id"), str):
+                return False
+            keep.add(ref["id"])
     folder = image_folder(root, key)
     if folder.is_dir():
-        keep = {ref["id"] for row in rows for ref in row.get("attachments", [])}
         for path in folder.iterdir():
             if path.name not in keep:
                 path.unlink(missing_ok=True)
+    return True

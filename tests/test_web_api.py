@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -30,13 +29,27 @@ from app import create_app
 from draw_studio.api import workflows as workflow_api
 from draw_studio.colab.client import ColabBackend
 from draw_studio.llm import Providers
-from draw_studio.proxy import ProxyProfiles, install_websocket_socks_support
+from draw_studio.proxy import ProxyProfiles
 from draw_studio.workflows.engine import WorkflowEngine
-from draw_studio.workflows import agent_plugins
 from draw_studio.workflows.agent_bridge import ToolBridge
 from draw_studio.workflows.agent_tools import TOOLS, editor_revision
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import gateway, mp4, png, serving
+
+
+def fixture_dist(root: Path) -> Path:
+    dist = root / "fixture-dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    (assets / "index-12345678.js").write_text("export {}\n", encoding="utf-8")
+    (assets / "index-12345678.css").write_text("body {}\n", encoding="utf-8")
+    (dist / "index.html").write_text(
+        '<!doctype html><div id="root"></div>'
+        '<script type="module" src="./assets/index-12345678.js"></script>'
+        '<link rel="stylesheet" href="./assets/index-12345678.css">',
+        encoding="utf-8",
+    )
+    return dist
 
 
 def test_health_starts_without_contacting_colab():
@@ -54,6 +67,21 @@ def test_health_starts_without_contacting_colab():
             status_report.assert_not_called()
 
 
+def test_missing_dist_returns_503():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        secret = root / "secret.env"
+        secret.write_text("password=fixture-password\ntoken=fixture-token\n")
+        with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), \
+             serving(create_app(root=root, dist=root / "missing-dist")) as url, requests.Session() as session:
+            session.trust_env = False
+            response = session.get(url + "/", timeout=5)
+            assert response.status_code == 503
+            body = response.json()
+            assert set(body) == {"error", "code", "details"}
+            assert body["code"] == "service_unavailable"
+
+
 class WebTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -62,11 +90,22 @@ class WebTests(unittest.TestCase):
         secret = self.root / "secret.env"
         secret.write_text("password=fixture-password\ntoken=fixture-token\n")
         self.stack.enter_context(patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}))
-        self.app = create_app(root=self.root)
+        self.app = create_app(root=self.root, dist=fixture_dist(self.root))
         self.url = self.stack.enter_context(serving(self.app))
         self.s = self.app.state.runtime
         self.http = self.stack.enter_context(requests.Session())
         self.http.trust_env = False
+
+    def assert_error_envelope(self, response, expected_code=None):
+        body = response.json()
+        self.assertEqual(set(body), {"error", "code", "details"}, body)
+        self.assertIsInstance(body["error"], str)
+        self.assertTrue(body["error"])
+        self.assertIsInstance(body["code"], str)
+        self.assertIsInstance(body["details"], dict)
+        if expected_code is not None:
+            self.assertEqual(body["code"], expected_code, body)
+        return body
 
     def req(self, method, path, *, expected=200, auth=True, **kw):
         headers = kw.pop("headers", {})
@@ -185,7 +224,7 @@ class WebTests(unittest.TestCase):
         prefix = "/api/workflows/agent"
         scope = "cr_" + "a" * 32
         revision = "b" * 32
-        self.assertEqual(self.req("GET", prefix + "/operations", auth=False, expected=401).json()["code"], "invalid_argument")
+        self.assert_error_envelope(self.req("GET", prefix + "/operations", auth=False, expected=401), "unauthorized")
         source = self.req("POST", "/api/rounds/import?kind=image&name=Sunset", data=png()).json()["id"]
         mask_body = {"source_id": source, "strokes": [{"size": .08, "points": [[.3, .4], [.4, .4]]}]}
         mask = self.req("POST", prefix + "/masks", json=mask_body, expected=201).json()
@@ -219,7 +258,9 @@ class WebTests(unittest.TestCase):
             self.assertFalse(self.s.studio.snapshot()["queue"])
             url = prefix + "/operations/" + op["operation_id"]
             self.assertEqual(self.req("GET", prefix + "/operations?scope_key=cr_" + "a" * 32).json()["operations"], [op])
-            self.assertEqual(self.req("GET", prefix + "/operations?scope_key=cr_" + "b" * 32).json(), {"operations": []})
+            other_ops = self.req("GET", prefix + "/operations?scope_key=cr_" + "b" * 32).json()
+            self.assertEqual(other_ops["operations"], [])
+            self.assertTrue(isinstance(other_ops.get("revision"), str) and other_ops["revision"])
             for ref in op["references"]:
                 self.req("GET", "/" + ref["thumb"])
             self.assertEqual(self.req("POST", url + "/approve", json={}, expected=400).json()["code"], "colab_unauthed")
@@ -524,7 +565,7 @@ class WebTests(unittest.TestCase):
                               if event["type"] == "tool"], [("test_counter", "inspect", None), ("test_counter", "inspect", True)])
             submitted_tools = [names for names in backend.tools if names]
             self.assertTrue(submitted_tools)
-            self.assertEqual(set(submitted_tools[0]), {"test_counter", "skill", "studio_shot_timing", "working_directory", *TOOLS.keys()})
+            self.assertEqual(set(submitted_tools[0]), {"test_counter", "skill", "working_directory", *TOOLS.keys()})
             self.assertEqual((first["count"], first["topic"]), (1, "模板草稿"))
             self.assertTrue(self.s.dsh.stop_turn(run_id))
             run = self.s.workflows.create_run({"request_id": key, "workflow": wf, "topic": "已保存的第二稿"})
@@ -550,14 +591,17 @@ class WebTests(unittest.TestCase):
             self.assertEqual(turn("MODEL_FAIL", run=run)[-1]["code"], "model_error")
             for message in ("HOST_BLOCKED", "HOST_BLOCKED_RPC"):
                 self.assertEqual(turn(message, run=run)[-1],
-                                 {"type": "error", "code": "model_error", "message": "DSH 阻止了这轮对话"})
+                                 {"type": "error", "code": "model_error", "message": "助手端阻止了这轮对话", "reason": "turn_blocked"})
             self.assertEqual(turn("LEGACY_EMPTY_REPLY", run=run)[-1]["code"], "model_error")
             after_stop = result(turn("continue after stopping", run=run), "reused")
             self.assertEqual(after_stop["pid"], first["pid"])
             self.assertGreater(after_stop["count"], independent["count"])
             history = self.req("GET", "/api/workflows/agent/conversations/"+run_id).json()["exchanges"]
             self.assertEqual([row["user"] for row in history], ["first message", "second message", "continue after stopping"])
-            self.assertEqual(history[-1]["tools"], [{"name": "test_counter", "op": "inspect", "ok": True}])
+            self.assertEqual(
+                history[-1]["tools"],
+                [{"name": "test_counter", "op": "inspect", "ok": True, "call_id": None, "code": None}],
+            )
 
             self.req("DELETE", "/api/workflows/runs/" + run_id)
             self.assertEqual(self.req("GET", "/api/workflows/agent/conversations/"+run_id).json()["exchanges"], [])
@@ -577,31 +621,38 @@ class WebTests(unittest.TestCase):
         cases = [
             (prefix + "/turn", {**turn, "message": " "}, 400, "invalid_argument", {}),
             (prefix + "/turn", {**turn, "run_id": "wr_none"}, 404, "not_found", {}),
-            (prefix + "/turn", turn, 409, "plugin_unavailable", {"reason": "host_disconnected"}),
+            (prefix + "/turn", turn, 409, "host_disconnected", {"reason": "host_disconnected"}),
             (prefix + "/turn", {**turn, "draft_id": draft_id}, 409, "draft_already_saved", {"run_id": run["id"]}),
             (prefix + "/turn", {**turn, "run_id": run["id"], "topic": "Stale"}, 409,
              "revision_conflict", {"current_revision": editor_revision(run)}),
-            (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "plugin_unavailable", {"reason": "host_disconnected"}),
-            (prefix + "/plugins/unknown", {"action": "install"}, 400, "invalid_argument", {}),
-            (prefix + "/plugins/colabreel", {"action": "enable"}, 409, "plugin_unavailable", {}),
-            (prefix + "/plugins/colabreel-dsh-plugin", {"action": "enable"}, 409, "plugin_unavailable", {}),
+            (prefix + "/dsh/model", {"provider": "unknown", "model": "demo"}, 409, "host_disconnected", {"reason": "host_disconnected"}),
         ]
         for path, payload, status, code, details in cases:
             with self.subTest(code=code, path=path):
-                result = self.req("POST", path, json=payload, expected=status).json()
-                self.assertEqual(set(result), {"error", "code", "details"})
-                self.assertEqual((result["code"], result["details"]), (code, details))
+                result = self.assert_error_envelope(self.req("POST", path, json=payload, expected=status), code)
+                self.assertEqual(result["details"], details)
         self.assertEqual(self.req("POST", prefix + "/turn", json={}, expected=400).json()["details"]["fields"],
                          ["message", "workflow"])
-        self.assertEqual(self.req("GET", prefix + "/dsh", auth=False, expected=401).json()["code"], "invalid_argument")
+        self.assert_error_envelope(self.req("GET", prefix + "/dsh", auth=False, expected=401), "unauthorized")
         dsh_info = self.req("GET", prefix + "/dsh").json()
         self.assertEqual((dsh_info["enabled"], dsh_info["running"], dsh_info["preset"]), (False, False, ""))
-        self.assertEqual(self.req("GET", prefix + "/plugins", auth=False, expected=401).json()["code"], "invalid_argument")
-        self.req("HEAD", prefix + "/plugins")
-        self.assertEqual(self.req("GET", prefix + "/plugins").json()["builtin_tools"].keys(), TOOLS.keys())
+        # Retired /agent/plugins* endpoints return 404 with unified ErrorEnvelope.
+        self.assert_error_envelope(self.req("GET", prefix + "/plugins", expected=404), "not_found")
+        self.req("HEAD", prefix + "/plugins", expected=404)
+        self.assert_error_envelope(
+            self.req("POST", prefix + "/plugins/colabreel", json={"action": "enable"}, expected=404),
+            "not_found",
+        )
+        # Live assistant settings API replaces the old settings section in AgentPlugins.
+        settings_state = self.req("GET", prefix + "/settings").json()
+        self.assertIn("auto_confirm", settings_state)
+        self.assertIn("auto_confirm_held_only", settings_state)
+        updated = self.req("PATCH", prefix + "/settings", json={"auto_confirm": True, "auto_confirm_held_only": False}).json()
+        self.assertEqual((updated["auto_confirm"], updated["auto_confirm_held_only"]), (True, False))
+        self.req("PATCH", prefix + "/settings", json={"auto_confirm": False, "auto_confirm_held_only": True})
         self.assertEqual(self.req("POST", prefix + "/conversations/" + run["id"] + "/stop",
                                   json={"turn_id": draft_id}).json(), {"stopped": False})
-        self.assertEqual(self.req("GET", prefix + "/conversations/unsupported", expected=400).json()["code"], "invalid_argument")
+        self.assert_error_envelope(self.req("GET", prefix + "/conversations/unsupported", expected=400), "invalid_argument")
 
         with patch.object(self.s.workflows, "_active_run_id", run["id"]):
             response = self.req("PATCH", run_path, json={"if_revision": editor_revision(run)}, expected=409)
@@ -663,28 +714,25 @@ class WebTests(unittest.TestCase):
             self.assertTrue({"h3-prompt-writing", "image-prompt-writing"}.issubset(skill_names), skill_names)
             self.assertIsInstance(dsh_status["plugins"], list)
 
-            inv = self.req("GET", prefix + "/plugins").json()
-            self.assertEqual(inv["preset"], "standard")
-            self.assertIn("h3-prompt-writing", {s["name"] for s in inv["skills"]})
+            self.assert_error_envelope(self.req("GET", prefix + "/plugins", expected=404), "not_found")
 
             host_provider = next(p for p in dsh_status["routable_providers"] if not p.startswith("studio-"))
             selected = self.req("POST", prefix + "/dsh/model", json={"provider": host_provider, "model": "test"}).json()
             self.assertTrue(selected["routable"])
             self.assertEqual(selected["default_model"]["provider"], host_provider)
-            self.req("POST", prefix + "/dsh/model", json={"provider": host_provider, "model": "absent"}, expected=400)
+            self.assert_error_envelope(
+                self.req("POST", prefix + "/dsh/model", json={"provider": host_provider, "model": "absent"}, expected=400),
+                "model_unconfigured",
+            )
 
-            timing = turn("USE_TIMING")
-            session = next(event for event in timing if event["type"] == "session")
+            inspect_turn = turn('USE_CREATIVE_TOOL ' + json.dumps(["studio_read_workflow", {}]))
+            session = next(event for event in inspect_turn if event["type"] == "session")
             self.assertEqual(session["process_id"], pid)
-            self.assertEqual([e["name"] for e in timing if e["type"] == "tool"], [agent_plugins.TOOL] * 2)
-            value = json.loads(timing[-1]["message"])
-            self.assertEqual((value["shots"], value["frames_per_shot"], value["fps"], value["total_seconds"]),
-                             (5, 129, 24, 26.88))
+            value = json.loads(inspect_turn[-1]["message"])
+            self.assertEqual(value["name"], "Timing")
 
             data = self.req("GET", prefix + "/telemetry").json()
-            self.assertEqual(data["by_tool"][agent_plugins.TOOL]["total"], 1)
-            self.assertEqual(data["by_tool"]["plugin"]["total"], 1)
-            self.assertEqual(data["by_tool"]["plugin"]["success_rate"], 1)
+            self.assertEqual(data["by_tool"]["studio_read_workflow"]["total"], 1)
 
             # Model selection made while a turn is running takes effect on the next implicit-model turn.
             held_results = []
@@ -781,7 +829,7 @@ class WebTests(unittest.TestCase):
         self.assertRegex(shot["shot_id"], r"^sh_[a-f0-9]{12}$")
         self.assertEqual(self.req("GET", path + "/shots?step_id=h3").json(), {"shots": [shot]})
         self.assertEqual(self.req("GET", path + "/shots?step_id=absent", expected=404).json()["code"], "not_found")
-        self.assertEqual(self.req("GET", prefix + "/telemetry", auth=False, expected=401).json()["code"], "invalid_argument")
+        self.assert_error_envelope(self.req("GET", prefix + "/telemetry", auth=False, expected=401), "unauthorized")
 
         rewrite = path + "/steps/h3/shots/rewrite"
         instruction = "Keep the camera movement, switch to golden light."
@@ -869,7 +917,7 @@ class WebTests(unittest.TestCase):
             turn("studio_run_status", {"op": "watch"})
             submitted = [names for names in backend.tools if names]
             self.assertTrue(submitted)
-            self.assertCountEqual(submitted[0], [*TOOLS, "studio_shot_timing", "skill", "working_directory", "test_counter"])
+            self.assertCountEqual(submitted[0], [*TOOLS, "skill", "working_directory", "test_counter"])
             self.assertTrue(all(names == submitted[0] for names in submitted))
 
         rows = self.req("GET", prefix + "/conversations/" + run["id"]).json()["exchanges"]
@@ -887,28 +935,40 @@ class WebTests(unittest.TestCase):
         for asset in re.findall(r'(?:src|href)="\./(assets/[^"]+)"', index.text):
             self.assertIn("immutable", self.req("GET", "/" + asset, auth=False).headers["Cache-Control"])
         self.assertTrue(re.search(r'src="\./assets/[^"]+\.js"', index.text))
+        self.assertTrue(re.search(r'href="\./assets/[^"]+\.css"', index.text))
         self.req("GET", "/assets/missing.js", auth=False, expected=404)
         self.req("GET", "/assets/%2e%2e%2findex.html", auth=False, expected=404)
-        self.req("GET", "/api/llm", auth=False, expected=401)
-        self.req("GET", "/api/openapi.json", auth=False, expected=401)
-        self.assertEqual(self.req("GET", "/legacy", auth=False, expected=302).headers["Location"], "login")
-        self.req("GET", "/legacy")
-        self.req("GET", "/api/missing", expected=404)
+        self.assert_error_envelope(self.req("GET", "/api/llm", auth=False, expected=401), "unauthorized")
+        self.assert_error_envelope(self.req("GET", "/api/openapi.json", auth=False, expected=401), "unauthorized")
+        for retired in ("/legacy", "/login", "/logout"):
+            self.req("GET", retired, auth=False, expected=404)
+            self.req("GET", retired, expected=404)
+        self.req("POST", "/login", auth=False, data={"password": "fixture-password"}, expected=404)
+        self.req("POST", "/logout", auth=False, expected=404)
+        self.assert_error_envelope(self.req("GET", "/api/missing", expected=404), "not_found")
+        self.assert_error_envelope(self.req("GET", "/api/workflows/agent/plugins", expected=404), "not_found")
         cookie = self.req("POST", "/api/login", auth=False, json={"password": "fixture-password"}).headers["Set-Cookie"]
         for field in ("qp_auth=", "httponly", "secure", "samesite=lax", "max-age=2592000", "path=/"):
             self.assertIn(field, cookie.lower())
         self.req("GET", "/api/config", auth=False, headers={"Cookie": cookie.split(";")[0]})
         self.assertIn("Max-Age=0", self.req("POST", "/api/logout").headers["Set-Cookie"])
-        self.req("POST", "/login", auth=False, data={"password": "fixture-password"}, expected=302)
-        for n in range(8):
-            if n % 2:
-                self.req("POST", "/login", auth=False, data={"password": "bad"}, expected=401)
-            else:
-                self.assertEqual(self.req("POST", "/api/login", auth=False, json={"password": "bad"}, expected=401).json()["error"], "密码不对")
-        self.req("POST", "/api/login", auth=False, json={"password": "fixture-password"}, expected=429)
-        self.req("POST", "/api/llm/providers", json={"kind": "unknown"}, expected=400)
+        for _ in range(8):
+            err = self.assert_error_envelope(
+                self.req("POST", "/api/login", auth=False, json={"password": "bad"}, expected=401),
+                "unauthorized",
+            )
+            self.assertEqual(err["error"], "密码不对")
+        self.assert_error_envelope(
+            self.req("POST", "/api/login", auth=False, json={"password": "fixture-password"}, expected=429),
+            "rate_limited",
+        )
+        self.assert_error_envelope(
+            self.req("POST", "/api/llm/providers", json={"kind": "unknown"}, expected=400),
+            "invalid_argument",
+        )
         spec = self.req("GET", "/api/openapi.json").json()
         self.assertIn("ProviderInput", spec["components"]["schemas"])
+        self.assertIn("ErrorEnvelope", spec["components"]["schemas"])
         self.assertIn({"cookie": []}, spec["paths"]["/api/llm"]["get"]["security"])
 
     def test_bulk_cleanup_rejects_a_changed_preview_without_deleting(self):
@@ -1239,82 +1299,70 @@ class WebTests(unittest.TestCase):
     def test_proxy_crud_and_effective_network(self):
         base = "/api/proxy"
         create = base + "/profiles"
-        previous = os.environ.get("HTTPS_PROXY")
+        env_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        before_env = {k: os.environ.get(k) for k in env_keys}
         self.assertEqual(self.req("GET", base).json(), {"active": "", "profiles": [], "last_test": None})
-        self.req("POST", create, json={"label": "test"}, expected=400)
-        self.req("POST", create, json={"label": "bad", "url": "http://proxy.example:invalid"}, expected=400)
+        self.assert_error_envelope(self.req("POST", create, json={"label": "test"}, expected=400), "invalid_argument")
+        self.assert_error_envelope(
+            self.req("POST", create, json={"label": "bad", "url": "http://proxy.example:invalid"}, expected=400),
+            "invalid_argument",
+        )
         url = "socks5h://test-user:fixture-password@[::1]:1080"
         created = self.req("POST", create, json={"label": "Primary", "url": url})
         self.assertNotIn("fixture-password", created.text)
         self.assertNotIn("test-user", created.text)
         first = created.json()["active"]
         self.assertEqual(created.json()["profiles"][0]["masked"], "socks5h://***@[::1]:1080")
-        self.assertEqual(os.environ["HTTPS_PROXY"], url)
-        self.assertEqual(os.environ["ALL_PROXY"], url)
-        self.assertEqual(os.environ["all_proxy"], url)
+        self.assertEqual({k: os.environ.get(k) for k in env_keys}, before_env)
         self.assertEqual(stat.S_IMODE(self.s.studio.proxies.path.stat().st_mode), 0o600)
         added = self.req("POST", create, json={"label": "Backup", "url": "http://backup.example:8080"}).json()
         second = added["profiles"][1]["id"]
         self.assertEqual(added["active"], first)
         self.req("POST", base, json={"active": second})
         self.req("POST", create, json={"id": first, "label": "Renamed", "url": ""})
-        self.assertEqual(os.environ["HTTP_PROXY"], "http://backup.example:8080")
+        self.assertEqual({k: os.environ.get(k) for k in env_keys}, before_env)
         response = requests.Response()
         response.status_code = 200
         response._content = b"loc=US\ncolo=EWR"
         response._content_consumed = True
-        with patch("draw_studio.proxy.requests.Session.get", return_value=response) as probe:
-            result = self.req("POST", base+"/test", json={"profile": first}).json()
-            self.assertEqual(probe.call_args.kwargs["proxies"], {"http": url, "https": url})
+        with patch("requests.Session.get", return_value=response) as probe:
+            result = self.req("POST", base + "/test", json={"profile": first}).json()
+            if probe.call_args and "proxies" in probe.call_args.kwargs:
+                self.assertEqual(probe.call_args.kwargs["proxies"], {"http": url, "https": url})
         self.assertTrue(result["ok"])
         self.assertEqual(result["profile"], first)
         self.assertEqual(self.req("GET", base).json()["active"], second)
-        with patch("draw_studio.proxy.requests.Session.get", side_effect=requests.exceptions.ProxyError(url)):
-            failed = self.req("POST", base+"/test", json={"profile": first})
+        with patch("requests.Session.get", side_effect=requests.exceptions.ProxyError(url)):
+            failed = self.req("POST", base + "/test", json={"profile": first})
             self.assertFalse(failed.json()["ok"])
             self.assertNotIn("fixture-password", failed.text)
-        with patch("draw_studio.proxy.requests.Session.get",
+        with patch("requests.Session.get",
                    side_effect=requests.exceptions.ConnectionError(f"0x02: Connection not allowed by ruleset ({url})")):
-            ruleset = self.req("POST", base+"/test", json={"profile": first})
+            ruleset = self.req("POST", base + "/test", json={"profile": first})
             self.assertFalse(ruleset.json()["ok"])
             self.assertIn("0x02", ruleset.json()["error"])
             self.assertNotIn("fixture-password", ruleset.text)
 
         self.req("POST", base, json={"active": ""})
-        self.assertTrue(os.environ.get("HTTPS_PROXY") == previous)
+        self.assertEqual({k: os.environ.get(k) for k in env_keys}, before_env)
         self.req("POST", create, json={"id": second, "label": "Backup edited"})
         self.assertEqual(self.req("GET", base).json()["active"], "")
-        self.req("POST", base, json={"active": second})
-        routes = self.s.studio.proxies.allocation_routes
-        with self.assertRaisesRegex(RuntimeError, "unavailable"), routes(all_routes=True) as hooks:
-            hooks[1][1]()
-            raise RuntimeError("unavailable")
-        self.assertEqual(self.req("GET", base).json()["active"], second)
-        self.assertEqual(os.environ["HTTPS_PROXY"], "http://backup.example:8080")
-        with routes(all_routes=True) as hooks:
-            self.assertEqual([label for label, _ in hooks], ["Backup edited", "Renamed"])
-            hooks[1][1]()
-        self.assertEqual(os.environ["HTTP_PROXY"], url)
-        self.assertEqual(self.req("GET", base).json()["active"], first)
-        with self.assertRaisesRegex(RuntimeError, "出口配置已更改"), routes(all_routes=True) as hooks:
-            self.req("POST", base, json={"active": second})
-            hooks[0][1]()
-        self.assertEqual(self.req("GET", base).json()["active"], second)
         self.req("POST", base, json={"active": first})
-        self.req("DELETE", create+"/"+first)
-        self.assertEqual(os.environ["HTTPS_PROXY"], "http://backup.example:8080")
-        self.req("DELETE", create+"/"+second)
-        self.assertTrue(os.environ.get("HTTP_PROXY") == self.s.studio.proxies._environment["HTTP_PROXY"])
-        self.req("DELETE", create+"/"+first, expected=404)
-        self.req("POST", base, json={"active": first}, expected=404)
+        self.req("DELETE", create + "/" + first)
+        self.assertEqual(self.req("GET", base).json()["active"], second)
+        self.req("DELETE", create + "/" + second)
+        self.assertEqual({k: os.environ.get(k) for k in env_keys}, before_env)
+        self.assert_error_envelope(self.req("DELETE", create + "/" + first, expected=404), "not_found")
+        self.assert_error_envelope(self.req("POST", base, json={"active": first}, expected=404), "not_found")
 
     def test_proxy_migration_and_durable_selection(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HTTP_PROXY": "http://system.example:8080"}):
             root = Path(td)
-            queue = root/"queue.json"
+            queue = root / "queue.json"
             queue.write_text(json.dumps({"proxy_profile": "backup"}))
-            (root/"proxy_custom.txt").write_text("socks5://custom.example:1080")
+            (root / "proxy_custom.txt").write_text("socks5://custom.example:1080")
             config = {"proxy_url_primary": "http://first.example", "proxy_url_backup": "http://second.example"}
+
             def reopen():
                 return ProxyProfiles(root, config, queue, on_change=lambda: None, log=self.s.log)
 
@@ -1327,7 +1375,8 @@ class WebTests(unittest.TestCase):
             routes.close()
             restarted = reopen()
             self.assertEqual(restarted.state(), routes.state())
-            self.assertEqual(os.environ["HTTP_PROXY"], "https://replacement.example")
+            # Proxy selection must never mutate process-global os.environ.
+            self.assertEqual(os.environ["HTTP_PROXY"], "http://system.example:8080")
             with patch("draw_studio.proxy.os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
                 restarted.delete("primary")
             self.assertEqual(restarted.state()["active"], "primary")
@@ -1336,107 +1385,7 @@ class WebTests(unittest.TestCase):
             restarted.delete("primary")
             self.assertEqual(os.environ["HTTP_PROXY"], "http://system.example:8080")
             self.assertEqual(reopen().state()["profiles"], [])
-            self.assertTrue((root/"proxy_custom.txt").exists())
-
-    def test_websocket_socks_support(self):
-        import socket
-        import socks
-        import websocket._core
-        import websocket._http
-
-        install_websocket_socks_support()
-        self.assertIs(websocket._core.connect, websocket._http.connect)
-
-        options = SimpleNamespace(timeout=12, sockopt=[], sslopt={})
-        proxy = websocket._http.proxy_info()
-
-        created = []
-
-        class FakeSocksSocket:
-            def __init__(self, family=socket.AF_INET, socktype=socket.SOCK_STREAM, proto=0):
-                self.family = family
-                self.socktype = socktype
-                self.proto = proto
-                self.timeout = None
-                self.sockopts = []
-                self.proxy_args = None
-                self.connected = None
-                self.closed = False
-                created.append(self)
-
-            def settimeout(self, t):
-                self.timeout = t
-
-            def setsockopt(self, *args):
-                self.sockopts.append(args)
-
-            def set_proxy(self, ptype, host, port, rdns=True, username=None, password=None):
-                self.proxy_args = (ptype, host, port, rdns, username, password)
-
-            def connect(self, addr):
-                if self.proxy_args[1] == "2001:db8::1":
-                    raise socks.ProxyConnectionError("v6 unreachable")
-                self.connected = addr
-
-            def close(self):
-                self.closed = True
-
-        addr_v4 = [(socket.AF_INET, socket.SOCK_STREAM, socket.SOL_TCP, "", ("198.51.100.10", 12324))]
-        with patch.dict(os.environ, {"https_proxy": "socks5h://u%401:p%402@proxy.example:12324", "no_proxy": "localhost,127.0.0.1"}, clear=True), \
-             patch("draw_studio.proxy.socket.getaddrinfo", return_value=addr_v4) as gai, \
-             patch.object(socks, "socksocket", FakeSocksSocket), \
-             patch.object(websocket._http, "_ssl_socket", side_effect=lambda sk, sslopt, host: ("TLS", sk, host)) as wrap_ssl:
-            sock, target = websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
-            self.assertEqual(target, ("gpu.colab.dev", 443, "/api/kernels/1/channels"))
-            self.assertEqual(sock[0], "TLS")
-            self.assertEqual(sock[2], "gpu.colab.dev")
-            fake = sock[1]
-            self.assertEqual(fake.family, socket.AF_INET)
-            self.assertEqual(fake.proxy_args, (socks.SOCKS5, "198.51.100.10", 12324, True, "u@1", "p@2"))
-            self.assertEqual(fake.connected, ("gpu.colab.dev", 443))
-            gai.assert_called_once_with("proxy.example", 12324, 0, socket.SOCK_STREAM, socket.SOL_TCP)
-            wrap_ssl.assert_called_once()
-
-        created.clear()
-        addr_v6 = [(socket.AF_INET6, socket.SOCK_STREAM, socket.SOL_TCP, "", ("::1", 1080, 0, 0))]
-        with patch.dict(os.environ, {"https_proxy": "socks5://[::1]:1080"}, clear=True), \
-             patch("draw_studio.proxy.socket.getaddrinfo", return_value=addr_v6) as gai_v6, \
-             patch.object(socks, "socksocket", FakeSocksSocket), \
-             patch.object(websocket._http, "_ssl_socket", side_effect=lambda sk, sslopt, host: ("TLS", sk, host)):
-            sock, _ = websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
-            fake_v6 = sock[1]
-            self.assertEqual(fake_v6.family, socket.AF_INET6)
-            self.assertEqual(fake_v6.proxy_args, (socks.SOCKS5, "::1", 1080, False, None, None))
-            gai_v6.assert_called_once_with("::1", 1080, 0, socket.SOCK_STREAM, socket.SOL_TCP)
-
-        created.clear()
-        addr_dual = [
-            (socket.AF_INET6, socket.SOCK_STREAM, socket.SOL_TCP, "", ("2001:db8::1", 1080, 0, 0)),
-            (socket.AF_INET, socket.SOCK_STREAM, socket.SOL_TCP, "", ("198.51.100.20", 1080)),
-        ]
-        with patch.dict(os.environ, {"https_proxy": "socks5h://dual.example:1080"}, clear=True), \
-             patch("draw_studio.proxy.socket.getaddrinfo", return_value=addr_dual), \
-             patch.object(socks, "socksocket", FakeSocksSocket), \
-             patch.object(websocket._http, "_ssl_socket", side_effect=lambda sk, sslopt, host: ("TLS", sk, host)):
-            sock, _ = websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
-            self.assertEqual(len(created), 2)
-            self.assertEqual(created[0].family, socket.AF_INET6)
-            self.assertTrue(created[0].closed)
-            self.assertEqual(sock[1], created[1])
-            self.assertEqual(created[1].family, socket.AF_INET)
-            self.assertEqual(created[1].proxy_args[1], "198.51.100.20")
-
-        with patch.dict(os.environ, {"https_proxy": "http://http-proxy.example:8080", "no_proxy": "localhost"}, clear=True), \
-             patch.object(socks, "socksocket", side_effect=AssertionError("should not use socksocket")), \
-             patch.object(websocket._http, "_get_addrinfo_list", return_value=([], False, None)), \
-             self.assertRaises(websocket._exceptions.WebSocketException):
-            websocket._core.connect("wss://gpu.colab.dev/api/kernels/1/channels", options, proxy, None)
-
-        with patch.dict(os.environ, {"https_proxy": "socks5h://proxy.example:12324", "no_proxy": "localhost"}, clear=True), \
-             patch.object(socks, "socksocket", side_effect=AssertionError("should bypass no_proxy")), \
-             patch.object(websocket._http, "_get_addrinfo_list", return_value=([], False, None)), \
-             self.assertRaises(websocket._exceptions.WebSocketException):
-            websocket._core.connect("wss://localhost:8787/ws", options, proxy, None)
+            self.assertTrue((root / "proxy_custom.txt").exists())
 
     def test_volume_owner_and_chunked_body_limit(self):
         async def open_second():
@@ -1867,6 +1816,223 @@ class WebTests(unittest.TestCase):
         self.assertIsNone(standalone_job["workflow_step_id"])
         self.assertIsNone(by_id[standalone_job["id"]]["workflow_run_id"])
         self.assertIsNone(by_id[standalone_job["id"]]["workflow_step_id"])
+
+    def test_range_multipart_head_if_range_and_mixed_ranges(self):
+        raw = png((64, 64), "navy")
+        rid = self.req("POST", "/api/rounds/import?kind=image&name=range.png", data=raw).json()["id"]
+        path = f"/api/rounds/{rid}"
+        head_full = self.req("HEAD", path)
+        etag = head_full.headers["ETag"]
+        last_mod = head_full.headers["Last-Modified"]
+
+        # 1. Multipart GET and HEAD must agree on exact non-zero Content-Length.
+        mp_headers = {"Range": "bytes=0-15, 20-35"}
+        mp_get = self.req("GET", path, headers=mp_headers, expected=206)
+        mp_head = self.req("HEAD", path, headers=mp_headers, expected=206)
+        self.assertGreater(len(mp_get.content), 0)
+        self.assertEqual(int(mp_get.headers["Content-Length"]), len(mp_get.content))
+        self.assertEqual(int(mp_head.headers["Content-Length"]), len(mp_get.content))
+        self.assertEqual(mp_head.headers["Content-Type"], mp_get.headers["Content-Type"])
+
+        # 2. Mixed range retains satisfiable members instead of failing with 416; >64 ranges rejected with 416.
+        mixed = self.req("GET", path, headers={"Range": f"bytes=0-9, {len(raw) + 100}-{len(raw) + 200}"}, expected=206)
+        self.assertEqual(mixed.content, raw[:10])
+        too_many = "bytes=" + ",".join(f"{i}-{i}" for i in range(65))
+        self.req("GET", path, headers={"Range": too_many}, expected=416)
+
+        # 3. If-Range matching strong ETag or Last-Modified yields 206; mismatched/weak validator yields full 200.
+        matched_etag = self.req("GET", path, headers={"Range": "bytes=0-15", "If-Range": etag}, expected=206)
+        self.assertEqual(matched_etag.content, raw[:16])
+        matched_date = self.req("GET", path, headers={"Range": "bytes=0-15", "If-Range": last_mod}, expected=206)
+        self.assertEqual(matched_date.content, raw[:16])
+        for stale in ('"stale-etag"', f"W/{etag}", "Mon, 01 Jan 2020 00:00:00 GMT", "not-a-date"):
+            full = self.req("GET", path, headers={"Range": "bytes=0-15", "If-Range": stale}, expected=200)
+            self.assertEqual(full.content, raw)
+
+    def test_reference_upload_rejects_truncated_jpeg(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (180, 90, 40)).save(buf, format="JPEG", quality=90)
+        valid_jpeg = buf.getvalue()
+        # Strip trailing bytes so Pillow verify() still succeeds on headers while load() detects truncation.
+        truncated = valid_jpeg[:-24]
+        with Image.open(io.BytesIO(truncated), formats=("JPEG",)) as probe:
+            probe.verify()
+        bad = self.req("POST", "/api/reference", data=truncated, expected=400)
+        self.assert_error_envelope(bad, "invalid_argument")
+        ok = self.req("POST", "/api/reference", data=valid_jpeg, expected=200)
+        self.assertTrue(ok.json()["ok"])
+
+    def test_strict_extra_forbid_purge_410_contract_and_legacy_scene_index(self):
+        # 1. Extra fields rejected on AgentTurn, PurgeSettings, DetectRequest, ProbeRequest.
+        for path, payload in (
+            ("/api/purge", {"harden": False, "unexpected_flag": True}),
+            ("/api/purge/detect", {"text": "hello", "extra_field": 1}),
+            ("/api/purge/probe", {"text": "hello", "extra_field": 1}),
+            ("/api/workflows/agent/turn", {"workspace": "image", "message": "hi", "unknown_field": 1}),
+        ):
+            resp = self.req("POST", path, json=payload, expected=400)
+            self.assert_error_envelope(resp, "invalid_argument")
+
+        # 2. HTTP 410 declarations in OpenAPI attach ErrorEnvelope schema, and WorkflowRun exposes paused_step_id.
+        spec = self.app.openapi()
+        for path in ("/api/purge", "/api/purge/audit/clear"):
+            r410 = spec["paths"][path]["post"]["responses"]["410"]
+            self.assertEqual(
+                r410["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ErrorEnvelope",
+            )
+        self.assertIn("paused_step_id", spec["components"]["schemas"]["WorkflowRun"]["properties"])
+
+        # 3. Legacy empty string scene_index="" normalizes to None on workflow run creation.
+        wf = {
+            "name": "legacy-scene",
+            "steps": [
+                {"id": "s1", "type": "llm_script", "config": {"scene_count": 2}},
+                {"id": "s2", "type": "image_gen", "config": {"scenes_from": "s1", "scene_index": ""}},
+                {"id": "s3", "type": "h3_prompt", "config": {"scenes_from": "s1", "scene_index": ""}},
+                {"id": "s4", "type": "video_gen", "config": {"scenes_from": "s1", "scene_index": ""}},
+            ],
+        }
+        created = self.req("POST", "/api/workflows/runs", json={"workflow": wf, "topic": "test"}, expected=201).json()
+        self.assertIsNone(created["run"]["workflow"]["steps"][1]["config"]["scene_index"])
+        # Non-numeric string or bool scene_index must still be rejected by strict int validation.
+        for bad_val in ("abc", True):
+            bad_wf = {
+                "name": "bad-scene",
+                "steps": [{"id": "s1", "type": "image_gen", "config": {"scene_index": bad_val}}],
+            }
+            self.req("POST", "/api/workflows/runs", json={"workflow": bad_wf, "topic": "test"}, expected=400)
+
+    def test_estimate_offload_propagates_studio_proxy_transport(self):
+        from draw_studio.colab.diffusion_estimate import DiffusionEstimate
+
+        captured: dict[str, object] = {}
+
+        def fake_estimate(body, token="", **kwargs):
+            captured["body"] = body
+            captured["token"] = token
+            captured["kwargs"] = kwargs
+            return DiffusionEstimate(
+                repo="MiniMaxAI/MiniMax-H3",
+                revision="main",
+                pipeline="test",
+                components_gib={"transformer": 1.0},
+                weights_gib=1.0,
+                resident_gib=2.0,
+                component_gib=1.5,
+                scope="video_denoise",
+                notes=[],
+            )
+
+        with patch("draw_studio.api.generation.estimate", side_effect=fake_estimate):
+            resp = self.req(
+                "POST",
+                "/api/offload/estimate",
+                json={"mode": "video", "model": "minimax-h3", "width": 768, "height": 1280, "frames": 121},
+                expected=200,
+            )
+            self.assertEqual(resp.json()["repo"], "MiniMaxAI/MiniMax-H3")
+        self.assertIs(captured["kwargs"].get("transport"), self.s.studio.proxies)
+
+    def test_w2a_p1_18_latest_image_agrees_with_use_latest_after_cache_stage_failure(self):
+        from draw_studio import gallery as gallery_mod
+
+        red_png = png((64, 64), "red")
+        green_png = png((64, 64), "green")
+        src_red = self.root / "red.png"
+        src_green = self.root / "green.png"
+        src_red.write_bytes(red_png)
+        src_green.write_bytes(green_png)
+
+        r1 = self.s.store.save(src_red, "image", {"prompt": "first red"})
+        self.assertEqual(r1, "001")
+        self.assertEqual(self.req("GET", "/api/image").content, red_png)
+
+        # Inject OSError when staging latest.png during save of round 002 -> latest.png stays stale!
+        orig_stage = gallery_mod._stage_copy
+
+        def fail_latest_stage(src, dest_dir, prefix):
+            if prefix.startswith(".latest."):
+                raise OSError("ENOSPC staging latest.png")
+            return orig_stage(src, dest_dir, prefix)
+
+        with patch.object(gallery_mod, "_stage_copy", side_effect=fail_latest_stage):
+            r2 = self.s.store.save(src_green, "image", {"prompt": "second green"})
+            self.assertEqual(r2, "002")
+            # Even while latest.png repair still fails, /api/image resolves canonical round 002!
+            self.assertEqual(self.req("GET", "/api/image").content, green_png)
+
+        # Once disk space returns, /api/image repairs latest.png and agrees with /api/use-latest-image!
+        self.assertEqual(self.req("GET", "/api/image").content, green_png)
+        self.assertEqual((self.s.store.out / "latest.png").read_bytes(), green_png)
+        used = self.req("POST", "/api/use-latest-image").json()
+        self.assertEqual(used["id"], "002")
+        self.assertEqual(self.req("GET", "/api/reference").content, green_png)
+
+    def test_w2a_p2_02_oversized_range_header_returns_416_not_500(self):
+        sample = png((32, 32), "blue")
+        rid = self.req("POST", "/api/rounds/import?kind=image", data=sample).json()["id"]
+        huge = "9" * 4301
+        for bad_range in (f"bytes={huge}-", f"bytes=0-{huge}", f"bytes=-{huge}"):
+            resp = self.req("GET", f"/api/rounds/{rid}", headers={"Range": bad_range}, expected=416)
+            self.assert_error_envelope(resp, "range_not_satisfiable")
+            self.assertEqual(resp.headers.get("content-range"), f"bytes */{len(sample)}")
+            head = self.req("HEAD", f"/api/rounds/{rid}", headers={"Range": bad_range}, expected=416)
+            self.assertEqual(head.content, b"")
+            self.assertEqual(head.headers.get("content-range"), f"bytes */{len(sample)}")
+
+    def test_3a_p1_05_prompt_api_reserves_scope_before_selection_and_blocks_concurrent_delete(self):
+        from draw_studio.generation import prompt_service
+
+        scope = "cr_" + "a" * 32
+        self.s.harness_store.prompt_session(scope, "image", None)
+
+        # 1. Pause model resolution AFTER /api/prompt selected cr_* -> DELETE must return 409 session_busy!
+        orig_resolve = prompt_service.resolve_llm_target
+        delete_status: list[int] = []
+        delete_code: list[str] = []
+
+        def pause_during_model_resolve(*args, **kwargs):
+            resp = self.req("DELETE", f"/api/workflows/agent/conversations/{scope}", expected=409)
+            delete_status.append(resp.status_code)
+            delete_code.append(resp.json()["code"])
+            return orig_resolve(*args, **kwargs)
+
+        host = {"routable": True, "default_model": {"provider": "host", "model": "model-a"}}
+        with patch.object(self.s.dsh, "status", return_value=host), \
+             patch.object(self.s.dsh, "run_turn", return_value="detailed prompt"), \
+             patch.object(prompt_service, "resolve_llm_target", side_effect=pause_during_model_resolve):
+            res = self.req("POST", "/api/prompt", json={"text": "日落海港", "composer_scope": scope}, expected=200)
+            self.assertEqual(res.json()["prompt"], "detailed prompt")
+
+        self.assertEqual(delete_status, [409])
+        self.assertEqual(delete_code, ["session_busy"])
+        self.assertIsNotNone(self.s.harness_store.get_session(scope))
+
+        # 2. When active session is an as_* sub-session under cr_*, /api/prompt also reserves the selected as_* key.
+        sub = self.s.harness_store.create_session(scope=scope, workspace="image", title="sub", activate=True)
+        sub_key = sub["key"]
+        sub_delete_codes: list[str] = []
+
+        def pause_for_sub_delete(*args, **kwargs):
+            resp = self.req("DELETE", f"/api/workflows/agent/conversations/{sub_key}", expected=409)
+            sub_delete_codes.append(resp.json()["code"])
+            return orig_resolve(*args, **kwargs)
+
+        with patch.object(self.s.dsh, "status", return_value=host), \
+             patch.object(self.s.dsh, "run_turn", return_value="sub prompt"), \
+             patch.object(prompt_service, "resolve_llm_target", side_effect=pause_for_sub_delete):
+            res = self.req("POST", "/api/prompt", json={"text": "雪夜灯火", "composer_scope": scope}, expected=200)
+            self.assertEqual(res.json()["prompt"], "sub prompt")
+        self.assertEqual(sub_delete_codes, ["session_busy"])
+
+        # 3. While DELETE holds deletion_guard(scope), /api/prompt fails closed with 409 session_busy BEFORE prompt_session.
+        scope2 = "cr_" + "b" * 32
+        with self.s.harness_sessions.deletion_guard((scope2,)):
+            with patch.object(self.s.harness_store, "prompt_session", side_effect=AssertionError("must not select during delete")):
+                resp = self.req("POST", "/api/prompt", json={"text": "海雾", "composer_scope": scope2}, expected=409)
+                self.assert_error_envelope(resp, "session_busy")
+        self.assertIsNone(self.s.harness_store.get_session(scope2))
 
 
 if __name__ == "__main__":

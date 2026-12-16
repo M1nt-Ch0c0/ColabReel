@@ -1,0 +1,172 @@
+import { ArrowUpToLine } from 'lucide-react'
+import { useState } from 'react'
+import { api } from '../../../api/client'
+import { toWorkflowTemplateWire, type WfRun } from '../../../api/types'
+import { useStore } from '../../../store/store'
+import { NamePrompt } from '../../../ui/NamePrompt'
+import { AGENT_COPY as C } from '../agentCopy'
+import { activeStepJob, formatJobProgress, StepIcon } from '../NodeCanvas'
+import { WorkflowBoard } from '../WorkflowBoard'
+import { RunHeader } from './RunHeader'
+import { StepCard } from './StepCard'
+import { useRunEditor } from './useRunEditor'
+import { jumpToSection, pausedReviewStepId, type CarriedChat, type Selection } from './workflowTypes'
+
+export function RunCanvas({ run, openRun, selection, carriedChat }: {
+  run: WfRun
+  openRun: (id: string, handoff?: CarriedChat) => void
+  selection: Selection
+  carriedChat?: CarriedChat | null
+}) {
+  const loadWf = useStore(s => s.loadWf)
+  const toast = useStore(s => s.toast)
+  const appStatus = useStore(s => s.status)
+
+  const [savingTpl, setSavingTpl] = useState(false)
+  const [logOpen, setLogOpen] = useState(false)
+  const [reviewExpandSeq, setReviewExpandSeq] = useState(0)
+
+  const {
+    data, topic, updateTopic, acting, running, queue, conflict, orphanedShotConflicts,
+    dismissOrphanedShotConflicts, resolveConflict, act,
+    updateWorkflow, updateStep, remove, addStep, moveStep,
+    agentBinding, outputEditor, getRevision,
+  } = useRunEditor(run, openRun, selection, carriedChat)
+
+  const saveTpl = async (name: string) => {
+    try {
+      await api.wf.saveTemplate(toWorkflowTemplateWire({
+        name,
+        description: run.workflow.description,
+        default_topic: topic,
+        steps: run.workflow.steps,
+        ...(run.workflow.variables ? { variables: run.workflow.variables } : {}),
+      }))
+      toast('已存为模板', 'ok')
+      void loadWf()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '保存失败', 'err')
+    }
+    setSavingTpl(false)
+  }
+
+  const done = run.workflow.steps.filter(s => ['done', 'skipped'].includes(run.step_states[s.id]?.status)).length
+  const finalRid = [...run.workflow.steps]
+    .reverse()
+    .map(s => run.step_states[s.id]?.output?.final_round_id)
+    .find(Boolean) as string | undefined
+  const reviewStepId = pausedReviewStepId(run)
+  const activeStep = running
+    ? run.workflow.steps.find(s => run.step_states[s.id]?.status === 'running' || run.current_step_id === s.id)
+    : undefined
+  const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id) : null
+  const activeProgressText = running
+    ? (formatJobProgress(activeJob?.progress) || (activeStep ? run.step_states[activeStep.id]?.progress : '') || '')
+    : ''
+
+  return (
+    <div className="run" inert={acting}>
+      <RunHeader
+        run={run}
+        topic={topic}
+        done={done}
+        running={running}
+        activeProgressText={activeProgressText}
+        configSave={queue.status}
+        conflict={conflict}
+        orphanedShotConflicts={orphanedShotConflicts}
+        logOpen={logOpen}
+        reviewStepId={reviewStepId}
+        finalRid={finalRid}
+        onTopicChange={updateTopic}
+        onFlush={() => void queue.flush({ flushActiveInput: true })}
+        onResolveConflict={mode => void resolveConflict(mode)}
+        onDismissOrphanedShots={() => dismissOrphanedShotConflicts()}
+        onToggleLog={() => setLogOpen(v => !v)}
+        onOpenSaveTpl={() => setSavingTpl(true)}
+        onAct={act}
+        getRevision={getRevision}
+        onReviewStep={stepId => {
+          selection.select(stepId)
+          setReviewExpandSeq(v => v + 1)
+          const el = document.getElementById(`workflow-step-${stepId}`)
+          if (el) {
+            el.focus({ preventScroll: true })
+            el.scrollIntoView({ block: 'start' })
+          } else {
+            jumpToSection('workflow-details')
+          }
+        }}
+      />
+
+      <WorkflowBoard
+        selection={selection}
+        run={run}
+        onAct={act}
+        remove={remove}
+        updateWorkflow={updateWorkflow}
+        updateStep={updateStep}
+        binding={agentBinding}
+        getRevision={getRevision}
+      />
+
+      <div className="wf-step-heading">
+        <h3 id="workflow-details" tabIndex={-1}>{C.board.details}</h3>
+        <button className="btn sm ghost" onClick={() => jumpToSection('workflow-graph')}>
+          <ArrowUpToLine size={14} />
+          {C.board.back}
+        </button>
+      </div>
+
+      <ul className="workflow-step-details" aria-label={C.board.details}>
+        {run.workflow.steps.map((s, i) => (
+          <StepCard
+            key={s.id}
+            run={run}
+            step={s}
+            idx={i}
+            state={run.step_states[s.id]}
+            pausedTarget={reviewStepId === s.id}
+            expandSignal={reviewExpandSeq}
+            select={selection.select}
+            onUpdateStep={updater => updateStep(s.id, updater)}
+            onMove={d => moveStep(i, d)}
+            onRemove={() => remove(s.id)}
+            onAct={act}
+            outputEditor={outputEditor}
+            getRevision={getRevision}
+          />
+        ))}
+      </ul>
+
+      {!running && (
+        <div className="add-step glass">
+          <span className="lbl">添加步骤</span>
+          <div className="chips">
+            {data.step_catalog.map(c => (
+              <button
+                key={c.type}
+                className="chip"
+                disabled={run.workflow.steps.length >= 32}
+                title={c.hint}
+                onClick={() => addStep(c.type)}
+              >
+                <StepIcon type={c.type} />
+                {c.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {savingTpl && (
+        <NamePrompt
+          title="存为模板"
+          initial={run.workflow.name}
+          onClose={() => setSavingTpl(false)}
+          onSubmit={saveTpl}
+        />
+      )}
+    </div>
+  )
+}

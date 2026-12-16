@@ -1,5 +1,5 @@
 import {
-  Blocks, Eraser, HelpCircle, History, Layers, Square, SquarePen, Timer,
+  Eraser, HelpCircle, History, Layers, SlidersHorizontal, Square, SquarePen,
   type LucideIcon,
 } from 'lucide-react'
 import type { DshCommandItem, DshStatus } from '../../api/types'
@@ -24,6 +24,7 @@ export interface CommandState {
   connected: boolean
   previewing: boolean
   empty: boolean
+  resolving?: boolean
 }
 
 const BUILTIN_ICONS: Readonly<Record<string, LucideIcon>> = {
@@ -31,8 +32,7 @@ const BUILTIN_ICONS: Readonly<Record<string, LucideIcon>> = {
   clear: Eraser,
   history: History,
   model: Layers,
-  plugins: Blocks,
-  timing: Timer,
+  settings: SlidersHorizontal,
   stop: Square,
   help: HelpCircle,
 }
@@ -100,27 +100,26 @@ export function disabledReason(cmd: SlashCommand, s: CommandState): string | nul
   if (cmd.source === 'app') {
     switch (cmd.name) {
       case 'new':
+        if (s.resolving) return C.settings.loading
         return s.previewing ? d.preview : null
       case 'clear':
+        if (s.resolving) return C.settings.loading
         if (s.previewing) return d.preview
         return s.empty ? d.empty : null
       case 'history':
-      case 'plugins':
+      case 'settings':
       case 'help':
         return null
       case 'model':
         return !s.connected ? d.offline : null
-      case 'timing':
-        if (s.previewing) return d.preview
-        if (s.locked) return d.locked
-        if (!s.connected) return d.offline
-        return s.busy ? d.busy : null
       case 'stop':
+        if (s.resolving) return C.settings.loading
         return !s.busy ? d.idle : null
       default:
         return null
     }
   }
+  if (s.resolving) return C.settings.loading
   if (s.previewing) return d.preview
   if (s.locked) return d.locked
   if (!s.connected) return d.offline

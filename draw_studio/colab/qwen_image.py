@@ -5,15 +5,23 @@ import math
 import inspect
 
 if __package__:
+    from . import model_registry
     from .memory_planner import GIB, Stage
 else:
+    import model_registry
     from memory_planner import GIB, Stage
+
+
+_QWEN21_SPEC = model_registry.MODEL_SPECS_BY_ID[model_registry.DEFAULT_IMAGE_MODEL_ID]
+_QWEN21_ROLES = frozenset(_QWEN21_SPEC.component_roles)
+_QWEN21_WIDTH = _QWEN21_SPEC.query_width or 4096
 
 
 def matches(pipe, model, components):
     known = any(cls.__name__ == "QwenImage21Pipeline" for cls in type(pipe).__mro__)
-    alias = model.lower() in {"qwen-2.1-bf16", "qwen-2.1-q5", "qwen/qwen-image-2.1"}
-    return (known or alias) and {"text_encoder", "transformer", "vae"} <= components.keys()
+    spec = model_registry.resolve_model_spec(model, mode="image")
+    alias = spec is not None and spec.family == model_registry.QWEN21_FAMILY
+    return (known or alias) and _QWEN21_ROLES <= components.keys()
 
 
 def variants(pipe):
@@ -34,10 +42,10 @@ def stages(shape, profile, variant):
     vision = sum(ref_pixels) // 1024
     prefix = shape.text + vision + sum(ref_pixels) // 256
     denoiser = components["transformer"]
-    hidden, layers = denoiser.hidden or 4096, denoiser.layers or 32
+    hidden, layers = denoiser.hidden or _QWEN21_WIDTH, denoiser.layers or 32
     kv = (1 + shape.guidance) * layers * 2 * prefix * hidden * 2 / GIB if variant != "kv-0" else 0.
     encoder = components["text_encoder"]
-    enc_temp = 2. + (shape.text + vision) * (encoder.hidden or 4096) * 2 * ((encoder.layers or 36) + 13) / GIB
+    enc_temp = 2. + (shape.text + vision) * (encoder.hidden or _QWEN21_WIDTH) * 2 * ((encoder.layers or 36) + 13) / GIB
     stages = [Stage("encode", "text_encoder", enc_temp)]
     if shape.refs:
         stages.append(Stage("vae_encode", "vae", 1.5 + max(ref_pixels) * 4096 / GIB, ("text_encoder",)))

@@ -24,6 +24,9 @@ function CropEditor({ round }: { round: Round }) {
   const [error, setError] = useState('')
   const pending = useRef(false)
   const drag = useRef<{ id: number; x: number; y: number; move: CropBox | null } | null>(null)
+
+  useEffect(() => () => { drag.current = null }, [])
+
   const w = size?.width || round.width || 1, h = size?.height || round.height || 1
   const box = selection ?? { x: 0, y: 0, width: w, height: h }
   const position = (e: PointerEvent<HTMLDivElement>) => {
@@ -40,6 +43,15 @@ function CropEditor({ round }: { round: Round }) {
       setSelection({ ...b, x: clamp(b.x + x - start.x, 0, w - b.width), y: clamp(b.y + y - start.y, 0, h - b.height) })
     } else if (x !== start.x && y !== start.y) {
       setSelection({ x: Math.min(x, start.x), y: Math.min(y, start.y), width: Math.abs(x - start.x), height: Math.abs(y - start.y) })
+    }
+  }
+  const endDrag = (e: PointerEvent<HTMLDivElement>, applyFinal: boolean) => {
+    const start = drag.current
+    if (!start || start.id !== e.pointerId) return
+    if (applyFinal) move(e)
+    drag.current = null
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* already released */ }
     }
   }
   const preset = (ratio: number) => {
@@ -67,13 +79,17 @@ function CropEditor({ round }: { round: Round }) {
     finally { pending.current = false; setBusy(false) }
   }
   return <Modal wide title={`裁图 · ${rid(round.id)}`} icon={<Crop size={16} />} onClose={close}
-    foot={<><button className="btn" onClick={close}>取消</button><button className="btn primary" disabled={!size || busy || (box.width === w && box.height === h)} onClick={save}>{busy ? '正在保存…' : '保存裁图'}</button></>}>
+    foot={<><button className="btn" onClick={close}>取消</button><button className="btn primary" disabled={!size || busy || (box.width === w && box.height === h)} onClick={() => void save()}>{busy ? '正在保存…' : '保存裁图'}</button></>}>
     <div className="edit-surface"><div className="crop-canvas" style={{ width: `min(100%, ${46 * w / h}dvh)` }}
       onPointerDown={e => {
         if (!size || busy || e.button !== 0 || drag.current) return
         drag.current = { id: e.pointerId, ...position(e), move: e.target instanceof HTMLElement && e.target.classList.contains('crop-selection') ? selection : null }
-        e.currentTarget.setPointerCapture(e.pointerId)
-      }} onPointerMove={move} onPointerUp={move} onLostPointerCapture={() => { drag.current = null }}>
+        try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* synthetic pointer */ }
+      }}
+      onPointerMove={move}
+      onPointerUp={e => endDrag(e, true)}
+      onPointerCancel={e => endDrag(e, false)}
+      onLostPointerCapture={() => { drag.current = null }}>
       <img src={media.round(round.id, round.mtime)} alt="裁剪原图" draggable={false}
         onLoad={e => setSize({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })}
         onError={() => { setSize(null); setError('无法加载原图，请重新打开作品。') }} />
@@ -106,10 +122,53 @@ function MaskEditor({ round }: { round: Round }) {
   const [strokes, setStrokes] = useState<BrushStroke[]>(existing?.source_id === round.id ? existing.strokes : [])
   const [saving, setSaving] = useState(false)
   const [size, setSize] = useState(8)
+  const [dims, setDims] = useState<{ width: number; height: number } | null>(() =>
+    round.width && round.height ? { width: round.width, height: round.height } : null,
+  )
   const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState(false)
+  const svgRef = useRef<SVGSVGElement>(null)
   const pointer = useRef<number | null>(null)
   const count = useRef(strokes.reduce((n, s) => n + s.points.length, 0))
   const edited = useRef(false)
+
+  const clearPointer = () => {
+    const activePointer = pointer.current
+    pointer.current = null
+    if (activePointer !== null && svgRef.current?.hasPointerCapture?.(activePointer)) {
+      try { svgRef.current.releasePointerCapture(activePointer) } catch { /* already released */ }
+    }
+  }
+
+  useEffect(() => () => { pointer.current = null }, [])
+
+  useEffect(() => {
+    let active = true
+    setLoadError(false)
+    const img = new Image()
+    img.onload = () => {
+      if (!active) return
+      const nw = img.naturalWidth || round.width || 0
+      const nh = img.naturalHeight || round.height || 0
+      if (nw > 0 && nh > 0) {
+        setDims({ width: nw, height: nh })
+        setLoaded(true)
+      } else {
+        setLoaded(false)
+        setLoadError(true)
+        toast('原图尺寸无效，请重新打开', 'err')
+      }
+    }
+    img.onerror = () => {
+      if (!active) return
+      setLoaded(false)
+      setLoadError(true)
+      toast('原图读取失败，请重新打开', 'err')
+    }
+    img.src = media.round(round.id, round.mtime)
+    return () => { active = false }
+  }, [round.id, round.mtime, round.width, round.height, toast])
+
   useEffect(() => {
     if (typeof maskId !== 'string') return
     let active = true
@@ -120,31 +179,56 @@ function MaskEditor({ round }: { round: Round }) {
     }).catch(error => { if (active) toast(errorCopy(error instanceof ApiError ? error.code : undefined).text, 'err') })
     return () => { active = false }
   }, [maskId, round.id, toast])
-  const w = round.width || 1, h = round.height || 1
+
   const point = (e: PointerEvent<SVGSVGElement>): [number, number] => {
     const bounds = e.currentTarget.getBoundingClientRect()
     return [clamp((e.clientX - bounds.left) / bounds.width, 0, 1), clamp((e.clientY - bounds.top) / bounds.height, 0, 1)]
   }
   const start = (e: PointerEvent<SVGSVGElement>) => {
-    if (!loaded || e.button !== 0 || pointer.current !== null) return
+    if (saving || !loaded || !dims || e.button !== 0 || pointer.current !== null) return
     if (strokes.length >= 256 || count.current >= 12000) { toast('笔迹已满，请撤销部分笔迹', 'err'); return }
-    e.currentTarget.setPointerCapture(e.pointerId)
+    try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* synthetic pointer */ }
     pointer.current = e.pointerId
     const first = point(e)
     edited.current = true
-    count.current++
-    setStrokes(old => [...old, { size: size / 100, points: [first] }])
+    setStrokes(old => {
+      const updated = [...old, { size: size / 100, points: [first] }]
+      count.current = updated.reduce((n, s) => n + s.points.length, 0)
+      return updated
+    })
   }
   const move = (e: PointerEvent<SVGSVGElement>) => {
-    if (pointer.current !== e.pointerId || count.current >= 12000) return
+    if (saving || pointer.current !== e.pointerId || count.current >= 12000) return
     const next = point(e)
-    count.current++
     setStrokes(old => {
       const last = old[old.length - 1]
-      return [...old.slice(0, -1), { ...last, points: [...last.points, next] }]
+      if (!last) return old
+      const updated = [...old.slice(0, -1), { ...last, points: [...last.points, next] }]
+      count.current = updated.reduce((n, s) => n + s.points.length, 0)
+      return updated
+    })
+  }
+  const finishStroke = (e: PointerEvent<SVGSVGElement>) => {
+    if (pointer.current !== e.pointerId) return
+    pointer.current = null
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* already released */ }
+    }
+  }
+  const undo = () => {
+    if (saving) return
+    clearPointer()
+    edited.current = true
+    setStrokes(old => {
+      if (!old.length) return old
+      const next = old.slice(0, -1)
+      count.current = next.reduce((n, s) => n + s.points.length, 0)
+      return next
     })
   }
   const apply = async () => {
+    if (saving || !loaded || !dims || !strokes.length) return
+    clearPointer()
     const editMask = { source_id: round.id, strokes }
     const sheetArgs = useStore.getState().sheetArgs
     setSaving(true)
@@ -163,28 +247,31 @@ function MaskEditor({ round }: { round: Round }) {
   }
 
   return <Modal wide title={`局部改图 · ${rid(round.id)}`} icon={<Brush size={16} />} onClose={close}
-    foot={<><button className="btn" onClick={close}>取消</button><button className="btn primary" disabled={!loaded || !strokes.length || saving} onClick={apply}>使用这个选区</button></>}>
+    foot={<><button className="btn" onClick={close}>取消</button><button className="btn primary" disabled={!loaded || !dims || !strokes.length || saving} onClick={() => void apply()}>使用这个选区</button></>}>
     <div className="edit-surface">
-      <svg className="mask-canvas" style={{ width: `min(100%, ${46 * w / h}dvh)` }} viewBox={`0 0 ${w} ${h}`} aria-label="在原图上涂抹修改区域"
-        onPointerDown={start} onPointerMove={move} onLostPointerCapture={() => { pointer.current = null }}>
-        <image href={media.round(round.id, round.mtime)} width={w} height={h} onLoad={() => setLoaded(true)}
-          onError={() => { setLoaded(false); toast('原图读取失败，请重新打开', 'err') }} />
-        <g opacity={0.56} fill="currentColor" stroke="currentColor">
-          {strokes.map((s, i) => {
-            const d = s.size * Math.min(w, h)
-            return s.points.length === 1
-              ? <circle key={i} cx={s.points[0][0] * w} cy={s.points[0][1] * h} r={d / 2} stroke="none" />
-              : <polyline key={i} points={s.points.map(([x, y]) => `${x * w},${y * h}`).join(' ')} fill="none" strokeWidth={d} strokeLinecap="round" strokeLinejoin="round" />
-          })}
-        </g>
-      </svg>
+      {dims ? (
+        <svg ref={svgRef} className="mask-canvas" style={{ width: `min(100%, ${46 * dims.width / dims.height}dvh)` }} viewBox={`0 0 ${dims.width} ${dims.height}`} aria-label="在原图上涂抹修改区域"
+          onPointerDown={start} onPointerMove={move} onPointerUp={finishStroke} onPointerCancel={finishStroke} onLostPointerCapture={() => { pointer.current = null }}>
+          <image href={media.round(round.id, round.mtime)} width={dims.width} height={dims.height} onLoad={() => setLoaded(true)}
+            onError={() => { setLoaded(false); setLoadError(true) }} />
+          <g opacity={0.56} fill="currentColor" stroke="currentColor">
+            {strokes.map((s, i) => {
+              const d = s.size * Math.min(dims.width, dims.height)
+              return s.points.length === 1
+                ? <circle key={i} cx={s.points[0][0] * dims.width} cy={s.points[0][1] * dims.height} r={d / 2} stroke="none" />
+                : <polyline key={i} points={s.points.map(([x, y]) => `${x * dims.width},${y * dims.height}`).join(' ')} fill="none" strokeWidth={d} strokeLinecap="round" strokeLinejoin="round" />
+            })}
+          </g>
+        </svg>
+      ) : loadError ? (
+        <p role="alert" className="bad-text">原图读取失败，请重新打开作品。</p>
+      ) : (
+        <div role="status" className="empty"><span className="spinner" /><span>正在读取原图尺寸…</span></div>
+      )}
     </div>
     <div className="edit-toolbar">
-      <label className="brush-width">笔刷 <input type="range" min="1" max="40" value={size} onChange={e => setSize(+e.target.value)} /> <output>{size}%</output></label>
-      <button className="btn sm" disabled={!strokes.length} onClick={() => {
-        count.current -= strokes[strokes.length - 1].points.length
-        setStrokes(strokes.slice(0, -1))
-      }}><Undo2 size={14} />撤销一笔</button>
+      <label className="brush-width">笔刷 <input type="range" min="1" max="40" disabled={saving} value={size} onChange={e => setSize(+e.target.value)} /> <output>{size}%</output></label>
+      <button className="btn sm" disabled={saving || !strokes.length} onClick={undo}><Undo2 size={14} />撤销一笔</button>
     </div>
     <p className="help">涂出要修改的位置，成图沿用原图尺寸。</p>
   </Modal>
@@ -194,25 +281,38 @@ function ClipEditor({ round }: { round: Round }) {
   const close = useStore(s => s.closeSheet)
   const toast = useStore(s => s.toast)
   const video = useRef<HTMLVideoElement>(null)
-  const [duration, setDuration] = useState(round.media_duration_s || 0)
+  const initialDuration = round.media_duration_s && round.media_duration_s > 0 ? round.media_duration_s : null
+  const [duration, setDuration] = useState<number | null>(initialDuration)
   const [current, setCurrent] = useState(0)
   const [ready, setReady] = useState(false)
   const [tab, setTab] = useState<'frame' | 'clip'>('frame')
   const [start, setStart] = useState('0')
-  const [end, setEnd] = useState(duration ? String(duration) : '')
+  const [end, setEnd] = useState(initialDuration !== null ? String(initialDuration) : '')
   const [mute, setMute] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const pending = useRef(false)
-  const valid = start.trim() !== '' && end.trim() !== '' && +start >= 0 && +end > +start && +end <= duration + 0.001
-  const at = () => Math.min(video.current?.currentTime ?? 0, duration)
+  const startVal = Number(start)
+  const endVal = Number(end)
+  const valid =
+    start.trim() !== '' &&
+    end.trim() !== '' &&
+    Number.isFinite(startVal) &&
+    Number.isFinite(endVal) &&
+    startVal >= 0 &&
+    endVal > startVal &&
+    (duration === null || endVal <= duration + 0.001)
+  const at = () => {
+    const t = Math.max(0, video.current?.currentTime ?? 0)
+    return duration !== null ? Math.min(t, duration) : t
+  }
   const save = async (position?: 'first' | 'time' | 'last') => {
     if (pending.current) return
     pending.current = true
     video.current?.pause()
     setBusy(true); setError('')
     try {
-      const result = position ? await api.frame(round.id, position, position === 'time' ? at() : 0) : await api.clip(round.id, +start, +end, mute)
+      const result = position ? await api.frame(round.id, position, position === 'time' ? at() : 0) : await api.clip(round.id, startVal, endVal, mute)
       await useStore.getState().loadRounds()
       const s = useStore.getState()
       if (s.sheet === 'clip' && s.sheetArgs.id === round.id) {
@@ -227,25 +327,28 @@ function ClipEditor({ round }: { round: Round }) {
       <video ref={video} className="clip-preview" src={media.round(round.id)} poster={round.has_thumb ? media.thumb(round) : undefined}
         aria-label="源视频预览" controls preload="auto" playsInline onLoadedMetadata={e => {
           const seconds = round.media_duration_s || e.currentTarget.duration
-          if (Number.isFinite(seconds) && seconds > 0) { setDuration(seconds); setEnd(String(seconds)) }
+          if (Number.isFinite(seconds) && seconds > 0) {
+            setDuration(seconds)
+            setEnd(prev => (prev.trim() === '' || prev === String(initialDuration ?? '') ? String(seconds) : prev))
+          }
         }} onLoadedData={() => setReady(true)} onTimeUpdate={() => setCurrent(at())} onError={() => { setReady(false); setError('浏览器无法预览此视频，仍可按时间裁段或提取首尾帧。') }} />
       <Seg ariaLabel="视频工具" value={tab} onChange={setTab} options={[{ id: 'frame', label: '取帧', icon: <ImageIcon size={14} /> }, { id: 'clip', label: '裁段', icon: <Scissors size={14} /> }]} />
       {tab === 'frame' ? <div className="edit-toolbar">
-        <button className="btn sm" disabled={busy} onClick={() => save('first')}>提取首帧</button>
-        <button className="btn sm primary" disabled={busy || !ready} onClick={() => save('time')}>提取当前帧 · {current.toFixed(2)} 秒</button>
-        <button className="btn sm" disabled={busy} onClick={() => save('last')}>提取尾帧</button>
+        <button className="btn sm" disabled={busy} onClick={() => void save('first')}>提取首帧</button>
+        <button className="btn sm primary" disabled={busy || !ready} onClick={() => void save('time')}>提取当前帧 · {current.toFixed(2)} 秒</button>
+        <button className="btn sm" disabled={busy} onClick={() => void save('last')}>提取尾帧</button>
       </div> : <>
         <div className="clip-times">
           {([['开始', start, setStart], ['结束', end, setEnd]] as const).map(([label, value, set]) => <div key={label}>
-            <label className="field"><span className="fl">{label}（秒）</span><input type="number" min="0" max={duration} step="any" value={value} onChange={e => set(e.target.value)} /></label>
+            <label className="field"><span className="fl">{label}（秒）</span><input type="number" min="0" max={duration ?? undefined} step="any" value={value} onChange={e => set(e.target.value)} /></label>
             <button className="mini-link" disabled={!ready} onClick={() => set(String(+at().toFixed(4)))}>用当前时间</button>
           </div>)}
         </div>
         <div className="edit-toolbar">
           <label className="opt"><input type="checkbox" checked={mute} onChange={e => setMute(e.target.checked)} />移除音轨</label>
-          <button className="btn primary" disabled={busy || !valid} onClick={() => save()}>保存片段{valid ? ` · ${+(+end - +start).toFixed(2)} 秒` : ''}</button>
+          <button className="btn primary" disabled={busy || !valid} onClick={() => void save()}>保存片段{valid ? ` · ${+(endVal - startVal).toFixed(2)} 秒` : ''}</button>
         </div>
-        {!valid && <p className="help">请选择 0 到 {duration.toFixed(2)} 秒之间的起止时间。</p>}
+        {!valid && <p className="help">{duration !== null ? `请选择 0 到 ${duration.toFixed(2)} 秒之间的起止时间。` : '请填写不小于 0 且结束时间晚于开始时间的片段区间（秒）。'}</p>}
       </>}
       {busy && <p role="status" className="help">正在保存到作品库…</p>}
       {error && <p role="alert" className="bad-text">{error}</p>}

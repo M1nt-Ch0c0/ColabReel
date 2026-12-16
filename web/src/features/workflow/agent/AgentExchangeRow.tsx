@@ -1,0 +1,262 @@
+import { Check, Play, Workflow } from 'lucide-react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { api } from '../../../api/client'
+import type {
+  AgentCommandCall, AgentRunRequest, ChatImage, Operation, Proposal, RunShotUpdate,
+} from '../../../api/types'
+import { fade, instant, spring, springSmall } from '../../../ui/motion'
+import { AGENT_COPY as C, ERROR_ACTION_LABELS, type ErrorAction } from '../agentCopy'
+import { AgentQuestionForm } from '../AgentQuestionForm'
+import { ChatImages } from '../ChatImages'
+import { ChatMarkdown } from '../ChatMarkdown'
+import { ConflictBar } from '../ConflictBar'
+import { OperationCard } from '../OperationCard'
+import { WorkflowProposal } from '../ProposalCard'
+import { ToolBadges } from '../ToolBadges'
+import { AgentErrorRow } from './AgentErrorRow'
+import { splitCommandBubble } from './agentHistory'
+import type { AgentBinding, Exchange } from './agentTypes'
+
+interface AgentExchangeRowProps {
+  item: Exchange
+  imageSessionKey: string
+  activeKey: string
+  activeToken: string
+  binding: AgentBinding
+  ownedOperations: readonly Operation[]
+  preview: boolean
+  locked: boolean
+  connected: boolean
+  busy: boolean
+  stopping: boolean
+  syncStalled: boolean
+  onBeforeWrite: () => Promise<boolean>
+  onShotUpdate: (update: RunShotUpdate, output?: Record<string, unknown>) => void
+  onUpdateProposal: (proposal: Proposal) => void
+  onDismissProposal: (exchangeId: string, proposalId: string) => void
+  onUpdateOperation: (op: Operation) => void
+  onRefreshOperations: () => void
+  onAmend: (id: string, patch: Partial<Exchange>) => void
+  onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
+  onErrorAction: (action: ErrorAction, item: Exchange) => void
+  onRunAction: (action: AgentRunRequest) => void
+  onOpenRun: (runId: string) => void
+}
+
+export function AgentExchangeRow({
+  item, imageSessionKey, activeKey, activeToken, binding, ownedOperations,
+  preview, locked, connected, busy, stopping, syncStalled,
+  onBeforeWrite, onShotUpdate, onUpdateProposal, onDismissProposal,
+  onUpdateOperation, onRefreshOperations, onAmend, onResend, onErrorAction,
+  onRunAction, onOpenRun,
+}: AgentExchangeRowProps) {
+  const reduce = useReducedMotion()
+  const chat = C.agent
+  const fresh = item.fresh && !reduce && !preview
+  const bubbleTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
+  const action = preview ? null : item.action
+  const target = action?.step_id && binding.editor.workflow.steps.find(node => node.id === action.step_id && node.enabled)
+  const cmdParts = splitCommandBubble(item.user)
+
+  return (
+    <div className="agent-exchange">
+      <motion.div
+        className="agent-user"
+        data-user-content=""
+        data-command={cmdParts ? '' : undefined}
+        style={{ originX: 1, originY: 1 }}
+        initial={fresh ? { opacity: 0, y: 8, scale: .98 } : false}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={bubbleTransition}
+      >
+        <ChatImages
+          session={imageSessionKey}
+          entries={(item.attachments ?? []).map((image, index) => ({
+            key: String(index),
+            image,
+            name: image.name,
+            size: image.size,
+          }))}
+        />
+        {cmdParts ? (
+          <span style={{ whiteSpace: 'pre-wrap' }}>
+            <span className="agent-cmd">{cmdParts.cmd}</span>
+            {cmdParts.rest}
+          </span>
+        ) : (
+          <ChatMarkdown text={item.user} />
+        )}
+      </motion.div>
+
+      {item.instructions && (
+        <details className="agent-writing-guide">
+          <summary>
+            {chat.writingGuide}
+            {item.images?.length ? ` · ${chat.writingGuideRefs(item.images.length)}` : ''}
+          </summary>
+          <div style={{ whiteSpace: 'pre-wrap' }} data-user-content="">
+            {[...(item.images ?? []), item.instructions].join('\n')}
+          </div>
+        </details>
+      )}
+
+      {!!item.tools.length && <ToolBadges tools={item.tools} fresh={!!fresh} />}
+
+      {item.questions?.map(batch => (
+        <AgentQuestionForm
+          key={batch.request_id}
+          batch={batch}
+          disabled={preview || item.state !== 'working' || stopping || !connected}
+          onAnswer={answers => api.wf.answerQuestion(activeKey, { turn_id: item.id, request_id: batch.request_id, answers })}
+        />
+      ))}
+
+      {item.answer && (
+        <motion.div
+          className="agent-answer"
+          data-user-content="answer"
+          initial={fresh ? { opacity: 0, y: 4 } : false}
+          animate={{ opacity: 1, y: 0 }}
+          transition={reduce ? instant : fade}
+        >
+          <ChatMarkdown text={item.answer} />
+        </motion.div>
+      )}
+
+      {item.applied && (
+        <motion.span
+          className="tag ok agent-applied"
+          initial={fresh ? { opacity: 0, scale: .9 } : false}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={reduce ? instant : { ...springSmall, delay: .05 }}
+        >
+          <Check size={12} />
+          {item.applied}
+        </motion.span>
+      )}
+
+      {item.proposals
+        ?.filter(p => !item.dismissedProposalIds?.includes(p.proposal_id))
+        .slice(-2)
+        .map(proposal => (
+          <WorkflowProposal
+            key={proposal.proposal_id}
+            proposal={proposal}
+            variant="panel"
+            animateEntry={!!item.fresh && !preview}
+            disabled={preview || locked || !connected || busy || binding.status === 'running'}
+            beforeWrite={onBeforeWrite}
+            onUpdate={onShotUpdate}
+            onChange={onUpdateProposal}
+            onRegenerateComposer={() => onResend(proposal.target.instruction, item.attachments)}
+            onDismiss={() => onDismissProposal(item.id, proposal.proposal_id)}
+          />
+        ))}
+
+      {ownedOperations.map(operation => (
+        <OperationCard
+          key={operation.operation_id}
+          operation={operation}
+          update={onUpdateOperation}
+          animateEntry={!!item.fresh && !preview}
+          disabled={preview || locked || !connected}
+          reconciling={!syncStalled}
+          onRefresh={onRefreshOperations}
+        />
+      ))}
+
+      {!preview && (
+        <AnimatePresence initial={false}>
+          {item.state === 'stale' && (
+            <ConflictBar
+              key="stale"
+              conflict={{ kind: 'stale' }}
+              disabled={locked || busy || !connected}
+              onRegenerate={() => {
+                onAmend(item.id, { state: 'done', staleDismissed: true })
+                onResend(item.user, item.attachments, item.command)
+              }}
+              onKeep={() => onAmend(item.id, { state: 'done', staleDismissed: true })}
+            />
+          )}
+        </AnimatePresence>
+      )}
+
+      {item.state === 'error' && !item.instructions && (
+        <AgentErrorRow
+          item={item}
+          connected={connected}
+          preview={preview}
+          locked={locked}
+          busy={busy}
+          onAction={onErrorAction}
+        />
+      )}
+
+      {item.state === 'working' && (
+        <motion.span
+          className="agent-working"
+          initial={reduce ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={reduce ? instant : { ...fade, delay: .25 }}
+        >
+          {!(item.questions?.some(q => !q.outcome)) && <span className="spinner" />}
+          {stopping
+            ? chat.status.stopping
+            : item.questions?.some(q => !q.outcome)
+              ? chat.status.waiting
+              : chat.status.working}
+        </motion.span>
+      )}
+
+      {item.state === 'stopped' && (
+        <span className="agent-stopped">
+          {chat.status.stopped}
+          {!preview && !item.instructions && (
+            <button
+              type="button"
+              className="mini-link"
+              disabled={locked || busy || !connected}
+              onClick={() => onErrorAction('retry', item)}
+            >
+              {ERROR_ACTION_LABELS.retry}
+            </button>
+          )}
+        </span>
+      )}
+
+      {item.created_run_id && item.created_run_id !== binding.runId && !preview && (
+        <button type="button" className="btn sm" disabled={locked} onClick={() => onOpenRun(item.created_run_id!)}>
+          <Workflow size={13} />
+          {chat.openDraft}
+        </button>
+      )}
+
+      {item.created_run_id && item.created_run_id === binding.runId && !item.applied && !preview && (
+        <span className="tag ok agent-applied">
+          <Check size={12} />
+          {chat.draftOpened}
+        </span>
+      )}
+
+      {action && item.editorToken === activeToken && (!action.step_id || target) && binding.status !== 'running' && (
+        <button
+          type="button"
+          className="btn sm"
+          disabled={busy || locked}
+          onClick={() => {
+            onRunAction(action)
+            onAmend(item.id, { action: null })
+          }}
+        >
+          <Play size={13} />
+          {target
+            ? (action.single_step ? chat.run.step : chat.run.from)(target.name.replace(/^\d+[.、]\s*/, ''))
+            : binding.status === 'paused'
+              ? chat.run.resume
+              : chat.run.start}
+        </button>
+      )}
+    </div>
+  )
+}

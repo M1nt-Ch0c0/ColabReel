@@ -1,12 +1,16 @@
 """Local FFmpeg helpers for the final video stitching step."""
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
+
+from ..errors import StepCanceled
+from ..media import probe_media
 
 
 TRANSITIONS = {"cut": "cut", "none": "cut", "fade": "fade"}
@@ -23,28 +27,78 @@ def ffmpeg_available() -> bool:
 
 
 def _probe_video_info(path: Path) -> tuple[float, bool]:
-    """Return (duration_seconds, has_audio) using ffprobe (or safe defaults)."""
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return 5.0, True
+    """Return (duration_seconds, has_audio) via shared draw_studio.media.probe_media."""
+    probe = probe_media(path)
+    return max(0.2, float(probe.duration_s)), bool(probe.has_audio)
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
     try:
-        proc = subprocess.run(
-            [
-                ffprobe, "-v", "error",
-                "-show_entries", "format=duration:stream=codec_type",
-                "-of", "json", str(path),
-            ],
-            capture_output=True, text=True, timeout=20,
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_ffmpeg(
+    cmd: list[str],
+    *,
+    timeout: float,
+    cancel: threading.Event | None = None,
+    poll_interval: float = 0.05,
+) -> tuple[int, str]:
+    """Run an FFmpeg subprocess via Popen, terminating/killing it promptly on cancel or timeout."""
+    if cancel is not None and cancel.is_set():
+        raise StepCanceled()
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
         )
-        if proc.returncode != 0:
-            return 5.0, True
-        info = json.loads(proc.stdout or "{}")
-        dur = float((info.get("format") or {}).get("duration") or 5.0)
-        streams = info.get("streams") or []
-        has_audio = any(s.get("codec_type") == "audio" for s in streams)
-        return max(0.2, dur), has_audio
-    except Exception:
-        return 5.0, True
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if cancel is not None and cancel.is_set():
+                    _terminate_process(proc)
+                    raise StepCanceled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate_process(proc)
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                wait_slice = min(poll_interval, remaining)
+                if cancel is not None:
+                    if cancel.wait(timeout=wait_slice):
+                        _terminate_process(proc)
+                        raise StepCanceled()
+                else:
+                    try:
+                        proc.wait(timeout=wait_slice)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except BaseException:
+            if proc.poll() is None:
+                _terminate_process(proc)
+            raise
+        stderr_file.seek(0)
+        stderr_text = stderr_file.read().decode("utf-8", errors="replace")
+        return rc, stderr_text
 
 
 def stitch_videos(
@@ -57,10 +111,13 @@ def stitch_videos(
     fps: int = 24,
     transition: str = "fade",
     fade_s: float = 0.35,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Normalize and stitch MP4 clips via FFmpeg (supports hard cut or smooth xfade + acrossfade)."""
     if not clip_paths:
         raise ValueError("没有可拼接的视频片段")
+    if cancel is not None and cancel.is_set():
+        raise StepCanceled()
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("当前环境未安装 ffmpeg，无法合成长视频（Docker 镜像已内置 ffmpeg）")
@@ -80,6 +137,8 @@ def stitch_videos(
             f"fps={fps},format=yuv420p,setsar=1"
         )
         for idx, src in enumerate(clip_paths):
+            if cancel is not None and cancel.is_set():
+                raise StepCanceled()
             if not src.exists():
                 raise ValueError(f"视频片段不存在：{src.name}")
             dur, has_audio = _probe_video_info(src)
@@ -103,12 +162,14 @@ def stitch_videos(
                     "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
                     "-movflags", "+faststart", str(norm),
                 ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            if proc.returncode != 0:
-                raise RuntimeError(f"FFmpeg 标准化片段 #{idx + 1} 失败：{proc.stderr[-300:]}")
+            rc, stderr = _run_ffmpeg(cmd, timeout=300, cancel=cancel)
+            if rc != 0:
+                raise RuntimeError(f"FFmpeg 标准化片段 #{idx + 1} 失败：{stderr[-300:]}")
             ndur, _ = _probe_video_info(norm)
             norm_clips.append((norm, ndur))
 
+        if cancel is not None and cancel.is_set():
+            raise StepCanceled()
         if len(norm_clips) == 1:
             shutil.copyfile(norm_clips[0][0], out_mp4)
             total_dur = norm_clips[0][1]
@@ -122,9 +183,9 @@ def stitch_videos(
                 ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
                 "-c", "copy", "-movflags", "+faststart", str(out_mp4),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            if proc.returncode != 0:
-                raise RuntimeError(f"FFmpeg 拼接失败：{proc.stderr[-300:]}")
+            rc, stderr = _run_ffmpeg(cmd, timeout=300, cancel=cancel)
+            if rc != 0:
+                raise RuntimeError(f"FFmpeg 拼接失败：{stderr[-300:]}")
             total_dur = sum(d for _, d in norm_clips)
             trans = "cut"
         else:
@@ -155,19 +216,20 @@ def stitch_videos(
                 "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
                 "-movflags", "+faststart", str(out_mp4),
             ])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-            if proc.returncode != 0:
-                raise RuntimeError(f"FFmpeg 淡入淡出合成失败：{proc.stderr[-300:]}")
+            rc, stderr = _run_ffmpeg(cmd, timeout=600, cancel=cancel)
+            if rc != 0:
+                raise RuntimeError(f"FFmpeg 淡入淡出合成失败：{stderr[-300:]}")
             total_dur = acc_dur
 
         if out_thumb is not None:
-            subprocess.run(
+            _run_ffmpeg(
                 [
                     ffmpeg, "-y", "-i", str(out_mp4),
                     "-vf", "thumbnail,scale=512:-1", "-frames:v", "1", "-q:v", "4",
                     str(out_thumb),
                 ],
-                capture_output=True, timeout=30,
+                timeout=30,
+                cancel=cancel,
             )
 
     final_dur, _ = _probe_video_info(out_mp4)

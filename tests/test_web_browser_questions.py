@@ -78,8 +78,10 @@ class QuestionBrowserTests(unittest.TestCase):
             wait.until(lambda _: not driver.find_elements(By.CSS_SELECTOR, ".agent-working"))
 
             send("SESSION_ARCHIVED")
-            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "已在 DSH 中归档"))
-            self.assertNotIn("模型这次没有回应", driver.find_element(By.CSS_SELECTOR, ".agent-log").text)
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "归档"))
+            log_text = driver.find_element(By.CSS_SELECTOR, ".agent-log").text
+            self.assertNotIn("模型这次没有回应", log_text)
+            self.assertNotIn("DSH", log_text)
             driver.find_element(By.XPATH, '//div[contains(@class,"agent-error")]//button[normalize-space(.)="新建对话"]').click()
             wait.until(lambda _: not driver.find_elements(By.CSS_SELECTOR, ".agent-exchange"))
             send("New session works")

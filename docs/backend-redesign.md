@@ -8,34 +8,35 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 
 | 模块 | 负责的状态和操作 |
 |---|---|
-| `application.py`、`runtime.py` | 应用工厂装配路由。进入运行生命周期时取得数据卷锁、加载凭据、恢复队列并启动清理线程，退出时保存状态。 |
-| `api/` | HTTP 层处理 Cookie / Bearer 鉴权、登录限流、请求大小、错误格式和媒体响应。路由调用领域服务，提交生成任务和启动工作流均返回 202。 |
-| `generation/` | `catalog.py` 提供模型、预设与限制，`parameters.py` 校验请求并解析模型链接，`studio.py` 管理生成队列、参考图快照和空闲释放。H3 指南随包放在 `h3/references/`。 |
-| `colab/` | `client.py` 在宿主机申请 GPU、访问 Jupyter 和传输文件。`worker.py` 作为独立脚本上传至远端 `/content/colab_worker.py`，连续任务复用同一内核。 |
-| `workflows/` | `definitions.py` 定义步骤目录和模板，`engine.py` 负责运行、人工审核与恢复。`web_assets.py` 负责网页素材获取，`video.py` 负责本地拼接。生成步骤向同一个 `Studio` 队列提交自己的参考图。 |
-| `gallery.py`、`llm.py` | `Store` 管理作品文件和回收站。模型服务商模块负责 SQLite 事务和原生协议请求，`api/llm.py` 定义允许对外返回的字段。 |
+| `application.py`、`runtime.py` | 应用工厂装配路由与统一错误处理（`ErrorEnvelope`）。进入运行生命周期时取得数据卷锁、加载凭据、恢复队列并启动清理/GC 线程，退出时按顺序排空对话与执行器再关闭 SQLite。 |
+| `api/` | HTTP 层处理 Cookie / Bearer 鉴权、登录限流、请求大小、FD 安全媒体响应及强类型请求/响应模型（`api/error_models.py`、`api/errors.py`、`api/requests/{generation,library,workflows}.py`、`api/responses.py`）。提交生成任务和启动工作流均返回 202。 |
+| `network/` | `routes.py`、`transport.py` 与 `public_fetch.py` 提供无 `os.environ` 写入的逐请求代理路由和 DNS 固定防 SSRF 抓取。 |
+| `generation/` | `catalog.py`（派生自 `colab/model_registry.py`）提供模型、预设与限制，`hf_links.py` 与 `parameters.py` 负责唯一的 HF 链接解析与参数归一化，`studio.py` 作为薄门面协调 `preferences`、`references`、`queue_state`、`allocation`、`job_execution`、`prompt_service`、`worker_bundle` 协作模块。 |
+| `colab/` | `model_registry.py` 定义模型唯一事实源，`client.py`、`jupyter_transport.py`、`resources.py` 在宿主机通过显式代理通道申请 GPU、访问 Jupyter 和传输文件。`__init__.py:worker_modules_for()` 统一维护上传至远端的 `worker.py`、`worker_*.py`、H3 v2（`memory_planner`、`h3_execution`、`h3_runner`、`h3_telemetry`）与 `image_offload`/`qwen_image` 清单。 |
+| `workflows/` | `definitions.py` 与 `graph.py` 定义步骤目录、端口与模板；`engine.py` 委托 `run_repository.py` 与 `steps/*` 负责运行、人工审核与恢复；`agent_tools.py` 委托 `tool_schema.py`、`editor_mutations.py`、`watch.py` 暴露注册工具；`dsh_daemon.py`、`copilot.py`、`operation_service.py`、`harness_store.py` 承载反向 WebSocket 助手端桥接与操作账本。H3 提示词指南随包放在 `draw_studio/workflows/prompts/h3/references/`。 |
+| `gallery.py`、`llm.py` | `Store` 管理作品文件、回收站与 `latest.*` 原子替换。`llm.py` 负责 `$QP_ROOT/private/llm.sqlite3` 事务和原生协议请求，`api/llm.py` 定义允许对外返回的字段。 |
 
-### 七项前后端差距
+### 核心运行架构要点
 
 | 项目 | 实现及验收入口 |
 |---|---|
 | G1 多服务商改写 | 设置中添加、编辑、测试服务商，拉取或手填模型。创作台下拉框选择模型，图像改写、分镜、候选图筛选、H3 提示词共用选择器。 |
-| G2 静态页面 | `GET /` 公开提供 `web/dist/index.html`，HTML 使用 `no-store`，`/assets/` 下的指纹资源可缓存一年。静态目录限定在构建产物内。受保护的旧页面可通过 `/legacy` 访问。 |
-| G3 JSON 会话 | 首页请求受保护配置得到 401 后显示 `#login`。React 调用 `POST /api/login` 和 `POST /api/logout`。表单登录与 JSON 登录共享每 IP、10 分钟 8 次失败的限额。 |
-| G4 暂停可见 | `GET /api/status` 的 `workflow_active` 优先显示执行中的实例，然后显示最近更新的暂停实例。顶栏显示“待审核”和完成步数。单独的待审核实例允许部署时通过空闲检查。 |
+| G2 静态页面 | `GET /` 公开提供 `web/dist/index.html`，HTML 使用 `no-store`，`/assets/` 下的指纹资源可缓存一年。静态目录限定在构建产物内。旧兼容页面（`/legacy`、`/login`、`/logout`）与 `legacy_ui.py` 已永久移除，全部返回 404。 |
+| G3 JSON 会话 | 首页请求受保护配置得到 401 后显示 `#login`（保留 `?monitor=` 深链）。React 调用 `POST /api/login` 和 `POST /api/logout`，每 IP 10 分钟 8 次失败触发 429 限流。 |
+| G4 暂停可见 | `GET /api/status` 的 `workflow_active` 优先显示执行中的实例，然后显示最近更新的暂停实例。顶栏显示“待审核”和完成步数。`/healthz` 的 `busy` 覆盖运行中任务、队列、工作流、释放中的算力与活跃助手回合。 |
 | G5 改写凭据 | 服务商、密钥和模型选择使用设置页或认证 API 管理。全新数据卷从空列表开始。 |
 | G6 素材缩略图 | 工作流素材格和网页选图结果请求原地址加 `?thumb=1`。服务端首次读取时生成最长边 480px 的 JPEG，返回私有缓存和 ETag。旧运行的图片也可按需生成。 |
 | G7 草稿素材 | 选模板、改步骤和选本地图都留在浏览器。点运行后创建草稿记录、上传图片，全部成功才启动。上传失败可移除有问题的文件，直接重试同一份草稿。 |
 
-实际联调还修正了两处响应字段。参数预设保存和删除都返回 `custom` 列表，React、旧页面和演示模式读取同一字段。工作流素材上传返回 `{ok, filename, asset, assets}`，服务端负责把文件挂到步骤上。页面重新读取已保存的步骤，避免延迟写回旧的素材列表。生图参数预设支持保存和套用 Diffusers 模型或 ComfyUI 三件套。
+实际联调同步统一了两处契约细节：参数预设保存和删除均返回 `custom` 列表，React 与演示模式共用同一字段；工作流素材上传返回 `{ok, filename, asset, assets}`，由服务端挂到步骤上。生图参数预设支持保存和套用 Diffusers 模型或 ComfyUI 三件套。
 
 ## 会话与 HTTP 契约
 
 成功登录返回 `200 {"ok":true}`，同时设置 `qp_auth`，属性为 `HttpOnly`、`Secure`、`SameSite=Lax`、`Path=/` 和 30 天有效期。密码错误返回 401，超限返回 429。退出清除浏览器 Cookie。脚本使用原有的 Bearer token。反向代理部署采用 HTTPS，若由代理转发客户端 IP，Uvicorn 的 `FORWARDED_ALLOW_IPS` 应指向实际可信的入口代理。
 
-JSON API 的错误对象为 `{"error":"中文说明"}`。输入错误返回 400，资源不存在返回 404，状态冲突返回 409。HTTP 请求体上限为 16 MiB，工作流图片限 PNG、JPEG、WebP 且每张至多 12 MiB。作品下载支持 HEAD、ETag、Range 和附件下载。客户端请求用相对地址，反向代理挂在子路径时，请从带结尾斜杠的入口访问并转发剥离前缀后的路径。
+所有 `/api/*` 非 2xx JSON 响应均使用统一错误信封 `{"error":"中文说明","code":"stable_error_code","details":{}}`（OpenAPI 中单一注册 `#/components/schemas/ErrorEnvelope`，无 HTTP `422` 泄漏）。输入校验失败返回 400（`invalid_argument`），未登录返回 401（`unauthorized`），资源不存在返回 404（`not_found`），状态冲突返回 409。HTTP 写请求体通用上限为 16 MiB，参考视频与作品导入（`POST /api/video-reference`、`POST /api/rounds/import`）放宽至 64 MiB；工作流图片限 PNG、JPEG、WebP 且每张至多 12 MiB（12–16 MiB 返回 400 `invalid_argument`，超过 16 MiB 返回 413 `payload_too_large`）。作品下载支持 HEAD、ETag、Range 和附件下载。客户端请求用相对地址，反向代理挂在子路径时，请从带结尾斜杠的入口访问并转发剥离前缀后的路径。
 
-登录后访问 `GET /api/openapi.json` 可读取运行版本的契约。前端的会话、改写输入输出与服务商类型由该文档生成。变更 Python 模型后，在装好项目依赖的虚拟环境执行 `npm --prefix web run api:types`。CI 通过 `npm --prefix web run api:check` 检查生成文件。作品库、队列、参考图等已有接口见 [HTTP API](API.md)。
+登录后访问 `GET /api/openapi.json` 可读取运行版本的完整强类型契约（包含完整 `paths` 与请求/响应模型）。变更 Python 模型或目录常量后，执行 `PYTHON=.venv/bin/python npm --prefix web run api:types` 与 `catalog:gen`；CI 通过 `npm run api:check` 与 `npm run catalog:check` 核对生成文件。完整接口见 [HTTP API](API.md)。
 
 ## 改写模型
 
@@ -96,19 +97,19 @@ JSON API 的错误对象为 `{"error":"中文说明"}`。输入错误返回 400�
 
 ## 本地验证
 
-在项目根目录、已激活的 Python 虚拟环境运行以下命令。真实视频拼接用到 FFmpeg 和 ffprobe，浏览器用例用到 Chromium / Chrome、配套驱动和 Selenium。测试创建临时数据卷并连接本地模型协议服务器。
+在项目根目录、已激活的 Python 虚拟环境运行以下命令。真实视频拼接用到 FFmpeg 和 ffprobe，浏览器用例用到匹配版本的 Chrome / ChromeDriver 与 `requirements-ci-browser.txt`。核心测试使用临时数据卷与合成静态目录，不依赖构建产物，也不联网。
 
 ```bash
 npm --prefix web ci
-npm --prefix web run api:check
+PYTHON=.venv/bin/python npm --prefix web run api:check
+PYTHON=.venv/bin/python npm --prefix web run catalog:check
 npm --prefix web run build
-python -c 'import subprocess; from draw_studio import legacy_ui as ui; subprocess.run(["node", "--check"], input=ui._JS.encode(), check=True)'
-python tests/test_backend_v21.py .
-python tests/test_comfy_mode.py .
-python tests/test_workflows.py .
-python tests/test_web_api.py .
-uv pip install --python .venv selenium
-python tests/test_web_browser.py .
+npm --prefix web run build:mock
+.venv/bin/python .github/scripts/verify_contracts.py
+.venv/bin/python -m pytest -q tests/test_architecture_guards.py
+.venv/bin/python .github/scripts/run_tests.py core
+.venv/bin/python .github/scripts/run_tests.py ml
+.venv/bin/python .github/scripts/run_tests.py browser
 ```
 
-浏览器用例从未登录的首页开始，覆盖密码报错、设置服务商、拉模型、改写、生图工作台切换至工作流、草稿批量选图、上传失败后重试、缩略图加载、审核继续和退出。
+浏览器用例从未登录的首页开始，覆盖密码报错、登录退出、设置服务商与代理、改写、生图工作台、工作流节点图与草稿批量选图、缩略图加载、审核继续、助手设置与对话流。

@@ -77,32 +77,42 @@ function ColabAccount() {
   const c = useStore(s => s.status?.colab)
   const toast = useStore(s => s.toast)
   const refresh = useStore(s => s.refresh)
+  const patchDraft = useStore(s => s.patchDraft)
   const ask = useConfirm(s => s.ask)
   const [url, setUrl] = useState(''); const [code, setCode] = useState(''); const [busy, setBusy] = useState(false)
-  const [starting, setStarting] = useState(false); const [err, setErr] = useState('')
+  const [starting, setStarting] = useState(false); const [loggingOut, setLoggingOut] = useState(false); const [err, setErr] = useState('')
   if (!c) return null
   const start = async () => {
+    if (starting || busy) return
     setErr(''); setStarting(true)
     try { const r = await api.colab.authStart(); setUrl(r.auth_url); setCode(''); window.open(r.auth_url, '_blank', 'noopener') }
     catch (e) { const msg = e instanceof Error ? e.message : '无法开始授权'; setErr(msg); toast(msg, 'err') }
     finally { setStarting(false) }
   }
   const complete = async () => {
+    if (busy || !code.trim()) return
     setErr(''); setBusy(true)
-    try { await api.colab.authComplete(code.trim()); setUrl(''); setCode(''); setErr(''); toast('Colab 已连接', 'ok'); refresh() }
+    try { await api.colab.authComplete(code.trim()); setUrl(''); setCode(''); setErr(''); toast('Colab 已连接', 'ok'); await refresh() }
     catch (e) { const msg = e instanceof Error ? e.message : '授权失败'; setErr(msg); toast(msg, 'err') }
     finally { setBusy(false) }
   }
   const logout = async () => {
+    if (loggingOut) return
     if (!(await ask({ title: '断开 Google Colab？', body: '会清除本机保存的授权。正在运行的实例不会被释放。', ok: '断开', danger: true }))) return
-    try { await api.colab.logout(); await refresh() }
+    setLoggingOut(true)
+    try {
+      await api.colab.logout()
+      patchDraft({ runtimeEndpoint: undefined })
+      await refresh()
+    }
     catch (e) { toast(e instanceof Error ? e.message : '断开 Colab 失败', 'err') }
+    finally { setLoggingOut(false) }
   }
   return (
     <section className="sect" aria-label="Google Colab">
       <div className="row between">
         <h4><Zap size={16} />Google Colab</h4>
-        {c.authed && <button className="btn sm ghost" onClick={logout}><LogOut size={13} />断开</button>}
+        {c.authed && <button className="btn sm ghost" disabled={loggingOut} onClick={() => void logout()}><LogOut size={13} />断开</button>}
       </div>
       {c.authed ? (
         <>
@@ -116,15 +126,15 @@ function ColabAccount() {
       ) : (
         <>
           <p className="help">连接后即可申请 GPU。在新窗口完成授权，再回到这里粘贴授权码。如果需要代理，先到「网络」添加出口线路。</p>
-          {!url ? <button className="btn primary" disabled={starting} onClick={start}>{starting ? '正在生成…' : '连接 Google 账号'}</button> : (
+          {!url ? <button className="btn primary" disabled={starting} onClick={() => void start()}>{starting ? '正在生成…' : '连接 Google 账号'}</button> : (
             <>
               <div className="row">
                 <input type="text" value={code} aria-label="Google 授权码" placeholder="粘贴授权码" onChange={e => { setCode(e.target.value); if (err) setErr('') }} />
-                <button className="btn primary" disabled={!code.trim() || busy} onClick={complete}>{busy ? '验证中…' : '完成'}</button>
+                <button className="btn primary" disabled={!code.trim() || busy} onClick={() => void complete()}>{busy ? '验证中…' : '完成'}</button>
               </div>
               <div className="row wrap">
                 <a className="btn sm ghost" href={url} target="_blank" rel="noopener noreferrer">打开授权页<ExternalLink size={13} /></a>
-                <button className="btn sm ghost" disabled={starting || busy} onClick={start}>重新获取链接</button>
+                <button className="btn sm ghost" disabled={starting || busy} onClick={() => void start()}>重新获取链接</button>
               </div>
             </>
           )}
@@ -144,9 +154,11 @@ function GrabBox() {
   const allPx = useStore(s => s.pollAllProxies)
   const [submitting, setSubmitting] = useState(false)
   const [canceling, setCanceling] = useState(false)
+  const [releasing, setReleasing] = useState(false)
   const open = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
   const refresh = useStore(s => s.refresh)
+  const patchDraft = useStore(s => s.patchDraft)
   const ask = useConfirm(s => s.ask)
   if (!st || !cfg) return null
   const c = st.colab
@@ -169,6 +181,7 @@ function GrabBox() {
     setPool(next)
   }
   const grab = async () => {
+    if (submitting) return
     setSubmitting(true)
     try {
       await api.colab.grab(grabOptions(useStore.getState()))
@@ -178,15 +191,24 @@ function GrabBox() {
     finally { setSubmitting(false) }
   }
   const stopGrab = async () => {
+    if (canceling) return
     setCanceling(true)
     try { await api.colab.cancelGrab(); await refresh() }
     catch (e) { toast(e instanceof Error ? e.message : '停止抢卡失败', 'err') }
     finally { setCanceling(false) }
   }
   const release = async () => {
+    if (releasing) return
     if (!(await ask({ title: '释放全部算力？', body: '会停止所有运行中的任务、清空队列并关闭所有 Colab 实例。', ok: '释放', danger: true }))) return
-    try { await api.release(); toast('正在释放', 'ok'); await refresh() }
+    setReleasing(true)
+    try {
+      await api.release()
+      patchDraft({ runtimeEndpoint: undefined })
+      toast('正在释放', 'ok')
+      await refresh()
+    }
     catch (e) { toast(e instanceof Error ? e.message : '释放失败', 'err') }
+    finally { setReleasing(false) }
   }
   return (
     <section className="sect" aria-label="算力">
@@ -251,9 +273,9 @@ function GrabBox() {
         <Toggle on={allPx} disabled={grabbing} onChange={v => { lsSet(LS_KEYS.pollpx, v); useStore.setState({ pollAllProxies: v }) }}>每轮换遍所有出口</Toggle>
       </div>
       <div className="row wrap">
-        <button className="btn primary grow-btn" disabled={!c.authed || !pool.length || grabbing || !!st.current} onClick={grab}>{grabbing ? <><span className="spinner" />正在抢卡</> : waiting ? '继续抢卡' : '开始抢卡'}</button>
-        {progress && <button className="btn" disabled={canceling} onClick={stopGrab}>停止抢卡</button>}
-        <button className="btn danger" disabled={!c.any_running && st.phase !== 'starting'} onClick={release}><Power size={14} />释放全部</button>
+        <button className="btn primary grow-btn" disabled={!c.authed || !pool.length || grabbing || !!st.current} onClick={() => void grab()}>{grabbing ? <><span className="spinner" />正在抢卡</> : waiting ? '继续抢卡' : '开始抢卡'}</button>
+        {progress && <button className="btn" disabled={canceling} onClick={() => void stopGrab()}>停止抢卡</button>}
+        <button className="btn danger" disabled={releasing || (!c.any_running && st.phase !== 'starting')} onClick={() => void release()}><Power size={14} />释放全部</button>
       </div>
     </section>
   )
@@ -263,12 +285,19 @@ function IdleBox() {
   const st = useStore(s => s.status)
   const toast = useStore(s => s.toast)
   const refresh = useStore(s => s.refresh)
+  const [busy, setBusy] = useState(false)
   if (!st) return null
-  const set = async (m: number) => { try { await api.setIdle(m); toast(m ? `空闲 ${m} 分钟后释放` : '已设为一直持有', 'ok'); refresh() } catch (e) { toast(e instanceof Error ? e.message : '设置失败', 'err') } }
+  const set = async (m: number) => {
+    if (busy) return
+    setBusy(true)
+    try { await api.setIdle(m); toast(m ? `空闲 ${m} 分钟后释放` : '已设为一直持有', 'ok'); await refresh() }
+    catch (e) { toast(e instanceof Error ? e.message : '设置失败', 'err') }
+    finally { setBusy(false) }
+  }
   return (
     <section className="sect">
       <h4><Timer size={16} />空闲释放</h4>
-      <div className="idle-times">{IDLE.map(m => <button key={m} className={cx('chip', st.idle_minutes === m && 'on')} aria-pressed={st.idle_minutes === m} aria-describedby={m === 0 ? 'idle-billing' : undefined} onClick={() => set(m)}>{m ? `${m} 分钟` : '一直持有'}</button>)}</div>
+      <div className="idle-times">{IDLE.map(m => <button key={m} disabled={busy} className={cx('chip', st.idle_minutes === m && 'on')} aria-pressed={st.idle_minutes === m} aria-describedby={m === 0 ? 'idle-billing' : undefined} onClick={() => void set(m)}>{m ? `${m} 分钟` : '一直持有'}</button>)}</div>
       <p className="help" id="idle-billing">{st.idle_minutes !== 0 && '没有任务时开始倒计时，到期自动释放实例。'}选择「一直持有」后，空闲时仍会计费，需手动释放实例。</p>
     </section>
   )
@@ -295,6 +324,7 @@ function DshBox() {
   const ask = useConfirm(s => s.ask)
   const [saving, setSaving] = useState(false)
   const [rotating, setRotating] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [copied, setCopied] = useState('')
   useEffect(() => { void loadDsh() }, [loadDsh])
 
@@ -315,7 +345,15 @@ function DshBox() {
     }
   }
 
+  const refreshStatus = async () => {
+    if (refreshing) return
+    setRefreshing(true)
+    try { await loadDsh() }
+    finally { setRefreshing(false) }
+  }
+
   const select = async (next: string) => {
+    if (saving) return
     const [provider, ...rest] = next.split('::')
     const model = rest.join('::')
     if (!provider || !model) return
@@ -331,6 +369,7 @@ function DshBox() {
   }
 
   const rotate = async () => {
+    if (rotating) return
     if (dsh?.connected && !(await ask({
       title: '重置配对码？',
       body: '重置后当前已连接的助手端会断开，需要在助手端插件设置中填入新配对码。',
@@ -353,7 +392,7 @@ function DshBox() {
     <section className="sect" aria-label="助手端连接与模型">
       <div className="row between wrap">
         <h4><Blocks size={16} />助手端连接与模型</h4>
-        <button type="button" className="btn sm ghost" onClick={() => void loadDsh()}><RefreshCw size={13} />刷新状态</button>
+        <button type="button" className="btn sm ghost" disabled={refreshing} onClick={() => void refreshStatus()}><RefreshCw size={13} />刷新状态</button>
       </div>
       {!dsh?.connected && <p className="help">在 DeepSeek Harness 安装桥接插件，填入下方地址与配对码，即可使用助手端的模型、扩展和技能。</p>}
       <div className="kv">
@@ -447,7 +486,14 @@ function HfBox() {
   const toast = useStore(s => s.toast)
   const refresh = useStore(s => s.refresh)
   const [v, setV] = useState('')
-  const save = async (t: string) => { try { await api.colab.hfToken(t); toast(t ? 'HF Token 已保存' : 'HF Token 已清除', 'ok'); setV(''); refresh() } catch (e) { toast(e instanceof Error ? e.message : '保存失败', 'err') } }
+  const [busy, setBusy] = useState(false)
+  const save = async (t: string) => {
+    if (busy) return
+    setBusy(true)
+    try { await api.colab.hfToken(t); toast(t ? 'HF Token 已保存' : 'HF Token 已清除', 'ok'); setV(''); await refresh() }
+    catch (e) { toast(e instanceof Error ? e.message : '保存失败', 'err') }
+    finally { setBusy(false) }
+  }
   return (
     <section className="sect">
       <div className="row between wrap">
@@ -457,8 +503,8 @@ function HfBox() {
       <p className="help">下载受限模型时需要。密钥仅保存在服务器上，保存后不再显示。</p>
       <div className="row">
         <input aria-label="Hugging Face Token" type="password" value={v} placeholder="hf_..." autoComplete="off" onChange={e => setV(e.target.value)} />
-        <button className="btn sm" disabled={!v.trim()} onClick={() => save(v.trim())}>保存</button>
-        {set && <button className="btn sm ghost" onClick={() => save('')}>清除</button>}
+        <button className="btn sm" disabled={busy || !v.trim()} onClick={() => void save(v.trim())}>保存</button>
+        {set && <button className="btn sm ghost" disabled={busy} onClick={() => void save('')}>清除</button>}
       </div>
     </section>
   )
@@ -468,7 +514,11 @@ function StorageBox() {
   const storage = useStore(s => s.storage)
   const rev = useStore(s => s.roundsRev)
   const open = useStore(s => s.openSheet)
-  useEffect(() => { api.storage().then(s => useStore.setState({ storage: s })).catch(() => {}) }, [rev])
+  useEffect(() => {
+    let active = true
+    api.storage().then(s => { if (active) useStore.setState({ storage: s }) }).catch(() => {})
+    return () => { active = false }
+  }, [rev])
   if (!storage) return null
   const used = storage.disk_total_bytes - storage.disk_free_bytes
   const pct = storage.disk_total_bytes ? used / storage.disk_total_bytes * 100 : 0

@@ -12,10 +12,28 @@ from typing import Protocol
 
 if __package__:
     from . import h3_telemetry, qwen_image
-    from .memory_planner import Candidate, GIB, Resources, Stage, available_memory, fastest_feasible, reject_stage
+    from .memory_planner import (
+        Candidate,
+        GIB,
+        Resources,
+        Stage,
+        available_memory,
+        collect_storage_bytes,
+        fastest_feasible,
+        reject_stage,
+    )
 else:  # Uploaded as sibling modules under /content on Colab.
     import h3_telemetry, qwen_image
-    from memory_planner import Candidate, GIB, Resources, Stage, available_memory, fastest_feasible, reject_stage
+    from memory_planner import (
+        Candidate,
+        GIB,
+        Resources,
+        Stage,
+        available_memory,
+        collect_storage_bytes,
+        fastest_feasible,
+        reject_stage,
+    )
 
 
 SPOOL = Path("/content/offload_cache/image")
@@ -45,16 +63,7 @@ class Component:
 
 
 def _storages(module, *, recurse=True, device=None):
-    sizes = {}
-    for tensor in chain(module.parameters(recurse=recurse), module.buffers(recurse=recurse)):
-        if tensor.is_meta or (device is not None and tensor.device.type != device):
-            continue
-        try:
-            storage = tensor.untyped_storage()
-            sizes[(tensor.device, storage.data_ptr())] = storage.nbytes()
-        except (RuntimeError, NotImplementedError):
-            sizes[id(tensor)] = tensor.numel() * tensor.element_size()
-    return sizes
+    return collect_storage_bytes(module, recurse=recurse, device=device)
 
 
 def describe_component(name, module):
@@ -311,7 +320,10 @@ def _apply(pipe, profile, mode, device="cuda"):
                 continue
             kwargs = {"num_blocks_per_group": 1} if c.group == "block_level" else {}
             if mode == "group_disk" and c.disk_safe:
-                kwargs["offload_to_disk_path"] = str(SPOOL / name)
+                disk_dir = SPOOL / name
+                shutil.rmtree(disk_dir, ignore_errors=True)
+                disk_dir.mkdir(parents=True, exist_ok=True)
+                kwargs["offload_to_disk_path"] = str(disk_dir)
             apply_group_offloading(mod, onload_device=torch.device(device), offload_device=torch.device("cpu"),
                                    offload_type=c.group, **kwargs)
 

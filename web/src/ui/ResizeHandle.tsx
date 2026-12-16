@@ -25,6 +25,24 @@ export const PANEL_SPECS: Readonly<Record<ResizablePanelId, PanelSpec>> = {
   drawer: { cssVar: '--drawer-w', min: 380, max: 920, minRemainder: 64 },
 }
 
+let activeResizeOwner: symbol | null = null
+
+function claimResizing(owner: symbol) {
+  activeResizeOwner = owner
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.resizing = 'true'
+  }
+}
+
+function releaseResizing(owner: symbol) {
+  if (activeResizeOwner === owner) {
+    activeResizeOwner = null
+    if (typeof document !== 'undefined') {
+      delete document.documentElement.dataset.resizing
+    }
+  }
+}
+
 type SavedWidths = Partial<Record<ResizablePanelId, number>>
 
 function readSavedWidths(): SavedWidths {
@@ -261,7 +279,21 @@ export function ResizeHandle({
 }) {
   const spec = PANEL_SPECS[panel]
   const handleRef = useRef<HTMLDivElement>(null)
-  const dragRef = useRef<{ startX: number; startWidth: number; pointerId: number } | null>(null)
+  const dragRef = useRef<{
+    startX: number
+    startWidth: number
+    lastWidth: number
+    pointerId: number
+    owner: symbol
+  } | null>(null)
+  const resetRafRef = useRef<number | null>(null)
+  const getMaxWidthRef = useRef(getMaxWidth)
+  getMaxWidthRef.current = getMaxWidth
+  const onResizeRef = useRef(onResize)
+  onResizeRef.current = onResize
+  const onResizeEndRef = useRef(onResizeEnd)
+  onResizeEndRef.current = onResizeEnd
+
   const [dragging, setDragging] = useState(false)
   const [currentWidth, setCurrentWidth] = useState<number>(() => {
     const saved = readSavedWidths()[panel]
@@ -278,37 +310,124 @@ export function ResizeHandle({
 
   const effectiveMaxWidth = () => {
     const base = panelMaxWidth(panel)
-    if (!getMaxWidth) return base
-    return Math.max(spec.min, Math.min(base, Math.floor(getMaxWidth())))
+    const custom = getMaxWidthRef.current?.()
+    if (custom === undefined || !Number.isFinite(custom)) return base
+    return Math.max(spec.min, Math.min(base, Math.floor(custom)))
+  }
+
+  const [maxWidth, setMaxWidth] = useState<number>(() => effectiveMaxWidth())
+
+  const cancelResetRaf = () => {
+    if (resetRafRef.current !== null) {
+      cancelAnimationFrame(resetRafRef.current)
+      resetRafRef.current = null
+    }
+  }
+
+  const updateMaxWidth = () => {
+    const next = effectiveMaxWidth()
+    setMaxWidth(prev => (prev === next ? prev : next))
   }
 
   useLayoutEffect(() => {
     syncSavedPanelWidths()
-    setCurrentWidth(measureWidth())
+    const measured = measureWidth()
+    setCurrentWidth(prev => (prev === measured ? prev : measured))
+    updateMaxWidth()
     return () => {
       requestAnimationFrame(() => syncSavedPanelWidths())
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panel])
 
+  useEffect(() => {
+    const update = () => {
+      updateMaxWidth()
+      if (!dragRef.current) {
+        const measured = measureWidth()
+        setCurrentWidth(prev => (prev === measured ? prev : measured))
+      }
+    }
+    window.addEventListener('resize', update)
+    const host = targetRef?.current ?? handleRef.current?.parentElement
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
+    if (ro) {
+      if (host) ro.observe(host)
+      ro.observe(document.documentElement)
+    }
+    const mo = typeof MutationObserver !== 'undefined' && host
+      ? new MutationObserver(update)
+      : null
+    if (mo && host) {
+      mo.observe(host, { attributes: true, attributeFilter: ['style', 'data-dock', 'class'] })
+    }
+    return () => {
+      window.removeEventListener('resize', update)
+      ro?.disconnect()
+      mo?.disconnect()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panel, targetRef])
+
   const commit = (width: number, persist: boolean, startWidth: number) => {
-    const clamped = clampPanelWidth(panel, width, undefined, getMaxWidth?.())
+    const clamped = clampPanelWidth(panel, width, undefined, getMaxWidthRef.current?.())
     if (window.innerWidth > MOBILE_BREAKPOINT) setCssVar(panel, clamped)
-    setCurrentWidth(clamped)
-    onResize?.(clamped, clamped - startWidth, startWidth)
+    setCurrentWidth(prev => (prev === clamped ? prev : clamped))
+    updateMaxWidth()
+    onResizeRef.current?.(clamped, clamped - startWidth, startWidth)
     if (persist) writeSavedWidth(panel, clamped)
     return clamped
   }
 
+  const finishDrag = (options: { clientX?: number; persist: boolean; unmount?: boolean }) => {
+    const active = dragRef.current
+    if (!active) return
+    dragRef.current = null
+    releaseResizing(active.owner)
+    const el = handleRef.current
+    if (el?.hasPointerCapture?.(active.pointerId)) {
+      try {
+        el.releasePointerCapture(active.pointerId)
+      } catch { /* capture already released */ }
+    }
+    if (options.unmount) return
+    setDragging(false)
+    const targetWidth = options.clientX !== undefined
+      ? (edge === 'right'
+        ? active.startWidth + (options.clientX - active.startX)
+        : active.startWidth - (options.clientX - active.startX))
+      : active.lastWidth
+    commit(targetWidth, options.persist, active.startWidth)
+    onResizeEndRef.current?.()
+  }
+
+  useEffect(() => {
+    if (!dragging) return
+    const onBlur = () => finishDrag({ persist: true })
+    window.addEventListener('blur', onBlur)
+    return () => window.removeEventListener('blur', onBlur)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dragging])
+
+  useEffect(() => () => {
+    cancelResetRaf()
+    finishDrag({ persist: false, unmount: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const reset = () => {
+    cancelResetRaf()
+    if (dragRef.current) finishDrag({ persist: false })
     const before = measureWidth()
     writeSavedWidth(panel, null)
     syncSavedPanelWidths()
-    requestAnimationFrame(() => {
+    resetRafRef.current = requestAnimationFrame(() => {
+      resetRafRef.current = null
       const after = measureWidth()
       setCurrentWidth(after)
-      onResize?.(after, after - before, before)
-      onResizeEnd?.()
+      updateMaxWidth()
+      onResizeRef.current?.(after, after - before, before)
+      onResizeEndRef.current?.()
     })
   }
 
@@ -316,13 +435,25 @@ export function ResizeHandle({
     if (event.button !== 0 || window.innerWidth <= MOBILE_BREAKPOINT) return
     event.preventDefault()
     event.stopPropagation()
+    cancelResetRaf()
+    if (dragRef.current) finishDrag({ persist: true })
     const startWidth = measureWidth()
+    const owner = Symbol(`resize:${panel}`)
     setCurrentWidth(startWidth)
-    dragRef.current = { startX: event.clientX, startWidth, pointerId: event.pointerId }
+    updateMaxWidth()
+    dragRef.current = {
+      startX: event.clientX,
+      startWidth,
+      lastWidth: startWidth,
+      pointerId: event.pointerId,
+      owner,
+    }
     setDragging(true)
-    document.documentElement.dataset.resizing = 'true'
+    claimResizing(owner)
     onResizeStart?.(startWidth)
-    event.currentTarget.setPointerCapture(event.pointerId)
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch { /* synthetic pointer events without active pointer */ }
   }
 
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -330,19 +461,7 @@ export function ResizeHandle({
     if (!active || active.pointerId !== event.pointerId) return
     const dx = event.clientX - active.startX
     const raw = edge === 'right' ? active.startWidth + dx : active.startWidth - dx
-    commit(raw, false, active.startWidth)
-  }
-
-  const finishDrag = (event: PointerEvent<HTMLDivElement>) => {
-    const active = dragRef.current
-    if (!active || active.pointerId !== event.pointerId) return
-    dragRef.current = null
-    setDragging(false)
-    delete document.documentElement.dataset.resizing
-    const dx = event.clientX - active.startX
-    const raw = edge === 'right' ? active.startWidth + dx : active.startWidth - dx
-    commit(raw, true, active.startWidth)
-    onResizeEnd?.()
+    active.lastWidth = commit(raw, false, active.startWidth)
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -379,7 +498,7 @@ export function ResizeHandle({
       aria-orientation="vertical"
       aria-label={label}
       aria-valuemin={spec.min}
-      aria-valuemax={effectiveMaxWidth()}
+      aria-valuemax={maxWidth}
       aria-valuenow={Math.round(currentWidth)}
       data-resize-panel={panel}
       data-resize-edge={edge}
@@ -387,8 +506,22 @@ export function ResizeHandle({
       className={cx('resize-handle', `resize-${edge}`, className)}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
-      onPointerUp={finishDrag}
-      onPointerCancel={finishDrag}
+      onPointerUp={event => {
+        if (dragRef.current?.pointerId === event.pointerId) {
+          finishDrag({ clientX: event.clientX, persist: true })
+        }
+      }}
+      onPointerCancel={event => {
+        if (dragRef.current?.pointerId === event.pointerId) {
+          finishDrag({ persist: true })
+        }
+      }}
+      onLostPointerCapture={event => {
+        if (dragRef.current?.pointerId === event.pointerId) {
+          finishDrag({ persist: true })
+        }
+      }}
+      onFocus={updateMaxWidth}
       onDoubleClick={event => {
         event.preventDefault()
         event.stopPropagation()

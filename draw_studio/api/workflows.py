@@ -1,37 +1,80 @@
+import hashlib
 import json
+import logging
 import math
 import re
+import sqlite3
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Request, WebSocket
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..errors import LlmError
-from ..workflows import agent_plugins
 from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
-from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
 from ..workflows.composer_sessions import sync_composer
+from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE
-from ..workflows.harness_errors import AgentErrorCode, HarnessError, host_disconnected_error
+from ..workflows.harness_errors import HarnessError, host_disconnected_error
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import (
-    MaskInput, MaskRecord, OPERATION_ID, Operation, OperationApproval, OperationList, RetryItems, SCOPE_KEY,
+    OPERATION_ID,
+    SCOPE_KEY,
+    MaskInput,
+    MaskRecord,
+    Operation,
+    OperationApproval,
+    OperationList,
+    RetryItems,
 )
 from ..workflows.shot_service import (
-    ComposerPrompt, ComposerWriteResult, Proposal, ProposalAction, RewriteInput, ShotEdit, ShotId, Shots, ShotWriteResult, Telemetry,
-    apply_composer, apply_shot_edits, read_shots, reject_proposal, rewrite_prompt, undo_change, undo_composer,
+    ComposerPrompt,
+    ComposerWriteResult,
+    Proposal,
+    ProposalAction,
+    RewriteInput,
+    ShotId,
+    Shots,
+    ShotWriteResult,
+    Telemetry,
+    apply_composer,
+    apply_shot_edits,
+    read_shots,
+    reject_proposal,
+    rewrite_prompt,
+    undo_change,
+    undo_composer,
 )
-
 from . import responses
-from .core import IMAGE_BODY, Raw, State, flag, image_type, media_file, media_route, readable
+from .core import IMAGE_BODY, Raw, State, image_type, media_file, media_route, readable
+from .error_models import ErrorCode
+from .requests.workflows import (
+    CreateRunInput,
+    RetryStepInput,
+    ShotEditsInput,
+    StartRunInput,
+    StepOutputInput,
+    UpdateRunInput,
+    WorkflowDraftInput,
+    WorkflowTemplateInput,
+)
 
 router = APIRouter(prefix="/api/workflows", tags=["工作流"])
 re_composer = re.compile(r"cr_[a-f0-9]{32}").fullmatch
+_log = logging.getLogger(__name__)
+
+
+def _snapshot_revision(value: Any) -> str:
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _public_run(run: dict[str, Any]) -> dict[str, Any]:
+    return {**run, "editor_revision": editor_revision(run)}
 
 
 class AssetInfo(BaseModel):
@@ -52,21 +95,27 @@ class AssetUpload(BaseModel):
 
 
 class AgentMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     role: Literal["user", "assistant"]
     text: str = Field(max_length=3000)
 
 
 class AgentCommandCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=120)
     args: str = Field(default="", max_length=2000)
     source: str = Field(default="command", max_length=80)
 
 
 class AgentTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     message: str = Field(max_length=4000)
     images: list[ChatImageUpload | ChatImageRef] = Field(default_factory=list, max_length=MAX_IMAGES)
     history: list[AgentMessage] = Field(default_factory=list, max_length=12)
-    workflow: dict
+    workflow: WorkflowDraftInput
     topic: str = Field(default="", max_length=2000)
     selected_step: str = Field(default="", max_length=48)
     selected_shot: ShotId | None = None
@@ -89,16 +138,30 @@ class AgentTurn(BaseModel):
         return value
 
 
+class TimelineTool(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    op: Any = None
+    ok: bool | None = None
+    call_id: str | None = None
+    code: ErrorCode | None = None
+
+
 class ExchangeContent(BaseModel):
     id: str
     user: str
     answer: str
-    tools: list[dict]
+    tools: list[TimelineTool]
     proposals: list[Proposal] = Field(default_factory=list)
     operation_id: str | None = None
     operation_ids: list[str] = Field(default_factory=list)
     attachments: list[ChatImageRef] = Field(default_factory=list)
     created_run_id: str | None = None
+    editor_saved: bool | None = None
+    editor_conflict: bool | None = None
+    editor_revision: str | None = None
+    editor_error_code: ErrorCode | None = None
 
 
 class AgentExchange(ExchangeContent):
@@ -137,7 +200,7 @@ class TimelineQuestionBatch(BaseModel):
 
 
 class TimelineEditorSnapshot(BaseModel):
-    workflow: dict
+    workflow: responses.WorkflowDefinition
     topic: str = ""
 
 
@@ -150,7 +213,7 @@ class TimelineExchange(ExchangeContent):
     state: Literal["working", "done", "error", "stopped"]
     instructions: str | None = None
     images: list[str] = Field(default_factory=list)
-    error_code: AgentErrorCode | None = None
+    error_code: ErrorCode | None = None
     step_id: str | None = None
     background: bool = False
     questions: list[TimelineQuestionBatch] = Field(default_factory=list)
@@ -161,9 +224,12 @@ class TimelineExchange(ExchangeContent):
 class ConversationTimeline(BaseModel):
     exchanges: list[TimelineExchange]
     writing: bool = False
+    revision: str | None = None
 
 
 class InterruptTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     turn_id: str = Field(pattern="^[a-f0-9]{32}$")
 
 
@@ -278,6 +344,8 @@ class AgentSession(BaseModel):
 
 
 class AgentSessionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     scope: str = Field(min_length=1, max_length=80)
     workspace: Literal["workflow", "image", "video"] = "workflow"
     run_id: str | None = Field(default=None, max_length=80)
@@ -291,8 +359,8 @@ class AgentSessionList(BaseModel):
 
 
 class AgentConversationDeleteResult(BaseModel):
-    deleted: bool = True
-    next_active: AgentSession | None = None
+    deleted: bool
+    next_active: AgentSession | None
 
 
 def _valid_conversation_key(key: str) -> bool:
@@ -311,8 +379,8 @@ def _hydrate_session(s: State, row: dict) -> dict:
     try:
         ops = s.operations.list(key, 20)
         active_ops = sum(1 for op in ops if op.get("state") in {"awaiting_approval", "queued", "running"})
-    except Exception:
-        pass
+    except (sqlite3.Error, OSError, HarnessError):
+        _log.debug("Failed to count active operations for session %s", key, exc_info=True)
     return {
         **row,
         "running": s.harness_sessions.is_turn_active(key),
@@ -321,45 +389,11 @@ def _hydrate_session(s: State, row: dict) -> dict:
 
 
 class DshModelSelect(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     provider: str = Field(min_length=1, max_length=120)
     model: str = Field(min_length=1, max_length=200)
     reasoning_effort: str | None = None
-
-
-class PluginAction(BaseModel):
-    action: Literal["install", "enable", "disable", "remove"]
-
-
-class AgentPlugin(BaseModel):
-    id: str
-    name: str
-    version: str
-    description: str
-    tool: str
-    installed: bool
-    enabled: bool
-
-
-class AgentInventory(BaseModel):
-    builtin_tools: dict[str, str]
-    plugin: AgentPlugin
-    web_url: str | None = None
-    running: bool = False
-    preset: str = ""
-    plugins: list[DshPluginItem] = Field(default_factory=list)
-    skills: list[DshSkillItem] = Field(default_factory=list)
-
-
-@readable(router, "/agent/plugins", response_model=AgentInventory)
-def agent_plugin_list(s: State):
-    return agent_plugins.inventory(s.root, getattr(s, "dsh", None))
-
-
-@router.post("/agent/plugins/{package}", response_model=AgentInventory, deprecated=True)
-def agent_plugin_action(package: str, body: PluginAction, s: State):
-    if package not in {"colabreel", "colabreel-dsh-plugin", agent_plugins.TOOL}:
-        raise HarnessError("invalid_argument")
-    raise HarnessError("plugin_unavailable")
 
 
 @router.websocket("/agent/dsh/bridge")
@@ -384,6 +418,8 @@ class AgentSettings(BaseModel):
 
 
 class AgentSettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     auto_confirm: bool | None = None
     auto_confirm_held_only: bool | None = None
 
@@ -408,22 +444,40 @@ def _seed_scope_session_if_needed(s: State, scope: str) -> None:
         return
     if s.harness_store.list_sessions(scope=scope, limit=1):
         return
-    exchanges = recent_exchanges(s.root, scope)
-    if not exchanges:
-        return
-    last = exchanges[-1]
-    workspace = "image" if COMPOSER_KEY.fullmatch(scope) else "workflow"
-    run_id = scope if RUN_ID_RE.fullmatch(scope) and s.workflows.get_run(scope) else None
-    s.harness_store.ensure_session(
-        key=scope,
-        scope=scope,
-        workspace=workspace,
-        run_id=run_id,
-        title=exchanges[0].get("user", "")[:48],
-        message_count=len(exchanges),
-        preview=last.get("answer", ""),
-        activate=True,
-    )
+    sessions = s.harness_sessions
+    with sessions.lock:
+        if sessions._deleting.get(scope, 0) > 0:
+            return
+        del_gen_before = sessions._deleted_generations.get(scope, 0)
+    with sessions.finalization_gate(scope):
+        with sessions.lock:
+            if sessions._deleting.get(scope, 0) > 0:
+                return
+            if sessions._deleted_generations.get(scope, 0) != del_gen_before:
+                return
+        if s.harness_store.list_sessions(scope=scope, limit=1):
+            return
+        exchanges = recent_exchanges(s.root, scope)
+        if not exchanges:
+            return
+        last = exchanges[-1]
+        workspace = "image" if COMPOSER_KEY.fullmatch(scope) else "workflow"
+        run_id = scope if RUN_ID_RE.fullmatch(scope) and s.workflows.get_run(scope) else None
+        with sessions.lock:
+            if sessions._deleting.get(scope, 0) > 0:
+                return
+            if sessions._deleted_generations.get(scope, 0) != del_gen_before:
+                return
+        s.harness_store.ensure_session(
+            key=scope,
+            scope=scope,
+            workspace=workspace,
+            run_id=run_id,
+            title=exchanges[0].get("user", "")[:48],
+            message_count=len(exchanges),
+            preview=last.get("answer", ""),
+            activate=True,
+        )
 
 
 @readable(router, "/agent/sessions", response_model=AgentSessionList)
@@ -492,11 +546,23 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
         exchanges = [row for row in exchanges if row["state"] == "done"]
     for row in exchanges:
         ids = row.get("proposal_ids")
-        row["proposals"] = [store.public_proposal(proposal) for pid in ids[-2:] if isinstance(pid, str)
-                            and (proposal := store.get_proposal(pid)) and proposal["scope_key"] == key] if isinstance(ids, list) else []
+        row["proposals"] = (
+            [
+                store.public_proposal(proposal)
+                for pid in ids[-2:]
+                if isinstance(pid, str)
+                and (proposal := store.get_proposal(pid))
+                and proposal["scope_key"] == key
+            ]
+            if isinstance(ids, list)
+            else []
+        )
         if "operation_ids" not in row and (operation_id := row.get("operation_id")):
             row["operation_ids"] = [operation_id]
-    return {"exchanges": exchanges, "writing": writing} if timeline else {"exchanges": exchanges}
+    if timeline:
+        payload = {"exchanges": exchanges, "writing": writing}
+        return {**payload, "revision": _snapshot_revision(payload)}
+    return {"exchanges": exchanges}
 
 
 @readable(router, "/agent/conversations/{key}", response_model=AgentConversation)
@@ -505,6 +571,8 @@ def agent_conversation(key: str, s: State):
 
 
 class ComposerSync(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     claim: bool = False
     client: str = Field(pattern=r"^[a-f0-9]{32}$")
     workspace: Literal["image", "video"]
@@ -545,10 +613,11 @@ def conversation_image(key: str, image_id: ImageId, request: Request, s: State):
 def delete_agent_conversation(key: str, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
-    if s.harness_sessions.is_turn_active(key):
-        raise HarnessError("session_busy")
-    s.harness_sessions.forget(s.root, key, on_forget=s.dsh.forget)
-    active = s.harness_store.delete_session(key)
+    with s.harness_sessions.deletion_guard((key,)):
+        s.harness_sessions.forget(s.root, key)
+        active = s.harness_store.delete_session(key)
+    if getattr(s, "dsh", None) is not None:
+        s.dsh.forget(key)
     return {"deleted": True, "next_active": _hydrate_session(s, active) if active else None}
 
 
@@ -566,17 +635,36 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
 def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
-    return s.dsh.answer_question(key, body.turn_id, body.request_id,
-                                 [answer.model_dump(exclude_none=True) for answer in body.answers])
+    return s.dsh.answer_question(
+        key,
+        body.turn_id,
+        body.request_id,
+        [answer.model_dump(exclude_none=True) for answer in body.answers],
+    )
 
 
-@router.post("/agent/turn", response_class=StreamingResponse, responses={200: {
-    "description": "逐行 JSON 事件（started、session、tool、text_delta、question、question_resolved、heartbeat、done 或 error）",
-    "content": {"application/x-ndjson": {}},
-}})
+@router.post(
+    "/agent/turn",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "逐行 JSON 事件（started、session、tool、text_delta、question、question_resolved、heartbeat、done 或 error）",
+            "content": {
+                "application/x-ndjson": {
+                    "schema": {"type": "string"},
+                    "x-ndjson-item": {"$ref": "#/components/schemas/AgentEvent"},
+                }
+            },
+        }
+    },
+)
 def agent_turn(body: AgentTurn, s: State):
-    if ((not body.message.strip() and not body.images) or (body.command and body.images)
-            or len(json.dumps(body.workflow, ensure_ascii=False, allow_nan=False)) > DRAFT_SIZE_MAX):
+    raw = body.workflow.model_dump(exclude_unset=True, by_alias=True)
+    if (
+        (not body.message.strip() and not body.images)
+        or (body.command and body.images)
+        or len(json.dumps(raw, ensure_ascii=False, allow_nan=False)) > DRAFT_SIZE_MAX
+    ):
         raise HarnessError("invalid_argument")
     if body.run_id is not None and (not RUN_ID_RE.fullmatch(body.run_id) or body.draft_id is not None):
         raise HarnessError("invalid_argument")
@@ -589,12 +677,14 @@ def agent_turn(body: AgentTurn, s: State):
         key = body.conversation_key
     else:
         key = scope_key
-    raw = body.workflow
     if raw.get("steps") == [] and not body.run_id:
-        wf = {"name": str(raw.get("name") or "工作流")[:80], "steps": [],
-              "description": str(raw.get("description") or "")[:400],
-              "default_topic": str(raw.get("default_topic") or "")[:600],
-              "variables": workflow_variables(raw.get("variables", {}))}
+        wf = {
+            "name": str(raw.get("name") or "工作流")[:80],
+            "steps": [],
+            "description": str(raw.get("description") or "")[:400],
+            "default_topic": str(raw.get("default_topic") or "")[:600],
+            "variables": workflow_variables(raw.get("variables") or {}),
+        }
     else:
         wf = normalize_workflow_def({**raw, "id": ""}, validate_graph=False)
     wf.update(id=str(raw.get("id") or "")[:80], builtin=bool(raw.get("builtin")))
@@ -607,9 +697,9 @@ def agent_turn(body: AgentTurn, s: State):
         revision = editor_revision(saved)
         stored = saved["workflow"]
         normalized = normalize_workflow_def({**stored, "id": ""}, validate_graph=False)
-        if editor_value({"topic": body.topic.strip(), "workflow": wf}) != editor_value({
-            "topic": saved["topic"], "workflow": normalized,
-        }):
+        if editor_value({"topic": body.topic.strip(), "workflow": wf}) != editor_value(
+            {"topic": saved["topic"], "workflow": normalized}
+        ):
             raise HarnessError("revision_conflict", details={"current_revision": revision})
         normalized.update(id=stored["id"], builtin=bool(stored.get("builtin")))
         snapshot = {"workflow": normalized, "topic": saved["topic"]}
@@ -630,9 +720,17 @@ def agent_turn(body: AgentTurn, s: State):
         raise HarnessError("model_unconfigured")
     if body.workspace != "workflow" and (body.run_id or body.selected_step or body.selected_shot):
         raise HarnessError("invalid_argument")
-    editor = EditorTools(s, snapshot, selected=body.selected_step, run_id=body.run_id, scope=key, revision=revision,
-                         workspace=body.workspace, selected_shot=body.selected_shot,
-                         composer=body.composer.model_dump(exclude_none=True) if body.composer else None)
+    editor = EditorTools(
+        s,
+        snapshot,
+        selected=body.selected_step,
+        run_id=body.run_id,
+        scope=key,
+        revision=revision,
+        workspace=body.workspace,
+        selected_shot=body.selected_shot,
+        composer=body.composer.model_dump(exclude_none=True) if body.composer else None,
+    )
 
     editor.composer_client = body.composer_client
     cmd = body.command.model_dump() if body.command else None
@@ -652,14 +750,21 @@ def agent_turn(body: AgentTurn, s: State):
         ):
             yield json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n"
 
-    return StreamingResponse(stream(), media_type="application/x-ndjson",
-                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    return StreamingResponse(
+        stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @readable(router, "/agent/operations", response_model=OperationList)
-def list_operations(s: State, scope_key: Annotated[str | None, Query(pattern="^" + SCOPE_KEY + "$")] = None,
-                    limit: Annotated[int, Query(ge=1, le=50)] = 24):
-    return {"operations": s.operations.list(scope_key, limit)}
+def list_operations(
+    s: State,
+    scope_key: Annotated[str | None, Query(pattern="^" + SCOPE_KEY + "$")] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 24,
+):
+    ops = s.operations.list(scope_key, limit)
+    return {"operations": ops, "revision": _snapshot_revision(ops)}
 
 
 OperationId = Annotated[str, Path(pattern="^" + OPERATION_ID + "$")]
@@ -671,14 +776,32 @@ def get_operation(operation_id: OperationId, s: State):
 
 
 @router.post("/agent/operations/{operation_id}/approve", response_model=Operation)
-def approve_operation(operation_id: OperationId, s: State, body: OperationApproval = Body(default_factory=OperationApproval)):
-    return s.operations.approve(operation_id, grab=body.grab, wait_for_gpu=body.wait_for_gpu, held_only=body.held_only)
+def approve_operation(
+    operation_id: OperationId,
+    s: State,
+    body: OperationApproval = Body(default_factory=OperationApproval),
+):
+    return s.operations.approve(
+        operation_id,
+        grab=body.grab,
+        wait_for_gpu=body.wait_for_gpu,
+        held_only=body.held_only,
+    )
 
 
 @router.post("/agent/operations/{operation_id}/retry-failed", response_model=Operation)
-def retry_operation(operation_id: OperationId, s: State, body: RetryItems = Body(default_factory=RetryItems)):
-    return s.operations.retry(operation_id, body.item_keys, grab=body.grab, wait_for_gpu=body.wait_for_gpu,
-                              held_only=body.held_only)
+def retry_operation(
+    operation_id: OperationId,
+    s: State,
+    body: RetryItems = Body(default_factory=RetryItems),
+):
+    return s.operations.retry(
+        operation_id,
+        body.item_keys,
+        grab=body.grab,
+        wait_for_gpu=body.wait_for_gpu,
+        held_only=body.held_only,
+    )
 
 
 @router.post("/agent/operations/{operation_id}/cancel", response_model=Operation)
@@ -721,7 +844,9 @@ def rewrite_shots(run_id: str, step_id: str, body: InlineRewrite, s: State):
             raise HarnessError("not_found")
         key = s.harness_store.prompt_session(run_id, "workflow", run_id, body.conversation_key)
         with s.harness_sessions.track_shot_rewrite(key):
-            proposal = rewrite_prompt(s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model)
+            proposal = rewrite_prompt(
+                s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model
+            )
         metrics.observe({**call, "ok": True, "_proposal_id": proposal["proposal_id"]})
         return proposal
     except HarnessError as exc:
@@ -736,7 +861,11 @@ UndoId = Annotated[str, Path(pattern=r"^un_[a-f0-9]{24}$")]
 
 
 @router.post("/agent/proposals/{proposal_id}/apply", response_model=ShotWriteResult)
-def adopt_proposal(proposal_id: ProposalId, s: State, body: ProposalAction = Body(default_factory=ProposalAction)):
+def adopt_proposal(
+    proposal_id: ProposalId,
+    s: State,
+    body: ProposalAction = Body(default_factory=ProposalAction),
+):
     return apply_shot_edits(s, proposal_id=proposal_id, atomicity=body.atomicity)
 
 
@@ -771,8 +900,8 @@ def workflows(s: State) -> responses.WorkflowCatalog:
 
 
 @router.post("")
-def save_template(body: dict, s: State) -> responses.SavedWorkflow:
-    workflow, custom = s.workflows.save_workflow(body)
+def save_template(body: WorkflowTemplateInput, s: State) -> responses.SavedWorkflow:
+    workflow, custom = s.workflows.save_workflow(body.model_dump(exclude_unset=True, by_alias=True))
     return {"ok": True, "workflow": workflow, "custom": custom}
 
 
@@ -782,10 +911,13 @@ def list_runs(s: State) -> responses.WorkflowRuns:
 
 
 @router.post("/runs", status_code=201)
-def create_run(body: dict, s: State) -> responses.UpdatedRun:
-    run = s.workflows.create_run(body)
+def create_run(
+    s: State,
+    body: CreateRunInput = Body(default_factory=CreateRunInput),
+) -> responses.UpdatedRun:
+    run = s.workflows.create_run(body.model_dump(exclude_unset=True, by_alias=True))
     s.harness_store.bind_scope_run_id(run["id"])
-    return {"ok": True, "run": run}
+    return {"ok": True, "run": _public_run(run)}
 
 
 @readable(router, "/runs/{run_id}")
@@ -793,61 +925,87 @@ def get_run(run_id: str, s: State) -> responses.RunResult:
     run = s.workflows.get_run(run_id)
     if not run:
         raise HTTPException(404, "工作流运行记录不存在")
-    return {"run": run}
+    return {"run": _public_run(run)}
 
 
 @router.patch("/runs/{run_id}")
-def update_run(run_id: str, body: dict, s: State) -> responses.UpdatedRun:
-    return {"ok": True, "run": s.workflows.update_run_config(run_id, body)}
+def update_run(run_id: str, body: UpdateRunInput, s: State) -> responses.UpdatedRun:
+    run = s.workflows.update_run_config(run_id, body.model_dump(exclude_unset=True, by_alias=True))
+    return {"ok": True, "run": _public_run(run)}
 
 
 @router.delete("/runs/{run_id}")
 def delete_run(run_id: str, s: State) -> responses.Ok:
-    if not s.workflows.delete_run(run_id):
+    if not RUN_ID_RE.fullmatch(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
-    for extra_key in s.harness_store.delete_scope_sessions(run_id):
-        s.harness_sessions.forget(s.root, extra_key, on_forget=s.dsh.forget if getattr(s, "dsh", None) is not None else None)
-    s.harness_sessions.forget(s.root, run_id)
-    if getattr(s, "dsh", None) is not None:
-        s.dsh.forget(run_id)
+    scope_keys = {run_id, *s.harness_store.session_keys_for_run(run_id)}
+    with s.harness_sessions.deletion_guard(scope_keys):
+        if not s.workflows.delete_run(run_id):
+            raise HTTPException(404, "工作流运行记录不存在")
+        extra_keys = s.harness_store.delete_scope_sessions(run_id)
+        for extra_key in extra_keys:
+            s.harness_sessions.forget(s.root, extra_key)
+        s.harness_sessions.forget(s.root, run_id)
+    dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
+    if dsh_forget is not None:
+        for key in {run_id, *extra_keys}:
+            dsh_forget(key)
     return {"ok": True}
 
 
 @router.post("/runs/{run_id}/start", status_code=202)
 @router.post("/runs/{run_id}/resume", status_code=202)
-def start(run_id: str, s: State, body: dict = Body(default_factory=dict)) -> responses.UpdatedRun:
-    run = s.workflows.start_run(run_id, from_step_id=body.get("from_step_id") or None,
-                                single_step=flag(body.get("single_step")), draft_only=flag(body.get("draft_only")))
-    return {"ok": True, "run": run}
+def start(
+    run_id: str,
+    s: State,
+    body: StartRunInput = Body(default_factory=StartRunInput),
+) -> responses.UpdatedRun:
+    run = s.workflows.start_run(
+        run_id,
+        from_step_id=body.from_step_id or None,
+        single_step=body.single_step,
+        draft_only=body.draft_only,
+        if_revision=body.if_revision,
+    )
+    return {"ok": True, "run": _public_run(run)}
 
 
 @router.post("/runs/{run_id}/cancel")
 def cancel(run_id: str, s: State) -> responses.UpdatedRun:
     try:
-        return {"ok": True, "run": s.workflows.cancel_run(run_id)}
+        return {"ok": True, "run": _public_run(s.workflows.cancel_run(run_id))}
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
 
 
 @router.post("/runs/{run_id}/steps/{step_id}/retry", status_code=202)
-def retry(run_id: str, step_id: str, s: State, body: dict = Body(default_factory=dict)) -> responses.UpdatedRun:
-    run = s.workflows.start_run(run_id, from_step_id=step_id, single_step=flag(body.get("single_step")))
-    return {"ok": True, "run": run}
+def retry(
+    run_id: str,
+    step_id: str,
+    s: State,
+    body: RetryStepInput = Body(default_factory=RetryStepInput),
+) -> responses.UpdatedRun:
+    run = s.workflows.start_run(
+        run_id,
+        from_step_id=step_id,
+        single_step=body.single_step,
+        if_revision=body.if_revision,
+    )
+    return {"ok": True, "run": _public_run(run)}
 
 
 @router.post("/runs/{run_id}/steps/{step_id}/output")
 @router.patch("/runs/{run_id}/steps/{step_id}/output")
-def save_output(run_id: str, step_id: str, body: dict, s: State) -> responses.UpdatedRun | ShotWriteResult:
-    if "shot_edits" in body:
-        if body.keys() != {"shot_edits"} or not isinstance(body["shot_edits"], list) or not 1 <= len(body["shot_edits"]) <= 32:
-            raise HarnessError("invalid_argument")
-        try:
-            edits = [ShotEdit.model_validate(row).model_dump() for row in body["shot_edits"]]
-        except ValidationError as exc:
-            raise HarnessError("invalid_argument") from exc
+def save_output(
+    run_id: str,
+    step_id: str,
+    body: StepOutputInput,
+    s: State,
+) -> responses.UpdatedRun | ShotWriteResult:
+    if isinstance(body, ShotEditsInput):
+        edits = [row.model_dump() for row in body.shot_edits]
         return apply_shot_edits(s, run_id=run_id, step_id=step_id, patches=edits, record_undo=False)
-    patch = body["output"] if isinstance(body.get("output"), dict) else body
-    return {"ok": True, "run": s.workflows.update_step_output(run_id, step_id, patch)}
+    return {"ok": True, "run": _public_run(s.workflows.update_step_output(run_id, step_id, body.output))}
 
 
 @router.post("/runs/{run_id}/assets", openapi_extra=IMAGE_BODY, response_model=AssetUpload)

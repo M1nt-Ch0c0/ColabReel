@@ -17,8 +17,6 @@ export default defineConfig(({ mode }) => ({
     port: 5173,
     proxy: {
       '/api': 'http://127.0.0.1:8787',
-      '/login': 'http://127.0.0.1:8787',
-      '/logout': 'http://127.0.0.1:8787',
       '/healthz': 'http://127.0.0.1:8787',
     },
   },

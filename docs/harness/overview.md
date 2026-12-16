@@ -2,9 +2,9 @@
 
 **设计决定**　让浏览器和 dsh 成为同一个 Studio 创作引擎的两个客户端。**Harness 只负责界面内的创作与编排操作，运维与基础设施管理（抢/释 GPU、代理与服务商密钥、永久清理等）全部留在设置页，不进入 Harness。** 节点详情里的「AI 改写」直接调用领域服务，浮窗通过同一服务协作。服务端保管草稿、任务、会话和插件配置。dsh 专注理解意图、选择工具、组织多步创作。
 
-> 当前实现通过宿主机 DSH 桥接插件连接工作台。由工作台发起的会话沿用 DSH 的模式，插件只向这些会话提供创作工具、提示词技能和上下文。配对方法见[部署说明](../deployment.md#连接-deepseek-harness)。下文记录早期设计。
+> 当前生产架构通过宿主机 `colabreel` 插件经反向 WebSocket 隧道（`WS /api/workflows/agent/dsh/bridge`，实现见 `draw_studio/workflows/dsh_daemon.py`）连接工作台，服务端在 `hello_ack` 下发 26 个静态注册的创作工具（定义于 `draw_studio/workflows/tool_schema.py:TOOLS`，经 `draw_studio/workflows/agent_tools.py` 导出），不再在服务端拉起本地 `dsh` 子进程或调用包管理器安装插件。配对方法见[部署说明](../deployment.md#连接-deepseek-harness)，工具清单见[26 项工具目录](./tool-catalog.md)。
 
-本次设计基线为 2026-11-28 从远端取得的 `origin/main@61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa`。其中包含媒体编辑 PR #5、#6 以及 PR 规范 PR #7。原型位于 `codex/workflow-harness-wip@16ae892`，两者的共同祖先是 `2189c97`。本文同时标记主干事实、分支验证和待开发契约。工具逐项评估及全路由映射放在单独目录。[主干修订](https://github.com/M1nt-Ch0c0/colab-playground/tree/61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa) · [77 项工具目录](./tool-catalog.md) · [详细设计](./detailed-design.md)
+本篇记录助手系统的能力边界、数据事实来源与演进决策。[26 项工具目录](./tool-catalog.md) · [详细设计](./detailed-design.md)
 
 ## 一次真实的制作过程
 
@@ -19,14 +19,14 @@
 | 界面 | 生图、视频、线性工作流、作品库、模型与算力设置。模板预览、笔刷、播放器选择保存在浏览器。 | 拖动/收起助手、选中节点、显示真实工具调用及参数差异。 | 按镜头显示提案、冲突、部分成功和可撤销改动。多设备共用持久草稿。 |
 | 媒体与模型 | 图片导入/裁切/局部改图、MP4 导入/取帧/裁段、视频翻修/续拍/白模动作、首尾帧和逐镜上游视频。已有专业提示词改写与模型服务商选择。 | 助手能在作品库检索素材。 | 向工具提供显式资源句柄、来源角色与顺序，复用现有媒体和推理实现。 |
 | 编排与执行 | 工作流定义、运行快照、七类步骤、审核暂停、继续/重试、输出编辑、持久生成队列、FFmpeg 拼接。执行按步骤顺序。 | 五个核心工具可读图、列节点、查作品、暂存编辑、请求运行。运行请求在界面落地。 | 逐镜标识、细粒度版本、幂等提交、后台采用提案及可续读事件。任意并行图另有调度要求。 |
-| dsh 会话 | 主干尚无 Harness。 | 官方 Python SDK `0.2.2rc2` 和 `sdk-minimal`。同一工作流多轮使用同一个进程和 native session，实际验证有状态插件计数连续。 | 生产环境需资源可观察性、恢复策略、版本兼容及插件进程隔离。 |
-| 插件 | 主干无 Studio 插件市场。 | 独立 `DSH_HOME`，本地可信的「镜头计时尺」可安装、启停、卸载并参与真实模型调用。 | 包目录、依赖检查、版本锁、更新回退、权限声明和所需宿主服务检查。带 Web/桌面界面的插件需要相应 UI 宿主。 |
+| 助手会话 | 反向 WebSocket `DshBridge`（`dsh_daemon.py`）与 `HarnessSessions` 租约（`copilot.py`） | 同上下文复用会话、并发删除返回 409 `session_busy`、停止与超时使用单调时钟控制 | 保持外部 `dsh` 反向 WS 协议稳定，无需服务端管理本地子进程 |
+| 助手设置与扩展 | 宿主机插件上报 `skills`/`commands`/`builtin_tools`，服务端提供 `GET/PATCH /api/workflows/agent/settings` | 浮窗「设置」页（`AgentSettingsPanel.tsx`）管理 `auto_confirm` / `auto_confirm_held_only` 与宿主状态 | 服务端不再承担本地插件安装；生产 Docker 镜像不含 Node/包管理器 |
 
-主干共有 74 个 OpenAPI 路径、93 个操作，包含两个 Studio 登录操作及一个健康检查。浏览器路由、静态文件和自动 HEAD 另列。设计目录包含 77 项能力，覆盖全部操作，也包含目前仅存在于前端或尚缺底层支持的目标能力。目录中的名字不代表已经可调用。分支已注册的五个名称以及可装的第六个工具均可追溯。[主干路由入口](https://github.com/M1nt-Ch0c0/colab-playground/blob/61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa/draw_studio/application.py) · [分支工具定义](../../draw_studio/workflows/agent_tools.py) · [覆盖表](./tool-catalog.md#主干-http-对照)
+应用 OpenAPI 完整路由见 [HTTP API](../API.md)，已注册的 26 个创作工具定义见 [`draw_studio/workflows/tool_schema.py`](../../draw_studio/workflows/tool_schema.py)（经 [`draw_studio/workflows/agent_tools.py`](../../draw_studio/workflows/agent_tools.py) 导出）与 [工具目录](./tool-catalog.md)。
 
 ## 引擎的主路径
 
-全量目录中，5 项是现有桥接工具，1 项是已验证的工具插件，33 项有可直接适配的主干服务，32 项需要补齐部分工程契约，6 项需要新建能力。按每行最高工程障碍评估，低难度 23 项、中等 33 项、高难度 21 项。建议先评审高难项中的三个共同依赖，即服务端草稿与逐镜版本、带冻结输入的任务幂等、插件的生命周期和信任边界。解决这三项后，多个领域可以复用同一实现。[逐项依据](./tool-catalog.md)
+当前静态工具目录按 5 个创作领域组织，共计 26 个工具（上下文与目录 2、工作流与运行 9、逐镜改写与运行控制 6、作品与媒体编辑 5、整理/预设/生成与队列 4），全部复用服务端草稿与逐镜字段版本（CAS）、冻结素材操作账本与反向 WebSocket 宿主桥接。[26 项工具目录](./tool-catalog.md)
 
 ```mermaid
 flowchart LR
@@ -58,9 +58,9 @@ flowchart LR
 
 ### 工具怎样进入模型
 
-1. **启动静态注入，不做日常两跳发现。** 面向未针对本套协议特训的 DeepSeek 等通用模型，工作台在会话启动时直接把当前工作区已启用、已实现的创作工具一次性静态注册给 dsh，模型第一轮就能看到并直接调用。`studio_find_tools` 降级为可选的插件目录查询，不再作为日常调用的前置步骤。切换画布、节点或镜头时只更新本轮上下文，不重启进程，也不在会话中途改写工具表。
-2. **保留 77 项能力账本，创作面静态收拢为约 26 个意图工具（零运维工具）。** 77 项目录用于追踪主干 HTTP 操作的完整归属（区分创作面与宿主运维面）；真正注册给 dsh 模型的仅覆盖界面内创作能力（工作流/节点/变量、逐镜改写与采用、素材/参考图/媒体加工、独立生成与队列控制、预设与插件），归并为约 26 个高内聚工具一次性静态注册。固定 `SYSTEM`（含高频制作套路与字段约定）、固定工具顺序和 schema 序列化，以稳定命中前缀 KV Cache。
-3. **高成本动作确认执行，运维能力不入 Harness。** 抢/释 GPU、代理与服务商密钥 CRUD、Colab OAuth、永久清除等运维动作不向模型开放。涉及 GPU 生成或工作流运行的创作动作，通过操作账本冻结参数与素材快照后由用户在界面一键确认执行。
+1. **启动静态注入，不做日常两跳发现。** 面向 DeepSeek 等通用模型，工作台在反向 WebSocket `hello_ack` 握手时一次性下发全部 26 个静态注册创作工具，模型第一轮即可直接调用；不再使用两跳动态工具发现。切换画布、节点或镜头时只更新本轮上下文，不重启连接，也不在会话中途改写工具表。
+2. **26 个高内聚创作工具（零运维工具）。** 全部已注册工具仅覆盖界面内创作能力（工作流/节点/变量、逐镜改写与采用、素材/参考图/媒体加工、独立生成与队列控制、预设管理），与 `tool_schema.py:TOOLS` 及 [工具目录](./tool-catalog.md) 严格一致。固定工具顺序、描述和 schema 序列化，以稳定命中前缀 KV Cache。
+3. **高成本动作确认执行，运维能力不入 Harness。** 抢/释 GPU、代理与服务商密钥 CRUD、Colab OAuth、永久清除等运维动作不向模型开放。涉及 GPU 生成或工作流运行的创作动作，通过操作账本冻结参数与素材快照后由用户在界面一键确认执行（或在助手设置显式开启 `auto_confirm` / `auto_confirm_held_only`）。
 4. **本地轻量 Telemetry 与离线 Eval 闭环。** 25–30 只是起测规模，不设死红线。发版前用离线用例集在目标 DeepSeek 部署上对照评测，上线后在本地记录脱敏的工具/`op` 失败率、同轮重试修正、提案拒绝/撤销及缓存命中数，据此决定是否将高错率 `op` 拆成独立顶层工具或补充 Prompt 范例。
 5. **单步按钮和 Agent 共用领域服务。** 已有图像、视频改写、本地媒体加工、H3 参考角色、队列重试均保留原调用契约。二进制内容走附件通道，工具返回资源 ID、简述、版本及必要的已授权视觉输入。
 
@@ -78,9 +78,9 @@ flowchart LR
 
 一个已保存工作流默认关联一个编排会话。未保存草稿有独立 request_id，保存后使用同一 ID 派生的 run_id。不同镜头只是同一会话的新上下文。普通发消息、收起浮窗和刷新页面都会继续使用活动实例。点停止取消当前轮，轮次结束后解除工具对编辑器的绑定。对话级停止、终止工作流和释放 GPU 分别显示各自作用对象。
 
-`16ae892` 的池默认容纳四个会话进程。达到上限时仅回收最近最少使用的空闲会话，全部忙时返回忙碌。同一会话中同时发送两条指令会得到明确的忙碌响应。模型、有效代理或显式升级的插件配置变化会在下一轮重新装载并恢复原生记录；插件安装与卸载目标采用**版本化 profile 目录**，避免 `pnpm` 原地改写正在被其他会话使用的依赖，同时保住活跃会话的插件内存。普通空闲没有定时重启。需要承载持续监听、后台计时等插件时，下一阶段引入插件声明的后台租约、可配置进程额度和显式休眠入口，避免将 native idle 误认为插件也空闲。[会话实现](../../draw_studio/workflows/copilot.py) · [编辑器桥](../../draw_studio/workflows/agent_bridge.py)
+服务端不再在本地维护 `dsh` 子进程池或包管理器 profile 目录；模型会话由已配对的宿主机 `colabreel` 扩展经反向 WebSocket 隧道 `WS /api/workflows/agent/dsh/bridge` 承接。服务端通过 `HarnessSessions` 的 `TurnLease`（`copilot.py`）和 `DshBridge`（`dsh_daemon.py`）负责每轮注册、并发冲突检测（`409 busy` / `409 session_busy`）、取消传播与事件流持久化；私有路径辅助函数位于 [`draw_studio/workflows/harness_paths.py`](../../draw_studio/workflows/harness_paths.py)。[会话实现](../../draw_studio/workflows/copilot.py) · [桥接实现](../../draw_studio/workflows/dsh_daemon.py) · [编辑器桥](../../draw_studio/workflows/agent_bridge.py)
 
-将官方运行时作为服务器内的执行组件，浏览器绘制 Studio 浮窗。SDK 的 profile、宿主 UI 和扩展包是三个兼容维度。**`deepseek-harness-sdk` 不永久绑定 `0.2.2rc2`**：将对 dsh 内部事件、停止桥和插件 CLI 的耦合严格收口在适配层，在 `0.x` 预发布阶段以「显式锁最近测通版本 + 回归测试门禁」的方式受控跟进上游更新，待官方发布稳定版后放宽为兼容版本区间。服务端工具插件可以注册模型工具，依赖桌面侧栏、系统终端或特定 Cordis 服务的插件要先做能力协商。原生 Node 插件与 dsh 在同一进程时拥有进程级权限，面向非可信来源发布插件安装功能前，应使用独立受限进程、限定文件挂载及出站策略，并把模型凭据留在受信的调用层。[官方 SDK](https://github.com/deepseek-ai/deepseek-harness/blob/master/python/sdk/README.md) · [分支插件安装器](../../draw_studio/workflows/agent_plugins.py)
+服务端只暴露 26 个静态注册的创作工具与结构化 HTTP 设置接口（`GET/PATCH /api/workflows/agent/settings`），不在容器或服务端运行任何 Node 工具链；插件安装与模型密钥管理完全留在宿主机助手端，与 ColabReel 服务端保持清晰的信任边界。
 
 ## 实施决策与验收门槛
 

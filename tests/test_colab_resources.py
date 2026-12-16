@@ -218,3 +218,55 @@ def test_busy_kernel_retains_last_good_metrics_within_grace_window(monitor):
     assert expired["status"] == "metrics_unavailable" and expired["kernel"] == "busy"
     assert expired["sampled_at"] == 2500
     assert expired["gpus"] == [] and expired["ram_total_bytes"] is None
+
+
+def test_sampler_uses_injected_proxy_transport():
+    from draw_studio.network.routes import RouteSnapshot
+
+    seen = []
+
+    class FakeSession:
+        def __init__(self, route):
+            self.route = route
+            self.closed = False
+
+        def get(self, url, **kwargs):
+            seen.append((self.route, url, kwargs["allow_redirects"]))
+            resp = Mock()
+            resp.status_code = 200
+            resp.text = ")]}'\n{\"memory\":{\"totalBytes\":1024,\"freeBytes\":512},\"gpus\":[]}" if "resources" in url else "[]"
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = lambda s, *a: None
+            return resp
+
+        def close(self):
+            self.closed = True
+
+    class FakeTransport:
+        def __init__(self, snap):
+            self._snap = snap
+            self.sessions = []
+
+        def snapshot(self):
+            return self._snap
+
+        def should_bypass(self, url, route=None):
+            return False
+
+        def proxies_for(self, url, route=None):
+            return {"https": "http://proxy.invalid:8080"}
+
+        def session(self, route=None, *, verify=True):
+            s = FakeSession(route or self._snap)
+            self.sessions.append(s)
+            return s
+
+    route = RouteSnapshot(profile_id="sg", revision=2, http="http://proxy.invalid:8080", https="http://proxy.invalid:8080")
+    transport = FakeTransport(route)
+    sampler = resources._Sampler(transport=transport)
+    proxy_info = SimpleNamespace(url="https://runtime.invalid", token="tok")
+    reading = sampler.read(proxy_info, route=route)
+    assert reading.status == "online"
+    assert reading.ram_total_bytes == 1024 and reading.ram_used_bytes == 512
+    assert len(seen) == 2 and all(r == route and allow is False for r, _, allow in seen)
+    assert len(transport.sessions) == 1 and transport.sessions[0].closed is True

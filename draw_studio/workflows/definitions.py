@@ -32,7 +32,7 @@ def normalize_auto_chain(raw: Any) -> dict[str, Any]:
 
 
 def normalize_scene_index(raw: Any) -> int | None:
-    if raw is None or raw == "":
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
     if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= 8:
         raise ValueError("scene_index 须为 1–8 的整数或 null")
@@ -183,6 +183,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "h3_precision": "bf16",
             "steps": 30,
             "cfg": 5.0,
+            "offload_mode": "auto",
             "auto_offload": True,
             "loras": [],
         },
@@ -194,7 +195,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
         "category": "成片",
         "hint": "统一分辨率、帧率与立体声音轨，用硬切或交叉淡入淡出把全部视频片段合成为长视频并存入画廊",
         "default_config": {
-            "clips_from": "",
+            "clips_from": [],
             "clip_round_ids": [],
             "transition": "fade",
             "fade_s": 0.35,
@@ -323,6 +324,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "num_frames": 124,
                     "steps": 30,
                     "cfg": 5.0,
+                    "offload_mode": "auto",
                     "auto_offload": True,
                     "loras": [],
                 },
@@ -334,7 +336,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                 "enabled": True,
                 "pause_after": False,
                 "config": {
-                    "clips_from": "clips",
+                    "clips_from": ["clips"],
                     "clip_round_ids": [],
                     "transition": "fade",
                     "fade_s": 0.35,
@@ -433,6 +435,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "num_frames": 124,
                     "steps": 30,
                     "cfg": 5.0,
+                    "offload_mode": "auto",
                     "auto_offload": True,
                     "loras": [],
                 },
@@ -444,7 +447,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                 "enabled": True,
                 "pause_after": False,
                 "config": {
-                    "clips_from": "clips",
+                    "clips_from": ["clips"],
                     "clip_round_ids": [],
                     "transition": "fade",
                     "fade_s": 0.35,
@@ -563,8 +566,19 @@ def _align_options(stype: str, cfg: dict, defaults: dict) -> None:
         elif not pool and (gpu or "gpu_pool" in cfg):
             primary = gpu or defaults["gpu"]
             cfg["gpu"], cfg["gpu_pool"] = primary, [primary]
-        if stype == "video_gen" and cfg.get("offload_mode") in ("auto", "component", "group", "none"):
-            cfg["auto_offload"] = cfg["offload_mode"] != "none"
+        if stype == "video_gen":
+            mode = cfg.get("offload_mode")
+            if mode in ("auto", "component", "group", "none"):
+                cfg["auto_offload"] = mode != "none"
+            elif mode in (None, ""):
+                if "auto_offload" in cfg:
+                    auto_val = boolean_input(cfg["auto_offload"])
+                    if isinstance(auto_val, bool):
+                        cfg["offload_mode"] = "auto" if auto_val else "none"
+                    else:
+                        cfg.pop("offload_mode", None)
+                else:
+                    cfg.pop("offload_mode", None)
 
 
 # Older catalogs prefilled canonical template IDs on every new node, including
@@ -574,6 +588,11 @@ _LEGACY_SOURCES = {
     "h3_prompt": {"scenes_from": "script", "keyframe_from": "keyframes"},
     "video_gen": {"scenes_from": "script", "keyframe_from": "keyframes", "prompts_from": "h3_prompts"},
     "video_stitch": {"clips_from": "clips"},
+}
+
+LEGACY_ROLLBACK_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
+    "image_gen": ("lint", "pose_guard"),
+    "h3_prompt": ("scene_lock",),
 }
 
 
@@ -596,6 +615,11 @@ def upgrade_stored_workflow(workflow: dict) -> dict:
             _align_options(step["type"], cfg, cat["default_config"])
             for key in cat["default_config"].keys() - cfg.keys():
                 cfg[key] = copy.deepcopy(cat["default_config"][key])
+            if step["type"] in ("image_gen", "h3_prompt", "video_gen"):
+                try:
+                    cfg["scene_index"] = normalize_scene_index(cfg.get("scene_index"))
+                except ValueError:
+                    cfg["scene_index"] = None
             if legacy:
                 # Older clients sometimes submitted another node type's extra ports.
                 for field in (SOURCE_TYPES.keys() & cfg.keys()) - set(INPUT_FIELDS.get(step["type"], ())):
@@ -605,7 +629,7 @@ def upgrade_stored_workflow(workflow: dict) -> dict:
                     if isinstance(default, list) and isinstance(value, list):
                         cfg[field] = [ref for ref in value if ref not in default or types.get(ref) in SOURCE_TYPES[field]]
                     elif value == default and types.get(value) not in SOURCE_TYPES[field]:
-                        cfg[field] = ""
+                        cfg[field] = [] if field == "clips_from" else ""
         for key in ("enabled", "pause_after"):
             if key in step:
                 step[key] = boolean_input(step[key])

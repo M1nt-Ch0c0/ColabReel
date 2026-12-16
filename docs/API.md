@@ -10,10 +10,10 @@
 
 | 项目 | 说明 |
 |---|---|
-| 认证 | 二选一：① 浏览器 Cookie `qp_auth`（`POST /login` 拿到）；② 请求头 `Authorization: Bearer <token>`，token 就是 `secret.env` 里的 `token`（和 Cookie 的值一样） |
-| 请求体 | 图片和参考视频上传直接发送媒体二进制，其他 JSON 接口使用 `Content-Type: application/json` |
-| 成功 | `200`，异步任务返回 `202`，媒体缓存命中返回 `304` |
-| 失败 | 统一返回 `{"error": "中文说明"}`。常见状态码：`400` 参数错误，`401` 没登录，`404` 不存在，`409` 冲突（比如队列满了），`413` 请求体超过上限（参考视频和视频作品导入为 64 MB，图片为 12 MB，其余请求体上限为 16 MB），`416` Range 无效，`429` 登录失败次数太多，`502` 模型服务商或 Hugging Face 请求失败 |
+| 认证 | 二选一：① 浏览器 Cookie `qp_auth`（通过 `POST /api/login` 获取）；② 请求头 `Authorization: Bearer <token>`，token 来自 `secret.env` 的 `token` 字段 |
+| 请求体 | 图片和参考视频上传直接发送媒体二进制，其余 JSON 接口均使用强类型请求模型（`Content-Type: application/json`，拒绝未知字段与 NaN/Inf） |
+| 成功 | `200`，异步任务（生成/工作流启动）返回 `202`，创建工作流运行记录或蒙版返回 `201`，媒体缓存命中返回 `304` |
+| 失败 | 所有 `/api/*` 非 2xx JSON 响应统一返回 `ErrorEnvelope`：`{"error": "安全可读的中文说明", "code": "stable_error_code", "details": {}}`（OpenAPI 中单一注册 `#/components/schemas/ErrorEnvelope`，无 HTTP `422` 响应）。常见状态码：`400` 参数错误（`invalid_argument` / `media_invalid` / `model_unconfigured` / `colab_unauthed`），`401` 未登录（`unauthorized`），`404` 不存在（`not_found`），`409` 冲突（`state_conflict` / `revision_conflict` / `shot_conflict` / `busy` / `session_busy` / `running_locked` / `draft_already_saved` / `host_disconnected` / `queue_full`），`410` 已停用（`gone`），`413` 请求体超过上限（`payload_too_large`，`details.limit_bytes`；HTTP 中间件对 `/api/video-reference` 与 `/api/rounds/import` 放宽至 64 MiB、其余写接口上限 16 MiB；`/api/reference` 单图超 12 MiB 返回 `413 payload_too_large`，工作流运行图片 `/api/workflows/runs/{run_id}/assets` 在 12–16 MiB 区间由业务校验返回 `400 invalid_argument`、超 16 MiB 返回 `413 payload_too_large`），`416` Range 无效（`range_not_satisfiable`），`429` 登录限流（`rate_limited`，`details.retry_after_s`），`502` 上游失败（`upstream_error` / `model_error`），`503` 服务不可用（`service_unavailable`），`504` 回合超时（`turn_timeout`） |
 | 作品编号 | `id` 是 3–7 位数字字符串，比如 `"007"`。编号只增不减，删掉的编号**不会再用**，所以媒体地址可以长期缓存 |
 | 时间 | 都是 Unix 秒 |
 
@@ -29,14 +29,14 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/healthz` | `{"ok":true,"backend":"colab","version":"v1.2.3","build_id":"12345-2","busy":false,"queue_len":0,"workflow_running":false}`。`version` 与工作台显示的版本一致。Actions 镜像的 `build_id` 由运行 ID 和尝试次数组成，本地构建默认返回 `null` |
-| GET | `/login` | 登录页 |
-| POST | `/login` | 表单 `password=...`。成功返回 `302`，并下发 `qp_auth` Cookie（30 天）。同一 IP 10 分钟内失败 8 次后返回 `429` |
-| GET | `/logout` | 清掉 Cookie，跳回登录页 |
-| GET | `/` | React 工作台，浏览器收到 API 的 401 后显示 `#login` |
-| POST | `/api/login` | JSON `{"password":"…"}`，成功设置 Cookie 并返回 `{"ok":true}`。认证失败 401，限流 429。 |
-| POST | `/api/logout` | 已登录时清除 Cookie，返回 `{"ok":true}` |
-| GET | `/legacy` | 旧工作台，需要登录 |
+| GET | `/healthz` | `{"ok":true,"backend":"colab","version":"v0.11.0","build_id":"12345-2","busy":false,"queue_len":0,"workflow_running":false}`。`busy` 涵盖运行任务、排队队列、执行中工作流、过渡阶段、释放中的端点及活跃助手回合 |
+| GET | `/` | React 工作台静态入口（`Cache-Control: no-store`）；浏览器收到 API 的 401 后跳转到 `#login`（保留 `?monitor=` 查询参数） |
+| GET | `/assets/{path}` | 带哈希指纹的前端静态资源（`Cache-Control: public, max-age=31536000, immutable`） |
+| GET | `/api/openapi.json` | 已登录后读取完整强类型 OpenAPI 3.1 契约文档 |
+| POST | `/api/login` | JSON `{"password":"…"}`，成功设置 `qp_auth` Cookie（`HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000`）并返回 `{"ok":true}`。密码错返回 401 `unauthorized`，同一 IP 10 分钟失败 8 次返回 429 `rate_limited` |
+| POST | `/api/logout` | 清除 `qp_auth` Cookie，返回 `{"ok":true}` |
+
+> 旧版 HTML 兼容入口 `/legacy`、`/login`、`/logout` 已永久移除，统一返回 HTTP 404；旧插件接口 `/api/workflows/agent/plugins*` 亦已永久移除，经 `/api/*` 鉴权中间件拦截，未登录返回 HTTP 401 `unauthorized`，已登录返回 HTTP 404 `not_found`。
 
 ---
 
@@ -112,6 +112,14 @@ H="Authorization: Bearer $QP_TOKEN"
 }
 ```
 
+### `GET / POST /api/presets` 与 `DELETE /api/presets/{preset_id}`
+
+管理创作台图片/视频预设方案（支持 Diffusers 与 ComfyUI 配置）：
+
+- `GET /api/presets` → `{"builtin": [...], "custom": [...]}`
+- `POST /api/presets` body `{"mode": "image"|"video", "name": "...", ...}` → 保存或更新自定义预设，返回 `{"ok": true, "preset": {...}, "custom": [...]}`
+- `DELETE /api/presets/{preset_id}` → 删除自定义预设，返回 `{"ok": true, "custom": [...]}`
+
 ### `GET / POST / DELETE /api/models/recent`
 
 管理「最近使用」生图模型列表（提交生图任务时也会自动写入队头，最多保留 16 个）：
@@ -120,14 +128,25 @@ H="Authorization: Bearer $QP_TOKEN"
 - `POST /api/models/recent` body `{"model": "owner/repo"}` → 校验并置顶保存，返回 `{"ok": true, "recent_models": [...]}`
 - `DELETE /api/models/recent` body `{"model": "owner/repo"}`（或 `?model=...`）→ 移除该项，返回 `{"ok": true, "recent_models": [...]}`
 
-### `GET / POST / DELETE /api/comfy/presets` 与 `POST /api/comfy/parse-link`
+### `GET / POST /api/comfy/presets`、`DELETE /api/comfy/presets/{preset_id}` 与 `POST /api/comfy/parse-link`
 
 管理 ComfyUI 三件套组合方案与解析 Hugging Face 文件链接：
 
 - `POST /api/comfy/parse-link` body `{"url": "https://huggingface.co/.../blob/main/...safetensors"}` → 返回 `{"ok": true, "spec": {source, repo_id, filename, revision, url, basename, ext, format}}`（支持 HF 网页链接、`resolve` 链接、`owner/repo :: path/file` 或直链）
 - `GET /api/comfy/presets` → `{"presets": [...], "builtin_presets": [...]}`
 - `POST /api/comfy/presets` body `{"name": "Omni BF16 + Turbo 8步", "template": "qwen-image-2.1", "diffusion": "...", "text_encoder": "...", "vae": "...", "sampler": "euler", "scheduler": "simple", "steps": 8, "cfg": 1.0, "width": 1024, "height": 1536, "loras": [...]}` → 返回 `{"ok": true, "preset": {...}, "presets": [...]}`
-- `DELETE /api/comfy/presets/<id>` → 删除自定义组合方案，返回 `{"ok": true, "presets": [...]}`
+- `DELETE /api/comfy/presets/{preset_id}` → 删除自定义组合方案，返回 `{"ok": true, "presets": [...]}`
+
+### 模型服务商（`/api/llm*`）
+
+| 方法与路径 | 请求与返回 |
+|---|---|
+| GET `/api/llm` | 返回 `{providers, active}`（所有密钥脱敏，不回显原文） |
+| POST `/api/llm/providers` | 创建或更新服务商（`kind: openai|anthropic|gemini`、`name`、`base_url`、`api_key?`、`models?`、`enhanced_rewrite?`） |
+| DELETE `/api/llm/providers/{provider_id}` | 删除服务商并返回最新 `{providers, active}` |
+| POST `/api/llm/providers/{provider_id}/models` | 从上游服务商拉取可用模型列表并落盘；拉取期间并发修改返回 409 |
+| POST `/api/llm/providers/{provider_id}/test` | 发起真实短对话测试，返回 `{ok, ms, model, error}` |
+| POST `/api/llm/active` | 切换默认改写服务商与模型 `{provider_id, model}` |
 
 ### 出口代理线路
 
@@ -135,7 +154,7 @@ H="Authorization: Bearer $QP_TOKEN"
 |---|---|
 | GET `/api/proxy` | 返回 `{active, profiles, last_test}`，每条线路包含 `id, label, configured, masked, hint`。接口只返回脱敏地址。 |
 | POST `/api/proxy/profiles` | `{"label":"主线路","url":"socks5://proxy.example:1080"}`，返回完整状态。带 `id` 则更新，编辑时地址留空或省略会保留原地址及凭据。 |
-| DELETE `/api/proxy/profiles/{id}` | 删除线路并返回完整状态。删除当前线路后选择剩余的第一条，列表清空时恢复系统网络。 |
+| DELETE `/api/proxy/profiles/{profile_id}` | 删除线路并返回完整状态。删除当前线路后选择剩余的第一条，列表清空时恢复系统网络。 |
 | POST `/api/proxy` | `{"active":"<线路 ID>"}` 选用已保存的线路，`{"active":""}` 使用系统网络。旧版请求体的 `custom_url` 仍可更新单条自定义线路。 |
 | POST `/api/proxy/test` | `{"profile":"<线路 ID>"}`，省略时测试当前线路。返回 `{profile, ok, loc, colo, ms, at, error}`。 |
 
@@ -177,7 +196,7 @@ H="Authorization: Bearer $QP_TOKEN"
 - `workflow=ref2va` 时，`video_task` 可指定 `edit`、`continue` 或 `motion`。改写器根据用途、文字描述和选用的参考图写提示词，原视频由生成模型读取。
 - 可选的 `provider_id` 和 `model` 成对指定，省略时使用当前选择。返回 `{prompt, model, format, images_used}`。未配置模型返回 400，上游失败返回 502。
 
-工作台每次改写向选中的对话提交一轮写作请求。旧版 `/api/purge` 系列接口已弃用。读取返回 `enabled: false`，尝试更改固定设置返回 410，分类返回 `verdict: "disabled"`，探针返回 `ok: false` 和 `attempts: 0`。旧审计文件保留在 `$QP_ROOT/purge/audit.jsonl`。文件存在时清理接口返回 410。
+工作台每次改写向选中的对话提交一轮写作请求。旧版已弃用兼容路由 `GET/POST /api/purge`、`POST /api/purge/detect`、`POST /api/purge/probe`、`POST /api/purge/audit/clear` 仍保留用于历史归档保护（均标记 `deprecated=true`）：读取返回 `enabled: false`，尝试启用固定设置返回 410 `gone`，分类返回 `verdict: "disabled"`，探针返回 `ok: false` 和 `attempts: 0`。旧审计文件保留在 `$QP_ROOT/purge/audit.jsonl`。
 
 ### `POST /api/generate`：提交任务（进持久化队列，异步执行）
 
@@ -229,7 +248,9 @@ H="Authorization: Bearer $QP_TOKEN"
 | `video_reference_id` | 第 6 节返回的 `references.video.id`，仅 `ref2va` 可用。可以只传视频，也可用 `has_image: true` 附加当前参考图 |
 | `video_task` | 已传视频时，`edit` 翻修原片（默认），`continue` 从片尾生成下一段，`motion` 用白模提供动作与运镜。`motion` 会一并读取当前人设图 |
 | `num_frames` | 120–345 帧，24 fps。实际帧数向上对齐 `17*n+5`，最长 345 帧（约 14.4 秒） |
-| `auto_offload` | 默认 true，开启 CPU offload |
+| `offload_mode` | 显存卸载策略：`auto`（默认，H3 v2 自动规划）/ `component` / `group` / `none`，显式指定时优先于 `auto_offload` |
+| `h3_precision` | H3 权重精度：`bf16`（默认）/ `int8_encoder` / `int8_denoiser` / `int8_both` / `auto_int8` |
+| `auto_offload` | 兼容布尔开关，默认 true（当省略 `offload_mode` 时，`true` 映射到 `auto`，`false` 映射到 `none`） |
 | `has_last_image` | 只有 `fl2va` 有效，用当前设置的尾帧 |
 
 任务入队时，参考图和视频会写入 `out/queue_refs/`。队列恢复后继续使用提交时的素材。如果提交的 `video_reference_id` 已被替换，接口返回 `409`。
@@ -260,11 +281,11 @@ H="Authorization: Bearer $QP_TOKEN"
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/queue` | `{"current":…, "running":[…], "queue":[…], "history":[…]}` |
-| GET | `/api/queue/<job_id>/memory` | H3 v2 尝试记录，含计划、各阶段 GPU/主存、耗时、重试与终态；历史任务没有遥测时返回 404。 |
-| DELETE | `/api/queue/<job_id>` | 移出排队中的任务，已开始运行时返回 404 |
-| POST | `/api/queue/<job_id>/cancel` | 取消该 ID 的排队或运行任务 |
-| POST | `/api/queue/<job_id>/retry` | 以该次提交的种子、参数和素材重试一条 `retryable=true` 的失败任务。返回 202 和 `{"id":"新任务编号"}`。重复调用返回同一编号。工作流按步骤重试 |
-| DELETE | `/api/queue/history/<job_id>` | 删除一条仍可重试的失败任务及其素材快照，返回 `{"ok":true}`。找不到历史记录时返回 404，记录已重试或不可重试时返回 409 |
+| GET | `/api/queue/{job_id}/memory` | H3 v2 尝试记录，含计划、各阶段 GPU/主存、耗时、重试与终态；历史任务没有遥测时返回 404。 |
+| DELETE | `/api/queue/{job_id}` | 移出排队中的任务，已开始运行时返回 404 |
+| POST | `/api/queue/{job_id}/cancel` | 取消该 ID 的排队或运行任务 |
+| POST | `/api/queue/{job_id}/retry` | 以该次提交的种子、参数和素材重试一条 `retryable=true` 的失败任务。返回 202 和 `{"id":"新任务编号"}`。重复调用返回同一编号。工作流按步骤重试 |
+| DELETE | `/api/queue/history/{job_id}` | 删除一条仍可重试的失败任务及其素材快照，返回 `{"ok":true}`。找不到历史记录时返回 404，记录已重试或不可重试时返回 409 |
 | POST | `/api/queue/clear` | 清空队列，返回 `{"ok":true,"removed":N}` |
 | POST | `/api/stop` | 取消当前任务。body `{"clear_queue": true}` 会同时清空队列 |
 | POST | `/api/release` | 传 `{"endpoint":"…"}` 同步释放单卡，返回 `{ok, endpoint, released}`。已释放时 `released=false`，有任务占用或排队指定此卡时返回 409，上游失败返回 502。空请求体或 `{}` 异步停止所有任务、清空队列并释放全部实例，可轮询 `phase` |
@@ -296,19 +317,19 @@ H="Authorization: Bearer $QP_TOKEN"
 |---|---|---|
 | POST | `/api/rounds/import?kind=image&name=portrait.png` | 原始 PNG、JPEG 或 WebP 字节，最大 12 MB，按 EXIF 方向转存为 PNG |
 | POST | `/api/rounds/import?kind=video&name=shot.mp4` | 原始 MP4 字节，最大 64 MB，导入时可超过 15 秒 |
-| POST | `/api/rounds/<id>/crop` | `{"x":12,"y":8,"width":256,"height":384}`。从原图左上角起以整数像素裁剪，结果为 PNG，坐标可从新作品的 `meta.source_crop` 读取 |
-| POST | `/api/rounds/<id>/frame` | `{"position":"first"}`、`{"position":"last"}` 或 `{"position":"time","time_s":1.25}` |
-| POST | `/api/rounds/<id>/clip` | `{"start_s":1,"end_s":4.5,"mute":false}`。输出 H.264 MP4，默认保留第一条音轨并编码为 AAC |
+| POST | `/api/rounds/{rid}/crop` | `{"x":12,"y":8,"width":256,"height":384}`。从原图左上角起以整数像素裁剪，结果为 PNG，坐标可从新作品的 `meta.source_crop` 读取 |
+| POST | `/api/rounds/{rid}/frame` | `{"position":"first"}`、`{"position":"last"}` 或 `{"position":"time","time_s":1.25}` |
+| POST | `/api/rounds/{rid}/clip` | `{"start_s":1,"end_s":4.5,"mute":false}`。输出 H.264 MP4，默认保留第一条音轨并编码为 AAC |
 
 ### 查询
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/rounds` | 作品列表。参数：`kind=image|video`，`starred=1|0`，`q=关键词`（匹配提示词、模型或编号，支持 `006` 和 `6`），`order=desc|asc`，`offset`，`limit`（≤1000，0 表示全部） |
-| GET | `/api/rounds/<id>` | 原图 PNG 或视频 MP4。支持 `ETag` / `If-None-Match`（304）与 `Range`（206），可缓存一年。加 `?download=1` 会带 `Content-Disposition` 直接下载 |
-| GET | `/api/rounds/<id>/thumb` | 480px JPEG 缩略图（`has_thumb=true` 才有，不然 404），同样支持 `ETag` / `304` |
-| GET | `/api/rounds/<id>/meta` | 作品对象，外加完整的 `meta` 字段 |
-| GET | `/api/image` | 最新一张图片（兼容旧版） |
+| GET | `/api/rounds/{rid}` | 原图 PNG 或视频 MP4。支持 `ETag` / `If-None-Match`（304）与 `Range`（206），可缓存一年。加 `?download=1` 会带 `Content-Disposition` 直接下载 |
+| GET | `/api/rounds/{rid}/thumb` | 480px JPEG 缩略图（`has_thumb=true` 才有，不然 404），同样支持 `ETag` / `304` |
+| GET | `/api/rounds/{rid}/meta` | 作品对象，外加完整的 `meta` 字段（含 `custom_transformer_repo` / `custom_transformer_file`） |
+| GET | `/api/image` | 最新一张图片（FD 安全读取，原子替换不撕裂） |
 
 `GET /api/rounds` 返回：
 ```json
@@ -321,7 +342,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | body |
 |---|---|---|
-| POST（或 PATCH） | `/api/rounds/<id>/star` | `{"starred": true}` |
+| POST / PATCH | `/api/rounds/{rid}/star` | `{"starred": true}` |
 | POST | `/api/rounds/star` | `{"ids":["001","002"], "starred": false}`，返回 `{"ok":true,"updated":[…],"starred":false}` |
 
 收藏的作品在批量清理时默认会被跳过。
@@ -332,7 +353,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| DELETE | `/api/rounds/<id>` | 删一个。`?permanent=1` 表示永久删除。也可以用 `POST /api/rounds/<id>/delete` |
+| DELETE | `/api/rounds/{rid}` | 删一个。`?permanent=1` 表示永久删除。也可调用 `POST /api/rounds/{rid}/delete` |
 | POST | `/api/rounds/delete` | 批量删除：`{"ids":["001","002"], "permanent": false}`，一次最多 2000 个 |
 | POST | `/api/rounds/cleanup` | 按条件清理旧作品，见下面 |
 
@@ -358,8 +379,8 @@ H="Authorization: Bearer $QP_TOKEN"
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/trash` | `{"items":[作品对象 + deleted_at, purge_at], "count", "bytes", "retention_days", "now"}` |
-| GET | `/api/trash/<id>` | 预览回收站里的原文件 |
-| GET | `/api/trash/<id>/thumb` | 回收站里的缩略图 |
+| GET | `/api/trash/{rid}` | 预览回收站里的原文件 |
+| GET | `/api/trash/{rid}/thumb` | 回收站里的缩略图 |
 | POST | `/api/trash/restore` | `{"ids":[…]}` → `{"restored":[…],"missing":[…]}`，原编号恢复 |
 | POST | `/api/trash/purge` | `{"ids":[…]}` 或 `{"all":true}` → `{"purged":[…],"bytes":N}`，彻底删除 |
 
@@ -378,8 +399,8 @@ H="Authorization: Bearer $QP_TOKEN"
 | GET | `/api/reference?slot=first|last` | 当前槽位里的图片，没设置返回 404 |
 | POST | `/api/reference?slot=first|last` | **请求体直接放图片二进制**（PNG / JPEG / WebP，≤ 12MB） |
 | DELETE | `/api/reference?slot=first|last` | 清空槽位 |
-| POST | `/api/rounds/<id>/use` | 通过 `{"slot":"video"}` 选择视频作品，或通过 `first` / `last` 选择图片作品 |
-| POST | `/api/last-frame` | 兼容旧版，等于 `POST /api/reference?slot=last` |
+| POST | `/api/rounds/{rid}/use` | 通过 `{"slot":"video"}` 选择视频作品，或通过 `first` / `last` 选择图片作品；支持 `prepend: true` 在保留已有参考图的同时置为首图 |
+| GET / POST / DELETE | `/api/last-frame` | 兼容旧版，等价于 `/api/reference?slot=last` |
 | POST | `/api/use-latest-image` | 兼容旧版，把最新图片放进 `first` |
 
 ---
@@ -406,11 +427,29 @@ H="Authorization: Bearer $QP_TOKEN"
 - `reading.sampled_at` 是工作台收到最近一次有效指标的 Unix 秒数。缓存命中或读取失败时保留原时间。失败时当前指标清空，`reading.status` 区分指标缺失、访问受限和实例失联。
 - `reading.kernel` 来自所选实例的 Jupyter 内核列表。空列表为 `not_started`，全部空闲为 `idle`，任一忙碌为 `busy`。工作台确认当前任务使用同一 endpoint 时附上 `job_stage`，其他实例上的内核活动独立显示。
 
-工作台从经过 OAuth 认证的 `GET /tun/m/assignments` 获取运行时代理地址和凭据，随后对选中实例发送 `GET /api/colab/resources` 和 `GET /api/kernels`。Colab 扩展在服务器进程中读取 NVIDIA 和系统内存指标，返回带 XSSI 前缀的 JSON。实例列表和各卡采样分别缓存 5 秒，同一卡的并发请求共享采样。[Colab 扩展路由与资源处理器](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_handlers.py) · [指标字段及单位](https://github.com/googlecolab/colabtools/blob/61495ae0074b1e0cc8a3a970f55bae59ec4b4029/google/colab/_serverextension/_resource_monitor.py)
+工作台通过 OAuth 请求 Colab 后端获取已分配实例列表与运行时凭据，随后由服务端代理读取目标实例的资源指标和内核活动状态。实例列表和各卡采样分别缓存 5 秒，同一卡的并发请求共享采样。
 
 ## 8. 工作流节点与执行
 
-`GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types`、表示多输入的 `multiple` 和端口生效条件 `active_when`。`null` 表示始终生效，`{field, equals}` 判断配置字段是否匹配，`{field, empty: true}` 判断配置字段是否为空。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入填有序的 ID 数组，断开时写 `[]`。数组中的顺序决定参考图顺序。画布位置与步骤列表顺序均可自由调整。
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/workflows` | 返回内置模板、自定义模板与 `step_catalog`（含 `input_ports` 与 `template_fields`） |
+| POST | `/api/workflows` | 保存自定义模板（自动清空运行局部 `asset_files`，保留 `round_ids` 与 `runtime_endpoint`） |
+| DELETE | `/api/workflows/{workflow_id}` | 删除自定义模板 |
+| GET | `/api/workflows/runs` | 列出工作流运行记录与草稿 |
+| POST | `/api/workflows/runs` | 按 `request_id` 幂等创建运行草稿或从模板新建运行（返回 `201`） |
+| GET | `/api/workflows/runs/{run_id}` | 读取运行详情（含 `editor_revision`、`step_states`、`assets`、`logs`） |
+| PATCH | `/api/workflows/runs/{run_id}` | 按 `if_revision` 条件更新主题或工作流定义（冲突 409 `revision_conflict`，运行中 409 `running_locked`） |
+| DELETE | `/api/workflows/runs/{run_id}` | 删除运行及关联会话/提案/操作（若存在活跃助手回合返回 409 `session_busy`） |
+| POST | `/api/workflows/runs/{run_id}/start` | 启动或恢复运行（返回 202；支持 `draft_only` / `from_step_id` / `single_step`） |
+| POST | `/api/workflows/runs/{run_id}/resume` | 恢复已暂停或中断的运行（与 `/start` 共享调度器） |
+| POST | `/api/workflows/runs/{run_id}/cancel` | 取消运行中的工作流 |
+| POST | `/api/workflows/runs/{run_id}/steps/{step_id}/retry` | 重试指定步骤及其下游（`single_step: true` 仅重跑该步） |
+| PATCH / POST | `/api/workflows/runs/{run_id}/steps/{step_id}/output` | 人工编辑步骤输出（支持 `output` 补丁或带字段版本校验的 `shot_edits`，两者互斥） |
+| POST | `/api/workflows/runs/{run_id}/assets` | 上传运行内图片素材（PNG/JPEG/WebP，≤12 MiB；12–16 MiB 返回 `400 invalid_argument`，超过 16 MiB 返回 `413 payload_too_large`） |
+| GET / DELETE | `/api/workflows/runs/{run_id}/assets/{filename}` | 读取原图或 `?thumb=1` 缩略图，或删除素材 |
+
+`GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types`、表示多输入的 `multiple` 和端口生效条件 `active_when`。`null` 表示始终生效，`{field, equals}` 判断配置字段是否匹配，`{field, empty: true}` 判断配置字段是否为空。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入（`ref_sources`、`extra_ref_sources`、`clips_from`）填有序的 ID 数组，断开时写 `[]`（旧记录中的标量 `clips_from` 读取时仍兼容）。数组中的顺序决定参考图/片段顺序。画布位置与步骤列表顺序均可自由调整。
 
 `POST /api/workflows` 保存模板时，服务端清空上传文件的 `asset_files`。旧模板读取时使用同一规则。从模板创建的新运行有自己的上传目录。图库作品 `round_ids` 和明确指定的 `runtime_endpoint` 可随模板复用。
 
@@ -418,7 +457,7 @@ H="Authorization: Bearer $QP_TOKEN"
 |---|---|---|
 | `scenes_from` | 网页找图、生图、H3 提示词、生视频 | `llm_script` |
 | `ref_sources` | 生图 | `asset_input`、`web_asset_fetch`、`image_gen` |
-| `keyframe_from` | H3 提示词、生视频 | `image_gen` |
+| `keyframe_from` | H3 提示词、生视频 | `image_gen`、`asset_input` |
 | `extra_ref_sources` | H3 提示词、生视频 | `asset_input`、`web_asset_fetch`、`image_gen` |
 | `prompts_from` | 生视频 | `h3_prompt` |
 | `video_from` | H3 提示词、生视频 | `video_gen`、`video_stitch` |
@@ -442,21 +481,22 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON。DSH 阻止本轮执行时，流中返回 `model_error`，消息说明本轮被 DSH 阻止。未连接宿主助手时返回 409 `plugin_unavailable`。 |
+| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；终态 `done` 事件与时间线记录显式返回 `editor_saved`、`editor_conflict`、`editor_error_code`。未连接宿主助手时返回 409 `host_disconnected`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
-| POST | `/agent/conversations/{key}/answer` | 提交 `turn_id`、`request_id` 和 `answers: [{id, selected, custom?}]`，回答正在等待的 DSH 提问。返回 `accepted`；问题已结束、重复提交或不属于当前轮次时返回 409 `revision_conflict`，`details.reason` 为 `question_expired`。 |
+| POST | `/agent/conversations/{key}/answer` | 提交 `turn_id`、`request_id` 和 `answers: [{id, selected, custom?}]`，回答正在等待的助手提问。返回 `accepted`；问题已结束、重复提交或不属于当前轮次时返回 409 `revision_conflict`，`details.reason` 为 `question_expired`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
-| GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复，包括进行中、已完成、失败和已停止的记录。 `writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |
+| POST | `/agent/conversations/{key}/composer` | 同步创作台草稿与客户端租约，拉取并确认服务端暂存的待投递参数补丁。 |
+| GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复（含 `revision`、`writing` 及每条记录的 `editor_saved`/`editor_conflict`/`editor_error_code`）。`writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |
 | GET | `/agent/conversations/{key}/images/{image_id}` | 登录后读取该会话的聊天图片原件。删除会话或最后一条引用该图的消息退出最近 24 轮历史后，图片随之清理。 |
 | DELETE | `/agent/conversations/{key}` | 删除对话。删除当前对话后，`next_active` 返回同一工作区最近更新的剩余对话，删到最后一条时返回 `null`。删除其他对话会保留当前选择。回复进行中返回 409 `session_busy`。 |
 | GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
 | POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |
 | POST | `/agent/sessions/{key}/activate` | 切换并激活同一上下文内的已有会话（生成中返回 409 `session_busy`）。 |
-| WS | `/agent/dsh/bridge` | 宿主机 `colabreel`（原 `colabreel-dsh-plugin`）反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001）。 |
-| GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、可用模型、插件、技能与命令清单）。预设排序的 `order` 是向下取整的整数。宿主提供小数排序时，`host_order` 保存原值。 |
-| POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `plugin_unavailable`。 |
+| GET / PATCH | `/agent/settings` | 读取或更新助手行为设置：`auto_confirm`（自动确认生成/运行）与 `auto_confirm_held_only`（仅限已持有 GPU 时自动确认）。 |
+| WS | `/agent/dsh/bridge` | 宿主机 `colabreel` 反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001），`hello_ack` 下发实时 `tools_payload()`。 |
+| GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、可用模型、技能、命令与内置工具清单）。预设排序的 `order` 是向下取整的整数。宿主提供小数排序时，`host_order` 保存原值。 |
+| POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `host_disconnected`。 |
 | POST | `/agent/dsh/token/rotate` | 轮换配对码、原子落盘并断开现有连接（4001），返回最新 `DshStatus`。 |
-| GET | `/agent/plugins` | 读取工作台会话的内置能力及已连接宿主的插件、技能摘要。`preset` 为宿主报告的默认模式，未报告时为空字符串。 |
 | GET | `/runs/{run_id}/shots` | 按可选的 `step_id` 读取分镜、字段版本及关联作品。 |
 | POST | `/runs/{run_id}/steps/{step_id}/shots/rewrite` | 在运行的当前助手对话中创建候选。可传 `conversation_key` 指定该运行的已有对话，以及 `instruction`、`shot_ids`、`field`、`reference_round_ids`。空镜头列表选择该步全部镜头，最多 8 镜。 |
 | POST | `/agent/proposals/{proposal_id}/apply` | 分镜采用。默认 `atomicity=all`，`per_shot` 返回已写入项与冲突项。结果含 `undo_id`、`step_output` 和 `run_updated`。 |
@@ -486,7 +526,7 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 
 `studio_generation` 的提交操作按会话范围、工具动作和 `idempotency_key` 去重。同键同参数返回已有候选，同键异参返回工具错误 `invalid_argument`（进程内 ToolBridge 为 400，对外 `/agent/turn` 仍为 200 NDJSON 流中的失败 `tool` 事件）。批准前状态为 `awaiting_approval`。恢复时以预留任务编号向队列和作品核对，结果无法核实时显示 `unknown`，由账本保留记录。`studio_jobs` 的 `retry` 打开相应操作卡，用户可以确认重试单项或全部失败项。
 
-已有步骤输出接口 `POST /runs/{run_id}/steps/{step_id}/output` 接受 `shot_edits` 进行字段级版本校验。
+已有步骤输出接口 `PATCH / POST /api/workflows/runs/{run_id}/steps/{step_id}/output` 接受 `shot_edits` 进行字段级版本校验。
 
 ## Auto Offload V2 扩散模型显存估算
 

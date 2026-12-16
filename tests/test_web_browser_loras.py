@@ -103,7 +103,7 @@ def test_lora_reuse_and_out_of_order_model_checks(hub):
             model.send_keys("demo/undocumented")
             text(".lora-result", "无法判定")
             wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "button.go"))).click()
-            wait.until(lambda _: len(rt.studio._queue) == 1)
+            wait.until(lambda _: len(rt.studio.snapshot()["queue"]) == 1)
             assert submitted.call_count == 1
             button("ComfyUI").click()
             assert not driver.find_elements(By.CSS_SELECTOR, ".offload-field")
@@ -115,25 +115,3 @@ def test_lora_reuse_and_out_of_order_model_checks(hub):
             assert css(".offload-field [role=switch]").accessible_name == "允许按需降低精度"
             text(".lora-result", "不匹配")
             assert not css("button.go").is_enabled()
-
-
-def test_legacy_image_planner_and_lora_history(hub):
-    hub.repo(base=QWEN_BASE)
-    with signed_in_browser() as (rt, driver, url):
-        rt.studio.save_recent_lora(ROW)
-        driver.get(url + "/legacy")
-        wait = WebDriverWait(driver, 10)
-        def css(selector):
-            return wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
-        assert not css("#offloadWrap .offload-field").find_elements(By.TAG_NAME, "button")
-        css("#loraBlock summary").click()
-        Select(css("#recentLoraSel")).select_by_index(1)
-        wait.until(EC.text_to_be_present_in_element((By.ID, "loraResult"), "基础模型匹配"))
-        assert css(".lsc").get_property("value") == "0.65"
-        css("#wsVideo").click()
-        wait.until(EC.text_to_be_present_in_element((By.ID, "loraResult"), "不匹配"))
-        assert css("#offloadWrap [role=switch]").accessible_name == "允许按需降低精度"
-        assert not css("#goBtn").is_enabled()
-        css("#wsImage").click()
-        css("#engComfy").click()
-        assert not driver.find_elements(By.CSS_SELECTOR, "#offloadWrap .offload-field")

@@ -19,7 +19,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import requests
 
 from draw_studio.logs import redact_secrets
-from draw_studio.workflows import agent_plugins as plugins, copilot, dsh_daemon, prompt_rules
+from draw_studio.workflows import copilot, dsh_daemon, harness_paths as plugins, prompt_rules
 from draw_studio.workflows.chat_images import ChatImageRef, image_folder, save_images
 from draw_studio.workflows.agent_bridge import ToolBridge
 from draw_studio.workflows.agent_tools import TOOLS, EditorTools
@@ -45,10 +45,7 @@ class HarnessRuntimeTests(unittest.TestCase):
 
     def test_fixed_tool_registration_order_system_voice_and_skills(self):
         self.assertEqual([tool["name"] for tool in dsh_daemon.tools_payload()], list(TOOLS))
-        spec = (Path(__file__).resolve().parents[1] / "docs/harness/ui-motion-spec.md").read_text(encoding="utf-8")
-        voice, examples = spec.split("### 4.5", 1)[1].split("```text\n", 1)[1].split("```", 1)
-        table = examples[examples.index("| 用户"):].split("\n\n", 1)[0]
-        self.assertTrue(dsh_daemon.SYSTEM.endswith(voice + "\n" + table + "\n"))
+        self.assertFalse(hasattr(dsh_daemon, "SYSTEM"))
         self.assertTrue((prompt_rules.H3_SKILL_DIR / "references" / "base-en.txt").is_file())
         self.assertTrue((prompt_rules.H3_SKILL_DIR / "references" / "ref-en.txt").is_file())
         self.assertIn("Video Prompt Writing Guide", prompt_rules.load_h3_guide("i2va"))
@@ -118,10 +115,10 @@ class HarnessRuntimeTests(unittest.TestCase):
             {"type": "session", "state": "new", "process_id": 99},
             {"type": "tool_call", "name": "studio_read_workflow", "call_id": "builtin"},
             {"type": "tool_result", "name": "studio_read_workflow", "call_id": "builtin", "ok": True},
-            {"type": "tool_call", "name": "studio_shot_timing", "call_id": "timing", "args": {}},
+            {"type": "tool_call", "name": "custom_plugin_tool", "call_id": "custom", "args": {}},
             {"type": "tool_call", "name": "another_plugin", "call_id": "plugin", "args": {"op": "inspect"}},
             {"type": "tool_result", "name": "another_plugin", "call_id": "plugin", "args": {"op": "inspect"}, "ok": False},
-            {"type": "tool_result", "name": "studio_shot_timing", "call_id": "timing", "args": {}, "ok": True},
+            {"type": "tool_result", "name": "custom_plugin_tool", "call_id": "custom", "args": {}, "ok": True},
             {"type": "usage", "hit": 5, "miss": 3},
             {"type": "done", "message": "Done"},
         ]
@@ -172,74 +169,51 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertEqual(turns[0]["context_note"], "选中镜头=3")
         tool_events = [e for e in events if e["type"] == "tool"]
         self.assertEqual([(e["name"], e.get("op"), e["ok"]) for e in tool_events], [
-            ("studio_shot_timing", None, None), ("another_plugin", "inspect", None),
-            ("another_plugin", "inspect", False), ("studio_shot_timing", None, True),
+            ("custom_plugin_tool", None, None), ("another_plugin", "inspect", None),
+            ("another_plugin", "inspect", False), ("custom_plugin_tool", None, True),
         ])
         self.assertNotIn("op", tool_events[0])
         self.assertEqual(tool_events[1]["call_id"], tool_events[2]["call_id"])
         self.assertIn({"type": "_usage", "hit": 5, "miss": 3}, events)
 
-    def test_bridge_auth_limits_ready_context_and_failure_events(self):
+    def test_bridge_handle_limits_context_and_failure_events(self):
         bridge = ToolBridge()
+        self.assertFalse(hasattr(bridge, "serve"))
+        self.assertFalse(hasattr(bridge, "interrupt"))
+        self.assertFalse(hasattr(bridge, "reset_control"))
         tools = editor(step("script", "llm_script"))
         events = []
         cancel = threading.Event()
-        with bridge.serve() as env, requests.Session() as http:
-            http.trust_env = False
-            url = env["STUDIO_TOOL_URL"].removesuffix("/tool")
-            token = env["STUDIO_TOOL_TOKEN"]
-
-            def post(path, *, expected=200, authenticated=True, **kwargs):
-                headers = {"Authorization": "Bearer " + token} if authenticated else {}
-                res = http.post(url + path, timeout=3, headers=headers, **kwargs)
-                self.assertEqual(res.status_code, expected, res.text[:160])
-                return res.json()
-
-            self.assertEqual(post("/context", expected=403, authenticated=False, json={})["code"], "invalid_argument")
-            post("/context", expected=400, data=b"x" * 1_000_001)
-            post("/context", expected=400, data=b'{"n":NaN}')
-            post("/ready", json={"port": 12345, "pid": 1})
-            post("/ready", expected=400, json={"port": 12345, "pid": 1})
-            self.assertEqual(post("/tool", expected=409,
-                                  json={"name": "studio_read_workflow", "args": {}})["code"], "busy")
-            with bridge.bind(tools, events.append, cancel):
-                for _ in range(33):
-                    self.assertEqual(post("/context", json={})["selected_step"], "script")
-                self.assertEqual(events, [])
-                self.assertEqual(tools.calls, [])
-                call = {"name": "studio_read_workflow", "args": {"op": "inspect"}}
-                post("/tool", expected=400, json=call)
-                self.assertEqual([(e["op"], e["ok"]) for e in events], [("inspect", None), ("inspect", False)])
-                with patch.object(tools, "call", side_effect=RuntimeError("fixture")), self.assertLogs(
-                    "draw_studio.workflows.agent_bridge", level="ERROR",
-                ):
-                    self.assertEqual(post("/tool", expected=500, json=call)["code"], "internal_error")
-                self.assertFalse(events[-1]["ok"])
-                cancel.set()
-                post("/context", expected=409, json={})
-                post("/tool", expected=409, json=call)
-
-    def test_tool_bridge_request_size_limits(self):
-        with ToolBridge().serve() as env, requests.Session() as http:
-            http.trust_env = False
-            url = env["STUDIO_TOOL_URL"]
-            headers = {"Authorization": "Bearer " + env["STUDIO_TOOL_TOKEN"]}
-            self.assertEqual(http.post(url, timeout=3, headers=headers, data=b"").status_code, 400)
-
-            # Valid JSON, so only the size limit can reject it. No lease is held,
-            # so an accepted body answers 409 busy; a size rejection is 400.
-            def send(pad):
-                body = json.dumps({"name": "studio_read_workflow",
-                                    "args": {"op": "inspect", "pad": "x" * pad}}).encode()
-                return len(body), http.post(url, timeout=15, headers=headers, data=body)
-
-            size, res = send(600_000)
-            self.assertGreater(size, 100_000)
-            self.assertEqual(res.status_code, 409, f"{size} bytes: {res.text[:160]}")
-
-            size, res = send(1_200_000)
-            self.assertGreater(size, 1_000_000)
-            self.assertEqual(res.status_code, 400, f"{size} bytes: {res.text[:160]}")
+        with self.assertRaises(HarnessError) as no_lease:
+            bridge.handle("/tool", {"name": "studio_read_workflow", "args": {}})
+        self.assertEqual(no_lease.exception.code, "busy")
+        with self.assertRaises(HarnessError) as bad_path:
+            bridge.handle("/ready", {"port": 12345, "pid": 1})
+        self.assertEqual(bad_path.exception.code, "not_found")
+        with bridge.bind(tools, events.append, cancel):
+            for _ in range(33):
+                self.assertEqual(bridge.handle("/context", {})["selected_step"], "script")
+            self.assertEqual(events, [])
+            self.assertEqual(tools.calls, [])
+            call = {"name": "studio_read_workflow", "args": {"op": "inspect"}}
+            with self.assertRaises(HarnessError) as bad_arg:
+                bridge.handle("/tool", call)
+            self.assertEqual(bad_arg.exception.code, "invalid_argument")
+            self.assertEqual([(e["op"], e["ok"]) for e in events], [("inspect", None), ("inspect", False)])
+            with patch.object(tools, "call", side_effect=RuntimeError("fixture")), self.assertLogs(
+                "draw_studio.workflows.agent_bridge", level="ERROR",
+            ):
+                with self.assertRaises(HarnessError) as internal:
+                    bridge.handle("/tool", call)
+                self.assertEqual(internal.exception.code, "internal_error")
+            self.assertFalse(events[-1]["ok"])
+            cancel.set()
+            with self.assertRaises(HarnessError) as canceled_ctx:
+                bridge.handle("/context", {})
+            self.assertEqual(canceled_ctx.exception.code, "busy")
+            with self.assertRaises(HarnessError) as canceled_tool:
+                bridge.handle("/tool", call)
+            self.assertEqual(canceled_tool.exception.code, "busy")
 
     def test_ws_bridge_auth_probe_supersede_and_rotation(self):
         from fastapi import FastAPI, WebSocket
@@ -330,13 +304,100 @@ class HarnessRuntimeTests(unittest.TestCase):
         recent.write_text("{broken")
         with self.assertLogs(copilot.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
+        with self.assertRaises(ValueError):
+            copilot._remember(self.root, KEY, {"id": "one", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
+        self.assertEqual(recent.read_text(encoding="utf-8"), "{broken")
+        recent.unlink()
         copilot._remember(self.root, KEY, {"id": "one", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
         self.assertEqual([row["id"] for row in copilot.recent_exchanges(self.root, KEY)], ["one"])
+        self.assertEqual(stat.S_IMODE(recent.stat().st_mode), 0o600)
         recent.write_text('{"bad":"shape"}')
         with self.assertLogs(copilot.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
+        with self.assertRaises(ValueError):
+            copilot._remember(self.root, KEY, {"id": "two", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
+        self.assertEqual(recent.read_text(encoding="utf-8"), '{"bad":"shape"}')
         self.assertEqual(stat.S_IMODE(conv_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(plugins.profile_home(self.root).stat().st_mode), 0o700)
+
+    def test_3a_p1_09_unreadable_or_corrupt_recent_json_preserves_history_and_attachments(self):
+        from draw_studio.workflows import prompt_rules
+        from draw_studio.workflows.chat_images import prune_images
+
+        img_ref = ChatImageRef(id="c" * 64, name="kept.png", size=4)
+        folder = image_folder(self.root, KEY)
+        save_images(self.root, KEY, [(img_ref, b"1234")])
+        copilot._remember(
+            self.root,
+            KEY,
+            {
+                "id": "ex-1",
+                "user": "first",
+                "answer": "first reply",
+                "state": "done",
+                "tools": [],
+                "attachments": [img_ref.model_dump()],
+            },
+        )
+        recent = plugins.profile_home(self.root) / "conversations" / KEY / "recent.json"
+        original_bytes = recent.read_bytes()
+        img_path = folder / img_ref.id
+        self.assertTrue(img_path.is_file())
+
+        # 1. Explicit history_loaded=False never deletes attachments.
+        self.assertFalse(prune_images(self.root, KEY, [], history_loaded=False))
+        self.assertTrue(img_path.is_file())
+
+        # 2. Unreadable recent.json (chmod 000 when non-root, plus simulated PermissionError) preserves history & image.
+        next_exchange = {"id": "ex-2", "user": "second", "answer": "second reply", "state": "done", "tools": []}
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            recent.chmod(0o000)
+            try:
+                with self.assertRaises(OSError):
+                    copilot._remember(self.root, KEY, next_exchange)
+                self.assertFalse(prune_images(self.root, KEY, []))
+                self.assertTrue(img_path.is_file())
+            finally:
+                recent.chmod(0o600)
+            self.assertEqual(recent.read_bytes(), original_bytes)
+
+        orig_read_text = Path.read_text
+
+        def deny_recent(path_self, *args, **kwargs):
+            if path_self == recent:
+                raise PermissionError("unreadable recent.json")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", deny_recent):
+            with self.assertRaises(PermissionError):
+                copilot._remember(self.root, KEY, next_exchange)
+            self.assertFalse(prune_images(self.root, KEY, []))
+        self.assertEqual(recent.read_bytes(), original_bytes)
+        self.assertTrue(img_path.is_file())
+
+        # 3. End-to-end run_prompt_turn with unreadable recent.json returns answer, preserves history/image & message_count.
+        with local_runtime(self.root) as rt, stateful_model(self.root, runtime=rt):
+            rt.harness_store.prompt_session(KEY, "image", None)
+            before_session = rt.harness_store.get_session(KEY)
+            conv = prompt_rules.PromptConversation.composer("image", KEY)
+            conv.key = KEY
+            with patch.object(Path, "read_text", deny_recent), \
+                 patch.object(rt.dsh, "run_turn", return_value="rewritten"):
+                with self.assertLogs(copilot.__name__, level="WARNING"):
+                    answer, _ = copilot.run_prompt_turn(rt, conv, "guide", "user", [], "test", timeout=10)
+            self.assertEqual(answer, "rewritten")
+            self.assertEqual(recent.read_bytes(), original_bytes)
+            self.assertTrue(img_path.is_file())
+            self.assertEqual(rt.harness_store.get_session(KEY)["message_count"], before_session["message_count"])
+
+        # 4. Invalid UTF-8 bytes in recent.json also refuse clobber and skip attachment pruning.
+        corrupt_bytes = b"\xff\xfe\x00not-utf8"
+        recent.write_bytes(corrupt_bytes)
+        with self.assertRaises(UnicodeDecodeError):
+            copilot._remember(self.root, KEY, next_exchange)
+        self.assertEqual(recent.read_bytes(), corrupt_bytes)
+        self.assertFalse(prune_images(self.root, KEY, []))
+        self.assertTrue(img_path.is_file())
 
     def test_chat_images_expire_with_the_last_retained_reference(self):
         first = ChatImageRef(id="a" * 64, name="first.png", size=1)
@@ -360,56 +421,55 @@ class HarnessRuntimeTests(unittest.TestCase):
     def test_ephemeral_bridge_call_and_clean_daemon_shutdown(self):
         with local_runtime(self.root) as runtime:
             bridge = ToolBridge(runtime=runtime, allow_rebind=True)
-            with bridge.serve():
-                ctx = bridge.handle("/context", {})
-                self.assertIn("steps", ctx)
-                self.assertIn("topic", ctx)
-                res = bridge.handle("/tool", {"name": "studio_get_catalog", "args": {"section": "limits"}})
-                self.assertIn("prompt_max", res)
-                # Direct dsh-web sessions without an existing ColabReel run_id retain draft edits across calls.
-                sid = "dsh-web-draft-1"
-                edited = bridge.handle("/tool", {
-                    "session_id": sid,
-                    "turn_epoch": 0,
-                    "name": "studio_edit_workflow",
-                    "args": {"operations": [{"op": "set_topic", "text": "保留直连草稿"}]},
-                })
-                self.assertEqual(edited["staged"], 1)
-                read_back = bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
-                self.assertEqual(read_back["topic"], "保留直连草稿")
-                # Ephemeral tool budget is enforced within a single turn epoch and resets on the next turn while preserving drafts.
-                for _ in range(30):
-                    bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
-                with self.assertRaises(HarnessError) as limited:
-                    bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
-                self.assertEqual(limited.exception.code, "tool_limit_reached")
-                next_turn = bridge.handle("/tool", {"session_id": sid, "turn_epoch": 1, "name": "studio_read_workflow", "args": {}})
-                self.assertEqual(next_turn["topic"], "保留直连草稿")
-                bridge.forget_ephemeral(sid)
-                after_forget = bridge.handle("/tool", {"session_id": sid, "name": "studio_read_workflow", "args": {}})
-                self.assertEqual(after_forget["topic"], "")
+            ctx = bridge.handle("/context", {})
+            self.assertIn("steps", ctx)
+            self.assertIn("topic", ctx)
+            res = bridge.handle("/tool", {"name": "studio_get_catalog", "args": {"section": "limits"}})
+            self.assertIn("prompt_max", res)
+            # Direct dsh-web sessions without an existing ColabReel run_id retain draft edits across calls.
+            sid = "dsh-web-draft-1"
+            edited = bridge.handle("/tool", {
+                "session_id": sid,
+                "turn_epoch": 0,
+                "name": "studio_edit_workflow",
+                "args": {"operations": [{"op": "set_topic", "text": "保留直连草稿"}]},
+            })
+            self.assertEqual(edited["staged"], 1)
+            read_back = bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
+            self.assertEqual(read_back["topic"], "保留直连草稿")
+            # Ephemeral tool budget is enforced within a single turn epoch and resets on the next turn while preserving drafts.
+            for _ in range(30):
+                bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
+            with self.assertRaises(HarnessError) as limited:
+                bridge.handle("/tool", {"session_id": sid, "turn_epoch": 0, "name": "studio_read_workflow", "args": {}})
+            self.assertEqual(limited.exception.code, "tool_limit_reached")
+            next_turn = bridge.handle("/tool", {"session_id": sid, "turn_epoch": 1, "name": "studio_read_workflow", "args": {}})
+            self.assertEqual(next_turn["topic"], "保留直连草稿")
+            bridge.forget_ephemeral(sid)
+            after_forget = bridge.handle("/tool", {"session_id": sid, "name": "studio_read_workflow", "args": {}})
+            self.assertEqual(after_forget["topic"], "")
 
-                # Direct dsh-web edits to an existing run fail with revision_conflict if browser edited concurrently.
-                run = runtime.workflows.create_run({
-                    "workflow": {"name": "Concurrent", "steps": [{"id": "s1", "type": "llm_script"}]},
-                    "topic": "initial",
-                })
-                real_get_run = runtime.workflows.get_run
+            # Direct dsh-web edits to an existing run fail with revision_conflict if browser edited concurrently.
+            run = runtime.workflows.create_run({
+                "workflow": {"name": "Concurrent", "steps": [{"id": "s1", "type": "llm_script"}]},
+                "topic": "initial",
+            })
+            real_get_run = runtime.workflows.get_run
 
-                def concurrent_browser_edit(rid):
-                    snap = real_get_run(rid)
-                    runtime.workflows.update_run_config(rid, {"topic": "browser-edit"})
-                    return snap
+            def concurrent_browser_edit(rid):
+                snap = real_get_run(rid)
+                runtime.workflows.update_run_config(rid, {"topic": "browser-edit"})
+                return snap
 
-                with patch.object(runtime.workflows, "get_run", side_effect=concurrent_browser_edit):
-                    with self.assertRaises(HarnessError) as conflict:
-                        bridge.handle("/tool", {
-                            "session_id": run["id"],
-                            "name": "studio_edit_workflow",
-                            "args": {"operations": [{"op": "set_topic", "text": "stale-direct"}]},
-                        })
-                self.assertEqual(conflict.exception.code, "revision_conflict")
-                self.assertEqual(runtime.workflows.get_run(run["id"])["topic"], "browser-edit")
+            with patch.object(runtime.workflows, "get_run", side_effect=concurrent_browser_edit):
+                with self.assertRaises(HarnessError) as conflict:
+                    bridge.handle("/tool", {
+                        "session_id": run["id"],
+                        "name": "studio_edit_workflow",
+                        "args": {"operations": [{"op": "set_topic", "text": "stale-direct"}]},
+                    })
+            self.assertEqual(conflict.exception.code, "revision_conflict")
+            self.assertEqual(runtime.workflows.get_run(run["id"])["topic"], "browser-edit")
 
             # _prepare_bridge_images normalizes large RGBA references and rejects oversized aggregate payloads.
             import base64
@@ -505,9 +565,10 @@ class HarnessRuntimeTests(unittest.TestCase):
 
             def fail_after_started(fn, *args):
                 nonlocal calls
-                calls += 1
-                if calls >= 2:
-                    raise RuntimeError("closed")
+                if args and isinstance(args[0], dict) and "type" in args[0]:
+                    calls += 1
+                    if calls >= 2:
+                        raise RuntimeError("closed")
                 return real_call_soon(fn, *args)
 
             with patch.object(loop, "call_soon_threadsafe", side_effect=fail_after_started):
@@ -555,27 +616,12 @@ class HarnessRuntimeTests(unittest.TestCase):
             runtime.dsh.forget(KEY)
             self.assertFalse(runtime.dsh.connected)
 
-    def test_dsh_inventory_and_legacy_profile_pruning(self):
+    def test_legacy_profile_pruning(self):
         home = plugins.profile_home(self.root)
         legacy = plugins.private_dir(plugins.private_dir(home) / "profiles" / "v1")
         self.assertTrue(legacy.is_dir())
         plugins.prune_profiles(self.root)
         self.assertFalse((home / "profiles").exists())
-
-        empty_inv = plugins.inventory(self.root)
-        self.assertEqual(empty_inv["preset"], "")
-        self.assertFalse(empty_inv["running"])
-        self.assertEqual(tuple(empty_inv["builtin_tools"]), tuple(TOOLS))
-
-        fake_dsh = SimpleNamespace(status=lambda wait=False: {
-            "running": True, "web_url": "http://127.0.0.1:3080/?token=x",
-            "preset": "ptc", "plugins": [{"name": "extra"}], "skills": [{"name": "h3-prompt-writing"}],
-        })
-        live_inv = plugins.inventory(self.root, fake_dsh)
-        self.assertTrue(live_inv["running"])
-        self.assertEqual(live_inv["preset"], "ptc")
-        self.assertEqual(live_inv["skills"][0]["name"], "h3-prompt-writing")
-        self.assertEqual(live_inv["plugins"][0]["name"], "extra")
 
 
 class ShotPersistenceTests(unittest.TestCase):
@@ -687,11 +733,12 @@ class ShotPersistenceTests(unittest.TestCase):
         self.assertEqual(adopted["step_output"]["scenes"][0]["keyframe_prompt"], "Manual cut")
         self.assertEqual(self.adopt(proposal)["undo_id"], adopted["undo_id"])
 
-        result = self.patch_fields(self.edit(first, "keyframe_prompt", "Stale"), self.edit(first, "video_prompt", "Skipped"),
+        result = self.patch_fields(self.edit(first, "keyframe_prompt", "Stale"), self.edit(first, "video_prompt", "Fresh movement"),
                                    self.edit(second, "video_prompt", "New movement"), atomicity="per_shot")
-        self.assertEqual([item["n"] for item in result["applied"]], [2])
-        self.assertEqual(self.shots()[0]["fields"]["video_prompt"], "Original movement 1")
-        result = self.patch_fields(self.edit(first, "video_prompt", "A turn inside the same shot"))
+        self.assertEqual([(item["n"], item["field"]) for item in result["applied"]], [(1, "video_prompt"), (2, "video_prompt")])
+        self.assertEqual([(c["shot_id"], c["field"]) for c in result["conflicts"]], [(first["shot_id"], "keyframe_prompt")])
+        self.assertEqual(self.shots()[0]["fields"]["keyframe_prompt"], "Manual cut")
+        self.assertEqual(self.shots()[0]["fields"]["video_prompt"], "Fresh movement")
         self.assertEqual(result["applied"][0]["version"], 2)
 
     def test_engine_rerun_increments_generation_and_rejects_old_proposal(self):
@@ -1253,7 +1300,7 @@ class OperationTests(unittest.TestCase):
         self.assertEqual((ctx.loras[1].repo_id, ctx.loras[1].weight_name, ctx.loras[1].scale), ("bob/light", "glow.safetensors", 2.5))
 
     def test_multi_gpu_preference_composer_prune_callback_isolation_undo_race_and_delete_order(self):
-        from draw_studio.workflows import agent_plugins
+        from draw_studio.workflows import harness_paths
         from draw_studio.workflows.shot_service import apply_shot_edits, read_shots, undo_change
 
         # 1. Multi-GPU approve prioritizes requested gpu when it is already held.
@@ -1273,7 +1320,7 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(self.studio._history[0]["id"], broken_job["id"])
 
         # 3. prune_drafts cleans expired cr_* composer conversations and preserves fresh ones.
-        conv_root = agent_plugins.profile_home(self.root) / "conversations"
+        conv_root = harness_paths.profile_home(self.root) / "conversations"
         old_cr = conv_root / ("cr_" + "1" * 32)
         fresh_cr = conv_root / ("cr_" + "2" * 32)
         for d in (old_cr, fresh_cr):
@@ -1458,3 +1505,42 @@ class OperationTests(unittest.TestCase):
             self.assertTrue(done["refresh_library"])
             saved_row = copilot.recent_exchanges(self.root, KEY)[-1]
             self.assertEqual(saved_row["created_run_id"], expected_rid)
+
+    def test_w2a_p1_09_concurrent_rotate_token_keeps_disk_and_memory_in_sync(self):
+        """W2A-P1-09: Dedicated rotation mutex serializes disk persistence and memory publication."""
+        with local_runtime(self.root) as runtime:
+            bridge = dsh_daemon.DshBridge(runtime)
+            self.addCleanup(bridge.shutdown)
+            token_file = self.root / "private" / "dsh-bridge.json"
+            orig_save = bridge._save_token
+            in_save = 0
+            overlap_detected = False
+            guard = threading.Lock()
+            first_entered = threading.Event()
+
+            def slow_save(tok: str) -> None:
+                nonlocal in_save, overlap_detected
+                with guard:
+                    in_save += 1
+                    if in_save > 1:
+                        overlap_detected = True
+                first_entered.set()
+                time.sleep(0.05)
+                try:
+                    orig_save(tok)
+                finally:
+                    with guard:
+                        in_save -= 1
+
+            with patch.object(bridge, "_save_token", side_effect=slow_save):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(bridge.rotate_token)
+                    self.assertTrue(first_entered.wait(2.0))
+                    f2 = pool.submit(bridge.rotate_token)
+                    f1.result(timeout=5.0)
+                    f2.result(timeout=5.0)
+
+            self.assertFalse(overlap_detected)
+            persisted = json.loads(token_file.read_text(encoding="utf-8"))["token"]
+            self.assertEqual(bridge.bridge_token, persisted)
+            self.assertEqual(bridge._token_generation, 2)

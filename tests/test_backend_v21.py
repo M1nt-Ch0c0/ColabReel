@@ -494,7 +494,10 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
                 log,
                 600,
             )
-            assert "localhost" in os.environ.get("NO_PROXY", "")
+            # ProxyProfiles must never mutate os.environ; bypass lives on immutable RouteSnapshot.
+            assert {key: os.environ.get(key) for key in (*PROXY_ENV, *BYPASS_ENV)} == old_env
+            assert "localhost" in st.proxies.snapshot().bypass
+            assert st.proxies.should_bypass(f"http://127.0.0.1:{port}/v1")
             st.llm.save(kind="openai", name="Local fixture", base_url_value=f"http://127.0.0.1:{port}/v1",
                         api_key="test-key", models=["fixture-model"])
             # The selected model receives the existing reference image.

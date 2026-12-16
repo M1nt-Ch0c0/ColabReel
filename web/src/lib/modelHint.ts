@@ -1,7 +1,5 @@
 import type { ModelInfo } from '../api/types'
-
-const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/
-const HF_HOSTS = new Set(['huggingface.co', 'www.huggingface.co', 'hf.co'])
+import { isRepositoryId, parseModelRepository } from './hfLinks'
 
 export const DIFFUSERS_MODEL_PLACEHOLDER = 'owner/repo、HF 仓库链接或内置简称'
 export const DIFFUSERS_MODEL_GUIDE =
@@ -23,30 +21,33 @@ export function describeDiffusersModel(raw: string, builtins: readonly ModelInfo
   if (matched) {
     return { text: `${matched.label}：${matched.hint}` }
   }
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      const url = new URL(value)
-      if (!HF_HOSTS.has(url.hostname.toLowerCase())) {
-        return { text: '请填 huggingface.co 仓库链接或 owner/repo 仓库 ID。', warn: true }
-      }
-      const parts = url.pathname.split('/').filter(Boolean).map(p => decodeURIComponent(p))
-      if (parts.length >= 3 && (parts[2] === 'blob' || parts[2] === 'resolve' || parts[2] === 'raw')) {
-        return { text: '这是单个权重文件链接；Diffusers 需要仓库 ID（owner/repo），单文件权重请切到 ComfyUI。', warn: true }
-      }
-      if (parts.length >= 2 && (parts.length === 2 || parts[2] === 'tree' || parts[2] === 'files')) {
-        const repo = `${parts[0]}/${parts[1]}`
-        if (repo.length <= 160 && REPO_RE.test(repo)) {
-          return { text: `已识别为 Hugging Face 仓库 ${repo}，提交时自动转为仓库 ID（受限模型需配置 HF Token）。` }
-        }
-      }
-      return { text: 'Hugging Face 链接应指向模型仓库主页（如 https://huggingface.co/owner/repo）。', warn: true }
-    } catch {
-      return { text: '链接格式有误，请填写 Hugging Face 仓库 ID（owner/repo）或仓库主页链接。', warn: true }
+  const lower = value.toLowerCase()
+  const isUrl = lower.startsWith('http://') || lower.startsWith('https://')
+  const parsed = parseModelRepository(
+    value,
+    'image',
+    builtins.length ? { builtinIds: builtins.map(m => m.id) } : undefined,
+  )
+  if (parsed.ok) {
+    if (isUrl) {
+      return { text: `已识别为 Hugging Face 仓库 ${parsed.value}，提交时自动转为仓库 ID（受限模型需配置 HF Token）。` }
     }
+    if (isRepositoryId(parsed.value)) {
+      return { text: '自定义 Hugging Face 仓库：将通过 Diffusers 自动加载（受限模型需在设置中配置 HF Token）。' }
+    }
+    return { text: `内置生图模型：${parsed.value}` }
   }
-  const clean = value.replace(/^\/+|\/+$/g, '')
-  if (clean.length <= 160 && REPO_RE.test(clean)) {
-    return { text: '自定义 Hugging Face 仓库：将通过 Diffusers 自动加载（受限模型需在设置中配置 HF Token）。' }
+  switch (parsed.reason) {
+    case 'unsupported_host':
+      return { text: '请填 huggingface.co 仓库链接或 owner/repo 仓库 ID。', warn: true }
+    case 'file_url_not_repo':
+      return { text: '这是单个权重文件链接；Diffusers 需要仓库 ID（owner/repo），单文件权重请切到 ComfyUI。', warn: true }
+    case 'invalid_repo_url':
+      return { text: 'Hugging Face 链接应指向模型仓库主页（如 https://huggingface.co/owner/repo）。', warn: true }
+    case 'invalid_url':
+    case 'invalid_path':
+      return { text: '链接格式有误，请填写 Hugging Face 仓库 ID（owner/repo）或仓库主页链接。', warn: true }
+    default:
+      return { text: '格式需为 owner/repo、Hugging Face 仓库链接或内置简称；单文件权重请切到 ComfyUI。', warn: true }
   }
-  return { text: '格式需为 owner/repo、Hugging Face 仓库链接或内置简称；单文件权重请切到 ComfyUI。', warn: true }
 }

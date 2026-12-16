@@ -1,10 +1,12 @@
 import { Check, ChevronDown } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { api, ApiError } from '../../api/client'
 import type { DshStatus } from '../../api/types'
 import { useStore } from '../../store/store'
 import { instant, quick, springSmall } from '../../ui/motion'
+import { useDismissibleLayer } from '../../ui/useDismissiblePopover'
 import { AGENT_COPY as C, errorCopy } from './agentCopy'
 import { matchModel } from './slashCommands'
 
@@ -23,16 +25,83 @@ interface FlatOption {
   label: string
 }
 
+const COMPACT_SHEET_THRESHOLD_PX = 180
+
 export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpenSettings }: ModelPickerProps) {
   const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
   const pickerId = useId()
   const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const pickerRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const returnFocusRef = useRef<HTMLElement | null>(null)
   const [query, setQuery] = useState(initialQuery)
   const [activeIndex, setActiveIndex] = useState(0)
   const [switchingKey, setSwitchingKey] = useState<string | null>(null)
+  const [maxPickerHeight, setMaxPickerHeight] = useState<number>()
+  const [sheetFallback, setSheetFallback] = useState(false)
+
+  const restoreTriggerFocus = useCallback(() => {
+    const target = triggerRef.current?.isConnected
+      ? triggerRef.current
+      : returnFocusRef.current?.isConnected
+        ? returnFocusRef.current
+        : null
+    requestAnimationFrame(() => {
+      target?.focus({ preventScroll: true })
+    })
+  }, [])
+
+  const closeAndRestoreFocus = useCallback(() => {
+    onOpenChange(false)
+    restoreTriggerFocus()
+  }, [onOpenChange, restoreTriggerFocus])
+
+  useDismissibleLayer(open, closeAndRestoreFocus, 20)
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setSheetFallback(false)
+      return
+    }
+    const measure = () => {
+      const wrap = wrapRef.current
+      const form = wrap?.closest<HTMLElement>('.agent-compose')
+      const panel = wrap?.closest<HTMLElement>('.workflow-agent')
+      if (!form || !panel) return
+      const panelRect = panel.getBoundingClientRect()
+      const formRect = form.getBoundingClientRect()
+      const headEl = panel.querySelector<HTMLElement>('.agent-head')
+      const topBound = headEl ? headEl.getBoundingClientRect().bottom : panelRect.top
+      const availableAbove = Math.floor(formRect.top - topBound - 10)
+      if (availableAbove < COMPACT_SHEET_THRESHOLD_PX) {
+        setSheetFallback(true)
+        const viewportMax = typeof window !== 'undefined'
+          ? Math.max(180, Math.min(320, window.innerHeight - 16))
+          : 280
+        setMaxPickerHeight(viewportMax)
+      } else {
+        setSheetFallback(false)
+        setMaxPickerHeight(Math.min(320, availableAbove))
+      }
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    const panel = wrapRef.current?.closest<HTMLElement>('.workflow-agent')
+    const form = wrapRef.current?.closest<HTMLElement>('.agent-compose')
+    let observer: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined' && (panel || form)) {
+      observer = new ResizeObserver(measure)
+      if (panel) observer.observe(panel)
+      if (form) observer.observe(form)
+    }
+    return () => {
+      window.removeEventListener('resize', measure)
+      observer?.disconnect()
+    }
+  }, [open])
 
   const routableSet = useMemo(() => new Set(dsh?.routable_providers ?? []), [dsh?.routable_providers])
   const groups = useMemo(
@@ -77,6 +146,9 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
 
   useEffect(() => {
     if (!open) return
+    if (document.activeElement instanceof HTMLElement && !pickerRef.current?.contains(document.activeElement)) {
+      returnFocusRef.current = document.activeElement
+    }
     setQuery(initialQuery)
     const currentIdx = flatOptions.findIndex(
       opt => opt.provider === dsh?.default_model?.provider && opt.model === dsh?.default_model?.model,
@@ -105,7 +177,13 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
     function handleOutside(event: globalThis.PointerEvent) {
       const target = event.target as Element | null
       if (!target) return
-      if (wrapRef.current?.contains(target) || target.closest('.agent-status')) return
+      if (
+        wrapRef.current?.contains(target)
+        || pickerRef.current?.contains(target)
+        || target.closest('.agent-status')
+      ) {
+        return
+      }
       onOpenChange(false)
     }
     document.addEventListener('pointerdown', handleOutside)
@@ -120,7 +198,7 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
       const next = await api.wf.selectDshModel(opt.provider, opt.model)
       useStore.getState().setDshStatus(next, 'dsh')
       toast(C.agent.model.switched(`${opt.providerName} · ${opt.label}`), 'ok')
-      onOpenChange(false)
+      closeAndRestoreFocus()
     } catch (err) {
       toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
     } finally {
@@ -133,7 +211,7 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
-      onOpenChange(false)
+      closeAndRestoreFocus()
       return
     }
     if (!flatOptions.length) return
@@ -161,10 +239,108 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
 
   let optionCursor = 0
 
+  const pickerPopover = (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          ref={pickerRef}
+          className="agent-picker"
+          data-sheet={sheetFallback ? '' : undefined}
+          style={{ transformOrigin: 'bottom left', ...(maxPickerHeight ? { maxHeight: maxPickerHeight } : {}) }}
+          initial={reduce ? false : { opacity: 0, y: 6, scale: .98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={reduce ? { opacity: 0 } : { opacity: 0, y: 4, transition: quick }}
+          transition={reduce ? instant : springSmall}
+          onMouseDown={e => {
+            if ((e.target as Element).tagName !== 'INPUT') e.preventDefault()
+          }}
+        >
+          {showSearch && (
+            <div className="agent-picker-search">
+              <input
+                ref={searchRef}
+                type="search"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={true}
+                aria-controls={pickerId}
+                aria-activedescendant={activeOptionId}
+                aria-label={C.agent.model.search}
+                placeholder={C.agent.model.search}
+                value={query}
+                onChange={e => { setQuery(e.target.value); setActiveIndex(0) }}
+                onKeyDown={handleKeyDown}
+              />
+            </div>
+          )}
+          <div
+            ref={listRef}
+            id={pickerId}
+            className="agent-picker-list"
+            role="listbox"
+            tabIndex={showSearch ? undefined : -1}
+            aria-label={C.agent.model.listAria}
+            aria-activedescendant={showSearch ? undefined : activeOptionId}
+            onKeyDown={showSearch ? undefined : handleKeyDown}
+          >
+            {filteredGroups.length === 0 ? (
+              <div className="agent-picker-empty">{C.agent.model.empty}</div>
+            ) : (
+              filteredGroups.map(group => (
+                <div key={group.id} className="agent-picker-group" role="group" aria-labelledby={`${pickerId}-g-${group.id}`}>
+                  <div id={`${pickerId}-g-${group.id}`} className="agent-picker-heading" data-user-content="">
+                    {group.name}
+                  </div>
+                  {group.models.map(m => {
+                    const idx = optionCursor++
+                    const active = idx === activeIndex
+                    const selected = dsh?.default_model?.provider === group.id && dsh?.default_model?.model === m.id
+                    const key = `${group.id}::${m.id}`
+                    const switching = switchingKey === key
+                    return (
+                      <div
+                        key={key}
+                        id={`${pickerId}-opt-${idx}`}
+                        role="option"
+                        aria-selected={selected}
+                        className="agent-picker-item"
+                        data-active={active ? '' : undefined}
+                        onMouseEnter={() => setActiveIndex(idx)}
+                        onClick={() => void selectOption({ provider: group.id, providerName: group.name, model: m.id, label: m.name })}
+                      >
+                        <span className="agent-picker-check">
+                          {switching ? <span className="spinner" /> : selected ? <Check size={14} /> : null}
+                        </span>
+                        <span className="agent-picker-name" data-user-content="">{m.name}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+          <div className="agent-picker-foot">
+            <button
+              type="button"
+              className="mini-link"
+              onClick={() => {
+                onOpenChange(false)
+                onOpenSettings()
+              }}
+            >
+              {C.agent.model.more}
+            </button>
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  )
+
   return (
     <div ref={wrapRef} className="agent-model-wrap">
       {showChip && (
         <button
+          ref={triggerRef}
           type="button"
           className="agent-model"
           aria-haspopup="listbox"
@@ -176,98 +352,9 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
           <ChevronDown size={12} />
         </button>
       )}
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            className="agent-picker"
-            style={{ transformOrigin: 'bottom left' }}
-            initial={reduce ? false : { opacity: 0, y: 6, scale: .98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 4, transition: quick }}
-            transition={reduce ? instant : springSmall}
-            onMouseDown={e => {
-              if ((e.target as Element).tagName !== 'INPUT') e.preventDefault()
-            }}
-          >
-            {showSearch && (
-              <div className="agent-picker-search">
-                <input
-                  ref={searchRef}
-                  type="search"
-                  role="combobox"
-                  aria-autocomplete="list"
-                  aria-expanded={true}
-                  aria-controls={pickerId}
-                  aria-activedescendant={activeOptionId}
-                  aria-label={C.agent.model.search}
-                  placeholder={C.agent.model.search}
-                  value={query}
-                  onChange={e => { setQuery(e.target.value); setActiveIndex(0) }}
-                  onKeyDown={handleKeyDown}
-                />
-              </div>
-            )}
-            <div
-              ref={listRef}
-              id={pickerId}
-              className="agent-picker-list"
-              role="listbox"
-              tabIndex={showSearch ? undefined : -1}
-              aria-label={C.agent.model.listAria}
-              aria-activedescendant={showSearch ? undefined : activeOptionId}
-              onKeyDown={showSearch ? undefined : handleKeyDown}
-            >
-              {filteredGroups.length === 0 ? (
-                <div className="agent-picker-empty">{C.agent.model.empty}</div>
-              ) : (
-                filteredGroups.map(group => (
-                  <div key={group.id} className="agent-picker-group" role="group" aria-labelledby={`${pickerId}-g-${group.id}`}>
-                    <div id={`${pickerId}-g-${group.id}`} className="agent-picker-heading" data-user-content="">
-                      {group.name}
-                    </div>
-                    {group.models.map(m => {
-                      const idx = optionCursor++
-                      const active = idx === activeIndex
-                      const selected = dsh?.default_model?.provider === group.id && dsh?.default_model?.model === m.id
-                      const key = `${group.id}::${m.id}`
-                      const switching = switchingKey === key
-                      return (
-                        <div
-                          key={key}
-                          id={`${pickerId}-opt-${idx}`}
-                          role="option"
-                          aria-selected={selected}
-                          className="agent-picker-item"
-                          data-active={active ? '' : undefined}
-                          onMouseEnter={() => setActiveIndex(idx)}
-                          onClick={() => void selectOption({ provider: group.id, providerName: group.name, model: m.id, label: m.name })}
-                        >
-                          <span className="agent-picker-check">
-                            {switching ? <span className="spinner" /> : selected ? <Check size={14} /> : null}
-                          </span>
-                          <span className="agent-picker-name" data-user-content="">{m.name}</span>
-                        </div>
-                      )
-                    })}
-                  </div>
-                ))
-              )}
-            </div>
-            <div className="agent-picker-foot">
-              <button
-                type="button"
-                className="mini-link"
-                onClick={() => {
-                  onOpenChange(false)
-                  onOpenSettings()
-                }}
-              >
-                {C.agent.model.more}
-              </button>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {sheetFallback && typeof document !== 'undefined'
+        ? createPortal(pickerPopover, document.body)
+        : pickerPopover}
     </div>
   )
 }

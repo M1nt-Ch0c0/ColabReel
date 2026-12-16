@@ -1,10 +1,12 @@
 import { adjacentRound, galleryResults } from './features/library/gallery'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { selectPollInterval, useStore } from './store/store'
 import { Topbar } from './ui/Topbar'
 import { ConfirmHost, useConfirm } from './ui/Overlay'
+import { hasActiveDismissibleLayer } from './ui/useDismissiblePopover'
+import { instant, spring } from './ui/motion'
 import { ResizeHandle, syncSavedPanelWidths, useResizablePanelsSync } from './ui/ResizeHandle'
 import { Composer } from './features/studio/Composer'
 import { Stage } from './features/studio/Stage'
@@ -26,6 +28,7 @@ export function App() {
 }
 
 function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
+  const reduce = useReducedMotion()
   const booted = useStore(s => s.booted)
   const bootError = useStore(s => s.bootError)
   const boot = useStore(s => s.boot)
@@ -35,7 +38,7 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   const libOpen = useStore(s => s.libraryOpen)
   const roundsReady = useStore(s => s.roundsRev >= 0)
 
-  useEffect(() => { boot() }, [boot])
+  useEffect(() => { void boot() }, [boot])
   useEffect(() => {
     if (monitorEndpoint) useStore.getState().setMonitorEndpoint(monitorEndpoint)
   }, [monitorEndpoint])
@@ -73,15 +76,44 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   useEffect(() => {
     if (!booted) return
     let active = true
-    let timer: number
+    let timer: number | undefined
+    let running = false
+    const clear = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+    }
     const schedule = () => {
-      timer = window.setTimeout(async () => {
+      if (!active) return
+      clear()
+      timer = window.setTimeout(() => { void poll() }, document.hidden ? 10000 : pollInterval)
+    }
+    const poll = async () => {
+      if (!active || running) return
+      running = true
+      clear()
+      try {
         await useStore.getState().refresh()
+      } finally {
+        running = false
         if (active) schedule()
-      }, document.hidden ? 10000 : pollInterval)
+      }
+    }
+    const onResume = () => {
+      if (!document.hidden) void poll()
     }
     schedule()
-    return () => { active = false; clearTimeout(timer) }
+    document.addEventListener('visibilitychange', onResume)
+    window.addEventListener('pageshow', onResume)
+    window.addEventListener('online', onResume)
+    return () => {
+      active = false
+      clear()
+      document.removeEventListener('visibilitychange', onResume)
+      window.removeEventListener('pageshow', onResume)
+      window.removeEventListener('online', onResume)
+    }
   }, [booted, pollInterval])
   useResizablePanelsSync(ws, libOpen)
   useShortcuts()
@@ -95,15 +127,16 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
       <Topbar />
       <AnimatePresence mode="wait" initial={false}>
         <motion.main key={ws === 'workflow' ? 'wf' : 'studio'} className={cx('workspace', ws === 'workflow' && 'is-wf')}
-          initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
+          initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={reduce ? instant : { duration: 0.12 }}>
           {ws === 'workflow' ? <WorkflowWorkspace /> : (
             <>
               <Composer />
               <Stage />
               <AnimatePresence initial={false} onExitComplete={syncSavedPanelWidths}>
                 {libOpen && (
-                  <motion.aside key="lib" className="lib-dock" aria-label="作品库" initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 24 }}
-                    transition={{ type: 'spring', stiffness: 380, damping: 34 }}>
+                  <motion.aside key="lib" className="lib-dock" aria-label="作品库"
+                    initial={reduce ? false : { opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={reduce ? { opacity: 0 } : { opacity: 0, x: 24 }}
+                    transition={reduce ? instant : spring}>
                     <ResizeHandle panel="library" edge="left" label="调整作品库侧边栏宽度" />
                     <Library />
                   </motion.aside>
@@ -131,14 +164,22 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
 }
 
 function Toasts() {
+  const reduce = useReducedMotion()
   const toasts = useStore(s => s.toasts)
   const dismiss = useStore(s => s.dismissToast)
   return (
     <div className="toasts" aria-live="polite">
       <AnimatePresence>
         {toasts.map(t => (
-          <motion.div key={t.id} layout="position" className={cx('toast glass', t.kind)} initial={false} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            transition={{ duration: 0.12 }}>
+          <motion.div
+            key={t.id}
+            layout={reduce ? false : 'position'}
+            className={cx('toast glass', t.kind)}
+            initial={false}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={reduce ? instant : { duration: 0.12 }}
+          >
             <i className={cx('dot', t.kind === 'ok' ? 'ok' : t.kind === 'err' ? 'bad' : '')} />
             <span>{t.text}</span>
             {t.undo && <button className="undo" onClick={() => { t.undo!.fn(); dismiss(t.id) }}>{t.undo.label}</button>}
@@ -155,14 +196,23 @@ function useShortcuts() {
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
       const s = useStore.getState()
-      if (s.sheet || document.querySelector('.scrim:not([inert])') || useConfirm.getState().open || e.defaultPrevented || e.isComposing) return
-      if (e.target instanceof Element && e.target.closest('[contenteditable], .workflow-agent, [role="dialog"]')) return
+      if (
+        s.sheet
+        || hasActiveDismissibleLayer()
+        || document.querySelector('.scrim:not([inert])')
+        || useConfirm.getState().open
+        || e.defaultPrevented
+        || e.isComposing
+        || e.keyCode === 229
+      ) return
+      const target = e.target instanceof Element ? e.target : null
+      if (target?.closest('[contenteditable], .workflow-agent, [role="dialog"]')) return
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && s.workspace !== 'workflow') {
         e.preventDefault()
         if (s.status?.phase !== 'stopping') void s.generate()
         return
       }
-      if ((e.target as HTMLElement).matches('input,textarea,select,video') || e.altKey || e.metaKey || e.ctrlKey) return
+      if ((target && target.matches('input,textarea,select,video')) || e.altKey || e.metaKey || e.ctrlKey) return
       const k = e.key.toLowerCase()
       if (k === 'l') { s.openSheet('logs'); return }
       if (s.workspace === 'workflow') return
@@ -175,7 +225,14 @@ function useShortcuts() {
       }
       if (k === 'g') { s.setLibraryOpen(!s.libraryOpen); return }
       if (!cur) return
-      if (k === 's') { await api.star([cur.id], !cur.starred); s.loadRounds() }
+      if (k === 's') {
+        try {
+          await api.star([cur.id], !cur.starred)
+          await s.loadRounds()
+        } catch (err) {
+          s.toast(err instanceof Error ? err.message : '操作失败', 'err')
+        }
+      }
       else if (k === 'f') s.openSheet('lightbox', { id: cur.id })
       else if (k === 'd') { const a = document.querySelector<HTMLAnchorElement>('.actionbar a[download]'); a?.click() }
       else if (e.key === 'Delete' || e.key === 'Backspace') (document.querySelector('.actionbar .btn.danger') as HTMLButtonElement | null)?.click()

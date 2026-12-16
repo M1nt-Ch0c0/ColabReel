@@ -2,162 +2,110 @@
 from __future__ import annotations
 
 import html
-import ipaddress
 import json
 import re
-import socket
 import urllib.parse
 from html.parser import HTMLParser
 
 import requests
 
-from .. import __version__
-from ..logs import redact_secrets
+from ..network.public_fetch import (
+    MAX_WEB_REDIRECTS,
+    PinnedAdapter,
+    ResolvedTarget,
+    fetch_public_bytes as _fetch_public_bytes,
+    is_forbidden_ip as _is_forbidden_ip,
+    resolve_public_target,
+    sanitize_fetch_error as _sanitize_error,
+    validate_public_url,
+)
+from ..network.routes import ProxyTransport, RouteSnapshot
 
 
 MAX_WEB_HTML_BYTES = 2 * 1024 * 1024
 MAX_WEB_IMAGE_BYTES = 12 * 1024 * 1024
-MAX_WEB_REDIRECTS = 8
-_EXTRA_PROXY_CRED_RE = re.compile(r"(socks4a?://)[^/\s?#]+@", re.IGNORECASE)
+_REAL_REQUESTS_SESSION = requests.Session
 
 
-def _sanitize_error(text: str) -> str:
-    cleaned = redact_secrets(str(text or ""))
-    return _EXTRA_PROXY_CRED_RE.sub(r"\1***@", cleaned)
-
-
-def _is_forbidden_ip(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str.strip("[]"))
-    except ValueError:
-        return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_forbidden_ip(str(ip.ipv4_mapped))
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-        or not ip.is_global
-    ):
-        return True
-    return False
-
-
-def validate_public_url(
-    raw_url: str,
+def fetch_public_bytes(
+    url: str,
     *,
-    resolve_dns: bool = True,
-    allow_remote_dns_gaierror: bool = False,
-) -> str:
-    """Validate that a URL is public HTTP(S) and does not point to internal/private networks."""
-    url = str(raw_url or "").strip()
-    if not url or len(url) > 2048 or any(ch in url for ch in ("\r", "\n", "\t")):
-        raise ValueError("URL 格式无效")
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("仅支持 http:// 或 https:// 公开链接")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("安全拦截：禁止在 URL 中嵌入用户名或密码")
-    host = parsed.hostname.lower().strip(".")
-    if host in {"localhost", "localhost.localdomain", "host.docker.internal", "gateway.docker.internal"} or host.endswith(
-        (".local", ".internal", ".localhost")
-    ):
-        raise ValueError(f"安全拦截：禁止访问本地或内网地址 ({host})")
-    # Check if host is a canonical IPv4/IPv6 or non-canonical IPv4 (decimal, hex, octal, shorthand)
-    bare_host = host.strip("[]")
-    try:
-        ipaddress.ip_address(bare_host)
-        is_literal_ip = True
-    except ValueError:
-        is_literal_ip = False
-    if not is_literal_ip:
-        try:
-            canonical_ipv4 = socket.inet_ntoa(socket.inet_aton(bare_host))
-        except OSError:
-            canonical_ipv4 = None
-        if canonical_ipv4 is not None:
-            if _is_forbidden_ip(canonical_ipv4):
-                raise ValueError(f"安全拦截：禁止访问内网/回环 IP ({host})")
-            if canonical_ipv4 != bare_host:
-                raise ValueError(f"安全拦截：禁止使用非标准 IP 地址 ({host})")
-            is_literal_ip = True
-    if is_literal_ip and _is_forbidden_ip(bare_host):
-        raise ValueError(f"安全拦截：禁止访问内网/回环 IP ({host})")
-    if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        except socket.gaierror as exc:
-            if allow_remote_dns_gaierror:
-                return url
-            raise ValueError(f"无法解析域名 {host}：{exc}") from exc
-        if not infos:
-            if allow_remote_dns_gaierror:
-                return url
-            raise ValueError(f"域名 {host} 无有效解析记录")
-        for info in infos:
-            addr = info[4][0]
-            if _is_forbidden_ip(addr):
-                raise ValueError(f"安全拦截：{host} 解析到受限地址 ({addr})")
-    return url
+    max_bytes: int,
+    timeout: int = 25,
+    accept: str = "*/*",
+    transport: ProxyTransport | None = None,
+    route: RouteSnapshot | None = None,
+) -> tuple[bytes, str, str]:
+    factory = None if requests.Session is _REAL_REQUESTS_SESSION else requests.Session
+    return _fetch_public_bytes(
+        url,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        accept=accept,
+        transport=transport,
+        route=route,
+        session_factory=factory,
+    )
 
 
-def _outbound_proxy_scheme(url: str) -> str:
-    proxies = requests.utils.get_environ_proxies(url)
-    proxy = requests.utils.select_proxy(url, proxies)
-    if not proxy:
+def sanitize_url(url: str, *, include_scheme: bool = True) -> str:
+    """Strip userinfo, query parameters, and fragments so signed tokens never leak to LLMs or logs."""
+    raw = str(url or "").strip()
+    if not raw:
         return ""
-    return urllib.parse.urlsplit(str(proxy)).scheme.lower()
-
-
-def fetch_public_bytes(url: str, *, max_bytes: int, timeout: int = 25, accept: str = "*/*") -> tuple[bytes, str, str]:
-    current_url = url
-    headers = {
-        "User-Agent": f"DrawStudio/{__version__}",
-        "Accept": accept,
-    }
-    req_timeout = (min(10.0, float(timeout)), float(timeout))
     try:
-        with requests.Session() as session:
-            session.trust_env = True
-            for _ in range(MAX_WEB_REDIRECTS + 1):
-                proxy_scheme = _outbound_proxy_scheme(current_url)
-                clean = validate_public_url(
-                    current_url,
-                    resolve_dns=True,
-                    allow_remote_dns_gaierror=proxy_scheme in {"socks5h", "socks4a"},
-                )
-                with session.get(clean, headers=headers, timeout=req_timeout, allow_redirects=False, stream=True) as resp:
-                    if resp.status_code in {301, 302, 303, 307, 308}:
-                        location = resp.headers.get("Location")
-                        if not location:
-                            resp.raise_for_status()
-                        current_url = urllib.parse.urljoin(clean, location)
-                        continue
-                    resp.raise_for_status()
-                    final_url = str(resp.url or clean)
-                    final_proxy_scheme = _outbound_proxy_scheme(final_url)
-                    validate_public_url(
-                        final_url,
-                        resolve_dns=True,
-                        allow_remote_dns_gaierror=final_proxy_scheme in {"socks5h", "socks4a"},
-                    )
-                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                    chunks: list[bytes] = []
-                    total = 0
-                    for chunk in resp.iter_content(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise ValueError(f"远端文件超过限制（>{max_bytes // 1048576} MB）")
-                        chunks.append(chunk)
-                    return b"".join(chunks), ctype, final_url
-    except requests.RequestException as exc:
-        raise RuntimeError(_sanitize_error(str(exc))[:300]) from exc
-    raise ValueError("远端链接重定向次数过多")
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = 443 if scheme == "https" else 80
+    netloc = f"{host}:{port}" if port is not None and port != default_port else host
+    path = parsed.path or "/"
+    return f"{scheme}://{netloc}{path}" if include_scheme else f"{netloc}{path}"
+
+
+_EMBEDDED_URL_RE = re.compile(r"https?://[^\s<>\"`\u3000-\u303f\uff00-\uffef]+", re.IGNORECASE)
+_URL_TRAILING_PUNCT = ".,;:!?'\""
+_URL_CLOSERS = {")": "(", "]": "[", "}": "{"}
+
+
+def sanitize_text_urls(text: str) -> str:
+    """Strip userinfo, query parameters, and fragments from any http(s):// URL embedded in text."""
+    raw = str(text or "")
+    if not raw or "://" not in raw:
+        return raw
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        end = len(token)
+        while end > 0:
+            ch = token[end - 1]
+            if ch in _URL_TRAILING_PUNCT:
+                end -= 1
+                continue
+            opener = _URL_CLOSERS.get(ch)
+            if opener is not None and token[:end].count(ch) > token[:end].count(opener):
+                end -= 1
+                continue
+            break
+        core = token[:end]
+        suffix = token[end:]
+        cleaned = sanitize_url(core, include_scheme=True)
+        if not cleaned:
+            cleaned = core.split("#", 1)[0].split("?", 1)[0]
+            cleaned = re.sub(r"^(https?://)[^/@]+@", r"\1", cleaned, flags=re.IGNORECASE)
+        return cleaned + suffix
+
+    return _EMBEDDED_URL_RE.sub(_replace, raw)
 
 
 def image_extension(data: bytes) -> str | None:
@@ -196,7 +144,12 @@ class PageImageExtractor(HTMLParser):
         if full in self._seen_urls:
             return
         self._seen_urls.add(full)
-        self.images.append({"url": full, "alt": (alt or "").strip()[:160], "source": source})
+        self.images.append({
+            "url": full,
+            "display_url": sanitize_url(full, include_scheme=False)[:180],
+            "alt": sanitize_text_urls((alt or "").strip())[:160],
+            "source": source,
+        })
 
     @staticmethod
     def _best_from_srcset(srcset: str) -> str:
@@ -258,13 +211,20 @@ class PageImageExtractor(HTMLParser):
         txt = " ".join(data.split())
         if not txt:
             return
+        clean_txt = sanitize_text_urls(txt)
         if self._in_title:
-            self.title = (self.title + " " + txt).strip()[:200]
+            self.title = sanitize_text_urls((self.title + " " + clean_txt).strip())[:200]
         elif len(self.text_parts) < 120:
-            self.text_parts.append(txt[:200])
+            self.text_parts.append(clean_txt[:200])
 
 
-def search_wikimedia_images(query: str, limit: int = 10) -> list[dict[str, str]]:
+def search_wikimedia_images(
+    query: str,
+    limit: int = 10,
+    *,
+    transport: ProxyTransport | None = None,
+    route: RouteSnapshot | None = None,
+) -> list[dict[str, str]]:
     """Query Wikimedia Commons public API (no API key, no CAPTCHA, reliable thumbnails)."""
     q = str(query or "").strip()
     if not q:
@@ -281,7 +241,14 @@ def search_wikimedia_images(query: str, limit: int = 10) -> list[dict[str, str]]
         "iiurlwidth": "1280",
     })
     url = f"https://commons.wikimedia.org/w/api.php?{params}"
-    raw, _, _ = fetch_public_bytes(url, max_bytes=MAX_WEB_HTML_BYTES, timeout=25, accept="application/json")
+    raw, _, _ = fetch_public_bytes(
+        url,
+        max_bytes=MAX_WEB_HTML_BYTES,
+        timeout=25,
+        accept="application/json",
+        transport=transport,
+        route=route,
+    )
     data = json.loads(raw.decode("utf-8", errors="replace"))
     pages = (data.get("query") or {}).get("pages") or {}
     out: list[dict[str, str]] = []
@@ -304,7 +271,8 @@ def search_wikimedia_images(query: str, limit: int = 10) -> list[dict[str, str]]
             desc = html.unescape(" ".join(desc.split()))[:180]
         out.append({
             "url": img_url,
-            "alt": f"{title} — {desc}".strip(" —")[:200],
+            "display_url": sanitize_url(img_url, include_scheme=False)[:180],
+            "alt": sanitize_text_urls(f"{title} — {desc}".strip(" —"))[:200],
             "page_url": str(ii.get("descriptionurl") or url),
             "source": "wikimedia",
         })

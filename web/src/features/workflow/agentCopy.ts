@@ -9,7 +9,7 @@ export type StepTypeKey =
 
 export type ProposalField = 'keyframe_prompt' | 'video_prompt' | 'prompt'
 
-export type ProposalState = 'pending' | 'applying' | 'applied' | 'undoing' | 'undone' | 'rejected' | 'expired'
+export type ProposalState = 'writing' | 'pending' | 'applying' | 'applied' | 'undoing' | 'undone' | 'rejected' | 'expired'
 
 export type OperationState =
   | 'awaiting_approval' | 'queued' | 'running' | 'partial' | 'done' | 'failed' | 'canceled' | 'unknown'
@@ -66,11 +66,19 @@ export function progressLabel(done: number, total: number): string {
   return `${done}/${total}`
 }
 
-/* ── 结构化错误码（与 draw_studio/workflows/harness_errors.py 一一对应） ── */
+/* ── 结构化错误码（与 draw_studio/api/error_models.py & harness_errors.py 对应） ── */
 
 export const HARNESS_ERROR_CODES = [
   'invalid_argument',
+  'unauthorized',
+  'forbidden',
   'not_found',
+  'method_not_allowed',
+  'state_conflict',
+  'gone',
+  'payload_too_large',
+  'range_not_satisfiable',
+  'rate_limited',
   'revision_conflict',
   'shot_conflict',
   'busy',
@@ -78,10 +86,13 @@ export const HARNESS_ERROR_CODES = [
   'draft_already_saved',
   'model_unconfigured',
   'model_error',
+  'upstream_error',
+  'service_unavailable',
   'host_disconnected',
   'session_busy',
   'session_archived',
   'session_blocked',
+  'turn_blocked',
   'question_expired',
   'turn_stopped',
   'turn_timeout',
@@ -96,7 +107,9 @@ export const HARNESS_ERROR_CODES = [
 
 export type HarnessErrorCode = (typeof HARNESS_ERROR_CODES)[number]
 
-export type ErrorAction = 'retry' | 'regenerate' | 'edit' | 'switchModel' | 'openModelSettings' | 'openHostSettings' | 'openCompute' | 'openRun' | 'newSession'
+export type ErrorAction =
+  | 'retry' | 'regenerate' | 'edit' | 'switchModel'
+  | 'openModelSettings' | 'openHostSettings' | 'openCompute' | 'openRun' | 'newSession'
 
 export interface ErrorCopy {
   readonly text: string
@@ -105,7 +118,15 @@ export interface ErrorCopy {
 
 export const HARNESS_ERROR_COPY: Readonly<Record<HarnessErrorCode, ErrorCopy>> = {
   invalid_argument: { text: '参数有误', action: 'edit' },
+  unauthorized: { text: '登录状态已失效，重新登录后再试' },
+  forbidden: { text: '没有这项操作的权限' },
   not_found: { text: '内容已不存在' },
+  method_not_allowed: { text: '不支持这项操作' },
+  state_conflict: { text: '当前状态已变化，刷新后再试', action: 'retry' },
+  gone: { text: '这项功能已下线' },
+  payload_too_large: { text: '内容超过大小限制', action: 'edit' },
+  range_not_satisfiable: { text: '请求范围无效' },
+  rate_limited: { text: '操作太频繁，稍后再试', action: 'retry' },
   revision_conflict: { text: '原内容已变', action: 'regenerate' },
   shot_conflict: { text: '镜头已被改动', action: 'regenerate' },
   busy: { text: '助手正忙，稍后再试', action: 'retry' },
@@ -113,20 +134,32 @@ export const HARNESS_ERROR_COPY: Readonly<Record<HarnessErrorCode, ErrorCopy>> =
   draft_already_saved: { text: '草稿已存为运行记录', action: 'openRun' },
   model_unconfigured: { text: '还没选对话模型', action: 'openModelSettings' },
   model_error: { text: '模型这次没有回应', action: 'retry' },
+  upstream_error: { text: '上游服务暂时异常，稍后再试', action: 'retry' },
+  service_unavailable: { text: '服务暂时不可用，稍后再试', action: 'retry' },
   host_disconnected: { text: '助手端没连上', action: 'openHostSettings' },
   session_busy: { text: '这段对话还在回复', action: 'retry' },
-  session_archived: { text: '这段对话已在 DSH 中归档。请在 DSH 取消归档后重试，或新建对话。', action: 'newSession' },
-  session_blocked: { text: 'DSH 已阻止这段对话继续，请到 DSH 查看会话状态。' },
-  question_expired: { text: '这个问题已结束，请查看最新回复' },
+  session_archived: { text: '这段对话已在助手端归档，可取消归档或新建对话', action: 'newSession' },
+  session_blocked: { text: '助手端已暂停这段对话，查看会话状态后重试' },
+  turn_blocked: { text: '助手端阻止了这轮对话' },
+  question_expired: { text: '这个问题已结束，查看最新回复' },
   turn_stopped: { text: '已停止' },
   turn_timeout: { text: '响应超时', action: 'retry' },
-  plugin_unavailable: { text: '助手插件不可用，请检查连接', action: 'openHostSettings' },
+  plugin_unavailable: { text: '助手端暂不支持这项能力，更新或检查连接后再试', action: 'openHostSettings' },
   approval_required: { text: '等你确认后再执行' },
   queue_full: { text: '队列已满，稍后再提交' },
   colab_unauthed: { text: '还没连接算力', action: 'openCompute' },
   media_invalid: { text: '素材不可用' },
   tool_limit_reached: { text: '一次做不完，分几次说', action: 'edit' },
   internal_error: { text: '出了点问题，再试一次', action: 'retry' },
+}
+
+const ERROR_REASON_COPY: Readonly<Record<string, ErrorCopy>> = {
+  session_archived: HARNESS_ERROR_COPY.session_archived,
+  session_blocked: HARNESS_ERROR_COPY.session_blocked,
+  turn_blocked: HARNESS_ERROR_COPY.turn_blocked,
+  question_expired: HARNESS_ERROR_COPY.question_expired,
+  conversation_scope_mismatch: { text: '当前对话不属于这个工作区', action: 'newSession' },
+  chat_images_unsupported: { text: '助手端暂不支持发送聊天参考图，更新后再试', action: 'openHostSettings' },
 }
 
 export const ERROR_ACTION_LABELS: Readonly<Record<ErrorAction, string>> = {
@@ -146,19 +179,22 @@ export function isHarnessErrorCode(value: unknown): value is HarnessErrorCode {
 }
 
 /**
- * 按错误码取文案。未知错误码一律落到 internal_error，不回显服务端原文。
- * shot_conflict 若带冲突镜号，改用具体镜号。
+ * 按错误码或结构化原因取文案。未知错误码一律落到 internal_error，不回显服务端原文。
+ * 第二参数可传入冲突镜号数组（shot_conflict）或结构化 reason 字符串。
  */
-export function errorCopy(code: unknown, conflictShots?: readonly number[]): ErrorCopy {
+export function errorCopy(code: unknown, detail?: readonly number[] | string): ErrorCopy {
+  if (typeof detail === 'string' && Object.hasOwn(ERROR_REASON_COPY, detail)) {
+    return ERROR_REASON_COPY[detail]
+  }
   const key: HarnessErrorCode = isHarnessErrorCode(code) ? code : 'internal_error'
   const base = HARNESS_ERROR_COPY[key]
-  if (key === 'shot_conflict' && conflictShots && conflictShots.length > 0) {
-    return { ...base, text: `${shotList(conflictShots)}已被改动` }
+  if (key === 'shot_conflict' && Array.isArray(detail) && detail.length > 0) {
+    return { ...base, text: `${shotList(detail)}已被改动` }
   }
   return base
 }
 
-/* ── 工具徽章（26 个静态创作工具 + 插件工具） ── */
+/* ── 工具徽章（26 个静态创作工具 + 技能） ── */
 
 export const STATIC_TOOLS = [
   'studio_read_context',
@@ -191,11 +227,11 @@ export const STATIC_TOOLS = [
 
 export type StaticToolName = (typeof STATIC_TOOLS)[number]
 
-export const PLUGIN_TOOLS = ['studio_shot_timing', 'skill'] as const
+export const SKILL_TOOLS = ['skill'] as const
 
-export type PluginToolName = (typeof PLUGIN_TOOLS)[number]
+export type SkillToolName = (typeof SKILL_TOOLS)[number]
 
-export type ToolName = StaticToolName | PluginToolName
+export type ToolName = StaticToolName | SkillToolName
 
 /** 工具徽章默认标签，2–6 字动词短语。 */
 export const TOOL_LABELS: Readonly<Record<ToolName, string>> = {
@@ -225,7 +261,6 @@ export const TOOL_LABELS: Readonly<Record<ToolName, string>> = {
   studio_presets: '管理预设',
   studio_generation: '准备生成',
   studio_jobs: '查看任务',
-  studio_shot_timing: '计算片长',
   skill: '读取技能',
 }
 
@@ -244,26 +279,20 @@ export const TOOL_OP_LABELS = {
 
 const OP_LABEL_INDEX: Readonly<Record<string, Readonly<Record<string, string>> | undefined>> = TOOL_OP_LABELS
 
-/** 未登记的插件工具 */
-export const UNKNOWN_TOOL_LABEL = '使用插件'
+/** 未登记的扩展工具 */
+export const UNKNOWN_TOOL_LABEL = '使用扩展'
 
 export function isToolName(value: string): value is ToolName {
   return Object.hasOwn(TOOL_LABELS, value)
 }
 
-/** 徽章标签：优先 op 级标签，其次工具标签，第三方插件工具直接显示工具名。 */
+/** 徽章标签：优先 op 级标签，其次工具标签，第三方扩展工具直接显示工具名。 */
 export function toolLabel(name: string, op?: string): string {
   if (name === 'ask_user_question') return '询问你'
   const byOp = op ? OP_LABEL_INDEX[name]?.[op] : undefined
   if (byOp) return byOp
   if (isToolName(name)) return TOOL_LABELS[name]
   return name.trim() ? name.trim().slice(0, 28) : UNKNOWN_TOOL_LABEL
-}
-
-/* ── 插件展示名（按包 ID 覆盖服务端名称与描述） ── */
-
-export const PLUGIN_COPY: Readonly<Record<string, { readonly name: string; readonly description: string }>> = {
-  'studio-shot-timing': { name: '镜头计时尺', description: '按镜头数和帧数算出片长' },
 }
 
 /* ── 界面文案 ── */
@@ -292,6 +321,7 @@ export const AGENT_COPY = {
     emptyBody: '点击上方工具，或拖到画布上。',
     checkpoints: (count: number) => `${count} 处暂停`,
     inspectResult: '查看产出',
+    shotCount: (n: number) => `${n} 镜`,
     review: '检查步骤与产出',
     back: '返回画布',
     canvas: '节点画布',
@@ -302,6 +332,10 @@ export const AGENT_COPY = {
     zoomFit: '适应画布',
     zoomValue: (scale: number) => `${Math.round(scale * 100)}%`,
     selectNode: (name: string) => `选择节点 ${name}`,
+    deleteSelected: '删除选中节点',
+    keepOneNode: '已保存的工作流至少保留一个节点',
+    runNode: '运行节点',
+    runSingleStep: '只跑这一步',
     nodeOff: '已停用',
     nodeDetail: {
       scenes: (n: number) => `${n} 个镜头`,
@@ -349,7 +383,7 @@ export const AGENT_COPY = {
       taken: '已有同名变量',
       tooMany: '最多 32 个变量',
       reserved: '有步骤占用了 vars 这个名字，先给它改名',
-      number: '请输入数字',
+      number: '输入数字',
     },
   },
 
@@ -363,7 +397,7 @@ export const AGENT_COPY = {
     moveDown: '移到下方',
     collapse: '收起',
     resizeWidth: '调整助手面板宽度',
-    tabs: { aria: '助手视图', chat: '对话', plugins: '插件' },
+    tabs: { aria: '助手视图', chat: '对话', settings: '设置' },
     context: {
       aria: '当前对象',
       clear: '改为整个工作流',
@@ -398,8 +432,9 @@ export const AGENT_COPY = {
       step: { label: '检查这一步的输入', prompt: '检查这个节点的输入和参数' } satisfies Suggestion,
       sceneCount: (n: number): Suggestion => ({ label: `改成 ${n} 个镜头`, prompt: `把这个分镜改成 ${n} 个镜头` }),
       polish: { label: '逐镜润色提示词', prompt: '逐镜润色这一步的提示词，保持人物和场景一致' } satisfies Suggestion,
-      timing: { label: '计算片长', prompt: '算一下现在的片长' } satisfies Suggestion,
     },
+    writingGuide: '写作要求',
+    writingGuideRefs: (n: number) => `${n} 张参考图`,
     composer: {
       aria: '给助手的话',
       placeholder: '描述想法，粘贴图片或输入 / 查看命令',
@@ -408,15 +443,15 @@ export const AGENT_COPY = {
       placeholderPreview: '返回当前对话后即可发送消息',
       send: '发送',
       stop: '停止',
-      imagePrompt: '请看一下这些图片。',
+      imagePrompt: '看一下这些图片。',
       imageName: '粘贴的图片',
       imageLoading: '正在读取图片',
-      imageFailed: '图片读取失败，请移除后重新粘贴',
+      imageFailed: '图片读取失败，移除后重新粘贴',
       imageFormat: '支持静态 PNG、JPEG 和 WebP 图片',
       imageSize: '每张图片最多 4 MB，每条消息合计最多 8 MB',
-      imagePixels: '图片超过 1600 万像素，请缩小后再粘贴',
+      imagePixels: '图片超过 1600 万像素，缩小后再粘贴',
       imageCount: '每条消息最多附 4 张图片',
-      imageCommand: '请把图片随普通消息发送',
+      imageCommand: '把图片随普通消息发送',
       imageRemove: (name: string) => `移除 ${name}`,
       imagePreview: (name: string) => `预览 ${name}`,
     },
@@ -441,7 +476,7 @@ export const AGENT_COPY = {
       removeAsk: '删除这段对话？删除后无法恢复。',
       remove: '删除',
       cancel: '取消',
-      removeFailed: '删除失败，请重试',
+      removeFailed: '删除失败，再试一次',
       removeBusy: '助手正在回复',
       viewingPrefix: '正在看：',
       viewing: (t: string, when: string) => `正在看：${t} · ${when}`,
@@ -469,7 +504,7 @@ export const AGENT_COPY = {
         loading: '正在检测助手端连接',
       },
       guideTitle: '连接创作助手',
-      guideBody: '打开已配对的桌面端或网页端。首次使用请在设置中完成配对。',
+      guideBody: '打开已配对的桌面端或网页端。首次使用在设置中完成配对。',
       guideSettings: '去设置',
       guideRetry: '重新检测',
       waiting: '正在等待连接',
@@ -491,7 +526,7 @@ export const AGENT_COPY = {
       count: (n: number) => `${n} 个命令`,
       empty: '没有匹配的命令，回车直接发送',
       foot: { move: '选择', complete: '补全', run: '执行', close: '关闭' },
-      groups: { recent: '最近用过', app: '快捷', host: '助手端命令', skill: '技能', plugin: '插件' },
+      groups: { recent: '最近用过', app: '快捷', host: '助手端命令', skill: '技能', plugin: '扩展' },
       disabled: {
         busy: '正在回复',
         idle: '没有在回复',
@@ -548,37 +583,32 @@ export const AGENT_COPY = {
       resend: '重新发送',
       dismiss: '不用了',
     },
-    unsaved: '修改尚未保存，请先保存再重试',
+    unsaved: '修改尚未保存，先保存再重试',
     openDraft: '打开草稿',
     draftOpened: '已打开草稿',
   },
 
-  plugins: {
+  settings: {
     loading: '读取中',
-    loadFailed: '插件列表加载失败',
+    loadFailed: '助手状态加载失败',
     retry: '重试',
     state: { enabled: '已启用', disabled: '已停用' },
-    install: '安装',
-    installing: '安装中',
-    enable: '启用',
-    disable: '停用',
-    remove: '卸载',
-    removeAria: (name: string) => `卸载${name}`,
-    tryTiming: '算片长',
-    builtins: '内置能力',
     connected: '已连接',
     connecting: '等待连接',
-    syncDesc: '在助手端管理插件、技能和模型，工作台会自动同步。',
+    hostSettings: '连接设置',
+    syncDesc: '在助手端管理扩展、技能和模型，工作台会自动同步。',
     openWeb: '打开网页端',
-    skills: '技能',
-    packages: '已加载插件包',
     commands: '可用命令',
+    skills: '技能',
+    extensions: '助手端扩展',
+    builtins: '内置能力',
     autoConfirm: {
       title: '自动确认',
       desc: '开启后，助手提交生成或运行工作流且附带自动确认时直接开始，无需手动点卡片。',
-      heldOnly: '仅使用已持有的 GPU',
-      heldOnlyDesc: '自动确认生图或视频时只在当前已有算力上运行，不自动抢新卡。',
+      heldOnly: '仅使用已持有的算力',
+      heldOnlyDesc: '自动确认生图、视频或工作流时只在当前已有算力上运行，不自动抢新卡。',
       enabledBadge: '自动确认已开',
+      loadFailed: '自动确认设置加载失败',
       saveFailed: '保存助手设置失败',
     },
   },
@@ -605,6 +635,7 @@ export const AGENT_COPY = {
     dismiss: '关闭',
     regenerate: '重新生成',
     state: {
+      writing: '改写中',
       pending: '',
       applying: '应用中',
       applied: '已应用',
@@ -621,6 +652,17 @@ export const AGENT_COPY = {
     partial: (applied: number, nums: readonly number[]) => `已应用 ${applied} 镜，${shotList(nums)}原内容已变`,
     regenerate: '重新生成',
     keep: '保留现稿',
+    runTitle: '工作流已在别处更新，本地修改尚未保存',
+    rebase: '合并保存',
+    overwrite: '覆盖保存',
+    discard: '放弃修改',
+    shotTitle: '镜头已在别处更新，已保留你的修改',
+    keepLocal: '保留我的修改并保存',
+    useRemote: '采用远端内容',
+    orphanedShotTitle: '原镜头已重新生成，未保存的修改已保留',
+    orphanedRunTitle: (count: number) => `有 ${count} 处旧镜头修改因重新生成已失效`,
+    copyLocal: '复制我的修改',
+    discardOrphaned: '清除旧修改',
   },
 
   operation: {
@@ -659,8 +701,7 @@ export const AGENT_COPY = {
     connect: '去连接',
     cancelReason: (reason?: string | null) =>
       reason === 'agent_canceled' ? '已由助手取消'
-        : reason === 'superseded' ? '已被新提交替换'
-          : reason === 'user_canceled' ? '已手动取消' : '',
+        : reason === 'user_canceled' ? '已手动取消' : '',
   },
 
   stepAi: {
@@ -687,12 +728,12 @@ export const AGENT_COPY = {
     workflowUpdated: '已更新工作流',
     saved: '已保存',
     historyFailed: '对话记录加载失败',
+    copied: '已复制',
     refCopied: '已复制引用',
     copyFailed: '复制失败',
-    pluginInstalled: (name: string) => `已安装${name}`,
-    pluginEnabled: (name: string) => `已启用${name}`,
-    pluginDisabled: (name: string) => `已停用${name}`,
-    pluginRemoved: (name: string) => `已卸载${name}`,
+    stopFailed: '停止失败，再试一次',
+    chooseCompute: '先选择算力',
+    composerConflict: '草稿已手动修改，已保留你的内容',
   },
 } as const
 
@@ -760,8 +801,7 @@ export const BUILTIN_COMMANDS: readonly BuiltinCommandDef[] = [
   { name: 'clear', description: '清空当前对话' },
   { name: 'history', aliases: ['h'], description: '看最近的对话' },
   { name: 'model', aliases: ['m'], argsHint: '模型名', description: '换对话模型' },
-  { name: 'plugins', description: '看插件和技能' },
-  { name: 'timing', description: '算一下现在的片长' },
+  { name: 'settings', description: '看助手设置和能力' },
   { name: 'stop', description: '停下当前回复' },
   { name: 'help', aliases: ['?'], description: '看所有命令' },
 ]
@@ -771,7 +811,7 @@ export const COMMAND_SOURCE_LABELS: Readonly<Record<string, string>> = {
   host: '助手端',
   command: '助手端',
   skill: '技能',
-  plugin: '插件',
+  plugin: '扩展',
   project: '项目',
   user: '自定义',
 }

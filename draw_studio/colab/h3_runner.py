@@ -15,11 +15,12 @@ import uuid
 from pathlib import Path
 
 if __package__:
-    from . import h3_execution, h3_telemetry, memory_planner
+    from . import h3_execution, h3_telemetry, memory_planner, model_registry
 else:
     import h3_execution
     import h3_telemetry
     import memory_planner
+    import model_registry
 
 
 def shape_for(job, refs, video, last):
@@ -90,12 +91,137 @@ def measure_compute(torch):
 
 
 def _resolve_repo(job, worker=None):
+    raw = job.get("model") if isinstance(job, dict) else None
     if worker is not None and hasattr(worker, "_resolve_video_repo"):
-        return worker._resolve_video_repo(job.get("model") if isinstance(job, dict) else None)
-    clean = str((job.get("model") if isinstance(job, dict) else "") or "").strip()
-    if not clean or clean in {"minimax-h3", "MiniMax-H3"}:
-        return "MiniMaxAI/MiniMax-H3"
-    return clean
+        return worker._resolve_video_repo(raw)
+    return model_registry.resolve_video_repo(raw)
+
+
+def _checkpoint_last_encoder_layer(snapshot_root: Path) -> int | None:
+    """Inspect the checkpoint & installed Diffusers H3 contract to determine trimmed encoder depth.
+
+    Returns ``None`` (conservative full-encoder estimate) for any unknown architecture or layout.
+    """
+    try:
+        index_path = snapshot_root / "modular_model_index.json"
+        te_cfg_path = snapshot_root / "text_encoder" / "config.json"
+        if not (index_path.is_file() and te_cfg_path.is_file()):
+            return None
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        te_cfg = json.loads(te_cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(index, dict) or not isinstance(te_cfg, dict):
+        return None
+    if index.get("_class_name") != "MiniMaxH3ModularPipeline":
+        return None
+    archs = te_cfg.get("architectures") or ()
+    model_type = str(te_cfg.get("model_type") or "")
+    if "Qwen3VLForConditionalGeneration" not in archs and model_type != "qwen3_vl":
+        return None
+    text_cfg = te_cfg.get("text_config") if isinstance(te_cfg.get("text_config"), dict) else te_cfg
+    num_layers = text_cfg.get("num_hidden_layers")
+    if type(num_layers) is not int or num_layers <= 1:
+        return None
+
+    layer_idx = index.get("text_encoder_layer")
+    if type(layer_idx) is not int:
+        layer_idx = None
+        try:
+            from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ModularPipeline
+
+            prop = getattr(MiniMaxH3ModularPipeline, "text_encoder_layer", None)
+            if isinstance(prop, property) and prop.fget is not None:
+                candidate = prop.fget(None)
+                if type(candidate) is int:
+                    layer_idx = candidate
+            elif type(prop) is int:
+                layer_idx = prop
+        except (ImportError, AttributeError, TypeError, ValueError):
+            layer_idx = None
+    if type(layer_idx) is int and 0 < layer_idx < num_layers:
+        return layer_idx
+    return None
+
+
+class _PrepareOwner:
+    """Attempt-local owner for provisional spool, pipeline, manager, early groups, and layout."""
+
+    def __init__(self) -> None:
+        self.spool: Path | None = None
+        self.pipe = None
+        self.manager = None
+        self.early: list[str] = []
+        self.layout = None
+        self.committed = False
+
+    def create_spool(self) -> Path:
+        if self.spool is None:
+            self.spool = Path(tempfile.mkdtemp(prefix="h3-groups-"))
+        return self.spool
+
+    def cleanup(self, torch_mod=None) -> None:
+        if self.committed:
+            return
+        spool = self.spool
+        layout = self.layout
+        pipe = self.pipe
+        manager = self.manager
+        early = list(self.early)
+        self.spool = None
+        self.layout = None
+        self.pipe = None
+        self.manager = None
+        self.early.clear()
+        try:
+            if layout is not None:
+                try:
+                    layout.close(discard=True)
+                except (RuntimeError, AttributeError, OSError):
+                    pass
+            elif pipe is not None and early:
+                for name in early:
+                    mod = getattr(pipe, name, None)
+                    if mod is None:
+                        continue
+                    target = getattr(mod, "model", mod) if name == "text_encoder" else mod
+                    try:
+                        h3_execution.remove_group(target, discard=True)
+                    except (RuntimeError, AttributeError):
+                        pass
+            if pipe is not None:
+                comps = getattr(pipe, "components", None)
+                if isinstance(comps, dict):
+                    try:
+                        comps.clear()
+                    except (RuntimeError, TypeError):
+                        pass
+            if manager is not None:
+                for attr in ("disable_auto_cpu_offload", "remove_all"):
+                    fn = getattr(manager, attr, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except (RuntimeError, AttributeError):
+                            pass
+                m_comps = getattr(manager, "_components", None)
+                if isinstance(m_comps, dict):
+                    try:
+                        m_comps.clear()
+                    except (RuntimeError, TypeError):
+                        pass
+        finally:
+            if spool is not None:
+                shutil.rmtree(spool, ignore_errors=True)
+            pipe = None
+            manager = None
+            layout = None
+            gc.collect()
+            if torch_mod is not None and torch_mod.cuda.is_available() and torch_mod.cuda.is_initialized():
+                try:
+                    torch_mod.cuda.empty_cache()
+                except RuntimeError:
+                    pass
 
 
 def cache_key(workflow, precision, revision, repo="MiniMaxAI/MiniMax-H3"):
@@ -251,12 +377,12 @@ class Attempt:
                 reclaim_host(torch)
             shape = shape_for(self.job, refs, video, last)
             mode = self.job.get("offload_mode") or ("auto" if self.job.get("auto_offload", True) else "none")
-            quality = self.job.get("h3_precision", "bf16")
-            if quality == "bf16":
+            requested_precision = self.job.get("h3_precision", "bf16")
+            if requested_precision == "bf16":
                 backend = "none"
             else:
                 if "h3_quant_backend" not in cache:
-                    cache["h3_quant_backend"] = prepare_precision(quality, self.trace)
+                    cache["h3_quant_backend"] = prepare_precision(requested_precision, self.trace)
                 backend = cache["h3_quant_backend"]
             v = versions(torch, repo=repo)
             v["quant_backend"] = backend
@@ -313,24 +439,24 @@ class Attempt:
                 profile_key = (map_family, v.get("diffusers_revision"), backend)
                 profiles = cache.setdefault("h3_checkpoint_sizes", {})
                 if profile_key not in profiles:
-                    # This released H3 pair selects hidden_states[50]; keep the full encoder for unknown revisions.
-                    known_prefix = (repo == "MiniMaxAI/MiniMax-H3"
-                                    and v.get("checkpoint_revision") == "12253298adb81e36757eabebb81d2ba1c0cc70cc"
-                                    and v.get("diffusers_revision") == "08d5de30ed6ccde08f27ef2884e9c4c971cc3bbb")
+                    snapshot_root = disk_file.parent.parent
+                    last_encoder_layer = _checkpoint_last_encoder_layer(snapshot_root)
                     profiles[profile_key] = h3_execution.checkpoint_profiles(
-                        disk_file.parent.parent, shape.workflow, backend, 50 if known_prefix else None)
+                        snapshot_root, shape.workflow, backend, last_encoder_layer)
                 headers = profiles[profile_key]
             self.trace.emit("device", **v, h2d_gib_s=round(hw.h2d, 2), checkpoint=checkpoint,
                             disk_probe=cache["h3_disk"][1], bucket=self.bucket)
             failures = cache.setdefault("h3_failed", {}).setdefault(self.bucket, set()) | past_failures
-            def select():
-                return memory_planner.choose_plan(shape, hw, mode=mode, precision=quality, cached=old,
+
+            def select(precision_policy=requested_precision):
+                return memory_planner.choose_plan(shape, hw, mode=mode, precision=precision_policy, cached=old,
                     measured=headers | sizes, has_lora=bool(loras), retry=0 if self.static_retry else self.index,
                     rejected=failures | self.rejected,
                     feedback=history, allow_partial=cache["h3_partial_ok"], resolved=self.resolved,
                     step_samples=step_samples, stage_limits={k: v for k, v in self.stage_limits.items() if k != "ram"})
+
             try:
-                self.plan = select()
+                self.plan = select(requested_precision)
             except ValueError as exc:
                 self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc))
                 raise
@@ -343,66 +469,160 @@ class Attempt:
             # A kernel can disappear while weights are being loaded or converted.
             self.trace.emit("admission", bucket=self.bucket, step_bucket=self.step_bucket, signature=plan["signature"],
                             weight_source=source, component_gib=component_sizes,
-                            checkpoint_profiles_gib=headers if quality == "auto_int8" else None,
+                            checkpoint_profiles_gib=headers if requested_precision == "auto_int8" else None,
                             stage_gib=plan["stage_gib"], stage_upper_gib=plan["stage_upper_gib"],
                             ram_gib=round(plan["ram"], 3), disk_gib=round(plan["disk"], 3),
                             predicted_s=round(plan["seconds"], 3))
         with self.trace.stage("load"):
-            identity = cache_key(shape.workflow, plan["precision"], v.get("checkpoint_revision"), repo=repo)
-            disk_layout = "disk" in (old.get("placement", {}).get("encoder"), old.get("placement", {}).get("denoiser"))
-            if disk_layout and old.get("disk_backing"):
-                disk_layout = "group_files" in old["disk_backing"].values()
-            reload = (cache.get("key") != identity or cache.get("pipe") is None or
-                      disk_layout and (old.get("signature") != plan["signature"] or cache.get("loras") != loras))
             den = "transformer_ref" if shape.workflow == "ref2va" else "transformer"
-            spool = None
-            early = []
-            if reload:
-                self.worker._clear_cache()
-                anon_before = _anonymous()
-                spool = Path(tempfile.mkdtemp(prefix="h3-groups-"))
-                early = [k for k, role in (("text_encoder", "encoder"), (den, "denoiser"))
-                         if plan["placement"][role] == "disk"]
+            reloaded_any = False
+            for load_pass in range(2):
+                identity = cache_key(shape.workflow, plan["precision"], v.get("checkpoint_revision"), repo=repo)
+                disk_layout = "disk" in (old.get("placement", {}).get("encoder"), old.get("placement", {}).get("denoiser"))
+                if disk_layout and old.get("disk_backing"):
+                    disk_layout = "group_files" in old["disk_backing"].values()
+                reload = (
+                    load_pass > 0
+                    or cache.get("key") != identity
+                    or cache.get("pipe") is None
+                    or (disk_layout and (old.get("signature") != plan["signature"] or cache.get("loras") != loras))
+                )
+                if not reload and old.get("signature") == plan["signature"] and cache.get("loras") == loras:
+                    pipe = cache["pipe"]
+                    plan["resident_weights"] = old.get("resident_weights", 0.)
+                    cache["plan"] = plan
+                    break
+
+                owner = _PrepareOwner()
+                warm_mutated = False
+                pipe = None
+                manager = None
+                blocks = None
+                previous = None
                 try:
-                    extra_repo = {"repo": repo} if repo != "MiniMaxAI/MiniMax-H3" else {}
-                    pipe, manager = self.worker._read_h3_components(
-                        shape.workflow, hf_token, plan["precision"], early,
-                        spool, trim=True, quant_backend=backend, trace=self.trace, **extra_repo,
+                    if reload:
+                        reloaded_any = True
+                        self.worker._clear_cache()
+                        anon_before = _anonymous()
+                        spool = owner.create_spool()
+                        early = [k for k, role in (("text_encoder", "encoder"), (den, "denoiser"))
+                                 if plan["placement"][role] == "disk"]
+                        owner.early = list(early)
+                        extra_repo = {"repo": repo} if repo != model_registry.DEFAULT_VIDEO_REPO else {}
+                        pipe, manager = self.worker._read_h3_components(
+                            shape.workflow, hf_token, plan["precision"], early,
+                            spool, trim=True, quant_backend=backend, trace=self.trace, **extra_repo,
+                        )
+                        owner.pipe = pipe
+                        owner.manager = manager
+                        actual_rev = v.get("checkpoint_revision") or versions(torch, repo=repo).get("checkpoint_revision")
+                        committed_key = cache_key(shape.workflow, plan["precision"], actual_rev, repo=repo)
+                        cpu_credit = max(0., _anonymous() - anon_before)
+                    else:
+                        pipe = cache["pipe"]
+                        manager = cache.get("manager")
+                        committed_key = cache.get("key")
+                        anon_before = cache.get("h3_anon_before")
+                        cpu_credit = cache.get("h3_cpu_credit", 0.)
+                        early = []
+                        previous = cache.pop("h3_layout", None)
+                        warm_mutated = True
+                        if previous is not None:
+                            with self.trace.cost("detach_old_layout"):
+                                previous.close()
+
+                    with self.trace.cost("adapters"):
+                        self.worker._apply_loras(pipe, loras, hf_token)
+
+                    parts = {k: h3_execution.parameter_bytes(getattr(pipe, k)) / 1024 ** 3
+                             for k in ("text_encoder", den, "vae", "audio_vae")}
+                    blocks = getattr(pipe, den).transformer_blocks
+                    measured = dict(
+                        text_encoder=parts["text_encoder"],
+                        denoiser=parts[den],
+                        vae=parts["vae"] + parts["audio_vae"],
+                        block=max(h3_execution.parameter_bytes(b) for b in blocks) / 1024 ** 3,
                     )
+                    sizes[plan["precision"]] = measured
+
+                    # Refine once from real weights, with any already-spooled layout fixed.
+                    if not early:
+                        try:
+                            plan = self.plan = select(plan["precision"])
+                        except ValueError as exc:
+                            if requested_precision == "auto_int8" and load_pass == 0:
+                                try:
+                                    fallback_plan = select(requested_precision)
+                                except ValueError as exc2:
+                                    self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc2))
+                                    raise
+                                if fallback_plan["precision"] != plan["precision"]:
+                                    # Never apply an INT8 placement to already-loaded BF16 weights.
+                                    self.trace.emit(
+                                        "replan",
+                                        stage="load",
+                                        reason="measured_weights_precision_change",
+                                        from_precision=plan["precision"],
+                                        to_precision=fallback_plan["precision"],
+                                        signature=fallback_plan["signature"],
+                                    )
+                                    # Drop all strong local references before cleanup & reload so BF16
+                                    # tensors are freed before INT8 weights begin loading.
+                                    pipe = None
+                                    manager = None
+                                    blocks = None
+                                    previous = None
+                                    owner.cleanup(torch)
+                                    if warm_mutated:
+                                        self.worker._clear_cache()
+                                    else:
+                                        cache["loras"] = []
+                                    gc.collect()
+                                    if torch.cuda.is_available() and torch.cuda.is_initialized():
+                                        try:
+                                            torch.cuda.empty_cache()
+                                        except RuntimeError:
+                                            pass
+                                    plan = self.plan = fallback_plan
+                                    old = {}
+                                    continue
+                                plan = self.plan = fallback_plan
+                            else:
+                                self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc))
+                                raise
+
+                    spool_dir = owner.create_spool()
+                    with self.trace.cost("install_layout"):
+                        layout = h3_execution.Layout(pipe, den, plan, spool_dir, early)
+                        owner.layout = layout
+                    plan["resident_weights"] = sum(parts.values())
+                    updates = dict(
+                        key=committed_key,
+                        pipe=pipe,
+                        manager=manager,
+                        plan=plan,
+                        h3_layout=layout,
+                        loras=list(loras),
+                        h3_owner=True,
+                    )
+                    if anon_before is not None:
+                        updates["h3_anon_before"] = anon_before
+                        updates["h3_cpu_credit"] = cpu_credit
+                    cache.update(updates)
+                    owner.committed = True
+                    break
                 except BaseException:
-                    shutil.rmtree(spool, ignore_errors=True)
+                    pipe = None
+                    manager = None
+                    blocks = None
+                    previous = None
+                    owner.cleanup(torch)
+                    if warm_mutated:
+                        self.worker._clear_cache()
+                    elif reload:
+                        cache["loras"] = []
                     raise
-                actual_rev = v.get("checkpoint_revision") or versions(torch, repo=repo).get("checkpoint_revision")
-                cache.update(key=cache_key(shape.workflow, plan["precision"], actual_rev, repo=repo), pipe=pipe, manager=manager, plan=None)
-                cache["h3_anon_before"] = anon_before
-                cache["h3_cpu_credit"] = max(0., _anonymous() - anon_before)
-            else:
-                pipe = cache["pipe"]
-            if old.get("signature") != plan["signature"] or reload or cache.get("loras") != loras:
-                previous = cache.pop("h3_layout", None)
-                if previous is not None:
-                    with self.trace.cost("detach_old_layout"):
-                        previous.close()
-                with self.trace.cost("adapters"):
-                    self.worker._apply_loras(pipe, loras, hf_token)
-                parts = {k: h3_execution.parameter_bytes(getattr(pipe, k)) / 1024 ** 3
-                         for k in ("text_encoder", den, "vae", "audio_vae")}
-                blocks = getattr(pipe, den).transformer_blocks
-                measured = dict(text_encoder=parts["text_encoder"], denoiser=parts[den], vae=parts["vae"] + parts["audio_vae"],
-                                block=max(h3_execution.parameter_bytes(b) for b in blocks) / 1024 ** 3)
-                sizes[plan["precision"]] = measured
-                # Refine once from real weights, with the precision and any already-spooled layout fixed.
-                if not early:
-                    chosen_precision = quality
-                    quality = plan["precision"]
-                    plan = self.plan = select()
-                    quality = chosen_precision
-                with self.trace.cost("install_layout"):
-                    cache["h3_layout"] = h3_execution.Layout(pipe, den, plan, spool, early)
-                plan["resident_weights"] = sum(parts.values())
-            else:
-                plan["resident_weights"] = old.get("resident_weights", 0.)
-            cache["plan"] = plan
+
             # A warm layout can serve a different frame/step count. Refresh admission
             # limits even if the placement signature itself did not change.
             swap = cache["h3_layout"].swap
@@ -417,9 +637,9 @@ class Attempt:
                     plan["disk_backing"][role] = getattr(target, "_h3_backing_kind", "group_files")
                     if plan["disk_backing"][role] == "checkpoint_mmap":
                         verified_maps.add(role)
-            self.cache_state = "checkpoint" if reload else "weights"
+            self.cache_state = "checkpoint" if reloaded_any else "weights"
             self.trace.shape_check = self.check_shape
-            self.trace.emit("plan", bucket=self.bucket, step_bucket=self.step_bucket, cache="checkpoint" if reload else "weights",
+            self.trace.emit("plan", bucket=self.bucket, step_bucket=self.step_bucket, cache=self.cache_state,
                             previous_signature=self.previous_signature,
                             signature=plan["signature"], candidates=plan["candidate_count"],
                             workload=plan["features"], stage_gib=plan["stage_gib"],
@@ -434,31 +654,6 @@ class Attempt:
 
 class ShapeReplan(RuntimeError):
     pass
-
-
-def shadow(worker, job, token):
-    import torch
-    with h3_telemetry.Trace(torch, uuid.uuid4().hex[:14] + "-shadow") as trace:
-        try:
-            refs = worker._load_ref_paths(job)
-            has_video_ref = bool(
-                job.get("has_video")
-                or (job.get("video_task") and job.get("video_task") != "images")
-                or job.get("video_reference_source")
-                or job.get("video_reference_id")
-                or job.get("video_round_id")
-            )
-            video = Path("/content/reference_video.mp4") if has_video_ref else None
-            last_path = worker._load_last_ref_path(job) if hasattr(worker, "_load_last_ref_path") else Path("/content/last_frame.bin")
-            shape = shape_for(job, refs, video, last_path)
-            snap = h3_telemetry.sample(torch)
-            resources = memory_planner.Resources(snap["gpu_free"], snap["host_free"],
-                                                  shutil.disk_usage(tempfile.gettempdir()).free / 1024 ** 3)
-            plan = memory_planner.choose_plan(shape, resources, mode=job.get("offload_mode", "auto"))
-            trace.emit("shadow_plan", signature=plan["signature"], stage_gib=plan["stage_gib"], predicted_s=plan["seconds"])
-        except (OSError, ValueError, KeyError) as exc:
-            trace.emit("shadow_unavailable", reason=type(exc).__name__)
-        worker._run_video_job(job, token, baseline_trace=trace)
 
 
 def run(worker, job, token):

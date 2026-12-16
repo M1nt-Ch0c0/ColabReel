@@ -1,5 +1,6 @@
 // 创作台左侧：参数全部在这里，生成按钮钉在底部。
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'motion/react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {
   Braces, Captions, Clapperboard, Cpu, Dices, Eye, Film, Frame, History, ImagePlus, Images, Layers,
   Lock, Minus, Plus, RefreshCw, Save, SlidersHorizontal, Sparkles, Trash2, Wand2, X,
@@ -9,6 +10,8 @@ import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
 import { describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER } from '../../lib/modelHint'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
+import { instant, quick } from '../../ui/motion'
+import { roundHalfToEven } from '../../ui/NumericInput'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { ResizeHandle } from '../../ui/ResizeHandle'
 import { HeldSession } from '../../ui/HeldSession'
@@ -17,6 +20,7 @@ import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/
 import { NamePrompt } from '../../ui/NamePrompt'
 import { OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
+import { useDismissiblePopover } from '../../ui/useDismissiblePopover'
 import type { Draft } from '../../store/store'
 import { WorkflowAgent } from '../workflow/WorkflowAgent'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
@@ -27,6 +31,29 @@ const REF_TASKS: [Draft['videoTask'], string][] = [
   ['images', '参考图'], ['edit', '翻修原片'], ['continue', '续拍下一段'], ['motion', '白模 + 人设'],
 ]
 
+function PopoverPanel({ className, contentRef, children }: {
+  className: string
+  contentRef: RefObject<HTMLDivElement | null>
+  children: ReactNode
+}) {
+  const reduce = useReducedMotion()
+  const present = useIsPresent()
+  return (
+    <motion.div
+      ref={contentRef}
+      className={className}
+      inert={!present}
+      style={{ pointerEvents: present ? undefined : 'none' }}
+      initial={reduce ? false : { opacity: 0, y: 4, scale: 0.98 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={reduce ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
+      transition={reduce ? instant : quick}
+    >
+      {children}
+    </motion.div>
+  )
+}
+
 function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video'; scope: string }) {
   const [open, setOpen] = useState(() => new URLSearchParams(location.search).get('assistant') === 'open')
   const locked = useStore(s => !!s.sheet)
@@ -36,9 +63,13 @@ function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video';
     workspace, composerScope: scope, locked,
     apply: async next => next,
     openRun: async id => {
-      const { run } = await api.wf.run(id)
-      useStore.getState().setWfRun(run)
-      useStore.getState().setWorkspace('workflow')
+      try {
+        const { run } = await api.wf.run(id)
+        useStore.getState().setWfRun(run)
+        useStore.getState().setWorkspace('workflow')
+      } catch (e) {
+        useStore.getState().toast(e instanceof Error ? e.message : '打开工作流失败', 'err')
+      }
     },
     run: () => {},
   }} selected="" clearSelection={() => {}} open={open} setOpen={setOpen} />
@@ -51,6 +82,7 @@ export function Composer() {
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
   const status = useStore(s => s.status)
+  const submitting = useStore(s => s.submitting)
   const gen = useStore(s => s.generate)
   const toast = useStore(s => s.toast)
   const open = useStore(s => s.openSheet)
@@ -62,13 +94,19 @@ export function Composer() {
   const lim = cfg?.limits
   const [rewriting, setRewriting] = useState(false)
   const [savingPreset, setSavingPreset] = useState(false)
+  const [presetBusy, setPresetBusy] = useState(false)
   const [histOpen, setHistOpen] = useState(false)
   const [loraBlocked, setLoraBlocked] = useState(false)
   const hist = useStore(s => s.promptHist)
   const paneRef = useRef<HTMLDivElement>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
+  const histBtnRef = useRef<HTMLButtonElement>(null)
+  const histPopRef = useRef<HTMLDivElement>(null)
   const modelRef = useRef<HTMLElement>(null)
   const frameRef = useRef<HTMLElement>(null)
+  const closeHist = useCallback(() => setHistOpen(false), [])
+  useDismissiblePopover(histOpen, closeHist, { triggerRef: histBtnRef, contentRef: histPopRef })
+
   const videoModelLabel = cfg?.video_models?.find(m => m.id === draft.videoModel)?.label || draft.videoModel || 'MiniMax-H3'
   const model = video ? videoModelLabel : draft.engine === 'comfyui' ? draft.comfyTemplate :
     cfg?.image_models.find(m => m.id === draft.model)?.label || draft.model || '选择模型'
@@ -104,6 +142,7 @@ export function Composer() {
   const submitLabel = prestart ? (grabbing ? '预提交' : '预提交并抢卡') : busy ? '加入队列' : '开始生成'
 
   const rewrite = async () => {
+    if (rewriting) return
     if (!draft.idea.trim()) { toast('先写一句想法', 'err'); return }
     setRewriting(true)
     try {
@@ -135,10 +174,12 @@ export function Composer() {
         patch({ prompt: r.prompt }); toast('已写入提示词', 'ok')
       } else toast('改写已保存在助手对话中', 'ok')
     } catch (e) { toast(e instanceof Error ? e.message : '改写失败', 'err') }
-    setRewriting(false)
+    finally { setRewriting(false) }
   }
 
   const savePreset = async (name: string) => {
+    if (presetBusy) return
+    setPresetBusy(true)
     try {
       const r = await api.presets.save({
         name, mode: video ? 'video' : 'image', gpu: draft.gpu, width: draft.width, height: draft.height,
@@ -147,10 +188,14 @@ export function Composer() {
           engine: draft.engine, comfy: comfyPayload(draft),
         } : { engine: draft.engine, model: draft.model }),
       })
-      if (status) useStore.setState({ status: { ...status, studio_presets: r.custom } })
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, studio_presets: r.custom } })
       toast(`已保存预设「${name}」`, 'ok')
     } catch (e) { toast(e instanceof Error ? e.message : '保存失败', 'err') }
-    setSavingPreset(false)
+    finally {
+      setPresetBusy(false)
+      setSavingPreset(false)
+    }
   }
 
   return (
@@ -163,17 +208,19 @@ export function Composer() {
         <section className="block prompt-block">
           <div className="block-h">
             <h2><Captions size={16} /><label htmlFor="studio-prompt">提示词</label></h2>
-            <button className="prompt-tool" aria-expanded={histOpen} onClick={() => setHistOpen(v => !v)}>
+            <button ref={histBtnRef} type="button" className="prompt-tool" aria-expanded={histOpen} onClick={() => setHistOpen(v => !v)}>
               <History size={14} />历史
             </button>
           </div>
-          {histOpen && (
-            <div className="hist-pop">
-              {hist.length ? hist.map((h, i) => <button key={i} title={h} onClick={() => {
-                patch({ prompt: h }); setHistOpen(false); promptRef.current?.focus()
-              }}>{h.slice(0, 90)}</button>) : <span className="dim">提交生成后，最近用过的提示词会出现在这里。</span>}
-            </div>
-          )}
+          <AnimatePresence>
+            {histOpen && (
+              <PopoverPanel key="hist-pop" className="hist-pop" contentRef={histPopRef}>
+                {hist.length ? hist.map((h, i) => <button key={i} type="button" title={h} onClick={() => {
+                  patch({ prompt: h }); setHistOpen(false); promptRef.current?.focus()
+                }}>{h.slice(0, 90)}</button>) : <span className="dim">提交生成后，最近用过的提示词会出现在这里。</span>}
+              </PopoverPanel>
+            )}
+          </AnimatePresence>
           <div className="prompt-editor">
             <textarea ref={promptRef} id="studio-prompt" rows={4} value={draft.prompt}
               placeholder={video ? '写中文或英文提示词，描述动作、运镜和声音…' : '写中文或英文提示词，描述主体、环境和光线…'}
@@ -195,7 +242,7 @@ export function Composer() {
               onChange={e => patch({ idea: e.target.value })} />
             <div className="rewrite-row">
               <ModelPicker />
-              <button className="btn sm rewrite" onClick={rewrite} disabled={rewriting}>{rewriting ? <span className="spinner" /> : <Wand2 size={14} />}{rewriting ? '改写中' : 'AI 改写为提示词'}</button>
+              <button className="btn sm rewrite" onClick={() => void rewrite()} disabled={rewriting}>{rewriting ? <span className="spinner" /> : <Wand2 size={14} />}{rewriting ? '改写中' : 'AI 改写为提示词'}</button>
             </div>
           </div>
         </section>
@@ -227,7 +274,7 @@ export function Composer() {
               <button className="btn sm" title="保持当前比例，把总像素对齐到推荐值" onClick={() => {
                 const area = video ? 1280 * 768 : 1024 * 1024
                 const lo = lim?.size_min ?? 512, hi = lim?.size_max ?? 1536, st = lim?.size_step ?? 64
-                const fit = (v: number) => Math.min(hi, Math.max(lo, Math.round(v / st) * st))
+                const fit = (v: number) => Math.min(hi, Math.max(lo, roundHalfToEven(v / st) * st))
                 const r = draft.width / draft.height
                 const w = fit(Math.sqrt(area * r)), h = fit(Math.sqrt(area / r))
                 patch({ width: w, height: h }); toast(`已按当前比例调整为 ${w}×${h}`, 'ok')
@@ -236,7 +283,7 @@ export function Composer() {
           </div>
           </>}
           <SamplingFields video={video} steps={draft.steps} cfg={draft.cfg} limits={lim} change={patch} />
-          <Field label="种子" hint={draft.seed === '-1' || !draft.seed ? '每次随机' : undefined}>
+          <Field label="种子" hint={String(draft.seed ?? '').trim() === '-1' || !String(draft.seed ?? '').trim() ? '每次随机' : undefined}>
             <div className="row">
               <input type="number" value={draft.seed} aria-label="种子" placeholder="-1 随机" onChange={e => patch({ seed: e.target.value })} />
               <button className="iconbtn" title="随机选一个种子并固定" onClick={() => patch({ seed: String(Math.floor(Math.random() * 9_000_000)) })}><Dices size={15} /></button>
@@ -280,7 +327,7 @@ export function Composer() {
             stage?.scrollIntoView({ block: 'start' })
           }}><Eye size={16} />预览</button>
           <button className="btn primary go" title="⌘ / Ctrl + Enter" aria-keyshortcuts="Meta+Enter Control+Enter"
-            onClick={gen} disabled={loraBlocked || status?.phase === 'stopping'}><Sparkles size={16} />{submitLabel}</button>
+            onClick={() => void gen()} disabled={loraBlocked || submitting || status?.phase === 'stopping'}><Sparkles size={16} />{submitLabel}</button>
         </div>
       </footer>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
@@ -299,6 +346,7 @@ function ModelPicker() {
   const modelSource = useStore(s => s.modelSource)
   const open = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
+  const [busy, setBusy] = useState(false)
 
   const routableSet = new Set(dsh?.routable_providers ?? [])
   const dshGroups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
@@ -328,10 +376,12 @@ function ModelPicker() {
   const useLegacy = (modelSource === 'legacy' || !dshReady) && !!llm?.active
   const value = useLegacy ? `legacy::${llm!.active!.provider_id}::${llm!.active!.model}` : dshDefault
   const choose = async (v: string) => {
+    if (busy) return
     if (v === '__dsh' && dsh?.web_url) { window.open(dsh.web_url, '_blank', 'noopener,noreferrer'); return }
     if (v === '__settings') { open('settings', { focus: 'host' }); return }
     const [kind, pid, ...rest] = v.split('::')
     const model = rest.join('::')
+    setBusy(true)
     try {
       if (kind === 'dsh') {
         useStore.getState().setDshStatus(await api.wf.selectDshModel(pid, model), 'dsh')
@@ -344,9 +394,10 @@ function ModelPicker() {
         }
       }
     } catch (e) { toast(e instanceof Error ? e.message : '切换失败', 'err') }
+    finally { setBusy(false) }
   }
   return (
-    <select className="model-pick" value={value} onChange={e => void choose(e.target.value)} aria-label="改写用的模型" title="改写用的模型">
+    <select className="model-pick" value={value} disabled={busy} onChange={e => void choose(e.target.value)} aria-label="改写用的模型" title="改写用的模型">
       {!value && <option value="">选择模型</option>}
       {dshGroups.map(g => (
         <optgroup key={`dsh-${g.id}`} label={`${g.name} · 助手端`}>
@@ -369,11 +420,19 @@ function PresetBar({ video, onSave }: { video: boolean; onSave: () => void }) {
   const status = useStore(s => s.status)
   const apply = useStore(s => s.applyPreset)
   const toast = useStore(s => s.toast)
+  const [busy, setBusy] = useState(false)
   const mode = video ? 'video' : 'image'
   const all = useMemo(() => [...(status?.studio_presets || []), ...(cfg?.studio_presets.builtin || [])].filter(p => p.mode === mode), [status, cfg, mode])
   const del = async (id: string) => {
-    try { const r = await api.presets.delete(id); if (status) useStore.setState({ status: { ...status, studio_presets: r.custom } }); toast('已删除预设', 'ok') }
-    catch (e) { toast(e instanceof Error ? e.message : '删除失败', 'err') }
+    if (busy) return
+    setBusy(true)
+    try {
+      const r = await api.presets.delete(id)
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, studio_presets: r.custom } })
+      toast('已删除预设', 'ok')
+    } catch (e) { toast(e instanceof Error ? e.message : '删除失败', 'err') }
+    finally { setBusy(false) }
   }
   return (
     <div className="preset-bar">
@@ -383,17 +442,32 @@ function PresetBar({ video, onSave }: { video: boolean; onSave: () => void }) {
         <optgroup label="推荐">{(cfg?.studio_presets.builtin || []).filter(p => p.mode === mode).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>
       </select>
       <button className="btn sm" onClick={onSave}><Save size={13} />保存预设</button>
-      <PresetDelete presets={(status?.studio_presets || []).filter(p => p.mode === mode)} onDelete={del} />
+      <PresetDelete presets={(status?.studio_presets || []).filter(p => p.mode === mode)} busy={busy} onDelete={del} />
     </div>
   )
 }
-function PresetDelete({ presets, onDelete }: { presets: StudioPreset[]; onDelete: (id: string) => void }) {
+
+function PresetDelete({ presets, busy, onDelete }: { presets: StudioPreset[]; busy: boolean; onDelete: (id: string) => void }) {
   const [open, setOpen] = useState(false)
+  const btnRef = useRef<HTMLButtonElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  const close = useCallback(() => setOpen(false), [])
+  useDismissiblePopover(open, close, { triggerRef: btnRef, contentRef: popRef })
   if (!presets.length) return null
   return (
     <div className="pop-wrap">
-      <button className="iconbtn sm" title="删除自定义预设" onClick={() => setOpen(v => !v)}><Trash2 size={14} /></button>
-      {open && <div className="pop">{presets.map(p => <button key={p.id} onClick={() => { onDelete(p.id); setOpen(false) }}>删除「{p.name}」</button>)}</div>}
+      <button ref={btnRef} type="button" className="iconbtn sm" title="删除自定义预设" aria-expanded={open} disabled={busy} onClick={() => setOpen(v => !v)}><Trash2 size={14} /></button>
+      <AnimatePresence>
+        {open && (
+          <PopoverPanel key="preset-del-pop" className="pop" contentRef={popRef}>
+            {presets.map(p => (
+              <button key={p.id} type="button" disabled={busy} onClick={() => { onDelete(p.id); setOpen(false) }}>
+                删除「{p.name}」
+              </button>
+            ))}
+          </PopoverPanel>
+        )}
+      </AnimatePresence>
     </div>
   )
 }
@@ -404,15 +478,29 @@ function ImageEngine() {
   const cfg = useStore(s => s.cfg)
   const status = useStore(s => s.status)
   const toast = useStore(s => s.toast)
+  const [busy, setBusy] = useState(false)
   if (!cfg) return null
   const saveModel = async () => {
-    const m = draft.model.trim(); if (!m) return
-    try { const r = await api.recentModels.add(m); if (status) useStore.setState({ status: { ...status, recent_models: r.recent_models } }); toast('已加入最近使用', 'ok') }
-    catch (e) { toast(e instanceof Error ? e.message : '保存失败', 'err') }
+    const m = draft.model.trim()
+    if (!m || busy) return
+    setBusy(true)
+    try {
+      const r = await api.recentModels.add(m)
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, recent_models: r.recent_models } })
+      toast('已加入最近使用', 'ok')
+    } catch (e) { toast(e instanceof Error ? e.message : '保存失败', 'err') }
+    finally { setBusy(false) }
   }
   const removeModel = async (m: string) => {
-    const r = await api.recentModels.remove(m)
-    if (status) useStore.setState({ status: { ...status, recent_models: r.recent_models } })
+    if (busy) return
+    setBusy(true)
+    try {
+      const r = await api.recentModels.remove(m)
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, recent_models: r.recent_models } })
+    } catch (e) { toast(e instanceof Error ? e.message : '移除失败', 'err') }
+    finally { setBusy(false) }
   }
   const feedback = describeDiffusersModel(draft.model, cfg.image_models)
   return (
@@ -423,7 +511,7 @@ function ImageEngine() {
           <Field label="生图模型" hint="HF 仓库 ID / 链接 / 内置名">
             <div className="row">
               <input type="text" list="model-suggest" aria-label="生图模型" value={draft.model} placeholder={DIFFUSERS_MODEL_PLACEHOLDER} onChange={e => patch({ model: e.target.value })} />
-              <button className="btn sm" onClick={saveModel} title="添加到最近使用的生图模型">保存模型</button>
+              <button className="btn sm" disabled={busy} onClick={() => void saveModel()} title="添加到最近使用的生图模型">保存模型</button>
             </div>
           </Field>
           <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
@@ -431,7 +519,7 @@ function ImageEngine() {
           <p className={cx('help', feedback.warn && 'warn-text')}>{feedback.text}</p>
           {(status?.recent_models || []).length > 0 && (
             <div className="chips">{status!.recent_models.map(m => (
-              <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" onClick={() => removeModel(m)} aria-label="移除"><X size={11} /></button></span>
+              <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" disabled={busy} onClick={() => void removeModel(m)} aria-label="移除"><X size={11} /></button></span>
             ))}</div>
           )}
           {draft.model === 'qwen-2.1-q5' && (
@@ -455,24 +543,37 @@ function ComfyBox() {
   const status = useStore(s => s.status)
   const toast = useStore(s => s.toast)
   const [saving, setSaving] = useState(false)
+  const [busy, setBusy] = useState(false)
   const apply = (p: ComfyPreset) => patch({ ...comfyDraftFields(p), steps: p.steps, cfg: p.cfg, width: p.width, height: p.height, loras: p.loras || [] })
   const save = async (name: string) => {
+    if (busy) return
+    setBusy(true)
     try {
       const r = await api.comfy.savePreset({ name, ...comfyPayload(draft), steps: draft.steps, cfg: draft.cfg, width: draft.width, height: draft.height, loras: draft.loras })
-      if (status) useStore.setState({ status: { ...status, comfy_presets: r.presets } })
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, comfy_presets: r.presets } })
       toast('已保存组合方案', 'ok')
     } catch (e) { toast(e instanceof Error ? e.message : '保存失败', 'err') }
-    setSaving(false)
+    finally {
+      setBusy(false)
+      setSaving(false)
+    }
   }
   const del = async (id: string) => {
-    const r = await api.comfy.deletePreset(id)
-    if (status) useStore.setState({ status: { ...status, comfy_presets: r.presets } })
+    if (busy) return
+    setBusy(true)
+    try {
+      const r = await api.comfy.deletePreset(id)
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, comfy_presets: r.presets } })
+    } catch (e) { toast(e instanceof Error ? e.message : '删除失败', 'err') }
+    finally { setBusy(false) }
   }
   return (
     <>
-      <div className="row between"><span className="dim">常用组合方案</span><button className="btn sm" onClick={() => setSaving(true)}>保存当前组合</button></div>
+      <div className="row between"><span className="dim">常用组合方案</span><button className="btn sm" disabled={busy} onClick={() => setSaving(true)}>保存当前组合</button></div>
       {(status?.comfy_presets || []).length > 0 && (
-        <div className="chips">{status!.comfy_presets.map(p => <span key={p.id} className="chip"><button onClick={() => apply(p)}>{p.name}</button><button className="x" onClick={() => del(p.id)} aria-label="删除"><X size={11} /></button></span>)}</div>
+        <div className="chips">{status!.comfy_presets.map(p => <span key={p.id} className="chip"><button onClick={() => apply(p)}>{p.name}</button><button className="x" disabled={busy} onClick={() => void del(p.id)} aria-label="删除"><X size={11} /></button></span>)}</div>
       )}
       <details className="fold" open><summary>内置推荐组合</summary>
         <div className="chips">{cfg.comfy.builtin_presets.map(p => <button key={p.id} className="chip" onClick={() => apply(p)}>{p.name}</button>)}</div>
@@ -548,7 +649,7 @@ function VideoRefBoard() {
     <div className="row wrap">
       <button className="btn sm" disabled={busy} onClick={() => input.current?.click()}><Film size={14} />{busy ? '处理中…' : clip ? '更换视频' : '上传视频'}</button>
       <button className="btn sm ghost" disabled={busy} onClick={() => open('picker', { slot: 'video' })}>从作品库选视频</button>
-      {clip && <button className="iconbtn sm" aria-label="移除参考视频" disabled={busy} onClick={() => update(null)}><X size={14} /></button>}
+      {clip && <button className="iconbtn sm" aria-label="移除参考视频" disabled={busy} onClick={() => void update(null)}><X size={14} /></button>}
     </div>
     <input ref={input} type="file" accept="video/mp4,.mp4" hidden onChange={e => {
       const file = e.target.files?.[0]; e.target.value = ''; if (file) void update(file)
@@ -569,6 +670,7 @@ function RefBoard({ video }: { video: boolean }) {
   const fileRef = useRef<HTMLInputElement>(null)
   const characterFile = useRef<HTMLInputElement>(null)
   const [slot, setSlot] = useState<'first' | 'last'>('first')
+  const [busy, setBusy] = useState(false)
   const source = useStore(s => s.rounds.find(r => r.id === draft.editMask?.source_id))
   if (!video && draft.editMask) return <div className="mask-source">
     {source ? <img src={media.thumb(source)} alt="局部改图原图" /> : <span className="dim">原图已移除</span>}
@@ -582,31 +684,69 @@ function RefBoard({ video }: { video: boolean }) {
   const character = video && draft.workflow === 'ref2va' && draft.videoTask === 'motion'
   const needs = video ? draft.videoTask === 'images' || draft.videoTask === 'motion' : draft.useRef && !draft.chain
   const upload = async (files: FileList | File[], target: 'first' | 'last', append: boolean) => {
-    for (const f of keyframes ? [...files].slice(0, 1) : [...files]) {
-      if (!/^image\/(png|jpeg|webp)$/.test(f.type)) { toast('只支持 PNG / JPEG / WebP', 'err'); return }
-      if (f.size > 12 * 1048576) { toast('图片超过 12MB', 'err'); return }
-      try { const r = await api.uploadRef(f, target, append); const st = useStore.getState().status; if (st) useStore.setState({ status: { ...st, references: r.references } }); append = true }
-      catch (e) { toast(e instanceof Error ? e.message : '上传失败', 'err'); return }
-    }
-    if (target === 'first' && !video) patch({ useRef: true, chain: false })
-    if (target === 'first' && keyframes) patch({ useFirstFrame: true })
-    toast(target === 'last' ? '尾帧已上传' : keyframes ? '首帧已上传' : '参考图已上传', 'ok')
+    if (busy) return
+    setBusy(true)
+    try {
+      for (const f of keyframes ? [...files].slice(0, 1) : [...files]) {
+        if (!/^image\/(png|jpeg|webp)$/.test(f.type)) { toast('只支持 PNG / JPEG / WebP', 'err'); return }
+        if (f.size > 12 * 1048576) { toast('图片超过 12MB', 'err'); return }
+        const r = await api.uploadRef(f, target, append)
+        const st = useStore.getState().status
+        if (st) useStore.setState({ status: { ...st, references: r.references } })
+        append = true
+      }
+      if (target === 'first' && !video) patch({ useRef: true, chain: false })
+      if (target === 'first' && keyframes) patch({ useFirstFrame: true })
+      toast(target === 'last' ? '尾帧已上传' : keyframes ? '首帧已上传' : '参考图已上传', 'ok')
+    } catch (e) { toast(e instanceof Error ? e.message : '上传失败', 'err') }
+    finally { setBusy(false) }
   }
   const remove = async (id: string) => {
-    const r = await api.removeRef(id); const st = useStore.getState().status; if (st) useStore.setState({ status: { ...st, references: r.references } })
-  }
-  const clearLast = async () => { const r = await api.clearSlot('last'); const st = useStore.getState().status; if (st) useStore.setState({ status: { ...st, references: r.references } }) }
-  const onDrop = (e: React.DragEvent, target: 'first' | 'last') => {
-    e.preventDefault()
-    const rid = e.dataTransfer.getData('text/x-round')
-    const append = target === 'first' && !keyframes
-    if (rid) { api.useRound(rid, target, append).then(r => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const r = await api.removeRef(id)
       const st = useStore.getState().status
       if (st) useStore.setState({ status: { ...st, references: r.references } })
-      if (!video) patch({ useRef: true, chain: false })
-      if (keyframes && target === 'first') patch({ useFirstFrame: true })
-    }).catch(err => toast(err.message, 'err')) }
-    else if (e.dataTransfer.files.length) upload(e.dataTransfer.files, target, append)
+    } catch (e) { toast(e instanceof Error ? e.message : '移除失败', 'err') }
+    finally { setBusy(false) }
+  }
+  const clearLast = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const r = await api.clearSlot('last')
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, references: r.references } })
+    } catch (e) { toast(e instanceof Error ? e.message : '移除尾帧失败', 'err') }
+    finally { setBusy(false) }
+  }
+  const clearAll = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const r = await api.clearSlot('first')
+      const st = useStore.getState().status
+      if (st) useStore.setState({ status: { ...st, references: r.references } })
+      patch({ useRef: false })
+    } catch (e) { toast(e instanceof Error ? e.message : '清空失败', 'err') }
+    finally { setBusy(false) }
+  }
+  const onDrop = (e: React.DragEvent, target: 'first' | 'last') => {
+    e.preventDefault()
+    if (busy) return
+    const droppedRid = e.dataTransfer.getData('text/x-round')
+    const append = target === 'first' && !keyframes
+    if (droppedRid) {
+      setBusy(true)
+      api.useRound(droppedRid, target, append).then(r => {
+        const st = useStore.getState().status
+        if (st) useStore.setState({ status: { ...st, references: r.references } })
+        if (!video) patch({ useRef: true, chain: false })
+        if (keyframes && target === 'first') patch({ useFirstFrame: true })
+      }).catch(err => toast(err instanceof Error ? err.message : '设置失败', 'err'))
+        .finally(() => setBusy(false))
+    } else if (e.dataTransfer.files.length) void upload(e.dataTransfer.files, target, append)
   }
   if (keyframes) return <div>
     {(['first', 'last'] as const).map(target => {
@@ -616,10 +756,10 @@ function RefBoard({ video }: { video: boolean }) {
       return <div key={target} className="last-frame" onDrop={e => onDrop(e, target)} onDragOver={e => e.preventDefault()}>
         <span className="dim">{label}</span>
         {selected && <figure className="ref-tile"><img src={media.slot(target, refs[target].updated_at)} alt={label} />
-          <button className="ref-x" aria-label={first ? '本次不用首帧' : '移除尾帧'} onClick={() => first ? patch({ useFirstFrame: false }) : clearLast().catch(e => toast(e.message, 'err'))}><X size={12} /></button></figure>}
-        {first && !selected && refs.first.set && <button className="btn sm" onClick={() => patch({ useFirstFrame: true })}>使用现有首帧</button>}
-        <button className="btn sm" onClick={() => { setSlot(target); fileRef.current?.click() }}>{selected ? '更换' : '上传'}{label}</button>
-        <button className="btn sm ghost" onClick={() => open('picker', { slot: target, keyframe: first })}>从作品库选{label}</button>
+          <button className="ref-x" disabled={busy} aria-label={first ? '本次不用首帧' : '移除尾帧'} onClick={() => first ? patch({ useFirstFrame: false }) : void clearLast()}><X size={12} /></button></figure>}
+        {first && !selected && refs.first.set && <button className="btn sm" disabled={busy} onClick={() => patch({ useFirstFrame: true })}>使用现有首帧</button>}
+        <button className="btn sm" disabled={busy} onClick={() => { setSlot(target); fileRef.current?.click() }}>{selected ? '更换' : '上传'}{label}</button>
+        <button className="btn sm ghost" disabled={busy} onClick={() => open('picker', { slot: target, keyframe: first })}>从作品库选{label}</button>
       </div>
     })}
     <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={e => { if (e.target.files?.length) void upload(e.target.files, slot, false); e.target.value = '' }} />
@@ -637,31 +777,31 @@ function RefBoard({ video }: { video: boolean }) {
           <figure key={it.id} className="ref-tile">
             <img src={media.ref(it.id, it.updated_at)} alt={character && i === 0 ? '人设图' : '参考图'} />
             {character && i === 0 && <figcaption className="tile-id">人设图</figcaption>}
-            <button className="ref-x" onClick={() => remove(it.id)} aria-label={`移除第 ${i + 1} 张参考图`}><X size={12} /></button>
+            <button className="ref-x" disabled={busy} onClick={() => void remove(it.id)} aria-label={`移除第 ${i + 1} 张参考图`}><X size={12} /></button>
           </figure>
         ))}
         {refs.items.length < refs.max && (video || !draft.chain) && (
-          <button className="ref-add" onClick={() => { setSlot('first'); fileRef.current?.click() }} onDrop={e => onDrop(e, 'first')} onDragOver={e => e.preventDefault()}>
+          <button className="ref-add" disabled={busy} onClick={() => { setSlot('first'); fileRef.current?.click() }} onDrop={e => onDrop(e, 'first')} onDragOver={e => e.preventDefault()}>
             <ImagePlus size={16} /><span>{refs.items.length ? '再加一张' : character ? '上传人设图' : '上传、拖入或粘贴图片'}</span>
           </button>
         )}
       </div>
       <div className="row wrap">
         {character && <>
-          <button className="btn sm ghost" onClick={() => open('picker', { slot: 'first', character: true })}>从作品库选人设图</button>
-          {refs.first.set && <button className="btn sm ghost" onClick={() => characterFile.current?.click()}>上传替换人设图</button>}
+          <button className="btn sm ghost" disabled={busy} onClick={() => open('picker', { slot: 'first', character: true })}>从作品库选人设图</button>
+          {refs.first.set && <button className="btn sm ghost" disabled={busy} onClick={() => characterFile.current?.click()}>上传替换人设图</button>}
           <input ref={characterFile} type="file" aria-label="上传替换人设图" accept="image/png,image/jpeg,image/webp" hidden onChange={e => {
             if (e.target.files?.length) void upload(e.target.files, 'first', false)
             e.target.value = ''
           }} />
         </>}
-        {(!character || (refs.first.set && refs.items.length < refs.max)) && <button className="btn sm ghost" onClick={() => open('picker', { slot: 'first' })}>
+        {(!character || (refs.first.set && refs.items.length < refs.max)) && <button className="btn sm ghost" disabled={busy} onClick={() => open('picker', { slot: 'first' })}>
           {character ? '从作品库追加参考图' : '从作品库挑选'}</button>}
-        {!video && <button className="btn sm ghost" onClick={() => open('picker', { onPick: (r: { id: string }) => open('mask', { id: r.id }) })}>选图局部修改</button>}
-        {refs.items.length > 0 && <button className="btn sm ghost" onClick={async () => { const r = await api.clearSlot('first'); const st = useStore.getState().status; if (st) useStore.setState({ status: { ...st, references: r.references } }); patch({ useRef: false }) }}>清空全部</button>}
+        {!video && <button className="btn sm ghost" disabled={busy} onClick={() => open('picker', { onPick: (r: { id: string }) => open('mask', { id: r.id }) })}>选图局部修改</button>}
+        {refs.items.length > 0 && <button className="btn sm ghost" disabled={busy} onClick={() => void clearAll()}>清空全部</button>}
         <span className="ref-count">{refs.items.length} / {refs.max}</span>
       </div>
-      <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={e => { if (e.target.files) upload(e.target.files, 'first', refs.items.length > 0); e.target.value = '' }} />
+      <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={e => { if (e.target.files) void upload(e.target.files, 'first', refs.items.length > 0); e.target.value = '' }} />
       {needs && !refs.first.set && <p className="help warn-text">{video && draft.videoTask === 'motion' ? '请添加一张人设图' : '当前设置需要参考图'}</p>}
     </div>
   )

@@ -98,10 +98,14 @@ def test_group_spool_round_trip_preserves_output(tmp_path, monkeypatch):
     pipe = SimpleNamespace(text_encoder=torch.nn.Sequential(torch.nn.Linear(4, 4)),
                            transformer=Blocks(), vae=torch.nn.Identity())
     monkeypatch.setattr(planner, "SPOOL", tmp_path / "spool")
+    stale = planner.SPOOL / "text_encoder"
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "stale_artifact.safetensors").write_bytes(b"corrupt")
     with torch.inference_mode():
         x = torch.ones(1, 4)
         expected = pipe.transformer(pipe.text_encoder(x))
         planner._apply(pipe, PROFILE, "group_disk", device="cpu")
+        assert not (stale / "stale_artifact.safetensors").exists()
         assert list((planner.SPOOL / "text_encoder").glob("*.safetensors"))
         for _ in range(2):
             torch.testing.assert_close(pipe.transformer(pipe.text_encoder(x)), expected)

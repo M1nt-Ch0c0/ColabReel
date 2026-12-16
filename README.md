@@ -6,7 +6,7 @@ ColabReel 是可自托管的开源图像与视频创作工作台。可以从一�
 
 ![ColabReel 创作台，左侧调整提示词，中间预览，右侧检索作品](docs/media/studio.webp)
 
-[看宣传片](docs/media/launch.mp4) · [快速开始](#快速开始) · [创作指南](docs/guide.md) · [部署与运维](docs/deployment.md) · [版本发布](https://github.com/M1nt-Ch0c0/ColabReel/releases)
+[看宣传片](docs/media/launch.mp4) · [快速开始](#快速开始) · [创作指南](docs/guide.md) · [部署与运维](docs/deployment.md) · [版本发布](https://github.com/M1nt-Ch0c0/colab-playground/releases)
 
 ## 在工作台里做什么
 

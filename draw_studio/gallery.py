@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import struct
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -29,9 +30,23 @@ from .media import video_info
 
 ID_RE = re.compile(r"\d{3,7}")
 MEDIA_RE = re.compile(r"(\d{3,7})\.(png|mp4)")
-TRASH_DAYS = int(os.environ.get("QP_TRASH_DAYS", "7"))
+
+
+def _parse_trash_days(raw: str | None, default: int = 7) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+        return max(1, value)
+    except ValueError:
+        return default
+
+
+TRASH_DAYS = _parse_trash_days(os.environ.get("QP_TRASH_DAYS"))
 META_KEEP = (
-    "prompt", "prompt_template", "negative", "engine", "model", "comfy", "workflow", "gpu", "width", "height", "steps",
+    "prompt", "prompt_template", "negative", "engine", "model", "comfy",
+    "custom_transformer_repo", "custom_transformer_file",
+    "workflow", "gpu", "width", "height", "steps",
     "cfg", "seed", "num_frames", "loras", "has_image", "has_last_image", "chain",
     "offload_mode", "auto_offload", "h3_precision", "h3_attempt", "h3_plan", "h3_peak_gib", "duration_s", "boot_s", "infer_s", "job_id", "idea", "chain_from",
     "workflow_run_id", "workflow_step_id", "source_rounds", "transition", "video_task", "video_reference_source",
@@ -41,6 +56,70 @@ META_KEEP = (
 
 def _size(n: int) -> str:
     return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, n // 1024)} KB"
+
+
+def _stage_copy(src: Path, dest_dir: Path, prefix: str) -> Path:
+    """Copy ``src`` into a fsynced hidden temp file in ``dest_dir`` ready for atomic ``os.replace``."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=prefix, suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    closed = False
+    try:
+        try:
+            os.fchmod(fd, 0o644)
+        except OSError:
+            pass
+        closed = True
+        with os.fdopen(fd, "wb") as dst_f, src.open("rb") as src_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        return tmp_path
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_copy(src: Path, dest: Path) -> None:
+    """Copy ``src`` to ``dest`` atomically via a unique temp file in ``dest.parent`` + fsync + os.replace."""
+    tmp_path = _stage_copy(src, dest.parent, f".{dest.name}.")
+    try:
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    """Write UTF-8 text to ``dest`` atomically via a unique temp file + fsync + os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    closed = False
+    try:
+        try:
+            os.fchmod(fd, 0o644)
+        except OSError:
+            pass
+        closed = True
+        with os.fdopen(fd, "w", encoding="utf-8") as dst_f:
+            dst_f.write(content)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def probe_image_dimensions(path: Path) -> tuple[int | None, int | None]:
@@ -104,8 +183,11 @@ class Store:
         self.log = logger
         self._lock = threading.RLock()
         self.rev = 1  # bumps on every gallery mutation; UI uses it to know when to reload
+        self._latest_synced: dict[str, str | None] = {}
         self.rounds.mkdir(parents=True, exist_ok=True)
         self.trash.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self._reconcile_trash_locked()
 
     # ── helpers ───────────────────────────────────────────────────────
 
@@ -133,20 +215,32 @@ class Store:
         return [folder / n for n in names if (folder / n).exists()]
 
     @staticmethod
-    def _read_meta(path: Path) -> dict:
-        if not path.exists():
-            return {}
+    def _read_meta_strict(path: Path) -> dict:
+        """Read a JSON sidecar strictly for mutations/reconciliation.
+
+        Returns ``{}`` only when ``path`` genuinely does not exist. Raises
+        ``OSError`` or ``ValueError`` (including ``UnicodeDecodeError`` and
+        ``json.JSONDecodeError``) when an existing sidecar is unreadable or invalid.
+        """
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError(f"元数据文件格式无效（非 JSON 对象）：{path.name}")
+        return data
+
+    @staticmethod
+    def _read_meta(path: Path) -> dict:
+        try:
+            return Store._read_meta_strict(path)
+        except (OSError, ValueError):
             return {}
 
     @staticmethod
     def _write_meta(path: Path, meta: dict) -> None:
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_text(path, json.dumps(meta, ensure_ascii=False, indent=2))
 
     def _item(self, folder: Path, rid: str, media: Path) -> dict:
         meta = self._read_meta(folder / f"{rid}.json")
@@ -196,9 +290,7 @@ class Store:
             int(r) for r in self._media_in(self.trash)
         ]
         nxt = max([last, *existing]) + 1
-        tmp = seq_file.with_name(".seq.tmp")
-        tmp.write_text(str(nxt), encoding="utf-8")
-        os.replace(tmp, seq_file)
+        _atomic_write_text(seq_file, str(nxt))
         return f"{nxt:03d}"
 
     # ── queries ───────────────────────────────────────────────────────
@@ -287,6 +379,102 @@ class Store:
         p = (self.trash if trash else self.rounds) / f"{rid}.thumb.jpg"
         return p if p.exists() else None
 
+    @staticmethod
+    def _valid_deleted_at(value) -> int | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return int(value)
+        return None
+
+    def _reconcile_trash_locked(self) -> None:
+        """Reconcile partially completed soft-delete moves and stamp missing deletion timestamps conservatively."""
+        trash_media = self._media_in(self.trash)
+        rounds_media = self._media_in(self.rounds)
+        # Drop any uncommitted trash metadata left behind if a crash happened before moving media.
+        for p in list(self.trash.glob("*.json")):
+            rid = p.stem
+            if self.valid_id(rid) and rid in rounds_media and rid not in trash_media:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        now = int(time.time())
+        for rid in trash_media:
+            trash_meta_path = self.trash / f"{rid}.json"
+            rounds_meta_path = self.rounds / f"{rid}.json"
+            rounds_thumb_path = self.rounds / f"{rid}.thumb.jpg"
+            trash_thumb_path = self.trash / f"{rid}.thumb.jpg"
+            if rid not in rounds_media and rounds_thumb_path.exists() and not trash_thumb_path.exists():
+                try:
+                    os.replace(rounds_thumb_path, trash_thumb_path)
+                except OSError:
+                    pass
+            trash_meta_missing = False
+            try:
+                raw_trash_meta = trash_meta_path.read_text(encoding="utf-8")
+                parsed = json.loads(raw_trash_meta)
+                if not isinstance(parsed, dict):
+                    raise ValueError("metadata is not a JSON object")
+                meta: dict = parsed
+            except FileNotFoundError:
+                trash_meta_missing = True
+                meta = {}
+            except (OSError, ValueError) as exc:
+                self.log(f"回收站作品 #{rid} 元数据不可读或损坏，已跳过修复：{exc}")
+                continue
+
+            has_valid_ts = self._valid_deleted_at(meta.get("deleted_at")) is not None
+            if rid not in rounds_media and rounds_meta_path.exists():
+                if trash_meta_missing or not has_valid_ts:
+                    try:
+                        rounds_meta = self._read_meta_strict(rounds_meta_path)
+                    except (OSError, ValueError) as exc:
+                        self.log(f"作品 #{rid} 原元数据不可读，已跳过回收站元数据合并：{exc}")
+                        continue
+                    merged = {**rounds_meta, **meta}
+                    ts = self._valid_deleted_at(merged.get("deleted_at")) or now
+                    merged["deleted_at"] = ts
+                    try:
+                        self._write_meta(trash_meta_path, merged)
+                        rounds_meta_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        rounds_meta_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            elif not has_valid_ts:
+                meta["deleted_at"] = now
+                try:
+                    self._write_meta(trash_meta_path, meta)
+                except OSError:
+                    pass
+
+    def job_round_map_checked(self) -> tuple[dict[str, str], bool]:
+        """Map persisted ``job_id`` -> committed round ID and report whether any sidecar was unreadable."""
+        mapping: dict[str, str] = {}
+        incomplete = False
+        with self._lock:
+            for folder in (self.trash, self.rounds):
+                media = self._media_in(folder)
+                for rid in sorted(media, key=int):
+                    meta_path = folder / f"{rid}.json"
+                    try:
+                        meta = self._read_meta_strict(meta_path)
+                    except (OSError, ValueError) as exc:
+                        incomplete = True
+                        self.log(f"作品 #{rid} 元数据不可读，已保守跳过：{exc}")
+                        continue
+                    jid = meta.get("job_id")
+                    if isinstance(jid, str) and jid.strip():
+                        mapping[jid.strip()] = rid
+        return mapping, incomplete
+
+    def job_round_map(self) -> dict[str, str]:
+        """Map persisted ``job_id`` -> committed round ID (prefers live rounds over trash)."""
+        mapping, _ = self.job_round_map_checked()
+        return mapping
+
     def latest(self, kind: str = "") -> dict | None:
         with self._lock:
             media = self._media_in(self.rounds)
@@ -296,6 +484,43 @@ class Store:
                 if not kind or k == kind:
                     return self._item(self.rounds, rid, p)
         return None
+
+    def latest_media_path(self, kind: str = "image", *, repair: bool = True) -> Path | None:
+        """Resolve latest media from the committed round index and atomically repair drifted latest.* cache."""
+        ext = ".mp4" if kind == "video" else ".png"
+        fname = "latest.mp4" if kind == "video" else "latest.png"
+        cache_path = self.out / fname
+        with self._lock:
+            latest = self.latest(kind)
+            if not latest:
+                if repair:
+                    try:
+                        cache_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self._latest_synced[kind] = None
+                return None
+            rid = latest["id"]
+            canonical = self.rounds / f"{rid}{ext}"
+            if not canonical.exists():
+                return None
+            needs_repair = repair and (self._latest_synced.get(kind) != rid or not cache_path.exists())
+        if needs_repair:
+            staged: Path | None = None
+            try:
+                staged = _stage_copy(canonical, self.out, f".{fname}.")
+                with self._lock:
+                    current = self.latest(kind)
+                    if current and current["id"] == rid:
+                        os.replace(staged, cache_path)
+                        staged = None
+                        self._latest_synced[kind] = rid
+            except OSError as exc:
+                self.log(f"修复 {fname} 缓存失败：{exc}")
+            finally:
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
+        return canonical
 
     def storage_stats(self) -> dict:
         with self._lock:
@@ -317,39 +542,87 @@ class Store:
     # ── mutations ─────────────────────────────────────────────────────
 
     def save(self, src: Path, kind: str, meta: dict, thumb: Path | None = None) -> str:
+        # Phase 1: Probe media and stage all large files outside Store._lock (no ffprobe/fsync under lock).
         if kind == "video" and not meta.get("media_duration_s"):
             try:
                 meta = {**meta, **video_info(src)}
             except ValueError:
                 pass  # Keep generated media when the local FFmpeg installation is unavailable.
-        with self._lock:
-            rid = self._next_id()
-            ext = ".mp4" if kind == "video" else ".png"
-            dest = self.rounds / f"{rid}{ext}"
-            shutil.copyfile(src, dest)
-            if thumb is not None and thumb.exists() and thumb.stat().st_size > 64:
-                shutil.copyfile(thumb, self.rounds / f"{rid}.thumb.jpg")
+        probed_dims: tuple[int | None, int | None] = (None, None)
+        if kind == "image" and (not meta.get("width") or not meta.get("height")):
+            probed_dims = probe_image_dimensions(src)
+        has_thumb = thumb is not None and thumb.exists() and thumb.stat().st_size > 64
+
+        ext = ".mp4" if kind == "video" else ".png"
+        latest_name = "latest.mp4" if kind == "video" else "latest.png"
+        latest = self.out / latest_name
+        staged_media: Path | None = None
+        staged_thumb: Path | None = None
+        staged_latest: Path | None = None
+        latest_stage_err: OSError | None = None
+        try:
+            staged_media = _stage_copy(src, self.rounds, ".stage-media-")
+            if has_thumb and thumb is not None:
+                staged_thumb = _stage_copy(thumb, self.rounds, ".stage-thumb-")
+            try:
+                staged_latest = _stage_copy(staged_media, self.out, f".{latest_name}.")
+            except OSError as exc:
+                latest_stage_err = exc
+
             data = {k: v for k, v in meta.items() if v is not None}
             data["kind"] = kind
             data["created_at"] = int(time.time())
             data.setdefault("starred", False)
             if kind == "image" and (not data.get("width") or not data.get("height")):
-                pw, ph = probe_image_dimensions(dest)
+                pw, ph = probed_dims if all(probed_dims) else probe_image_dimensions(staged_media)
                 if pw and ph:
                     data["width"] = pw
                     data["height"] = ph
-            self._write_meta(self.rounds / f"{rid}.json", data)
-            latest = self.out / ("latest.mp4" if kind == "video" else "latest.png")
-            shutil.copyfile(dest, latest)
-            self._bump()
-        return rid
+
+            # Phase 2: Commit metadata + thumbnail BEFORE publishing visible media file under Store._lock.
+            # _media_in() discovers rounds by <rid>.png/.mp4, so committing media last guarantees
+            # a round can never become visible without its metadata.
+            with self._lock:
+                rid = self._next_id()
+                dest = self.rounds / f"{rid}{ext}"
+                meta_dest = self.rounds / f"{rid}.json"
+                thumb_dest = self.rounds / f"{rid}.thumb.jpg"
+                try:
+                    self._write_meta(meta_dest, data)
+                    if staged_thumb is not None:
+                        os.replace(staged_thumb, thumb_dest)
+                        staged_thumb = None
+                    os.replace(staged_media, dest)
+                    staged_media = None
+                except Exception:
+                    dest.unlink(missing_ok=True)
+                    thumb_dest.unlink(missing_ok=True)
+                    meta_dest.unlink(missing_ok=True)
+                    raise
+                if staged_latest is not None:
+                    try:
+                        os.replace(staged_latest, latest)
+                        staged_latest = None
+                        self._latest_synced[kind] = rid
+                    except OSError as exc:
+                        self._latest_synced[kind] = None
+                        self.log(f"更新最新作品缓存失败（作品 #{rid} 已保存）：{exc}")
+                elif latest_stage_err is not None:
+                    self._latest_synced[kind] = None
+                    self.log(f"更新最新作品缓存失败（作品 #{rid} 已保存）：{latest_stage_err}")
+                self._bump()
+            return rid
+        finally:
+            for p in (staged_media, staged_thumb, staged_latest):
+                if p is not None:
+                    p.unlink(missing_ok=True)
 
     def set_star(self, rid: str, starred: bool) -> bool:
         with self._lock:
             if not self.media_path(rid):
                 return False
             path = self.rounds / f"{rid}.json"
-            meta = self._read_meta(path)
+            meta = self._read_meta_strict(path)
             meta["starred"] = bool(starred)
             self._write_meta(path, meta)
             self._bump()
@@ -362,35 +635,73 @@ class Store:
             if latest:
                 src = self.rounds / f"{latest['id']}{ext}"
                 if src.exists():
-                    shutil.copyfile(src, target)
+                    try:
+                        _atomic_copy(src, target)
+                        self._latest_synced[kind] = latest["id"]
+                    except OSError as exc:
+                        self._latest_synced[kind] = None
+                        self.log(f"刷新 {fname} 失败：{exc}")
             else:
-                target.unlink(missing_ok=True)
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._latest_synced[kind] = None
+
+    def _delete_soft_locked(self, rid: str, media_path: Path) -> None:
+        """Persist trash metadata with deleted_at BEFORE moving media into trash/."""
+        rounds_meta_path = self.rounds / f"{rid}.json"
+        trash_meta_path = self.trash / f"{rid}.json"
+        rounds_thumb_path = self.rounds / f"{rid}.thumb.jpg"
+        trash_thumb_path = self.trash / f"{rid}.thumb.jpg"
+        meta = self._read_meta_strict(rounds_meta_path)
+        meta["deleted_at"] = int(time.time())
+        self._write_meta(trash_meta_path, meta)
+        moved_thumb = False
+        try:
+            if rounds_thumb_path.exists():
+                os.replace(rounds_thumb_path, trash_thumb_path)
+                moved_thumb = True
+            os.replace(media_path, self.trash / media_path.name)
+        except Exception:
+            if moved_thumb:
+                try:
+                    os.replace(trash_thumb_path, rounds_thumb_path)
+                except OSError:
+                    pass
+            try:
+                trash_meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        try:
+            rounds_meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def delete(self, ids: Iterable[str], permanent: bool = False) -> dict:
         deleted, missing, freed = [], [], 0
         with self._lock:
-            for rid in dict.fromkeys(ids):
-                rid = str(rid)
-                files = self._files_for(self.rounds, rid) if self.valid_id(rid) else []
-                if not any(f.suffix in {".png", ".mp4"} for f in files):
-                    missing.append(rid)
-                    continue
-                for f in files:
-                    freed += f.stat().st_size
-                if permanent:
-                    for f in files:
-                        f.unlink(missing_ok=True)
-                else:
-                    meta_path = self.rounds / f"{rid}.json"
-                    meta = self._read_meta(meta_path)
-                    meta["deleted_at"] = int(time.time())
-                    self._write_meta(meta_path, meta)
-                    for f in self._files_for(self.rounds, rid):
-                        os.replace(f, self.trash / f.name)
-                deleted.append(rid)
-            if deleted:
-                self._refresh_latest()
-                self._bump()
+            try:
+                for rid in dict.fromkeys(ids):
+                    rid = str(rid)
+                    found = self.media_path(rid)
+                    if not found:
+                        missing.append(rid)
+                        continue
+                    files = self._files_for(self.rounds, rid)
+                    item_bytes = sum(f.stat().st_size for f in files)
+                    if permanent:
+                        for f in files:
+                            f.unlink(missing_ok=True)
+                    else:
+                        self._delete_soft_locked(rid, found[1])
+                    freed += item_bytes
+                    deleted.append(rid)
+            finally:
+                if deleted:
+                    self._refresh_latest()
+                    self._bump()
         if deleted:
             self.log(
                 f"{'永久删除' if permanent else '已移入回收站'} {len(deleted)} 个作品："
@@ -454,11 +765,12 @@ class Store:
 
     def trash_list(self) -> dict:
         with self._lock:
+            self._reconcile_trash_locked()
             items = [self._item(self.trash, rid, p) for rid, p in self._media_in(self.trash).items()]
-        now = time.time()
+        now = int(time.time())
         for it in items:
-            deleted_at = it.get("deleted_at") or it["mtime"]
-            it["deleted_at"] = int(deleted_at)
+            deleted_at = self._valid_deleted_at(it.get("deleted_at")) or now
+            it["deleted_at"] = deleted_at
             it["purge_at"] = int(deleted_at + TRASH_DAYS * 86400)
         items.sort(key=lambda i: i["deleted_at"], reverse=True)
         return {
@@ -466,28 +778,52 @@ class Store:
             "count": len(items),
             "bytes": sum(i["bytes"] for i in items),
             "retention_days": TRASH_DAYS,
-            "now": int(now),
+            "now": now,
         }
 
     def restore(self, ids: Iterable[str]) -> dict:
         restored, missing = [], []
         with self._lock:
-            for rid in dict.fromkeys(ids):
-                rid = str(rid)
-                files = self._files_for(self.trash, rid) if self.valid_id(rid) else []
-                if not any(f.suffix in {".png", ".mp4"} for f in files):
-                    missing.append(rid)
-                    continue
-                for f in files:
-                    os.replace(f, self.rounds / f.name)
-                meta_path = self.rounds / f"{rid}.json"
-                meta = self._read_meta(meta_path)
-                meta.pop("deleted_at", None)
-                self._write_meta(meta_path, meta)
-                restored.append(rid)
-            if restored:
-                self._refresh_latest()
-                self._bump()
+            try:
+                for rid in dict.fromkeys(ids):
+                    rid = str(rid)
+                    found = self.media_path(rid, trash=True)
+                    if not found:
+                        missing.append(rid)
+                        continue
+                    trash_meta_path = self.trash / f"{rid}.json"
+                    rounds_meta_path = self.rounds / f"{rid}.json"
+                    trash_thumb_path = self.trash / f"{rid}.thumb.jpg"
+                    rounds_thumb_path = self.rounds / f"{rid}.thumb.jpg"
+                    meta = self._read_meta_strict(trash_meta_path)
+                    meta.pop("deleted_at", None)
+                    self._write_meta(rounds_meta_path, meta)
+                    moved_thumb = False
+                    try:
+                        if trash_thumb_path.exists():
+                            os.replace(trash_thumb_path, rounds_thumb_path)
+                            moved_thumb = True
+                        os.replace(found[1], self.rounds / found[1].name)
+                    except Exception:
+                        if moved_thumb:
+                            try:
+                                os.replace(rounds_thumb_path, trash_thumb_path)
+                            except OSError:
+                                pass
+                        try:
+                            rounds_meta_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+                    try:
+                        trash_meta_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    restored.append(rid)
+            finally:
+                if restored:
+                    self._refresh_latest()
+                    self._bump()
         if restored:
             self.log(f"已从回收站恢复 {len(restored)} 个作品：" + "、".join(restored[:12]))
         return {"restored": restored, "missing": missing}

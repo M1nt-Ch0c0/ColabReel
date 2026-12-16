@@ -10,34 +10,15 @@ import shutil
 import struct
 import tempfile
 
+if __package__:
+    from .memory_planner import collect_storage_bytes
+else:
+    from memory_planner import collect_storage_bytes
+
 
 def parameter_bytes(module):
     """Count physical storage, including torchao backing tensors and shared/tied storage."""
-    spans = {}
-
-    def count(t):
-        flatten = getattr(t, "__tensor_flatten__", None)
-        if flatten is not None:
-            names, _ = flatten()
-            for name in names:
-                count(getattr(t, name))
-            return
-        storage = t.untyped_storage()
-        if t.numel():
-            size = t.element_size()
-            start = t.storage_offset() * size
-            length = (1 + sum((n - 1) * stride for n, stride in zip(t.shape, t.stride()))) * size
-            spans.setdefault((str(t.device), storage.data_ptr()), []).append((start, start + length))
-
-    for tensor in (*module.parameters(), *module.buffers()):
-        count(tensor)
-    total = 0
-    for segments in spans.values():
-        previous = 0
-        for start, end in sorted(segments):
-            total += max(0, end - max(start, previous))
-            previous = max(previous, end)
-    return total
+    return sum(collect_storage_bytes(module).values())
 
 
 def trim_conditioner(pipe):

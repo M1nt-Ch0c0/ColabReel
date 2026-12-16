@@ -93,7 +93,7 @@ dsh web
 | Secrets | `DOKPLOY_API_KEY`、`DOKPLOY_APP_ID` | 目标 Dokploy 应用的部署凭据和 ID |
 | Secrets | `CF_ACCESS_CLIENT_ID`、`CF_ACCESS_CLIENT_SECRET` | 可选，仅用于受 Cloudflare Access 保护的 Dokploy 入口 |
 
-配置前两项会推送带版本标签的镜像。工作流随后按注册表返回的 digest 拉取镜像，验证启动、登录、静态资源和数据卷恢复，通过后更新 `:latest`。补齐部署配置后，工作流会在目标服务空闲时将已验证的 digest 交给 Dokploy，再等待健康接口返回本次运行的 `build_id`。五分钟后仍读到旧构建或无法访问时，发布检查会失败。手动触发的 `force_deploy` 会跳过空闲等待，可能打断正在运行的任务。强制部署时若省略 `APP_HEALTH_URL`，工作流只能确认 Dokploy 已接受请求。
+配置前两项会推送带版本标签的镜像（最终运行时镜像仅含 Python 3.13、FFmpeg 与构建好的 `web/dist`，不含 Node/npm/pnpm）；若推送 `v*` 标签时缺少 `IMAGE_REPO` 或 `GCP_AR_SA_KEY`，发布工作流会直接失败而不是静默跳过。部署任务按目标应用串行排队（`cancel-in-progress: false`），并在同一标签重跑时附带尝试后缀避免覆盖旧镜像。工作流先按注册表返回的 digest 拉取镜像，验证启动、登录、静态资源、无 Node 工具链和数据卷恢复；若已补齐 Dokploy 部署配置，则在目标服务空闲时提交已核验 digest 的版本标签、触发部署并等待健康接口返回本次运行的 `build_id` 与版本，全部通过后再将 `:latest` 指向该 digest（未启用 Dokploy 时在 digest 冒烟通过后推进 `:latest`）。五分钟后仍读到旧构建或无法访问时，发布检查会失败且不会推进 `:latest`。手动触发的 `force_deploy` 会跳过空闲等待，可能打断正在运行的任务。强制部署时若省略 `APP_HEALTH_URL`，工作流只能确认 Dokploy 已接受请求。
 
 在 Dokploy 的 Swarm 设置中，将副本数设为 1，更新和回滚的 `Order` 都设为 `stop-first`。进程会独占数据卷上的 SQLite 锁，需要先停止旧容器再启动新容器。切换期间服务会短暂不可用。
 

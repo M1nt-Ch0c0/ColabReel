@@ -1,10 +1,12 @@
+from contextlib import ExitStack
 from typing import Literal
 
 from fastapi import APIRouter, Body, HTTPException
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from ..generation.catalog import DEFAULTS
 from ..generation.masked_edit import source_image
+from ..workflows.harness_errors import HarnessError
 from ..workflows.prompt_rules import PromptConversation
 from .core import State, readable
 
@@ -13,6 +15,8 @@ Kind = Literal["openai", "anthropic", "gemini"]
 
 
 class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     provider_id: str
     model: str
 
@@ -36,6 +40,8 @@ class LlmState(BaseModel):
 
 
 class ProviderInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     id: str | None = None
     kind: Kind
     name: str
@@ -46,6 +52,8 @@ class ProviderInput(BaseModel):
 
 
 class Probe(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     model: str | None = None
 
 
@@ -57,6 +65,8 @@ class ProbeResult(BaseModel):
 
 
 class Rewrite(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
     conversation_key: str | None = Field(default=None, pattern=r"^(?:as|cr)_[a-f0-9]{32}$")
     text: str = Field(min_length=1, max_length=3000)
@@ -133,10 +143,22 @@ def rewrite(body: Rewrite, s: State):
     try:
         options = body.model_dump(exclude={"text", "edit_source_id", "composer_scope", "conversation_key"})
         conversation = PromptConversation.composer(body.mode, body.composer_scope)
-        conversation.key = s.harness_store.prompt_session(conversation.scope, body.mode, None, body.conversation_key)
-        options["conversation"] = conversation
-        if body.edit_source_id and body.mode == "image":
-            options.update(editing=True, override_images=[("局部改图原图", source_image(s.store, body.edit_source_id))])
-        return s.studio.write_prompt_rich(text, **options)
+        with ExitStack() as stack:
+            sessions = getattr(s, "harness_sessions", None)
+            if sessions is not None:
+                stack.enter_context(sessions.reserve_scope(conversation.scope, body.conversation_key))
+            selected_key = s.harness_store.prompt_session(
+                conversation.scope, body.mode, None, body.conversation_key
+            )
+            if sessions is not None and selected_key not in {conversation.scope, body.conversation_key}:
+                stack.enter_context(sessions.reserve_scope(selected_key))
+                current = s.harness_store.get_session(selected_key)
+                if current is None or current["scope"] != conversation.scope:
+                    raise HarnessError("session_busy")
+            conversation.key = selected_key
+            options["conversation"] = conversation
+            if body.edit_source_id and body.mode == "image":
+                options.update(editing=True, override_images=[("局部改图原图", source_image(s.store, body.edit_source_id))])
+            return s.studio.write_prompt_rich(text, **options)
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc

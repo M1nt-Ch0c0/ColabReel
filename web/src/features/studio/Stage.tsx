@@ -2,18 +2,23 @@ import scene from '../../assets/shot.svg'
 import { adjacentRound, galleryResults } from '../library/gallery'
 import { ImportMedia } from '../library/ImportMedia'
 import './stage.css'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { Brush, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, Download, Expand, Film, Frame, Images, PenLine, GitCompare, ImageIcon, RefreshCw, Scissors, Star, Trash2, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, media } from '../../api/client'
 import { videoOffloadMode } from '../../api/types'
-import type { EditMask, Job, Round } from '../../api/types'
+import type { EditMask, Job, Round, VideoWorkflow } from '../../api/types'
+import { normalizeVideoModel } from '../../lib/hfLinks'
 import { ago, clock, cx, now, ratio, rid } from '../../lib/util'
 import { comfyDraftFields, useStore } from '../../store/store'
+import { fade, instant } from '../../ui/motion'
+import { roundHalfToEven } from '../../ui/NumericInput'
 import { useConfirm, useTick } from '../../ui/Overlay'
 
 const STAGES: [Job['stage'], string][] = [['provisioning', '申请实例'], ['uploading', '上传参数'], ['generating', '采样'], ['downloading', '回传']]
 const EMPTY_QUEUE: Job[] = []
+const VALID_VIDEO_WORKFLOWS = new Set<VideoWorkflow>(['t2va', 'fl2va', 'ref2va'])
+let reuseRequestSeq = 0
 
 export function Stage() {
   const status = useStore(s => s.status)
@@ -22,7 +27,8 @@ export function Stage() {
   const setViewing = useStore(s => s.setViewing)
   const filter = useStore(s => s.galleryFilter)
   const job = status?.current
-  useTick(1000)
+  const hasActiveClock = !!(job?.started_at || status?.running?.some(j => j.started_at))
+  useTick(1000, hasActiveClock)
 
   const visible = useMemo(() => galleryResults(rounds, filter), [rounds, filter])
   const current = rounds.find(r => r.id === viewing)
@@ -59,6 +65,7 @@ export function Stage() {
 }
 
 function EmptyStage({ hasHistory }: { hasHistory: boolean }) {
+  const reduce = useReducedMotion()
   const video = useStore(s => s.workspace === 'video')
   const focusPrompt = () => {
     const prompt = document.getElementById('studio-prompt')
@@ -66,7 +73,13 @@ function EmptyStage({ hasHistory }: { hasHistory: boolean }) {
     prompt?.scrollIntoView({ block: 'center' })
   }
   return (
-    <motion.div className="stage-empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+    <motion.div
+      className="stage-empty"
+      initial={reduce ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={reduce ? instant : fade}
+    >
       <div className="sample-frame"><img src={scene} alt="" /></div>
       <h3>{video ? '构思下一个镜头' : '从一句描述开始'}</h3>
       <p>{hasHistory ? '选择下方作品继续编辑，或填写提示词生成新作品。' :
@@ -131,13 +144,20 @@ function Filmstrip({ results, filtered }: { results: Round[]; filtered: boolean 
 }
 
 function Viewer({ round, onStep, hasNav }: { round: Round; onStep: (d: number) => void; hasNav: boolean }) {
+  const reduce = useReducedMotion()
   const open = useStore(s => s.openSheet)
   const sheet = useStore(s => s.sheet)
   const player = useRef<HTMLVideoElement>(null)
   useEffect(() => { if (sheet === 'clip' || sheet === 'lightbox') player.current?.pause() }, [sheet])
   const src = media.round(round.id, round.mtime)
   return (
-    <motion.div className="viewer" initial={{ opacity: 0, scale: 0.985 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.25 }}>
+    <motion.div
+      className="viewer"
+      initial={reduce ? false : { opacity: 0, scale: 0.985 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0 }}
+      transition={reduce ? instant : { duration: 0.25 }}
+    >
       {round.kind === 'video' && !__MOCK__
         ? <video ref={player} src={src} controls autoPlay loop playsInline poster={round.has_thumb ? media.thumb(round) : undefined} />
         : <img src={src} alt={round.prompt.slice(0, 80)} />}
@@ -151,7 +171,9 @@ function Viewer({ round, onStep, hasNav }: { round: Round; onStep: (d: number) =
 }
 
 function Progress({ job, compact }: { job: Job; compact?: boolean }) {
+  const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
+  const [canceling, setCanceling] = useState(false)
   const pr = job.progress
   const pct = pr?.pct
   const idx = STAGES.findIndex(s => s[0] === job.stage)
@@ -160,10 +182,22 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
     if (job.mode === 'video' && stage === 'generating') return '推理'
     return label
   }
-  const cancel = async () => { try { await api.cancelJob(job.id); toast('已请求取消', 'ok') } catch (e) { toast(e instanceof Error ? e.message : '取消失败', 'err') } }
+  const cancel = async () => {
+    if (canceling) return
+    setCanceling(true)
+    try { await api.cancelJob(job.id); toast('已请求取消', 'ok') }
+    catch (e) { toast(e instanceof Error ? e.message : '取消失败', 'err') }
+    finally { setCanceling(false) }
+  }
   const elapsed = job.started_at ? clock(now() - job.started_at) : ''
   return (
-    <motion.div className={cx('progress', compact && 'compact')} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+    <motion.div
+      className={cx('progress', compact && 'compact')}
+      initial={reduce ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={reduce ? instant : fade}
+    >
       {!compact && <div className="progress-art"><span className="spinner lg" /></div>}
       <div className="progress-body">
         <div className="row between">
@@ -172,7 +206,7 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
           <span className="dim">{job.mode === 'video' ? `MiniMax-H3 ${job.workflow || ''}` : job.model} · {job.width}×{job.height} · seed {job.seed}</span>
           <span className="grow" />
           <span className="dim tabular">{elapsed && `已用 ${elapsed}`}{pr?.rate ? ` · ${pr.rate}` : ''}</span>
-          <button className="btn sm danger" onClick={cancel}><X size={13} />取消</button>
+          <button className="btn sm danger" disabled={canceling} onClick={() => void cancel()}><X size={13} />取消</button>
         </div>
         <div className={cx('bar', pct == null && 'indet')}><i style={{ width: pct == null ? undefined : `${pct}%` }} /></div>
         <div className="steps-line">{STAGES.map((s, i) => <span key={s[0]} className={cx(i < idx && 'done', i === idx && 'cur')}>{stageName(s)}</span>)}</div>
@@ -185,19 +219,31 @@ function Queue() {
   const q = useStore(s => s.status?.queue) || EMPTY_QUEUE
   const toast = useStore(s => s.toast)
   const refresh = useStore(s => s.refresh)
+  const [busy, setBusy] = useState(false)
   if (!q.length) return null
+  const clearAll = async () => {
+    if (busy) return
+    setBusy(true)
+    try { await api.clearQueue(); toast('队列已清空', 'ok'); await refresh() }
+    catch (e) { toast(e instanceof Error ? e.message : '清空失败', 'err') }
+    finally { setBusy(false) }
+  }
+  const removeJob = async (id: string) => {
+    if (busy) return
+    setBusy(true)
+    try { await api.unqueue(id); await refresh() }
+    catch (e) { toast(e instanceof Error ? e.message : '移除失败', 'err') }
+    finally { setBusy(false) }
+  }
   return (
     <div className="queue glass">
-      <div className="row between"><b>排队中</b><span className="dim">{q.length} 个</span><span className="grow" /><button className="btn sm ghost" onClick={async () => {
-        try { await api.clearQueue(); toast('队列已清空', 'ok'); await refresh() }
-        catch (e) { toast(e instanceof Error ? e.message : '清空失败', 'err') }
-      }}>清空队列</button></div>
+      <div className="row between"><b>排队中</b><span className="dim">{q.length} 个</span><span className="grow" /><button className="btn sm ghost" disabled={busy} onClick={() => void clearAll()}>清空队列</button></div>
       {q.map((j, i) => (
         <div className="qrow" key={j.id}>
           <span className="n">{i + 1}</span>{j.mode === 'video' ? <Film size={13} /> : <ImageIcon size={13} />}
           <span className="q-prompt">{j.prompt}</span>
           <span className="dim">{j.stage === 'waiting_for_gpu' ? '等待算力' : `${j.width}×${j.height} · seed ${j.seed}`}</span>
-          <button className="iconbtn sm" title="移出队列" onClick={async () => { try { await api.unqueue(j.id); await refresh() } catch (e) { toast(e instanceof Error ? e.message : '移除失败', 'err') } }}><X size={13} /></button>
+          <button className="iconbtn sm" title="移出队列" disabled={busy} onClick={() => void removeJob(j.id)}><X size={13} /></button>
         </div>
       ))}
     </div>
@@ -214,75 +260,177 @@ function ActionBar({ round }: { round: Round }) {
   const loadRounds = useStore(s => s.loadRounds)
   const setVideoRef = useStore(s => s.setVideoRef)
   const videoRefBusy = useStore(s => s.videoRefBusy)
+  const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const star = async () => {
+    if (busy) return
+    setBusy(true)
     try { await api.star([round.id], !round.starred); await loadRounds(); toast(round.starred ? '已取消收藏' : '已收藏', 'ok') }
     catch (e) { toast(e instanceof Error ? e.message : '操作失败', 'err') }
+    finally { setBusy(false) }
   }
   const del = async () => {
+    if (busy) return
     const ok = await ask({ title: `删除作品 ${rid(round.id)}？`, body: '会移入回收站，7 天内可以恢复。', ok: '删除', danger: true })
     if (!ok) return
+    setBusy(true)
     try {
       const r = await api.deleteRounds([round.id])
       setViewing(null); await loadRounds()
-      toast('已删除', 'ok', { label: '撤销', fn: async () => { await api.restore(r.deleted); await loadRounds() } })
+      toast('已删除', 'ok', {
+        label: '撤销',
+        fn: async () => {
+          try { await api.restore(r.deleted); await loadRounds() }
+          catch (err) { useStore.getState().toast(err instanceof Error ? err.message : '恢复失败', 'err') }
+        },
+      })
     } catch (e) { toast(e instanceof Error ? e.message : '删除失败', 'err') }
+    finally { setBusy(false) }
   }
   const reuse = async () => {
+    if (busy) return
     const m = round
-    let mask: EditMask | null = null
-    let width = m.width || 768, height = m.height || 1152
-    if (m.edit_source_id) {
-      try {
-        const record = await api.roundMeta(m.id)
-        mask = record.meta.edit_mask as EditMask
-        if (!mask || !useStore.getState().rounds.some(r => r.id === mask!.source_id)) throw new Error('局部改图的原图已移除，请从回收站恢复后再复用')
-        width = Number(record.meta.sampling_width) || width
-        height = Number(record.meta.sampling_height) || height
-      } catch (e) { toast(e instanceof Error ? e.message : '选区读取失败', 'err'); return }
+    const requestSeq = ++reuseRequestSeq
+    const start = useStore.getState()
+    const startDraftRevision = start.draftRevision
+    const startWorkspace = start.workspace
+    const startViewing = start.viewing
+    const startDirtyNumeric = typeof document !== 'undefined'
+      ? document.querySelector<HTMLInputElement>('[data-numeric-dirty="true"]')
+      : null
+    const startDirtyValue = startDirtyNumeric?.value ?? null
+    const isReuseCurrent = () => {
+      if (!mountedRef.current || requestSeq !== reuseRequestSeq) return false
+      const current = useStore.getState()
+      if (current.draftRevision !== startDraftRevision) return false
+      if (current.workspace !== startWorkspace) return false
+      if (current.viewing !== startViewing || current.viewing !== m.id) return false
+      const currentDirtyNumeric = typeof document !== 'undefined'
+        ? document.querySelector<HTMLInputElement>('[data-numeric-dirty="true"]')
+        : null
+      if (currentDirtyNumeric && (currentDirtyNumeric !== startDirtyNumeric || currentDirtyNumeric.value !== startDirtyValue)) {
+        return false
+      }
+      return true
     }
-    const comfy = m.kind === 'image' && m.engine === 'comfyui' ? comfyDraftFields(m.comfy) : null
-    const reusedVideoModel = m.kind === 'video' && m.model
-      ? (m.model.toLowerCase() === 'minimaxai/minimax-h3' || m.model === 'minimax-h3' ? 'minimax-h3'
-        : /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(m.model) ? m.model : undefined)
-      : undefined
-    if (m.kind === 'video') setWs('video'); else setWs('image')
-    patch({
-      editMask: mask, ...(mask ? { useRef: false, chain: false } : {}),
-      prompt: m.prompt, negative: m.negative || '', width, height,
-      steps: m.steps || 35, cfg: m.cfg || 5, seed: m.seed != null ? String(m.seed) : '-1', gpu: m.gpu || 'A100',
-      ...(m.kind === 'video'
-        ? { workflow: (m.workflow as 't2va') || 't2va', ...(reusedVideoModel ? { videoModel: reusedVideoModel } : {}),
-          videoTask: m.video_task || 'images', videoUseImages: !!m.has_image,
-          useFirstFrame: m.has_image !== false, frames: m.num_frames || 124, offload: videoOffloadMode(m), precision: m.h3_precision || 'bf16' }
-        : comfy ? { engine: 'comfyui', ...comfy } : { engine: 'diffusers', model: m.model }),
-      loras: m.loras || [],
-    })
-    if (comfy && (!comfy.comfyDiff || !comfy.comfyTe || !comfy.comfyVae)) {
-      toast('已填回可用参数，请补齐历史记录中缺少的模型链接', 'err')
-    } else toast(`已填回 ${rid(round.id)} 的参数`, 'ok')
-  }
-  const asRef = async (slot: 'first' | 'last') => {
+    setBusy(true)
     try {
-      const r = await api.useRound(round.id, slot)
+      let mask: EditMask | null = null
+      let width = m.width || 768, height = m.height || 1152
+      if (m.edit_source_id) {
+        try {
+          const record = await api.roundMeta(m.id)
+          if (!isReuseCurrent()) return
+          mask = record.meta.edit_mask as EditMask
+          if (!mask || !useStore.getState().rounds.some(r => r.id === mask!.source_id)) throw new Error('局部改图的原图已移除，请从回收站恢复后再复用')
+          width = Number(record.meta.sampling_width) || width
+          height = Number(record.meta.sampling_height) || height
+        } catch (e) {
+          if (!isReuseCurrent()) return
+          toast(e instanceof Error ? e.message : '选区读取失败', 'err')
+          return
+        }
+      }
+      if (!isReuseCurrent()) return
+      const cfg = useStore.getState().cfg
+      const comfy = m.kind === 'image' && m.engine === 'comfyui' ? comfyDraftFields(m.comfy) : null
+      const videoModelRes = m.kind === 'video' && m.model
+        ? normalizeVideoModel(m.model, cfg?.video_models?.length ? { builtinIds: cfg.video_models.map(item => item.id) } : undefined)
+        : null
+      const reusedVideoModel = videoModelRes?.ok ? videoModelRes.value : 'minimax-h3'
+      const validWorkflows = new Set<string>(cfg?.video_workflows?.map(w => w.id) ?? [...VALID_VIDEO_WORKFLOWS])
+      const reusedWorkflow: VideoWorkflow = m.workflow && validWorkflows.has(m.workflow)
+        ? (m.workflow as VideoWorkflow)
+        : 't2va'
+      if (m.kind === 'video') setWs('video'); else setWs('image')
+      patch({
+        runtimeEndpoint: undefined,
+        editMask: mask,
+        maskId: null,
+        ...(mask ? { useRef: false, chain: false } : {}),
+        prompt: m.prompt,
+        negative: m.negative || '',
+        width,
+        height,
+        steps: m.steps || (m.kind === 'video' ? (cfg?.defaults.video.steps ?? 30) : (cfg?.defaults.image.steps ?? 35)),
+        cfg: m.cfg || (m.kind === 'video' ? (cfg?.defaults.video.cfg ?? 5) : (cfg?.defaults.image.cfg ?? 5)),
+        seed: m.seed != null ? String(m.seed) : '-1',
+        gpu: m.gpu || cfg?.defaults.gpu || 'A100',
+        ...(m.kind === 'video'
+          ? {
+              workflow: reusedWorkflow,
+              videoModel: reusedVideoModel,
+              videoTask: m.video_task || 'images',
+              videoUseImages: !!m.has_image,
+              useFirstFrame: m.has_image !== false,
+              frames: m.num_frames || cfg?.defaults.video.num_frames || 124,
+              offload: videoOffloadMode(m),
+              precision: m.h3_precision || 'bf16',
+            }
+          : comfy
+            ? { engine: 'comfyui', ggufRepo: '', ggufFile: '', ...comfy }
+            : {
+                engine: 'diffusers',
+                model: m.model || cfg?.defaults.image.model || 'qwen-2.1-bf16',
+                ggufRepo: m.custom_transformer_repo || '',
+                ggufFile: m.custom_transformer_file || '',
+              }),
+        loras: m.loras ? m.loras.map(row => ({ ...row })) : [],
+      })
+      if (comfy && (!comfy.comfyDiff || !comfy.comfyTe || !comfy.comfyVae)) {
+        toast('已填回可用参数，请补齐历史记录中缺少的模型链接', 'err')
+      } else toast(`已填回 ${rid(round.id)} 的参数`, 'ok')
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }
+  const asRef = async (slot: 'first' | 'last', opts?: { prepend?: boolean }) => {
+    if (busy) return false
+    setBusy(true)
+    try {
+      const r = await api.useRound(round.id, slot, opts ?? false)
       const st = useStore.getState().status; if (st) useStore.setState({ status: { ...st, references: r.references } })
-      if (slot === 'first') patch({ useRef: true, chain: false, editMask: null, useFirstFrame: true })
+      if (slot === 'first') patch({ useRef: true, chain: false, editMask: null, maskId: null, useFirstFrame: true })
       else { setWs('video'); patch({ workflow: 'fl2va' }) }
-      toast(slot === 'last' ? '已设为尾帧' : '已设为参考图', 'ok')
+      if (!opts?.prepend) toast(slot === 'last' ? '已设为尾帧' : '已设为参考图', 'ok')
       return true
     } catch (e) { toast(e instanceof Error ? e.message : '设置失败', 'err'); return false }
+    finally { setBusy(false) }
   }
-  const toVideo = async () => { if (await asRef('first')) { setWs('video'); patch({ workflow: 'fl2va' }) } }
+  const toVideo = async () => {
+    if (await asRef('first', { prepend: true })) {
+      setWs('video')
+      patch({ workflow: 'fl2va', useFirstFrame: true })
+      toast('已设为首帧并保留其余参考图', 'ok')
+    }
+  }
   const editVideo = async (videoTask: 'edit' | 'continue') => {
     if (!await setVideoRef(round.id)) return
     setWs('video')
-    const lim = useStore.getState().cfg!.limits
+    const lim = useStore.getState().cfg?.limits
+    const sizeMin = lim?.size_min ?? 512
+    const sizeMax = lim?.size_max ?? 1536
+    const sizeStep = lim?.size_step ?? 64
+    const framesMin = lim?.frames_min ?? 120
+    const framesMax = lim?.frames_max ?? 345
     const w = round.width || 1280, h = round.height || 768
-    const scale = Math.min(lim.size_max / Math.max(w, h), Math.max(1, lim.size_min / Math.min(w, h)))
-    const fit = (n: number) => Math.max(lim.size_min, Math.min(lim.size_max, Math.round(n * scale / lim.size_step) * lim.size_step))
-    const frames = round.num_frames || (round.media_duration_s && 5 + 17 * Math.ceil((round.media_duration_s * 24 - 5) / 17))
-    patch({ workflow: 'ref2va', videoTask, videoUseImages: false, width: fit(w), height: fit(h),
-      ...(videoTask === 'edit' && frames ? { frames: Math.min(lim.frames_max, Math.max(124, frames)) } : {}) })
+    const scale = Math.min(sizeMax / Math.max(w, h), Math.max(1, sizeMin / Math.min(w, h)))
+    const fit = (n: number) => Math.max(sizeMin, Math.min(sizeMax, roundHalfToEven(n * scale / sizeStep) * sizeStep))
+    const rawFrames = round.num_frames || (round.media_duration_s ? 5 + 17 * Math.ceil((round.media_duration_s * 24 - 5) / 17) : 0)
+    patch({
+      workflow: 'ref2va',
+      videoTask,
+      videoUseImages: false,
+      width: fit(w),
+      height: fit(h),
+      ...(videoTask === 'edit' && rawFrames ? { frames: Math.min(framesMax, Math.max(framesMin, rawFrames)) } : {}),
+    })
     toast(`已选 ${rid(round.id)}，请填写${videoTask === 'edit' ? '要修改的内容' : '下一段的动作'}`, 'ok')
   }
   const copy = async () => { try { await navigator.clipboard.writeText(round.prompt); toast('提示词已复制', 'ok') } catch { toast('复制失败', 'err') } }
@@ -290,25 +438,25 @@ function ActionBar({ round }: { round: Round }) {
   return (
     <div className="actionbar">
       <div className="ab-actions">
-        <button className={cx('btn sm', round.starred && 'starred')} onClick={star} title="收藏 (S)"><Star size={14} />{round.starred ? '已收藏' : '收藏'}</button>
-        {round.kind === 'image' && <button className="btn sm" onClick={() => asRef('first')}><ImageIcon size={14} />设为参考</button>}
+        <button className={cx('btn sm', round.starred && 'starred')} disabled={busy} onClick={() => void star()} title="收藏 (S)"><Star size={14} />{round.starred ? '已收藏' : '收藏'}</button>
+        {round.kind === 'image' && <button className="btn sm" disabled={busy} onClick={() => void asRef('first')}><ImageIcon size={14} />设为参考</button>}
         {round.kind === 'image' && <button className="btn sm" onClick={() => open('mask', { id: round.id })}><Brush size={14} />局部改图</button>}
         {round.kind === 'image' && <button className="btn sm" onClick={() => open('crop', { id: round.id })}><Crop size={14} />裁图</button>}
-        {round.kind === 'image' && <button className="btn sm" onClick={() => asRef('last')}><Film size={14} />设为尾帧</button>}
-        {round.kind === 'image' && <button className="btn sm" onClick={toVideo}><ClapperIcon />做成视频</button>}
+        {round.kind === 'image' && <button className="btn sm" disabled={busy} onClick={() => void asRef('last')}><Film size={14} />设为尾帧</button>}
+        {round.kind === 'image' && <button className="btn sm" disabled={busy} onClick={() => void toVideo()}><ClapperIcon />做成视频</button>}
         {round.kind === 'video' && <>
-          <button className="btn sm" disabled={videoRefBusy} onClick={() => editVideo('edit')}><Film size={14} />翻修视频</button>
-          <button className="btn sm" disabled={videoRefBusy} onClick={() => editVideo('continue')}><ChevronRight size={14} />续拍下一段</button>
+          <button className="btn sm" disabled={videoRefBusy} onClick={() => void editVideo('edit')}><Film size={14} />翻修视频</button>
+          <button className="btn sm" disabled={videoRefBusy} onClick={() => void editVideo('continue')}><ChevronRight size={14} />续拍下一段</button>
           <button className="btn sm" onClick={() => open('clip', { id: round.id })}><Scissors size={14} />取帧与裁段</button>
         </>}
         {round.kind === 'image' && <button className="btn sm" onClick={() => open('compare', { id: round.id })}><GitCompare size={14} />对比</button>}
-        {round.workflow !== 'stitch' && !['import', 'frame', 'clip', 'crop'].includes(round.media_operation || '') && <button className="btn sm" onClick={reuse}><RefreshCw size={14} />复用参数</button>}
+        {round.workflow !== 'stitch' && !['import', 'frame', 'clip', 'crop'].includes(round.media_operation || '') && <button className="btn sm" disabled={busy} onClick={() => void reuse()}><RefreshCw size={14} />复用参数</button>}
         <a className="btn sm" href={media.download(round.id)} download><Download size={14} />下载</a>
-        <button className="btn sm danger" onClick={del}><Trash2 size={14} />删除</button>
+        <button className="btn sm danger" disabled={busy} onClick={() => void del()}><Trash2 size={14} />删除</button>
       </div>
       <details className="ab-info">
         <summary><ChevronDown size={14} />作品信息<span>{round.model}</span><span>{ago(round.created_at)}</span></summary>
-        <div className="ab-prompt"><button className="iconbtn sm" onClick={copy} title="复制提示词"><Copy size={13} /></button><span>{round.prompt}</span></div>
+        <div className="ab-prompt"><button className="iconbtn sm" onClick={() => void copy()} title="复制提示词"><Copy size={13} /></button><span>{round.prompt}</span></div>
         <div className="ab-tags">
           {round.seed != null && <span className="tag">seed {round.seed}</span>}
           {round.steps != null && <span className="tag">{round.steps} 步</span>}
@@ -343,6 +491,7 @@ function FailedJobRow({ job }: { job: Job }) {
   const [pending, setPending] = useState<'retry' | 'delete' | null>(null)
   const ask = useConfirm(s => s.ask)
   const act = async (action: 'retry' | 'delete') => {
+    if (pending) return
     const deleting = action === 'delete'
     if (deleting) {
       const confirmed = await ask({
@@ -368,10 +517,10 @@ function FailedJobRow({ job }: { job: Job }) {
       <span>{job.prompt}</span>
       {job.error && <small>{job.error}</small>}
       <div className="row wrap">
-        <button className="btn sm" disabled={!!pending} onClick={() => act('retry')}>
+        <button className="btn sm" disabled={!!pending} onClick={() => void act('retry')}>
           <RefreshCw size={13} />{pending === 'retry' ? '提交中' : '重试'}
         </button>
-        <button className="btn sm danger" disabled={!!pending} onClick={() => act('delete')}>
+        <button className="btn sm danger" disabled={!!pending} onClick={() => void act('delete')}>
           <Trash2 size={13} />{pending === 'delete' ? '删除中' : '删除'}
         </button>
       </div>

@@ -1,0 +1,410 @@
+"""Shared helpers and step executors for WorkflowEngine."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+from ...gallery import probe_image_dimensions
+from ...generation.catalog import LIMITS
+from ...generation.masked_edit import source_image
+from ..graph import active_port
+
+_FENCE_OPEN_RE = re.compile(r"```(?:json)?\s*\r?\n", re.IGNORECASE)
+_FENCE_CLOSE_RE = re.compile(r"\r?\n\s*```(?:\s*$|\r?\n)")
+
+
+def safe_int(value: Any, default: int, *, low: int | None = None, high: int | None = None) -> int:
+    """Parse an integer safely from LLM/config values without crashing on malformed strings or bools."""
+    parsed: int | None = None
+    if isinstance(value, bool) or value is None:
+        parsed = None
+    elif isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float):
+        if math.isfinite(value):
+            parsed = int(round(value))
+    elif isinstance(value, str):
+        text = value.strip()
+        if text:
+            try:
+                fval = float(text)
+                if math.isfinite(fval):
+                    parsed = int(round(fval))
+            except ValueError:
+                match = re.search(r"-?\d+(?:\.\d+)?", text)
+                if match:
+                    try:
+                        fval = float(match.group(0))
+                        if math.isfinite(fval):
+                            parsed = int(round(fval))
+                    except ValueError:
+                        parsed = None
+    result = default if parsed is None else parsed
+    if low is not None:
+        result = max(low, result)
+    if high is not None:
+        result = min(high, result)
+    return result
+
+
+def _decode_first_object(text: str) -> dict[str, Any] | None:
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+
+
+def extract_json_object(raw: str) -> dict[str, Any] | None:
+    """Extract a JSON object from fenced markdown or mixed prose using balanced decoding."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    # 1. Inspect fenced markdown blocks properly (handles inner backticks inside JSON strings).
+    search_pos = 0
+    while True:
+        m_open = _FENCE_OPEN_RE.search(text, search_pos)
+        if not m_open:
+            break
+        body_start = m_open.end()
+        m_close = _FENCE_CLOSE_RE.search(text, body_start)
+        block = text[body_start : m_close.start()] if m_close else text[body_start:]
+        parsed = _decode_first_object(block.strip())
+        if parsed is not None:
+            return parsed
+        if not m_close:
+            break
+        search_pos = m_close.end()
+    # 2. Direct full-text parse.
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    # 3. Balanced scan across the raw string.
+    return _decode_first_object(text)
+
+
+def template_ctx(run: dict[str, Any], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    ctx: dict[str, Any] = {"topic": run.get("topic") or ""}
+    for sid, ss in (run.get("step_states") or {}).items():
+        out = ss.get("output") or {}
+        ctx[sid] = out
+    if extra:
+        ctx.update(extra)
+    if variables := run.get("workflow", {}).get("variables"):
+        ctx["vars"] = variables
+    return ctx
+
+
+def collect_ref_blobs_from_sources(
+    engine: Any,
+    run: dict[str, Any],
+    source_ids: list[str],
+    *,
+    scene_index: int | None = None,
+) -> list[bytes]:
+    """Collect image bytes from referenced steps (asset_input, web_asset_fetch, image_gen)."""
+    blobs: list[bytes] = []
+    run_id = run["id"]
+    states = run.get("step_states") or {}
+    steps_by_id = {s["id"]: s for s in run["workflow"]["steps"]}
+
+    for src_id in source_ids or []:
+        st = steps_by_id.get(src_id)
+        ss = states.get(src_id) or {}
+        out = ss.get("output") or {}
+        if not st:
+            continue
+        if st["type"] == "asset_input":
+            files = out.get("asset_files") or st["config"].get("asset_files") or []
+            for fn in files:
+                p = engine.asset_path(run_id, fn)
+                if p:
+                    blobs.append(p.read_bytes())
+            for rid in (out.get("round_ids") or st["config"].get("round_ids") or []):
+                found = engine.store.media_path(str(rid))
+                if found and found[0] == "image":
+                    blobs.append(found[1].read_bytes())
+        elif st["type"] == "web_asset_fetch":
+            imgs = out.get("images") or []
+            if scene_index is not None:
+                matched = [im for im in imgs if im.get("scene_index") == scene_index]
+                if matched:
+                    pick = matched
+                elif imgs and any(im.get("scene_index") is not None for im in imgs):
+                    pick = [imgs[(scene_index - 1) % len(imgs)]]
+                else:
+                    pick = imgs
+            else:
+                pick = imgs
+            for im in pick:
+                p = engine.asset_path(run_id, str(im.get("filename") or ""))
+                if p:
+                    blobs.append(p.read_bytes())
+        elif st["type"] == "image_gen":
+            items = out.get("items") or []
+            if scene_index is not None:
+                matched = [it for it in items if it.get("scene_index") == scene_index]
+                pick_rids = [it.get("round_id") for it in matched if it.get("round_id")]
+            else:
+                pick_rids = [it.get("round_id") for it in items if it.get("round_id")]
+            for rid in pick_rids:
+                found = engine.store.media_path(str(rid))
+                if found and found[0] == "image":
+                    blobs.append(found[1].read_bytes())
+    return blobs[: LIMITS["refs_max"]]
+
+
+def get_scenes(run: dict[str, Any], scenes_from: str) -> list[dict[str, Any]]:
+    if not scenes_from:
+        return []
+    ss = (run.get("step_states") or {}).get(scenes_from) or {}
+    out = ss.get("output") or {}
+    scenes = out.get("scenes")
+    if isinstance(scenes, list) and scenes:
+        return [s for s in scenes if isinstance(s, dict)]
+    return []
+
+
+def select_scenes(scenes: list[dict[str, Any]], scene_index: int | None) -> list[dict[str, Any]]:
+    if scene_index is None:
+        return scenes
+    if not scenes:
+        return [{"index": scene_index, "title": f"镜头 {scene_index}"}]
+    for pos, sc in enumerate(scenes, start=1):
+        idx = sc.get("index", sc.get("scene_index", pos))
+        if idx == scene_index:
+            return [sc]
+    if 1 <= scene_index <= len(scenes):
+        return [scenes[scene_index - 1]]
+    raise ValueError(f"上游分镜中不存在第 {scene_index} 镜（共 {len(scenes)} 镜）")
+
+
+def match_item_for_scene(
+    items: list[dict[str, Any]],
+    sc_idx: int,
+    pos_idx: int,
+    *,
+    explicit_scene: bool,
+) -> dict[str, Any]:
+    if not items:
+        return {}
+    for item in items:
+        if isinstance(item, dict) and item.get("scene_index") == sc_idx:
+            return item
+    if explicit_scene:
+        if len(items) == 1:
+            return items[0]
+        if 1 <= sc_idx <= len(items):
+            return items[sc_idx - 1]
+        return {}
+    return items[pos_idx] if pos_idx < len(items) else (items[0] if len(items) == 1 else {})
+
+
+def keyframe_items(run: dict[str, Any], source_id: str) -> list[dict[str, Any]]:
+    sid = str(source_id or "").strip()
+    if not sid:
+        return []
+    st = next((s for s in run.get("workflow", {}).get("steps", []) if s["id"] == sid), None)
+    out = ((run.get("step_states") or {}).get(sid) or {}).get("output") or {}
+    if st and st.get("type") == "asset_input":
+        cfg = st.get("config") or {}
+        rids = [str(r) for r in (out.get("round_ids") or cfg.get("round_ids") or []) if str(r)]
+        files = [str(f) for f in (out.get("asset_files") or cfg.get("asset_files") or []) if str(f)]
+        items: list[dict[str, Any]] = []
+        for idx, rid in enumerate(rids, start=1):
+            items.append({"scene_index": idx, "round_id": rid})
+        base_idx = len(items)
+        for idx, fname in enumerate(files, start=1):
+            items.append({"scene_index": base_idx + idx, "asset_file": fname})
+        return items
+    return list(out.get("items") or [])
+
+
+def load_keyframe_blob(engine: Any, run_id: str, kf: dict[str, Any]) -> tuple[str, bytes | None]:
+    rid = str(kf.get("round_id") or "")
+    if rid:
+        return rid, source_image(engine.store, rid)
+    fname = str(kf.get("asset_file") or "")
+    if fname:
+        p = engine._assets_dir(run_id) / Path(fname).name
+        if p.is_file():
+            return "", p.read_bytes()
+    return "", None
+
+
+def video_images(
+    engine: Any,
+    run: dict,
+    workflow: str,
+    keyframe: str,
+    sources: list[str] | None,
+    scene_index: int,
+    task: str | None,
+    *,
+    keyframe_blob: bytes | None = None,
+) -> list[bytes]:
+    if workflow == "t2va":
+        return []
+    if keyframe_blob is not None:
+        frames = [keyframe_blob]
+    elif keyframe:
+        frames = [source_image(engine.store, keyframe)]
+    else:
+        frames = []
+    refs = collect_ref_blobs_from_sources(engine, run, sources, scene_index=scene_index) if sources else []
+    if task == "motion" and sources and not refs:
+        raise ValueError("所选上游步骤没有可用的人设图，请检查素材")
+    images = refs + frames if task == "motion" else frames + refs
+    if task == "motion" and not images:
+        raise ValueError("白模动作参考需要人设图，请选择上游参考图或关键帧")
+    return images[: LIMITS["refs_max"]]
+
+
+def upstream_video_shots(run: dict, step: dict) -> dict[int, dict]:
+    cfg = step["config"]
+    source = cfg.get("video_from")
+    if not active_port("video_from", cfg) or not source:
+        return {}
+    for upstream in run["workflow"]["steps"]:
+        if upstream["id"] != source:
+            continue
+        state = run["step_states"].get(source) or {}
+        output = state.get("output") or {}
+        if state.get("status") == "done":
+            if upstream["type"] == "video_stitch" and output.get("final_round_id"):
+                return {1: {"scene_index": 1, "title": upstream["name"], "round_id": output["final_round_id"]}}
+            if upstream["type"] == "video_gen" and output.get("items"):
+                return {safe_int(item.get("scene_index"), idx + 1, low=1): item for idx, item in enumerate(output["items"])}
+        break
+    raise ValueError(f"上游步骤 {source} 没有可用的视频产出，请检查所选步骤及运行结果")
+
+
+def video_reference(
+    cfg: dict,
+    shots: dict[int, dict],
+    scene_index: int,
+    inherited: dict | None = None,
+    *,
+    allow_previous_fallback: bool = False,
+) -> dict:
+    if cfg.get("workflow") != "ref2va":
+        return {}
+    if not shots:
+        return cfg if cfg.get("video_round_id") else (inherited or {})
+    if len(shots) == 1:
+        shot = next(iter(shots.values()))
+    else:
+        shot = shots.get(scene_index)
+        if shot is None and allow_previous_fallback:
+            shot = shots.get(scene_index - 1)
+    if not shot or not shot.get("round_id"):
+        raise ValueError(f"上游视频步骤没有镜头 {scene_index} 的片段")
+    return {**cfg, "video_round_id": shot["round_id"]}
+
+
+def scene_job_fingerprint(
+    payload: dict[str, Any],
+    ref_blobs: list[bytes] | tuple[bytes, ...] = (),
+    last_ref: bytes | None = None,
+) -> str:
+    """Deterministic digest of a scene generation payload + ref bytes for restart reconciliation."""
+    canonical = {
+        k: v
+        for k, v in payload.items()
+        if k not in {"gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea"}
+    }
+    hasher = hashlib.sha256()
+    hasher.update(json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+    for blob in ref_blobs or ():
+        hasher.update(b"\0ref:")
+        hasher.update(hashlib.sha256(blob).digest())
+    if last_ref:
+        hasher.update(b"\0last:")
+        hasher.update(hashlib.sha256(last_ref).digest())
+    return hasher.hexdigest()
+
+
+def reconcile_scene_job(
+    engine: Any,
+    prev_entry: dict[str, Any] | None,
+    *,
+    expected_kind: str,
+    fingerprint: str,
+) -> tuple[str | None, Any, str | None]:
+    """Return `(completed_round_id, seed, existing_job_id_to_wait)` from persisted per-scene state."""
+    if not isinstance(prev_entry, dict) or prev_entry.get("fingerprint") != fingerprint:
+        return None, None, None
+
+    prev_rid = str(prev_entry.get("round_id") or "").strip()
+    if prev_rid:
+        found = engine.store.media_path(prev_rid)
+        if found and found[0] == expected_kind:
+            return prev_rid, prev_entry.get("seed"), None
+
+    prev_jid = str(prev_entry.get("job_id") or "").strip()
+    if not prev_jid:
+        return None, None, None
+
+    list_fn = getattr(engine.store, "list", None)
+    if callable(list_fn):
+        try:
+            rounds = (list_fn() or {}).get("rounds") or []
+        except Exception:
+            rounds = []
+        for asset in rounds:
+            if asset.get("job_id") == prev_jid and asset.get("kind") == expected_kind and asset.get("id"):
+                return str(asset["id"]), asset.get("seed"), None
+
+    find_job = getattr(engine.studio, "find_job", None)
+    if callable(find_job):
+        job = find_job(prev_jid)
+        if isinstance(job, dict):
+            status = job.get("status")
+            if status == "done" and job.get("round_id"):
+                rid = str(job["round_id"])
+                found = engine.store.media_path(rid)
+                if found and found[0] == expected_kind:
+                    return rid, job.get("seed"), None
+            if status in {"queued", "running"}:
+                return None, None, prev_jid
+
+    return None, None, None
+
+
+def exec_asset_input(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+    cfg = step["config"]
+    files: list[str] = []
+    assets_meta: list[dict[str, Any]] = []
+    for fn in cfg.get("asset_files") or []:
+        p = engine.asset_path(run["id"], str(fn))
+        if p:
+            w, h = probe_image_dimensions(p)
+            files.append(p.name)
+            assets_meta.append({"filename": p.name, "bytes": p.stat().st_size, "width": w, "height": h})
+    rids: list[str] = []
+    for rid in cfg.get("round_ids") or []:
+        found = engine.store.media_path(str(rid))
+        if found and found[0] == "image":
+            rids.append(str(rid))
+    return {
+        "role": str(cfg.get("role") or "character"),
+        "asset_files": files,
+        "assets": assets_meta,
+        "round_ids": rids,
+        "count": len(files) + len(rids),
+    }

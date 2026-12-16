@@ -403,6 +403,7 @@ class StudioV3Tests(unittest.TestCase):
         # Write exactly what the previous React form could leave on disk.
         image, clip, join = [s["config"] for s in wf["steps"]]
         image.update(gpu="L4", poll_all_proxies="false")
+        clip.pop("offload_mode", None)
         clip.update(gpu="G4", poll_all_proxies="true", auto_offload="false", workflow="t2va")
         join["transition"] = "none"
         self.wf.defs_path.write_text(json.dumps([wf]))
@@ -811,17 +812,17 @@ class StudioV3Tests(unittest.TestCase):
     # ── 8. Universal Model-Agnostic Memory & Offload Planner ──────────
 
     def test_video_offload_mode_and_worker_resolver(self) -> None:
-        from draw_studio.colab import worker
+        from draw_studio.colab import h3_execution
 
         hook = mock.Mock()
-        module = types.SimpleNamespace(requires_grad_=mock.Mock())
+        module = types.SimpleNamespace(requires_grad_=mock.Mock(return_value="module"))
         with mock.patch.dict(sys.modules, {
             "torch": types.SimpleNamespace(device=str),
             "diffusers.hooks": types.SimpleNamespace(apply_group_offloading=hook),
-        }), mock.patch.object(worker, "Path", return_value=self.tmp):
-            worker._apply_module_group_offload("unet/main", module, "group_disk")
-        self.assertEqual(hook.call_args.kwargs["offload_to_disk_path"], str(self.tmp / "unet_main"))
-        self.assertTrue((self.tmp / "unet_main").is_dir())
+        }), mock.patch.object(h3_execution, "disk_origin", return_value=False):
+            h3_execution.install_group(module, "transformer", "disk", self.tmp)
+        self.assertEqual(hook.call_args.kwargs["offload_to_disk_path"], str(self.tmp / "transformer"))
+        self.assertEqual(module._h3_backing_kind, "group_files")
 
         j_auto = normalize_job({"mode": "video", "prompt": "test"})
         self.assertEqual(j_auto["offload_mode"], "auto")
@@ -834,49 +835,6 @@ class StudioV3Tests(unittest.TestCase):
         j_legacy_off = normalize_job({"mode": "video", "prompt": "test", "auto_offload": False})
         self.assertEqual(j_legacy_off["offload_mode"], "none")
         self.assertFalse(j_legacy_off["auto_offload"])
-
-        # Case A: ~33GB image model (e.g. Qwen BF16) on 80GB VRAM -> full GPU ('none'), on 40GB -> 'component'
-        img_33g = {"transformer": 22.0, "text_encoder": 10.5, "vae": 0.5}
-        p_img_80 = worker.plan_memory_strategy(img_33g, vram_gb=79.3, ram_gb=167.0)
-        self.assertEqual(p_img_80["mode"], "none")
-        p_img_40 = worker.plan_memory_strategy(img_33g, vram_gb=40.0, ram_gb=83.5)
-        self.assertEqual(p_img_40["mode"], "component")
-
-        # Case B: ~70GB model (e.g. FLUX.2) on 96GB -> 'none', on 80GB -> 'component', on 40GB -> 'group' in CPU RAM
-        flux_70g = {"transformer": 58.0, "text_encoder": 11.5, "vae": 0.5}
-        self.assertEqual(worker.plan_memory_strategy(flux_70g, vram_gb=95.0, ram_gb=167.0)["mode"], "none")
-        self.assertEqual(worker.plan_memory_strategy(flux_70g, vram_gb=79.3, ram_gb=167.0)["mode"], "component")
-        p_flux_40 = worker.plan_memory_strategy(flux_70g, vram_gb=40.0, ram_gb=83.5)
-        self.assertEqual(p_flux_40["mode"], "group")
-        self.assertEqual(p_flux_40["placements"]["transformer"], "group_cpu")
-        self.assertEqual(p_flux_40["placements"]["vae"], "cuda")
-
-        # Case C: ~132GB video model (MiniMax-H3) across 80G / 40G / 24G
-        h3_132g = {"transformer": 66.0, "text_encoder": 64.0, "vae": 1.2, "audio_vae": 0.8}
-        # On 80GB VRAM / 167GB RAM -> fast component offload
-        p_h3_80 = worker.plan_memory_strategy(h3_132g, vram_gb=79.3, ram_gb=167.0)
-        self.assertEqual(p_h3_80["mode"], "component")
-        # On 40GB VRAM / 83.5GB RAM -> group offload; one-shot text_encoder evicted to disk, transformer stays in CPU RAM!
-        p_h3_40 = worker.plan_memory_strategy(h3_132g, vram_gb=40.0, ram_gb=83.5)
-        self.assertEqual(p_h3_40["mode"], "group")
-        self.assertEqual(p_h3_40["placements"]["text_encoder"], "group_disk")
-        self.assertEqual(p_h3_40["placements"]["transformer"], "group_cpu")
-        self.assertEqual(p_h3_40["placements"]["vae"], "cuda")
-        # On 24GB VRAM / 53GB RAM -> both text_encoder & transformer evicted to disk so host RAM never OOMs
-        p_h3_24 = worker.plan_memory_strategy(h3_132g, vram_gb=24.0, ram_gb=53.0)
-        self.assertEqual(p_h3_24["mode"], "group")
-        self.assertEqual(p_h3_24["placements"]["text_encoder"], "group_disk")
-        self.assertEqual(p_h3_24["placements"]["transformer"], "group_disk")
-
-        # Explicit override is always respected
-        self.assertEqual(
-            worker.plan_memory_strategy(h3_132g, vram_gb=79.3, ram_gb=167.0, requested_mode="group")["mode"],
-            "group",
-        )
-        self.assertEqual(
-            worker.plan_memory_strategy(h3_132g, vram_gb=40.0, ram_gb=83.5, requested_mode="none")["mode"],
-            "none",
-        )
 
     # ── 9. ISS-001: SOCKS5/SOCKS5H Proxy & Run Log Visibility ─────────
 
@@ -1021,7 +979,23 @@ class StudioV3Tests(unittest.TestCase):
                 raise socket.gaierror("no local DNS")
             return real_getaddrinfo(host, port, *args, **kwargs)
 
-        # 2. socks5h:// sends domain (ATYP=3) directly to proxy without local DNS
+        # 2. socks5h:// pins the locally verified public IP (ATYP=1) and fails closed on gaierror
+        socks_requests.clear()
+        with mock.patch.dict(os.environ, {
+            "HTTP_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "HTTPS_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "ALL_PROXY": f"socks5h://127.0.0.1:{socks_port}",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            data, ctype, _ = web_assets.fetch_public_bytes(
+                f"http://public.example.test:{http_port}/final.png", max_bytes=1024 * 1024, timeout=5
+            )
+            self.assertEqual(data, png_bytes)
+            self.assertEqual(ctype, "image/png")
+            self.assertTrue(any(atyp == 1 and host == "93.184.216.34" for atyp, host, _ in socks_requests))
+            self.assertFalse(any(atyp == 3 for atyp, _, _ in socks_requests))
+
         socks_requests.clear()
         with mock.patch.dict(os.environ, {
             "HTTP_PROXY": f"socks5h://127.0.0.1:{socks_port}",
@@ -1030,12 +1004,11 @@ class StudioV3Tests(unittest.TestCase):
             "NO_PROXY": "",
             "no_proxy": "",
         }), mock.patch("socket.getaddrinfo", side_effect=no_remote_domain_dns):
-            data, ctype, _ = web_assets.fetch_public_bytes(
-                f"http://public.example.test:{http_port}/final.png", max_bytes=1024 * 1024, timeout=5
-            )
-            self.assertEqual(data, png_bytes)
-            self.assertEqual(ctype, "image/png")
-            self.assertTrue(any(atyp == 3 and host == "public.example.test" for atyp, host, _ in socks_requests))
+            with self.assertRaisesRegex(ValueError, "无法解析域名"):
+                web_assets.fetch_public_bytes(
+                    f"http://public.example.test:{http_port}/final.png", max_bytes=1024 * 1024, timeout=5
+                )
+            self.assertEqual(socks_requests, [])
 
     # ── 10. ISS-001 & ISS-003: Run Logs, Scene Tagging & H3 Header ────
 
@@ -1096,12 +1069,16 @@ class StudioV3Tests(unittest.TestCase):
         img_s1 = make_png(256, 256, (250, 10, 10))
         img_s2 = make_png(256, 256, (10, 10, 250))
 
-        def fake_search(q: str, limit: int = 10):
+        seen_transports: list[object] = []
+
+        def fake_search(q: str, limit: int = 10, **kwargs):
+            seen_transports.append(kwargs.get("transport"))
             if "lantern" in q:
                 return [{"url": "https://commons.example/s1_a.png", "alt": "lantern", "page_url": "https://commons.example/1"}]
             return [{"url": "https://commons.example/s2_a.png", "alt": "sunset", "page_url": "https://commons.example/2"}]
 
         def fake_fetch(url: str, **kwargs):
+            seen_transports.append(kwargs.get("transport"))
             return (img_s1 if "s1_" in url else img_s2), "image/png", url
 
         seen_refs: list[list[bytes]] = []
@@ -1123,6 +1100,8 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual([it["ref_count"] for it in done["step_states"]["keyframes"]["output"]["items"]], [2, 2])
         self.assertEqual(seen_refs[0], [img_s1, char_png])
         self.assertEqual(seen_refs[1], [img_s2, char_png])
+        self.assertTrue(seen_transports)
+        self.assertTrue(all(t is self.studio.proxies for t in seen_transports))
 
     def test_h3_prompt_normalizes_chinese_alignment_headers(self) -> None:
         from draw_studio.workflows.prompt_rules import build_rewrite_prompt, normalize_h3_prompt
@@ -1198,6 +1177,8 @@ class StudioV3Tests(unittest.TestCase):
             "http://0/",
             "http://100.64.0.1/",
             "http://[::ffff:100.64.0.1]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::10.0.0.1]/",
             "https://user:pass@example.com/image.png",
         ]
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5h://127.0.0.1:1080", "HTTP_PROXY": "socks5h://127.0.0.1:1080"}, clear=False):
@@ -1276,8 +1257,13 @@ class StudioV3Tests(unittest.TestCase):
                                 web_assets.fetch_public_bytes("https://public-redirect.example/start.png", max_bytes=1024)
                         self.assertEqual(fake_session.get.call_count, 1)
 
-        # gaierror fails closed for http/socks5 proxies, but proceeds for remote-DNS socks5h/socks4a
-        for proxy_url in ("http://127.0.0.1:8080", "socks5://127.0.0.1:1080"):
+        # gaierror fails closed across ALL proxy schemes (including socks5h and socks4a)
+        for proxy_url in (
+            "http://127.0.0.1:8080",
+            "socks5://127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+        ):
             env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
                 fake_session = mock.MagicMock()
@@ -1287,28 +1273,6 @@ class StudioV3Tests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "无法解析域名"):
                         web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
                 fake_session.get.assert_not_called()
-
-        for proxy_url in ("socks5h://127.0.0.1:1080", "socks4a://127.0.0.1:1080"):
-            env = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "ALL_PROXY": proxy_url, "NO_PROXY": "", "no_proxy": ""}
-            with mock.patch.dict(os.environ, env, clear=False), mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
-                ok_resp = mock.MagicMock()
-                ok_resp.status_code = 200
-                ok_resp.url = "https://unresolved-remote.example/img.png"
-                ok_resp.headers = {"Content-Type": "image/png"}
-                ok_resp.iter_content.return_value = [b"pngbytes"]
-                ok_resp.__enter__.return_value = ok_resp
-                ok_resp.__exit__.return_value = False
-
-                fake_session = mock.MagicMock()
-                fake_session.get.return_value = ok_resp
-                fake_session.__enter__.return_value = fake_session
-                fake_session.__exit__.return_value = False
-                with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
-                    data, ctype, final_url = web_assets.fetch_public_bytes("https://unresolved-remote.example/img.png", max_bytes=1024)
-                self.assertEqual(data, b"pngbytes")
-                self.assertEqual(ctype, "image/png")
-                self.assertEqual(final_url, "https://unresolved-remote.example/img.png")
-                self.assertEqual(fake_session.get.call_count, 1)
 
     def test_fetch_public_bytes_and_workflow_logs_redact_secrets(self) -> None:
         import requests
@@ -1324,7 +1288,7 @@ class StudioV3Tests(unittest.TestCase):
         fake_session.__enter__.return_value = fake_session
         fake_session.__exit__.return_value = False
 
-        with mock.patch.object(web_assets, "validate_public_url", side_effect=lambda u, **_kw: u):
+        with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
             with mock.patch.object(web_assets.requests, "Session", return_value=fake_session):
                 with self.assertRaises(RuntimeError) as ctx:
                     web_assets.fetch_public_bytes("https://cdn.example.com/img.png", max_bytes=1024)
@@ -1422,6 +1386,506 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual(seen_payloads[1].get("mode"), "video")
         self.assertEqual(seen_payloads[1].get("workflow_run_id"), run["id"])
         self.assertEqual(seen_payloads[1].get("workflow_step_id"), "videos")
+
+    def test_video_stitch_fails_explicitly_with_missing_clip_ids(self) -> None:
+        """W1-P1-23: video_stitch fails listing missing clip IDs instead of silently shortening."""
+        v1 = self.store.save(self.tmp / "c1.mp4" if (self.tmp / "c1.mp4").exists() else self._make_tiny_mp4("c1.mp4"), "video", {"prompt": "clip1"})
+        run = self.wf.create_run({
+            "topic": "Missing clip",
+            "workflow": {
+                "name": "Missing Clip Stitch",
+                "steps": [
+                    {"id": "stitch", "type": "video_stitch", "config": {"clips_from": [], "clip_round_ids": [v1, "9999", "8888"]}},
+                ],
+            },
+        })
+        self.wf.start_run(run["id"])
+        after = self._wait_run_not_running(run["id"])
+        self.assertEqual(after["status"], "error")
+        self.assertIn("9999", after["step_states"]["stitch"]["error"])
+        self.assertIn("8888", after["step_states"]["stitch"]["error"])
+
+    def _make_tiny_mp4(self, name: str) -> Path:
+        p = self.tmp / name
+        p.write_bytes(b"\x00\x00\x00\x20ftypisom" + (b"\x01" * 1024))
+        return p
+
+    def test_upload_asset_rejects_truncated_jpeg(self) -> None:
+        """W1-P2-02: validate_upload_image runs bounded img.load() so truncated JPEGs are rejected."""
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (120, 80, 40)).save(buf, format="JPEG", quality=90)
+        full_jpeg = buf.getvalue()
+        truncated_jpeg = full_jpeg[: len(full_jpeg) // 2]
+        run = self.wf.create_run({
+            "topic": "Truncated JPEG",
+            "workflow": {"name": "Upload", "steps": [{"id": "assets", "type": "asset_input"}]},
+        })
+        with self.assertRaises(ValueError):
+            self.wf.upload_asset(run["id"], truncated_jpeg, step_id="assets", label="trunc")
+
+    def test_legacy_scene_index_and_v010_rollback_fields_preserved(self) -> None:
+        """W1-P2-03: scene_index='' normalizes to None; disk lint/pose_guard/scene_lock survive round-trip."""
+        from draw_studio.workflows.definitions import normalize_workflow_def
+
+        wf = normalize_workflow_def({
+            "name": "Empty Scene Index",
+            "steps": [{"id": "ig", "type": "image_gen", "config": {"scene_index": ""}}],
+        })
+        self.assertIsNone(wf["steps"][0]["config"]["scene_index"])
+
+        run = self.wf.create_run({
+            "topic": "Legacy v0.10.0",
+            "workflow": {
+                "name": "Rollback",
+                "steps": [
+                    {"id": "ig", "type": "image_gen"},
+                    {"id": "hp", "type": "h3_prompt", "config": {"keyframe_from": "ig"}},
+                ],
+            },
+        })
+        # Inject v0.10.0 legacy fields directly onto run.json on disk.
+        run_path = self.wf._run_file(run["id"])
+        raw = json.loads(run_path.read_text(encoding="utf-8"))
+        raw["workflow"]["steps"][0]["config"]["lint"] = {"enabled": True, "block": False}
+        raw["workflow"]["steps"][0]["config"]["pose_guard"] = {"enabled": True}
+        raw["workflow"]["steps"][0]["config"]["scene_index"] = ""
+        raw["workflow"]["steps"][1]["config"]["scene_lock"] = {"enabled": True, "source": "first_frame"}
+        run_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+        loaded = self.wf.get_run(run["id"])
+        self.assertIsNone(loaded["workflow"]["steps"][0]["config"]["scene_index"])
+        self.assertEqual(loaded["workflow"]["steps"][0]["config"]["lint"], {"enabled": True, "block": False})
+        self.assertEqual(loaded["workflow"]["steps"][0]["config"]["pose_guard"], {"enabled": True})
+        self.assertEqual(loaded["workflow"]["steps"][1]["config"]["scene_lock"], {"enabled": True, "source": "first_frame"})
+
+        updated = self.wf.update_run_config(run["id"], {"topic": "Updated Topic", "workflow": loaded["workflow"]})
+        self.assertEqual(updated["workflow"]["steps"][0]["config"]["lint"], {"enabled": True, "block": False})
+        self.assertEqual(updated["workflow"]["steps"][0]["config"]["pose_guard"], {"enabled": True})
+        self.assertEqual(updated["workflow"]["steps"][1]["config"]["scene_lock"], {"enabled": True, "source": "first_frame"})
+
+    def test_multi_scene_video_reference_requires_exact_match_unless_auto_chain(self) -> None:
+        """W1-P2-04: Multi-scene video_reference fails on missing scene unless allow_previous_fallback=True."""
+        from draw_studio.workflows.steps import video_reference
+
+        shots = {
+            1: {"scene_index": 1, "round_id": "001"},
+            2: {"scene_index": 2, "round_id": "002"},
+        }
+        cfg = {"workflow": "ref2va", "video_task": "edit"}
+        self.assertEqual(video_reference(cfg, shots, 2)["video_round_id"], "002")
+        with self.assertRaises(ValueError):
+            video_reference(cfg, shots, 3)
+        self.assertEqual(video_reference(cfg, shots, 3, allow_previous_fallback=True)["video_round_id"], "002")
+
+    def test_web_assets_search_wikimedia_forwards_transport_and_route(self) -> None:
+        """W1-P1-11: search_wikimedia_images forwards transport/route into fetch_public_bytes."""
+        from draw_studio.workflows import web_assets
+
+        sentinel_transport = object()
+        sentinel_route = object()
+        captured: dict[str, object] = {}
+
+        def fake_fetch(url: str, **kwargs):
+            captured["url"] = url
+            captured["transport"] = kwargs.get("transport")
+            captured["route"] = kwargs.get("route")
+            return b'{"query":{"pages":{}}}', "application/json", url
+
+        with mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch):
+            res = web_assets.search_wikimedia_images(
+                "white clay statue",
+                limit=5,
+                transport=sentinel_transport,  # type: ignore[arg-type]
+                route=sentinel_route,  # type: ignore[arg-type]
+            )
+        self.assertEqual(res, [])
+        self.assertIs(captured["transport"], sentinel_transport)
+        self.assertIs(captured["route"], sentinel_route)
+
+    def test_workflow_restart_reconciles_persisted_scene_jobs_without_duplicate_enqueue(self) -> None:
+        """W1-P1-08: Persisted per-scene job_id reconciles queued/gallery results on restart without duplicate GPU jobs."""
+        run = self.wf.create_run({
+            "topic": "Restart dedup",
+            "workflow": {
+                "name": "Restart Dedup",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                    {"id": "keyframes", "type": "image_gen", "config": {"scenes_from": "script"}},
+                ],
+            },
+        })
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [
+                {"index": 1, "title": "S1", "keyframe_prompt": "harbor dawn"},
+                {"index": 2, "title": "S2", "keyframe_prompt": "harbor dusk"},
+            ],
+        })
+
+        submitted_prompts: list[str] = []
+        created_jobs: dict[str, dict] = {}
+
+        def fake_enqueue(payload, ref_blobs=None, last_ref=None):
+            jid = f"j{len(submitted_prompts) + 1:024x}"
+            submitted_prompts.append(payload["prompt"])
+            created_jobs[jid] = {"id": jid, "status": "queued", "payload": dict(payload)}
+            return [{"id": jid}]
+
+        call_no = {"n": 0}
+
+        def crash_on_second_wait(jid, *, cancel_check=None, timeout=7200):
+            call_no["n"] += 1
+            if call_no["n"] == 1:
+                # Scene 1 completes and saves to gallery.
+                p = self.tmp / f"{jid}.png"
+                p.write_bytes(make_png(128, 128, (30, 60, 90)))
+                rid = self.store.save(p, "image", {"prompt": "harbor dawn", "job_id": jid})
+                created_jobs[jid].update(status="done", round_id=rid, seed=11)
+                return dict(created_jobs[jid])
+            if call_no["n"] == 2:
+                # Simulate crash while Scene 2's job is still running in queue!
+                created_jobs[jid]["status"] = "running"
+                raise RuntimeError("simulated crash during wait")
+            # On resume, Scene 2 attaches to the existing job and finishes without re-enqueuing!
+            p = self.tmp / f"{jid}.png"
+            p.write_bytes(make_png(128, 128, (90, 60, 30)))
+            rid = self.store.save(p, "image", {"prompt": "harbor dusk", "job_id": jid})
+            created_jobs[jid].update(status="done", round_id=rid, seed=22)
+            return dict(created_jobs[jid])
+
+        with mock.patch.object(self.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
+             mock.patch.object(self.studio, "wait_for_job", side_effect=crash_on_second_wait), \
+             mock.patch.object(self.studio, "find_job", side_effect=lambda jid: created_jobs.get(jid)):
+            self.wf.start_run(run["id"], from_step_id="keyframes")
+            failed = self._wait_run_not_running(run["id"])
+            self.assertEqual(failed["status"], "error")
+            self.assertEqual(len(submitted_prompts), 2)
+
+            # Emulate server crash recovery leaving the running step paused/pending with persisted scene_jobs.
+            with self.wf._lock:
+                raw_run = self.wf._read_run_locked(run["id"], sync_shots=False)
+                raw_run["status"] = "running"
+                raw_run["step_states"]["keyframes"]["status"] = "running"
+                self.wf._write_run_locked(raw_run)
+            self.wf._recover_interrupted_runs()
+            recovered = self.wf.get_run(run["id"])
+            self.assertEqual(recovered["status"], "paused")
+            self.assertEqual(recovered["step_states"]["keyframes"]["status"], "pending")
+            self.assertIn("1:1", recovered["step_states"]["keyframes"].get("scene_jobs", {}))
+            self.assertIn("2:2", recovered["step_states"]["keyframes"].get("scene_jobs", {}))
+
+            # Resume: Scene 1 reuses saved gallery round & Scene 2 attaches to running job -> ZERO duplicate enqueues!
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+            self.assertEqual(done["status"], "done", done["error"])
+            self.assertEqual(len(submitted_prompts), 2)
+            self.assertEqual(done["step_states"]["keyframes"]["output"]["count"], 2)
+
+    def test_w2a_p0_09_web_asset_llm_selection_strips_signed_urls_and_keeps_local_download_map(self) -> None:
+        """W2A-P0-09: Signed query params and credentials never reach studio.call_llm(), while download keeps full URL."""
+        html_doc = (
+            b"<html><head><title>Gallery</title></head><body>"
+            b'<img src="https://user:pass_secret@cdn.example.com/imgs/first.png?X-Goog-Signature=sig_secret_1&amp;token=tok_a" alt="Warm lantern" />'
+            b'<img src="https://cdn.example.com/imgs/second.png?X-Goog-Signature=sig_secret_2&amp;token=tok_b#access_token=frag_c" alt="Night harbor" />'
+            b"</body></html>"
+        )
+        img_png = make_png(256, 256, (20, 140, 220))
+        fetched_urls: list[str] = []
+        llm_prompts: list[str] = []
+
+        def fake_fetch(url: str, **kwargs):
+            fetched_urls.append(url)
+            if url.endswith("/page?token=page_secret_9"):
+                return html_doc, "text/html; charset=utf-8", url
+            return img_png, "image/png", url
+
+        def fake_call_llm(messages, **kwargs):
+            llm_prompts.append(json.dumps(messages, ensure_ascii=False))
+            return '{"selected": [1], "reason": "Matches harbor"}', "fixture-model"
+
+        run = self.wf.create_run({
+            "topic": "Night harbor",
+            "workflow": {
+                "name": "Signed URL Privacy",
+                "steps": [
+                    {
+                        "id": "web_refs",
+                        "type": "web_asset_fetch",
+                        "config": {"url": "https://site.example.com/page?token=page_secret_9", "max_images": 1},
+                    },
+                ],
+            },
+        })
+        with mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch), \
+             mock.patch.object(self.studio, "call_llm", side_effect=fake_call_llm):
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual(len(llm_prompts), 1)
+        prompt_text = llm_prompts[0]
+        # Opaque index, sanitized host/path, and alt text are sent to LLM.
+        self.assertIn("0.", prompt_text)
+        self.assertIn("1.", prompt_text)
+        self.assertIn("cdn.example.com/imgs/first.png", prompt_text)
+        self.assertIn("cdn.example.com/imgs/second.png", prompt_text)
+        self.assertIn("Night harbor", prompt_text)
+        # Signed query tokens, fragments, and userinfo MUST NOT be sent to LLM!
+        for secret in ("X-Goog-Signature", "sig_secret_1", "sig_secret_2", "tok_a", "tok_b", "frag_c", "pass_secret", "page_secret_9"):
+            self.assertNotIn(secret, prompt_text)
+        # Original signed URL was retained locally for the actual download!
+        self.assertIn("https://cdn.example.com/imgs/second.png?X-Goog-Signature=sig_secret_2&token=tok_b#access_token=frag_c", fetched_urls)
+        # Persisted step output & logs also strip query secrets.
+        out = done["step_states"]["web_refs"]["output"]
+        self.assertEqual(out["images"][0]["source_url"], "https://cdn.example.com/imgs/second.png")
+        self.assertEqual(out["images"][0]["page_url"], "https://site.example.com/page")
+        self.assertEqual(out["source_url"], "https://site.example.com/page")
+        serialized_output_and_logs = json.dumps({"step_states": done["step_states"], "logs": done["logs"]}, ensure_ascii=False)
+        for secret in ("sig_secret_1", "sig_secret_2", "tok_a", "tok_b", "frag_c", "pass_secret", "page_secret_9"):
+            self.assertNotIn(secret, serialized_output_and_logs)
+
+    def test_w2a_p1_05_scene_job_preallocated_before_queue_admission_eliminates_enospc_dup(self) -> None:
+        """W2A-P1-05: Preallocating job_id/fingerprint before queue admission prevents duplicate submissions on ENOSPC."""
+        import errno
+
+        run = self.wf.create_run({
+            "topic": "Prealloc dedup",
+            "workflow": {
+                "name": "Prealloc Dedup",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 1}},
+                    {"id": "keyframes", "type": "image_gen", "config": {"scenes_from": "script"}},
+                    {"id": "videos", "type": "video_gen", "config": {"workflow": "t2va", "scenes_from": "script"}},
+                ],
+            },
+        })
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [{"index": 1, "title": "S1", "keyframe_prompt": "dawn sea", "video_prompt": "gentle waves"}],
+        })
+
+        # 1. ENOSPC during pre-admission scene_jobs persistence fails BEFORE admitting any Studio job!
+        with mock.patch.object(self.studio, "_start_runner_locked", return_value=None), \
+             mock.patch.object(self.wf, "_record_step_scene_job", side_effect=OSError(errno.ENOSPC, "No space left")):
+            with self.assertRaises(OSError):
+                self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+            with self.assertRaises(OSError):
+                self.wf._exec_video_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][2])
+        with self.studio._lock:
+            self.assertEqual(len(self.studio._queue), 0)
+
+        # 2. Real Studio enqueue_frozen commits the EXACT preallocated job_id already persisted in scene_jobs;
+        #    injecting ENOSPC on post-completion recording then repeating reconciles with ZERO duplicate enqueues!
+        orig_record = self.wf._record_step_scene_job
+        orig_enqueue_frozen = self.studio.enqueue_frozen
+        submitted_image_jids: list[str] = []
+        record_calls = {"n": 0}
+
+        def spy_enqueue_frozen(jobs, refs, last, video, **kwargs):
+            submitted_image_jids.append(jobs[0][0])
+            with mock.patch.object(self.studio, "_start_runner_locked", return_value=None):
+                return orig_enqueue_frozen(jobs, refs, last, video, **kwargs)
+
+        def fail_second_record(rid, sid, key, entry):
+            record_calls["n"] += 1
+            if record_calls["n"] == 2:
+                raise OSError(errno.ENOSPC, "No space left after completion")
+            return orig_record(rid, sid, key, entry)
+
+        def fake_wait(jid, *, cancel_check=None, timeout=7200):
+            p = self.tmp / f"{jid}.png"
+            p.write_bytes(make_png(128, 128, (40, 80, 120)))
+            rid = self.store.save(p, "image", {"prompt": "dawn sea", "job_id": jid})
+            return {"id": jid, "status": "done", "round_id": rid, "seed": 42}
+
+        with mock.patch.object(self.studio, "enqueue_frozen", side_effect=spy_enqueue_frozen), \
+             mock.patch.object(self.studio, "wait_for_job", side_effect=fake_wait), \
+             mock.patch.object(self.wf, "_record_step_scene_job", side_effect=fail_second_record):
+            with self.assertRaises(OSError):
+                self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+
+            # Preallocated reservation is already durable on disk with the exact Studio job_id!
+            persisted_jobs = self.wf._get_step_scene_jobs(run["id"], "keyframes")
+            self.assertEqual(len(submitted_image_jids), 1)
+            self.assertEqual(persisted_jobs["1:1"]["job_id"], submitted_image_jids[0])
+
+            # Repeat the step: reconciles completed round via persisted job_id -> ZERO duplicate submissions!
+            out = self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+            self.assertEqual(out["count"], 1)
+            self.assertEqual(len(submitted_image_jids), 1)
+
+    def test_w2a_p1_17_video_stitch_rejects_empty_selected_upstream_step(self) -> None:
+        """W2A-P1-17: A selected `done` upstream video step with round_ids=[] fails explicitly instead of silent omission."""
+        v1 = self.store.save(self._make_tiny_mp4("seg1.mp4"), "video", {"prompt": "clip1"})
+        run = self.wf.create_run({
+            "topic": "Partial upstream clips",
+            "workflow": {
+                "name": "Stitch Validate Each Source",
+                "steps": [
+                    {"id": "seg1", "type": "video_gen", "config": {"workflow": "t2va"}},
+                    {"id": "seg2", "type": "video_gen", "config": {"workflow": "t2va"}},
+                    {"id": "stitch", "type": "video_stitch", "config": {"clips_from": ["seg1", "seg2"]}},
+                ],
+            },
+        })
+        with self.wf._lock:
+            rec = self.wf._read_run_locked(run["id"], sync_shots=False)
+            rec["step_states"]["seg1"] = {"status": "done", "output": {"items": [{"scene_index": 1, "round_id": v1}], "round_ids": [v1]}}
+            rec["step_states"]["seg2"] = {"status": "done", "output": {"items": [], "round_ids": []}}
+            self.wf._write_run_locked(rec)
+
+        with mock.patch("draw_studio.workflows.engine.video.stitch_videos", side_effect=AssertionError("must not stitch")):
+            self.wf.start_run(run["id"], from_step_id="stitch", single_step=True)
+            after = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(after["status"], "error")
+        self.assertIn("seg2", after["step_states"]["stitch"]["error"])
+
+    def test_w2a_p1_19_upload_asset_stages_and_fsyncs_outside_workflow_lock(self) -> None:
+        """W2A-P1-19: upload_asset() writes and fsyncs uploaded bytes outside WorkflowEngine._lock."""
+        import os as _os
+        import threading as _threading
+        from draw_studio.workflows import run_repository
+
+        run = self.wf.create_run({
+            "topic": "Unlocked upload",
+            "workflow": {"name": "Upload Lock Check", "steps": [{"id": "assets", "type": "asset_input"}]},
+        })
+        blob = make_png(128, 128, (30, 180, 90))
+        orig_stage = run_repository.stage_uploaded_asset
+        lock_free_during_stage: list[bool] = []
+
+        def checked_stage(*args, **kwargs):
+            # Probe from a second thread whether WorkflowEngine._lock can be acquired immediately (non-blocking).
+            acquired: list[bool] = []
+
+            def probe():
+                ok = self.wf._lock.acquire(blocking=False)
+                if ok:
+                    self.wf._lock.release()
+                acquired.append(ok)
+
+            t = _threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2.0)
+            lock_free_during_stage.extend(acquired)
+            return orig_stage(*args, **kwargs)
+
+        with mock.patch("draw_studio.workflows.engine.stage_uploaded_asset", side_effect=checked_stage):
+            res = self.wf.upload_asset(run["id"], blob, step_id="assets", label="hero")
+
+        self.assertEqual(lock_free_during_stage, [True])
+        self.assertEqual(res["asset"]["width"], 128)
+        self.assertEqual(res["asset"]["height"], 128)
+        self.assertTrue(_os.path.isfile(self.wf.asset_path(run["id"], res["filename"])))
+
+    def test_3a_p1_10_web_asset_strips_embedded_signed_urls_from_page_summary_and_alt(self) -> None:
+        """3A-P1-10: Any http(s):// query strings, fragments, and userinfo inside page_summary/alt are stripped before call_llm."""
+        # Direct unit checks for sanitize_text_urls edge cases.
+        self.assertEqual(
+            web_assets.sanitize_text_urls(
+                "See (https://cdn.example.com/a.png?md5=abc123&expires=1799999999#frag), "
+                "https://en.wikipedia.org/wiki/Cat_(animal)?sig=xyz "
+                "and 查看https://user:pw@cdn.example.com/b.jpg?e=1&s=2，高清。"
+            ),
+            "See (https://cdn.example.com/a.png), "
+            "https://en.wikipedia.org/wiki/Cat_(animal) "
+            "and 查看https://cdn.example.com/b.jpg，高清。",
+        )
+        self.assertEqual(web_assets.sanitize_text_urls("plain text without links"), "plain text without links")
+
+        html_doc = (
+            b"<html><head><title>Showcase https://cdn.example.com/banner.png?md5=title_md5_secret&amp;expires=1799999990#title_frag</title></head><body>"
+            b'<a href="https://cdn.example.com/imgs/a.png?md5=abc123md5&amp;expires=1799999999#h1" '
+            b'title="Link https://cdn.example.com/imgs/a.png?md5=title_alt_md5&amp;expires=1800000001">'
+            b"https://cdn.example.com/imgs/a.png?md5=abc123md5&amp;expires=1799999999#h1</a>"
+            b'<img src="https://cdn.example.com/imgs/b.png?md5=img_md5_2&amp;expires=1799999998" '
+            b'alt="Reference (https://user:pw_alt@cdn.example.com/imgs/b.png?md5=alt_md5_2&amp;expires=1799999998#frag2)" />'
+            b"<p>\xe6\x9f\xa5\xe7\x9c\x8b https://cdn.example.com/extra.jpg?e=999&amp;s=opaque_sig_99\xef\xbc\x8c\xe9\xab\x98\xe6\xb8\x85\xe5\x8e\x9f\xe5\x9b\xbe\xe3\x80\x82</p>"
+            b"</body></html>"
+        )
+        img_png = make_png(256, 256, (100, 150, 210))
+        fetched_urls: list[str] = []
+        llm_prompts: list[str] = []
+
+        def fake_fetch(url: str, **kwargs):
+            fetched_urls.append(url)
+            if url == "https://site.example.com/gallery":
+                return html_doc, "text/html; charset=utf-8", url
+            return img_png, "image/png", url
+
+        def fake_call_llm(messages, **kwargs):
+            llm_prompts.append(json.dumps(messages, ensure_ascii=False))
+            return '{"selected": [0], "reason": "Best match"}', "fixture-model"
+
+        run = self.wf.create_run({
+            "topic": "Showcase",
+            "workflow": {
+                "name": "Embedded Signed URL Stripping",
+                "steps": [
+                    {
+                        "id": "web_refs",
+                        "type": "web_asset_fetch",
+                        "config": {"url": "https://site.example.com/gallery", "max_images": 1},
+                    },
+                ],
+            },
+        })
+        with mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch), \
+             mock.patch.object(self.studio, "call_llm", side_effect=fake_call_llm):
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual(len(llm_prompts), 1)
+        prompt_text = llm_prompts[0]
+        # Sanitized URLs remain informative in page_summary and alt text.
+        self.assertIn("https://cdn.example.com/banner.png", prompt_text)
+        self.assertIn("https://cdn.example.com/imgs/a.png", prompt_text)
+        self.assertIn("https://cdn.example.com/imgs/b.png", prompt_text)
+        self.assertIn("https://cdn.example.com/extra.jpg", prompt_text)
+        # NO query parameters, values, fragments, or credentials may reach call_llm() or step output!
+        leaked_tokens = (
+            "md5=",
+            "abc123md5",
+            "expires=",
+            "1799999999",
+            "1799999998",
+            "1799999990",
+            "1800000001",
+            "title_md5_secret",
+            "title_frag",
+            "title_alt_md5",
+            "img_md5_2",
+            "alt_md5_2",
+            "pw_alt",
+            "frag2",
+            "opaque_sig_99",
+            "#h1",
+        )
+        for secret in leaked_tokens:
+            self.assertNotIn(secret, prompt_text)
+        # Local download still received the full original signed URL.
+        self.assertIn("https://cdn.example.com/imgs/a.png?md5=abc123md5&expires=1799999999#h1", fetched_urls)
+        out = done["step_states"]["web_refs"]["output"]
+        serialized_out = json.dumps(out, ensure_ascii=False)
+        for secret in leaked_tokens:
+            self.assertNotIn(secret, serialized_out)
+
+    def test_w4_p1_03_sanitize_text_urls_strips_query_and_fragment_with_embedded_apostrophe(self) -> None:
+        """W4-P1-03: Embedded apostrophes in URL paths (e.g. O'Brien.jpg?md5=...#frag) still strip queries & fragments."""
+        raw = (
+            "Photo: https://cdn.example.com/O'Brien.jpg?md5=private&expires=1799999999#frag "
+            "and quoted 'https://cdn.example.com/O'Connor.png?sig=secret_2#sec' "
+            "plus css url('https://cdn.example.com/d'art.webp?token=tok_3')"
+        )
+        cleaned = web_assets.sanitize_text_urls(raw)
+        self.assertIn("https://cdn.example.com/O'Brien.jpg", cleaned)
+        self.assertIn("'https://cdn.example.com/O'Connor.png'", cleaned)
+        self.assertIn("url('https://cdn.example.com/d'art.webp')", cleaned)
+        for secret in ("md5=", "private", "1799999999", "#frag", "sig=", "secret_2", "#sec", "token=", "tok_3"):
+            self.assertNotIn(secret, cleaned)
 
 
 if __name__ == "__main__":

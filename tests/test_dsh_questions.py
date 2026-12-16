@@ -84,23 +84,47 @@ class DshQuestionTests(unittest.TestCase):
         self.assertFalse(self.rt.harness_sessions.is_turn_active(self.key))
 
     def test_bridge_timeout_pauses_while_waiting_and_disconnect_cleans_up(self):
+        from draw_studio.workflows.dsh_daemon import TurnDeadline
+
         editor = EditorTools(self.rt, {"workflow": {"name": "test", "steps": []}, "topic": ""}, scope=self.key, workspace="image")
         events = []
+        now = [100.0]
+        turn_deadline = TurnDeadline(0.1, grace_seconds=2.0, clock=lambda: now[0])
         with ThreadPoolExecutor() as pool:
-            future = pool.submit(self.rt.dsh.run_turn, editor, self.key, self.turn_id, "ASK_QUESTION", [],
-                                 events.append, threading.Event(), timeout_seconds=0.1, interactive_questions=True)
-            deadline = time.monotonic() + 5
-            while not any(e["type"] == "question" for e in events) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(any(e["type"] == "question" for e in events))
-            # Exceed the bridge deadline including its transport allowance.
-            time.sleep(2.3)
-            self.assertFalse(future.done())
-            self.rt.dsh.shutdown()
+            future = pool.submit(
+                self.rt.dsh.run_turn,
+                editor,
+                self.key,
+                self.turn_id,
+                "ASK_QUESTION",
+                [],
+                events.append,
+                threading.Event(),
+                timeout_seconds=0.1,
+                interactive_questions=True,
+                deadline=turn_deadline,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not any(e["type"] == "question" for e in events) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(any(e["type"] == "question" for e in events))
+                # Deterministically advance virtual clock well past deadline + grace without wall-clock sleep.
+                now[0] += 10.0
+                self.assertFalse(turn_deadline.expired())
+                time.sleep(0.08)
+                self.assertFalse(future.done())
+            finally:
+                self.rt.dsh.shutdown()
             with self.assertRaises(HarnessError) as raised:
                 future.result(timeout=5)
-            self.assertIn(raised.exception.code, ("host_disconnected", "plugin_unavailable"))
+            self.assertEqual(raised.exception.code, "host_disconnected")
             self.assertFalse(self.rt.dsh._questions)
+        # Verify unpaused TurnDeadline expires deterministically on the virtual clock.
+        unpaused = TurnDeadline(0.1, grace_seconds=2.0, clock=lambda: now[0])
+        self.assertFalse(unpaused.expired())
+        now[0] += 2.2
+        self.assertTrue(unpaused.expired())
 
     def test_error_messages_propagate_from_stream_and_rpc_and_image_rejections(self):
         from draw_studio.workflows.dsh_daemon import _turn_error

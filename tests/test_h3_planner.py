@@ -378,3 +378,145 @@ def test_checkpoint_mmap_full_value_check_and_shared_shard(tmp_path):
         model[0].weight.add_(1)
         assert not bind_checkpoint_pages(model, tmp_path)
         assert torch.equal(model[0].weight, initial["0.weight"] + 1)
+
+
+def test_cgroup_v1_malformed_lines_do_not_raise_index_error(tmp_path, monkeypatch):
+    from pathlib import Path
+    from draw_studio.colab import h3_telemetry
+
+    bad_cgroup = tmp_path / "cgroup"
+    bad_cgroup.write_text("malformed-no-colons\n1:onlyonecolon\n", encoding="utf-8")
+    orig_path = h3_telemetry.Path
+    monkeypatch.setattr(h3_telemetry, "Path", lambda p: bad_cgroup if str(p) == "/proc/self/cgroup" else orig_path(p))
+    assert h3_telemetry.cgroup_snapshot() == (None, None)
+
+
+def test_group_files_disk_backing_treats_signature_change_as_cold_reload():
+    from draw_studio.colab import h3_telemetry
+
+    sig_old = "int8_encoder/cpu/disk/0/0"
+    sig_new = "int8_encoder/cpu/full/50/0"
+    old_grouped = {"precision": "int8_encoder", "signature": sig_old, "disk_backing": {"denoiser": "group_files"}}
+    old_mmap = {"precision": "int8_encoder", "signature": sig_old, "disk_backing": {"denoiser": "checkpoint_mmap"}}
+    cold_row = dict(attempt="c1", bucket="b", step_bucket="sb", signature=sig_new, cache="checkpoint",
+                    seconds=42., excess=0.5, stage_seconds={"load": 12.})
+    warm_row = dict(attempt="w1", bucket="b", step_bucket="sb", signature=sig_new, cache="weights",
+                    seconds=10., excess=0.2, stage_seconds={"load": 1.})
+
+    stats_grouped, _ = h3_telemetry.calibration_for([cold_row, warm_row], "b", old_grouped)
+    assert stats_grouped[sig_new]["seconds"] == 42.
+    stats_mmap, _ = h3_telemetry.calibration_for([cold_row, warm_row], "b", old_mmap)
+    assert stats_mmap[sig_new]["seconds"] == 10.
+
+    # Same signature with group_files remains warm
+    same_warm = dict(attempt="w2", bucket="b", step_bucket="sb", signature=sig_old, cache="weights",
+                     seconds=15., excess=0.1, stage_seconds={"load": 0.5})
+    stats_same, _ = h3_telemetry.calibration_for([same_warm], "b", old_grouped)
+    assert stats_same[sig_old]["seconds"] == 15.
+
+    # Planner charges conversion peak RAM when reloading a group_files-backed precision to a new signature
+    shape = H3Shape(768, 512, 124, 20, workflow="t2va")
+    sig_both_old = "int8_both/cpu/full/50/0"
+    sig_both_new = "int8_both/full/full/50/0"
+    both_grouped = {"precision": "int8_both", "signature": sig_both_old, "disk_backing": {"denoiser": "group_files"}}
+    both_mmap = {"precision": "int8_both", "signature": sig_both_old, "disk_backing": {"denoiser": "checkpoint_mmap"}}
+    tight = Resources(94.3, 120.0, 320.0)
+    plan_warm_mmap = choose_plan(shape, tight, precision="int8_both", cached=both_mmap, mode="component")
+    assert plan_warm_mmap["signature"] == sig_both_new
+    # Reloading int8_both from group_files to a different signature needs convert_peak (~141.4 GiB) + room > 120 GiB RAM
+    with pytest.raises(ValueError, match="主存或落盘空间不足"):
+        choose_plan(shape, tight, precision="int8_both", cached=both_grouped, mode="component")
+
+
+def test_colab_diffusion_estimate_alignment():
+    from draw_studio.colab.diffusion_estimate import EstimateInput, Metadata, estimate_from_metadata
+    from draw_studio.colab.memory_planner import GIB, H3Shape, h3_activation
+
+    # 1. Image VAE spatial_compression_ratio & QwenImage21 extra component (<= check)
+    meta_img = Metadata(
+        revision="a" * 40,
+        pipeline="QwenImage21Pipeline",
+        roles={"text_encoder": "encode", "transformer": "denoise", "vae": "vae", "extra_refiner": "other"},
+        configs={
+            "text_encoder": {"hidden_size": 4096, "num_hidden_layers": 36},
+            "transformer": {"hidden_size": 4096, "num_layers": 32},
+            "vae": {"spatial_compression_ratio": 16},
+            "extra_refiner": {},
+        },
+        sizes={"text_encoder": 16 * GIB, "transformer": 14 * GIB, "vae": GIB, "extra_refiner": GIB},
+        notes=(),
+    )
+    est_img = estimate_from_metadata(
+        EstimateInput(model="qwen-2.1-bf16", mode="image", width=1024, height=1024),
+        "Qwen/Qwen-Image-2.1",
+        meta_img,
+    )
+    assert est_img.scope == "image_stages"
+    assert est_img.resident_gib is not None and est_img.component_gib is not None
+
+    # 2. Explicit JSON null for patch_size_t on LTXVideo & transformer config
+    meta_ltx = Metadata(
+        revision="b" * 40,
+        pipeline="LTXPipeline",
+        roles={"transformer": "denoise", "vae": "vae"},
+        configs={
+            "transformer": {"_class_name": "LTXVideoTransformer3DModel", "hidden_size": 1024, "patch_size": 1, "patch_size_t": None},
+            "vae": {"_class_name": "AutoencoderKLLTXVideo", "patch_size": 4, "patch_size_t": None,
+                    "spatio_temporal_scaling": [True, True, True, False]},
+        },
+        sizes={"transformer": 2 * GIB, "vae": GIB},
+        notes=(),
+    )
+    est_ltx = estimate_from_metadata(
+        EstimateInput(model="Lightricks/LTX-Video", mode="video", width=768, height=512, frames=25),
+        "Lightricks/LTX-Video",
+        meta_ltx,
+    )
+    assert est_ltx.scope == "video_denoise" and est_ltx.resident_gib is not None
+
+    # 3. MiniMax-H3 video estimate reuses memory_planner.H3Shape + h3_activation()
+    meta_h3 = Metadata(
+        revision="c" * 40,
+        pipeline="MiniMaxH3ModularPipeline",
+        roles={"text_encoder": "encode", "transformer": "denoise", "vae": "vae", "audio_vae": "vae"},
+        configs={
+            "text_encoder": {"hidden_size": 5120},
+            "transformer": {"_class_name": "MiniMaxH3Transformer3DModel", "hidden_size": 5376},
+            "vae": {},
+            "audio_vae": {},
+        },
+        sizes={"text_encoder": 62 * GIB, "transformer": 61 * GIB, "vae": 4 * GIB, "audio_vae": 2 * GIB},
+        notes=(),
+    )
+    est_h3 = estimate_from_metadata(
+        EstimateInput(model="minimax-h3", mode="video", width=768, height=1280, frames=121),
+        "MiniMaxAI/MiniMax-H3",
+        meta_h3,
+    )
+    feats = H3Shape(768, 1280, 121, steps=30, workflow="t2va").features()
+    _, expected_den_act = h3_activation(feats["enc"], feats["den"], chunk=0, capture=True)
+    assert est_h3.scope == "video_denoise"
+    assert est_h3.resident_gib == pytest.approx(129.0 + expected_den_act)
+    assert est_h3.component_gib == pytest.approx(61.0 + expected_den_act)
+
+
+def test_checkpoint_last_encoder_layer_uses_contract_not_hardcoded_shas(tmp_path):
+    from draw_studio.colab import h3_runner
+
+    (tmp_path / "modular_model_index.json").write_text(
+        json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}), encoding="utf-8"
+    )
+    te_dir = tmp_path / "text_encoder"
+    te_dir.mkdir()
+    (te_dir / "config.json").write_text(
+        json.dumps({"architectures": ["Qwen3VLForConditionalGeneration"], "text_config": {"num_hidden_layers": 64}}),
+        encoding="utf-8",
+    )
+    assert h3_runner._checkpoint_last_encoder_layer(tmp_path) == 50
+
+    # Unknown architecture falls back safely to None (full encoder estimate)
+    (te_dir / "config.json").write_text(
+        json.dumps({"architectures": ["UnknownEncoder"], "text_config": {"num_hidden_layers": 64}}),
+        encoding="utf-8",
+    )
+    assert h3_runner._checkpoint_last_encoder_layer(tmp_path) is None

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -15,15 +16,25 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from .errors import LlmError
-from .proxy import is_local_or_private_host
+from .network.routes import ProxyTransport, RouteSnapshot
+from .network.transport import SingleHopRoutedSession, system_route_snapshot
+
+_REQUIRED_PROVIDER_COLS = frozenset({"id", "kind", "name", "base_url", "api_key", "models", "revision", "legacy"})
+_REQUIRED_SETTINGS_COLS = frozenset({"singleton", "provider_id", "model"})
 
 
 def base_url(value: str) -> str:
     value = value.strip().rstrip("/")
     try:
         url = urlsplit(value)
-        valid = (url.scheme in {"http", "https"} and url.hostname and url.username is None
-                 and not url.query and not url.fragment and not any(c.isspace() for c in value))
+        valid = (
+            url.scheme in {"http", "https"}
+            and url.hostname
+            and url.username is None
+            and not url.query
+            and not url.fragment
+            and not any(c.isspace() for c in value)
+        )
         # Accessing port also validates its syntax and range.
         _ = url.port
     except ValueError:
@@ -56,21 +67,78 @@ class Provider:
     revision: int
     legacy: bool
     enhanced_rewrite: bool
-    context_window: int | None = None
-    model_max_tokens: int | None = None
-    max_tokens: int | None = None
 
     @classmethod
     def read(cls, row: sqlite3.Row) -> Provider:
-        return cls(row["id"], row["kind"], row["name"], row["base_url"], row["api_key"],
-                   json.loads(row["models"]), row["revision"], bool(row["legacy"]), bool(row["enhanced_rewrite"]))
+        return cls(
+            row["id"],
+            row["kind"],
+            row["name"],
+            row["base_url"],
+            row["api_key"],
+            json.loads(row["models"]),
+            row["revision"],
+            bool(row["legacy"]),
+            bool(row["enhanced_rewrite"]),
+        )
+
+
+def _discover_legacy_db(root: Path, canonical: Path) -> None:
+    """If canonical private/llm.sqlite3 is absent, validate legacy llm.db read-only and seed canonical."""
+    if canonical.exists():
+        return
+    for candidate in (canonical.with_name("llm.db"), root / "llm.db"):
+        if not candidate.is_file():
+            continue
+        uri = f"file:{quote(str(candidate.resolve()), safe='/')}?mode=ro"
+        src: sqlite3.Connection | None = None
+        tmp_path: Path | None = None
+        dst: sqlite3.Connection | None = None
+        try:
+            src = sqlite3.connect(uri, uri=True)
+            check = src.execute("PRAGMA quick_check").fetchone()
+            if not check or check[0] != "ok":
+                continue
+            provider_cols = {row[1] for row in src.execute("PRAGMA table_info(providers)")}
+            settings_cols = {row[1] for row in src.execute("PRAGMA table_info(settings)")}
+            if not _REQUIRED_PROVIDER_COLS.issubset(provider_cols) or not _REQUIRED_SETTINGS_COLS.issubset(settings_cols):
+                continue
+            fd, tmp = tempfile.mkstemp(dir=canonical.parent, prefix=".llm-seed-", suffix=".sqlite3")
+            tmp_path = Path(tmp)
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+            dst = sqlite3.connect(tmp_path)
+            src.backup(dst)
+            dst.commit()
+            dst.close()
+            dst = None
+            os.replace(tmp_path, canonical)
+            tmp_path = None
+            return
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if dst is not None:
+                try:
+                    dst.close()
+                except sqlite3.Error:
+                    pass
+            if src is not None:
+                try:
+                    src.close()
+                except sqlite3.Error:
+                    pass
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
 
 class Providers:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, transport: ProxyTransport | None = None):
         directory = root / "private"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "llm.sqlite3"
+        self._transport: ProxyTransport | None = transport
+        _discover_legacy_db(root, self.path)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             os.fchmod(fd, 0o600)
@@ -91,6 +159,9 @@ class Providers:
                 db.execute("ALTER TABLE providers ADD COLUMN enhanced_rewrite INTEGER NOT NULL DEFAULT 0")
                 db.execute("UPDATE providers SET enhanced_rewrite=1 WHERE legacy=1")
             db.execute("INSERT OR IGNORE INTO settings(singleton) VALUES(1)")
+
+    def set_transport(self, transport: ProxyTransport | None) -> None:
+        self._transport = transport
 
     @staticmethod
     def _new_id() -> str:
@@ -158,20 +229,40 @@ class Providers:
             if provider_id is None:
                 if not key:
                     raise ValueError("新服务商需要填写 API Key")
-                db.execute("""INSERT INTO providers(id,kind,name,base_url,api_key,models,enhanced_rewrite)
-                              VALUES(?,?,?,?,?,?,?)""", (self._new_id(), kind, name.strip(), url, key,
-                                                        json.dumps(clean_models(kind, models or [])), bool(enhanced_rewrite)))
+                db.execute(
+                    """INSERT INTO providers(id,kind,name,base_url,api_key,models,enhanced_rewrite)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    (
+                        self._new_id(),
+                        kind,
+                        name.strip(),
+                        url,
+                        key,
+                        json.dumps(clean_models(kind, models or [])),
+                        bool(enhanced_rewrite),
+                    ),
+                )
             else:
                 old = self._get(db, provider_id)
                 same_endpoint = (old.base, old.kind) == (url, kind)
                 names = clean_models(kind, models if models is not None else old.models)
                 enhanced = old.enhanced_rewrite if enhanced_rewrite is None else enhanced_rewrite
-                db.execute("""UPDATE providers SET kind=?, name=?, base_url=?, api_key=?, models=?,
-                              fetched=CASE WHEN ? THEN fetched ELSE NULL END,
-                              revision=revision+1, legacy=?, enhanced_rewrite=? WHERE id=?""",
-                           (kind, name.strip(), url, key or old.key, json.dumps(names),
-                            same_endpoint and names == old.models, same_endpoint and old.legacy,
-                            enhanced, old.id))
+                db.execute(
+                    """UPDATE providers SET kind=?, name=?, base_url=?, api_key=?, models=?,
+                       fetched=CASE WHEN ? THEN fetched ELSE NULL END,
+                       revision=revision+1, legacy=?, enhanced_rewrite=? WHERE id=?""",
+                    (
+                        kind,
+                        name.strip(),
+                        url,
+                        key or old.key,
+                        json.dumps(names),
+                        same_endpoint and names == old.models,
+                        same_endpoint and old.legacy,
+                        enhanced,
+                        old.id,
+                    ),
+                )
             self._repair_active(db)
             return self._state(db)
 
@@ -207,46 +298,89 @@ class Providers:
             p = self._get(db, provider_id)
             return p, self._check(p, model)
 
-    def refresh(self, provider_id: str) -> dict:
+    def _effective_route(self, route: RouteSnapshot | None = None) -> RouteSnapshot | None:
+        if route is not None:
+            return route
+        if self._transport is not None:
+            return self._transport.snapshot()
+        return None
+
+    def refresh(self, provider_id: str, *, route: RouteSnapshot | None = None) -> dict:
         with self._db() as db:
             p = self._get(db, provider_id)
-        models = list_models(p)
+        effective_route = self._effective_route(route)
+        if list_models is _DEFAULT_LIST_MODELS and effective_route is not None:
+            models = list_models(p, route=effective_route)
+        else:
+            models = list_models(p)
         with self._db(write=True) as db:
             current = self._get(db, provider_id)
             if current.revision != p.revision:
                 raise LlmError(409, "拉取期间配置已变化，请重新拉取")
-            db.execute("UPDATE providers SET models=?, fetched=?, revision=revision+1 WHERE id=?",
-                       (json.dumps(models), int(time.time()), p.id))
+            db.execute(
+                "UPDATE providers SET models=?, fetched=?, revision=revision+1 WHERE id=?",
+                (json.dumps(models), int(time.time()), p.id),
+            )
             self._repair_active(db)
             return self._state(db)
 
-    def test(self, provider_id: str, model: str | None) -> dict:
+    def test(self, provider_id: str, model: str | None, *, route: RouteSnapshot | None = None) -> dict:
         with self._db() as db:
             p = self._get(db, provider_id)
             chosen = self._check(p, model or next(iter(p.models), ""))
+        effective_route = self._effective_route(route)
         start = time.monotonic()
         error = ""
         try:
-            chat(p, chosen, [{"role": "user", "content": "Reply with OK."}], max_tokens=128, timeout=20)
+            if chat is _DEFAULT_CHAT and effective_route is not None:
+                chat(p, chosen, [{"role": "user", "content": "Reply with OK."}],
+                     max_tokens=128, timeout=20, route=effective_route)
+            else:
+                chat(p, chosen, [{"role": "user", "content": "Reply with OK."}], max_tokens=128, timeout=20)
         except LlmError as exc:
             error = str(exc)
-        return {"ok": not error, "ms": round((time.monotonic() - start) * 1000),
-                "model": chosen, "error": error}
+        return {
+            "ok": not error,
+            "ms": round((time.monotonic() - start) * 1000),
+            "model": chosen,
+            "error": error,
+        }
 
 
-def _request(p: Provider, path: str, *, payload: dict | None = None, params: dict | None = None,
-             timeout: int = 30) -> dict:
+def _request(
+    p: Provider,
+    path: str,
+    *,
+    payload: dict | None = None,
+    params: dict | None = None,
+    timeout: int = 30,
+    route: RouteSnapshot | None = None,
+    transport: ProxyTransport | None = None,
+) -> dict:
     if not p.key:
         raise ValueError("请先填写服务商的 API Key")
-    headers = {"openai": {"Authorization": "Bearer " + p.key},
-               "anthropic": {"x-api-key": p.key, "anthropic-version": "2023-06-01"},
-               "gemini": {"x-goog-api-key": p.key}}[p.kind]
+    headers = {
+        "openai": {"Authorization": "Bearer " + p.key},
+        "anthropic": {"x-api-key": p.key, "anthropic-version": "2023-06-01"},
+        "gemini": {"x-goog-api-key": p.key},
+    }[p.kind]
+    active_route = (
+        route
+        if route is not None
+        else (transport.snapshot() if transport is not None else system_route_snapshot())
+    )
     try:
-        with requests.Session() as session:
-            session.trust_env = not is_local_or_private_host(urlsplit(p.base).hostname or "")
-            with session.request("GET" if payload is None else "POST", p.base + path, headers=headers,
-                                 json=payload, params=params, timeout=(10, timeout), allow_redirects=False,
-                                 stream=True) as response:
+        with SingleHopRoutedSession(active_route, bypass_private=True) as session:
+            with session.request(
+                "GET" if payload is None else "POST",
+                p.base + path,
+                headers=headers,
+                json=payload,
+                params=params,
+                timeout=(10, timeout),
+                allow_redirects=False,
+                stream=True,
+            ) as response:
                 if not 200 <= response.status_code < 300:
                     raise LlmError(502, f"模型服务商返回 HTTP {response.status_code}，请检查地址、密钥和模型权限")
                 buffer = bytearray()
@@ -264,13 +398,21 @@ def _request(p: Provider, path: str, *, payload: dict | None = None, params: dic
     return result
 
 
-def list_models(p: Provider) -> list[str]:
+def list_models(
+    p: Provider,
+    *,
+    route: RouteSnapshot | None = None,
+    transport: ProxyTransport | None = None,
+) -> list[str]:
     path = {"openai": "/models", "anthropic": "/v1/models", "gemini": "/v1beta/models"}[p.kind]
     names: list[str] = []
     seen = set()
-    params = {}
+    params: dict[str, Any] = {}
     while True:
-        page = _request(p, path, params=params)
+        if _request is _DEFAULT_REQUEST and (route is not None or transport is not None):
+            page = _request(p, path, params=params, route=route, transport=transport)
+        else:
+            page = _request(p, path, params=params)
         try:
             if p.kind == "gemini":
                 # An empty Google API list may omit the repeated field.
@@ -279,7 +421,9 @@ def list_models(p: Provider) -> list[str]:
                 rows = page.get("models", [])
                 if not isinstance(rows, list):
                     raise ValueError
-                names.extend(row["name"] for row in rows if "generateContent" in row.get("supportedGenerationMethods", []))
+                names.extend(
+                    row["name"] for row in rows if "generateContent" in row.get("supportedGenerationMethods", [])
+                )
                 cursor = page.get("nextPageToken")
                 params = {"pageToken": cursor}
             else:
@@ -317,33 +461,57 @@ def _parts(content: Any, kind: str) -> list[dict]:
     return parts
 
 
-def chat(p: Provider, model: str, messages: list[dict], *, max_tokens: int, timeout: int,
-         temperature: float | None = None) -> str:
+def chat(
+    p: Provider,
+    model: str,
+    messages: list[dict],
+    *,
+    max_tokens: int,
+    timeout: int,
+    temperature: float | None = None,
+    route: RouteSnapshot | None = None,
+    transport: ProxyTransport | None = None,
+) -> str:
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     turns = [m for m in messages if m["role"] != "system"]
     if p.kind == "openai":
         path = "/chat/completions"
-        payload = {"model": model, "messages": messages}
+        payload: dict[str, Any] = {"model": model, "messages": messages}
         if urlsplit(p.base).hostname == "api.openai.com":
             payload["max_completion_tokens"] = max_tokens
         else:
             payload["max_tokens"] = max_tokens
-        if p.legacy and temperature is not None:
+        if temperature is not None:
             payload["temperature"] = temperature
     elif p.kind == "anthropic":
         path = "/v1/messages"
-        payload = {"model": model, "max_tokens": max_tokens, "messages": [
-            {"role": m["role"], "content": _parts(m["content"], p.kind)} for m in turns]}
+        payload = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": [{"role": m["role"], "content": _parts(m["content"], p.kind)} for m in turns],
+        }
+        if temperature is not None:
+            payload["temperature"] = temperature
         if system:
             payload["system"] = system
     else:
         path = f"/v1beta/models/{quote(model, safe='')}:generateContent"
-        payload = {"generationConfig": {"maxOutputTokens": max_tokens}, "contents": [
-            {"role": "model" if m["role"] == "assistant" else "user", "parts": _parts(m["content"], p.kind)}
-            for m in turns]}
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": max_tokens}
+        if temperature is not None:
+            gen_cfg["temperature"] = temperature
+        payload = {
+            "generationConfig": gen_cfg,
+            "contents": [
+                {"role": "model" if m["role"] == "assistant" else "user", "parts": _parts(m["content"], p.kind)}
+                for m in turns
+            ],
+        }
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
-    data = _request(p, path, payload=payload, timeout=timeout)
+    if _request is _DEFAULT_REQUEST and (route is not None or transport is not None):
+        data = _request(p, path, payload=payload, timeout=timeout, route=route, transport=transport)
+    else:
+        data = _request(p, path, payload=payload, timeout=timeout)
     try:
         if p.kind == "openai":
             msg = data["choices"][0]["message"]
@@ -362,3 +530,8 @@ def chat(p: Provider, model: str, messages: list[dict], *, max_tokens: int, time
         return content.strip()
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise LlmError(502, "模型没有返回可用文本") from exc
+
+
+_DEFAULT_REQUEST = _request
+_DEFAULT_LIST_MODELS = list_models
+_DEFAULT_CHAT = chat

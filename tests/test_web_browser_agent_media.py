@@ -3,7 +3,6 @@ import asyncio
 import base64
 import io
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,7 +14,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from draw_studio.generation.parameters import normalize_job
 from draw_studio.workflows.copilot import _remember
-from test_web_browser import chrome, signed_in_browser
+from test_web_browser import chrome, mock_bundle_path, signed_in_browser
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import png
 
@@ -45,8 +44,8 @@ def test_clipboard_retry_stream_and_saved_chat():
         calls.append(payload)
         if len(calls) <= 2:
             raise RuntimeError("retry fixture")
-        await emit({"type": "tool_call", "name": "studio_shot_timing", "call_id": "timing", "args": {}})
-        await emit({"type": "tool_result", "name": "studio_shot_timing", "call_id": "timing", "ok": True})
+        await emit({"type": "tool_call", "name": "skill", "call_id": "inspect", "args": {}})
+        await emit({"type": "tool_result", "name": "skill", "call_id": "inspect", "ok": True})
         for chunk in (answer[:14], answer[14:]):
             await emit({"type": "text_delta", "text": chunk})
         await asyncio.to_thread(release.wait, 20)
@@ -125,7 +124,7 @@ def test_clipboard_retry_stream_and_saved_chat():
 
 
 def test_offline_mock_image_only_turn_reloads():
-    page = Path(__file__).resolve().parents[1] / "web/dist-mock/index.html"
+    page = mock_bundle_path()
     with chrome() as driver:
         driver.get(page.as_uri() + "?assistant=open")
         wait = WebDriverWait(driver, 12)
@@ -506,4 +505,57 @@ def test_unsaved_workflow_edits_apply_after_stream_drop():
         wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".conflict-bar")))
         wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
         assert driver.find_element(By.CSS_SELECTOR, ".wf-topic textarea").get_attribute("value") == "用户本地修改"
+
+
+def test_wash1_stop_reconciliation_autosave_flush_and_landscape_composer():
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_gw, backend):
+        wait = WebDriverWait(driver, 12)
+        run = rt.workflows.create_run({"topic": "原始主题", "workflow": {
+            "name": "Wash1 回归", "steps": [{"id": "refs", "type": "asset_input"}],
+        }})
+        rid = run["id"]
+
+        # 1. Debounced topic autosave flushes cleanly on immediate navigation unmount (W1-P0-14).
+        driver.get(f"{url}/?workflow={rid}")
+        topic = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".run-head textarea")))
+        topic.clear()
+        topic.send_keys("切页即刻落盘")
+        # Navigate away immediately before the 450ms autosave debounce fires.
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[contains(.,'生图')]"))).click()
+        wait.until(lambda _: rt.workflows.get_run(rid)["topic"] == "切页即刻落盘")
+
+        # 2. Stop reconciliation clears busy state and allows immediate follow-up turn (W1-P0-17).
+        driver.get(f"{url}/?workflow={rid}&assistant=open")
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("HOLD_ACTIVE_TURN")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        assert backend.held.wait(10)
+        stop_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-send.stop, button[aria-label='停止']")))
+        stop_btn.click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        backend.release.set()
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("after stop ok")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "count"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+
+        # 3. Mobile landscape viewport keeps assistant composer visible without clipping (W1-UX-01).
+        driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 700, "height": 380, "deviceScaleFactor": 1, "mobile": True,
+        })
+        wait.until(lambda d: d.execute_script("""
+            const panel = document.querySelector('.workflow-agent');
+            const compose = document.querySelector('.agent-compose');
+            const ta = document.querySelector('.agent-compose textarea');
+            if (!panel || !compose || !ta) return false;
+            const pr = panel.getBoundingClientRect();
+            const cr = compose.getBoundingClientRect();
+            const tr = ta.getBoundingClientRect();
+            return pr.bottom <= window.innerHeight + 1
+                && cr.bottom <= window.innerHeight + 1
+                && cr.height > 20
+                && tr.height > 16
+                && tr.bottom <= window.innerHeight + 1;
+        """))
 

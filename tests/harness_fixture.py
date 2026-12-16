@@ -14,7 +14,6 @@ from fastapi import FastAPI, WebSocket
 import websockets
 
 from draw_studio.runtime import Runtime
-from draw_studio.workflows.agent_tools import TOOLS
 from tests.http_fixture import serving
 
 
@@ -61,6 +60,8 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
         connected=threading.Event(),
         requests=[],
         turn_notes=[],
+        hello_ack=None,
+        registered_tools=[],
         tools=[],
         models=[],
         commands=[],
@@ -204,7 +205,12 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                     {"role": "user", "content": message},
                 ]
                 state.requests.append(full_msgs)
-                state.tools.append([*TOOLS.keys(), "studio_shot_timing", "skill", "working_directory", "test_counter"])
+                studio_tool_names = [
+                    str(tool["name"])
+                    for tool in state.registered_tools
+                    if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+                ]
+                state.tools.append([*studio_tool_names, "skill", "working_directory", "test_counter"])
 
                 cancel_ev = threading.Event()
                 with state.cancel_lock:
@@ -312,25 +318,6 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                     elif "\n\n写作要求\n" in message:
                         answer = ('{"scenes":[{"keyframe_prompt":"空舞台的全景","audio_notes":"风声"}]}'
                                   if '"scenes"' in message else "The camera tracks low through warm evening light.")
-                    elif "USE_TIMING" in message:
-                        call_id = "call_" + uuid.uuid4().hex
-                        await emit({"type": "tool_call", "name": "studio_shot_timing", "call_id": call_id, "args": {}})
-                        wf_res = await rpc_to_studio(sock, "/context", {"session_id": session_id})
-                        steps = wf_res.get("steps") or []
-                        script_step = next((s for s in steps if s.get("type") == "llm_script"), None)
-                        video_step = next((s for s in steps if s.get("type") == "video_gen"), None)
-                        shots = int((script_step or {}).get("config", {}).get("scene_count") or 1)
-                        frames = int((video_step or {}).get("config", {}).get("num_frames") or 129)
-                        fps = 24
-                        timing_val = {
-                            "shots": shots,
-                            "frames_per_shot": frames,
-                            "fps": fps,
-                            "total_seconds": round((shots * frames) / fps, 2),
-                        }
-                        await emit({"type": "tool_result", "name": "studio_shot_timing", "call_id": call_id, "args": {}, "ok": True})
-                        answer = json.dumps(timing_val, ensure_ascii=False)
-                        await emit({"type": "usage", "hit": 8, "miss": 6})
                     else:
                         ctx = await rpc_to_studio(sock, "/context", {"session_id": session_id})
                         call_id = "call_" + uuid.uuid4().hex
@@ -436,6 +423,8 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                 ack = json.loads(await sock.recv())
                 if not ack.get("ok"):
                     raise RuntimeError(f"Fixture bridge rejected hello: {ack}")
+                state.hello_ack = ack
+                state.registered_tools = list(ack.get("tools") or [])
                 loop = asyncio.get_running_loop()
 
                 def tool(session_id, name, args, turn_epoch=1):

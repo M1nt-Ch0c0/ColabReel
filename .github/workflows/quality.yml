@@ -12,10 +12,20 @@ on:
         required: false
         type: boolean
         default: false
+      skip_image:
+        description: Skip local Docker image smoke (used when caller builds and smokes the published digest)
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       include_browser:
         description: Run the Selenium browser test suite
+        required: false
+        type: boolean
+        default: false
+      skip_image:
+        description: Skip local Docker image smoke
         required: false
         type: boolean
         default: false
@@ -47,6 +57,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           INCLUDE_BROWSER: ${{ inputs.include_browser }}
+          SKIP_IMAGE: ${{ inputs.skip_image }}
         run: python3 .github/scripts/ci_scope.py
 
   build:
@@ -63,21 +74,25 @@ jobs:
         with:
           requirements: requirements.txt
           setup-node: 'true'
-      - name: Check Python and legacy JavaScript
-        run: |
-          python -m compileall -q app.py draw_studio tests
-          python -c 'import subprocess; from draw_studio import legacy_ui; subprocess.run(["node", "--check"], input=legacy_ui._JS, text=True, check=True)'
+      - name: Check Python syntax
+        run: python -m compileall -q app.py draw_studio tests
       - name: Build both web entry points
         working-directory: web
         run: |
           npm ci --no-audit --no-fund
           npm run api:check
+          npm run catalog:check
           npm run build
-          npm run build:mock
-      - name: Verify frontend client contracts against FastAPI and Vite mock
+          npm run build:mock:bundle
+      - name: Verify frontend client contracts and built web assets
         run: python .github/scripts/verify_contracts.py
+      - name: Run architecture guards for frontend-only changes
+        if: needs.scope.outputs.run_core != 'true'
+        run: |
+          python -m pip install --disable-pip-version-check -q pytest==9.2.0
+          python -m pytest -q tests/test_architecture_guards.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: needs.scope.outputs.run_core == 'true' || needs.scope.outputs.run_browser == 'true'
+        if: needs.scope.outputs.run_browser == 'true'
         with:
           name: web-build
           path: |
@@ -89,7 +104,7 @@ jobs:
 
   core:
     name: Test core (${{ matrix.shard }}/2)
-    needs: [scope, build]
+    needs: scope
     if: needs.scope.outputs.run_core == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -104,10 +119,6 @@ jobs:
       - uses: ./.github/actions/test-environment
         with:
           requirements: requirements-ci-light.txt
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: web-build
-          path: web
       - name: Ensure FFmpeg is installed
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
@@ -171,7 +182,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/test-environment
         with:
-          requirements: requirements-ci-light.txt
+          requirements: requirements-ci-browser.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: web-build
@@ -221,6 +232,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Validate Compose configuration
+        run: docker compose config -q
       - name: Build and exercise the local image
         env:
           BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}

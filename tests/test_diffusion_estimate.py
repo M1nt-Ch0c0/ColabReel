@@ -218,3 +218,259 @@ def test_authenticated_backend_estimates_without_queue_or_gpu(hub, tmp_path, mon
             assert data["component_headroom_gib"] == 24 - data["component_gib"]
             acquire.assert_not_called()
             submit.assert_not_called()
+
+
+def test_modular_minimax_h3_index_and_ref2va_transformer_selection(hub):
+    preview._CACHE.clear()
+    repo = "MiniMaxAI/MiniMax-H3"
+    root = f"{repo}/resolve/{SHA}/"
+    files = [
+        "modular_model_index.json",
+        "transformer/config.json",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "transformer_ref/config.json",
+        "transformer_ref/diffusion_pytorch_model.safetensors",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+        "audio_vae/config.json",
+        "audio_vae/diffusion_pytorch_model.safetensors",
+    ]
+    hub.repo(repo, files=files)
+    hub.docs[root + "modular_model_index.json"] = {
+        "_class_name": "MiniMaxH3ModularPipeline",
+        "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler", {"subfolder": "scheduler"}],
+        "tokenizer": ["transformers", "Qwen2Tokenizer", {"subfolder": "tokenizer"}],
+        "text_encoder": ["transformers", "Qwen3Model", {"subfolder": "text_encoder"}],
+        "vae": ["diffusers", "AutoencoderKLWan", {"subfolder": "vae"}],
+        "audio_vae": ["diffusers", "AutoencoderOobleck", {"subfolder": "audio_vae"}],
+        "transformer": ["diffusers", "MiniMaxH3Transformer3DModel", {"subfolder": "transformer"}],
+        "transformer_ref": ["diffusers", "MiniMaxH3Transformer3DModel", {"subfolder": "transformer_ref"}],
+    }
+    hub.docs[root + "text_encoder/config.json"] = {"hidden_size": 4096}
+    hub.docs[root + "vae/config.json"] = {"_class_name": "AutoencoderKLWan", "temperal_downsample": [False, True, True]}
+    hub.docs[root + "audio_vae/config.json"] = {"hidden_size": 512}
+    hub.docs[root + "transformer/config.json"] = {
+        "_class_name": "MiniMaxH3Transformer3DModel",
+        "hidden_size": 5376,
+        "patch_size": [1, 2, 2],
+    }
+    hub.docs[root + "transformer_ref/config.json"] = {
+        "_class_name": "MiniMaxH3Transformer3DModel",
+        "hidden_size": 5376,
+        "patch_size": [1, 2, 2],
+    }
+
+    def header_gib(gib: int, dtype: str = "BF16"):
+        bpe = {"BF16": 2, "F8_E4M3": 1, "F8_E5M2": 1, "I8": 1, "U8": 1}[dtype]
+        elems = gib * (2**30) // bpe
+        return {"__metadata__": {"format": "pt"}, "w": {"dtype": dtype, "shape": [1024, elems // 1024], "data_offsets": [0, gib * (2**30)]}}
+
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = header_gib(2, "BF16")
+    hub.headers[root + "transformer_ref/diffusion_pytorch_model.safetensors"] = header_gib(3, "BF16")
+    hub.headers[root + "text_encoder/model.safetensors"] = header_gib(1, "F8_E4M3")
+    hub.headers[root + "vae/diffusion_pytorch_model.safetensors"] = header_gib(1, "BF16")
+    hub.headers[root + "audio_vae/diffusion_pytorch_model.safetensors"] = header_gib(1, "I8")
+
+    # Built-in alias minimax-h3 resolves to MiniMaxAI/MiniMax-H3 and selects transformer for t2va.
+    t2va = estimate(image(mode="video", model="minimax-h3", width=1280, height=768, frames=124), workflow="t2va")
+    assert t2va.repo == repo and t2va.pipeline == "MiniMaxH3ModularPipeline"
+    assert set(t2va.components_gib) == {"transformer", "text_encoder", "vae", "audio_vae"}
+    assert t2va.weights_gib == pytest.approx(5.0)
+    assert t2va.scope == "video_denoise" and t2va.resident_gib is not None
+
+    # ref2va selects transformer_ref instead of transformer (via explicit kwarg AND via EstimateInput.workflow).
+    ref2va = estimate(image(mode="video", model="minimax-h3", width=1280, height=768, frames=124), workflow="ref2va")
+    assert set(ref2va.components_gib) == {"transformer_ref", "text_encoder", "vae", "audio_vae"}
+    assert ref2va.components_gib["transformer_ref"] == pytest.approx(3.0)
+    assert ref2va.weights_gib == pytest.approx(6.0)
+
+    body_ref2va = EstimateInput(
+        model="minimax-h3",
+        mode="video",
+        width=1280,
+        height=768,
+        frames=124,
+        workflow="ref2va",
+    )
+    from_body = estimate(body_ref2va)
+    assert set(from_body.components_gib) == {"transformer_ref", "text_encoder", "vae", "audio_vae"}
+    assert from_body.weights_gib == pytest.approx(6.0)
+
+    # W2A-P2-03: Canonical VIDEO_WORKFLOWS IDs (t2va, fl2va, ref2va) AND legacy aliases (t2v, i2v, flf2v) all validate.
+    from draw_studio.colab.diffusion_estimate import canonical_video_workflow
+
+    assert canonical_video_workflow("t2va") == "t2va"
+    assert canonical_video_workflow("fl2va") == "fl2va"
+    assert canonical_video_workflow("ref2va") == "ref2va"
+    assert canonical_video_workflow("t2v") == "t2va"
+    assert canonical_video_workflow("i2v") == "fl2va"
+    assert canonical_video_workflow("flf2v") == "fl2va"
+
+    for wf in ("t2va", "fl2va", "t2v", "i2v", "flf2v"):
+        est = estimate(
+            EstimateInput(
+                model="minimax-h3",
+                mode="video",
+                width=1280,
+                height=768,
+                frames=124,
+                workflow=wf,
+            )
+        )
+        assert set(est.components_gib) == {"transformer", "text_encoder", "vae", "audio_vae"}
+        assert est.weights_gib == pytest.approx(5.0)
+        assert est.scope == "video_denoise"
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        EstimateInput(model="minimax-h3", mode="video", width=1280, height=768, frames=124, workflow="invalid")
+
+
+@pytest.mark.parametrize("dtype", ["F8_E4M3", "F8_E5M2", "I8", "U8"])
+def test_one_byte_quantized_dtypes_succeed_when_offsets_exact(hub, dtype):
+    root = pipeline(hub)
+    # Replace SHARD2 with exact 1-byte offsets (512 MiB = 2**29 elements * 1 byte).
+    hub.headers[root + SHARD2] = {
+        "__metadata__": {"format": "pt"},
+        "y": {"dtype": dtype, "shape": [1024, 524288], "data_offsets": [0, 2**29]},
+    }
+    res = estimate(image())
+    assert res.components_gib["transformer"] == pytest.approx(1.5)
+    assert res.weights_gib == pytest.approx(3.5)
+    assert res.resident_gib is not None
+
+
+def test_estimate_http_endpoint_accepts_ref2va_workflow(tmp_path, monkeypatch, hub):
+    import requests
+    from draw_studio.application import create_app
+    from tests.http_fixture import serving
+
+    preview._CACHE.clear()
+    repo = "MiniMaxAI/MiniMax-H3"
+    root = f"{repo}/resolve/{SHA}/"
+    hub.repo(
+        repo,
+        files=[
+            "modular_model_index.json",
+            "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "transformer_ref/config.json",
+            "transformer_ref/diffusion_pytorch_model.safetensors",
+            "text_encoder/config.json",
+            "text_encoder/model.safetensors",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+            "audio_vae/config.json",
+            "audio_vae/diffusion_pytorch_model.safetensors",
+        ],
+    )
+    hub.docs[root + "modular_model_index.json"] = {
+        "_class_name": "MiniMaxH3ModularPipeline",
+        "text_encoder": ["transformers", "Qwen3Model", {"subfolder": "text_encoder"}],
+        "vae": ["diffusers", "AutoencoderKLWan", {"subfolder": "vae"}],
+        "audio_vae": ["diffusers", "AutoencoderOobleck", {"subfolder": "audio_vae"}],
+        "transformer": ["diffusers", "MiniMaxH3Transformer3DModel", {"subfolder": "transformer"}],
+        "transformer_ref": ["diffusers", "MiniMaxH3Transformer3DModel", {"subfolder": "transformer_ref"}],
+    }
+    hub.docs[root + "text_encoder/config.json"] = {"hidden_size": 4096}
+    hub.docs[root + "vae/config.json"] = {"_class_name": "AutoencoderKLWan", "temperal_downsample": [False, True, True]}
+    hub.docs[root + "audio_vae/config.json"] = {"hidden_size": 512}
+    hub.docs[root + "transformer/config.json"] = {"_class_name": "MiniMaxH3Transformer3DModel", "hidden_size": 5376, "patch_size": [1, 2, 2]}
+    hub.docs[root + "transformer_ref/config.json"] = {"_class_name": "MiniMaxH3Transformer3DModel", "hidden_size": 5376, "patch_size": [1, 2, 2]}
+
+    def header_gib(gib: int):
+        elems = gib * (2**30) // 2
+        return {"__metadata__": {"format": "pt"}, "w": {"dtype": "BF16", "shape": [1024, elems // 1024], "data_offsets": [0, gib * (2**30)]}}
+
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = header_gib(2)
+    hub.headers[root + "transformer_ref/diffusion_pytorch_model.safetensors"] = header_gib(3)
+    hub.headers[root + "text_encoder/model.safetensors"] = header_gib(1)
+    hub.headers[root + "vae/diffusion_pytorch_model.safetensors"] = header_gib(1)
+    hub.headers[root + "audio_vae/diffusion_pytorch_model.safetensors"] = header_gib(1)
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=fixture\ntoken=test-only\n")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+    app = create_app(root=tmp_path)
+    with serving(app) as url, requests.Session() as client:
+        client.headers["Authorization"] = "Bearer test-only"
+        resp = client.post(
+            url + "/api/offload/estimate",
+            json={
+                "model": "minimax-h3",
+                "mode": "video",
+                "width": 1280,
+                "height": 768,
+                "frames": 124,
+                "workflow": "ref2va",
+            },
+            timeout=8,
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert "transformer_ref" in data["components_gib"]
+        assert data["weights_gib"] == pytest.approx(6.0)
+
+        # W2A-P2-03: HTTP endpoint also accepts canonical t2va and fl2va workflow IDs.
+        for wf in ("t2va", "fl2va"):
+            r_wf = client.post(
+                url + "/api/offload/estimate",
+                json={
+                    "model": "minimax-h3",
+                    "mode": "video",
+                    "width": 1280,
+                    "height": 768,
+                    "frames": 124,
+                    "workflow": wf,
+                },
+                timeout=8,
+            )
+            assert r_wf.status_code == 200, r_wf.text
+            d_wf = r_wf.json()
+            assert "transformer" in d_wf["components_gib"]
+            assert d_wf["weights_gib"] == pytest.approx(5.0)
+
+
+def test_submit_bounded_timeout_cancellation_releases_all_semaphore_permits():
+    import threading
+    import time
+
+    started = threading.Event()
+    release_workers = threading.Event()
+    running = {"n": 0}
+    lock = threading.Lock()
+
+    def slow_job():
+        with lock:
+            running["n"] += 1
+            if running["n"] >= preview._MAX_WORKERS:
+                started.set()
+        release_workers.wait(5.0)
+        return "ok"
+
+    deadline = time.monotonic() + 5.0
+    tasks = [preview._submit_bounded(deadline, slow_job) for _ in range(preview._MAX_PENDING)]
+    try:
+        assert started.wait(3.0)
+        with pytest.raises(ValueError, match="超时"):
+            preview._resolve(tasks, time.monotonic() - 1.0)
+    finally:
+        release_workers.set()
+        for t in tasks:
+            if not t.cancelled():
+                t.result(timeout=5.0)
+
+    # Drain any done callbacks and verify ALL _MAX_PENDING permits were restored.
+    acquired = 0
+    for _ in range(preview._MAX_PENDING):
+        if preview._PENDING.acquire(blocking=False):
+            acquired += 1
+    try:
+        assert acquired == preview._MAX_PENDING, f"Leaked permits: only {acquired}/{preview._MAX_PENDING} available"
+    finally:
+        for _ in range(acquired):
+            preview._PENDING.release()

@@ -11,7 +11,7 @@ from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from tests.http_fixture import png
 from tests.resource_fixture import resource_cloud
-from tests.test_web_browser import chrome, signed_in_browser
+from tests.test_web_browser import chrome, mock_bundle_path, signed_in_browser
 
 MONITOR = (By.CSS_SELECTOR, ".topbar-resources")
 GPU = (By.CSS_SELECTOR, ".resource-gpu dd")
@@ -139,7 +139,7 @@ def test_monitor_deep_link_opens_workbench_and_pauses_polling_when_hidden():
 
 
 def test_single_file_monitor_identifies_its_simulated_readings():
-    demo = Path(__file__).resolve().parents[1] / "web/dist-mock/index.html"
+    demo = mock_bundle_path()
     with chrome() as driver:
         driver.get(demo.as_uri() + "#monitor")
         wait = WebDriverWait(driver, 10)

@@ -33,6 +33,37 @@ from tests.harness_fixture import stateful_model
 from http_fixture import gateway, mp4, png, serving
 
 SHORTCUT = Keys.COMMAND if sys.platform == "darwin" else Keys.CONTROL
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _latest_web_src_mtime() -> float:
+    web_src = REPO_ROOT / "web" / "src"
+    mtimes = [p.stat().st_mtime for p in web_src.rglob("*") if p.is_file()]
+    pkg = REPO_ROOT / "web" / "package.json"
+    if pkg.is_file():
+        mtimes.append(pkg.stat().st_mtime)
+    return max(mtimes, default=0.0)
+
+
+def mock_bundle_path() -> Path:
+    """Validate that `web/dist-mock/index.html` exists and is fresh against `web/src` locally."""
+    page = REPO_ROOT / "web" / "dist-mock" / "index.html"
+    assert page.is_file(), "Missing mock frontend bundle. Build it with `npm --prefix web run build:mock`."
+    html = page.read_text(encoding="utf-8")
+    assert html.strip() and 'id="root"' in html, f"Invalid mock frontend bundle: {page}"
+    if not os.environ.get("CI") and not os.environ.get("COLABREEL_ALLOW_STALE_DIST"):
+        src_mtime = _latest_web_src_mtime()
+        assert page.stat().st_mtime + 1.0 >= src_mtime, (
+            f"Stale mock frontend bundle ({page}); rebuild with `npm --prefix web run build:mock`."
+        )
+    return page
+
+
+def prod_bundle_path() -> Path:
+    """Validate that `web/dist/index.html` exists before launching production-bundle browser tests."""
+    page = REPO_ROOT / "web" / "dist" / "index.html"
+    assert page.is_file(), "Missing production frontend bundle. Build it with `npm --prefix web run build`."
+    return page
 
 
 @contextmanager
@@ -65,6 +96,7 @@ def chrome():
 
 @contextmanager
 def signed_in_browser():
+    prod_bundle_path()
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         secret = root / "secret.env"
@@ -341,47 +373,46 @@ class BrowserTest(unittest.TestCase):
             wait.until(EC.text_to_be_present_in_element(card, "late"))
 
     def test_failed_job_text_wraps_and_delete_survives_reload(self):
-        for route in ("/", "/legacy"):
-            with self.subTest(route=route), signed_in_browser() as (rt, driver, url):
-                prompt = "场景一 " + "W" * 150
-                error = "CUDA out of memory.\n" + "long_allocation_name_" * 17
-                with patch.object(rt.studio, "_acquire_session", side_effect=RuntimeError(error)):
-                    job = rt.studio.enqueue(normalize_job({"prompt": prompt}))[0]
-                    self.assertEqual(rt.studio.wait_for_job(job["id"], timeout=10)["status"], "error")
-                rt.studio.set_phase("idle")
-                driver.get(url + route)
-                wait = WebDriverWait(driver, 10)
-                row = (By.CSS_SELECTOR, ".failed-job")
-                delete = (By.CSS_SELECTOR, ".failed-job button.danger")
-                wait.until(EC.visibility_of_element_located(row))
-                for width in (1440, 375):
-                    driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
-                        "width": width, "height": 850, "deviceScaleFactor": 1, "mobile": width < 500})
-                    self.assertTrue(driver.execute_script("""
-                        const row = document.querySelector('.failed-job'), stage = row.closest('.stage');
-                        row.scrollIntoView({block: 'center', behavior: 'instant'});
-                        const box = row.getBoundingClientRect();
-                        const launcher = document.querySelector('.agent-launch[data-composer]');
-                        const error = row.querySelector('small').getBoundingClientRect();
-                        return (!launcher || innerWidth > 760 || error.bottom <= launcher.getBoundingClientRect().top)
-                            && stage.scrollWidth <= stage.clientWidth + 1 && box.right <= innerWidth + 1
-                            && [...row.querySelectorAll('span, small, button')].every(element => {
-                                const range = document.createRange();
-                                range.selectNodeContents(element);
-                                return [...range.getClientRects()].every(r => r.left >= box.left - 1 && r.right <= box.right + 1);
-                            });
-                    """), (route, width))
-                wait.until(EC.element_to_be_clickable(delete)).click()
-                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal .mf button:first-child"))).click()
-                self.assertTrue(rt.studio.find_job(job["id"])["retryable"])
-                wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".modal")))
-                wait.until(EC.element_to_be_clickable(delete)).click()
-                wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal .solid-danger"))).click()
-                wait.until(EC.invisibility_of_element_located(row))
-                self.assertIsNone(rt.studio.find_job(job["id"]))
-                driver.refresh()
-                wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".stage")))
-                self.assertFalse(driver.find_elements(*row))
+        with signed_in_browser() as (rt, driver, url):
+            prompt = "场景一 " + "W" * 150
+            error = "CUDA out of memory.\n" + "long_allocation_name_" * 17
+            with patch.object(rt.studio, "_acquire_session", side_effect=RuntimeError(error)):
+                job = rt.studio.enqueue(normalize_job({"prompt": prompt}))[0]
+                self.assertEqual(rt.studio.wait_for_job(job["id"], timeout=10)["status"], "error")
+            rt.studio.set_phase("idle")
+            driver.get(url + "/")
+            wait = WebDriverWait(driver, 10)
+            row = (By.CSS_SELECTOR, ".failed-job")
+            delete = (By.CSS_SELECTOR, ".failed-job button.danger")
+            wait.until(EC.visibility_of_element_located(row))
+            for width in (1440, 375):
+                driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": 850, "deviceScaleFactor": 1, "mobile": width < 500})
+                self.assertTrue(driver.execute_script("""
+                    const row = document.querySelector('.failed-job'), stage = row.closest('.stage');
+                    row.scrollIntoView({block: 'center', behavior: 'instant'});
+                    const box = row.getBoundingClientRect();
+                    const launcher = document.querySelector('.agent-launch[data-composer]');
+                    const error = row.querySelector('small').getBoundingClientRect();
+                    return (!launcher || innerWidth > 760 || error.bottom <= launcher.getBoundingClientRect().top)
+                        && stage.scrollWidth <= stage.clientWidth + 1 && box.right <= innerWidth + 1
+                        && [...row.querySelectorAll('span, small, button')].every(element => {
+                            const range = document.createRange();
+                            range.selectNodeContents(element);
+                            return [...range.getClientRects()].every(r => r.left >= box.left - 1 && r.right <= box.right + 1);
+                        });
+                """), width)
+            wait.until(EC.element_to_be_clickable(delete)).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal .mf button:first-child"))).click()
+            self.assertTrue(rt.studio.find_job(job["id"])["retryable"])
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".modal")))
+            wait.until(EC.element_to_be_clickable(delete)).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal .solid-danger"))).click()
+            wait.until(EC.invisibility_of_element_located(row))
+            self.assertIsNone(rt.studio.find_job(job["id"]))
+            driver.refresh()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".stage")))
+            self.assertFalse(driver.find_elements(*row))
 
     def test_short_desktop_leaves_composer_actions_clickable(self):
         with signed_in_browser() as (_, driver, url):
@@ -492,70 +523,65 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(seen_dims, {(1024, 1536), (1024, 1024)})
 
     def test_release_one_of_two_identical_cards_while_other_job_runs(self):
-        for route in ("/", "/legacy"):
-            with self.subTest(route=route), signed_in_browser() as (rt, driver, url):
-                entered, finish = threading.Event(), threading.Event()
-                sessions = [{"gpu": "A100", "name": "external", "shape": "HIGH_RAM", "endpoint": ep}
-                            for ep in ("card-a", "card-b")]
-                report = dict(rt.colab.status_report(), authed=True, any_running=True, sessions=sessions)
-                assigned = {s["endpoint"]: SimpleNamespace(endpoint=s["endpoint"], accelerator=s["gpu"],
-                                                            machine_shape=s["shape"]) for s in sessions}
-                attempts = []
+        with signed_in_browser() as (rt, driver, url):
+            entered, finish = threading.Event(), threading.Event()
+            sessions = [{"gpu": "A100", "name": "external", "shape": "HIGH_RAM", "endpoint": ep}
+                        for ep in ("card-a", "card-b")]
+            report = dict(rt.colab.status_report(), authed=True, any_running=True, sessions=sessions)
+            assigned = {s["endpoint"]: SimpleNamespace(endpoint=s["endpoint"], accelerator=s["gpu"],
+                                                        machine_shape=s["shape"]) for s in sessions}
+            attempts = []
 
-                def release(ep):
-                    attempts.append(ep)
-                    if len(attempts) == 1:
-                        raise RuntimeError("fixture unassign failure")
-                    sessions[:] = [s for s in sessions if s["endpoint"] != ep]
-                    return True, [s["gpu"] for s in sessions]
+            def release(ep):
+                attempts.append(ep)
+                if len(attempts) == 1:
+                    raise RuntimeError("fixture unassign failure")
+                sessions[:] = [s for s in sessions if s["endpoint"] != ep]
+                return True, [s["gpu"] for s in sessions]
 
-                def execute(*args, **kwargs):
-                    entered.set()
-                    assert finish.wait(35)
+            def execute(*args, **kwargs):
+                entered.set()
+                assert finish.wait(35)
 
-                with patch.object(rt.colab, "has_credentials", return_value=True), \
-                     patch.object(rt.colab, "status_report", return_value=report), \
-                     patch.object(rt.colab, "held_gpu_sessions", return_value=assigned), \
-                     patch.object(rt.colab, "release_endpoint", side_effect=release), \
-                     patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code", side_effect=execute), \
-                     patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
-                    jobs = rt.studio.enqueue(normalize_job(dict(prompt="image", count=2, held_only=True, runtime_endpoint="card-b")))
-                    try:
-                        self.assertTrue(entered.wait(5))
-                        driver.get(url + route)
-                        wait = WebDriverWait(driver, 8)
-                        if route == "/":
-                            # Both the creator and settings identify the same two targets by endpoint.
-                            wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".gpu-list .sess")) == 2)
-                            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
-                            root = ".drawer "
-                        else:
-                            root = "#gpuChips "
-                        idle = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-a"]')
-                        busy = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-b"]')
-                        self.assertFalse(wait.until(EC.presence_of_element_located(busy)).is_enabled())
-                        busy_row = driver.find_element(*busy).find_element(By.XPATH, "..")
-                        self.assertIn(jobs[0]["id"], busy_row.text)
-                        if route == "/":
-                            driver.set_window_size(390, 850)
-                            self.assertLessEqual(busy_row.rect["x"] + busy_row.rect["width"], 391)
-                        for attempt in range(2):
-                            wait.until(EC.element_to_be_clickable(idle)).click()
-                            dialog = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".modal")))
-                            self.assertIn("card-a", dialog.text)
-                            dialog.find_element(By.CSS_SELECTOR, "button.solid-danger").click()
-                            if attempt == 0:
-                                wait.until(lambda d: "fixture unassign failure" in d.find_element(By.TAG_NAME, "body").text)
-                                self.assertTrue(driver.find_elements(*idle))
-                        wait.until(lambda d: not d.find_elements(*idle))
-                        self.assertFalse(driver.find_element(*busy).is_enabled())
-                        self.assertEqual(attempts, ["card-a", "card-a"])
-                        self.assertEqual(rt.studio.find_job(jobs[0]["id"])["status"], "running")
-                        self.assertEqual(rt.studio.find_job(jobs[1]["id"])["status"], "queued")
-                    finally:
-                        finish.set()
-                        for job in jobs:
-                            rt.studio.wait_for_job(job["id"], timeout=10)
+            with patch.object(rt.colab, "has_credentials", return_value=True), \
+                 patch.object(rt.colab, "status_report", return_value=report), \
+                 patch.object(rt.colab, "held_gpu_sessions", return_value=assigned), \
+                 patch.object(rt.colab, "release_endpoint", side_effect=release), \
+                 patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code", side_effect=execute), \
+                 patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
+                jobs = rt.studio.enqueue(normalize_job(dict(prompt="image", count=2, held_only=True, runtime_endpoint="card-b")))
+                try:
+                    self.assertTrue(entered.wait(5))
+                    driver.get(url + "/")
+                    wait = WebDriverWait(driver, 8)
+                    # Both the creator and settings identify the same two targets by endpoint.
+                    wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".gpu-list .sess")) == 2)
+                    wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[title="设置"]'))).click()
+                    root = ".drawer "
+                    idle = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-a"]')
+                    busy = (By.CSS_SELECTOR, root + 'button[aria-label="释放 card-b"]')
+                    self.assertFalse(wait.until(EC.presence_of_element_located(busy)).is_enabled())
+                    busy_row = driver.find_element(*busy).find_element(By.XPATH, "..")
+                    self.assertIn(jobs[0]["id"], busy_row.text)
+                    driver.set_window_size(390, 850)
+                    self.assertLessEqual(busy_row.rect["x"] + busy_row.rect["width"], 391)
+                    for attempt in range(2):
+                        wait.until(EC.element_to_be_clickable(idle)).click()
+                        dialog = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".modal")))
+                        self.assertIn("card-a", dialog.text)
+                        dialog.find_element(By.CSS_SELECTOR, "button.solid-danger").click()
+                        if attempt == 0:
+                            wait.until(lambda d: "fixture unassign failure" in d.find_element(By.TAG_NAME, "body").text)
+                            self.assertTrue(driver.find_elements(*idle))
+                    wait.until(lambda d: not d.find_elements(*idle))
+                    self.assertFalse(driver.find_element(*busy).is_enabled())
+                    self.assertEqual(attempts, ["card-a", "card-a"])
+                    self.assertEqual(rt.studio.find_job(jobs[0]["id"])["status"], "running")
+                    self.assertEqual(rt.studio.find_job(jobs[1]["id"])["status"], "queued")
+                finally:
+                    finish.set()
+                    for job in jobs:
+                        rt.studio.wait_for_job(job["id"], timeout=10)
 
     def test_grab_failure_is_reported_once_per_attempt(self):
         with signed_in_browser() as (rt, driver, url):
@@ -667,12 +693,7 @@ class BrowserTest(unittest.TestCase):
             wait.until(lambda d: d.find_element(By.CSS_SELECTOR, 'textarea[rows="4"]').get_property("value") == "旧版草稿")
             self.assertEqual(driver.execute_script("return document.documentElement.dataset.theme"), "dark")
             self.assertEqual(driver.execute_script("return localStorage.getItem('cs.draft')"), '{"prompt":"旧版草稿"}')
-
-            # 旧版页面用自己的主题 key，不能改写工作台的设置。
-            driver.get(url + "/legacy")
-            wait.until(EC.element_to_be_clickable((By.ID, "themeBtn")))
             self.assertEqual(driver.execute_script("return localStorage.getItem('colabreel.theme')"), '"dark"')
-            self.assertEqual(driver.execute_script("return localStorage.getItem('colabreel.legacy.theme')"), "light")
 
     def test_theme_toggle_uses_the_displayed_scheme(self):
         with signed_in_browser() as (_, driver, url):
@@ -804,21 +825,6 @@ class BrowserTest(unittest.TestCase):
                     text_click("button", "继续")
                     wait.until(lambda d: engine.get_run(rid)["status"] == "done")
 
-                    driver.get(url + "/legacy")
-                    click("#settingsBtn")
-                    css("#proxyLabel").send_keys("兼容页面线路")
-                    css("#customProxyUrl").send_keys("http://user:fixture-pass@127.0.0.1:18080")
-                    click("#saveCustomProxyBtn")
-                    wait.until(lambda d: "兼容页面线路" in css("#proxyChips").text)
-                    Select(css("#proxyEditTarget")).select_by_visible_text("兼容页面线路")
-                    self.assertEqual(css("#customProxyUrl").get_attribute("value"), "")
-                    css("#proxyLabel").send_keys(SHORTCUT, "a", Keys.NULL, "已编辑线路")
-                    click("#saveCustomProxyBtn")
-                    wait.until(lambda d: "已编辑线路" in css("#proxyChips").text)
-                    Select(css("#proxyEditTarget")).select_by_visible_text("已编辑线路")
-                    click("#removeProxyBtn")
-                    click("#cOk")
-                    wait.until(lambda d: "已编辑线路" not in css("#proxyChips").text)
                     driver.get(url + "/")
                     click('button[title="退出登录"]')
                     css(".login input")
@@ -939,41 +945,32 @@ class BrowserTest(unittest.TestCase):
                     plan = update.call_args.args[1]["workflow"]["steps"][3]["config"]
                 self.assertEqual((plan["auto_offload"], plan["h3_precision"]), (True, "bf16"))
 
-    def test_cleanup_refreshes_preview_in_both_clients(self):
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy), signed_in_browser() as (rt, driver, url):
-                src = rt.root / "cleanup-fixture.png"
-                src.write_bytes(png())
-                rid = rt.store.save(src, "image", {"prompt": "cleanup fixture"})
-                driver.get(url + ("/legacy" if legacy else "/"))
-                wait = WebDriverWait(driver, 12)
-                if legacy:
-                    wait.until(EC.text_to_be_present_in_element((By.ID, "gCollapsedStat"), "共 1 个作品"))
-                    wait.until(EC.element_to_be_clickable((By.ID, "galleryToggleBtn"))).click()
-                    trigger = (By.ID, "cleanBtn")
-                    selector = ".modal #cGo"
-                    age = (By.ID, "cDays")
-                    kind = (By.ID, "cKind")
-                else:
-                    driver.execute_script("localStorage.setItem('colabreel.libopen', 'true')")
-                    driver.refresh()
-                    trigger = (By.CSS_SELECTOR, 'button[title="清理旧作品"]')
-                    selector = '[role=dialog][aria-label="清理旧作品"] button.solid-danger'
-                    age = (By.CSS_SELECTOR, '[role=dialog][aria-label="清理旧作品"] input[type=number]')
-                    kind = (By.CSS_SELECTOR, '[role=dialog][aria-label="清理旧作品"] select')
-                wait.until(EC.element_to_be_clickable(trigger)).click()
-                wait.until(EC.element_to_be_clickable(age)).send_keys(SHORTCUT, "a", Keys.NULL, "0")
-                button = (By.CSS_SELECTOR, selector)
-                wait.until(EC.element_to_be_clickable(button))
-                Select(driver.find_element(*kind)).select_by_value("video")
-                self.assertFalse(driver.find_element(*button).is_enabled())
-                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".modal .preview-box"), "没有符合条件"))
-                self.assertIsNotNone(rt.store.media_path(rid))
-                Select(driver.find_element(*kind)).select_by_value("image")
-                wait.until(EC.element_to_be_clickable(button)).click()
-                wait.until(lambda _: bool(rt.store.trash_list()["count"]))
-                self.assertIsNone(rt.store.media_path(rid))
-                self.assertEqual(rt.store.trash_list()["items"][0]["id"], rid)
+    def test_cleanup_refreshes_preview(self):
+        with signed_in_browser() as (rt, driver, url):
+            src = rt.root / "cleanup-fixture.png"
+            src.write_bytes(png())
+            rid = rt.store.save(src, "image", {"prompt": "cleanup fixture"})
+            driver.get(url + "/")
+            wait = WebDriverWait(driver, 12)
+            driver.execute_script("localStorage.setItem('colabreel.libopen', 'true')")
+            driver.refresh()
+            trigger = (By.CSS_SELECTOR, 'button[title="清理旧作品"]')
+            selector = '[role=dialog][aria-label="清理旧作品"] button.solid-danger'
+            age = (By.CSS_SELECTOR, '[role=dialog][aria-label="清理旧作品"] input[type=number]')
+            kind = (By.CSS_SELECTOR, '[role=dialog][aria-label="清理旧作品"] select')
+            wait.until(EC.element_to_be_clickable(trigger)).click()
+            wait.until(EC.element_to_be_clickable(age)).send_keys(SHORTCUT, "a", Keys.NULL, "0")
+            button = (By.CSS_SELECTOR, selector)
+            wait.until(EC.element_to_be_clickable(button))
+            Select(driver.find_element(*kind)).select_by_value("video")
+            self.assertFalse(driver.find_element(*button).is_enabled())
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".modal .preview-box"), "没有符合条件"))
+            self.assertIsNotNone(rt.store.media_path(rid))
+            Select(driver.find_element(*kind)).select_by_value("image")
+            wait.until(EC.element_to_be_clickable(button)).click()
+            wait.until(lambda _: bool(rt.store.trash_list()["count"]))
+            self.assertIsNone(rt.store.media_path(rid))
+            self.assertEqual(rt.store.trash_list()["items"][0]["id"], rid)
 
     def test_video_workflow_choices_fit_the_sidebar(self):
         with signed_in_browser() as (rt, driver, url):
@@ -1222,7 +1219,7 @@ class BrowserTest(unittest.TestCase):
                 run = engine.create_run({"topic": "fixture", "workflow": {"name": "审核保存", "steps": [
                     {"id": "review", "name": "审核产出", "type": source, "pause_after": True},
                     {"id": "generate", "name": "使用审核结果", "type": downstream,
-                     "config": {"prompts_from" if is_retry else "scenes_from": "review", "workflow": "t2va"}},
+                     "config": {"prompts_from": "review", "workflow": "t2va"} if is_retry else {"scenes_from": "review"}},
                 ]}})
                 rid = run["id"]
                 output = {group: [{"title": f"shot {n}", field: f"old {n}"} for n in (1, 2)]}
@@ -1497,17 +1494,6 @@ class BrowserTest(unittest.TestCase):
             wait.until(EC.element_to_be_clickable(template)).click()
             wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".run-head textarea").get_property("value") == "fixture")
 
-            driver.get(url + "/legacy")
-            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#wsWorkflow"))).click()
-            wf_name = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "#wfName")))
-            wait.until(lambda _: wf_name.get_property("value") == "变量工作流")
-            wf_name.send_keys(SHORTCUT, "a", Keys.NULL, "旧版保存的变量模板")
-            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#wfSaveTplBtn"))).click()
-            wait.until(lambda _: any(t["name"] == "旧版保存的变量模板" for t in engine.list_workflows()["custom"]))
-            legacy_saved = next(t for t in engine.list_workflows()["custom"] if t["name"] == "旧版保存的变量模板")
-            self.assertEqual(legacy_saved["variables"], variables)
-            self.assertEqual(legacy_saved["steps"][0]["position"], {"x": 120, "y": 240})
-
     def test_composer_sanitization_mask_replacement_and_unknown_reconciliation(self):
         with signed_in_browser() as (rt, driver, url):
             src1 = rt.root / "base.png"
@@ -1731,27 +1717,40 @@ class BrowserTest(unittest.TestCase):
 
     def test_dsh_web_controls_and_settings_render(self):
         with signed_in_browser() as (rt, driver, url):
-            plugins_list = [{"name": "session-counter", "title": "Session Counter", "version": "1.0.0",
-                             "description": "Counter", "enabled": True, "installed": True,
-                             "official": False, "removable": True}]
             with connected_fake_dsh(rt, {"default_model": {"provider": "openai", "model": "gpt-4o"},
                                          "groups": [{"id": "openai", "name": "OpenAI", "models": [
                                              {"id": "gpt-4o", "name": "GPT-4o"}, {"id": "second", "name": "Second"},
                                          ]}],
-                                         "bridge_token": "pair-token-xyz",
-                                         "plugins": plugins_list}):
+                                         "bridge_token": "pair-token-xyz"}):
                 driver.get(url)
                 wait = WebDriverWait(driver, 10)
                 pill = wait.until(EC.element_to_be_clickable((By.XPATH, "//header//button[contains(.,'助手端已连')]")))
                 self.assertIn("助手端已连", pill.text)
 
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
-                wait.until(EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'workflow-agent')]//button[@role='tab'][2]"))).click()
-                wait.until(lambda d: "Session Counter" in d.find_element(By.CSS_SELECTOR, ".workflow-agent").text)
+                settings_tab = wait.until(
+                    EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'workflow-agent')]//button[@role='tab'][2]"))
+                )
+                settings_tab.click()
+                wait.until(lambda d: "h3-prompt-writing" in d.find_element(By.CSS_SELECTOR, ".workflow-agent").text)
                 panel_text = driver.find_element(By.CSS_SELECTOR, ".workflow-agent").text
                 self.assertNotIn("colabreel 模式", panel_text)
                 self.assertIn("h3-prompt-writing", panel_text)
-                self.assertIn("Session Counter", panel_text)
+                # Live AgentSettings (auto_confirm / auto_confirm_held_only) stay wired in AgentSettingsPanel.
+                auto_switch = wait.until(
+                    EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-setting-card button[role='switch']"))
+                )
+                self.assertEqual(auto_switch.get_attribute("aria-checked"), "false")
+                auto_switch.click()
+                wait.until(lambda _: rt.agent_settings()["auto_confirm"] is True)
+                wait.until(
+                    lambda d: len(d.find_elements(By.CSS_SELECTOR, ".agent-setting-card button[role='switch']")) == 2
+                )
+                driver.find_element(By.CSS_SELECTOR, ".agent-setting-card button[role='switch']").click()
+                wait.until(lambda _: rt.agent_settings()["auto_confirm"] is False)
+                self.assertFalse(driver.execute_script("""
+                  return performance.getEntriesByType('resource').some(e => new URL(e.name).pathname.startsWith('/api/workflows/agent/plugins'))
+                """))
 
                 driver.find_element(By.CSS_SELECTOR, 'button[title="设置"]').click()
                 settings_text = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".drawer"))).text
@@ -1838,7 +1837,7 @@ class BrowserTest(unittest.TestCase):
                 self.assertEqual([row["title"] for row in rt.harness_store.list_sessions(scope=run["id"])],
                                  ["after deleting the last chat"])
                 box.send_keys("HOST_BLOCKED", Keys.ENTER)
-                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-error"), "DSH 阻止了这轮对话"))
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-error"), "阻止了这轮对话"))
 
 
 if __name__ == "__main__":

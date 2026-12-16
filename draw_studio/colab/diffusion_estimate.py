@@ -8,7 +8,24 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import image_offload as image
-from .memory_planner import GIB
+from .memory_planner import GIB, H3Shape, h3_activation
+from .model_registry import DEFAULT_IMAGE_MODEL_ID, DEFAULT_VIDEO_MODEL_ID, MODEL_SPECS_BY_ID, resolve_model_spec
+
+
+_WORKFLOW_ALIASES: dict[str, Literal["t2va", "fl2va", "ref2va"]] = {
+    "t2va": "t2va",
+    "fl2va": "fl2va",
+    "ref2va": "ref2va",
+    "t2v": "t2va",
+    "i2v": "fl2va",
+    "flf2v": "fl2va",
+}
+
+
+def canonical_video_workflow(workflow: str | None) -> Literal["t2va", "fl2va", "ref2va"]:
+    if not workflow:
+        return "t2va"
+    return _WORKFLOW_ALIASES.get(workflow, "t2va")
 
 
 class EstimateInput(BaseModel):
@@ -22,6 +39,7 @@ class EstimateInput(BaseModel):
     available_gib: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     gguf_repo: str = Field(default="", max_length=160)
     gguf_file: str = Field(default="", max_length=200)
+    workflow: Literal["t2va", "fl2va", "ref2va", "t2v", "i2v", "flf2v"] | None = None
 
     @model_validator(mode="after")
     def require_frames(self):
@@ -67,8 +85,34 @@ def _component(name, role, size, config):
     return image.Component(name, size, role, "", size, hidden, layers)
 
 
-def _video_workspace(params, meta, components):
+def _is_minimax_h3(repo, meta, components):
+    h3_spec = MODEL_SPECS_BY_ID[DEFAULT_VIDEO_MODEL_ID]
+    if meta.pipeline == "MiniMaxH3ModularPipeline":
+        return True
+    if any(
+        meta.configs.get(name, {}).get("_class_name") == h3_spec.transformer_class
+        for name, c in components.items()
+        if c.role == "denoise"
+    ):
+        return True
+    spec = resolve_model_spec(repo, mode="video")
+    return spec is not None and spec.id == h3_spec.id
+
+
+def _video_workspace(params, repo, meta, components):
     """A dense, memory-efficient-attention scenario for the denoising phase only."""
+    if not params.frames:
+        return None
+    if _is_minimax_h3(repo, meta, components):
+        width = max(32, ((params.width + 31) // 32) * 32)
+        height = max(32, ((params.height + 31) // 32) * 32)
+        canonical_wf = canonical_video_workflow(params.workflow)
+        workflow = "ref2va" if (canonical_wf == "ref2va" or "transformer_ref" in components) else canonical_wf
+        shape = H3Shape(width, height, params.frames, steps=30, workflow=workflow)
+        feats = shape.features()
+        _, den_act = h3_activation(feats["enc"], feats["den"], chunk=0, capture=True)
+        return {name: den_act for name, c in components.items() if c.role == "denoise"}
+
     vae = meta.configs.get("vae", {})
     spatial = _positive(vae.get("spatial_compression_ratio")) or _positive(vae.get("scale_factor_spatial"))
     temporal = _positive(vae.get("temporal_compression_ratio")) or _positive(vae.get("scale_factor_temporal"))
@@ -80,9 +124,11 @@ def _video_workspace(params, meta, components):
     if vae.get("_class_name") == "AutoencoderKLLTXVideo":
         downs = vae.get("spatio_temporal_scaling")
         if isinstance(downs, list) and 0 < len(downs) <= 8 and all(type(x) is bool for x in downs):
+            raw_pt = vae.get("patch_size_t")
+            patch_t = 1 if raw_pt is None else _positive(raw_pt)
             spatial = spatial or _positive(vae.get("patch_size")) * 2**sum(downs)
-            temporal = temporal or _positive(vae.get("patch_size_t", 1)) * 2**sum(downs)
-    if not params.frames or not spatial or not temporal or any(
+            temporal = temporal or patch_t * 2**sum(downs)
+    if not spatial or not temporal or any(
             "2D" in str(meta.configs.get(n, {}).get("_class_name")) for n, role in meta.roles.items() if role == "denoise"):
         return None
     stages = {}
@@ -92,7 +138,8 @@ def _video_workspace(params, meta, components):
         cfg = meta.configs.get(name, {})
         patch = cfg.get("patch_size")
         if _positive(patch):
-            patch = [cfg.get("patch_size_t", 1), patch, patch]
+            raw_pt = cfg.get("patch_size_t")
+            patch = [1 if raw_pt is None else raw_pt, patch, patch]
         if not (c.hidden and isinstance(patch, list) and len(patch) == 3 and all(map(_positive, patch))):
             return None
         t, h, w = patch
@@ -116,13 +163,13 @@ def estimate_from_metadata(params: EstimateInput, repo: str, meta: Metadata) -> 
     comps = {n: _component(n, role, sizes[n], meta.configs.get(n, {})) for n, role in meta.roles.items()}
     vae = meta.configs.get("vae", {})
     if params.mode == "video":
-        work = _video_workspace(params, meta, comps)
+        work = _video_workspace(params, repo, meta, comps)
         if not work:
             result.notes.append("无法确认视频压缩比例、分块或隐藏维度，仅列权重。")
             return result
         result.notes.append("只估去噪阶段，假设使用节省显存的注意力算子，未计视频解码和音频。")
     else:
-        scale = _positive(vae.get("scale_factor_spatial"))
+        scale = _positive(vae.get("spatial_compression_ratio")) or _positive(vae.get("scale_factor_spatial"))
         blocks = vae.get("block_out_channels")
         if not scale and isinstance(blocks, list) and 1 <= len(blocks) <= 10:
             scale = 2 ** (len(blocks) - 1)
@@ -134,7 +181,8 @@ def estimate_from_metadata(params: EstimateInput, repo: str, meta: Metadata) -> 
             result.notes.append("部分组件配置不可读，仅列权重。")
             return result
         adapter = image.DEFAULT_ADAPTER
-        if meta.pipeline == "QwenImage21Pipeline" and {"text_encoder", "transformer", "vae"} == comps.keys():
+        qwen_roles = frozenset(MODEL_SPECS_BY_ID[DEFAULT_IMAGE_MODEL_ID].component_roles)
+        if meta.pipeline == "QwenImage21Pipeline" and qwen_roles <= comps.keys():
             adapter = image.qwen_image
         profile = image.Profile(comps, (), frozenset(), scale, adapter, (), False)
         shape = image.ImageShape(params.width, params.height, (), 256, 1, params.guidance)

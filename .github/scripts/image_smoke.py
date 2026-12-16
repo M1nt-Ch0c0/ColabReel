@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 # Requests run on the container loopback, so the image has no external network.
 PROBE = """
-import os, re, sys, time
+import os, re, shutil, sys, time
 from pathlib import Path
 from urllib.parse import urljoin
 import requests
@@ -26,10 +26,21 @@ else:
 assert health.json()['ok'] and health.json()['build_id'] == expected_build
 assert health.json()['version'] == expected_version
 assert os.getuid() == 1000
-assert requests.get(base + 'api/config', timeout=3).status_code == 401
+assert shutil.which('node') is None
+assert shutil.which('npm') is None
+assert shutil.which('pnpm') is None
+assert shutil.which('ffmpeg')
+assert shutil.which('ffprobe')
+unauth = requests.get(base + 'api/config', timeout=3)
+assert unauth.status_code == 401
+unauth_body = unauth.json()
+assert unauth_body['code'] == 'unauthorized' and isinstance(unauth_body['error'], str) and isinstance(unauth_body['details'], dict)
+for retired in ('legacy', 'login', 'logout'):
+    assert requests.get(base + retired, timeout=3).status_code == 404
 login = requests.post(base + 'api/login', json={'password': 'image-fixture'}, timeout=4)
 login.raise_for_status()
 headers = {'Cookie': login.headers['Set-Cookie'].split(';')[0]}
+assert requests.get(base + 'api/workflows/agent/plugins', headers=headers, timeout=3).status_code == 404
 html = requests.get(base, timeout=3)
 html.raise_for_status()
 script = re.search(r'src="(\\./assets/[^"]+\\.js)"', html.text)
@@ -82,7 +93,6 @@ def main():
         for mode in ("write", "recover"):
             with running(args.image, mount) as cid:
                 docker("exec", "-i", cid, "python3", "-", mode, args.build_id, args.version, script=PROBE)
-                assert docker("exec", cid, "pnpm", "--version") == "10.32.1"
                 print(f"Image {mode} passed", flush=True)
     finally:
         docker("volume", "rm", volume)

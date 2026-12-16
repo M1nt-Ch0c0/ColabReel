@@ -1,14 +1,17 @@
 import { adjacentRound, galleryResults } from './gallery'
 // 作品库相关弹层：清理、回收站、灯箱、A/B 对比、挑选参考图。
-import { motion } from 'motion/react'
+import { motion, useIsPresent, useReducedMotion } from 'motion/react'
 import { ChevronLeft, ChevronRight, Download, Film, GitCompare, ImagePlus, RotateCcw, Star, Trash2, Wind, X } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError, media } from '../../api/client'
 import type { CleanupBody, CleanupResult, Round, TrashResponse } from '../../api/types'
 import { ago, cx, fmtBytes, now, rid } from '../../lib/util'
 import { useStore } from '../../store/store'
+import { fade, instant, springSmall } from '../../ui/motion'
 import { Drawer, Modal, Scrim, Toggle, useConfirm } from '../../ui/Overlay'
 import { Library } from './Library'
+
+const TRASH_BATCH_SIZE = 2000
 
 export function LibrarySheet() {
   const close = useStore(s => s.closeSheet)
@@ -53,7 +56,27 @@ export function CleanupSheet() {
       if (body.permanent && !(await ask({ title: `永久删除 ${expected_ids.length} 个作品？`, body: '文件会立刻删除，无法恢复。', ok: '永久删除', danger: true }))) return
       const r = await api.cleanup({ ...body, expected_ids, dry_run: false })
       close(); await load()
-      toast(`已清理 ${(r.deleted || []).length} 个，释放 ${fmtBytes(r.bytes)}`, 'ok', body.permanent ? undefined : { label: '撤销', fn: async () => { await api.restore(r.deleted || []); await load() } })
+      toast(`已清理 ${(r.deleted || []).length} 个，释放 ${fmtBytes(r.bytes)}`, 'ok', body.permanent ? undefined : {
+        label: '撤销',
+        fn: async () => {
+          const deleted = r.deleted || []
+          if (!deleted.length) return
+          let restoredCount = 0
+          let restoredAny = false
+          try {
+            for (let i = 0; i < deleted.length; i += TRASH_BATCH_SIZE) {
+              const res = await api.restore(deleted.slice(i, i + TRASH_BATCH_SIZE))
+              restoredCount += res.restored.length
+              restoredAny = true
+            }
+            await load()
+          } catch (restoreErr) {
+            if (restoredAny) await load()
+            const msg = restoreErr instanceof Error ? restoreErr.message : '恢复失败'
+            useStore.getState().toast(restoredCount > 0 ? `已恢复 ${restoredCount} 个，其余恢复失败：${msg}` : msg, 'err')
+          }
+        },
+      })
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) refresh(n => n + 1)
       toast(e instanceof Error ? e.message : '清理失败', 'err')
@@ -61,7 +84,7 @@ export function CleanupSheet() {
   }
   return (
     <Modal title="清理旧作品" icon={<Wind size={16} />} onClose={close}
-      foot={<><button className="btn" onClick={close}>取消</button><button className="btn solid-danger" disabled={busy || !plan?.count} onClick={go}><Trash2 size={14} />{plan?.count ? `删除 ${plan.count} 个` : '删除'}</button></>}>
+      foot={<><button className="btn" onClick={close}>取消</button><button className="btn solid-danger" disabled={busy || !plan?.count} onClick={() => void go()}><Trash2 size={14} />{plan?.count ? `删除 ${plan.count} 个` : '删除'}</button></>}>
       <label className="opt"><input type="checkbox" checked={daysOn} onChange={e => { setDaysOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />删除 <input className="inl" type="number" min={0} value={days} onChange={e => { setDays(+e.target.value); refresh(n => n + 1) }} /> 天前生成的作品</label>
       <label className="opt"><input type="checkbox" checked={keepOn} onChange={e => { setKeepOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />只保留最近 <input className="inl" type="number" min={0} value={keep} onChange={e => { setKeep(+e.target.value); refresh(n => n + 1) }} /> 个</label>
       <label className="opt"><input type="checkbox" checked={mbOn} onChange={e => { setMbOn(e.target.checked); if (e.target.checked) { setDaysOn(false); setKeepOn(false) } refresh(n => n + 1) }} />总占用压到 <input className="inl" type="number" min={0} value={mb} onChange={e => { setMb(+e.target.value); refresh(n => n + 1) }} /> MB 以内</label>
@@ -90,30 +113,85 @@ export function TrashSheet() {
   const ask = useConfirm(s => s.ask)
   const [data, setData] = useState<TrashResponse | null>(null)
   const [sel, setSel] = useState<string[]>([])
-  const reload = () => api.trash().then(setData).catch(e => toast(e.message, 'err'))
-  useEffect(() => { reload() }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  const restore = async (ids: string[]) => { const r = await api.restore(ids); toast(`已恢复 ${r.restored.length} 个`, 'ok'); setSel([]); reload(); load() }
-  const purge = async (ids: string[] | 'all') => {
-    const n = ids === 'all' ? data?.count : ids.length
-    if (!(await ask({ title: `彻底删除 ${n} 个作品？`, body: '删除后无法恢复。', ok: '彻底删除', danger: true }))) return
-    const r = await api.purge(ids === 'all' ? { all: true } : { ids })
-    toast(`已彻底删除，释放 ${fmtBytes(r.bytes)}`, 'ok'); setSel([]); reload()
+  const [busy, setBusy] = useState(false)
+  const inFlight = useRef(false)
+  const reload = useCallback(() => {
+    void api.trash().then(setData).catch(e => toast(e instanceof Error ? e.message : '读取回收站失败', 'err'))
+  }, [toast])
+  useEffect(() => { reload() }, [reload])
+  const restore = async (ids: string[]) => {
+    const snapshot = [...ids]
+    if (!snapshot.length || busy || inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    let restoredCount = 0
+    const completedIds = new Set<string>()
+    try {
+      for (let i = 0; i < snapshot.length; i += TRASH_BATCH_SIZE) {
+        const batch = snapshot.slice(i, i + TRASH_BATCH_SIZE)
+        const r = await api.restore(batch)
+        restoredCount += r.restored.length
+        for (const id of batch) completedIds.add(id)
+        for (const id of r.restored) completedIds.add(id)
+      }
+      toast(`已恢复 ${restoredCount} 个`, 'ok')
+      setSel(prev => prev.filter(id => !completedIds.has(id)))
+      reload()
+      await load()
+    } catch (e) {
+      if (completedIds.size) {
+        setSel(prev => prev.filter(id => !completedIds.has(id)))
+        reload()
+        await load()
+      }
+      const msg = e instanceof Error ? e.message : '恢复失败'
+      toast(restoredCount > 0 ? `已恢复 ${restoredCount} 个，其余恢复失败：${msg}` : msg, 'err')
+    }
+    finally { inFlight.current = false; setBusy(false) }
+  }
+  const purge = async (ids: string[]) => {
+    const snapshot = [...ids]
+    if (busy || inFlight.current || !snapshot.length) return
+    if (!(await ask({ title: `彻底删除 ${snapshot.length} 个作品？`, body: '删除后无法恢复。', ok: '彻底删除', danger: true }))) return
+    if (inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    let bytes = 0
+    const completedIds = new Set<string>()
+    try {
+      for (let i = 0; i < snapshot.length; i += TRASH_BATCH_SIZE) {
+        const batch = snapshot.slice(i, i + TRASH_BATCH_SIZE)
+        const r = await api.purge({ ids: batch })
+        bytes += r.bytes
+        for (const id of batch) completedIds.add(id)
+      }
+      toast(`已彻底删除，释放 ${fmtBytes(bytes)}`, 'ok')
+      setSel(prev => prev.filter(id => !completedIds.has(id)))
+      reload()
+    } catch (e) {
+      if (completedIds.size) {
+        setSel(prev => prev.filter(id => !completedIds.has(id)))
+        reload()
+      }
+      toast(e instanceof Error ? e.message : '清除失败', 'err')
+    }
+    finally { inFlight.current = false; setBusy(false) }
   }
   const items = data?.items || []
   return (
     <Modal title="回收站" icon={<Trash2 size={16} />} onClose={close} wide
       foot={<>
         <span className="dim grow">{data ? `${data.count} 个 · ${fmtBytes(data.bytes)} · 保留 ${data.retention_days} 天` : ''}</span>
-        <button className="btn" disabled={!sel.length} onClick={() => restore(sel)}><RotateCcw size={14} />恢复所选</button>
-        <button className="btn danger" disabled={!sel.length} onClick={() => purge(sel)}>彻底删除所选</button>
-        <button className="btn solid-danger" disabled={!items.length} onClick={() => purge('all')}>清空回收站</button>
+        <button className="btn" disabled={busy || !sel.length} onClick={() => void restore(sel)}><RotateCcw size={14} />恢复所选</button>
+        <button className="btn danger" disabled={busy || !sel.length} onClick={() => void purge(sel)}>彻底删除所选</button>
+        <button className="btn solid-danger" disabled={busy || !items.length} onClick={() => void purge(items.map(i => i.id))}>清空回收站</button>
       </>}>
       {!items.length ? <div className="empty"><Trash2 size={20} /><b>回收站是空的</b><span>删除的作品会在这里保留 7 天。</span></div> : (
         <>
-          <div className="row"><button className="btn sm ghost" onClick={() => setSel(sel.length === items.length ? [] : items.map(i => i.id))}>{sel.length === items.length ? '取消全选' : '全选'}</button></div>
+          <div className="row"><button className="btn sm ghost" disabled={busy} onClick={() => setSel(sel.length === items.length ? [] : items.map(i => i.id))}>{sel.length === items.length ? '取消全选' : '全选'}</button></div>
           <div className="trash-grid">
             {items.map(r => (
-              <button key={r.id} className={cx('trash-tile', sel.includes(r.id) && 'sel')} onClick={() => setSel(s => s.includes(r.id) ? s.filter(x => x !== r.id) : [...s, r.id])}>
+              <button key={r.id} disabled={busy} className={cx('trash-tile', sel.includes(r.id) && 'sel')} onClick={() => setSel(s => s.includes(r.id) ? s.filter(x => x !== r.id) : [...s, r.id])}>
                 <img src={media.trashThumb(r)} alt="" />
                 <span className="tile-id">{rid(r.id)}</span>
                 <span className="trash-meta">{r.purge_at ? `${Math.max(0, Math.ceil((r.purge_at - now()) / 86400))} 天后清除` : ''}</span>
@@ -128,34 +206,67 @@ export function TrashSheet() {
 }
 
 export function Lightbox() {
+  const reduce = useReducedMotion()
+  const present = useIsPresent()
   const args = useStore(s => s.sheetArgs)
   const close = useStore(s => s.closeSheet)
   const rounds = useStore(s => s.rounds)
+  const roundsRev = useStore(s => s.roundsRev)
   const setViewing = useStore(s => s.setViewing)
-  const [id, setId] = useState(String(args.id || ''))
-  const r = rounds.find(x => x.id === id)
   const filter = useStore(s => s.galleryFilter)
-  const results = galleryResults(rounds, filter)
-  const go = (d: number) => {
+  const [id, setId] = useState(String(args.id || ''))
+  const dialogRef = useRef<HTMLDivElement>(null)
+
+  const results = useMemo(() => galleryResults(rounds, filter), [rounds, filter])
+  const r = useMemo(() => rounds.find(x => x.id === id), [rounds, id])
+
+  const go = useCallback((d: number) => {
     const next = adjacentRound(results, id, d)
-    if (next) { setId(next.id); setViewing(next.id) }
-  }
+    if (next) {
+      setId(next.id)
+      setViewing(next.id)
+    }
+  }, [results, id, setViewing])
+
   useEffect(() => {
-    const k = (e: KeyboardEvent) => { if (e.target instanceof HTMLVideoElement) return; if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1) }
-    document.addEventListener('keydown', k); return () => document.removeEventListener('keydown', k)
-  })
+    if (roundsRev >= 0 && !r) {
+      close()
+    }
+  }, [roundsRev, r, close])
+
+  useEffect(() => {
+    if (!present || !r) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey) return
+      if (useConfirm.getState().open) return
+      if (e.target instanceof HTMLVideoElement) return
+      if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]')) return
+      if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1) }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); go(1) }
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [present, r, go])
+
   if (!r) return null
   return (
-    <Scrim onClose={close}>
-      <div className="lightbox">
-        <motion.div key={r.id} className="lb-media" initial={{ opacity: 0, scale: .97 }} animate={{ opacity: 1, scale: 1 }}>
+    <Scrim onClose={close} dialogRef={dialogRef}>
+      <div ref={dialogRef} tabIndex={-1} className="lightbox" role="dialog" aria-modal="true" aria-label={`全屏预览 ${rid(r.id)}`}>
+        <motion.div
+          key={r.id}
+          className="lb-media"
+          initial={reduce ? false : { opacity: 0, scale: 0.97 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97 }}
+          transition={reduce ? instant : { ...springSmall, opacity: fade }}
+        >
           {r.kind === 'video' && !__MOCK__ ? <video src={media.round(r.id)} controls autoPlay loop /> : <img src={media.round(r.id, r.mtime)} alt="" />}
         </motion.div>
         <div className="lb-bar glass">
           <b>{rid(r.id)}</b><span className="dim">{r.width}×{r.height} · {ago(r.created_at)}</span>
           <span className="grow" />
           <a className="iconbtn" href={media.download(r.id)} download aria-label="下载"><Download size={16} /></a>
-          <button className="iconbtn" onClick={close} aria-label="关闭"><X size={16} /></button>
+          <button className="iconbtn" data-autofocus="" onClick={close} aria-label="关闭"><X size={16} /></button>
         </div>
         {results.some(item => item.id !== id) && <>
           <button className="vnav l" onClick={() => go(-1)} aria-label="上一张"><ChevronLeft size={22} /></button>
@@ -218,9 +329,12 @@ export function PickerSheet() {
   const items = useMemo(() => rounds.filter(r => r.kind === (videos ? 'video' : 'image')), [rounds, videos])
   const setVideoRef = useStore(s => s.setVideoRef)
   const videoRefBusy = useStore(s => s.videoRefBusy)
+  const [busy, setBusy] = useState(false)
   const pick = async (r: Round) => {
+    if (busy) return
     if (onPick) { close(); onPick(r); return }
     if (videos) { if (await setVideoRef(r.id)) close(); return }
+    setBusy(true)
     try {
       const slot = (args.slot as 'first' | 'last') || 'first'
       const st0 = useStore.getState().status
@@ -231,13 +345,14 @@ export function PickerSheet() {
       if (keyframe) patch({ useFirstFrame: true })
       toast(`已将 ${rid(r.id)} 设为${slot === 'last' ? '尾帧' : keyframe ? '首帧' : character ? '人设图' : '参考图'}`, 'ok'); close()
     } catch (e) { toast(e instanceof Error ? e.message : '设置失败', 'err') }
+    finally { setBusy(false) }
   }
   return (
     <Modal title={videos ? '从作品库选视频' : character ? '从作品库选人设图' : '从作品库挑选'} icon={videos ? <Film size={16} /> : <ImagePlus size={16} />} onClose={close} wide>
       {!items.length ? <div className="empty"><b>{videos ? '作品库里还没有视频' : '作品库里还没有图片'}</b></div> : (
         <div className="trash-grid">
           {items.map(r => (
-            <button key={r.id} className="trash-tile" disabled={videos && videoRefBusy} onClick={() => pick(r)} title={r.prompt}>
+            <button key={r.id} className="trash-tile" disabled={busy || (videos && videoRefBusy)} onClick={() => void pick(r)} title={r.prompt}>
               {videos && !r.has_thumb ? <Film size={24} /> : <img src={media.thumb(r)} alt="" />}<span className="tile-id">{rid(r.id)}</span>
               {r.starred && <span className="tile-star"><Star size={11} fill="currentColor" /></span>}
             </button>
@@ -247,4 +362,3 @@ export function PickerSheet() {
     </Modal>
   )
 }
-export const _icons = { Film }

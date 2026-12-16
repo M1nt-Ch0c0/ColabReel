@@ -1,11 +1,12 @@
 // 顶栏：品牌、工作台切换、算力状态、主题、日志、设置。
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { Bot, Clapperboard, Cloud, Workflow, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
-import { useLayoutEffect, useRef, useSyncExternalStore } from 'react'
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { api } from '../api/client'
 import { isGrabbing, useStore } from '../store/store'
 import { CardMonitor } from '../features/settings/CardMonitor'
 import { BrandMark, PRODUCT_NAME } from './Brand'
+import { instant, springSmall } from './motion'
 import { Seg, useTick } from './Overlay'
 import { cx, dur, now } from '../lib/util'
 import type { Phase } from '../api/types'
@@ -16,6 +17,8 @@ const PHASE_DOT: Record<Phase, string> = { idle: '', starting: 'busy', ready: 'o
 
 export function Topbar() {
   const bar = useRef<HTMLElement>(null)
+  const reduce = useReducedMotion()
+  const [loggingOut, setLoggingOut] = useState(false)
   // 助手通过 portal 渲染到 body，停靠时要避开换行后的状态和监控区域。
   useLayoutEffect(() => {
     const el = bar.current
@@ -45,9 +48,8 @@ export function Topbar() {
   const wfTotal = useStore(s => s.status?.workflow_active?.total_steps)
   const monitorEndpoint = useStore(s => s.monitorEndpoint)
   const selectMonitor = useStore(s => s.setMonitorEndpoint)
-  useTick(1000)
-
   const statusError = useStore(s => s.statusError)
+
   const colab = st?.colab
   const held = colab?.ok ? colab.sessions.filter(s => s.endpoint) : []
   const session = held.find(s => s.endpoint === monitorEndpoint) || held.find(s => s.endpoint === st?.current?.runtime_endpoint) || held[0]
@@ -62,8 +64,23 @@ export function Topbar() {
   const grabRounds = grabbing ? (st?.grab?.rounds || colab?.grab_rounds || 0) : 0
   const showIdle = !!held.length && !st?.current && !grabbing && phase !== 'stopping' && !statusError
   const holding = showIdle && st?.idle_minutes === 0
-  const countdown = showIdle && st?.idle_deadline ? st.idle_deadline - now() : null
+  const needsCountdownTick = showIdle && !holding && !!st?.idle_deadline
+  useTick(1000, needsCountdownTick)
+  const countdown = needsCountdownTick && st?.idle_deadline ? st.idle_deadline - now() : null
   const bal = colab?.balance == null ? null : Number(colab.balance).toFixed(1)
+
+  const logout = async () => {
+    if (loggingOut) return
+    setLoggingOut(true)
+    try {
+      await api.logout()
+      location.hash = 'login'
+    } catch (e) {
+      useStore.getState().toast(e instanceof Error ? e.message : '退出失败', 'err')
+    } finally {
+      setLoggingOut(false)
+    }
+  }
 
   return (
     <header ref={bar} className={cx('topbar', session && 'with-resources')}>
@@ -83,7 +100,12 @@ export function Topbar() {
         </button>
         <AnimatePresence>
           {(holding || countdown != null) && (
-            <motion.span className="status-pill idle" initial={{ opacity: 0, scale: .9 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }} title={holding ? '不会自动释放，直到手动释放' : '空闲到期自动释放'}>
+            <motion.span className="status-pill idle"
+              initial={reduce ? false : { opacity: 0, scale: .9 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0 }}
+              transition={reduce ? instant : springSmall}
+              title={holding ? '不会自动释放，直到手动释放' : '空闲到期自动释放'}>
               <Timer size={13} />{holding ? '保持持有' : `${dur(countdown!)} 后释放`}
             </motion.span>
           )}
@@ -110,10 +132,7 @@ export function Topbar() {
         <button className="iconbtn" onClick={() => open('logs')} title="实时日志 (L)" aria-label="实时日志"><ScrollText size={17} />{logs.length > 0 && <span className="badge-dot" />}</button>
         <ThemeToggle />
         <button className="iconbtn" onClick={() => open('settings')} title="设置"><Settings size={17} /></button>
-        <button className="iconbtn" title="退出登录" onClick={async () => {
-          try { await api.logout(); location.hash = 'login' }
-          catch (e) { useStore.getState().toast(e instanceof Error ? e.message : '退出失败', 'err') }
-        }}><LogOut size={17} /></button>
+        <button className="iconbtn" title="退出登录" disabled={loggingOut} onClick={() => void logout()}><LogOut size={17} /></button>
       </div>
     </header>
   )
