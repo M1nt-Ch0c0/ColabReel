@@ -36,29 +36,6 @@ SHORTCUT = Keys.COMMAND if sys.platform == "darwin" else Keys.CONTROL
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _latest_web_src_mtime() -> float:
-    web_src = REPO_ROOT / "web" / "src"
-    mtimes = [p.stat().st_mtime for p in web_src.rglob("*") if p.is_file()]
-    pkg = REPO_ROOT / "web" / "package.json"
-    if pkg.is_file():
-        mtimes.append(pkg.stat().st_mtime)
-    return max(mtimes, default=0.0)
-
-
-def mock_bundle_path() -> Path:
-    """Validate that `web/dist-mock/index.html` exists and is fresh against `web/src` locally."""
-    page = REPO_ROOT / "web" / "dist-mock" / "index.html"
-    assert page.is_file(), "Missing mock frontend bundle. Build it with `npm --prefix web run build:mock`."
-    html = page.read_text(encoding="utf-8")
-    assert html.strip() and 'id="root"' in html, f"Invalid mock frontend bundle: {page}"
-    if not os.environ.get("CI") and not os.environ.get("COLABREEL_ALLOW_STALE_DIST"):
-        src_mtime = _latest_web_src_mtime()
-        assert page.stat().st_mtime + 1.0 >= src_mtime, (
-            f"Stale mock frontend bundle ({page}); rebuild with `npm --prefix web run build:mock`."
-        )
-    return page
-
-
 def prod_bundle_path() -> Path:
     """Validate that `web/dist/index.html` exists before launching production-bundle browser tests."""
     page = REPO_ROOT / "web" / "dist" / "index.html"

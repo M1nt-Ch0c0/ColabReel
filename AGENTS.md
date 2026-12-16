@@ -15,7 +15,7 @@ Authoritative invariants for contributors and automated agents working in `colab
 | Workflow schema & ports | `draw_studio/workflows/definitions.py`, `draw_studio/workflows/graph.py` | Multi-port defaults must be `list` (`video_stitch.clips_from == []`); `video_gen.offload_mode == "auto"`; `INFRA_CONFIG_FIELDS` includes `auto_fallback`. |
 | Assistant tool registry | `draw_studio/workflows/tool_schema.py` (`TOOLS`, re-exported by `draw_studio/workflows/agent_tools.py`) | Skills (`draw_studio/workflows/skills/**/*.md`), `dsh_daemon.py`, `agentCopy.ts`, and `docs/harness/tool-catalog.md` must match `TOOLS` exactly. Never reference retired `studio_shot_timing`. |
 | Network routing & SSRF fetch | `draw_studio/network/{routes,transport,public_fetch}.py` | Per-request `RouteSnapshot` / `ProxyTransport` only; DNS-pinned public fetch fails closed (no remote DNS bypass). |
-| Frontend API & mock catalog | `web/src/api/client.ts`, `web/src/api/schema.d.ts`, `web/src/mock/generatedCatalog.ts` | Never hand-edit generated files. Regenerate via `api:types` and `catalog:gen`. |
+| Frontend API & workflow catalog | `web/src/api/client.ts`, `web/src/api/schema.d.ts`, `web/src/api/generatedCatalog.ts` | Never hand-edit generated files. Regenerate via `api:types` and `catalog:gen`. |
 | Assistant UI copy & motion | `web/src/features/workflow/agentCopy.ts`, `web/src/ui/motion.ts`, `docs/harness/ui-motion-spec.md` | All visible assistant Chinese copy belongs in `agentCopy.ts`. |
 
 ## 2. Strict Lock-Ordering Hierarchy & Concurrency Discipline
@@ -95,15 +95,14 @@ ruff check app.py draw_studio tests .github/scripts
 # ML / H3 / offload suite (requires requirements-ci.txt)
 .venv/bin/python .github/scripts/run_tests.py ml
 
-# Frontend contract checks, production + mock builds, and real/mock + asset contract probe
+# Frontend contract checks, production build, and real API + asset contract probe
 npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
 npm --prefix web run build
-npm --prefix web run build:mock:bundle
 .venv/bin/python .github/scripts/verify_contracts.py
 
-# Full Selenium browser E2E suite (runs on v* release tags and weekly schedule; requires requirements-ci-browser.txt + fresh web/dist & web/dist-mock)
+# Full Selenium browser E2E suite (runs on v* release tags and weekly schedule; requires requirements-ci-browser.txt + fresh web/dist)
 .venv/bin/python .github/scripts/run_tests.py browser
 
 # Production Docker image smoke (UID 1000, FFmpeg present, node/npm/pnpm absent, volume persistence)

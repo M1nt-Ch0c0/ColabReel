@@ -15,7 +15,7 @@ from ci_scope import (
     validate_lightweight_inputs,
 )
 from run_tests import ML_TESTS, ROOT, _ShardPlugin, parse_shard, suite_selection
-from verify_contracts import parse_html_assets, verify_mock_bundle_html
+from verify_contracts import parse_html_assets
 
 
 class ProductScopeTests(unittest.TestCase):
@@ -365,31 +365,22 @@ class ProductScopeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 validate_lightweight_inputs(["deploy/bad.service"], root=root)
 
-    def test_verify_mock_bundle_html_rejects_broken_singlefile_variants(self):
-        valid = (
-            '<!doctype html><html><head><script>theme()</script></head>'
-            '<body><div id="root"></div><script type="module">console.log("app")</script></body></html>'
-        )
-        verify_mock_bundle_html(valid)
+    def test_parse_html_assets_extracts_bundle_references(self):
         assets = parse_html_assets(
-            '<div id="root"></div><script src="/assets/a.js"></script>'
+            '<!doctype html><html><head><script>theme()</script>'
             '<link rel="stylesheet" href="assets/b.css">'
-            '<link rel="modulepreload" href="./assets/c.js">'
+            '<link rel="modulepreload" href="./assets/c.js"></head>'
+            '<body><div id="root"></div><script type="module" src="/assets/a.js"></script></body></html>'
         )
+        self.assertTrue(assets.has_root)
         self.assertEqual(assets.external_scripts, ["/assets/a.js"])
         self.assertEqual(assets.stylesheet_links, ["assets/b.css"])
         self.assertEqual(assets.modulepreload_links, ["./assets/c.js"])
+        self.assertEqual(assets.inline_scripts, [("", "theme()")])
 
-        for bad in (
-            '<div id="root"></div><script src="/assets/missing.js"></script>',
-            '<div id="root"></div><script type="module">1</script><link rel="stylesheet" href="/assets/x.css">',
-            '<div id="root"></div><script type="module">1</script><link rel="modulepreload" href="assets/c.js">',
-            '<div id="root"></div><script>themeOnly()</script>',
-            '<div id="root"></div><script type="application/json">{}</script>',
-            '<script type="module">console.log(1)</script>',
-        ):
-            with self.subTest(bad=bad), self.assertRaises(AssertionError):
-                verify_mock_bundle_html(bad)
+        minimal = parse_html_assets('<script type="module">console.log(1)</script>')
+        self.assertFalse(minimal.has_root)
+        self.assertEqual(minimal.inline_scripts, [("module", "console.log(1)")])
 
     def test_w2a_p1_20_deleting_required_docs_fails_lightweight_validation(self):
         """W2A-P1-20: Deleting required docs (tool-catalog.md, AGENTS.md) fails lightweight validation instead of 0-job pass."""

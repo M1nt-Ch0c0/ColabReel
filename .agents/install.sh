@@ -93,10 +93,9 @@ uv venv --python 3.13 --allow-existing .venv
 uv pip install --python .venv -r requirements-ci.txt -r requirements-ci-browser.txt
 export PATH="$HOME/.local/bin:$REPO_ROOT/.venv/bin:$PATH"
 
-# 4. Install frontend dependencies and build both production and mock bundles.
+# 4. Install frontend dependencies and build the production bundle.
 npm --prefix web ci --no-audit --no-fund
 npm --prefix web run build
-npm --prefix web run build:mock
 
 # 5. Persist PATH updates in ~/.bashrc for non-interactive shells.
 # Keep existing shell guards and interactive setup intact.
