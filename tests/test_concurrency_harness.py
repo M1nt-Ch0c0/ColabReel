@@ -1862,9 +1862,9 @@ def test_3a_p1_05_run_prompt_turn_revalidates_preselected_scope_equal_key_withou
 
 
 def test_w4_p1_02_cancel_during_gpu_lookup_with_enospc_blocks_dispatch_and_retry(tmp_path):
-    """W4-P1-02: Cancel during held-GPU lookup + ENOSPC invalidates J1 before dispatch and blocks retry until J1 is cleaned."""
+    """W4-P1-02: Cancel during held-GPU lookup + ENOSPC invalidates J1 unlocked before dispatch/upload and blocks retry."""
     import errno
-    from draw_studio.generation import queue_state as qs
+    from draw_studio.generation import job_execution, queue_state as qs
 
     with instrumented_operation_env(tmp_path) as (rt, ops, checker):
         scope = "cr_" + "e" * 32
@@ -1876,6 +1876,15 @@ def test_w4_p1_02_cancel_during_gpu_lookup_with_enospc_blocks_dispatch_and_retry
             approved = ops.approve(op_id, held_only=True)
         j1 = approved["items"][0]["job_id"]
         assert j1
+
+        orig_is_active = rt.studio.is_operation_job_active
+        assert callable(orig_is_active)
+
+        def checked_is_active(oid: str, jid: str) -> bool:
+            checker.assert_unlocked("studio.is_operation_job_active")
+            return orig_is_active(oid, jid)
+
+        rt.studio.is_operation_job_active = checked_is_active
 
         enospc = {"active": True}
         orig_atomic = qs.atomic_write_json
@@ -1894,19 +1903,28 @@ def test_w4_p1_02_cancel_during_gpu_lookup_with_enospc_blocks_dispatch_and_retry
                 with pytest.raises(RuntimeError):
                     rt.studio._start_job_locked(j1_obj)
 
-            # Case B: Item is already marked 'canceled' in SQLite (e.g. concurrent cancel of 'unknown' reservation
-            # during held-GPU lookup + ENOSPC on studio.cancel_job(j1)):
-            # 1) Even without cancel_pending, start_job_locked revalidates is_job_active and refuses J1.
+            # Case B: Item is already marked 'canceled' in SQLite (e.g. concurrent cancel during held-GPU lookup + ENOSPC):
+            # 1) Post-GPU-lookup unlocked revalidation checks ownership outside locks and marks cancel_pending on ENOSPC.
             with rt.harness_store.transaction() as db:
                 db.execute("UPDATE operation_items SET state='canceled' WHERE operation_id=? AND job_id=?", (op_id, j1))
                 db.execute("UPDATE operations SET state='canceled', cancel_reason='user_canceled' WHERE operation_id=?", (op_id,))
             with rt.studio._work:
                 j1_obj.pop("cancel_pending", None)
+            changed, had_err = job_execution._check_operation_jobs_unlocked(rt.studio, [(op_id, j1)])
+            assert changed is True and had_err is True
+            with rt.studio._work:
+                assert j1_obj.get("cancel_pending") is True
                 with pytest.raises(RuntimeError):
                     rt.studio._start_job_locked(j1_obj)
-                assert j1_obj.get("cancel_pending") is True
 
-            # 2) Retry while J1 is still uncleaned in Studio MUST fail closed with 409 busy (stale_job_cleanup_pending).
+            # 2) Defense-in-depth: run_job() checks ownership unlocked before touching Colab / uploading anything.
+            j1_probe = dict(j1_obj)
+            j1_probe.pop("cancel_pending", None)
+            with patch.object(rt.studio, "_acquire_session", side_effect=AssertionError("must not acquire/upload stale job")):
+                job_execution.run_job(rt.studio, j1_probe)
+            assert j1_probe["status"] == "canceled"
+
+            # 3) Retry while J1 is still uncleaned in Studio MUST fail closed with 409 busy (stale_job_cleanup_pending).
             with pytest.raises(HarnessError) as retry_err:
                 ops.retry(op_id, held_only=True)
             assert retry_err.value.code == "busy"

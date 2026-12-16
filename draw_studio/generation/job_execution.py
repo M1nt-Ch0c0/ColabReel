@@ -110,18 +110,6 @@ def set_stage(studio, job: dict, stage: str) -> None:
 def start_job_locked(studio, job: dict, session: SessionState | None = None, error: str = "") -> None:
     if job.get("cancel_pending"):
         raise RuntimeError(f"任务 {job.get('id')} 已请求取消，等待持久化清理")
-    op_id = queue_state.opt_str_id((job.get("payload") or {}).get("operation_id"))
-    is_op_active = getattr(studio, "is_operation_job_active", None)
-    if op_id and callable(is_op_active):
-        try:
-            active = is_op_active(op_id, str(job["id"]))
-        except Exception as exc:
-            studio.log(f"派发前核对操作任务 {job.get('id')} 所有权失败（暂缓派发）：{redact_secrets(str(exc))}")
-            raise RuntimeError(f"操作任务 {job.get('id')} 所有权核对失败") from exc
-        if active is False:
-            job["cancel_pending"] = True
-            studio._wake_runner_locked()
-            raise RuntimeError(f"操作任务 {job.get('id')} 所有权已失效")
     prev_state = {
         "status": job.get("status"),
         "stage": job.get("stage"),
@@ -248,6 +236,7 @@ def _check_operation_jobs_unlocked(studio, pairs: list[tuple[str, str]]) -> tupl
     if not callable(is_op_active) or not pairs:
         return False, False
     stale: list[str] = []
+    check_err = False
     for op_id, jid in pairs:
         if studio._closing:
             return True, False
@@ -255,10 +244,11 @@ def _check_operation_jobs_unlocked(studio, pairs: list[tuple[str, str]]) -> tupl
             if is_op_active(op_id, jid) is False:
                 stale.append(jid)
         except Exception as exc:
-            studio.log(f"调度前核对操作任务 {jid} 状态失败（保守继续）：{redact_secrets(str(exc))}")
+            check_err = True
+            studio.log(f"调度前核对操作任务 {jid} 状态失败（暂缓派发）：{redact_secrets(str(exc))}")
     if not stale:
-        return False, False
-    had_err = False
+        return check_err, check_err
+    had_err = check_err
     for jid in stale:
         try:
             queue_state.remove_queued(studio, jid)
@@ -375,6 +365,16 @@ def run_loop(studio) -> None:
             except Exception as exc:
                 sessions = {}
                 error = f"查询已持有 GPU 失败：{redact_secrets(str(exc))}"
+            # Revalidate operation job ownership unlocked immediately after held-GPU lookup
+            # so any cancel() during the HTTP call is caught without running callbacks under studio._work.
+            if op_pairs:
+                changed, had_err = _check_operation_jobs_unlocked(studio, op_pairs)
+                if changed:
+                    if had_err:
+                        with studio._work:
+                            if not studio._closing:
+                                studio._work.wait(timeout=5)
+                    continue
             with studio._work:
                 if studio._closing:
                     continue
@@ -464,6 +464,12 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
     t0 = time.time()
     tmpdir = None
     try:
+        if canceled():
+            raise JobCanceled("任务已取消")
+        op_id = queue_state.opt_str_id(p.get("operation_id"))
+        is_op_active = getattr(studio, "is_operation_job_active", None)
+        if op_id and callable(is_op_active) and is_op_active(op_id, str(job["id"])) is False:
+            raise JobCanceled("操作任务已取消")
         tmpdir = Path(tempfile.mkdtemp(prefix="qp-job-"))
         studio.cancel_idle()
         if job.get("recovered") and p.get("loras"):
