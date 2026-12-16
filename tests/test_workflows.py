@@ -1492,28 +1492,45 @@ class StudioV3Tests(unittest.TestCase):
         run = self.wf.create_run({
             "topic": "harbor",
             "workflow": {"name": "Gallery fallback", "steps": [
+                {"id": "character", "type": "asset_input", "config": {}},
                 {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
                 {"id": "refs", "type": "web_asset_fetch", "config": {
                     "scenes_from": "script", "search_query": "harbor", "max_images": 2,
                 }},
             ]},
         })
+        from draw_studio.workflows.steps import collect_ref_blobs_from_sources
+
+        character = make_png(256, 256, (245, 20, 15))
+        self.wf.upload_asset(run["id"], character, step_id="character", label="character")
         long = "white model teen folding paper airplane near harbor"
         self.wf.update_step_output(run["id"], "script", {
             "scenes": [{"index": i, "search_query": long} for i in (1, 2)],
         })
-        candidate = {"url": "https://commons.example/harbor.png", "source": "wikimedia"}
-        png = make_png(256, 256, (25, 60, 110))
-        with mock.patch.object(web_assets, "search_wikimedia_images", side_effect=lambda q, **_: [candidate] if q == "harbor" else []) as search, \
-             mock.patch.object(web_assets, "fetch_public_bytes", return_value=(png, "image/png", candidate["url"])):
+        urls = ["https://commons.example/harbor.png", "https://commons.example/pier.png"]
+        candidates = [{"url": url, "source": "wikimedia"} for url in urls]
+        gallery = [make_png(256, 256, (25, 60, 110)), make_png(256, 256, (80, 55, 20))]
+
+        def fetch(url, **kwargs):
+            return gallery[urls.index(url)], "image/png", url
+
+        with mock.patch.object(
+            web_assets, "search_wikimedia_images", side_effect=lambda q, **_: candidates if q == "harbor" else [],
+        ) as search, mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fetch):
             self.wf.start_run(run["id"])
             done = self._wait_run_not_running(run["id"])
         self.assertEqual(done["status"], "done", done["error"])
         self.assertEqual([c.args[0] for c in search.call_args_list], [long, "teen folding paper airplane", "harbor"])
-        image, = done["step_states"]["refs"]["output"]["images"]
-        self.assertNotIn("scene_index", image)
+        images = done["step_states"]["refs"]["output"]["images"]
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all("scene_index" not in image for image in images))
+        for scene_index, expected in ((1, gallery[0]), (2, gallery[1]), (3, gallery[0])):
+            with self.subTest(scene_index=scene_index):
+                refs = collect_ref_blobs_from_sources(self.wf, done, ["refs", "character"], scene_index=scene_index)
+                self.assertEqual(refs, [expected, character])
+        self.assertEqual(collect_ref_blobs_from_sources(self.wf, done, ["refs"]), gallery)
         self.assertTrue(any("Wikimedia Commons" in log and "0 张候选图" in log for log in done["logs"]))
-        self.assertTrue(any("Wikimedia Commons" in log and "1 张候选图" in log for log in done["logs"]))
+        self.assertTrue(any("Wikimedia Commons" in log and "2 张候选图" in log for log in done["logs"]))
 
     def test_web_asset_fetch_stops_commons_searches_after_service_overload(self) -> None:
         run = self.wf.create_run({

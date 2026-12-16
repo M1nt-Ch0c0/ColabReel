@@ -44,6 +44,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
 
     candidates: list[dict[str, Any]] = []
     page_summary = ""
+    shared_scene_fallback = False
     search_failures: list[str] = []
     search_misses: list[str] = []
     transport = getattr(engine.studio, "proxies", None)
@@ -117,6 +118,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
             if not candidates and search_query:
                 # The node-level fallback is a shared reference, not a picture for only scene one.
                 candidates.extend(search_with_fallback(search_query))
+                shared_scene_fallback = bool(candidates)
         else:
             candidates.extend(search_with_fallback(search_query or topic))
 
@@ -252,4 +254,5 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
         "page_summary": redact_secrets(web_assets.sanitize_text_urls(page_summary))[:600],
         "images": saved,
         "count": len(saved),
+        **({"shared_scene_fallback": True} if shared_scene_fallback else {}),
     }

@@ -145,7 +145,10 @@ def collect_ref_blobs_from_sources(
                 matched = [im for im in imgs if im.get("scene_index") == scene_index]
                 if matched:
                     pick = matched
-                elif imgs and any(im.get("scene_index") is not None for im in imgs):
+                elif imgs and (
+                    out.get("shared_scene_fallback") is True or any(im.get("scene_index") is not None for im in imgs)
+                ):
+                    # Keep one gallery fallback per scene so later inputs retain their reference positions.
                     pick = [imgs[(scene_index - 1) % len(imgs)]]
                 else:
                     pick = imgs
