@@ -56,7 +56,7 @@ def test_exact_files_shards_and_bf16_shape_estimate(hub):
     assert first.weights_gib == 4 and first.resident_gib > first.component_gib > 2
     assert first.revision == SHA and first.repo == QWEN
     reads = [(name, part) for name, part in hub.calls if name.endswith(".safetensors")]
-    assert len(reads) == 8 and all(part and SHA in name for name, part in reads)
+    assert len(reads) == 4 and all(part and SHA in name for name, part in reads)
     assert not any("fp16" in name or "checkpoint" in name or "vae_1_0" in name for name, _ in reads)
     count = len(hub.calls)
     large = estimate(image(width=1536))
@@ -739,3 +739,168 @@ def test_excessive_skipped_index_entries_rejected_and_nested_weights_indexed(hub
     assert "speech_tokenizer/sub" in indexed
     assert "speech_tokenizer" in indexed
     assert "audio_scheduler" not in indexed
+
+
+def test_safetensors_header_1rtt_large_2rtt_fallback_and_small_file_clamping(hub):
+    from draw_studio.generation import hub_metadata
+
+    repo = "demo/range-modes"
+    root = f"{repo}/resolve/{SHA}/"
+    # 1. Standard <128 KiB header resolves in 1 RTT.
+    small_hdr = {"x": {"dtype": "BF16", "shape": [16, 16], "data_offsets": [0, 512]}}
+    # 2. >128 KiB header triggers exactly 2 RTTs (0..131071 then 131072..needed-1).
+    big_hdr = {
+        f"layer_{i:04d}.weight": {"dtype": "BF16", "shape": [4, 4], "data_offsets": [i * 32, (i + 1) * 32]}
+        for i in range(2500)
+    }
+    big_encoded_len = len(__import__("json").dumps(big_hdr).encode())
+    assert big_encoded_len > hub_metadata.PREFETCH_HEADER_BYTES
+    # 3. Tiny file (<128 KiB total size) with RFC 9110 clamped Content-Range resolves in 1 RTT.
+    tiny_hdr = {"tiny": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}
+    tiny_total = 8 + len(__import__("json").dumps(tiny_hdr).encode()) + 8
+    assert tiny_total < hub_metadata.PREFETCH_HEADER_BYTES
+
+    hub.headers[root + "small.safetensors"] = small_hdr
+    hub.headers[root + "big.safetensors"] = big_hdr
+    hub.headers[root + "tiny.safetensors"] = (tiny_hdr, tiny_total)
+
+    with hub_metadata.session_pool() as pool:
+        got_small, res_small = hub_metadata.safetensors_header_detailed(repo, SHA, "small.safetensors", "", session_pool=pool)
+        assert got_small == small_hdr and res_small.ok
+        assert [r for p, r in hub.calls if p.endswith("small.safetensors")] == [
+            f"bytes=0-{hub_metadata.PREFETCH_HEADER_BYTES - 1}"
+        ]
+
+        got_big, res_big = hub_metadata.safetensors_header_detailed(repo, SHA, "big.safetensors", "", session_pool=pool)
+        assert got_big == big_hdr and res_big.ok
+        assert [r for p, r in hub.calls if p.endswith("big.safetensors")] == [
+            f"bytes=0-{hub_metadata.PREFETCH_HEADER_BYTES - 1}",
+            f"bytes={hub_metadata.PREFETCH_HEADER_BYTES}-{7 + big_encoded_len}",
+        ]
+
+        got_tiny, res_tiny = hub_metadata.safetensors_header_detailed(repo, SHA, "tiny.safetensors", "", session_pool=pool)
+        assert got_tiny == tiny_hdr and res_tiny.ok
+        assert [r for p, r in hub.calls if p.endswith("tiny.safetensors")] == [
+            f"bytes=0-{hub_metadata.PREFETCH_HEADER_BYTES - 1}"
+        ]
+
+
+def test_200_ok_range_unsupported_does_not_stream_body_or_retry(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+    from draw_studio.generation import hub_metadata
+    from http_fixture import serving
+
+    app = FastAPI()
+    chunks_yielded = 0
+    hits = 0
+
+    @app.get("/{path:path}")
+    def giant_200(path: str):
+        nonlocal hits
+        hits += 1
+
+        def gen():
+            nonlocal chunks_yielded
+            for _ in range(1000):
+                chunks_yielded += 1
+                yield b"X" * (64 * 1024)
+
+        return StreamingResponse(gen(), status_code=200)
+
+    with serving(app) as url:
+        monkeypatch.setattr(hub_metadata, "HUB", url)
+        hdr, res = hub_metadata.safetensors_header_detailed("demo/mirror", SHA, "model.safetensors", "")
+        assert hdr == {}
+        assert not res.ok and res.status == 200 and res.error == "range_unsupported" and res.transient is False
+        assert hits == 1
+        # Must not stream the 64 MiB response body when rejecting a 200 OK range-ignoring server.
+        assert chunks_yielded <= 4
+
+
+def test_session_pool_reuse_close_late_release_and_cookie_blocking(monkeypatch):
+    from fastapi import FastAPI, Request, Response
+    from draw_studio.generation import hub_metadata
+    from http_fixture import serving
+
+    app = FastAPI()
+    seen_cookies = []
+
+    @app.get("/cookie-test")
+    def cookie_test(request: Request):
+        seen_cookies.append(request.headers.get("cookie"))
+        resp = Response(b'{"ok": true}', media_type="application/json")
+        resp.set_cookie("session_id", "should-never-replay")
+        return resp
+
+    closed_sessions = []
+
+    with serving(app) as url:
+        monkeypatch.setattr(hub_metadata, "HUB", url)
+        pool = hub_metadata.session_pool()
+        s1 = pool.acquire()
+        orig_close_1 = s1.close
+        s1.close = lambda: (closed_sessions.append("s1"), orig_close_1())  # type: ignore[method-assign]
+        pool.release(s1)
+        # Re-acquiring returns the exact pooled session instance.
+        s1_again = pool.acquire()
+        assert s1_again is s1
+        # Second concurrent checkout gets a distinct session instance (never shared across threads).
+        s2 = pool.acquire()
+        assert s2 is not s1
+        orig_close_2 = s2.close
+        s2.close = lambda: (closed_sessions.append("s2"), orig_close_2())  # type: ignore[method-assign]
+
+        # Return s1 so it is idle; keep s2 checked out while closing the pool.
+        pool.release(s1_again)
+        r1 = hub_metadata.read_detailed("/cookie-test", "", session_pool=pool)
+        r2 = hub_metadata.read_detailed("/cookie-test", "", session_pool=pool)
+        assert r1.ok and r2.ok
+        assert seen_cookies == [None, None]
+        assert len(s1.cookies) == 0
+
+        pool.close()
+        assert "s1" in closed_sessions
+        assert "s2" not in closed_sessions  # still in use; must not close underneath active worker
+        pool.release(s2)
+        assert "s2" in closed_sessions  # closed cleanly on late release after pool close
+
+
+def test_cross_host_redirect_strips_authorization_header(monkeypatch):
+    from fastapi import FastAPI, Request, Response
+    from fastapi.responses import RedirectResponse
+    from draw_studio.generation import hub_metadata
+    from http_fixture import serving
+
+    cdn_app = FastAPI()
+    cdn_auth = []
+    hdr_obj = {"w": {"dtype": "BF16", "shape": [4, 4], "data_offsets": [0, 32]}}
+    encoded = __import__("json").dumps(hdr_obj).encode()
+    payload = len(encoded).to_bytes(8, "little") + encoded
+    total = len(payload)
+
+    @cdn_app.get("/cdn-blob")
+    def cdn_blob(request: Request):
+        cdn_auth.append(request.headers.get("authorization"))
+        return Response(payload, status_code=206, headers={"Content-Range": f"bytes 0-{total - 1}/{total}"})
+
+    with serving(cdn_app) as cdn_url:
+        # Force a distinct host name (localhost vs 127.0.0.1) so requests cross-host auth stripping triggers.
+        cdn_target = cdn_url.replace("127.0.0.1", "localhost") + "/cdn-blob"
+        hub_app = FastAPI()
+        hub_auth = []
+
+        @hub_app.get("/{path:path}")
+        def hub_redirect(path: str, request: Request):
+            hub_auth.append(request.headers.get("authorization"))
+            return RedirectResponse(url=cdn_target, status_code=302)
+
+        with serving(hub_app) as hub_url:
+            monkeypatch.setattr(hub_metadata, "HUB", hub_url)
+            with hub_metadata.session_pool() as pool:
+                got, res = hub_metadata.safetensors_header_detailed(
+                    "demo/private", SHA, "model.safetensors", "hf_super_secret_token", session_pool=pool
+                )
+                assert res.ok and got == hdr_obj
+                assert hub_auth == ["Bearer hf_super_secret_token"]
+                assert cdn_auth == [None]

@@ -28,12 +28,13 @@ from .hf_links import is_repository_id
 
 BUILTINS: dict[str, str] = {spec.id: spec.repo for spec in BUILTIN_MODEL_SPECS}
 # Bound both worker concurrency and total queued pending submissions across all callers.
-_MAX_WORKERS = 5
-_MAX_PENDING = 24
+_MAX_WORKERS = 12
+_MAX_PENDING = 48
 _READERS = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="diffusion-metadata")
 _PENDING = BoundedSemaphore(_MAX_PENDING)
 _MAX_FILES = 48
 _MAX_INDEX_ENTRIES = 64
+_ESTIMATE_DEADLINE_S = 45.0
 
 _ROLE = {
     "transformer": "denoise",
@@ -236,9 +237,18 @@ def _info(
     *,
     route: RouteSnapshot | None = None,
     transport: ProxyTransport | None = None,
+    session_pool: hub.SessionPool | None = None,
+    deadline: float | None = None,
 ) -> tuple[str, dict[str, int | None]]:
     info = hub.parse_object(
-        hub.read(f"/api/models/{repo}/revision/main?blobs=true", token, route=route, transport=transport)
+        hub.read(
+            f"/api/models/{repo}/revision/main?blobs=true",
+            token,
+            route=route,
+            transport=transport,
+            session_pool=session_pool,
+            deadline=deadline,
+        )
     )
     sha = info.get("sha")
     if not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha) or not isinstance(info.get("siblings"), list):
@@ -398,81 +408,116 @@ def _inspect(
     route: RouteSnapshot | None = None,
     transport: ProxyTransport | None = None,
 ) -> Metadata:
-    revision, files = _info(repo, token, route=route, transport=transport)
+    active_route = hub.resolve_route(route=route, transport=transport)
+    with hub.session_pool(route=active_route) as pool:
+        read_deadline: float | None = None
+        revision, files = _info(repo, token, route=active_route, session_pool=pool)
 
-    def config(name: str) -> dict:
-        path = hub.file_url(repo, revision, name)
-        if name not in files:
+        def config(name: str) -> dict:
+            path = hub.file_url(repo, revision, name)
+            if name not in files:
+                return {}
+            first = hub.read_detailed(
+                path,
+                token,
+                route=active_route,
+                session_pool=pool,
+                deadline=read_deadline,
+            )
+            if first.ok:
+                return hub.parse_object(first.data)
+            if first.transient and (read_deadline is None or time.monotonic() < read_deadline):
+                retry = hub.read_detailed(
+                    path,
+                    token,
+                    route=active_route,
+                    session_pool=pool,
+                    deadline=read_deadline,
+                )
+                return hub.parse_object(retry.data)
             return {}
-        return hub.parse_object(
-            hub.read(path, token, route=route, transport=transport)
-            or hub.read(path, token, route=route, transport=transport)
-        )
 
-    candidates = [name for name in ("model_index.json", "modular_model_index.json") if name in files]
-    if not candidates:
-        raise ValueError(
-            "需要包含 model_index.json 或 modular_model_index.json 的 Diffusers 扩散管线，单文件或独立语言模型暂不支持"
-        )
+        candidates = [name for name in ("model_index.json", "modular_model_index.json") if name in files]
+        if not candidates:
+            raise ValueError(
+                "需要包含 model_index.json 或 modular_model_index.json 的 Diffusers 扩散管线，单文件或独立语言模型暂不支持"
+            )
 
-    weighted_subfolders = _weighted_subfolders(files)
-    parsed_index: tuple[str, bool, dict[str, str], dict[str, str], dict[str, str]] | None = None
-    last_error: ValueError | None = None
-    for index_name in candidates:
-        try:
-            parsed_index = _parse_index(index_name, config(index_name), weighted_subfolders, workflow)
-            break
-        except ValueError as exc:
-            last_error = exc
-    if parsed_index is None:
-        assert last_error is not None
-        raise last_error
+        weighted_subfolders = _weighted_subfolders(files)
+        parsed_index: tuple[str, bool, dict[str, str], dict[str, str], dict[str, str]] | None = None
+        last_error: ValueError | None = None
+        for index_name in candidates:
+            try:
+                parsed_index = _parse_index(index_name, config(index_name), weighted_subfolders, workflow)
+                break
+            except ValueError as exc:
+                last_error = exc
+        if parsed_index is None:
+            assert last_error is not None
+            raise last_error
 
-    pipeline, modular, roles, libraries, subfolders = parsed_index
-    notes: list[str] = []
+        pipeline, modular, roles, libraries, subfolders = parsed_index
+        notes: list[str] = []
 
-    sizes: dict[str, int] = {}
-    if gguf_repo:
-        if "transformer" not in libraries:
-            raise ValueError("该管线没有可替换的去噪器")
-        gguf_rev, ggufs = _info(gguf_repo, token, route=route, transport=transport)
-        size = ggufs.get(gguf_file)
-        if not gguf_file.endswith(".gguf") or type(size) is not int or size <= 0:
-            raise ValueError("未找到所选 GGUF 文件的大小，无法预估")
-        sizes["transformer"] = size
-        del libraries["transformer"]
-        notes.append(f"去噪器按 {gguf_repo}@{gguf_rev[:8]} 的 {gguf_file} 文件大小近似，未计解量化缓冲。")
+        sizes: dict[str, int] = {}
+        if gguf_repo:
+            if "transformer" not in libraries:
+                raise ValueError("该管线没有可替换的去噪器")
+            gguf_rev, ggufs = _info(gguf_repo, token, route=active_route, session_pool=pool)
+            size = ggufs.get(gguf_file)
+            if not gguf_file.endswith(".gguf") or type(size) is not int or size <= 0:
+                raise ValueError("未找到所选 GGUF 文件的大小，无法预估")
+            sizes["transformer"] = size
+            del libraries["transformer"]
+            notes.append(f"去噪器按 {gguf_repo}@{gguf_rev[:8]} 的 {gguf_file} 文件大小近似，未计解量化缓冲。")
 
-    deadline = time.monotonic() + 30
-    config_tasks = [_submit_bounded(deadline, config, subfolders[name] + "/config.json") for name in roles]
-    file_tasks = [
-        _submit_bounded(deadline, _files, files, subfolders[name], lib, config, modular)
-        for name, lib in libraries.items()
-    ]
-    configs = dict(zip(roles, _resolve(config_tasks, deadline)))
-    parts = dict(zip(libraries, _resolve(file_tasks, deadline)))
-    if sum(map(len, parts.values())) > _MAX_FILES:
-        raise ValueError("分片过多，无法在元数据读取预算内完成预估")
+        deadline = time.monotonic() + _ESTIMATE_DEADLINE_S
+        read_deadline = deadline
+        config_tasks = [_submit_bounded(deadline, config, subfolders[name] + "/config.json") for name in roles]
+        file_tasks = [
+            _submit_bounded(deadline, _files, files, subfolders[name], lib, config, modular)
+            for name, lib in libraries.items()
+        ]
+        configs = dict(zip(roles, _resolve(config_tasks, deadline)))
+        parts = dict(zip(libraries, _resolve(file_tasks, deadline)))
+        if sum(map(len, parts.values())) > _MAX_FILES:
+            raise ValueError("分片过多，无法在元数据读取预算内完成预估")
 
-    def measure(file: str, expected: set[str] | None) -> int | None:
-        header = hub.safetensors_header(repo, revision, file, token, route=route, transport=transport)
-        if not header and time.monotonic() < deadline:
-            header = hub.safetensors_header(repo, revision, file, token, route=route, transport=transport)
-        return _weights(header, expected)
+        def measure(file: str, expected: set[str] | None) -> int | None:
+            header, res = hub.safetensors_header_detailed(
+                repo,
+                revision,
+                file,
+                token,
+                route=active_route,
+                session_pool=pool,
+                deadline=deadline,
+            )
+            if not header and res.transient and time.monotonic() < deadline:
+                header, _ = hub.safetensors_header_detailed(
+                    repo,
+                    revision,
+                    file,
+                    token,
+                    route=active_route,
+                    session_pool=pool,
+                    deadline=deadline,
+                )
+            return _weights(header, expected)
 
-    tasks = {
-        file: _submit_bounded(deadline, measure, file, expected)
-        for group in parts.values()
-        for file, expected in group.items()
-    }
-    measured = dict(zip(tasks, _resolve(list(tasks.values()), deadline)))
-    for name, group in parts.items():
-        values = [measured[f] for f in group]
-        if values and all(values):
-            sizes[name] = sum(values)
-        else:
-            notes.append(f"{name} 缺少完整的默认权重头，或使用了暂不支持的精度。")
-    return Metadata(revision, pipeline, roles, configs, sizes, tuple(notes))
+        tasks = {
+            file: _submit_bounded(deadline, measure, file, expected)
+            for group in parts.values()
+            for file, expected in group.items()
+        }
+        measured = dict(zip(tasks, _resolve(list(tasks.values()), deadline)))
+        for name, group in parts.items():
+            values = [measured[f] for f in group]
+            if values and all(values):
+                sizes[name] = sum(values)
+            else:
+                notes.append(f"{name} 缺少完整的默认权重头，或使用了暂不支持的精度。")
+        return Metadata(revision, pipeline, roles, configs, sizes, tuple(notes))
 
 
 def estimate(

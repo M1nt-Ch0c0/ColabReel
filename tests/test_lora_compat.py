@@ -61,13 +61,27 @@ def hub(monkeypatch):
         if not byte_range:
             return Response(status_code=416)
         start, end = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", byte_range).groups())
-        if isinstance(head, int):
+        assert end < hub_metadata.MAX_HEADER + 8 and end - start + 1 <= hub_metadata.MAX_HEADER + 8, (
+            "attempted an unbounded range read"
+        )
+        total_size = 987654321
+        if isinstance(head, tuple):
+            head_obj, total_size = head
+            encoded = json.dumps(head_obj).encode()
+            data = len(encoded).to_bytes(8, "little") + encoded
+            assert total_size >= len(data)
+        elif isinstance(head, int):
             data = head.to_bytes(8, "little")
         else:
             encoded = json.dumps(head).encode()
             data = len(encoded).to_bytes(8, "little") + encoded
-        assert end < len(data), "attempted to read a tensor body"
-        return Response(data[start:end + 1], status_code=206, headers={"Content-Range": f"bytes {start}-{end}/987654321"})
+        assert start < len(data), "attempted to read past safetensors header into tensor body"
+        actual_end = min(end, total_size - 1)
+        expected_len = actual_end - start + 1
+        chunk = data[start : actual_end + 1]
+        if len(chunk) < expected_len:
+            chunk += b"\x00" * (expected_len - len(chunk))
+        return Response(chunk, status_code=206, headers={"Content-Range": f"bytes {start}-{actual_end}/{total_size}"})
 
     with serving(app) as url:
         monkeypatch.setattr(hub_metadata, "HUB", url)
@@ -119,7 +133,7 @@ def test_metadata_ranges_target_family_and_mixed_repositories(hub):
     assert check(repo_id="demo/file", weight_name="adapter_model.safetensors")["status"] == "compatible"
     assert check(repo_id="demo/conflict")["status"] == "unknown"
     reads = [r for p, r in hub.calls if p == f"demo/style/resolve/{SHA}/{FILE}"]
-    assert reads == ["bytes=0-7", f"bytes=8-{7+len(json.dumps(qwen).encode())}"] * 3  # explicit, automatic, Comfy
+    assert reads == [f"bytes=0-{hub_metadata.PREFETCH_HEADER_BYTES - 1}"] * 3  # explicit, automatic, Comfy
     assert all(byte_range for path, byte_range in hub.calls if path.endswith(".safetensors"))
 
 
@@ -128,7 +142,7 @@ def test_does_not_read_weight_if_ranges_unavailable_or_header_too_large(hub, hea
     hub.repo(head=header)
     result, = compat.inspect_loras({"loras": [ROW]}, "")
     assert result["status"] == "unknown"
-    assert [r for p, r in hub.calls if p.endswith(FILE)] == ["bytes=0-7"]
+    assert [r for p, r in hub.calls if p.endswith(FILE)] == [f"bytes=0-{hub_metadata.PREFETCH_HEADER_BYTES - 1}"]
 
 
 def test_h3_peft_default_suffix_and_comfy_revision_cache():
