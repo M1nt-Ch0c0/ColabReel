@@ -392,5 +392,20 @@ def test_wash1_mask_undo_mid_stroke_and_escape_layer_ordering():
         # Second Escape closes the Settings drawer cleanly.
         driver.switch_to.active_element.send_keys(Keys.ESCAPE)
         wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".drawer")))
+
+        # 3. Ctrl+Enter inside a focused NumericInput flushes the pending numeric edit and submits generation.
+        rt.studio.colab.has_credentials = lambda: True
+        rt.studio._start_runner_locked = lambda: False
+        prompt_box = css(".composer textarea")
+        prompt_box.clear()
+        prompt_box.send_keys("numeric shortcut test")
+        steps_num = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.composer .slider input[inputmode="numeric"]')))
+        steps_num.click()
+        steps_num.send_keys(Keys.END, Keys.BACKSPACE * 6, "24")
+        ActionChains(driver).key_down(Keys.CONTROL).send_keys(Keys.ENTER).key_up(Keys.CONTROL).perform()
+        wait.until(lambda _d: len(rt.studio._queue) == 1)
+        assert rt.studio._queue[0]["payload"]["steps"] == 24
+        assert rt.studio._queue[0]["payload"]["prompt"] == "numeric shortcut test"
+
         severe = [entry for entry in driver.get_log("browser") if entry.get("level") == "SEVERE"]
         assert not severe, severe

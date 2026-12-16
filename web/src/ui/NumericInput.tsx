@@ -264,7 +264,7 @@ export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(func
             setDraft(committedText)
             initialTextRef.current = committedText
             e.currentTarget.blur()
-          } else if (e.key === 'Enter') {
+          } else if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
             e.preventDefault()
             if (dirtyRef.current) {
               commitText(e.currentTarget.value)
