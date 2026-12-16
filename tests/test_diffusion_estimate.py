@@ -671,3 +671,42 @@ def test_non_weight_skip_guardrail_keeps_weighted_tokenizer_and_skips_weightless
     assert result.weights_gib == pytest.approx(2.0)
     assert not any("缺少" in n or "audio_scheduler" in n or "guider" in n for n in result.notes), result.notes
     assert len(preview._CACHE) == 1
+
+
+def test_non_safetensors_neural_component_withholds_aggregate_estimate(hub):
+    """A suffix-matched neural component backed by non-safetensors weights (e.g. pytorch_model.bin)
+    must not be silently skipped and must withhold aggregate totals and cache population."""
+    preview._CACHE.clear()
+    repo = "demo/bin-tokenizer"
+    root = f"{repo}/resolve/{SHA}/"
+    hub.repo(
+        repo,
+        files=[
+            "model_index.json",
+            "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "speech_tokenizer/config.json",
+            "speech_tokenizer/pytorch_model.bin",
+            "audio_scheduler/scheduler_config.json",
+        ],
+    )
+    hub.docs[root + "model_index.json"] = {
+        "_class_name": "CodecModularPipeline",
+        "_blocks_class_name": "CodecBlocks",
+        "transformer": ["diffusers", "CodecTransformer", {"subfolder": "transformer"}],
+        "speech_tokenizer": ["transformers", "NeuralSpeechTokenizer", {"subfolder": "speech_tokenizer"}],
+        "audio_scheduler": ["diffusers", "FlowScheduler", {"subfolder": "audio_scheduler"}],
+    }
+    hub.docs[root + "transformer/config.json"] = {"num_attention_heads": 8, "attention_head_dim": 64, "num_layers": 8}
+    hub.docs[root + "speech_tokenizer/config.json"] = {"hidden_size": 1024}
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = {
+        "__metadata__": {"format": "pt"},
+        "w": {"dtype": "BF16", "shape": [1024, 524288], "data_offsets": [0, 2**30]},
+    }
+
+    result = estimate(image(model=repo))
+    assert set(result.components_gib) == {"transformer"}
+    assert result.weights_gib is result.resident_gib is result.component_gib is None
+    assert any("speech_tokenizer" in n for n in result.notes), result.notes
+    assert not any("audio_scheduler" in n for n in result.notes), result.notes
+    assert len(preview._CACHE) == 0

@@ -70,6 +70,19 @@ _SKIP_CLASS_SUFFIXES = (
     "FeatureExtractor",
     "Guider",
 )
+_WEIGHT_FILE_SUFFIXES = (
+    ".safetensors",
+    ".safetensors.index.json",
+    ".bin",
+    ".bin.index.json",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".onnx",
+    ".gguf",
+    ".msgpack",
+    ".h5",
+)
 _DTYPE_BYTES: dict[str, int] = {
     "F16": 2,
     "BF16": 2,
@@ -281,10 +294,10 @@ def _is_modular_index(index_name: str, index: dict, pipeline: str) -> bool:
     )
 
 
-def _subfolder_has_safetensors(files: dict[str, int | None], subfolder: str) -> bool:
+def _subfolder_has_weights(files: dict[str, int | None], subfolder: str) -> bool:
     prefix = subfolder.rstrip("/") + "/"
     return any(
-        path.startswith(prefix) and (path.endswith(".safetensors") or path.endswith(".safetensors.index.json"))
+        path.startswith(prefix) and path.lower().endswith(_WEIGHT_FILE_SUFFIXES)
         for path in files
     )
 
@@ -295,7 +308,7 @@ def _is_non_weight_component(
     subfolder: str,
     files: dict[str, int | None],
 ) -> bool:
-    if _subfolder_has_safetensors(files, subfolder):
+    if _subfolder_has_weights(files, subfolder):
         return False
     return (
         base in _SKIP_COMPONENTS
