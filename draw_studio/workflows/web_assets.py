@@ -73,7 +73,7 @@ def sanitize_url(url: str, *, include_scheme: bool = True) -> str:
     return f"{scheme}://{netloc}{path}" if include_scheme else f"{netloc}{path}"
 
 
-_EMBEDDED_URL_RE = re.compile(r"https?://[^\s<>\"'`\u3000-\u303f\uff00-\uffef]+", re.IGNORECASE)
+_EMBEDDED_URL_RE = re.compile(r"https?://[^\s<>\"`\u3000-\u303f\uff00-\uffef]+", re.IGNORECASE)
 _URL_TRAILING_PUNCT = ".,;:!?'\""
 _URL_CLOSERS = {")": "(", "]": "[", "}": "{"}
 

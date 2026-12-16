@@ -108,6 +108,20 @@ def set_stage(studio, job: dict, stage: str) -> None:
 
 
 def start_job_locked(studio, job: dict, session: SessionState | None = None, error: str = "") -> None:
+    if job.get("cancel_pending"):
+        raise RuntimeError(f"任务 {job.get('id')} 已请求取消，等待持久化清理")
+    op_id = queue_state.opt_str_id((job.get("payload") or {}).get("operation_id"))
+    is_op_active = getattr(studio, "is_operation_job_active", None)
+    if op_id and callable(is_op_active):
+        try:
+            active = is_op_active(op_id, str(job["id"]))
+        except Exception as exc:
+            studio.log(f"派发前核对操作任务 {job.get('id')} 所有权失败（暂缓派发）：{redact_secrets(str(exc))}")
+            raise RuntimeError(f"操作任务 {job.get('id')} 所有权核对失败") from exc
+        if active is False:
+            job["cancel_pending"] = True
+            studio._wake_runner_locked()
+            raise RuntimeError(f"操作任务 {job.get('id')} 所有权已失效")
     prev_state = {
         "status": job.get("status"),
         "stage": job.get("stage"),
@@ -256,9 +270,11 @@ def _check_operation_jobs_unlocked(studio, pairs: list[tuple[str, str]]) -> tupl
 
 def run_loop(studio) -> None:
     verified_ordinary_job_id: str | None = None
+    last_cancel_cleanup_fail = 0.0
     try:
         while True:
             check_ordinary: tuple[str, str] | None = None
+            pending_cancel_ids: list[str] = []
             with studio._work:
                 if not studio._running and (not studio._queue or studio._closing):
                     studio._runner = None
@@ -279,38 +295,62 @@ def run_loop(studio) -> None:
                 ):
                     studio._work.wait()
                     continue
-                first = studio._queue[0]
-                if not queue_state.held_only(first["payload"]) and not studio._running and not studio._releasing:
-                    op_id = queue_state.opt_str_id(first["payload"].get("operation_id"))
-                    if (
-                        op_id
-                        and callable(getattr(studio, "is_operation_job_active", None))
-                        and verified_ordinary_job_id != first["id"]
-                    ):
-                        check_ordinary = (op_id, str(first["id"]))
-                    else:
-                        verified_ordinary_job_id = None
-                        try:
-                            studio._start_job_locked(first)
-                        except (RuntimeError, OSError):
+                pending_cancel_ids = [str(j["id"]) for j in studio._queue if j.get("cancel_pending")]
+                runnable_queue = [j for j in studio._queue if not j.get("cancel_pending")]
+                if pending_cancel_ids and (time.monotonic() - last_cancel_cleanup_fail >= 5.0 or not runnable_queue):
+                    pass
+                else:
+                    pending_cancel_ids = []
+                if not pending_cancel_ids:
+                    if not runnable_queue:
+                        studio._work.wait(timeout=5)
+                        continue
+                    first = runnable_queue[0]
+                    if not queue_state.held_only(first["payload"]) and not studio._running and not studio._releasing:
+                        op_id = queue_state.opt_str_id(first["payload"].get("operation_id"))
+                        if (
+                            op_id
+                            and callable(getattr(studio, "is_operation_job_active", None))
+                            and verified_ordinary_job_id != first["id"]
+                        ):
+                            check_ordinary = (op_id, str(first["id"]))
+                        else:
+                            verified_ordinary_job_id = None
+                            try:
+                                studio._start_job_locked(first)
+                            except (RuntimeError, OSError):
+                                studio._work.wait(timeout=5)
+                            continue
+                    if check_ordinary is None:
+                        occupied = studio._releasing | {j["runtime_endpoint"] for j in studio._running.values()}
+                        jobs = [
+                            j
+                            for j in runnable_queue
+                            if queue_state.held_only(j["payload"]) and j["payload"].get("runtime_endpoint") not in occupied
+                        ]
+                        if not jobs:
+                            studio._work.wait()
+                            continue
+                        op_pairs = [
+                            (op_id, str(j["id"]))
+                            for j in jobs
+                            if (op_id := queue_state.opt_str_id(j["payload"].get("operation_id")))
+                        ]
+                        revision = studio._schedule_revision
+            if pending_cancel_ids:
+                had_err = False
+                for jid in pending_cancel_ids:
+                    try:
+                        queue_state.remove_queued(studio, jid)
+                    except (RuntimeError, OSError) as exc:
+                        had_err = True
+                        studio.log(f"重试移除待取消排队任务 {jid} 失败：{redact_secrets(str(exc))}")
+                if had_err:
+                    last_cancel_cleanup_fail = time.monotonic()
+                    with studio._work:
+                        if not studio._closing and all(j.get("cancel_pending") for j in studio._queue):
                             studio._work.wait(timeout=5)
-                        continue
-                if check_ordinary is None:
-                    occupied = studio._releasing | {j["runtime_endpoint"] for j in studio._running.values()}
-                    jobs = [
-                        j
-                        for j in studio._queue
-                        if queue_state.held_only(j["payload"]) and j["payload"].get("runtime_endpoint") not in occupied
-                    ]
-                    if not jobs:
-                        studio._work.wait()
-                        continue
-                    op_pairs = [
-                        (op_id, str(j["id"]))
-                        for j in jobs
-                        if (op_id := queue_state.opt_str_id(j["payload"].get("operation_id")))
-                    ]
-                    revision = studio._schedule_revision
+                continue
             if check_ordinary is not None:
                 changed, had_err = _check_operation_jobs_unlocked(studio, [check_ordinary])
                 if had_err:
@@ -371,7 +411,10 @@ def run_loop(studio) -> None:
                         break
                 if not started:
                     # A paused prestart must not block the next ordinary job from acquiring compute.
-                    next_job = next((j for j in studio._queue if not j["payload"].get("wait_for_gpu")), None)
+                    next_job = next(
+                        (j for j in studio._queue if not j.get("cancel_pending") and not j["payload"].get("wait_for_gpu")),
+                        None,
+                    )
                     if (
                         next_job
                         and not queue_state.held_only(next_job["payload"])

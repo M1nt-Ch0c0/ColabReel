@@ -1,10 +1,11 @@
 import { MessageSquare } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useCallback, useId, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { clamp } from '../../lib/util'
 import { fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { ResizeHandle, syncSavedPanelWidths } from '../../ui/ResizeHandle'
+import type { StashedSlashDraft } from './AgentComposer'
 import { AGENT_COPY as C } from './agentCopy'
 import { AgentSettingsPanel } from './AgentSettingsPanel'
 import { SessionHistoryDrawer } from './SessionHistoryDrawer'
@@ -49,6 +50,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const [modelQuery, setModelQuery] = useState('')
 
   const composerRef = useRef<HTMLTextAreaElement>(null)
+  const stashedSlashDraftRef = useRef<StashedSlashDraft | null>(null)
   const historyBtnRef = useRef<HTMLButtonElement>(null)
   const latestBinding = useRef(binding)
   latestBinding.current = binding
@@ -142,8 +144,28 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   stopRef.current = turn.stop
   hasActiveTurnRef.current = () => turn.hasActiveLocalRequest() || !!writing
 
+  useEffect(() => {
+    stashedSlashDraftRef.current = null
+  }, [session.activeKey])
+
+  useEffect(() => {
+    const stashed = stashedSlashDraftRef.current
+    if (!stashed?.restoreOnClear) return
+    if (input === '') {
+      stashedSlashDraftRef.current = null
+      setInput(stashed.text)
+    } else if (!input.trimStart().startsWith('/')) {
+      stashed.restoreOnClear = false
+    }
+  }, [input, tab])
+
   const selectTab = useCallback((next: AgentTab) => {
     if (tab === next) return
+    if (next !== 'chat' && stashedSlashDraftRef.current?.restoreOnClear) {
+      const stashed = stashedSlashDraftRef.current
+      stashedSlashDraftRef.current = null
+      setInput(stashed.text)
+    }
     dispatch({ type: 'CLEAR_FRESH' })
     if (next === 'chat') setUnread(false)
     dismissPopovers()
@@ -318,6 +340,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   onCommand: (cmd, args) => void handleCommand(cmd, args), onStop: () => void turn.stop(),
                   onSlashOpenChange: setSlashOpen, onModelOpenChange: setModelOpen,
                   onOpenModelPicker: () => { setSlashOpen(false); setModelQuery(''); setModelOpen(true) },
+                  stashedDraftRef: stashedSlashDraftRef,
                 }}
                 scroll={{
                   logRef: scroll.logRef, logContentRef: scroll.logContentRef, jump: scroll.jump,

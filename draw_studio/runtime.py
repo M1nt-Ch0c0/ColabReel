@@ -120,7 +120,7 @@ class Runtime:
         self.studio.recover()
         self.dsh.start_async()
 
-    def shutdown(self, *, drain_timeout: float = 45.0) -> None:
+    def shutdown(self, *, drain_timeout: float = 8.0) -> None:
         # Strict teardown order:
         # 0. Stop admission & broadcast cancel to active runs/turns/jobs immediately.
         # 1. Shut down harness sessions -> drain DSH -> finish draining unblocked session workers
@@ -211,6 +211,7 @@ class Runtime:
 
         sessions_drained = True
         studio_drained = True
+        ops_drained = True
         workflow_drained = True
         studio_err: BaseException | None = None
         hs_timeout = min(15.0, drain_timeout)
@@ -225,7 +226,7 @@ class Runtime:
                 params = inspect.signature(hs_shutdown).parameters
             except (TypeError, ValueError):
                 params = {}
-            if "wait_timeout" in params and drain_timeout != 45.0:
+            if "wait_timeout" in params:
                 hs_res = hs_shutdown(wait_timeout=_remaining(hs_timeout))
             else:
                 hs_res = hs_shutdown()
@@ -262,14 +263,25 @@ class Runtime:
                             ops.shutdown()
                         retry_exec = getattr(ops, "_retry_executor", None) if ops is not None else None
                         if retry_exec is not None and hasattr(retry_exec, "shutdown"):
-                            retry_exec.shutdown(wait=True)
+                            try:
+                                retry_exec.shutdown(wait=False, cancel_futures=True)
+                            except TypeError:
+                                retry_exec.shutdown(wait=False)
+                            me = threading.current_thread()
+                            for thread in list(getattr(retry_exec, "_threads", ())):
+                                if isinstance(thread, threading.Thread) and thread is not me and thread.is_alive():
+                                    thread.join(timeout=_remaining())
+                                    if thread.is_alive():
+                                        ops_drained = False
                     finally:
-                        workflow_drained = _drain_workflow_thread(drain_timeout)
+                        workflow_drained = _drain_workflow_thread(_remaining())
                         still_alive: list[str] = []
                         if not sessions_drained:
                             still_alive.append("harness_sessions")
                         if not studio_drained:
                             still_alive.append("studio")
+                        if not ops_drained:
+                            still_alive.append("operations")
                         if not workflow_drained:
                             still_alive.append("workflow_engine")
                         if studio_err is not None:

@@ -1326,7 +1326,9 @@ def _remove_queued_locked(
                 studio._grab_plan = prev_grab_plan
                 studio._grab_canceled = prev_grab_canceled
                 _restore_job_cancel_fields(job, saved_fields)
+                job["cancel_pending"] = True
                 studio._queue.insert(idx, job)
+                studio._wake_runner_locked()
                 raise
             studio._wake_runner_locked()
             to_clean = [job_id]
@@ -1358,12 +1360,15 @@ def reconcile_operation_queue(
         return []
     with studio._lock:
         candidates = [
-            (op_id, str(j["id"]))
+            (op_id, str(j["id"]), bool(j.get("cancel_pending")))
             for j in studio._queue
             if (op_id := opt_str_id(j["payload"].get("operation_id")))
         ]
     stale_ids: list[str] = []
-    for op_id, jid in candidates:
+    for op_id, jid, cancel_pending in candidates:
+        if cancel_pending:
+            stale_ids.append(jid)
+            continue
         try:
             if check(op_id, jid) is False:
                 stale_ids.append(jid)

@@ -1873,6 +1873,20 @@ class StudioV3Tests(unittest.TestCase):
         for secret in leaked_tokens:
             self.assertNotIn(secret, serialized_out)
 
+    def test_w4_p1_03_sanitize_text_urls_strips_query_and_fragment_with_embedded_apostrophe(self) -> None:
+        """W4-P1-03: Embedded apostrophes in URL paths (e.g. O'Brien.jpg?md5=...#frag) still strip queries & fragments."""
+        raw = (
+            "Photo: https://cdn.example.com/O'Brien.jpg?md5=private&expires=1799999999#frag "
+            "and quoted 'https://cdn.example.com/O'Connor.png?sig=secret_2#sec' "
+            "plus css url('https://cdn.example.com/d'art.webp?token=tok_3')"
+        )
+        cleaned = web_assets.sanitize_text_urls(raw)
+        self.assertIn("https://cdn.example.com/O'Brien.jpg", cleaned)
+        self.assertIn("'https://cdn.example.com/O'Connor.png'", cleaned)
+        self.assertIn("url('https://cdn.example.com/d'art.webp')", cleaned)
+        for secret in ("md5=", "private", "1799999999", "#frag", "sig=", "secret_2", "#sec", "token=", "tok_3"):
+            self.assertNotIn(secret, cleaned)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(StudioV3Tests)

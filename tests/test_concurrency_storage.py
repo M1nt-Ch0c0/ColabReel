@@ -1604,7 +1604,7 @@ def test_w2a_p0_05_shutdown_calls_colab_close_and_retains_lock_on_hung_writer(tm
 
         assert rt.workflows._closing is True
         assert rt.workflows._cancel_event.is_set() is True
-        assert hung.join_timeouts == [0.05]
+        assert len(hung.join_timeouts) == 1 and 0.0 < hung.join_timeouts[0] <= 0.05
         assert store_closed["called"] is False, "SQLite must NOT be closed while live workflow writer remains!"
 
         # Another worker MUST be blocked from acquiring .studio.lock on the same volume!
@@ -2384,3 +2384,40 @@ def test_3a_p1_08_references_clear_leaves_zero_lnk_hardlinks_or_private_image_by
     references._atomic_link_or_copy(src, dst)
     assert list(tmp_path.glob("*.lnk")) == []
     studio.shutdown()
+
+
+def test_w4_p1_01_default_shutdown_budget_under_10s_and_shared_across_drains(tmp_path):
+    """W4-P1-01: Default shutdown budget is 8.0s (<10s CPA Swarm grace) and shared across interrupt/studio/workflow/ops."""
+    import inspect
+    from draw_studio.runtime import Runtime, ShutdownDrainError
+
+    assert inspect.signature(Runtime.shutdown).parameters["drain_timeout"].default == 8.0
+    assert inspect.signature(Studio.shutdown).parameters["drain_timeout"].default == 8.0
+
+    # Verify hanging interrupt_active + workflow thread are bounded by one shared deadline.
+    release_blocker = threading.Event()
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=pw\ntoken=tok\n", encoding="utf-8")
+    rt = Runtime.open(tmp_path)
+    try:
+        rt.studio.colab.interrupt_active = lambda endpoint=None: release_blocker.wait(timeout=5.0)
+        with rt.studio._work:
+            rt.studio._running["j_hang"] = {"id": "j_hang", "status": "running", "payload": {"mode": "image"}}
+        wf_thread = threading.Thread(target=lambda: release_blocker.wait(timeout=5.0), daemon=True)
+        wf_thread.start()
+        with rt.workflows._lock:
+            rt.workflows._active_thread = wf_thread
+
+        t0 = time.monotonic()
+        with pytest.raises(ShutdownDrainError) as exc_info:
+            rt.shutdown(drain_timeout=0.15)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8, f"shutdown exceeded shared deadline: {elapsed:.2f}s"
+        assert "studio" in str(exc_info.value) and "workflow_engine" in str(exc_info.value)
+    finally:
+        release_blocker.set()
+        with rt.studio._work:
+            rt.studio._running.clear()
+        with rt.workflows._lock:
+            rt.workflows._active_thread = None
+        rt.harness_store.close()

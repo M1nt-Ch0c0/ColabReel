@@ -1,6 +1,6 @@
-import type { ReactNode, RefObject } from 'react'
+import type { MutableRefObject, ReactNode, RefObject } from 'react'
 import type { DshStatus } from '../../../api/types'
-import { AgentComposer } from '../AgentComposer'
+import { AgentComposer, type StashedSlashDraft } from '../AgentComposer'
 import { AgentStatusCapsule } from '../AgentStatusCapsule'
 import { ModelPicker } from '../ModelPicker'
 import type { CommandState, SlashCommand } from '../slashCommands'
@@ -32,13 +32,14 @@ interface AgentComposerBarProps {
   onOpenSettingsTab: () => void
   dsh: DshStatus | null
   banner: ReactNode
+  stashedDraftRef?: MutableRefObject<StashedSlashDraft | null>
 }
 
 export function AgentComposerBar({
   textareaRef, session, images, value, onChange, placeholder, disabled, submitDisabled, busy, stopping,
   commands, commandState, onSubmit, onCommand, onStop, slashOpen, onSlashOpenChange,
   modelOpen, onModelOpenChange, modelQuery, onOpenModelPicker, onOpenHostSettings,
-  onOpenSettingsTab, dsh, banner,
+  onOpenSettingsTab, dsh, banner, stashedDraftRef,
 }: AgentComposerBarProps) {
   return (
     <AgentComposer
@@ -64,6 +65,7 @@ export function AgentComposerBar({
         onSlashOpenChange(openNext)
       }}
       onBeforeSlashOpen={() => onModelOpenChange(false)}
+      stashedDraftRef={stashedDraftRef}
       banner={banner}
       status={
         <>

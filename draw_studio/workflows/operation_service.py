@@ -1361,11 +1361,19 @@ class Operations:
         captured_cancel_reason: str | None = None
         enqueue_exc: Exception | None = None
         with self._op_lock(operation_id):
+            studio_op_jobs: list[tuple[str, bool]] = []
             with studio._lock:
                 if not studio.colab.has_credentials():
                     raise HarnessError("colab_unauthed")
                 if getattr(studio, "_releasing_all", False) or getattr(studio, "_closing", False):
                     raise HarnessError("busy", message="算力正在释放或服务正在关闭，请稍后再提交")
+                if retry:
+                    for qj in studio._queue:
+                        if (qj.get("payload") or {}).get("operation_id") == operation_id:
+                            studio_op_jobs.append((str(qj["id"]), bool(qj.get("cancel_pending"))))
+                    for rj in studio._running.values():
+                        if (rj.get("payload") or {}).get("operation_id") == operation_id:
+                            studio_op_jobs.append((str(rj["id"]), bool(rj.get("cancel_pending"))))
                 if len(studio._queue) + len(captured_targets) > LIMITS["queue_max"]:
                     raise HarnessError("queue_full")
 
@@ -1373,6 +1381,28 @@ class Operations:
                 cur_op, cur_items = self._rows(db, operation_id)
                 cur_by_key = {row["item_key"]: row for row in cur_items}
                 captured_cancel_reason = cur_op.get("cancel_reason")
+                if retry and studio_op_jobs:
+                    active_item_jids = {
+                        row["job_id"] for row in cur_items
+                        if row["state"] in ACTIVE and row.get("job_id")
+                    }
+                    target_prev_jids = {
+                        item["job_id"] for item in captured_targets if item.get("job_id")
+                    }
+                    unresolved = [
+                        jid for jid, cancel_pending in studio_op_jobs
+                        if cancel_pending or jid in target_prev_jids or jid not in active_item_jids
+                    ]
+                    if unresolved:
+                        raise HarnessError(
+                            "busy",
+                            message="已取消的旧任务尚未完成清理，请稍后重试",
+                            details={
+                                "reason": "stale_job_cleanup_pending",
+                                "operation_id": operation_id,
+                                "job_ids": unresolved,
+                            },
+                        )
                 # Revalidate captured item states before reserving IDs.
                 for item in captured_targets:
                     live = cur_by_key.get(item["item_key"])
@@ -1552,8 +1582,11 @@ class Operations:
         # ALL locks (including _op_lock, studio._lock, store.lock) are released before calling studio.cancel_job().
         canceled_jobs = 0
         for jid in active_job_ids:
-            if self.studio.cancel_job(jid):
-                canceled_jobs += 1
+            try:
+                if self.studio.cancel_job(jid):
+                    canceled_jobs += 1
+            except OSError as exc:
+                self.studio.log(f"取消操作任务 {jid} 持久化失败（已在内存中拦截派发，将在恢复或重试前继续清理）：{exc}")
         for jid in dict.fromkeys(unknown_job_ids):
             if jid in active_job_ids:
                 continue

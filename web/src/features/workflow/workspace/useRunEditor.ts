@@ -380,6 +380,24 @@ export function tryRebaseRunEdits(
       }
     }
 
+    if (pendingAssetStepIds && pendingAssetStepIds.size > 0) {
+      const droppedAssetSteps: string[] = []
+      for (const origId of pendingAssetStepIds) {
+        const targetId = idRemap.get(origId) ?? origId
+        const targetStep = steps.find(step => step.id === targetId)
+        if (!targetStep || targetStep.type !== 'asset_input') {
+          droppedAssetSteps.push(origId)
+        }
+      }
+      if (droppedAssetSteps.length > 0) {
+        return {
+          ok: false,
+          message: '待上传素材对应的节点已被远端更改或删除，请点「覆盖保存」或「放弃修改」',
+          stepIds: [...new Set(droppedAssetSteps)],
+        }
+      }
+    }
+
     const mergedValid = validateWorkflowGraph(steps, stepCatalog)
     if (!mergedValid.ok) {
       const localValid = validateWorkflowGraph(local.workflow.steps, stepCatalog)
@@ -472,31 +490,116 @@ function mergeServerAssetFiles(draftWorkflow: WfDef, serverWorkflow: WfDef): WfD
   return changed ? { ...draftWorkflow, steps } : draftWorkflow
 }
 
+function matchesExpectedPostAssetRun(
+  base: { topic: string; workflow: WfDef },
+  refreshed: WfRun,
+  uploadedFilenamesByStep: ReadonlyMap<string, string[]>,
+  uploadedCountByStep: ReadonlyMap<string, number>,
+): boolean {
+  if (refreshed.topic !== base.topic) return false
+  if (
+    refreshed.workflow.name !== base.workflow.name
+    || refreshed.workflow.description !== base.workflow.description
+    || refreshed.workflow.default_topic !== base.workflow.default_topic
+    || !jsonEq(refreshed.workflow.variables ?? {}, base.workflow.variables ?? {})
+  ) {
+    return false
+  }
+  const baseSteps = base.workflow.steps
+  const refreshedSteps = refreshed.workflow.steps
+  if (baseSteps.length !== refreshedSteps.length) return false
+  for (let i = 0; i < baseSteps.length; i++) {
+    const b = baseSteps[i]
+    const r = refreshedSteps[i]
+    if (
+      b.id !== r.id
+      || b.type !== r.type
+      || b.name !== r.name
+      || b.enabled !== r.enabled
+      || b.pause_after !== r.pause_after
+      || !jsonEq(b.position, r.position)
+    ) {
+      return false
+    }
+    const uploadedCount = uploadedCountByStep.get(b.id) ?? 0
+    if (uploadedCount === 0 || b.type !== 'asset_input') {
+      if (!jsonEq(b.config ?? {}, r.config ?? {})) return false
+      continue
+    }
+    const bRest = { ...(b.config ?? {}) }
+    const rRest = { ...(r.config ?? {}) }
+    const bFiles = Array.isArray(bRest.asset_files) ? (bRest.asset_files as string[]) : []
+    const rFiles = Array.isArray(rRest.asset_files) ? (rRest.asset_files as string[]) : []
+    delete bRest.asset_files
+    delete rRest.asset_files
+    if (!jsonEq(bRest, rRest)) return false
+    for (const fn of bFiles) {
+      if (!rFiles.includes(fn)) return false
+    }
+    const added = rFiles.filter(fn => !bFiles.includes(fn))
+    const expectedNames = uploadedFilenamesByStep.get(b.id) ?? []
+    if (expectedNames.length === uploadedCount) {
+      if (added.length !== expectedNames.length) return false
+      for (const fn of expectedNames) {
+        if (!rFiles.includes(fn)) return false
+      }
+    } else if (added.length !== uploadedCount) {
+      return false
+    }
+  }
+  return true
+}
+
 async function flushPendingAssetsForRun(
   runId: string,
   baseRun: WfRun,
   entry: RunCoordinator,
   idRemap?: ReadonlyMap<string, string>,
-): Promise<{ run: WfRun; remaining: Map<string, File[]>; error: unknown; uploadedAny: boolean; refreshed: boolean }> {
+): Promise<{
+  run: WfRun
+  remaining: Map<string, File[]>
+  error: unknown
+  uploadedAny: boolean
+  refreshed: boolean
+  uploadedFilenamesByStep: Map<string, string[]>
+  uploadedCountByStep: Map<string, number>
+}> {
   const remaining = new Map<string, File[]>()
+  const uploadedFilenamesByStep = new Map<string, string[]>()
+  const uploadedCountByStep = new Map<string, number>()
   if (!entry.pendingAssets?.size) {
-    return { run: baseRun, remaining, error: null, uploadedAny: false, refreshed: false }
+    return {
+      run: baseRun, remaining, error: null, uploadedAny: false, refreshed: false,
+      uploadedFilenamesByStep, uploadedCountByStep,
+    }
   }
   const entries = [...entry.pendingAssets.entries()]
   let uploadedAny = false
   let uploadError: unknown = null
   for (const [origStepId, fileList] of entries) {
+    if (!fileList.length) continue
     const targetStepId = idRemap?.get(origStepId) ?? origStepId
     const targetStep = baseRun.workflow.steps.find(step => step.id === targetStepId && step.type === 'asset_input')
-    if (!targetStep || !fileList.length) continue
+    if (!targetStep) {
+      remaining.set(targetStepId, [...fileList])
+      uploadError ??= new ApiError(409, '', 'revision_conflict')
+      continue
+    }
     if (uploadError) {
       remaining.set(targetStepId, [...fileList])
       continue
     }
     for (let i = 0; i < fileList.length; i++) {
       try {
-        await api.wf.uploadAsset(runId, fileList[i], targetStepId)
+        const res = await api.wf.uploadAsset(runId, fileList[i], targetStepId) as { asset?: { filename?: string } } | undefined
         uploadedAny = true
+        uploadedCountByStep.set(targetStepId, (uploadedCountByStep.get(targetStepId) ?? 0) + 1)
+        const fn = res?.asset?.filename
+        if (typeof fn === 'string' && fn) {
+          const list = uploadedFilenamesByStep.get(targetStepId) ?? []
+          list.push(fn)
+          uploadedFilenamesByStep.set(targetStepId, list)
+        }
       } catch (err) {
         remaining.set(targetStepId, fileList.slice(i))
         uploadError = err
@@ -514,7 +617,10 @@ async function flushPendingAssetsForRun(
       /* keep latestRun when refresh fails transiently */
     }
   }
-  return { run: latestRun, remaining, error: uploadError, uploadedAny, refreshed }
+  return {
+    run: latestRun, remaining, error: uploadError, uploadedAny, refreshed,
+    uploadedFilenamesByStep, uploadedCountByStep,
+  }
 }
 
 function createPendingAssetsWriter(runId: string): PendingWrite {
@@ -529,13 +635,49 @@ function createPendingAssetsWriter(runId: string): PendingWrite {
     const currentRun = useStore.getState().wfRun?.id === runId
       ? useStore.getState().wfRun!
       : (await api.wf.run(runId)).run
+    const expectedBase = liveEntry.baseSnapshot ?? { topic: currentRun.topic, workflow: currentRun.workflow }
     const result = await flushPendingAssetsForRun(runId, currentRun, liveEntry)
     if (result.refreshed) {
+      if (
+        !matchesExpectedPostAssetRun(
+          expectedBase,
+          result.run,
+          result.uploadedFilenamesByStep,
+          result.uploadedCountByStep,
+        )
+      ) {
+        liveEntry.pendingAssets = result.remaining.size > 0 ? result.remaining : undefined
+        if (result.remaining.size === 0 && liveEntry.pending.get('assets') === writeAssets) {
+          liveEntry.pending.delete('assets')
+        }
+        liveEntry.pending.delete('config')
+        const localDraftBase = liveEntry.retainedDraft ?? expectedBase
+        const localDraft = {
+          ...localDraftBase,
+          workflow: mergeServerAssetFiles(localDraftBase.workflow, result.run.workflow),
+        }
+        liveEntry.retainedDraft = localDraft
+        if (result.run.editor_revision) liveEntry.acknowledgedRevision = result.run.editor_revision
+        liveEntry.conflict = {
+          local: localDraft,
+          remote: result.run,
+          base: expectedBase,
+        }
+        liveEntry.status = 'conflict'
+        notifyCoordinator(liveEntry)
+        throw new ApiError(409, '', 'revision_conflict')
+      }
       if (result.run.editor_revision) liveEntry.acknowledgedRevision = result.run.editor_revision
       liveEntry.baseSnapshot = { topic: result.run.topic, workflow: result.run.workflow }
     }
     if (result.remaining.size > 0) {
       liveEntry.pendingAssets = result.remaining
+      if (liveEntry.retainedDraft && result.refreshed) {
+        liveEntry.retainedDraft = {
+          ...liveEntry.retainedDraft,
+          workflow: mergeServerAssetFiles(liveEntry.retainedDraft.workflow, result.run.workflow),
+        }
+      }
       liveEntry.status = 'error'
       notifyCoordinator(liveEntry)
       if (result.refreshed && useStore.getState().wfRun?.id === runId) {
@@ -598,11 +740,13 @@ function createConfigWriter(
   const writeConfig: PendingWrite = async () => {
     const liveEntry = getRunCoordinator(runId)
     if (liveEntry.conflict) return
+    const payloadDraft = liveEntry.retainedDraft ?? draft
+    const payloadEditGen = liveEntry.retainedDraft ? liveEntry.editGeneration : editGen
     liveEntry.status = 'saving'
     notifyCoordinator(liveEntry)
     const { run: saved } = await api.wf.update(runId, {
-      topic: draft.topic,
-      workflow: toWorkflowDraftWire(draft.workflow),
+      topic: payloadDraft.topic,
+      workflow: toWorkflowDraftWire(payloadDraft.workflow),
       if_revision: liveEntry.acknowledgedRevision || undefined,
     }).catch(async error => {
       if (error instanceof ApiError && error.code === 'revision_conflict') {
@@ -611,7 +755,7 @@ function createConfigWriter(
           if (remote.editor_revision) liveEntry.acknowledgedRevision = remote.editor_revision
           liveEntry.pending.delete('config')
           liveEntry.conflict = {
-            local: liveEntry.retainedDraft ?? draft,
+            local: liveEntry.retainedDraft ?? payloadDraft,
             remote,
             base: liveEntry.baseSnapshot,
           }
@@ -636,20 +780,20 @@ function createConfigWriter(
       liveEntry.acknowledgedRevision = saved.editor_revision
     }
     liveEntry.baseSnapshot = { topic: saved.topic, workflow: saved.workflow }
-    const isLatestLocal = liveEntry.editGeneration === editGen
+    const isLatestLocal = liveEntry.editGeneration === payloadEditGen
       && (
         !liveEntry.retainedDraft
-        || (liveEntry.retainedDraft.workflow === draft.workflow && liveEntry.retainedDraft.topic === draft.topic)
+        || (liveEntry.retainedDraft.workflow === payloadDraft.workflow && liveEntry.retainedDraft.topic === payloadDraft.topic)
       )
     if (isLatestLocal) {
       liveEntry.retainedDraft = undefined
-      liveEntry.status = nextSettledStatus(liveEntry, true)
     }
+    liveEntry.status = nextSettledStatus(liveEntry, true)
     notifyCoordinator(liveEntry)
 
     if (!isLatestLocal) return
     const latest = useStore.getState().wfRun
-    if (latest?.id !== runId || latest.workflow !== draft.workflow || latest.topic !== draft.topic) return
+    if (latest?.id !== runId) return
     useStore.getState().setWfRun(overlayRetainedShotEdits(saved, liveEntry))
   }
   return writeConfig
@@ -842,6 +986,37 @@ export function useRunEditor(
         if (hasEntryPendingAssets(entry)) {
           const assetResult = await flushPendingAssetsForRun(run.id, saved, entry, idRemap)
           committedRun = assetResult.run
+          const postAssetBase = { topic: saved.topic, workflow: saved.workflow }
+          if (
+            assetResult.refreshed
+            && !matchesExpectedPostAssetRun(
+              postAssetBase,
+              committedRun,
+              assetResult.uploadedFilenamesByStep,
+              assetResult.uploadedCountByStep,
+            )
+          ) {
+            const localDraftBase = entry.retainedDraft ?? postAssetBase
+            const localDraft = {
+              ...localDraftBase,
+              workflow: mergeServerAssetFiles(localDraftBase.workflow, committedRun.workflow),
+            }
+            entry.retainedDraft = localDraft
+            entry.pendingAssets = assetResult.remaining.size > 0 ? assetResult.remaining : undefined
+            entry.pending.delete('config')
+            if (assetResult.remaining.size === 0) entry.pending.delete('assets')
+            if (committedRun.editor_revision) entry.acknowledgedRevision = committedRun.editor_revision
+            entry.baseSnapshot = postAssetBase
+            entry.conflict = {
+              local: localDraft,
+              remote: committedRun,
+              base: postAssetBase,
+            }
+            entry.status = 'conflict'
+            notifyCoordinator(entry)
+            reloadList = true
+            throw new ApiError(409, '', 'revision_conflict')
+          }
           if (assetResult.remaining.size > 0) {
             if (committedRun.editor_revision) entry.acknowledgedRevision = committedRun.editor_revision
             entry.baseSnapshot = { topic: committedRun.topic, workflow: committedRun.workflow }

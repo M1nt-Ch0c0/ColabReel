@@ -1859,3 +1859,67 @@ def test_3a_p1_05_run_prompt_turn_revalidates_preselected_scope_equal_key_withou
         assert answer == "rewritten prompt"
         assert store.get_session(key2) is None
         assert not (profile_home(tmp_path) / "conversations" / key2 / "recent.json").exists()
+
+
+def test_w4_p1_02_cancel_during_gpu_lookup_with_enospc_blocks_dispatch_and_retry(tmp_path):
+    """W4-P1-02: Cancel during held-GPU lookup + ENOSPC invalidates J1 before dispatch and blocks retry until J1 is cleaned."""
+    import errno
+    from draw_studio.generation import queue_state as qs
+
+    with instrumented_operation_env(tmp_path) as (rt, ops, checker):
+        scope = "cr_" + "e" * 32
+        spec = normalize_job({"mode": "image", "prompt": "w4 race", "held_only": True})
+        created = ops.create(scope, "k-w4-enospc-race", spec)
+        op_id = created["operation_id"]
+
+        with patch.object(rt.studio, "_start_runner_locked", return_value=False):
+            approved = ops.approve(op_id, held_only=True)
+        j1 = approved["items"][0]["job_id"]
+        assert j1
+
+        enospc = {"active": True}
+        orig_atomic = qs.atomic_write_json
+
+        def maybe_enospc(*args, **kwargs):
+            if enospc["active"]:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return orig_atomic(*args, **kwargs)
+
+        # Case A: Cancel queued J1 while queue.json write fails with ENOSPC -> J1 is invalidated in memory and cannot dispatch.
+        with patch.object(qs, "atomic_write_json", side_effect=maybe_enospc):
+            ops.cancel(op_id, reason="user_canceled")
+            with rt.studio._work:
+                j1_obj = next(j for j in rt.studio._queue if j["id"] == j1)
+                assert j1_obj.get("cancel_pending") is True
+                with pytest.raises(RuntimeError):
+                    rt.studio._start_job_locked(j1_obj)
+
+            # Case B: Item is already marked 'canceled' in SQLite (e.g. concurrent cancel of 'unknown' reservation
+            # during held-GPU lookup + ENOSPC on studio.cancel_job(j1)):
+            # 1) Even without cancel_pending, start_job_locked revalidates is_job_active and refuses J1.
+            with rt.harness_store.transaction() as db:
+                db.execute("UPDATE operation_items SET state='canceled' WHERE operation_id=? AND job_id=?", (op_id, j1))
+                db.execute("UPDATE operations SET state='canceled', cancel_reason='user_canceled' WHERE operation_id=?", (op_id,))
+            with rt.studio._work:
+                j1_obj.pop("cancel_pending", None)
+                with pytest.raises(RuntimeError):
+                    rt.studio._start_job_locked(j1_obj)
+                assert j1_obj.get("cancel_pending") is True
+
+            # 2) Retry while J1 is still uncleaned in Studio MUST fail closed with 409 busy (stale_job_cleanup_pending).
+            with pytest.raises(HarnessError) as retry_err:
+                ops.retry(op_id, held_only=True)
+            assert retry_err.value.code == "busy"
+            assert retry_err.value.details.get("reason") == "stale_job_cleanup_pending"
+            with rt.studio._lock:
+                assert [j["id"] for j in rt.studio._queue] == [j1]
+
+        # Once disk space recovers, retry reconciles J1 out of Studio queue and submits only J2.
+        enospc["active"] = False
+        with patch.object(rt.studio, "_start_runner_locked", return_value=False):
+            retried = ops.retry(op_id, held_only=True)
+        j2 = retried["items"][0]["job_id"]
+        assert j2 and j2 != j1
+        with rt.studio._lock:
+            assert [j["id"] for j in rt.studio._queue] == [j2]
+        assert checker.violations == []

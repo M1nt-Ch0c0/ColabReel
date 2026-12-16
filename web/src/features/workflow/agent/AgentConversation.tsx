@@ -1,10 +1,11 @@
 import { Eye } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import type { RefObject, UIEvent } from 'react'
+import type { MutableRefObject, RefObject, UIEvent } from 'react'
 import type {
   AgentCommandCall, AgentRunRequest, AgentSession, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate, WfStep,
 } from '../../../api/types'
 import { instant, quick, springSmall } from '../../../ui/motion'
+import type { StashedSlashDraft } from '../AgentComposer'
 import { AGENT_COPY as C, relativeTime, type ErrorAction, type Suggestion } from '../agentCopy'
 import type { PendingAction } from '../SessionHistoryDrawer'
 import type { CommandState, SlashCommand } from '../slashCommands'
@@ -66,6 +67,7 @@ export interface AgentConversationProps {
     onSlashOpenChange: (open: boolean) => void
     onModelOpenChange: (open: boolean) => void
     onOpenModelPicker: () => void
+    stashedDraftRef?: MutableRefObject<StashedSlashDraft | null>
   }
   scroll: {
     logRef: RefObject<HTMLDivElement | null>
@@ -251,6 +253,7 @@ export function AgentConversation({
         onOpenModelPicker={composer.onOpenModelPicker}
         onOpenHostSettings={actions.onOpenHostSettings}
         onOpenSettingsTab={actions.onOpenSettingsTab}
+        stashedDraftRef={composer.stashedDraftRef}
         dsh={dsh}
         banner={
           <AgentPendingBanner

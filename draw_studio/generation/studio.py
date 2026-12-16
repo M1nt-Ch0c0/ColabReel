@@ -447,7 +447,7 @@ class Studio:
             raise
         return True
 
-    def shutdown(self, *, drain_timeout: float = 45.0) -> bool:
+    def shutdown(self, *, drain_timeout: float = 8.0) -> bool:
         """Flush state and join runner, job, grab, release, callback, and Colab refresh threads cleanly before exit."""
         drain_timeout = max(0.0, float(drain_timeout))
         deadline = time.monotonic() + drain_timeout
@@ -467,9 +467,21 @@ class Studio:
         begin_close = getattr(self.colab, "begin_close", None)
         if callable(begin_close):
             begin_close()
-        if interrupt:
-            self.colab.interrupt_active()
         drained = True
+        if interrupt:
+            rem_interrupt = min(2.0, max(0.0, deadline - time.monotonic()))
+            if rem_interrupt > 0:
+                interrupt_thread = threading.Thread(
+                    target=self.colab.interrupt_active,
+                    name="colab-shutdown-interrupt",
+                    daemon=True,
+                )
+                interrupt_thread.start()
+                interrupt_thread.join(timeout=rem_interrupt)
+                if interrupt_thread.is_alive():
+                    drained = False
+            else:
+                drained = False
         if isinstance(runner, threading.Thread) and runner is not me and runner.is_alive():
             remaining = max(0.0, deadline - time.monotonic())
             runner.join(timeout=remaining)
@@ -535,8 +547,7 @@ class Studio:
                 except (TypeError, ValueError):
                     close_params = {}
                 if "timeout" in close_params:
-                    close_timeout = min(5.0, remaining) if drain_timeout == 45.0 else remaining
-                    colab_res = colab_close(timeout=close_timeout)
+                    colab_res = colab_close(timeout=remaining)
                 else:
                     colab_res = colab_close()
                 if colab_res is False:

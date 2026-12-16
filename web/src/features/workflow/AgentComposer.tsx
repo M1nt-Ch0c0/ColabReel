@@ -1,6 +1,6 @@
 import { ArrowUp, Square } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode, type RefObject } from 'react'
 import { useStore } from '../../store/store'
 import { useDismissibleLayer } from '../../ui/useDismissiblePopover'
 import { AGENT_COPY as C } from './agentCopy'
@@ -11,6 +11,11 @@ import {
   disabledReason, parseSlash, rankCommands, readRecentCommands, recordRecentCommand,
   type CommandState, type SlashCommand,
 } from './slashCommands'
+
+export interface StashedSlashDraft {
+  text: string
+  restoreOnClear: boolean
+}
 
 export interface AgentComposerProps {
   textareaRef: RefObject<HTMLTextAreaElement | null>
@@ -34,6 +39,7 @@ export interface AgentComposerProps {
   suppressSlashAutoOpen?: boolean
   onSlashOpenChange: (open: boolean) => void
   onBeforeSlashOpen?: () => void
+  stashedDraftRef?: MutableRefObject<StashedSlashDraft | null>
 }
 
 function nextEnabledIndex(items: readonly SlashMenuItem[], start: number, step: 1 | -1): number {
@@ -49,13 +55,16 @@ export function AgentComposer({
   textareaRef, value, session, images, onChange, placeholder, disabled, submitDisabled = false, busy, stopping,
   commands, commandState, onSubmit, onCommand, onStop, status, banner,
   slashOpen, suppressSlashAutoOpen = false, onSlashOpenChange, onBeforeSlashOpen,
+  stashedDraftRef: externalStashedDraftRef,
 }: AgentComposerProps) {
   const toast = useStore(s => s.toast)
   const slashId = useId()
   const formRef = useRef<HTMLFormElement>(null)
   const slashTriggerRef = useRef<HTMLButtonElement>(null)
   const openedByButtonRef = useRef(false)
-  const stashedDraftRef = useRef<{ text: string; restoreOnClear: boolean } | null>(null)
+  const fallbackStashedDraftRef = useRef<StashedSlashDraft | null>(null)
+  const stashedDraftRef = externalStashedDraftRef ?? fallbackStashedDraftRef
+  const prevSessionRef = useRef(session)
   const dismissedRef = useRef(false)
   const prevSlashOpenRef = useRef(slashOpen)
   const [caret, setCaret] = useState(value.length)
@@ -73,8 +82,11 @@ export function AgentComposer({
   useEffect(() => {
     setDismissedSync(false)
     openedByButtonRef.current = false
-    stashedDraftRef.current = null
-  }, [session, setDismissedSync])
+    if (prevSessionRef.current !== session) {
+      prevSessionRef.current = session
+      stashedDraftRef.current = null
+    }
+  }, [session, setDismissedSync, stashedDraftRef])
 
   // Restore any pre-menu draft stashed before completing a button-initiated slash command
   // once command execution clears the temporary '/command' input.
@@ -85,10 +97,10 @@ export function AgentComposer({
       stashedDraftRef.current = null
       onChange(stashed.text)
       setCaret(stashed.text.length)
-    } else {
+    } else if (!value.trimStart().startsWith('/')) {
       stashed.restoreOnClear = false
     }
-  }, [onChange, recentVersion, value])
+  }, [onChange, recentVersion, stashedDraftRef, value])
 
   const parsed = useMemo(() => parseSlash(value, caret), [value, caret])
   const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked && !commandState.previewing
