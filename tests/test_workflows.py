@@ -1480,6 +1480,88 @@ class StudioV3Tests(unittest.TestCase):
             video_reference(cfg, shots, 3)
         self.assertEqual(video_reference(cfg, shots, 3, allow_previous_fallback=True)["video_round_id"], "002")
 
+    def test_web_assets_reports_wikimedia_api_error_in_a_successful_http_response(self) -> None:
+        # Action API reports failures in JSON even when the transport succeeded.
+        payload = b'{"error":{"code":"cirrussearch-too-busy-error","info":"untrusted response detail"}}'
+        with mock.patch.object(web_assets, "fetch_public_bytes", return_value=(payload, "application/json", "")):
+            with self.assertRaisesRegex(RuntimeError, "Wikimedia Commons.*cirrussearch-too-busy-error") as caught:
+                web_assets.search_wikimedia_images("harbor lantern")
+        self.assertNotIn("untrusted response detail", str(caught.exception))
+
+    def test_web_asset_fetch_logs_empty_queries_and_keeps_global_fallback_global(self) -> None:
+        run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {"name": "Gallery fallback", "steps": [
+                {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                {"id": "refs", "type": "web_asset_fetch", "config": {
+                    "scenes_from": "script", "search_query": "harbor", "max_images": 2,
+                }},
+            ]},
+        })
+        long = "white model teen folding paper airplane near harbor"
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [{"index": i, "search_query": long} for i in (1, 2)],
+        })
+        candidate = {"url": "https://commons.example/harbor.png", "source": "wikimedia"}
+        png = make_png(256, 256, (25, 60, 110))
+        with mock.patch.object(web_assets, "search_wikimedia_images", side_effect=lambda q, **_: [candidate] if q == "harbor" else []) as search, \
+             mock.patch.object(web_assets, "fetch_public_bytes", return_value=(png, "image/png", candidate["url"])):
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual([c.args[0] for c in search.call_args_list], [long, "teen folding paper airplane", "harbor"])
+        image, = done["step_states"]["refs"]["output"]["images"]
+        self.assertNotIn("scene_index", image)
+        self.assertTrue(any("Wikimedia Commons" in log and "0 张候选图" in log for log in done["logs"]))
+        self.assertTrue(any("Wikimedia Commons" in log and "1 张候选图" in log for log in done["logs"]))
+
+    def test_web_asset_fetch_stops_commons_searches_after_service_overload(self) -> None:
+        run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {"name": "Gallery overload", "steps": [
+                {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                {"id": "refs", "type": "web_asset_fetch", "config": {"scenes_from": "script", "search_query": "harbor"}},
+            ]},
+        })
+        self.wf.update_step_output(run["id"], "script", {
+            "scenes": [{"index": 1, "search_query": "sailboat"}, {"index": 2, "search_query": "pier"}],
+        })
+        failure = b'{"error":{"code":"cirrussearch-too-busy-error"}}'
+        with mock.patch.object(web_assets, "fetch_public_bytes", return_value=(failure, "application/json", "")) as fetch:
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+        self.assertEqual(done["status"], "error")
+        self.assertIn("cirrussearch-too-busy-error", done["step_states"]["refs"]["error"])
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_web_asset_fetch_does_not_keep_trying_a_rate_limited_image_host(self) -> None:
+        import requests
+
+        run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {"name": "Gallery 429", "steps": [
+                {"id": "refs", "type": "web_asset_fetch", "config": {"search_query": "harbor", "max_images": 3}},
+            ]},
+        })
+        urls = ["https://uploads.example/a.png", "https://uploads.example/b.png", "https://thumbs.example/c.png"]
+        candidates = [{"url": url, "source": "wikimedia"} for url in urls]
+        response = requests.Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "10"
+        png = make_png(256, 256, (25, 60, 110))
+
+        def fetch(url, **kwargs):
+            if url.startswith("https://uploads.example/"):
+                raise requests.HTTPError("HTTP 429 Too Many Requests", response=response)
+            return png, "image/png", url
+
+        with mock.patch.object(web_assets, "search_wikimedia_images", return_value=candidates), \
+             mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fetch) as download:
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual([c.args[0] for c in download.call_args_list], [urls[0], urls[2]])
+
     def test_web_assets_search_wikimedia_forwards_transport_and_route(self) -> None:
         """W1-P1-11: search_wikimedia_images forwards transport/route into fetch_public_bytes."""
         from draw_studio.workflows import web_assets

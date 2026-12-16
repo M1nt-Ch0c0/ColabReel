@@ -48,7 +48,7 @@ def exec_llm_script(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> d
         '      "index": 1,\n'
         '      "title": "镜头标题",\n'
         '      "duration_s": 5,\n'
-        '      "search_query": "short English search keywords for white-model pose or scene layout reference",\n'
+        '      "search_query": "2–4 common English subject or location keywords for an image library; omit white model and style phrases",\n'
         '      "keyframe_prompt": "详尽的中文生图关键帧提示词（融合参考构图与角色特征、光线材质、景别）",\n'
         '      "video_prompt": "该镜头的动态运镜、人物动作与情绪变化描述",\n'
         '      "audio_notes": "环境音、拟音、对白或配乐设计"\n'

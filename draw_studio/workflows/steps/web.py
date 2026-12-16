@@ -3,12 +3,27 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
+
+from requests import HTTPError
 
 from ...errors import StepCanceled
 from ...gallery import probe_image_dimensions
 from ...logs import redact_secrets
 from ..definitions import render_template
 from . import extract_json_object, get_scenes, safe_int, template_ctx
+
+
+def _short_commons_query(query: str) -> str:
+    """One fallback for long plain text; preserve custom Commons search syntax."""
+    if not all(c.isalnum() or c.isspace() or c in "-'" for c in query):
+        return ""
+    terms = query.split()
+    if len(terms) <= 4 or any(term.startswith("-") for term in terms):
+        return ""
+    generic = {"white", "model", "reference", "image", "photo", "photography", "the", "a", "an", "of", "in", "with"}
+    narrowed = [term for term in terms if term.casefold() not in generic][:4]
+    return " ".join(narrowed) if len(narrowed) >= 2 else ""
 
 
 def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
@@ -24,6 +39,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
     candidates: list[dict[str, Any]] = []
     page_summary = ""
     search_failures: list[str] = []
+    search_misses: list[str] = []
     transport = getattr(engine.studio, "proxies", None)
 
     if direct_url:
@@ -43,52 +59,66 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 candidates.append(img)
     else:
         scene_list = get_scenes(run, scenes_from) if scenes_from else []
-        if scene_list:
-            query_cache: dict[str, list[dict[str, str]]] = {}
-            for pos, sc in enumerate(scene_list[:6], start=1):
-                if engine._cancel_event.is_set():
-                    raise StepCanceled()
-                sc_idx = safe_int(sc.get("index"), pos, low=1)
-                q = str(sc.get("search_query") or "").strip() or search_query or str(run.get("topic") or "architecture studio reference")
-                if q not in query_cache:
-                    engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索第 {sc_idx} 镜图库：{q[:45]}…")
-                    try:
-                        query_cache[q] = web_assets.search_wikimedia_images(q, limit=10, transport=transport)
-                    except Exception as exc:
-                        query_cache[q] = []
-                        detail = redact_secrets(f"第 {sc_idx} 镜检索「{q[:40]}」失败：{exc}")
-                        search_failures.append(detail)
-                        engine._append_run_log(run, detail)
-                for cand in query_cache[q]:
-                    candidates.append({**cand, "scene_index": sc_idx})
-            if not candidates and search_query and search_query not in query_cache:
-                engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{search_query[:50]}…")
-                try:
-                    first_sc_idx = safe_int(scene_list[0].get("index"), 1, low=1)
-                    for cand in web_assets.search_wikimedia_images(search_query, limit=10, transport=transport):
-                        candidates.append({**cand, "scene_index": first_sc_idx})
-                except Exception as exc:
-                    detail = redact_secrets(f"兜底检索「{search_query[:40]}」失败：{exc}")
-                    search_failures.append(detail)
-                    engine._append_run_log(run, detail)
-        else:
-            queries: list[str] = [search_query] if search_query else [str(run.get("topic") or "architecture studio reference")]
-            for q in queries[:3]:
-                if engine._cancel_event.is_set():
-                    raise StepCanceled()
-                engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{q[:50]}…")
+        topic = str(run.get("topic") or "architecture studio reference")
+        query_cache: dict[str, list[dict[str, str]]] = {}
+        failed_queries: set[str] = set()
+        overloaded = False
+
+        def search(q: str) -> list[dict[str, str]]:
+            nonlocal overloaded
+            if engine._cancel_event.is_set():
+                raise StepCanceled()
+            if overloaded:
+                return []
+            if q not in query_cache:
+                label = redact_secrets(web_assets.sanitize_text_urls(" ".join(q.split())))[:70]
+                engine._set_step_progress(run["id"], step["id"], f"正在检索 Wikimedia Commons：{label}…")
                 try:
                     found = web_assets.search_wikimedia_images(q, limit=10, transport=transport)
-                    candidates.extend(found)
                 except Exception as exc:
-                    detail = redact_secrets(f"检索「{q[:40]}」失败：{exc}")
+                    query_cache[q] = []
+                    failed_queries.add(q)
+                    reason = redact_secrets(web_assets.sanitize_text_urls(str(exc)))[:160]
+                    detail = f"Wikimedia Commons 检索「{label}」失败：{reason}"
                     search_failures.append(detail)
                     engine._append_run_log(run, detail)
+                    overloaded = (
+                        isinstance(exc, web_assets.WikimediaSearchError) and exc.overloaded
+                        or isinstance(exc, HTTPError) and getattr(exc.response, "status_code", None) == 429
+                    )
+                else:
+                    query_cache[q] = found
+                    detail = f"Wikimedia Commons 检索「{label}」：{len(found)} 张候选图"
+                    engine._append_run_log(run, detail)
+                    if not found:
+                        search_misses.append(detail)
+            return query_cache[q]
+
+        def search_with_fallback(q: str) -> list[dict[str, str]]:
+            found = search(q)
+            if found or overloaded or q in failed_queries:
+                return found
+            shorter = _short_commons_query(q)
+            return search(shorter) if shorter else []
+
+        if scene_list:
+            for pos, sc in enumerate(scene_list[:6], start=1):
+                sc_idx = safe_int(sc.get("index"), pos, low=1)
+                q = str(sc.get("search_query") or "").strip() or search_query or topic
+                candidates.extend({**cand, "scene_index": sc_idx} for cand in search_with_fallback(q))
+                if overloaded:
+                    break
+            if not candidates and search_query:
+                # The node-level fallback is a shared reference, not a picture for only scene one.
+                candidates.extend(search_with_fallback(search_query))
+        else:
+            candidates.extend(search_with_fallback(search_query or topic))
 
     if not candidates:
-        if search_failures:
+        diagnostics = (search_failures + search_misses)[:3]
+        if diagnostics:
             raise RuntimeError(
-                f"未从目标网页或检索词找到可用图片（{'；'.join(search_failures[:3])}），请更换网页链接、修改关键词，或暂停后手动上传参考图"
+                f"未从目标网页或检索词找到可用图片（{'；'.join(diagnostics)}），请更换网页链接、修改关键词，或暂停后手动上传参考图"
             )
         raise RuntimeError("未从目标网页或检索词找到可用图片，请更换网页链接、修改关键词，或暂停后手动上传参考图")
 
@@ -150,6 +180,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
 
     saved: list[dict[str, Any]] = []
     download_failures: list[str] = []
+    rate_limited_hosts: set[str] = set()
     adir = engine._assets_dir(run["id"])
     for idx, cand in enumerate(chosen[: max(len(chosen), max_images * 2)]):
         if len(saved) >= max_images:
@@ -158,7 +189,12 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
             raise StepCanceled()
         engine._set_step_progress(run["id"], step["id"], f"下载参考图 {len(saved) + 1}/{max_images}…")
         safe_cand = web_assets.sanitize_url(str(cand.get("url") or ""), include_scheme=False) or redact_secrets(str(cand.get("url") or ""))
+        host: str | None = None
         try:
+            if cand.get("source") == "wikimedia":
+                host = urlsplit(cand["url"]).hostname
+            if host and host in rate_limited_hosts:
+                continue
             img_bytes, _, final_img_url = web_assets.fetch_public_bytes(
                 cand["url"], max_bytes=web_assets.MAX_WEB_IMAGE_BYTES, timeout=30, accept="image/*", transport=transport,
             )
@@ -190,7 +226,10 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 entry["scene_index"] = cand["scene_index"]
             saved.append(entry)
         except Exception as exc:
-            clean_exc = redact_secrets(str(exc))
+            if host and isinstance(exc, HTTPError) and getattr(exc.response, "status_code", None) == 429:
+                # Do not hammer this origin or retry before its Retry-After.
+                rate_limited_hosts.add(host)
+            clean_exc = redact_secrets(web_assets.sanitize_text_urls(str(exc)))
             download_failures.append(clean_exc)
             engine._append_run_log(run, f"跳过无效图片 {safe_cand[:80]}：{clean_exc}")
 

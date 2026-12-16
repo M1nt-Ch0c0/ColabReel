@@ -243,7 +243,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "output_format": "storyboard",
                     "instruction": (
                         "请将主题「{{topic}}」拆解为 {{scene_count}} 个连贯电影镜头。"
-                        "每个镜头给出：title、duration_s、适合检索参考构图/白模的英文 search_query、"
+                        "每个镜头给出：title、duration_s、用于图库检索的英文 search_query（2–4 个常见主体或地点词，不写 white model 或风格描述）、"
                         "结合白模构图与人设外观的中文 keyframe_prompt（清晰注明 图1 参考构图/白模、图2 保持角色人设）、"
                         "video_prompt（镜头运动与表演）以及 audio_notes（环境音/对白/配乐）。"
                     ),

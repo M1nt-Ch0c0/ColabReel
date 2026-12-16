@@ -531,7 +531,7 @@ def fetch_public_bytes(
     """Fetch bounded bytes from a public HTTP(S) URL with per-hop DNS pinning."""
     current_url = url
     base_headers = {
-        "User-Agent": f"DrawStudio/{__version__}",
+        "User-Agent": f"ColabReel/{__version__} (https://github.com/M1nt-Ch0c0/ColabReel)",
         "Accept": accept,
     }
     total_timeout = max(0.5, float(timeout))

@@ -212,6 +212,15 @@ class PageImageExtractor(HTMLParser):
             self.text_parts.append(clean_txt[:200])
 
 
+class WikimediaSearchError(RuntimeError):
+    """An error or overload reported within a successful Action API response."""
+
+    def __init__(self, code: str):
+        self.code = code
+        self.overloaded = code in {"cirrussearch-too-busy-error", "ratelimited", "maxlag"}
+        super().__init__(f"Wikimedia Commons 检索失败（{code}）")
+
+
 def search_wikimedia_images(
     query: str,
     limit: int = 10,
@@ -244,6 +253,13 @@ def search_wikimedia_images(
         route=route,
     )
     data = json.loads(raw.decode("utf-8", errors="replace"))
+    if not isinstance(data, dict):
+        raise WikimediaSearchError("invalid-response")
+    if "error" in data:
+        error = data["error"]
+        code = str(error.get("code") or "") if isinstance(error, dict) else ""
+        # Never put upstream error bodies or user credentials from query URLs in run logs.
+        raise WikimediaSearchError(code if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", code) else "unknown-error")
     pages = (data.get("query") or {}).get("pages") or {}
     out: list[dict[str, str]] = []
     for page in pages.values():
