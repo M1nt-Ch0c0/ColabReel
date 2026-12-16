@@ -69,6 +69,7 @@ WEB_FILES_READ_BY_CORE = {
 REQUIRED_LIGHTWEIGHT_FILES = frozenset({
     "AGENTS.md",
     "README.md",
+    "ruff.toml",
     "docs/harness/tool-catalog.md",
     "docs/harness/ui-motion-spec.md",
     ".agents/install.sh",
@@ -77,6 +78,7 @@ REQUIRED_LIGHTWEIGHT_FILES = frozenset({
     "requirements-ci-browser.txt",
     ".github/workflows/quality.yml",
     ".github/workflows/build-and-deploy.yml",
+    ".github/workflows/browser-weekly.yml",
 })
 
 _CPA_RE = re.compile(r"(?<![A-Za-z0-9_])CPA(?![A-Za-z0-9_])")
@@ -379,6 +381,27 @@ def validate_lightweight_inputs(paths: list[str], root: Path | None = None) -> N
         raise RuntimeError("Lightweight CI scope validation failed:\n" + "\n".join(violations))
 
 
+def validate_branch_flow(base_ref: str, head_ref: str) -> list[str]:
+    """Enforce branch promotion policy: main <- dev <- feature/* | fix/* (hotfix/* may target main directly)."""
+    base = (base_ref or "").strip()
+    head = (head_ref or "").strip()
+    if not base or not head:
+        return []
+    if base == "main":
+        if head == "dev" or (head.startswith("hotfix/") and len(head) > len("hotfix/")):
+            return []
+        return [
+            f"Branch policy violation: PRs targeting `main` must come from `dev` or `hotfix/*`, got `{head}`."
+        ]
+    if base == "dev":
+        if head == "main" or any(head.startswith(prefix) and len(head) > len(prefix) for prefix in ("feature/", "fix/", "hotfix/")):
+            return []
+        return [
+            f"Branch policy violation: PRs targeting `dev` must come from `feature/*`, `fix/*`, `hotfix/*`, or `main`, got `{head}`."
+        ]
+    return []
+
+
 def classify_paths(paths: list[str]) -> dict[str, bool]:
     if not paths:
         return {"run_build": True, "run_core": True, "run_ml": True, "run_image": True, "run_browser": False}
@@ -392,10 +415,12 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
         parts = PurePosixPath(path).parts
         if is_doc_or_meta(path) or is_browser_test(path) or path == "requirements-ci-browser.txt":
             continue
-        if path in UPSTREAM_PATHS:
+        if path in UPSTREAM_PATHS or path == "ruff.toml":
             run_core = True
         elif path == ".github/workflows/build-and-deploy.yml":
             run_image = True
+        elif path == ".github/workflows/browser-weekly.yml":
+            continue
         elif path == ".github/scripts/verify_contracts.py":
             run_build = True
         elif is_ci_infra(path):
@@ -471,7 +496,14 @@ def select_checks(
     include_browser: bool = False,
     ref: str = "",
     skip_image: bool = False,
+    base_ref: str = "",
+    head_ref: str = "",
 ) -> dict[str, bool]:
+    if event == "pull_request":
+        branch_errors = validate_branch_flow(base_ref, head_ref)
+        if branch_errors:
+            raise RuntimeError("\n".join(branch_errors))
+
     is_tag = ref.startswith("refs/tags/")
     if include_browser or is_tag or event in {"workflow_call", "workflow_dispatch"}:
         return {
@@ -505,9 +537,19 @@ def main():
     event = os.environ.get("GITHUB_EVENT_NAME", "pull_request")
     base = os.environ.get("BASE_SHA", "")
     ref = os.environ.get("GITHUB_REF", "")
+    base_ref = os.environ.get("BASE_REF", "")
+    head_ref = os.environ.get("HEAD_REF", "")
     include_browser = os.environ.get("INCLUDE_BROWSER", "").lower() == "true"
     skip_image = os.environ.get("SKIP_IMAGE", "").lower() == "true"
-    flags = select_checks(event, base, include_browser=include_browser, ref=ref, skip_image=skip_image)
+    flags = select_checks(
+        event,
+        base,
+        include_browser=include_browser,
+        ref=ref,
+        skip_image=skip_image,
+        base_ref=base_ref,
+        head_ref=head_ref,
+    )
     summary = ", ".join(f"{k}={str(v).lower()}" for k, v in flags.items())
     print(f"Selected checks ({event}): {summary}")
     output_path = os.environ.get("GITHUB_OUTPUT")

@@ -1003,7 +1003,7 @@ def test_engine_typed_cancel_disabled_upstream_single_step_and_parsers(tmp_path)
         with patch.object(engine, "_run_step", side_effect=lambda _r, st: (executed.append(st["id"]), {"count": 0})[1]):
             engine.start_run(run4["id"], single_step=True)
             deadline = time.monotonic() + 5
-            while (r4 := engine.get_run(run4["id"]))["status"] == "running" and time.monotonic() < deadline:
+            while engine.get_run(run4["id"])["status"] == "running" and time.monotonic() < deadline:
                 time.sleep(0.01)
         assert executed == ["on_step"]
 

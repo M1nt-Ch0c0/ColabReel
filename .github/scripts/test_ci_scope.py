@@ -459,3 +459,48 @@ class ProductScopeTests(unittest.TestCase):
         self.assertNotEqual(first["full_image"], second["full_image"])
         self.assertIn("100001", first["tag"])
         self.assertIn("100002", second["tag"])
+
+    def test_branch_flow_policy_enforces_main_dev_and_hotfix_rules(self):
+        from ci_scope import validate_branch_flow
+
+        # Allowed promotions into main: dev and hotfix/*
+        self.assertEqual(validate_branch_flow("main", "dev"), [])
+        self.assertEqual(validate_branch_flow("main", "hotfix/urgent-crash"), [])
+        # Disallowed direct merges into main
+        for bad_head in ("feature/new-ui", "fix/minor-typo", "chore/cleanup", "hotfix/"):
+            with self.subTest(base="main", head=bad_head):
+                self.assertTrue(validate_branch_flow("main", bad_head))
+                with self.assertRaises(RuntimeError):
+                    select_checks("pull_request", base_ref="main", head_ref=bad_head)
+
+        # Allowed branches into dev: feature/*, fix/*, hotfix/*, main (back-merge)
+        for ok_head in ("feature/new-ui", "fix/minor-typo", "hotfix/urgent-crash", "main"):
+            with self.subTest(base="dev", head=ok_head):
+                self.assertEqual(validate_branch_flow("dev", ok_head), [])
+        # Disallowed branches into dev
+        for bad_head in ("chore/cleanup", "random-branch", "feature/", "fix/"):
+            with self.subTest(base="dev", head=bad_head):
+                self.assertTrue(validate_branch_flow("dev", bad_head))
+                with self.assertRaises(RuntimeError):
+                    select_checks("pull_request", base_ref="dev", head_ref=bad_head)
+
+        # Stacked PRs targeting non-protected working branches are unrestricted
+        self.assertEqual(validate_branch_flow("feature/parent", "feature/child"), [])
+
+    def test_ruff_config_and_weekly_browser_workflow_scope(self):
+        from ci_scope import _parse_yaml_file
+
+        self.assertEqual(
+            classify_paths(["ruff.toml"]),
+            {"run_build": False, "run_core": True, "run_ml": False, "run_image": False, "run_browser": False},
+        )
+        self.assertEqual(
+            classify_paths([".github/workflows/browser-weekly.yml"]),
+            {"run_build": False, "run_core": False, "run_ml": False, "run_image": False, "run_browser": False},
+        )
+        validate_lightweight_inputs([".github/workflows/browser-weekly.yml"], root=ROOT)
+
+        release_wf = _parse_yaml_file(ROOT / ".github" / "workflows" / "build-and-deploy.yml")
+        self.assertIn("verify-tag", release_wf["jobs"])
+        self.assertEqual(release_wf["jobs"]["test"]["needs"], "verify-tag")
+        self.assertEqual(release_wf["jobs"]["build-and-deploy"]["needs"], ["verify-tag", "test"])

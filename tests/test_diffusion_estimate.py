@@ -3,7 +3,7 @@ import pytest
 
 from draw_studio.generation import diffusion_estimate as preview
 from draw_studio.generation.diffusion_estimate import EstimateInput, estimate
-from test_lora_compat import SHA, hub
+from test_lora_compat import SHA, hub  # noqa: F401
 
 
 QWEN = "Qwen/Qwen-Image-2.1"

@@ -1,0 +1,22 @@
+name: Weekly browser regression
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-weekly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
+    with:
+      include_browser: true
+      skip_image: true
+    permissions:
+      contents: read

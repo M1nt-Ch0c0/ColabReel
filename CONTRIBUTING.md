@@ -25,24 +25,32 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 ## 从开发到合并
 
-1. **开发与自审**　从最新的 `origin/main` 建任务分支和独立 worktree。提交后用 `git diff origin/main...HEAD` 自审完整改动，确认文件归属，在正文记录与改动相关的验证。
-2. **开 PR**　以 `main` 为目标分支，填写模板并发起 review。草稿准备好后点「Ready for review」。
+仓库采用 **`main <- dev <- feature/* | fix/*`** 分支流，默认分支为 **`dev`**：
+
+- **日常开发与修复**　从最新的 `origin/dev` 切出 `feature/<slug>` 或 `fix/<slug>` 分支，完成后开 PR 合并到 `dev`。
+- **发版推进**　将 `dev` 通过 PR 合并到 `main`，在 `main` 的提交上打 `v*` 标签触发构建与发布。
+- **紧急热修**　仅 `hotfix/<slug>` 可直接从 `origin/main` 切出并开 PR 合并到 `main`；合入后需开 PR 将 `main` 回合到 `dev`。
+
+步骤如下：
+
+1. **开发与自审**　从对应的上游分支建任务分支和独立 worktree。提交后用 `git diff origin/dev...HEAD`（热修为 `origin/main...HEAD`）自审完整改动，确认文件归属，在正文记录与改动相关的验证。
+2. **开 PR**　日常 PR 目标分支为 `dev`（默认）；仅 `dev` 和 `hotfix/*` 可开向 `main`。填写模板并发起 review，草稿准备好后点「Ready for review」。
 3. **处理反馈**　查看 Conversation、Files changed 的逐行评论和正式评审。采纳的意见关联修复提交和测试，保留原实现的意见写明理由。处理完相应对话后再标为已解决。
 4. **合并**　确认 `PR CI` 通过且必要评审意见已处理后即可合并。
 
 ## 合并检查
 
-`main` 的必过检查仅为 `PR CI`（不强制分支最新、不强制模板正则或机器人评审门禁）。[main 合并规则](.github/rulesets/main-pr-policy.json)
+`main` 与 `dev` 的必过检查均为 `PR CI`（禁止直推、强推或删分支；不强制分支最新、不强制模板正则或机器人评审门禁）。`scope` 阶段同时校验分支流向（进 `main` 仅允许 `dev` 或 `hotfix/*`，进 `dev` 允许 `feature/*`、`fix/*`、`hotfix/*` 或 `main`）。[分支合并规则](.github/rulesets/main-pr-policy.json)
 
 `Product quality` 按改动路径自动选择检查项：
 
 - **仅文档/元数据**（`README.md`、`CONTRIBUTING.md`、`AGENTS.md`、`docs/**/*.md`、`benchmarks/**/*.md`、`.agents/`、PR 模板与 ruleset）：在 `scope` 阶段做差异空白检查与轻量级文档/打包红线校验（跳过构建与测试分片）。
-- **仅前端**（`web/`）：构建生产与 mock 产物、执行 `npm run api:check`、`npm run catalog:check`、`verify_contracts.py`（含真实 `web/dist` 与单文件 `web/dist-mock` 产物检查）以及 `<1.5s` 架构守卫 `tests/test_architecture_guards.py`（若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行 `core`）。
-- **仅核心单测**（普通 `tests/*.py`，不含契约 fixture 与专用 ML 测试）：仅运行 2 分片轻量 `core`（包含 `<1.5s` 架构守卫 `tests/test_architecture_guards.py`，无需等待前端构建，也无需安装 PyTorch 或 Selenium）。
-- **后端生产代码**（`draw_studio/`、`tests/harness_fixture.py`、`tests/http_fixture.py`）：`build` 与 2 分片 `core` 并行执行（`core` 使用合成静态目录，不依赖 `build` 产物）。
-- **H3 / 显存卸载 / Colab Worker 相关**（`draw_studio/colab/{__init__,worker,worker_*,qwen_image,model_registry,h3*,image_offload,memory_planner,diffusion_estimate}.py`、`draw_studio/generation/{diffusion_estimate,worker_bundle}.py`、`requirements-ci.txt` 及专用 ML 测试含 `tests/test_worker_bundle.py`）：额外运行 `ml` 测试套件（专用 ML 测试仅跑 `ml`）。
+- **仅前端**（`web/`）：构建生产与 mock 产物、执行 `npm run api:check`、`npm run catalog:check`、`verify_contracts.py`（含真实 `web/dist` 与单文件 `web/dist-mock` 产物检查）以及架构守卫 `tests/test_architecture_guards.py`（若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行 `core`）。
+- **仅核心单测或 `ruff.toml`**（普通 `tests/*.py`，不含契约 fixture 与专用 ML 测试）：运行轻量 `ruff check` 与 2 分片轻量 `core`（包含架构守卫 `tests/test_architecture_guards.py`，无需等待前端构建，也无需安装 PyTorch 或 Selenium）。
+- **后端生产代码**（`draw_studio/`、`tests/harness_fixture.py`、`tests/http_fixture.py`）：`build` 与 2 分片 `core`（含 `ruff check`）并行执行（`core` 使用合成静态目录，不依赖 `build` 产物）。
+- **H3 / 显存卸载 / Colab Worker 相关**（`draw_studio/colab/{__init__,worker,worker_*,qwen_image,model_registry,h3*,image_offload,memory_planner,diffusion_estimate}.py`、`draw_studio/generation/{diffusion_estimate,worker_bundle}.py`、`requirements-ci.txt` 及专用 ML 测试含 `tests/test_worker_bundle.py`）：额外运行 `ml` 测试套件（专用 ML 测试仅跑 `ml` 与 `ruff check`）。
 - **镜像与部署相关**（`Dockerfile`、`docker-compose.yml`、`requirements.txt`、`app.py`、`deploy/` 等）：在 `scope` 校验打包红线/YAML/systemd 语法，并运行 Docker 镜像构建、`docker compose config -q` 与持久化卷冒烟测试（确认运行时镜像无 `node`/`npm`/`pnpm` 且包含 `ffmpeg`/`ffprobe`）。
-- **Selenium 浏览器测试（`browser`）**：不在普通 PR 或 `push main` 上运行，仅在发版（`v*` tag / `Build, Push to GCP Artifact Registry & Deploy`）时按 4 分片并行执行，或在 Actions 中手动触发 `Product quality` 并勾选 `include_browser` 时运行；使用独立的 `requirements-ci-browser.txt`。修改 `tests/test_web_browser*.py` 或 `requirements-ci-browser.txt` 的 PR 会在 `scope` 自动做轻量级语法、导入符号与依赖清单校验。
+- **Selenium 浏览器测试（`browser`）**：不在普通 PR 或 `push` 上运行，而在以下三种场景按 4 分片并行执行：① 发版打 `v*` 标签（需指向 `main` 上的提交）；② 每周定时巡检（`Weekly browser regression`）；③ Actions 中手动触发并勾选 `include_browser`。修改 `tests/test_web_browser*.py` 或 `requirements-ci-browser.txt` 的 PR 会在 `scope` 自动做轻量级语法、导入符号与依赖清单校验。
 
 ## 本地开发入口
 
@@ -63,6 +71,7 @@ Colab 协议测试用本地 Jupyter Contents 服务和可回放的 kernel 事件
 
 ```bash
 uv pip install --python .venv -r requirements-ci-light.txt
+ruff check app.py draw_studio tests .github/scripts
 npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check

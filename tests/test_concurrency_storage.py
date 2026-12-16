@@ -2299,7 +2299,7 @@ def test_3a_p1_06_trash_reconciliation_and_mutations_refuse_unreadable_metadata(
 
     # Case 3: Genuinely missing trash sidecar (FileNotFoundError) is still stamped conservatively.
     trash_meta.unlink()
-    reopened3 = Store(tmp_path / "out", log)
+    Store(tmp_path / "out", log)
     stamped = json.loads(trash_meta.read_text(encoding="utf-8"))
     assert stamped["deleted_at"] > time.time() - 60
 

@@ -2,10 +2,8 @@
 import asyncio
 import json
 import os
-import shutil
 import sqlite3
 import stat
-import subprocess
 import tempfile
 import threading
 import time
@@ -14,9 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, PropertyMock, patch
-
-import requests
+from unittest.mock import PropertyMock, patch
 
 from draw_studio.logs import redact_secrets
 from draw_studio.workflows import copilot, dsh_daemon, harness_paths as plugins, prompt_rules

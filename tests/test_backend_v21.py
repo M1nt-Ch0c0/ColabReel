@@ -515,7 +515,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
             rep0 = st.refs_report()
             assert len(rep0["items"]) == 1 and rep0["first"]["set"] is True
             it2 = st.add_ref(png2, "upload")
-            it3 = st.add_ref(png3, "upload")
+            st.add_ref(png3, "upload")
             rep1 = st.refs_report()
             assert len(rep1["items"]) == 3 and rep1["max"] == LIMITS["refs_max"]
             assert len(st.ref_blobs()) == 3
