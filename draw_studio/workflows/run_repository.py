@@ -97,6 +97,7 @@ def build_new_run(raw_wf: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
         "status": "draft",
         "current_step_id": None,
         "paused_step_id": "",
+        "paused_step_ids": [],
         "pause_reason": "",
         "error": "",
         "step_states": {st["id"]: pending_step() for st in wf_obj["steps"]},
@@ -167,9 +168,9 @@ def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str
         if affected or removed:
             run.pop("execution_scope", None)
             if run["status"] != "draft" and all(st["status"] in {"done", "skipped"} for st in new_states.values()):
-                run.update(status="done", error="", pause_reason="", paused_step_id="")
+                run.update(status="done", error="", pause_reason="", paused_step_id="", paused_step_ids=[])
             elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
-                run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤", paused_step_id="")
+                run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤", paused_step_id="", paused_step_ids=[])
     return removed
 
 
@@ -302,7 +303,7 @@ def plan_run_start(
         states[sid] = next_state
     if target:
         run["execution_scope"] = {"from_step_id": target, "single_step": single}
-    run.update(status="running", current_step_id=None, error="", pause_reason="", paused_step_id="")
+    run.update(status="running", current_step_id=None, error="", pause_reason="", paused_step_id="", paused_step_ids=[])
     action = "执行工作流"
     if target:
         action = f"单步执行 {target}" if single else f"执行 {target} 及下游步骤"
@@ -424,7 +425,8 @@ class RunRepository:
             for step in workflow.get("steps", ()):
                 if step["id"] not in states:
                     states[step["id"]] = pending_step()
-        data.setdefault("paused_step_id", "")
+        legacy_checkpoint = data.setdefault("paused_step_id", "")
+        data.setdefault("paused_step_ids", [legacy_checkpoint] if legacy_checkpoint else [])
         return data
 
     def write_run(self, run: dict[str, Any], *, touch: bool = True, create: bool = False) -> Path:
@@ -586,12 +588,19 @@ def finish_execution_state(
         status, message = "done", "工作流全部步骤执行完成！"
     else:
         status, message = "paused", run["pause_reason"] or "所选步骤已完成，可继续执行剩余步骤"
+    checkpoint_ids = run.get("paused_step_ids", []) if status == "paused" else []
+    if len(checkpoint_ids) > 1:
+        names = {step["id"]: step["name"] for step in run["workflow"]["steps"]}
+        targets = "、".join(f"「{names[sid]}」" for sid in checkpoint_ids if sid in names)
+        if targets:
+            message = f"已在{targets}后暂停，请检查或编辑结果后继续"
     message = redact_secrets(message)
     run.update(
         status=status,
         error=message if status == "error" else "",
         pause_reason=message if status == "paused" else "",
         paused_step_id=str(run.get("paused_step_id") or "") if status == "paused" else "",
+        paused_step_ids=checkpoint_ids,
         current_step_id=None,
     )
     return message
@@ -687,6 +696,7 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
             run["status"] = "paused"
             run["current_step_id"] = None
             run["paused_step_id"] = ""
+            run["paused_step_ids"] = []
             run["pause_reason"] = "服务重启，工作流已暂停，可点击「继续」恢复执行"
             for sid, state in run.get("step_states", {}).items():
                 if state.get("status") == "running":

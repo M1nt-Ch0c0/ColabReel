@@ -23,7 +23,7 @@ interface RunHeaderProps {
   conflict: RunConflictState | null
   orphanedShotConflicts: ShotEditConflict[]
   logOpen: boolean
-  reviewStepId: string | null
+  reviewStepIds: string[]
   finalRid?: string
   onTopicChange: (value: string) => void
   onFlush: () => void
@@ -38,7 +38,7 @@ interface RunHeaderProps {
 
 export function RunHeader({
   run, topic, done, running, activeProgressText, configSave, conflict, orphanedShotConflicts,
-  logOpen, reviewStepId, finalRid, onTopicChange, onFlush, onResolveConflict,
+  logOpen, reviewStepIds, finalRid, onTopicChange, onFlush, onResolveConflict,
   onDismissOrphanedShots, onToggleLog, onOpenSaveTpl, onAct, onReviewStep, getRevision,
 }: RunHeaderProps) {
   const reduce = useReducedMotion()
@@ -140,19 +140,18 @@ export function RunHeader({
         <div className="warnbox wf-review">
           <Pause size={14} />
           <span>{run.pause_reason}</span>
-          <button
-            className="btn sm"
-            onClick={() => {
-              if (reviewStepId) {
-                onReviewStep(reviewStepId)
-                return
-              }
-              jumpToSection('workflow-details')
-            }}
-          >
-            {C.board.review}
-            <ChevronRight size={13} />
-          </button>
+          {(reviewStepIds.length ? reviewStepIds : [null]).map(stepId => (
+            <button
+              key={stepId ?? 'details'}
+              className="btn sm"
+              onClick={() => stepId ? onReviewStep(stepId) : jumpToSection('workflow-details')}
+            >
+              {reviewStepIds.length > 1
+                ? C.board.reviewStep(run.workflow.steps.find(step => step.id === stepId)?.name ?? '')
+                : C.board.review}
+              <ChevronRight size={13} />
+            </button>
+          ))}
         </div>
       )}
       {run.status === 'error' && run.error && <div className="warnbox bad">{run.error}</div>}

@@ -6199,6 +6199,8 @@ export interface components {
             current_step_id: string | null;
             /** Paused Step Id */
             paused_step_id?: string;
+            /** Paused Step Ids */
+            paused_step_ids?: string[];
             /** Pause Reason */
             pause_reason: string;
             /** Error */

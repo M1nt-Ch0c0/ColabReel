@@ -437,6 +437,7 @@ class WorkflowEngine:
             elif run.get("status") in {"paused", "running"}:
                 run["status"] = "canceled"
                 run["paused_step_id"] = ""
+                run["paused_step_ids"] = []
                 self._append_log_locked(run, "工作流已终止")
                 self._write_run_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
@@ -520,9 +521,14 @@ class WorkflowEngine:
         if self.harness_store and step["type"] in SHOT_LISTS:
             stamp_shots(state, step["type"], replace=True)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
-        if step.get("pause_after") and not run["pause_reason"]:
-            run["pause_reason"] = f"已在「{step['name']}」后暂停，请检查或编辑结果后继续"
-            run["paused_step_id"] = step["id"]
+        if step.get("pause_after"):
+            checkpoint_ids = run["paused_step_ids"]
+            if not checkpoint_ids:
+                # Preserve the first checkpoint as the legacy review target
+                # and use the reason to stop admitting new DAG steps.
+                run["pause_reason"] = f"已在「{step['name']}」后暂停，请检查或编辑结果后继续"
+                run["paused_step_id"] = step["id"]
+            checkpoint_ids.append(step["id"])
 
     def _finish_execution(self, run: dict[str, Any], scope: set[str], graph: WorkflowGraph) -> None:
         message = finish_execution_state(run, scope, graph, canceled=self._cancel_event.is_set())
@@ -575,7 +581,7 @@ class WorkflowEngine:
                 run = self._read_run_locked(run_id, sync_shots=False)
                 if run:
                     message = redact_secrets(f"工作流调度失败：{exc}")
-                    run.update(status="error", error=message, current_step_id=None, paused_step_id="")
+                    run.update(status="error", error=message, current_step_id=None, paused_step_id="", paused_step_ids=[])
                     for state in run["step_states"].values():
                         if state["status"] == "running":
                             state.update(status="error", error=message, finished_at=int(time.time()))

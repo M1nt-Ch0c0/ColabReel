@@ -91,36 +91,40 @@ export function blankWorkflow(): WfDef {
   return { id: '', builtin: false, name: '未命名工作流', description: '', steps: [] }
 }
 
-export function pausedReviewStepId(run?: WfRun): string | null {
-  if (!run || run.status !== 'paused') return null
+export function pausedReviewStepIds(run?: WfRun): string[] {
+  if (!run || run.status !== 'paused') return []
   const steps = run.workflow.steps
-  if (run.paused_step_id && steps.some(s => s.id === run.paused_step_id)) {
-    return run.paused_step_id
+  const isDoneStep = (id: string) =>
+    steps.some(s => s.id === id) && run.step_states[id]?.status === 'done'
+  const checkpointIds = run.paused_step_ids?.filter(isDoneStep)
+  if (checkpointIds?.length) return checkpointIds
+  if (run.paused_step_id && isDoneStep(run.paused_step_id)) {
+    return [run.paused_step_id]
   }
   const byReason = steps.find(
     s => run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`),
   )
-  if (byReason) return byReason.id
+  if (byReason) return [byReason.id]
   const pauseDone = steps.filter(s => s.pause_after && run.step_states[s.id]?.status === 'done')
   if (pauseDone.length) {
-    return pauseDone.reduce((best, s) => {
+    return [pauseDone.reduce((best, s) => {
       const tBest = run.step_states[best.id]?.finished_at ?? 0
       const tCur = run.step_states[s.id]?.finished_at ?? 0
       return tCur >= tBest ? s : best
-    }).id
+    }).id]
   }
   const hasPending = steps.some(s => run.step_states[s.id]?.status === 'pending')
   if (hasPending) {
     const doneSteps = steps.filter(s => run.step_states[s.id]?.status === 'done')
     if (doneSteps.length) {
-      return doneSteps.reduce((best, s) => {
+      return [doneSteps.reduce((best, s) => {
         const tBest = run.step_states[best.id]?.finished_at ?? 0
         const tCur = run.step_states[s.id]?.finished_at ?? 0
         return tCur >= tBest ? s : best
-      }).id
+      }).id]
     }
   }
-  return null
+  return []
 }
 
 export function jumpToSection(id: 'workflow-graph' | 'workflow-details') {
