@@ -710,3 +710,32 @@ def test_non_safetensors_neural_component_withholds_aggregate_estimate(hub):
     assert any("speech_tokenizer" in n for n in result.notes), result.notes
     assert not any("audio_scheduler" in n for n in result.notes), result.notes
     assert len(preview._CACHE) == 0
+
+
+def test_excessive_skipped_index_entries_rejected_and_nested_weights_indexed(hub):
+    """Oversized model_index.json declarations fail fast before component scanning, and
+    _weighted_subfolders pre-indexes nested weight paths in O(F)."""
+    preview._CACHE.clear()
+    repo = "demo/oversized-index"
+    root = f"{repo}/resolve/{SHA}/"
+    hub.repo(repo, files=["model_index.json", "transformer/diffusion_pytorch_model.safetensors"])
+    index_doc = {
+        "_class_name": "DemoModularPipeline",
+        "transformer": ["diffusers", "DemoTransformer", {"subfolder": "transformer"}],
+    }
+    for i in range(preview._MAX_INDEX_ENTRIES + 5):
+        index_doc[f"extra_scheduler_{i}"] = ["diffusers", "FlowScheduler", {"subfolder": f"s{i}"}]
+    hub.docs[root + "model_index.json"] = index_doc
+    with pytest.raises(ValueError, match="超出预估范围"):
+        estimate(image(model=repo))
+
+    indexed = preview._weighted_subfolders(
+        {
+            "speech_tokenizer/sub/pytorch_model.bin": 100,
+            "audio_scheduler/scheduler_config.json": 10,
+            "root.safetensors": 10,
+        }
+    )
+    assert "speech_tokenizer/sub" in indexed
+    assert "speech_tokenizer" in indexed
+    assert "audio_scheduler" not in indexed

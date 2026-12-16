@@ -33,6 +33,7 @@ _MAX_PENDING = 24
 _READERS = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="diffusion-metadata")
 _PENDING = BoundedSemaphore(_MAX_PENDING)
 _MAX_FILES = 48
+_MAX_INDEX_ENTRIES = 64
 
 _ROLE = {
     "transformer": "denoise",
@@ -294,21 +295,27 @@ def _is_modular_index(index_name: str, index: dict, pipeline: str) -> bool:
     )
 
 
-def _subfolder_has_weights(files: dict[str, int | None], subfolder: str) -> bool:
-    prefix = subfolder.rstrip("/") + "/"
-    return any(
-        path.startswith(prefix) and path.lower().endswith(_WEIGHT_FILE_SUFFIXES)
-        for path in files
-    )
+def _weighted_subfolders(files: dict[str, int | None]) -> frozenset[str]:
+    weighted: set[str] = set()
+    for path in files:
+        if "/" not in path or not path.lower().endswith(_WEIGHT_FILE_SUFFIXES):
+            continue
+        parent = path.rsplit("/", 1)[0]
+        while parent and parent not in weighted:
+            weighted.add(parent)
+            if "/" not in parent:
+                break
+            parent = parent.rsplit("/", 1)[0]
+    return frozenset(weighted)
 
 
 def _is_non_weight_component(
     base: str,
     cls_name: str,
     subfolder: str,
-    files: dict[str, int | None],
+    weighted_subfolders: frozenset[str],
 ) -> bool:
-    if _subfolder_has_weights(files, subfolder):
+    if subfolder.rstrip("/") in weighted_subfolders:
         return False
     return (
         base in _SKIP_COMPONENTS
@@ -337,9 +344,11 @@ def _parse_component_declaration(name: str, declaration, *, modular: bool) -> tu
 def _parse_index(
     index_name: str,
     index: dict,
-    files: dict[str, int | None],
+    weighted_subfolders: frozenset[str],
     workflow: str,
 ) -> tuple[str, bool, dict[str, str], dict[str, str], dict[str, str]]:
+    if len(index) > _MAX_INDEX_ENTRIES:
+        raise ValueError("模型组件超出预估范围")
     pipeline = index.get("_class_name")
     if not isinstance(pipeline, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,120}(?:Modular)?Pipeline", pipeline):
         raise ValueError("无法识别 Diffusers 管线，请检查仓库权限或模型索引")
@@ -358,7 +367,7 @@ def _parse_index(
             continue
         lib, cls_name, subfolder = parsed
         base = re.sub(r"_\d+$", "", name)
-        if _is_non_weight_component(base, cls_name, subfolder, files):
+        if _is_non_weight_component(base, cls_name, subfolder, weighted_subfolders):
             continue
         if has_both_h3_denoisers and name in ("transformer", "transformer_ref") and name != preferred_h3_denoiser:
             continue
@@ -406,11 +415,12 @@ def _inspect(
             "需要包含 model_index.json 或 modular_model_index.json 的 Diffusers 扩散管线，单文件或独立语言模型暂不支持"
         )
 
+    weighted_subfolders = _weighted_subfolders(files)
     parsed_index: tuple[str, bool, dict[str, str], dict[str, str], dict[str, str]] | None = None
     last_error: ValueError | None = None
     for index_name in candidates:
         try:
-            parsed_index = _parse_index(index_name, config(index_name), files, workflow)
+            parsed_index = _parse_index(index_name, config(index_name), weighted_subfolders, workflow)
             break
         except ValueError as exc:
             last_error = exc
