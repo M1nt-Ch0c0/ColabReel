@@ -33,6 +33,11 @@ log = logging.getLogger(__name__)
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_BRIDGE_IMAGES_BYTES = 10 * 1024 * 1024
 HELLO_TIMEOUT_SECONDS = 10.0
+# Host turns: allowed silence between host events, and the absolute cap for one turn.
+TURN_IDLE_SECONDS = 180.0
+TURN_MAX_SECONDS = 1800.0
+# Hosts get a slightly later hard cap so the studio always stops the turn first with a valid cancel.
+HOST_DEADLINE_MARGIN_SECONDS = 30.0
 
 
 def _ensure_not_in_event_loop(method: str) -> None:
@@ -44,7 +49,13 @@ def _ensure_not_in_event_loop(method: str) -> None:
 
 
 class TurnDeadline:
-    """Deadline tracker that pauses elapsed time while waiting on interactive questions."""
+    """Idle deadline with an optional absolute cap for one host turn.
+
+    ``timeout_seconds`` is the allowed silence between host events: ``touch()`` re-arms it and
+    open tool calls (``tool_started``/``tool_finished``) suspend it. ``max_seconds`` caps the
+    whole turn regardless of activity. Waiting on interactive questions pauses both clocks.
+    Without ``touch()`` or ``max_seconds`` it behaves as a single fixed deadline.
+    """
 
     def __init__(
         self,
@@ -52,14 +63,27 @@ class TurnDeadline:
         *,
         grace_seconds: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        max_seconds: float | None = None,
     ) -> None:
         self._clock = clock
-        self._deadline = clock() + max(0.1, float(timeout_seconds)) + max(0.0, float(grace_seconds))
+        self._idle = max(0.1, float(timeout_seconds))
+        self._grace = max(0.0, float(grace_seconds))
+        now = clock()
+        self.started_at = now
+        self._deadline = now + self._idle + self._grace
+        self._max_deadline = (
+            None if max_seconds is None else now + max(self._idle, float(max_seconds)) + self._grace
+        )
         self._paused_at: float | None = None
+        self._open_tools: set[str] = set()
 
     @property
     def paused(self) -> bool:
         return self._paused_at is not None
+
+    @property
+    def open_tools(self) -> int:
+        return len(self._open_tools)
 
     def pause(self) -> None:
         if self._paused_at is None:
@@ -67,16 +91,45 @@ class TurnDeadline:
 
     def resume(self) -> None:
         if self._paused_at is not None:
-            self._deadline += max(0.0, self._clock() - self._paused_at)
+            paused_for = max(0.0, self._clock() - self._paused_at)
+            self._deadline += paused_for
+            if self._max_deadline is not None:
+                self._max_deadline += paused_for
             self._paused_at = None
 
+    def touch(self) -> None:
+        """Record host activity: re-arm the idle window (never shortens it)."""
+        if self._paused_at is None:
+            self._deadline = max(self._deadline, self._clock() + self._idle + self._grace)
+
+    def tool_started(self, call_id: str) -> None:
+        self._open_tools.add(call_id)
+        self.touch()
+
+    def tool_finished(self, call_id: str) -> None:
+        self._open_tools.discard(call_id)
+        self.touch()
+
+    def _effective(self) -> float:
+        idle = float("inf") if self._open_tools else self._deadline
+        return min(idle, self._max_deadline) if self._max_deadline is not None else idle
+
     def remaining(self) -> float:
-        if self._paused_at is not None:
-            return max(0.0, self._deadline - self._paused_at)
-        return self._deadline - self._clock()
+        now = self._paused_at if self._paused_at is not None else self._clock()
+        left = self._effective() - now
+        return max(0.0, left) if self._paused_at is not None else left
 
     def expired(self) -> bool:
-        return not self.paused and self._clock() >= self._deadline
+        return not self.paused and self._clock() >= self._effective()
+
+    def reason(self) -> str:
+        """Which limit tripped: ``max`` for the absolute cap, otherwise ``idle``."""
+        if self._max_deadline is not None and self._clock() >= self._max_deadline:
+            return "max"
+        return "idle"
+
+    def elapsed(self) -> float:
+        return max(0.0, self._clock() - self.started_at)
 
 
 def _normalize_vision_bytes(raw: bytes, *, max_side: int = 1024, quality: int = 85) -> bytes:
@@ -739,7 +792,8 @@ class DshBridge:
         command: dict | None = None,
         provider: str | None = None,
         model: str | None = None,
-        timeout_seconds: float = 180.0,
+        timeout_seconds: float = TURN_IDLE_SECONDS,
+        max_seconds: float = TURN_MAX_SECONDS,
         images=(),
         local_history=(),
         interactive_questions: bool = False,
@@ -749,14 +803,18 @@ class DshBridge:
         bridge = self.ensure_started()
         if cancel.is_set():
             raise HarnessError("turn_stopped")
-        deadline_seconds = max(0.1, float(timeout_seconds))
+        idle_seconds = max(0.1, float(timeout_seconds))
+        cap_seconds = max(idle_seconds, float(max_seconds))
         payload = {
             "session_id": session_id,
             "turn_id": turn_id,
             "message": message,
             "history": history,
             **({"local_history": local_history} if local_history else {}),
-            "timeout_seconds": deadline_seconds,
+            # Hosts treat timeout_seconds as a hard cap; the studio enforces the idle window itself
+            # (stop_turn on silence), so hosts only need a backstop just past the absolute cap.
+            "timeout_seconds": cap_seconds + HOST_DEADLINE_MARGIN_SECONDS,
+            "idle_timeout_seconds": idle_seconds,
             "interactive_questions": interactive_questions,
             **({"context_note": context_note} if context_note else {}),
             **({"command": command} if command else {}),
@@ -788,7 +846,10 @@ class DshBridge:
 
         answer = ""
         waiting: set[str] = set()
-        turn_deadline = deadline or TurnDeadline(deadline_seconds, grace_seconds=2.0, clock=self._clock)
+        turn_deadline = deadline or TurnDeadline(
+            idle_seconds, grace_seconds=2.0, clock=self._clock, max_seconds=cap_seconds,
+        )
+        stats = {"events": 0, "tools": 0, "last": ""}
         try:
             with bridge.bind(editor, emit, cancel, session_id=session_id):
                 frame = {"type": "request", "req_id": req_id, "op": "turn", "payload": payload}
@@ -800,6 +861,11 @@ class DshBridge:
                         self.stop_turn(session_id)
                         raise HarnessError("turn_stopped")
                     if not waiting and turn_deadline.expired():
+                        log.warning(
+                            "Host turn %s timed out (%s limit): elapsed=%.1fs events=%d tools=%d open_tools=%d last=%s",
+                            turn_id, turn_deadline.reason(), turn_deadline.elapsed(), stats["events"],
+                            stats["tools"], turn_deadline.open_tools, stats["last"] or "-",
+                        )
                         self.stop_turn(session_id)
                         raise HarnessError("turn_timeout")
 
@@ -823,6 +889,17 @@ class DshBridge:
                         raise host_disconnected_error()
 
                     kind = ev.get("type")
+                    stats["events"] += 1
+                    tool_name = ev.get("name") if kind in ("tool_call", "tool_result") else None
+                    stats["last"] = f"{kind}:{tool_name}"[:64] if isinstance(tool_name, str) else str(kind or "")[:32]
+                    call_key = ev.get("call_id") if isinstance(ev.get("call_id"), str) else None
+                    if kind == "tool_call" and call_key:
+                        stats["tools"] += 1
+                        turn_deadline.tool_started(call_key)
+                    elif kind == "tool_result" and call_key:
+                        turn_deadline.tool_finished(call_key)
+                    else:
+                        turn_deadline.touch()
                     if kind == "question":
                         if not interactive_questions:
                             self.stop_turn(session_id)

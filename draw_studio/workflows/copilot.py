@@ -560,6 +560,9 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
 
             answer = runtime.dsh.run_turn(editor, key, turn_id, text + "\n\n写作要求\n" + guide,
                                           prior, on_event, cancel, images=images, timeout_seconds=timeout,
+                                          # Prompt rewrites are nested inside host tool RPCs with their own
+                                          # bounded timeout, so keep their total length fixed.
+                                          max_seconds=timeout,
                                           context_note="当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。",
                                           local_history=_direct_history(rows), provider=native_provider,
                                           model=model if native_provider else None)
