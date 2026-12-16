@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import shutil
@@ -116,14 +117,37 @@ def start_job_locked(studio, job: dict, session: SessionState | None = None, err
     }
     prev_phase = studio.phase
     prev_error = studio.error
-    studio._queue.remove(job)
+    prev_index = None
+    for idx, qj in enumerate(studio._queue):
+        if qj is job:
+            prev_index = idx
+            break
+    if prev_index is None:
+        raise RuntimeError(f"任务 {job.get('id')} 不在队列中")
+    del studio._queue[prev_index]
     if session:
         job.update(runtime_endpoint=session.endpoint, runtime_gpu=session.accelerator)
     job.update(status="running", stage="provisioning", started_at=int(time.time()))
     studio._running[job["id"]] = job
     studio.cancel_idle()
     update_running_phase_locked(studio)
-    studio._save_state_locked()
+    try:
+        studio._save_state_locked(strict=True)
+    except Exception as exc:
+        studio._running.pop(job["id"], None)
+        for key, value in prev_state.items():
+            if value is None:
+                job.pop(key, None)
+            else:
+                job[key] = value
+        studio._queue.insert(prev_index, job)
+        if studio._running:
+            update_running_phase_locked(studio)
+        else:
+            studio.set_phase(prev_phase, prev_error)
+        studio._wake_runner_locked()
+        studio.log(f"持久化任务运行状态失败（已回滚到队列）：{redact_secrets(str(exc))}")
+        raise
     thread = threading.Thread(
         target=_run_job_thread,
         args=(studio, job, session, error),
@@ -141,7 +165,7 @@ def start_job_locked(studio, job: dict, session: SessionState | None = None, err
                 job.pop(key, None)
             else:
                 job[key] = value
-        studio._queue.appendleft(job)
+        studio._queue.insert(prev_index, job)
         if studio._running:
             update_running_phase_locked(studio)
         else:
@@ -187,9 +211,54 @@ def job_worker(studio, job: dict, session: SessionState | None, error: str) -> N
             queue_state.dispatch_job_finished(studio, [pending_cb])
 
 
+def _query_held_gpu_sessions(studio) -> dict:
+    held_fn = studio.colab.held_gpu_sessions
+    try:
+        params = inspect.signature(held_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "cancel_check" in params:
+        try:
+            return held_fn(cancel_check=lambda: studio._closing)
+        except TypeError:
+            pass
+    return held_fn()
+
+
+def _check_operation_jobs_unlocked(studio, pairs: list[tuple[str, str]]) -> tuple[bool, bool]:
+    """Reconcile operation-owned queued jobs against SQLite strictly outside Studio locks.
+
+    Returns ``(changed_or_blocked, had_cancel_error)``.
+    """
+    is_op_active = getattr(studio, "is_operation_job_active", None)
+    if not callable(is_op_active) or not pairs:
+        return False, False
+    stale: list[str] = []
+    for op_id, jid in pairs:
+        if studio._closing:
+            return True, False
+        try:
+            if is_op_active(op_id, jid) is False:
+                stale.append(jid)
+        except Exception as exc:
+            studio.log(f"调度前核对操作任务 {jid} 状态失败（保守继续）：{redact_secrets(str(exc))}")
+    if not stale:
+        return False, False
+    had_err = False
+    for jid in stale:
+        try:
+            queue_state.remove_queued(studio, jid)
+        except (RuntimeError, OSError) as exc:
+            had_err = True
+            studio.log(f"移除已失效的操作排队任务 {jid} 失败：{redact_secrets(str(exc))}")
+    return True, had_err
+
+
 def run_loop(studio) -> None:
+    verified_ordinary_job_id: str | None = None
     try:
         while True:
+            check_ordinary: tuple[str, str] | None = None
             with studio._work:
                 if not studio._running and (not studio._queue or studio._closing):
                     studio._runner = None
@@ -212,29 +281,63 @@ def run_loop(studio) -> None:
                     continue
                 first = studio._queue[0]
                 if not queue_state.held_only(first["payload"]) and not studio._running and not studio._releasing:
-                    try:
-                        studio._start_job_locked(first)
-                    except (RuntimeError, OSError):
-                        studio._work.wait(timeout=5)
+                    op_id = queue_state.opt_str_id(first["payload"].get("operation_id"))
+                    if (
+                        op_id
+                        and callable(getattr(studio, "is_operation_job_active", None))
+                        and verified_ordinary_job_id != first["id"]
+                    ):
+                        check_ordinary = (op_id, str(first["id"]))
+                    else:
+                        verified_ordinary_job_id = None
+                        try:
+                            studio._start_job_locked(first)
+                        except (RuntimeError, OSError):
+                            studio._work.wait(timeout=5)
+                        continue
+                if check_ordinary is None:
+                    occupied = studio._releasing | {j["runtime_endpoint"] for j in studio._running.values()}
+                    jobs = [
+                        j
+                        for j in studio._queue
+                        if queue_state.held_only(j["payload"]) and j["payload"].get("runtime_endpoint") not in occupied
+                    ]
+                    if not jobs:
+                        studio._work.wait()
+                        continue
+                    op_pairs = [
+                        (op_id, str(j["id"]))
+                        for j in jobs
+                        if (op_id := queue_state.opt_str_id(j["payload"].get("operation_id")))
+                    ]
+                    revision = studio._schedule_revision
+            if check_ordinary is not None:
+                changed, had_err = _check_operation_jobs_unlocked(studio, [check_ordinary])
+                if had_err:
+                    with studio._work:
+                        if not studio._closing:
+                            studio._work.wait(timeout=5)
+                elif not changed:
+                    verified_ordinary_job_id = check_ordinary[1]
+                continue
+            if op_pairs:
+                changed, had_err = _check_operation_jobs_unlocked(studio, op_pairs)
+                if changed:
+                    if had_err:
+                        with studio._work:
+                            if not studio._closing:
+                                studio._work.wait(timeout=5)
                     continue
-                occupied = studio._releasing | {j["runtime_endpoint"] for j in studio._running.values()}
-                jobs = [
-                    j
-                    for j in studio._queue
-                    if queue_state.held_only(j["payload"]) and j["payload"].get("runtime_endpoint") not in occupied
-                ]
-                if not jobs:
-                    studio._work.wait()
-                    continue
-                revision = studio._schedule_revision
             # Never hold the queue lock across an assignment-list request.
             try:
-                sessions = studio.colab.held_gpu_sessions()
+                sessions = _query_held_gpu_sessions(studio)
                 error = ""
             except Exception as exc:
                 sessions = {}
                 error = f"查询已持有 GPU 失败：{redact_secrets(str(exc))}"
             with studio._work:
+                if studio._closing:
+                    continue
                 if revision != studio._schedule_revision:
                     continue
                 if studio._grab_plan is not None:
@@ -275,13 +378,31 @@ def run_loop(studio) -> None:
                         and not studio._running
                         and not studio._releasing
                     ):
-                        try:
-                            studio._start_job_locked(next_job)
-                        except (RuntimeError, OSError):
+                        next_op_id = queue_state.opt_str_id(next_job["payload"].get("operation_id"))
+                        if (
+                            next_op_id
+                            and callable(getattr(studio, "is_operation_job_active", None))
+                            and verified_ordinary_job_id != next_job["id"]
+                        ):
+                            check_ordinary = (next_op_id, str(next_job["id"]))
+                        else:
+                            verified_ordinary_job_id = None
+                            try:
+                                studio._start_job_locked(next_job)
+                            except (RuntimeError, OSError):
+                                studio._work.wait(timeout=5)
+                            continue
+                    if check_ordinary is None:
+                        # Woken immediately on enqueue/completion. Also notice new external assignments.
+                        studio._work.wait(timeout=15)
+            if check_ordinary is not None:
+                changed, had_err = _check_operation_jobs_unlocked(studio, [check_ordinary])
+                if had_err:
+                    with studio._work:
+                        if not studio._closing:
                             studio._work.wait(timeout=5)
-                        continue
-                    # Woken immediately on enqueue/completion. Also notice new external assignments.
-                    studio._work.wait(timeout=15)
+                elif not changed:
+                    verified_ordinary_job_id = check_ordinary[1]
     finally:
         with studio._work:
             if studio._runner is threading.current_thread():

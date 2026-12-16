@@ -215,13 +215,27 @@ class Store:
         return [folder / n for n in names if (folder / n).exists()]
 
     @staticmethod
-    def _read_meta(path: Path) -> dict:
-        if not path.exists():
-            return {}
+    def _read_meta_strict(path: Path) -> dict:
+        """Read a JSON sidecar strictly for mutations/reconciliation.
+
+        Returns ``{}`` only when ``path`` genuinely does not exist. Raises
+        ``OSError`` or ``ValueError`` (including ``UnicodeDecodeError`` and
+        ``json.JSONDecodeError``) when an existing sidecar is unreadable or invalid.
+        """
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError(f"元数据文件格式无效（非 JSON 对象）：{path.name}")
+        return data
+
+    @staticmethod
+    def _read_meta(path: Path) -> dict:
+        try:
+            return Store._read_meta_strict(path)
+        except (OSError, ValueError):
             return {}
 
     @staticmethod
@@ -394,11 +408,28 @@ class Store:
                     os.replace(rounds_thumb_path, trash_thumb_path)
                 except OSError:
                     pass
-            meta = self._read_meta(trash_meta_path)
+            trash_meta_missing = False
+            try:
+                raw_trash_meta = trash_meta_path.read_text(encoding="utf-8")
+                parsed = json.loads(raw_trash_meta)
+                if not isinstance(parsed, dict):
+                    raise ValueError("metadata is not a JSON object")
+                meta: dict = parsed
+            except FileNotFoundError:
+                trash_meta_missing = True
+                meta = {}
+            except (OSError, ValueError) as exc:
+                self.log(f"回收站作品 #{rid} 元数据不可读或损坏，已跳过修复：{exc}")
+                continue
+
             has_valid_ts = self._valid_deleted_at(meta.get("deleted_at")) is not None
             if rid not in rounds_media and rounds_meta_path.exists():
-                if not trash_meta_path.exists() or not has_valid_ts:
-                    rounds_meta = self._read_meta(rounds_meta_path)
+                if trash_meta_missing or not has_valid_ts:
+                    try:
+                        rounds_meta = self._read_meta_strict(rounds_meta_path)
+                    except (OSError, ValueError) as exc:
+                        self.log(f"作品 #{rid} 原元数据不可读，已跳过回收站元数据合并：{exc}")
+                        continue
                     merged = {**rounds_meta, **meta}
                     ts = self._valid_deleted_at(merged.get("deleted_at")) or now
                     merged["deleted_at"] = ts
@@ -419,17 +450,29 @@ class Store:
                 except OSError:
                     pass
 
-    def job_round_map(self) -> dict[str, str]:
-        """Map persisted ``job_id`` -> committed round ID (prefers live rounds over trash)."""
+    def job_round_map_checked(self) -> tuple[dict[str, str], bool]:
+        """Map persisted ``job_id`` -> committed round ID and report whether any sidecar was unreadable."""
         mapping: dict[str, str] = {}
+        incomplete = False
         with self._lock:
             for folder in (self.trash, self.rounds):
                 media = self._media_in(folder)
                 for rid in sorted(media, key=int):
-                    meta = self._read_meta(folder / f"{rid}.json")
+                    meta_path = folder / f"{rid}.json"
+                    try:
+                        meta = self._read_meta_strict(meta_path)
+                    except (OSError, ValueError) as exc:
+                        incomplete = True
+                        self.log(f"作品 #{rid} 元数据不可读，已保守跳过：{exc}")
+                        continue
                     jid = meta.get("job_id")
                     if isinstance(jid, str) and jid.strip():
                         mapping[jid.strip()] = rid
+        return mapping, incomplete
+
+    def job_round_map(self) -> dict[str, str]:
+        """Map persisted ``job_id`` -> committed round ID (prefers live rounds over trash)."""
+        mapping, _ = self.job_round_map_checked()
         return mapping
 
     def latest(self, kind: str = "") -> dict | None:
@@ -579,7 +622,7 @@ class Store:
             if not self.media_path(rid):
                 return False
             path = self.rounds / f"{rid}.json"
-            meta = self._read_meta(path)
+            meta = self._read_meta_strict(path)
             meta["starred"] = bool(starred)
             self._write_meta(path, meta)
             self._bump()
@@ -611,7 +654,7 @@ class Store:
         trash_meta_path = self.trash / f"{rid}.json"
         rounds_thumb_path = self.rounds / f"{rid}.thumb.jpg"
         trash_thumb_path = self.trash / f"{rid}.thumb.jpg"
-        meta = self._read_meta(rounds_meta_path)
+        meta = self._read_meta_strict(rounds_meta_path)
         meta["deleted_at"] = int(time.time())
         self._write_meta(trash_meta_path, meta)
         moved_thumb = False
@@ -752,7 +795,7 @@ class Store:
                     rounds_meta_path = self.rounds / f"{rid}.json"
                     trash_thumb_path = self.trash / f"{rid}.thumb.jpg"
                     rounds_thumb_path = self.rounds / f"{rid}.thumb.jpg"
-                    meta = self._read_meta(trash_meta_path)
+                    meta = self._read_meta_strict(trash_meta_path)
                     meta.pop("deleted_at", None)
                     self._write_meta(rounds_meta_path, meta)
                     moved_thumb = False

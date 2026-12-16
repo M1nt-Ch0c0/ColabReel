@@ -1977,3 +1977,167 @@ def test_kernel_api_callers_reject_302_redirects_and_keep_delete_404(tmp_path):
     fake_sess.get.return_value = make_resp(302, b'{"email":"spoof@example.com"}')
     with patch.object(client, "create_session", return_value=fake_sess):
         assert backend._fetch_email(SimpleNamespace(token="tok")) == ""
+
+
+def test_3a_p1_01_colab_incomplete_drain_raises_shutdown_drain_error_and_blocks_late_session_mutation(tmp_path, monkeypatch):
+    import asyncio
+    import time
+    from draw_studio.runtime import (
+        ShutdownDrainError,
+        _RETAINED_VOLUME_LOCKS,
+        _RETAINED_VOLUME_LOCKS_GUARD,
+        open_runtime,
+    )
+
+    # 1. Late _save_session / _forget_endpoint after close() MUST NEVER mutate a replacement owner's sessions.
+    vol1 = tmp_path / "late_session_guard"
+    vol1.mkdir()
+    backend_old = client.ColabBackend(vol1, lambda _m: None)
+    old_sess = _make_session("https://old.invalid")
+    old_sess.endpoint = "ep-old"
+    backend_old._save_session(old_sess)
+    assert backend_old.close(timeout=1.0) is True
+
+    # Replacement owner opens the same volume and saves a replacement session.
+    backend_new = client.ColabBackend(vol1, lambda _m: None)
+    new_sess = _make_session("https://new.invalid")
+    new_sess.endpoint = "ep-old"
+    backend_new._save_session(new_sess)
+
+    # Old closed backend attempts late _forget_endpoint and _save_session -> BOTH must be no-ops!
+    backend_old._forget_endpoint("ep-old")
+    backend_old._save_session(old_sess)
+    stored = backend_new._local_sessions()
+    assert stored["colab-studio"].url == "https://new.invalid"
+
+    # 2. Delayed session-store removal past close() timeout returns False -> Runtime.shutdown() raises
+    #    ShutdownDrainError -> open_runtime() retains .studio.lock so a second owner cannot take over!
+    vol2 = tmp_path / "colab_drain_lock"
+    vol2.mkdir()
+    secret = vol2 / "secret.env"
+    secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+
+    rt = Runtime.open(vol2)
+    rt.colab.token_path.write_text("{}", encoding="utf-8")
+    rt.colab._save_session(old_sess)
+
+    in_remove = threading.Event()
+    release_remove = threading.Event()
+    orig_remove = rt.colab._store.remove
+
+    def slow_remove(name: str):
+        in_remove.set()
+        assert release_remove.wait(5.0)
+        return orig_remove(name)
+
+    fake_cloud = Mock(spec=client.Client)
+    fake_cloud.session = Mock()
+    fake_cloud.colab_domain = "https://colab.research.google.com"
+    fake_cloud._strip_xssi_prefix.return_value = "{}"
+    fake_cloud.get_consumption_user_info.return_value = SimpleNamespace(
+        paid_compute_units_balance=5.0,
+        consumption_rate_hourly=0.0,
+        assignments_count=0,
+    )
+    fake_cloud.list_assignments.return_value = []
+
+    monkeypatch.setattr(rt.colab, "_client", lambda route=None: fake_cloud)
+    monkeypatch.setattr(rt.colab._store, "remove", slow_remove)
+    orig_shutdown = rt.shutdown
+    monkeypatch.setattr(rt, "shutdown", lambda: orig_shutdown(drain_timeout=0.05))
+    orig_store_close = rt.harness_store.close
+
+    retained_before = len(_RETAINED_VOLUME_LOCKS)
+    try:
+        async def run_with_slow_refresh():
+            async with open_runtime(vol2, services=rt):
+                rt.colab.status_report(blocking=False)
+                assert in_remove.wait(3.0)
+
+        with pytest.raises(ShutdownDrainError, match="studio"):
+            asyncio.run(run_with_slow_refresh())
+
+        # Second worker MUST be blocked from acquiring .studio.lock while slow refresh is still alive!
+        async def contender():
+            async with open_runtime(vol2):
+                pass
+
+        with pytest.raises(RuntimeError, match="一个 worker"):
+            asyncio.run(contender())
+    finally:
+        release_remove.set()
+        bg = rt.colab._status_thread
+        if bg is not None:
+            bg.join(timeout=5.0)
+        with _RETAINED_VOLUME_LOCKS_GUARD:
+            extra = _RETAINED_VOLUME_LOCKS[retained_before:]
+            del _RETAINED_VOLUME_LOCKS[retained_before:]
+        for conn in extra:
+            conn.close()
+        orig_store_close()
+
+
+def test_3a_p1_02_shutdown_cancels_colab_retry_backoff_and_bounds_joins(tmp_path, monkeypatch):
+    import time
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+
+    rt = Runtime.open(tmp_path)
+    rt.colab.token_path.write_text("{}", encoding="utf-8")
+
+    # Simulate immediate assignment-list Timeouts in held_gpu_sessions() retry loop.
+    timeout_hit = threading.Event()
+    calls = {"n": 0}
+    fake_cloud = Mock(spec=client.Client)
+    fake_cloud.session = Mock()
+
+    def immediate_timeout():
+        calls["n"] += 1
+        timeout_hit.set()
+        raise requests.exceptions.Timeout("simulated assignment list timeout")
+
+    fake_cloud.list_assignments.side_effect = immediate_timeout
+    monkeypatch.setattr(rt.colab, "_client", lambda route=None: fake_cloud)
+
+    # Enqueue a held_only job so run_loop calls held_gpu_sessions() -> _retry_transient().
+    rt.studio.enqueue(normalize_job({"prompt": "held timeout", "held_only": True}))
+    assert timeout_hit.wait(3.0)
+
+    # shutdown(drain_timeout=0.05) MUST abort retry backoff immediately instead of taking 10.76s!
+    t0 = time.monotonic()
+    rt.shutdown(drain_timeout=0.05)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"shutdown took {elapsed:.2f}s (expected immediate cancel, not full retry backoff!)"
+    assert calls["n"] < 4, f"expected retry backoff to abort early, got {calls['n']} attempts"
+
+    # Also verify Studio.shutdown(drain_timeout=0.05) bounds uninterruptible threads and reports False.
+    hung_dir = tmp_path / "hung_studio"
+    hung_dir.mkdir(exist_ok=True)
+    rt2 = Runtime.open(hung_dir)
+    release_hung = threading.Event()
+    hung_started = threading.Event()
+
+    def stuck_worker():
+        hung_started.set()
+        release_hung.wait(10.0)
+
+    t_hung = threading.Thread(target=stuck_worker, daemon=True)
+    t_hung.start()
+    assert hung_started.wait(2.0)
+    with rt2.studio._work:
+        rt2.studio._job_threads.add(t_hung)
+    try:
+        t1 = time.monotonic()
+        drained = rt2.studio.shutdown(drain_timeout=0.05)
+        elapsed2 = time.monotonic() - t1
+        assert drained is False
+        assert elapsed2 < 0.8, f"bounded Studio.shutdown took {elapsed2:.2f}s"
+    finally:
+        release_hung.set()
+        t_hung.join(timeout=2.0)
+        rt2.harness_store.close()

@@ -62,6 +62,8 @@ class Runtime:
         self.workflows.harness_store = self.harness_store
         self.operations = Operations(self.harness_store, self.studio)
         self.studio.on_job_finished = self.operations.record_terminal
+        if callable(getattr(self.operations, "is_job_active", None)):
+            self.studio.is_operation_job_active = self.operations.is_job_active
         self.dsh = DshWebDaemon(self)
         self.studio.dsh = self.dsh
         self.studio.prompt_turn = partial(run_prompt_turn, self)
@@ -125,6 +127,7 @@ class Runtime:
         # -> stop Studio (incl. Colab background refresh) -> clear callbacks & drain operation executors
         # -> drain/detach WorkflowEngine -> verify all writers exited before closing SQLite.
         drain_timeout = max(0.0, float(drain_timeout))
+        deadline = time.monotonic() + drain_timeout
         studio_work = getattr(self.studio, "_work", None)
         if studio_work is not None:
             with studio_work:
@@ -134,6 +137,9 @@ class Runtime:
                     if not job.get("committing"):
                         job["cancel_requested"] = True
                 self.studio._wake_runner_locked()
+        colab_begin_close = getattr(self.colab, "begin_close", None)
+        if callable(colab_begin_close):
+            colab_begin_close()
         wf_lock = getattr(self.workflows, "_lock", None)
         wf_cancel = getattr(self.workflows, "_cancel_event", None)
         if wf_lock is not None:
@@ -204,9 +210,14 @@ class Runtime:
             return True
 
         sessions_drained = True
+        studio_drained = True
         workflow_drained = True
         studio_err: BaseException | None = None
         hs_timeout = min(15.0, drain_timeout)
+
+        def _remaining(cap: float | None = None) -> float:
+            rem = max(0.0, deadline - time.monotonic())
+            return min(rem, cap) if cap is not None else rem
 
         try:
             hs_shutdown = self.harness_sessions.shutdown
@@ -215,7 +226,7 @@ class Runtime:
             except (TypeError, ValueError):
                 params = {}
             if "wait_timeout" in params and drain_timeout != 45.0:
-                hs_res = hs_shutdown(wait_timeout=hs_timeout)
+                hs_res = hs_shutdown(wait_timeout=_remaining(hs_timeout))
             else:
                 hs_res = hs_shutdown()
             if hs_res is False:
@@ -225,15 +236,27 @@ class Runtime:
                 self.dsh.shutdown()
             finally:
                 try:
-                    sessions_drained = _drain_session_workers(hs_timeout) and sessions_drained
+                    sessions_drained = _drain_session_workers(_remaining(hs_timeout)) and sessions_drained
                 finally:
                     try:
-                        self.studio.shutdown()
+                        studio_shutdown = self.studio.shutdown
+                        try:
+                            studio_params = inspect.signature(studio_shutdown).parameters
+                        except (TypeError, ValueError):
+                            studio_params = {}
+                        if "drain_timeout" in studio_params:
+                            studio_res = studio_shutdown(drain_timeout=_remaining())
+                        else:
+                            studio_res = studio_shutdown()
+                        if studio_res is False:
+                            studio_drained = False
                     except BaseException as exc:
                         studio_err = exc
                     try:
                         with self.studio._lock:
                             self.studio.on_job_finished = None
+                            if hasattr(self.studio, "is_operation_job_active"):
+                                self.studio.is_operation_job_active = None
                         ops = getattr(self, "operations", None)
                         if ops is not None and hasattr(ops, "shutdown"):
                             ops.shutdown()
@@ -245,6 +268,8 @@ class Runtime:
                         still_alive: list[str] = []
                         if not sessions_drained:
                             still_alive.append("harness_sessions")
+                        if not studio_drained:
+                            still_alive.append("studio")
                         if not workflow_drained:
                             still_alive.append("workflow_engine")
                         if studio_err is not None:

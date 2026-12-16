@@ -287,6 +287,8 @@ class ColabBackend:
         self._refresh_in_flight: bool = False
         self._status_thread: Optional[threading.Thread] = None
         self._status_client: Optional[Client] = None
+        self._active_clients_lock = threading.Lock()
+        self._active_clients: set[Client] = set()
         self._status_generation = 0
         self._runtime_lock = threading.Lock()
         self._runtimes: dict[str, tuple[SessionState, ColabRuntime]] = {}
@@ -660,13 +662,19 @@ class ColabBackend:
 
     def _save_session(self, session: SessionState) -> None:
         with self._sessions_lock:
+            if self._closed.is_set():
+                return
             self._store.add(session)
 
     def _forget_endpoint(self, endpoint: str) -> None:
-        self._bind_endpoint_route(endpoint, None)
         with self._sessions_lock:
+            if self._closed.is_set():
+                return
+            self._bind_endpoint_route(endpoint, None)
             for name, session in self._store.list().items():
                 if session.endpoint == endpoint:
+                    if self._closed.is_set():
+                        return
                     self._store.remove(name)
 
     def clear_gpu_health(self) -> None:
@@ -743,6 +751,8 @@ class ColabBackend:
             if self._closed.is_set():
                 raise RuntimeError("Colab 服务已关闭")
             for ep in {s.endpoint for s in local.values()} - {a.endpoint for a in assignments}:
+                if self._closed.is_set():
+                    raise RuntimeError("Colab 服务已关闭")
                 self._forget_endpoint(ep)
             name_by_ep = {s.endpoint: s.name for s in local.values()}
             rows = []
@@ -827,8 +837,18 @@ class ColabBackend:
                     self._status_thread = None
                 raise
 
-    def close(self, timeout: float = 5.0) -> None:
-        """Stop background status/credential refreshes and join the tracked refresh thread."""
+    def _register_active_client(self, client: Client) -> None:
+        with self._active_clients_lock:
+            self._active_clients.add(client)
+
+    def _unregister_active_client(self, client: Optional[Client]) -> None:
+        if client is None:
+            return
+        with self._active_clients_lock:
+            self._active_clients.discard(client)
+
+    def begin_close(self) -> None:
+        """Signal shutdown immediately so retry backoffs and in-flight refreshes abort."""
         self._closed.set()
         with self._auth_cond:
             self._auth_generation += 1
@@ -844,24 +864,57 @@ class ColabBackend:
                 pass
         with self._status_lock:
             self._status_generation += 1
-            thread = self._status_thread
             status_client = self._status_client
         _close_client(status_client)
+        with self._active_clients_lock:
+            active_clients = list(self._active_clients)
+            self._active_clients.clear()
+        for active in active_clients:
+            _close_client(active)
+
+    def close(self, timeout: float = 5.0) -> bool:
+        """Stop background status/credential refreshes and join tracked writers within ``timeout``.
+
+        Returns ``True`` if all background refresh/session-store writers exited before the deadline,
+        otherwise ``False``.
+        """
+        self.begin_close()
+        with self._status_lock:
+            thread = self._status_thread
         deadline = time.monotonic() + max(0.0, float(timeout))
+        drained = True
         if thread is not None and thread is not threading.current_thread():
             remaining = max(0.0, deadline - time.monotonic())
             thread.join(timeout=remaining)
-            if not thread.is_alive():
+            if thread.is_alive():
+                drained = False
+            else:
                 with self._status_lock:
                     if self._status_thread is thread:
                         self._status_thread = None
                         self._refresh_in_flight = False
+        with self._status_lock:
+            if self._refresh_in_flight or (
+                self._status_thread is not None
+                and self._status_thread is not threading.current_thread()
+                and self._status_thread.is_alive()
+            ):
+                drained = False
         with self._auth_cond:
             while self._refresh_creds_in_flight:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    drained = False
                     break
                 self._auth_cond.wait(timeout=remaining)
+            if self._refresh_creds_in_flight:
+                drained = False
+        remaining = max(0.0, deadline - time.monotonic())
+        if self._sessions_lock.acquire(timeout=remaining):
+            self._sessions_lock.release()
+        else:
+            drained = False
+        return drained
 
     def status_report(self, force: bool = False, blocking: bool = True) -> dict:
         if not self.has_credentials():
@@ -922,15 +975,22 @@ class ColabBackend:
 
     # ── Session Lifecycle ─────────────────────────────────────────────
 
-    @staticmethod
-    def _sleep_with_cancel(delay: float, cancel_check: Optional[Callable[[], bool]] = None) -> None:
-        slept = 0.0
-        while slept < delay:
-            if cancel_check and cancel_check():
+    def _effective_cancel(self, cancel_check: Optional[Callable[[], bool]] = None) -> Callable[[], bool]:
+        if cancel_check is None:
+            return self._closed.is_set
+        return lambda: self._closed.is_set() or bool(cancel_check())
+
+    def _sleep_with_cancel(self, delay: float, cancel_check: Optional[Callable[[], bool]] = None) -> None:
+        deadline = time.monotonic() + max(0.0, float(delay))
+        while True:
+            if self._closed.is_set() or (cancel_check and cancel_check()):
                 raise JobCanceled("任务已取消")
-            step = min(0.25, delay - slept)
-            time.sleep(step)
-            slept += step
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            step = min(0.05, remaining) if cancel_check is not None else remaining
+            if self._closed.wait(timeout=step):
+                raise JobCanceled("任务已取消")
 
     def _retry_transient(
         self,
@@ -942,14 +1002,15 @@ class ColabBackend:
         cancel_check: Optional[Callable[[], bool]] = None,
         wrap_ruleset: bool = True,
     ) -> Any:
+        effective_cancel = self._effective_cancel(cancel_check)
         total = max(1, int(attempts))
         for attempt in range(1, total + 1):
-            if cancel_check and cancel_check():
+            if effective_cancel():
                 raise JobCanceled("任务已取消")
             try:
                 return fn()
             except Exception as exc:
-                if cancel_check and cancel_check():
+                if effective_cancel():
                     raise JobCanceled("任务已取消") from exc
                 if not _is_transient_network_error(exc):
                     raise
@@ -962,7 +1023,7 @@ class ColabBackend:
                     f"{action}遇到临时网络/代理错误（{redact_secrets(str(exc))[:140]}），"
                     f"{delay:.1f} 秒后第 {attempt + 1}/{total} 次重试…"
                 )
-                self._sleep_with_cancel(delay, cancel_check)
+                self._sleep_with_cancel(delay, effective_cancel)
 
     def _unavailable_error(self, gpu: str, code: int, detail: str) -> RuntimeError:
         if detail:
@@ -979,6 +1040,7 @@ class ColabBackend:
         cancel_check: Optional[Callable[[], bool]] = None,
         retries_override: Optional[int] = None,
     ):
+        effective_cancel = self._effective_cancel(cancel_check)
         nbh = uuid.uuid4()
         retries = (
             max(0, int(retries_override))
@@ -992,20 +1054,22 @@ class ColabBackend:
             lambda: client._get_assignment(nbh, Variant.GPU, accelerator, shape),
             attempts=max(1, retries + 1),
             base_delay=1.5,
-            cancel_check=cancel_check,
+            cancel_check=effective_cancel,
             wrap_ruleset=False,
         )
         if not hasattr(assignment, "token"):
             return assignment
 
         for attempt in range(retries + 1):
-            if cancel_check and cancel_check():
+            if effective_cancel():
                 raise JobCanceled("任务已取消")
             try:
                 return client._post_assignment(
                     nbh, assignment.token, Variant.GPU, accelerator, shape
                 )
             except (ColabRequestError, requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                if effective_cancel():
+                    raise JobCanceled("任务已取消") from exc
                 status = (
                     exc.response.status_code
                     if isinstance(exc, ColabRequestError) and exc.response is not None
@@ -1039,13 +1103,13 @@ class ColabBackend:
                 self.log(
                     f"申请 {gpu_key} 遇到 {reason}，{int(delay)} 秒后进行第 {attempt + 2}/{retries + 1} 次尝试…"
                 )
-                self._sleep_with_cancel(delay, cancel_check)
+                self._sleep_with_cancel(delay, effective_cancel)
                 assignment = self._retry_transient(
                     "申请 Colab 运行时",
                     lambda: client._get_assignment(nbh, Variant.GPU, accelerator, shape),
                     attempts=max(1, retries + 1),
                     base_delay=1.5,
-                    cancel_check=cancel_check,
+                    cancel_check=effective_cancel,
                     wrap_ruleset=False,
                 )
                 if not hasattr(assignment, "token"):
@@ -1061,12 +1125,25 @@ class ColabBackend:
             kernel_id=local.kernel_id if local else None, session_id=local.session_id if local else None,
         )
 
-    def held_gpu_sessions(self) -> dict[str, SessionState]:
+    def held_gpu_sessions(
+        self,
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> dict[str, SessionState]:
         """Resolve only live GPU assignments. This path has no provisioning or replacement step."""
+        effective_cancel = self._effective_cancel(cancel_check)
+        if effective_cancel():
+            raise JobCanceled("任务已取消")
         client = self._client()
+        self._register_active_client(client)
         try:
-            assignments = self._retry_transient("查询已持有 GPU", client.list_assignments)
+            assignments = self._retry_transient(
+                "查询已持有 GPU",
+                client.list_assignments,
+                cancel_check=effective_cancel,
+            )
         finally:
+            self._unregister_active_client(client)
             _close_client(client)
         local = {s.endpoint: s for s in self._local_sessions().values()}
         return {
@@ -1102,14 +1179,19 @@ class ColabBackend:
                 if ak in GPU_MAP and ak not in candidates:
                     candidates.append(ak)
 
+        effective_cancel = self._effective_cancel(cancel_check)
+        if effective_cancel():
+            raise JobCanceled("任务已取消")
+
         accelerator = GPU_MAP[gpu_key]
         active_route: RouteSnapshot | None = route
         client = self._open_client(active_route)
+        self._register_active_client(client)
         try:
             assignments = self._retry_transient(
                 "查询 Colab 运行时列表",
                 client.list_assignments,
-                cancel_check=cancel_check,
+                cancel_check=effective_cancel,
             )
             by_ep = {a.endpoint: a for a in assignments}
             local = self._local_sessions()
@@ -1170,7 +1252,7 @@ class ColabBackend:
 
             for r_idx in range(1, rounds + 1):
                 for p_idx, entry in enumerate(raw_proxies):
-                    if cancel_check and cancel_check():
+                    if effective_cancel():
                         raise JobCanceled("任务已取消")
                     p_label = str(entry[0] or "")
                     hook_or_route = entry[1] if len(entry) > 1 else None
@@ -1180,20 +1262,26 @@ class ColabBackend:
                     try:
                         if isinstance(hook_or_route, RouteSnapshot):
                             slot_route = hook_or_route
+                            self._unregister_active_client(client)
                             _close_client(client)
                             client = None
                             client = self._open_client(slot_route)
+                            self._register_active_client(client)
                             if len(raw_proxies) > 1:
                                 self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(raw_proxies)}）")
                         elif callable(hook_or_route):
+                            self._unregister_active_client(client)
                             _close_client(client)
                             client = None
                             maybe_route = hook_or_route()
                             slot_route = maybe_route if isinstance(maybe_route, RouteSnapshot) else None
                             client = self._open_client(slot_route)
+                            self._register_active_client(client)
                             if len(raw_proxies) > 1:
                                 self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(raw_proxies)}）")
                     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                        if effective_cancel():
+                            raise JobCanceled("任务已取消") from exc
                         last_err = exc
                         slot_idx += len(candidates)
                         if slot_idx < total_slots:
@@ -1207,7 +1295,7 @@ class ColabBackend:
                         ) from exc
 
                     for g_idx, cand_key in enumerate(candidates):
-                        if cancel_check and cancel_check():
+                        if effective_cancel():
                             raise JobCanceled("任务已取消")
                         if on_attempt:
                             on_attempt(cand_key, r_idx, p_label)
@@ -1232,7 +1320,7 @@ class ColabBackend:
                         )
                         try:
                             res = self._assign_with_retries(
-                                client, cand_key, cand_acc, shape, cancel_check=cancel_check, retries_override=per_gpu_retries
+                                client, cand_key, cand_acc, shape, cancel_check=effective_cancel, retries_override=per_gpu_retries
                             )
                         except TooManyAssignmentsError as exc:
                             self._record_gpu_health(cand_key, "error", 412, "活跃实例过多")
@@ -1251,7 +1339,7 @@ class ColabBackend:
                                 shape = None
                                 try:
                                     res = self._assign_with_retries(
-                                        client, cand_key, cand_acc, None, cancel_check=cancel_check, retries_override=per_gpu_retries
+                                        client, cand_key, cand_acc, None, cancel_check=effective_cancel, retries_override=per_gpu_retries
                                     )
                                 except (ColabRequestError, requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc2:
                                     if isinstance(exc2, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
@@ -1344,7 +1432,7 @@ class ColabBackend:
                 if r_idx < rounds and backoff:
                     delay = min(30.0, backoff * 2 ** (r_idx - 1))
                     self.log(f"第 {r_idx}/{rounds} 轮未抢到空闲卡，{delay:g} 秒后开始下一轮轮询…")
-                    self._sleep_with_cancel(delay, cancel_check)
+                    self._sleep_with_cancel(delay, effective_cancel)
 
             proxy_names = " / ".join(str(entry[0]) for entry in raw_proxies if entry and entry[0])
             raise RuntimeError(
@@ -1353,6 +1441,7 @@ class ColabBackend:
                 + f"），目前均无空闲库存（{last_err}）。请稍后重试或勾选更多 GPU。"
             )
         finally:
+            self._unregister_active_client(client)
             _close_client(client)
 
     def refresh_session(self, session: SessionState) -> SessionState:
@@ -1459,8 +1548,9 @@ class ColabBackend:
                         allow_redirects=False,
                     )
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-                if attempt == 0:
-                    time.sleep(0.8)
+                if attempt == 0 and not self._closed.is_set():
+                    if self._closed.wait(timeout=0.8):
+                        return None
                     continue
                 return None
             except (requests.RequestException, OSError):
@@ -1589,10 +1679,11 @@ class ColabBackend:
             session.session_id = sid
             self._save_session(session)
 
+        effective_cancel = self._effective_cancel(cancel_check)
         runtime: Optional[ColabRuntime] = None
         session_route = self._route_for(session)
         for attempt in range(1, 5):
-            if cancel_check and cancel_check():
+            if effective_cancel():
                 raise JobCanceled("任务已取消")
             candidate = ColabRuntime(
                 session.url,
@@ -1621,7 +1712,7 @@ class ColabBackend:
                     candidate.stop(shutdown_kernel=False)
                 except (RuntimeError, OSError):
                     pass
-                if cancel_check and cancel_check():
+                if effective_cancel():
                     raise JobCanceled("任务已取消") from exc
                 if not _is_transient_network_error(exc):
                     raise
@@ -1634,7 +1725,7 @@ class ColabBackend:
                     f"连接 Colab Kernel 遇到临时网络/代理错误（{redact_secrets(str(exc))[:140]}），"
                     f"{delay:.1f} 秒后第 {attempt + 1}/4 次重试…"
                 )
-                self._sleep_with_cancel(delay, cancel_check)
+                self._sleep_with_cancel(delay, effective_cancel)
 
         assert runtime is not None
 

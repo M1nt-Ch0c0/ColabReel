@@ -17,6 +17,7 @@ from .video_reference import probe_reference_video
 
 _REF_ID_RE = re.compile(r"r[A-Za-z0-9_-]{4,32}")
 _REF_BLOB_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}\.bin$")
+_ALIAS_LINK_RE = re.compile(r"^\.(?:reference|last_frame|r[A-Za-z0-9_-]{4,32})\.bin\.[0-9a-f]{12}\.lnk$")
 
 
 def _new_ref_id() -> str:
@@ -124,8 +125,37 @@ def atomic_write_json(
         tmp_path.unlink(missing_ok=True)
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _cleanup_abandoned_links(folder: Path, prefix_name: str | None = None) -> None:
+    """Conservatively unlink abandoned alias hardlink temp files matching our exact pattern."""
+    if not folder.exists():
+        return
+    expected_prefix = f".{prefix_name}." if prefix_name else None
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return
+    for p in entries:
+        name = p.name
+        if expected_prefix is not None and not name.startswith(expected_prefix):
+            continue
+        if _ALIAS_LINK_RE.fullmatch(name):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _atomic_link_or_copy(src: Path, dest: Path) -> None:
     """Publish ``src`` at ``dest`` via same-filesystem hardlink + os.replace (fallback: staged atomic copy)."""
+    if _same_file(src, dest):
+        return
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:12]}.lnk"
     try:
@@ -133,6 +163,8 @@ def _atomic_link_or_copy(src: Path, dest: Path) -> None:
         os.replace(tmp_link, dest)
         return
     except OSError:
+        pass
+    finally:
         tmp_link.unlink(missing_ok=True)
     staged = stage_file(src, dest.parent, prefix=f".{dest.name}.")
     try:
@@ -217,11 +249,27 @@ def read_last_ref_bytes(studio) -> bytes | None:
         return fh.read()
 
 
+def refs_meta_strict(studio) -> dict:
+    """Read refs.json strictly for mutating operations.
+
+    Returns ``{}`` only when ``refs.json`` genuinely does not exist.
+    Raises ``OSError`` or ``ValueError`` (including ``UnicodeDecodeError`` and
+    ``json.JSONDecodeError``) when an existing ``refs.json`` is unreadable or invalid.
+    """
+    try:
+        raw = studio.refs_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("参考图元数据 refs.json 格式无效（非 JSON 对象）")
+    return data
+
+
 def refs_meta(studio) -> dict:
     try:
-        data = json.loads(studio.refs_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+        return refs_meta_strict(studio)
+    except (OSError, ValueError):
         return {}
 
 
@@ -229,8 +277,9 @@ def save_refs_meta_locked(studio, meta: dict) -> None:
     atomic_write_json(studio.refs_path, meta)
 
 
-def _ref_items_with_blobs_locked(studio) -> list[dict]:
-    meta = refs_meta(studio)
+def _ref_items_with_blobs_locked(studio, *, meta: dict | None = None) -> list[dict]:
+    if meta is None:
+        meta = refs_meta(studio)
     raw_items = meta.get("items")
     items: list[dict] = []
     if isinstance(raw_items, list):
@@ -320,20 +369,22 @@ def sync_first_locked(studio, items: list[dict], meta: dict) -> None:
     if items:
         head = items[0]
         head_path = _resolve_item_blob_locked(studio, head["id"], head.get("blob"))
-        if head_path and head_path.exists() and head_path != first_f:
+        if head_path and head_path.exists() and head_path != first_f and not _same_file(head_path, first_f):
             _safe_sync_alias(studio, head_path, first_f)
         for it in items:
             bname = _valid_blob_name(it.get("blob"))
             if bname:
                 src = studio.refs_dir / bname
                 legacy_item = ref_item_path(studio, it["id"])
-                if src.exists() and src != legacy_item:
+                if src.exists() and src != legacy_item and not _same_file(src, legacy_item):
                     _safe_sync_alias(studio, src, legacy_item)
     else:
         try:
             first_f.unlink(missing_ok=True)
         except OSError:
             pass
+    _cleanup_abandoned_links(studio.root, first_f.name)
+    _cleanup_abandoned_links(studio.refs_dir)
 
 
 def ref_blobs(studio) -> list[bytes]:
@@ -414,13 +465,14 @@ def set_video_ref(studio, data: bytes | Path, source: str) -> None:
         duration = probe_reference_video(staged)
         # Phase 2: Atomic swap + metadata commit under short studio._lock.
         with studio._lock:
+            meta = refs_meta_strict(studio)
             os.replace(staged, final_path)
             staged = None
             try:
-                meta = refs_meta(studio)
                 previous = meta.get("video")
-                meta["video"] = {"id": ref_id, "source": source, "bytes": size, "duration_s": duration}
-                save_refs_meta_locked(studio, meta)
+                new_meta = copy.deepcopy(meta)
+                new_meta["video"] = {"id": ref_id, "source": source, "bytes": size, "duration_s": duration}
+                save_refs_meta_locked(studio, new_meta)
             except Exception:
                 final_path.unlink(missing_ok=True)
                 raise
@@ -434,7 +486,7 @@ def set_video_ref(studio, data: bytes | Path, source: str) -> None:
 def clear_video_ref(studio, ref_id: str) -> None:
     to_remove: Path | None = None
     with studio._lock:
-        meta = refs_meta(studio)
+        meta = refs_meta_strict(studio)
         entry = meta.get("video")
         if entry:
             if entry["id"] != ref_id:
@@ -452,8 +504,8 @@ def add_ref(studio, data: bytes, source: str) -> dict:
     staged: Path | None = stage_bytes(studio.refs_dir, data, prefix=".ref-add-")
     try:
         with studio._lock:
-            meta = refs_meta(studio)
-            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
+            meta = refs_meta_strict(studio)
+            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio, meta=meta))
             if len(items) >= LIMITS["refs_max"]:
                 if promoted_path is not None:
                     promoted_path.unlink(missing_ok=True)
@@ -488,8 +540,8 @@ def replace_ref(studio, ref_id: str, data: bytes, source: str) -> dict:
     old_blob_to_remove: Path | None = None
     try:
         with studio._lock:
-            meta = refs_meta(studio)
-            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
+            meta = refs_meta_strict(studio)
+            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio, meta=meta))
             idx = next((i for i, it in enumerate(items) if it["id"] == ref_id), -1)
             if idx < 0:
                 if ref_id == "legacy" and items:
@@ -527,8 +579,8 @@ def replace_ref(studio, ref_id: str, data: bytes, source: str) -> dict:
 def remove_ref(studio, ref_id: str) -> bool:
     to_remove: list[Path] = []
     with studio._lock:
-        meta = refs_meta(studio)
-        items = _ref_items_with_blobs_locked(studio)
+        meta = refs_meta_strict(studio)
+        items = _ref_items_with_blobs_locked(studio, meta=meta)
         if ref_id == "legacy":
             if not items or items[0]["id"] != "legacy":
                 return False
@@ -565,7 +617,7 @@ def set_ref(studio, slot: str, data: bytes, source: str) -> None:
     try:
         with studio._lock:
             if slot == "last":
-                meta = refs_meta(studio)
+                meta = refs_meta_strict(studio)
                 old_last = meta.get("last") if isinstance(meta.get("last"), dict) else {}
                 old_bname = _valid_blob_name(old_last.get("blob"))
                 new_bname = _new_blob_name("last")
@@ -579,12 +631,14 @@ def set_ref(studio, slot: str, data: bytes, source: str) -> None:
                 except Exception:
                     new_path.unlink(missing_ok=True)
                     raise
-                _safe_sync_alias(studio, new_path, _legacy_ref_file(studio, "last"))
+                last_alias = _legacy_ref_file(studio, "last")
+                _safe_sync_alias(studio, new_path, last_alias)
+                _cleanup_abandoned_links(studio.root, last_alias.name)
                 if old_bname and old_bname != new_bname:
                     old_blob_to_remove = studio.refs_dir / old_bname
             else:
-                meta = refs_meta(studio)
-                items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
+                meta = refs_meta_strict(studio)
+                items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio, meta=meta))
                 old_bname = None
                 if items:
                     rid = items[0]["id"]
@@ -621,18 +675,20 @@ def set_ref(studio, slot: str, data: bytes, source: str) -> None:
 def clear_ref(studio, slot: str) -> None:
     to_remove: list[Path] = []
     with studio._lock:
-        meta = refs_meta(studio)
+        meta = refs_meta_strict(studio)
         if slot == "last":
             old_last = meta.get("last") if isinstance(meta.get("last"), dict) else {}
             old_bname = _valid_blob_name(old_last.get("blob"))
             new_meta = copy.deepcopy(meta)
             new_meta.pop("last", None)
             save_refs_meta_locked(studio, new_meta)
-            to_remove.append(_legacy_ref_file(studio, "last"))
+            last_alias = _legacy_ref_file(studio, "last")
+            to_remove.append(last_alias)
             if old_bname:
                 to_remove.append(studio.refs_dir / old_bname)
+            _cleanup_abandoned_links(studio.root, last_alias.name)
         else:
-            for it in _ref_items_with_blobs_locked(studio):
+            for it in _ref_items_with_blobs_locked(studio, meta=meta):
                 if it["id"] != "legacy":
                     bname = _valid_blob_name(it.get("blob"))
                     if bname:
@@ -650,8 +706,8 @@ def prepend_ref(studio, data: bytes, source: str) -> dict:
     old_blob_to_remove: Path | None = None
     try:
         with studio._lock:
-            meta = refs_meta(studio)
-            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio))
+            meta = refs_meta_strict(studio)
+            items, promoted_path = _materialize_legacy_locked(studio, _ref_items_with_blobs_locked(studio, meta=meta))
             existing_idx = next((i for i, it in enumerate(items) if it.get("source") == source), -1)
             old_bname = None
             if existing_idx >= 0:

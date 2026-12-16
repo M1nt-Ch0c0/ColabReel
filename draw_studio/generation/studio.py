@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import inspect
 import threading
 import time
 import uuid
@@ -63,6 +64,9 @@ class Studio:
         self._retry_inflight: dict[str, threading.Event] = {}
         self._queue_state_corrupt = False
         self._queue_quarantine_path: Path | None = None
+        self._recovered = False
+        self._recovery_incomplete = False
+        self._state_committed = False
         self._closing = False
         self.phase = "idle"  # idle | starting | ready | generating | stopping | error
         self.error = ""
@@ -81,6 +85,7 @@ class Studio:
         self._grab_plan: dict | None = None
         self._job_seq = 0
         self.on_job_finished: Callable[[dict], None] | None = None
+        self.is_operation_job_active: Callable[[str, str], bool] | None = None
         self._recent_models: list[str] = []
         self._recent_loras: list[dict] = []
         self._comfy_presets: list[dict] = []
@@ -442,8 +447,10 @@ class Studio:
             raise
         return True
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, drain_timeout: float = 45.0) -> bool:
         """Flush state and join runner, job, grab, release, callback, and Colab refresh threads cleanly before exit."""
+        drain_timeout = max(0.0, float(drain_timeout))
+        deadline = time.monotonic() + drain_timeout
         with self._work:
             self._closing = True
             self._grab_canceled = True
@@ -453,14 +460,22 @@ class Studio:
             runner = self._runner
             interrupt = any(not job.get("committing") for job in self._running.values())
             self.cancel_idle()
-            self._save_state_locked()
+            if self._recovered or (self._state_committed and not self._recovery_incomplete):
+                self._save_state_locked()
             self._wake_runner_locked()
         me = threading.current_thread()
+        begin_close = getattr(self.colab, "begin_close", None)
+        if callable(begin_close):
+            begin_close()
         if interrupt:
             self.colab.interrupt_active()
+        drained = True
         if isinstance(runner, threading.Thread) and runner is not me and runner.is_alive():
-            runner.join()
-        # Join tracked background threads outside locks so none outlive shutdown.
+            remaining = max(0.0, deadline - time.monotonic())
+            runner.join(timeout=remaining)
+            if runner.is_alive():
+                drained = False
+        # Join tracked background threads outside locks with bounded deadline so none outlive shutdown silently.
         while True:
             with self._work:
                 threads = [
@@ -475,16 +490,60 @@ class Studio:
                     if isinstance(t, threading.Thread) and t is not me and t.is_alive()
                 ]
                 if not threads:
-                    self._work.wait_for(lambda: not (self._grabbing or self._releasing_all or self._releasing))
+                    if self._grabbing or self._releasing_all or self._releasing:
+                        remaining = max(0.0, deadline - time.monotonic())
+                        ok = self._work.wait_for(
+                            lambda: not (self._grabbing or self._releasing_all or self._releasing),
+                            timeout=remaining,
+                        )
+                        if not ok:
+                            drained = False
                     break
+            if time.monotonic() >= deadline:
+                drained = False
+                break
             for t in threads:
-                t.join()
+                remaining = max(0.0, deadline - time.monotonic())
+                t.join(timeout=remaining)
+                if t.is_alive():
+                    drained = False
+            if not drained and time.monotonic() >= deadline:
+                break
+        with self._work:
+            if (
+                any(
+                    isinstance(t, threading.Thread) and t is not me and t.is_alive()
+                    for t in (
+                        self._runner,
+                        *self._job_threads,
+                        *self._grab_threads,
+                        *self._release_threads,
+                        *self._callback_threads,
+                    )
+                )
+                or self._grabbing
+                or self._releasing_all
+                or self._releasing
+            ):
+                drained = False
         try:
             colab_close = getattr(self.colab, "close", None)
             if callable(colab_close):
-                colab_close()
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    close_params = inspect.signature(colab_close).parameters
+                except (TypeError, ValueError):
+                    close_params = {}
+                if "timeout" in close_params:
+                    close_timeout = min(5.0, remaining) if drain_timeout == 45.0 else remaining
+                    colab_res = colab_close(timeout=close_timeout)
+                else:
+                    colab_res = colab_close()
+                if colab_res is False:
+                    drained = False
         finally:
             self.proxies.close()
+        return drained
 
     # ── queue & persistence delegation ────────────────────────────────
 
@@ -503,8 +562,8 @@ class Studio:
     def _remember_job(self, job: dict) -> None:
         queue_state.remember_job(self, job)
 
-    def _save_state_locked(self, *, strict: bool = False) -> None:
-        queue_state.save_state_locked(self, strict=strict)
+    def _save_state_locked(self, *, strict: bool = False) -> bool:
+        return queue_state.save_state_locked(self, strict=strict)
 
     def recover(self) -> dict:
         return queue_state.recover(self)
@@ -536,6 +595,7 @@ class Studio:
         lora_checks=None,
         grab: dict | None = None,
         wait_for_gpu: bool = False,
+        before_commit: Callable[[], bool] | None = None,
     ) -> list[dict]:
         return queue_state.enqueue_internal(
             self,
@@ -548,6 +608,7 @@ class Studio:
             lora_checks=lora_checks,
             grab=grab,
             wait_for_gpu=wait_for_gpu,
+            before_commit=before_commit,
         )
 
     def enqueue_frozen(
@@ -560,6 +621,7 @@ class Studio:
         lora_checks=None,
         grab: dict | None = None,
         wait_for_gpu: bool = False,
+        before_commit: Callable[[], bool] | None = None,
     ) -> list[dict]:
         return self._enqueue_internal(
             jobs[0][1],
@@ -570,6 +632,7 @@ class Studio:
             lora_checks=lora_checks,
             grab=grab,
             wait_for_gpu=wait_for_gpu,
+            before_commit=before_commit,
         )
 
     def retry_job(self, job_id: str) -> str:
@@ -591,6 +654,9 @@ class Studio:
 
     def remove_queued(self, job_id: str) -> bool:
         return queue_state.remove_queued(self, job_id)
+
+    def reconcile_operation_queue(self, is_active: Callable[[str, str], bool] | None = None) -> list[str]:
+        return queue_state.reconcile_operation_queue(self, is_active=is_active)
 
     def cancel_job(self, job_id: str) -> bool:
         return queue_state.cancel_job(self, job_id)

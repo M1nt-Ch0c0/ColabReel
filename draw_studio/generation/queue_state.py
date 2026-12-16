@@ -57,12 +57,19 @@ def _publish_staged_file(staged: Path, dest: Path, *, move: bool) -> None:
     if move:
         os.replace(staged, dest)
         return
+    try:
+        if os.path.samefile(staged, dest):
+            return
+    except OSError:
+        pass
     tmp_link = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:12]}.lnk"
     try:
         os.link(staged, tmp_link)
         os.replace(tmp_link, dest)
         return
     except OSError:
+        pass
+    finally:
         tmp_link.unlink(missing_ok=True)
     atomic_write_bytes(dest, staged.read_bytes())
 
@@ -203,6 +210,10 @@ def _is_finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+_VALID_JOB_STATUSES = frozenset({"queued", "running", "done", "error", "canceled"})
+_VALID_HISTORY_STATUSES = frozenset({"done", "error", "canceled"})
+
+
 def _validate_job_entry(item: Any, *, section: str) -> None:
     if not isinstance(item, dict):
         raise ValueError(f"{section} entry must be an object")
@@ -211,32 +222,53 @@ def _validate_job_entry(item: Any, *, section: str) -> None:
         raise ValueError(f"{section} entry missing valid id")
     if not isinstance(item.get("payload"), dict):
         raise ValueError(f"{section} entry missing dict payload")
-    for ts_field in ("created_at", "started_at", "finished_at"):
+    if section == "history":
+        status = item.get("status")
+        if not isinstance(status, str) or status not in _VALID_HISTORY_STATUSES:
+            raise ValueError(f"{section} entry missing or invalid status")
+        if "created_at" not in item or not _is_finite_number(item["created_at"]) or item["created_at"] < 0:
+            raise ValueError(f"{section} entry missing or invalid created_at")
+    else:
+        if "status" in item:
+            status = item["status"]
+            if not isinstance(status, str) or status not in _VALID_JOB_STATUSES:
+                raise ValueError(f"{section} entry has invalid status")
+        if "created_at" in item:
+            created = item["created_at"]
+            if not _is_finite_number(created) or created < 0:
+                raise ValueError(f"{section} entry has invalid created_at")
+    for ts_field in ("started_at", "finished_at"):
         val = item.get(ts_field)
-        if val is not None and not _is_finite_number(val):
+        if val is not None and (not _is_finite_number(val) or val < 0):
             raise ValueError(f"{section} entry has invalid {ts_field}")
-    ref_count = item.get("ref_blob_count")
-    if ref_count is not None and (not _is_int(ref_count) or ref_count < 0):
-        raise ValueError(f"{section} entry has invalid ref_blob_count")
+    if "ref_blob_count" in item:
+        ref_count = item["ref_blob_count"]
+        if not _is_int(ref_count) or ref_count < 0:
+            raise ValueError(f"{section} entry has invalid ref_blob_count")
     for bool_field in ("has_first_blob", "has_last_blob", "retryable", "interrupted_restart"):
-        val = item.get(bool_field)
-        if val is not None and not isinstance(val, bool):
+        if bool_field in item and not isinstance(item[bool_field], bool):
             raise ValueError(f"{section} entry has invalid {bool_field}")
-    for str_field in ("error", "status", "round_id", "retried_as"):
+    for str_field in ("error", "stage", "round_id", "retried_as", "runtime_endpoint", "runtime_gpu"):
         val = item.get(str_field)
         if val is not None and not isinstance(val, str):
             raise ValueError(f"{section} entry has invalid {str_field}")
 
 
-def _validate_queue_state_payload(data: Any) -> None:
+def _validate_queue_state_payload(data: Any, *, history_max: int | None = None) -> None:
     if not isinstance(data, dict):
         raise ValueError("queue state root must be an object")
-    idle = data.get("idle_minutes")
-    if idle is not None and not _is_int(idle):
-        raise ValueError("invalid idle_minutes")
-    job_seq = data.get("job_seq")
-    if job_seq is not None and (not _is_int(job_seq) or job_seq < 0):
-        raise ValueError("invalid job_seq")
+    if "version" in data:
+        version = data["version"]
+        if not _is_int(version) or version not in (1, 2):
+            raise ValueError("invalid version")
+    if "idle_minutes" in data:
+        idle = data["idle_minutes"]
+        if not _is_int(idle) or idle < 0:
+            raise ValueError("invalid idle_minutes")
+    if "job_seq" in data:
+        job_seq = data["job_seq"]
+        if not _is_int(job_seq) or job_seq < 0:
+            raise ValueError("invalid job_seq")
     for list_field in (
         "history",
         "queue",
@@ -246,9 +278,12 @@ def _validate_queue_state_payload(data: Any) -> None:
         "comfy_presets",
         "studio_presets",
     ):
-        val = data.get(list_field)
-        if val is not None and not isinstance(val, list):
+        if list_field in data and not isinstance(data[list_field], list):
             raise ValueError(f"invalid {list_field}")
+    if "queue" in data and len(data["queue"]) > QUEUE_MAX:
+        raise ValueError(f"queue exceeds capacity ({len(data['queue'])} > {QUEUE_MAX})")
+    if history_max is not None and "history" in data and len(data["history"]) > history_max:
+        raise ValueError(f"history exceeds capacity ({len(data['history'])} > {history_max})")
     for dict_field in ("current", "grab_plan"):
         val = data.get(dict_field)
         if val is not None and not isinstance(val, dict):
@@ -301,14 +336,23 @@ def _quarantine_corrupt_queue_file(studio) -> Path | None:
     return dest
 
 
-def save_state_locked(studio, *, strict: bool = False) -> None:
+def save_state_locked(studio, *, strict: bool = False) -> bool:
     if getattr(studio, "_queue_state_corrupt", False):
         if not strict:
-            return
+            return False
         if studio.queue_state_path.exists():
             quarantined = _quarantine_corrupt_queue_file(studio)
             if quarantined is None or not quarantined.is_file():
                 raise OSError("无法备份损坏的队列状态文件，已拒绝覆盖原 queue.json")
+    elif not getattr(studio, "_recovered", False):
+        if getattr(studio, "_recovery_incomplete", False):
+            if not strict:
+                return False
+            raise OSError("队列恢复未完成，已拒绝覆盖原 queue.json")
+        if not getattr(studio, "_state_committed", False) and studio.queue_state_path.exists():
+            if not strict:
+                return False
+            raise OSError("尚未完成队列恢复，已拒绝覆盖已存在的 queue.json")
     try:
         studio.queue_state_path.parent.mkdir(parents=True, exist_ok=True)
         running = [serialize_job(j) for j in studio._running.values()]
@@ -330,10 +374,14 @@ def save_state_locked(studio, *, strict: bool = False) -> None:
         }
         atomic_write_json(studio.queue_state_path, data, ensure_ascii=False, indent=2)
         studio._queue_state_corrupt = False
+        studio._recovery_incomplete = False
+        studio._state_committed = True
+        return True
     except Exception as exc:
         if strict:
             raise
         studio.log(f"保存队列状态失败：{exc}")
+        return False
 
 
 def job_public(job: dict | None) -> dict | None:
@@ -432,18 +480,26 @@ def recover(studio) -> dict:
     pending_callbacks: list[tuple[Callable[[dict], None] | None, dict]] = []
     to_clean: list[str] = []
 
+    with studio._lock:
+        studio._recovered = False
+        studio._recovery_incomplete = True
+
     if not studio.queue_state_path.exists():
         with studio._lock:
             studio._queue_state_corrupt = False
             studio._queue_quarantine_path = None
+            studio._recovered = True
+            studio._recovery_incomplete = False
         return {"queued": 0, "interrupted": None}
 
     try:
         data = json.loads(studio.queue_state_path.read_text(encoding="utf-8"))
-        _validate_queue_state_payload(data)
+        _validate_queue_state_payload(data, history_max=studio._history.maxlen)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
         with studio._lock:
             studio._queue_state_corrupt = True
+            studio._recovered = False
+            studio._recovery_incomplete = True
             quarantined = _quarantine_corrupt_queue_file(studio)
             suffix = f"（已备份至 {quarantined.name}，自动保存已暂停）" if quarantined else "（备份失败，自动保存已暂停）"
             studio.log(f"历史队列状态损坏或格式异常，已隔离保护{suffix}：{exc}")
@@ -452,15 +508,32 @@ def recover(studio) -> dict:
     raw_running = data.get("running")
     if raw_running is None:
         raw_running = [data["current"]] if data.get("current") is not None else []
-    gallery_by_job: dict[str, str] = {}
-    if raw_running and hasattr(studio.store, "job_round_map"):
-        gallery_by_job = studio.store.job_round_map()
-
     raw_queue = data.get("queue") or []
-    loaded_queue_refs: dict[str, tuple[bytes | None, list[bytes], bytes | None, bool, bool]] = {}
-    for item in raw_queue[:QUEUE_MAX]:
-        loaded_queue_refs[str(item["id"])] = _load_recovered_job_refs(studio, item)
 
+    gallery_by_job: dict[str, str] = {}
+    gallery_meta_incomplete = False
+    if raw_running or raw_queue:
+        if hasattr(studio.store, "job_round_map_checked"):
+            gallery_by_job, gallery_meta_incomplete = studio.store.job_round_map_checked()
+        elif hasattr(studio.store, "job_round_map"):
+            gallery_by_job = studio.store.job_round_map()
+
+    loaded_queue_refs: dict[str, tuple[bytes | None, list[bytes], bytes | None, bool, bool]] = {}
+    superseded_op_jobs: set[str] = set()
+    is_op_active = getattr(studio, "is_operation_job_active", None)
+    for item in raw_queue:
+        jid = str(item["id"])
+        loaded_queue_refs[jid] = _load_recovered_job_refs(studio, item)
+        if callable(is_op_active) and jid not in gallery_by_job:
+            op_id = opt_str_id(item["payload"].get("operation_id"))
+            if op_id:
+                try:
+                    if is_op_active(op_id, jid) is False:
+                        superseded_op_jobs.add(jid)
+                except Exception as exc:
+                    studio.log(f"恢复时核对操作任务 {jid} 状态失败（保守保留）：{exc}")
+
+    saved_ok = False
     with studio._lock:
         studio._queue_state_corrupt = False
         studio._queue_quarantine_path = None
@@ -515,7 +588,7 @@ def recover(studio) -> dict:
         # Restore history oldest-to-newest so appendleft ends with newest first; redact legacy errors.
         studio._history.clear()
         history_ids: set[str] = set()
-        for item in reversed((data.get("history") or [])[: studio._history.maxlen]):
+        for item in reversed(data.get("history") or []):
             entry = copy.deepcopy(item)
             entry.setdefault("progress", None)
             if entry.get("error"):
@@ -529,6 +602,7 @@ def recover(studio) -> dict:
             jid = str(entry["id"])
             if jid in history_ids:
                 continue
+            entry["created_at"] = int(entry.get("created_at") or time.time())
             prev_status = entry.get("status")
             existing_rid = opt_str_id(entry.get("round_id"))
             matched_rid = existing_rid if (prev_status == "done" and existing_rid) else gallery_by_job.get(jid)
@@ -614,11 +688,57 @@ def recover(studio) -> dict:
             interrupted_id = interrupted_id or jid
             studio.log(f"上次服务重启中断了任务 {jid}，已记入历史")
 
-        # Restore queued jobs and their reference snapshots
+        # Restore queued jobs after reconciling committed gallery rounds & superseded operation jobs.
         studio._queue.clear()
         active_ids: set[str] = set()
-        for item in raw_queue[:QUEUE_MAX]:
+        for item in raw_queue:
             jid = str(item["id"])
+            if jid in history_ids:
+                if not any(h["id"] == jid and can_retry(h) for h in studio._history):
+                    to_clean.append(jid)
+                continue
+            prev_status = item.get("status")
+            existing_rid = opt_str_id(item.get("round_id"))
+            matched_rid = existing_rid if (prev_status == "done" and existing_rid) else gallery_by_job.get(jid)
+            if matched_rid:
+                done_entry = copy.deepcopy(item)
+                done_entry["id"] = jid
+                done_entry["status"] = "done"
+                done_entry["round_id"] = matched_rid
+                done_entry["stage"] = "done"
+                done_entry["error"] = ""
+                done_entry.pop("interrupted_restart", None)
+                done_entry["retryable"] = False
+                done_entry["created_at"] = int(done_entry.get("created_at") or time.time())
+                done_entry["finished_at"] = int(done_entry.get("finished_at") or time.time())
+                done_entry["progress"] = None
+                evicted, cb_item = remember_job_locked(studio, done_entry)
+                if evicted:
+                    to_clean.append(evicted)
+                to_clean.append(jid)
+                pending_callbacks.append(cb_item)
+                history_ids.add(jid)
+                studio.log(f"恢复已完成排队任务 {jid}（作品 #{matched_rid}），已记入历史并跳过重复执行")
+                continue
+            if prev_status == "canceled" or jid in superseded_op_jobs:
+                canceled_entry = copy.deepcopy(item)
+                canceled_entry["id"] = jid
+                canceled_entry["status"] = "canceled"
+                canceled_entry["error"] = redact_secrets(str(canceled_entry.get("error") or ""))
+                canceled_entry.pop("interrupted_restart", None)
+                canceled_entry["retryable"] = False
+                canceled_entry["created_at"] = int(canceled_entry.get("created_at") or time.time())
+                canceled_entry["finished_at"] = int(canceled_entry.get("finished_at") or time.time())
+                canceled_entry["progress"] = None
+                evicted, cb_item = remember_job_locked(studio, canceled_entry)
+                if evicted:
+                    to_clean.append(evicted)
+                to_clean.append(jid)
+                pending_callbacks.append(cb_item)
+                history_ids.add(jid)
+                if jid in superseded_op_jobs:
+                    studio.log(f"恢复时移除已失效的操作排队任务 {jid}")
+                continue
             first_ref, ref_blobs, last_ref, missing_ref, missing_video = loaded_queue_refs[jid]
             job: dict[str, Any] = {
                 "id": jid,
@@ -650,6 +770,7 @@ def recover(studio) -> dict:
                 if evicted:
                     to_clean.append(evicted)
                 pending_callbacks.append(cb_item)
+                history_ids.add(jid)
                 continue
             job["recovered"] = True
             studio._queue.append(job)
@@ -662,8 +783,20 @@ def recover(studio) -> dict:
             except ValueError as exc:
                 studio.log(f"未恢复抢卡计划：{exc}")
 
-        # Suppress orphan ref GC whenever quarantined corrupt queue files exist or queue recovery was truncated.
-        suppress_orphan_gc = len(raw_queue) > QUEUE_MAX or _has_quarantined_queue_files(studio)
+        studio._recovered = True
+        studio._recovery_incomplete = False
+        saved_ok = save_state_locked(studio)
+
+        # Suppress orphan ref GC whenever recovery save failed, gallery metadata was unreadable,
+        # or quarantined corrupt queue files exist.
+        suppress_orphan_gc = (
+            not saved_ok
+            or not studio._recovered
+            or studio._recovery_incomplete
+            or studio._queue_state_corrupt
+            or gallery_meta_incomplete
+            or _has_quarantined_queue_files(studio)
+        )
         if not suppress_orphan_gc and studio.queue_refs_dir.exists():
             active_ids.update(h["id"] for h in studio._history if can_retry(h))
             for p in studio.queue_refs_dir.iterdir():
@@ -673,9 +806,7 @@ def recover(studio) -> dict:
                 if jid not in active_ids:
                     p.unlink(missing_ok=True)
 
-        save_state_locked(studio)
-
-    if to_clean:
+    if saved_ok and to_clean:
         cleanup_job_refs_best_effort(studio, to_clean)
     dispatch_job_finished(studio, pending_callbacks)
 
@@ -771,6 +902,7 @@ def enqueue_internal(
     lora_checks=None,
     grab: dict | None = None,
     wait_for_gpu: bool = False,
+    before_commit: Callable[[], bool] | None = None,
 ) -> list[dict]:
     """Three-phase enqueue: prepare (unlocked) -> commit (durable queue.json) -> notify."""
     # Phase 1: Prepare & validate inputs outside state locks.
@@ -914,6 +1046,15 @@ def enqueue_internal(
                     "progress": None,
                 }
                 pending.append(job)
+            if before_commit is not None:
+                try:
+                    should_commit = bool(before_commit())
+                except Exception:
+                    studio._job_seq = previous_seq
+                    raise
+                if not should_commit:
+                    studio._job_seq = previous_seq
+                    return []
             try:
                 last_index = len(pending) - 1
                 for idx_job, job in enumerate(pending):
@@ -1205,6 +1346,34 @@ def remove_queued(studio, job_id: str) -> bool:
     if pending is not None:
         dispatch_job_finished(studio, [pending])
     return True
+
+
+def reconcile_operation_queue(
+    studio,
+    is_active: Callable[[str, str], bool] | None = None,
+) -> list[str]:
+    """Cancel queued operation-owned jobs whose reservation is no longer active."""
+    check = is_active if is_active is not None else getattr(studio, "is_operation_job_active", None)
+    if not callable(check):
+        return []
+    with studio._lock:
+        candidates = [
+            (op_id, str(j["id"]))
+            for j in studio._queue
+            if (op_id := opt_str_id(j["payload"].get("operation_id")))
+        ]
+    stale_ids: list[str] = []
+    for op_id, jid in candidates:
+        try:
+            if check(op_id, jid) is False:
+                stale_ids.append(jid)
+        except Exception as exc:
+            studio.log(f"核对排队操作任务 {jid} 状态失败：{exc}")
+    canceled: list[str] = []
+    for jid in stale_ids:
+        if remove_queued(studio, jid):
+            canceled.append(jid)
+    return canceled
 
 
 def cancel_job(studio, job_id: str) -> bool:

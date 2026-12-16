@@ -1886,3 +1886,501 @@ def test_w2a_p1_10_grab_thread_start_failure_restores_phase_plan_and_allows_retr
         time.sleep(0.02)
     assert studio.phase == "ready"
     studio.shutdown()
+
+
+# ── Wash-3 W3F-1 Regressions (3A-P0-01..02, 3A-P1-03..04, 3A-P1-06..08) ────
+
+
+def test_3a_p0_01_invalid_utf8_gallery_meta_and_failed_recovery_preserve_queue_and_refs(tmp_path, monkeypatch):
+    # 1. Invalid UTF-8 gallery JSON must NOT crash Store._read_meta() or open_runtime() recovery,
+    #    and unreadable gallery metadata conservatively blocks orphan ref cleanup.
+    vol = tmp_path / "utf8_vol"
+    vol.mkdir()
+    secret = vol / "secret.env"
+    secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret))
+    monkeypatch.setenv("QP_DSH_ENABLED", "0")
+
+    out = vol / "out"
+    rounds = out / "rounds"
+    qrefs = out / "queue_refs"
+    rounds.mkdir(parents=True)
+    qrefs.mkdir(parents=True)
+    (rounds / "001.png").write_bytes(_make_png((32, 32), (10, 20, 30)))
+    (rounds / "001.json").write_bytes(b"\xff\xfe\xfd invalid utf8")
+
+    now = int(time.time())
+    persisted_queue = {
+        "version": 2,
+        "idle_minutes": 10,
+        "job_seq": 2,
+        "running": [{
+            "id": "j0001run",
+            "payload": normalize_job({"prompt": "running job", "has_image": True}),
+            "status": "running",
+            "created_at": now - 30,
+            "has_first_blob": True,
+            "ref_blob_count": 1,
+        }],
+        "queue": [{
+            "id": "j0002wait",
+            "payload": normalize_job({"prompt": "queued job", "has_image": True}),
+            "status": "queued",
+            "created_at": now - 10,
+            "has_first_blob": True,
+            "ref_blob_count": 1,
+        }],
+        "history": [],
+    }
+    (out / "queue.json").write_text(json.dumps(persisted_queue), encoding="utf-8")
+    ref1 = qrefs / "j0001run_first.bin"
+    ref2 = qrefs / "j0002wait_first.bin"
+    ref_orphan = qrefs / "j9999other_first.bin"
+    ref1.write_bytes(_make_png((32, 32), (200, 10, 10)))
+    ref2.write_bytes(_make_png((32, 32), (10, 200, 10)))
+    ref_orphan.write_bytes(b"keep-while-gallery-incomplete")
+
+    st = Store(out, LogBuffer())
+    assert st._read_meta(rounds / "001.json") == {}
+    mapping, incomplete = st.job_round_map_checked()
+    assert mapping == {} and incomplete is True
+
+    rt = Runtime.open(vol)
+    monkeypatch.setattr(rt.colab, "has_credentials", lambda: False)
+
+    async def boot_with_bad_utf8():
+        async with open_runtime(vol, services=rt):
+            assert rt.studio._recovered is True
+            assert len(rt.studio._queue) == 1
+            assert rt.studio._queue[0]["id"] == "j0002wait"
+            assert rt.studio.find_job("j0001run")["interrupted_restart"] is True
+
+    asyncio.run(boot_with_bad_utf8())
+    assert ref1.is_file() and ref2.is_file()
+    # Unreadable gallery sidecar conservatively suppresses orphan ref GC.
+    assert ref_orphan.is_file()
+
+    # 2. If recovery raises BEFORE completing, open_runtime() shutdown MUST NOT overwrite queue.json!
+    vol2 = tmp_path / "failed_recover_vol"
+    vol2.mkdir()
+    secret2 = vol2 / "secret.env"
+    secret2.write_text("password=p\ntoken=t\n", encoding="utf-8")
+    monkeypatch.setenv("QP_SECRET", str(secret2))
+    out2 = vol2 / "out"
+    qrefs2 = out2 / "queue_refs"
+    qrefs2.mkdir(parents=True)
+    raw_q_before = json.dumps(persisted_queue)
+    (out2 / "queue.json").write_text(raw_q_before, encoding="utf-8")
+    (qrefs2 / "j0001run_first.bin").write_bytes(_make_png((32, 32), (200, 10, 10)))
+    (qrefs2 / "j0002wait_first.bin").write_bytes(_make_png((32, 32), (10, 200, 10)))
+
+    rt_fail = Runtime.open(vol2)
+    monkeypatch.setattr(
+        rt_fail.store,
+        "job_round_map_checked",
+        lambda: (_ for _ in ()).throw(RuntimeError("injected recovery failure")),
+    )
+
+    async def boot_fail():
+        async with open_runtime(vol2, services=rt_fail):
+            pass
+
+    with pytest.raises(RuntimeError, match="injected recovery failure"):
+        asyncio.run(boot_fail())
+
+    assert rt_fail.studio._recovered is False
+    # Valid queue.json and both ref binaries MUST remain intact on disk!
+    assert (out2 / "queue.json").read_text(encoding="utf-8") == raw_q_before
+    assert (qrefs2 / "j0001run_first.bin").is_file()
+    assert (qrefs2 / "j0002wait_first.bin").is_file()
+
+    # Subsequent clean boot restores both jobs and both ref binaries intact!
+    rt_ok = Runtime.open(vol2)
+    monkeypatch.setattr(rt_ok.colab, "has_credentials", lambda: False)
+
+    async def boot_ok():
+        async with open_runtime(vol2, services=rt_ok):
+            assert rt_ok.studio._recovered is True
+            assert [j["id"] for j in rt_ok.studio._queue] == ["j0002wait"]
+            assert rt_ok.studio.find_job("j0001run")["interrupted_restart"] is True
+
+    asyncio.run(boot_ok())
+    assert (qrefs2 / "j0001run_first.bin").is_file()
+    assert (qrefs2 / "j0002wait_first.bin").is_file()
+
+
+def test_3a_p0_02_queue_validation_quarantines_null_oversized_and_missing_history_fields(tmp_path, monkeypatch):
+    log = LogBuffer()
+    now = int(time.time())
+
+    # 1. Explicit null for list sections (queue: null / history: null / running: null) quarantines cleanly
+    #    and preserves existing reference snapshots without deleting them.
+    for field_name in ("queue", "history", "running"):
+        root = tmp_path / f"null_{field_name}"
+        store = Store(root / "out", log)
+        studio = Studio(root, {}, _StubColab(), store, log, 600)
+        studio.queue_refs_dir.mkdir(parents=True, exist_ok=True)
+        snap = studio.queue_refs_dir / "j0001keep_first.bin"
+        snap.write_bytes(b"precious-ref")
+        payload = {"version": 2, "queue": [], "history": [], "running": []}
+        payload[field_name] = None
+        studio.queue_state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        assert studio.recover() == {"queued": 0, "interrupted": None}
+        assert studio._queue_state_corrupt is True
+        assert studio._recovered is False
+        assert len(list(store.out.glob("queue.json.corrupt.*"))) == 1
+        assert snap.is_file() and snap.read_bytes() == b"precious-ref"
+        studio.shutdown()
+        assert snap.is_file()
+
+    # 2. Oversized queue (13 > QUEUE_MAX=12) quarantines without truncating or deleting job 13's ref across restarts.
+    root_over = tmp_path / "oversized_queue"
+    store_over = Store(root_over / "out", log)
+    studio_over = Studio(root_over, {}, _StubColab(), store_over, log, 600)
+    studio_over.queue_refs_dir.mkdir(parents=True, exist_ok=True)
+    thirteen = []
+    for i in range(1, 14):
+        jid = f"j{i:04d}oversized"
+        thirteen.append({
+            "id": jid,
+            "payload": normalize_job({"prompt": f"job {i}", "has_image": True}),
+            "status": "queued",
+            "created_at": now - (20 - i),
+            "has_first_blob": True,
+            "ref_blob_count": 1,
+        })
+        (studio_over.queue_refs_dir / f"{jid}_first.bin").write_bytes(f"ref-{i}".encode())
+    raw_over = json.dumps({"version": 2, "queue": thirteen, "history": [], "running": []})
+    studio_over.queue_state_path.write_text(raw_over, encoding="utf-8")
+
+    assert studio_over.recover() == {"queued": 0, "interrupted": None}
+    assert studio_over._queue_state_corrupt is True
+    assert studio_over.queue_state_path.read_text(encoding="utf-8") == raw_over
+    assert (studio_over.queue_refs_dir / "j0013oversized_first.bin").is_file()
+    studio_over.shutdown()
+    assert studio_over.queue_state_path.read_text(encoding="utf-8") == raw_over
+
+    # Second boot also refuses to truncate or delete job 13's ref!
+    studio_over2 = Studio(root_over, {}, _StubColab(), Store(root_over / "out", log), log, 600)
+    assert studio_over2.recover() == {"queued": 0, "interrupted": None}
+    assert studio_over2._queue_state_corrupt is True
+    assert (studio_over2.queue_refs_dir / "j0013oversized_first.bin").is_file()
+    studio_over2.shutdown()
+
+    # 3. History entries missing required status or created_at are quarantined cleanly
+    #    so subsequent strict enqueue NEVER raises KeyError('status') or KeyError('created_at').
+    for label, bad_row in (
+        ("missing_status", {"id": "j0001hist", "payload": normalize_job({"prompt": "p"}), "created_at": now}),
+        ("missing_created_at", {"id": "j0002hist", "payload": normalize_job({"prompt": "p"}), "status": "done"}),
+    ):
+        root_h = tmp_path / label
+        store_h = Store(root_h / "out", log)
+        studio_h = Studio(root_h, {}, _StubColab(), store_h, log, 600)
+        studio_h.queue_state_path.write_text(
+            json.dumps({"version": 2, "queue": [], "running": [], "history": [bad_row]}),
+            encoding="utf-8",
+        )
+        assert studio_h.recover() == {"queued": 0, "interrupted": None}
+        assert studio_h._queue_state_corrupt is True
+        assert len(list(store_h.out.glob("queue.json.corrupt.*"))) == 1
+        monkeypatch.setattr(studio_h, "_start_runner_locked", lambda: False)
+        created = studio_h.enqueue(normalize_job({"prompt": "fresh strict enqueue"}))
+        assert len(created) == 1
+        studio_h.shutdown()
+
+
+def test_3a_p1_03_strict_start_transition_and_queued_gallery_reconciliation(tmp_path, monkeypatch):
+    log = LogBuffer()
+
+    # 1. start_job_locked persists queued->running with strict=True BEFORE spawning worker thread;
+    #    ENOSPC rolls back cleanly to _queue without executing on Colab!
+    root1 = tmp_path / "strict_start"
+    store1 = Store(root1 / "out", log)
+    colab1 = _StubColab()
+    studio1 = Studio(root1, {}, colab1, store1, log, 600)
+    monkeypatch.setattr(studio1, "_start_runner_locked", lambda: False)
+    jid = studio1.enqueue(normalize_job({"prompt": "strict start"}))[0]["id"]
+    job_obj = studio1._queue[0]
+
+    monkeypatch.setattr(
+        queue_state,
+        "atomic_write_json",
+        lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "disk full")),
+    )
+    with studio1._work:
+        with pytest.raises(OSError) as exc_info:
+            studio1._start_job_locked(job_obj)
+    assert exc_info.value.errno == errno.ENOSPC
+    assert len(studio1._running) == 0
+    assert len(studio1._job_threads) == 0
+    assert [j["id"] for j in studio1._queue] == [jid]
+    assert studio1._queue[0]["status"] == "queued"
+    assert colab1.ensure_calls == 0
+    monkeypatch.undo()
+    studio1.shutdown()
+
+    # 2. If queue.json still has a stale queued entry whose gallery round already committed,
+    #    recovery reconciles it into history as done and NEVER executes it a second time!
+    root2 = tmp_path / "stale_queue_committed"
+    store2 = Store(root2 / "out", log)
+    png_src = tmp_path / "done.png"
+    png_src.write_bytes(_make_png((64, 64), (20, 140, 220)))
+    committed_rid = store2.save(png_src, "image", {"prompt": "already saved", "job_id": "j0001dup"})
+
+    colab2 = _StubColab()
+    studio2 = Studio(root2, {}, colab2, store2, log, 600)
+    studio2.queue_refs_dir.mkdir(parents=True, exist_ok=True)
+    dup_ref = studio2.queue_refs_dir / "j0001dup_first.bin"
+    dup_ref.write_bytes(_make_png((32, 32), (10, 10, 10)))
+    studio2.queue_state_path.write_text(
+        json.dumps({
+            "version": 2,
+            "running": [],
+            "queue": [{
+                "id": "j0001dup",
+                "payload": normalize_job({"prompt": "already saved", "has_image": True}),
+                "status": "queued",
+                "created_at": int(time.time()) - 20,
+                "has_first_blob": True,
+                "ref_blob_count": 1,
+            }],
+            "history": [],
+        }),
+        encoding="utf-8",
+    )
+
+    rec = studio2.recover()
+    assert rec == {"queued": 0, "interrupted": None}
+    assert len(studio2._queue) == 0
+    assert colab2.ensure_calls == 0
+    found = studio2.find_job("j0001dup")
+    assert found is not None and found["status"] == "done" and found["round_id"] == committed_rid
+    assert store2.list()["total"] == 1
+    assert not dup_ref.exists()
+    studio2.shutdown()
+
+
+def test_3a_p1_04_before_commit_hook_and_operation_queue_reconciliation(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    colab = _StubColab()
+    studio = Studio(tmp_path, {}, colab, store, log, 600)
+    monkeypatch.setattr(studio, "_start_runner_locked", lambda: False)
+
+    ref_img = _make_png((48, 48), (120, 40, 200))
+    payload = normalize_job({"prompt": "op frozen job", "has_image": True})
+    payload["operation_id"] = "op_test_1"
+
+    # 1. before_commit returning False aborts cleanly under studio._lock without mutating _queue,
+    #    writing queue.json, or leaving staged/published ref files behind!
+    saw_lock_held = []
+
+    def reject_commit() -> bool:
+        # Verify studio._lock is held (reentrant acquire succeeds, another thread cannot acquire).
+        blocked = threading.Event()
+
+        def probe():
+            got = studio._lock.acquire(blocking=False)
+            if got:
+                studio._lock.release()
+            blocked.set()
+            saw_lock_held.append(not got)
+
+        t = threading.Thread(target=probe, daemon=True)
+        t.start()
+        assert blocked.wait(2.0)
+        t.join(timeout=2.0)
+        return False
+
+    aborted = studio.enqueue_frozen([("j0001superseded", payload)], [ref_img], None, None, before_commit=reject_commit)
+    assert aborted == []
+    assert saw_lock_held == [True]
+    assert len(studio._queue) == 0
+    assert not studio.queue_state_path.exists()
+    assert not list(studio.queue_refs_dir.glob("*")) if studio.queue_refs_dir.exists() else True
+
+    # 2. before_commit returning True commits cleanly.
+    committed = studio.enqueue_frozen([("j0002active", payload)], [ref_img], None, None, before_commit=lambda: True)
+    assert [j["id"] for j in committed] == ["j0002active"]
+    assert [j["id"] for j in studio._queue] == ["j0002active"]
+    assert studio._ref_snapshot_path("j0002active", "first").is_file()
+
+    # 3. Explicit reconcile_operation_queue() cancels superseded operation-owned queued jobs strictly.
+    studio.enqueue_frozen([("j0003stale", payload)], [ref_img], None, None)
+    canceled = studio.reconcile_operation_queue(lambda op_id, jid: jid == "j0002active")
+    assert canceled == ["j0003stale"]
+    assert [j["id"] for j in studio._queue] == ["j0002active"]
+    assert studio.find_job("j0003stale")["status"] == "canceled"
+    assert not studio._ref_snapshot_path("j0003stale", "first").exists()
+    studio.shutdown()
+
+    # 4. On recovery, is_operation_job_active filters out superseded operation-owned queued jobs!
+    studio_rec = Studio(tmp_path, {}, _StubColab(), Store(tmp_path / "out", log), log, 600)
+    studio_rec.is_operation_job_active = lambda op_id, jid: False
+    rec = studio_rec.recover()
+    assert rec["queued"] == 0
+    assert studio_rec.find_job("j0002active")["status"] == "canceled"
+    assert not studio_rec._ref_snapshot_path("j0002active", "first").exists()
+    studio_rec.shutdown()
+
+    # 5. Before dispatch in run_loop, is_operation_job_active returning False cancels job instead of running Colab!
+    root_disp = tmp_path / "dispatch_reconcile"
+    colab_disp = _StubColab()
+    studio_disp = Studio(root_disp, {}, colab_disp, Store(root_disp / "out", log), log, 600)
+    studio_disp.is_operation_job_active = lambda op_id, jid: False
+    created_disp = studio_disp.enqueue_frozen([("j0004cancelbefore", payload)], [ref_img], None, None)
+    res_disp = studio_disp.wait_for_job(created_disp[0]["id"], timeout=5.0)
+    assert res_disp["status"] == "canceled"
+    assert colab_disp.ensure_calls == 0
+    studio_disp.shutdown()
+
+
+def test_3a_p1_06_trash_reconciliation_and_mutations_refuse_unreadable_metadata(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    src = tmp_path / "img.png"
+    src.write_bytes(_make_png((64, 64), (50, 90, 180)))
+    rid1 = store.save(src, "image", {"prompt": "keep my metadata", "seed": 4242, "job_id": "j-keep-1", "starred": True})
+    rid2 = store.save(src, "image", {"prompt": "live round meta", "seed": 7777, "job_id": "j-live-2"})
+
+    store.delete([rid1])
+    trash_meta = store.trash / f"{rid1}.json"
+    orig_trash_text = trash_meta.read_text(encoding="utf-8")
+    rounds_meta = store.rounds / f"{rid2}.json"
+    orig_rounds_text = rounds_meta.read_text(encoding="utf-8")
+
+    # Case 1: Make trash sidecar unreadable via chmod 0o000 (when non-root) AND via simulated PermissionError.
+    if os.geteuid() != 0:
+        os.chmod(trash_meta, 0o000)
+        os.chmod(rounds_meta, 0o000)
+        try:
+            # Constructing Store runs _reconcile_trash_locked() — MUST NOT overwrite unreadable trash sidecar!
+            reopened = Store(tmp_path / "out", log)
+            # Refuses destructive restore / soft-delete / set_star on unreadable sidecars!
+            with pytest.raises(PermissionError):
+                reopened.restore([rid1])
+            with pytest.raises(PermissionError):
+                reopened.delete([rid2])
+            with pytest.raises(PermissionError):
+                reopened.set_star(rid2, True)
+            assert (reopened.trash / f"{rid1}.png").is_file()
+            assert (reopened.rounds / f"{rid2}.png").is_file()
+        finally:
+            os.chmod(trash_meta, 0o644)
+            os.chmod(rounds_meta, 0o644)
+        assert trash_meta.read_text(encoding="utf-8") == orig_trash_text
+        assert rounds_meta.read_text(encoding="utf-8") == orig_rounds_text
+        parsed = json.loads(trash_meta.read_text(encoding="utf-8"))
+        assert parsed["prompt"] == "keep my metadata" and parsed["seed"] == 4242 and parsed["starred"] is True
+
+    # Case 2: Invalid UTF-8 / corrupt JSON in trash sidecar is also preserved untouched by reconciliation & restore.
+    bad_bytes = b"\xff\xfe{corrupt"
+    trash_meta.write_bytes(bad_bytes)
+    reopened2 = Store(tmp_path / "out", log)
+    assert trash_meta.read_bytes() == bad_bytes
+    with pytest.raises(ValueError):
+        reopened2.restore([rid1])
+    assert (reopened2.trash / f"{rid1}.png").is_file()
+    assert trash_meta.read_bytes() == bad_bytes
+
+    # Case 3: Genuinely missing trash sidecar (FileNotFoundError) is still stamped conservatively.
+    trash_meta.unlink()
+    reopened3 = Store(tmp_path / "out", log)
+    stamped = json.loads(trash_meta.read_text(encoding="utf-8"))
+    assert stamped["deleted_at"] > time.time() - 60
+
+
+def test_3a_p1_07_references_strict_reader_preserves_other_slots_on_unreadable_refs_json(tmp_path):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    studio = Studio(tmp_path, {}, _StubColab(), store, log, 600)
+
+    img1 = _make_png((64, 64), (200, 10, 10))
+    img2 = _make_png((64, 64), (10, 200, 10))
+    img_last = _make_png((64, 64), (10, 10, 200))
+
+    studio.set_ref("first", img1, "img-1")
+    item2 = studio.add_ref(img2, "img-2")
+    orig_refs_text = studio.refs_path.read_text(encoding="utf-8")
+
+    # 1. Unreadable refs.json (chmod 0o000 on non-root) blocks mutations and preserves all committed slots.
+    if os.geteuid() != 0:
+        os.chmod(studio.refs_path, 0o000)
+        try:
+            with pytest.raises(PermissionError):
+                studio.set_ref("last", img_last, "should-fail-last")
+            with pytest.raises(PermissionError):
+                studio.add_ref(img_last, "should-fail-add")
+            with pytest.raises(PermissionError):
+                studio.replace_ref(item2["id"], img_last, "should-fail-replace")
+            with pytest.raises(PermissionError):
+                studio.remove_ref(item2["id"])
+            with pytest.raises(PermissionError):
+                studio.clear_ref("first")
+            with pytest.raises(PermissionError):
+                studio.prepend_ref(img_last, "should-fail-prepend")
+        finally:
+            os.chmod(studio.refs_path, 0o644)
+        assert studio.refs_path.read_text(encoding="utf-8") == orig_refs_text
+        assert studio.ref_blobs() == [img1, img2]
+        assert not (tmp_path / "last_frame.bin").exists()
+
+    # 2. Invalid UTF-8 / corrupt JSON in refs.json also refuses mutations while read-only refs_report() stays safe.
+    corrupt_bytes = b"\xff\xfe{not-valid-json"
+    studio.refs_path.write_bytes(corrupt_bytes)
+    assert isinstance(studio.refs_report(), dict)
+    with pytest.raises(ValueError):
+        studio.set_ref("last", img_last, "corrupt-last")
+    assert studio.refs_path.read_bytes() == corrupt_bytes
+    assert not (tmp_path / "last_frame.bin").exists()
+    studio.shutdown()
+
+
+def test_3a_p1_08_references_clear_leaves_zero_lnk_hardlinks_or_private_image_bytes(tmp_path, monkeypatch):
+    log = LogBuffer()
+    store = Store(tmp_path / "out", log)
+    studio = Studio(tmp_path, {}, _StubColab(), store, log, 600)
+
+    imgs = [
+        _make_png((64, 64), (30 * i + 10, 20 * i + 20, 250 - 30 * i))
+        for i in range(6)
+    ]
+    for idx, raw in enumerate(imgs):
+        studio.add_ref(raw, f"private-{idx}")
+
+    # Zero hidden .lnk files leaked during 6 consecutive add_ref calls!
+    assert list(studio.root.glob("*.lnk")) == []
+    assert list(studio.refs_dir.glob("*.lnk")) == []
+
+    # Plant pre-existing abandoned .lnk files (simulating volume upgraded from prior release).
+    abandoned_root = studio.root / ".reference.bin.deadbeef1234.lnk"
+    abandoned_ref = studio.refs_dir / ".r1234567890ab.bin.abcdef123456.lnk"
+    abandoned_last = studio.root / ".last_frame.bin.1234567890ab.lnk"
+    abandoned_root.write_bytes(imgs[0])
+    abandoned_ref.write_bytes(imgs[1])
+    abandoned_last.write_bytes(imgs[2])
+
+    # Clear all first-frame references: API reports 0 refs and ZERO .lnk / image files remain!
+    studio.clear_ref("first")
+    rep = studio.refs_report()
+    assert rep["items"] == [] and rep["first"]["set"] is False
+    assert list(studio.root.glob(".reference.bin.*.lnk")) == []
+    assert list(studio.refs_dir.glob("*.lnk")) == []
+    assert list(studio.refs_dir.glob("*.bin")) == []
+    assert not (studio.root / "reference.bin").exists()
+
+    # Clear last slot cleans abandoned .last_frame.bin.*.lnk too.
+    studio.clear_ref("last")
+    assert list(studio.root.glob(".last_frame.bin.*.lnk")) == []
+
+    # Direct _atomic_link_or_copy test: even if os.replace behaves like POSIX same-inode no-op
+    # (succeeds without unlinking tmp_link), finally: MUST remove tmp_link!
+    src = tmp_path / "src.bin"
+    dst = tmp_path / "dst.bin"
+    src.write_bytes(b"secret-image-data")
+    dst.write_bytes(b"different-inode")
+    monkeypatch.setattr(references.os, "replace", lambda a, b: None)
+    references._atomic_link_or_copy(src, dst)
+    assert list(tmp_path.glob("*.lnk")) == []
+    studio.shutdown()
