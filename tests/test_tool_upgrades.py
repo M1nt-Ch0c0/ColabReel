@@ -87,6 +87,7 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertTrue(has_video_ref)
 
             # Verify worker._run_video_job passes /content/reference_video.mp4 to attempt.prepare even when video_round_id is popped
+            import sys
             from types import SimpleNamespace
             from draw_studio.colab import worker
             captured_video = {}
@@ -106,7 +107,8 @@ class ToolUpgradeTests(unittest.TestCase):
                     return True
                 return orig_is_file(self_path)
 
-            with patch.object(worker, "_load_ref_paths", return_value=[]), \
+            with patch.dict(sys.modules, {"torch": SimpleNamespace()}), \
+                 patch.object(worker, "_load_ref_paths", return_value=[]), \
                  patch.object(worker, "_load_last_ref_path", return_value=Path("/content/_absent_last.png")), \
                  patch.object(Path, "is_file", fake_is_file):
                 with self.assertRaises(_StopAfterPrepare):
