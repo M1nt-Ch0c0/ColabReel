@@ -1,5 +1,4 @@
-"""Run the same frontend client scenarios against the real ASGI app and Vite mock,
-and verify the compiled production and mock web bundles."""
+"""Run frontend client contract scenarios against the real ASGI app and verify the compiled production web bundle."""
 from __future__ import annotations
 
 import http.client
@@ -76,23 +75,8 @@ def parse_html_assets(html_text: str) -> HTMLAssets:
     return parser.assets
 
 
-def verify_mock_bundle_html(mock_html: str) -> None:
-    assert mock_html.strip(), "Empty mock bundle HTML"
-    mock = parse_html_assets(mock_html)
-    assert mock.has_root, "Mock index.html missing #root"
-    unresolved = [*mock.external_scripts, *mock.stylesheet_links, *mock.modulepreload_links]
-    assert not unresolved, f"Mock single-file bundle has unresolved external asset references: {unresolved}"
-    executable_module_scripts = [
-        body for script_type, body in mock.inline_scripts if script_type == "module" and body.strip()
-    ]
-    assert executable_module_scripts, (
-        "Mock single-file bundle missing executable inline module application script (<script type='module'>)"
-    )
-
-
-def verify_built_web_assets(url: str, dist: Path | None = None, dist_mock: Path | None = None) -> None:
+def verify_built_web_assets(url: str, dist: Path | None = None) -> None:
     dist_dir = dist or (ROOT / "web" / "dist")
-    mock_dir = dist_mock or (ROOT / "web" / "dist-mock")
 
     index_path = dist_dir / "index.html"
     if not index_path.is_file():
@@ -145,11 +129,7 @@ def verify_built_web_assets(url: str, dist: Path | None = None, dist_mock: Path 
         retired_res = requests.get(url + retired, timeout=5, allow_redirects=False)
         assert retired_res.status_code == 404, f"Retired route {retired} returned {retired_res.status_code}"
 
-    mock_index = mock_dir / "index.html"
-    if not mock_index.is_file():
-        raise RuntimeError(f"Missing built mock bundle: {mock_index}. Run `npm --prefix web run build:mock`.")
-    verify_mock_bundle_html(mock_index.read_text(encoding="utf-8"))
-    print(f"Built web bundles verified ({len(js_refs)} js, {len(css_refs)} css, single-file mock ok)", flush=True)
+    print(f"Built web bundle verified ({len(js_refs)} js, {len(css_refs)} css)", flush=True)
 
 
 def main():

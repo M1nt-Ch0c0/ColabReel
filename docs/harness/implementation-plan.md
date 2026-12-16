@@ -21,7 +21,7 @@
 | HTTP 控制面 | `draw_studio/api/workflows.py` + `draw_studio/api/requests/workflows.py` | 强类型对话流、停止、提问回答、会话历史、助手设置（`auto_confirm`）、逐镜查询/改写、提案采用/拒绝、撤销、蒙版句柄、操作账本审批/重试/取消、本地 Telemetry 摘要 |
 | 前端文案硬字典 | `web/src/features/workflow/agentCopy.ts` | 唯一用户可见中文文案与错误码映射来源（零内部术语泄漏） |
 | 前端画布与助手 UI | `web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentSettingsPanel,ProposalCard,OperationCard}.tsx` + `agent/*` + `workspace/*` + `workbench.css` | 严格实现 `docs/harness/ui-motion-spec.md` 与 `agentCopy.ts`，接通工作流节点图、节点内 AI 改写、提案 Diff 卡、冲突恢复条、后台操作进度/部分重试卡、助手设置页 |
-| 跨工作区联动 | `web/src/features/workflow/Workflow.tsx`、`web/src/store/store.ts`、`web/src/api/{client,types,schema.d.ts}`、`web/src/mock/{generatedCatalog,server}.ts` | 深链、表单/草稿同步、OpenAPI 完整 `paths` 类型与 SSOT 目录代码生成 |
+| 跨工作区联动 | `web/src/features/workflow/Workflow.tsx`、`web/src/store/store.ts`、`web/src/api/{client,types,schema.d.ts,generatedCatalog.ts}` | 深链、表单/草稿同步、OpenAPI 完整 `paths` 类型与工作流 SSOT 目录代码生成 |
 | 容器与文档 | `Dockerfile`、`requirements.txt`、`docs/API.md`、`AGENTS.md` | 精简 Python 3.13 + FFmpeg 运行时镜像，同步强类型 HTTP API 文档与工程守卫 |
 
 ---

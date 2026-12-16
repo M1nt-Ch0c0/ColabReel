@@ -1069,22 +1069,7 @@ def test_a08_hf_parser_ownership(architecture):
 # A09 — Workflow & Catalog SSOT Parity
 # ---------------------------------------------------------------------------
 def test_a09_workflow_catalog_parity(architecture):
-    from draw_studio.generation.catalog import (
-        COMFY_BUILTIN_PRESETS,
-        COMFY_CLIP_TYPES,
-        COMFY_SAMPLERS,
-        COMFY_SCHEDULERS,
-        COMFY_TEMPLATES,
-        DEFAULTS,
-        GPUS,
-        IMAGE_MODELS,
-        LIMITS,
-        STUDIO_BUILTIN_PRESETS,
-        VIDEO_MODELS,
-        VIDEO_OFFLOAD_MODES,
-        VIDEO_WORKFLOWS,
-    )
-    from draw_studio.workflows.definitions import BUILTIN_WORKFLOWS, STEP_CATALOG
+    from draw_studio.workflows.definitions import STEP_CATALOG
     from draw_studio.workflows.graph import (
         INFRA_CONFIG_FIELDS,
         INPUT_FIELDS,
@@ -1094,27 +1079,13 @@ def test_a09_workflow_catalog_parity(architecture):
     )
 
     violations: list[str] = []
-    gen_path = WEB_SRC / "mock" / "generatedCatalog.ts"
+    gen_path = WEB_SRC / "api" / "generatedCatalog.ts"
     if not gen_path.is_file():
-        pytest.fail("A09 missing web/src/mock/generatedCatalog.ts")
+        pytest.fail("A09 missing web/src/api/generatedCatalog.ts")
 
     generated = _parse_generated_catalog(gen_path)
     expected = {
-        "GENERATED_GPUS": GPUS,
-        "GENERATED_IMAGE_MODELS": IMAGE_MODELS,
-        "GENERATED_VIDEO_MODELS": VIDEO_MODELS,
-        "GENERATED_VIDEO_WORKFLOWS": VIDEO_WORKFLOWS,
-        "GENERATED_VIDEO_OFFLOAD_MODES": VIDEO_OFFLOAD_MODES,
-        "GENERATED_COMFY_TEMPLATES": COMFY_TEMPLATES,
-        "GENERATED_COMFY_SAMPLERS": COMFY_SAMPLERS,
-        "GENERATED_COMFY_SCHEDULERS": COMFY_SCHEDULERS,
-        "GENERATED_COMFY_CLIP_TYPES": COMFY_CLIP_TYPES,
-        "GENERATED_COMFY_BUILTIN_PRESETS": COMFY_BUILTIN_PRESETS,
-        "GENERATED_STUDIO_BUILTIN_PRESETS": STUDIO_BUILTIN_PRESETS,
-        "GENERATED_LIMITS": LIMITS,
-        "GENERATED_DEFAULTS": DEFAULTS,
         "GENERATED_STEP_CATALOG": STEP_CATALOG,
-        "GENERATED_BUILTIN_WORKFLOWS": BUILTIN_WORKFLOWS,
         "GENERATED_INFRA_CONFIG_FIELDS": sorted(INFRA_CONFIG_FIELDS),
         "GENERATED_INPUT_FIELDS": {k: list(v) for k, v in INPUT_FIELDS.items()},
         "GENERATED_SOURCE_TYPES": {k: list(v) for k, v in SOURCE_TYPES.items()},
@@ -1147,13 +1118,6 @@ def test_a09_workflow_catalog_parity(architecture):
     wf_graph_src = architecture["web_sources"][WEB_SRC / "features" / "workflow" / "workflowGraph.ts"]
     if "auto_fallback" not in wf_graph_src and "GENERATED_INFRA_CONFIG_FIELDS" not in wf_graph_src:
         violations.append("A09 workflowGraph.ts missing 'auto_fallback' / GENERATED_INFRA_CONFIG_FIELDS")
-
-    for p, mock_src in architecture["web_sources"].items():
-        rel = p.relative_to(ROOT).as_posix()
-        if not rel.startswith("web/src/mock/") or p.suffix != ".ts" or p.name == "generatedCatalog.ts":
-            continue
-        if re.search(r"clips_from\s*:\s*['\"]['\"]", mock_src):
-            violations.append(f"A09 {rel} still hardcodes scalar `clips_from: ''` default")
 
     assert not violations, "\n".join(violations)
 
@@ -1253,7 +1217,7 @@ def test_a12_module_size_budgets(architecture):
     max_lines = 2000
     generated_files = frozenset({
         "web/src/api/schema.d.ts",
-        "web/src/mock/generatedCatalog.ts",
+        "web/src/api/generatedCatalog.ts",
     })
     violations: list[str] = []
     for path, src in (*architecture["py_sources"].items(), *architecture["web_sources"].items()):

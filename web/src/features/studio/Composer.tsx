@@ -645,9 +645,7 @@ function VideoRefBoard() {
     <div className="block-h"><h2><Film size={16} />{task === 'motion' ? '白模视频' : '参考视频'}</h2>
       {clip && <span className="dim">{clip.source.startsWith('round:') ? rid(clip.source.slice(6)) : '已上传'} · {+clip.duration_s.toFixed(2)} 秒</span>}
     </div>
-    {clip && (__MOCK__ && clip.source.startsWith('round:')
-      ? <img className="ref-video" src={media.videoRef(clip.id)} alt="参考视频封面" />
-      : <video className="ref-video" src={media.videoRef(clip.id)} controls playsInline preload="metadata" aria-label="参考视频预览" />)}
+    {clip && <video className="ref-video" src={media.videoRef(clip.id)} controls playsInline preload="metadata" aria-label="参考视频预览" />}
     <div className="row wrap">
       <button className="btn sm" disabled={busy} onClick={() => input.current?.click()}><Film size={14} />{busy ? '处理中…' : clip ? '更换视频' : '上传视频'}</button>
       <button className="btn sm ghost" disabled={busy} onClick={() => open('picker', { slot: 'video' })}>从作品库选视频</button>

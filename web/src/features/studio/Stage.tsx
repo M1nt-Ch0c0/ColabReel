@@ -131,7 +131,7 @@ function Filmstrip({ results, filtered }: { results: Round[]; filtered: boolean 
           <button key={r.id} aria-current={r.id === viewing} onClick={() => setViewing(r.id)}
             title={r.prompt} aria-label={`预览${r.kind === 'video' ? '视频' : '图片'} ${rid(r.id)}`}
             draggable onDragStart={e => e.dataTransfer.setData('text/x-round', r.id)}>
-            {r.has_thumb || __MOCK__ || (r.kind === 'image' && r.bytes <= 512 * 1024)
+            {r.has_thumb || (r.kind === 'image' && r.bytes <= 512 * 1024)
               ? <img loading="lazy" draggable={false} src={media.thumb(r)} alt="" />
               : <i>{r.kind === 'video' ? <Film size={18} /> : <ImageIcon size={18} />}</i>}
             <span>{r.kind === 'video' && <Film size={11} />}{rid(r.id)}</span>
@@ -158,7 +158,7 @@ function Viewer({ round, onStep, hasNav }: { round: Round; onStep: (d: number) =
       exit={{ opacity: 0 }}
       transition={reduce ? instant : { duration: 0.25 }}
     >
-      {round.kind === 'video' && !__MOCK__
+      {round.kind === 'video'
         ? <video ref={player} src={src} controls autoPlay loop playsInline poster={round.has_thumb ? media.thumb(round) : undefined} />
         : <img src={src} alt={round.prompt.slice(0, 80)} />}
       {hasNav && <>

@@ -45,7 +45,6 @@ export function Login() {
           </div>
           {err && <span className="bad-text" role="alert">{err}</span>}
           <button className="btn primary go" disabled={busy || !pw}>{busy ? '正在登录…' : '进入工作台'}</button>
-          {__MOCK__ && <small className="dim">演示模式，输入任意密码即可体验。</small>}
         </form>
       </div>
     </main>

@@ -1,6 +1,6 @@
 # 界面与宣传素材
 
-`studio.webp`、`node-editor.webp` 为新版创作台与节点画布的实际截图，使用 `npm --prefix web run build:mock` 生成的离线页面，保留演示标识，未连接真实账号或 GPU。
+`studio.webp`、`node-editor.webp` 为新版创作台与节点画布的历史演示截图（早期离线演示页录制），保留演示标识，未连接真实账号或 GPU。
 
 ## 早期版本资料
 

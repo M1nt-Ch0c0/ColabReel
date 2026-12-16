@@ -104,7 +104,6 @@ npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
 npm --prefix web run build
-npm --prefix web run build:mock
 .venv/bin/python .github/scripts/verify_contracts.py
 .venv/bin/python -m pytest -q tests/test_architecture_guards.py
 .venv/bin/python .github/scripts/run_tests.py core

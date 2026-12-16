@@ -11,7 +11,7 @@ from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from tests.http_fixture import png
 from tests.resource_fixture import resource_cloud
-from tests.test_web_browser import chrome, mock_bundle_path, signed_in_browser
+from tests.test_web_browser import signed_in_browser
 
 MONITOR = (By.CSS_SELECTOR, ".topbar-resources")
 GPU = (By.CSS_SELECTOR, ".resource-gpu dd")
@@ -136,12 +136,3 @@ def test_monitor_deep_link_opens_workbench_and_pauses_polling_when_hidden():
             assert not called.wait(5.5)
             driver.execute_script("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));")
             assert called.wait(3)
-
-
-def test_single_file_monitor_identifies_its_simulated_readings():
-    demo = mock_bundle_path()
-    with chrome() as driver:
-        driver.get(demo.as_uri() + "#monitor")
-        wait = WebDriverWait(driver, 10)
-        wait.until(EC.text_to_be_present_in_element(ACTIVITY, "模拟数据"))
-        wait.until(EC.text_to_be_present_in_element(GPU, "0%"))

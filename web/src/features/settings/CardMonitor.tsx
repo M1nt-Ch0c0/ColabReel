@@ -182,7 +182,6 @@ export function CardMonitor({ session, sessions, select }: {
     : report?.state === 'not_connected' ? 'Colab 未连接'
     : reading && reading.status !== 'online' ? readingErrors[reading.status]
     : report?.job_stage && stageLabels[report.job_stage] || (reading ? kernelLabels[reading.kernel] : '正在读取')
-  const activityText = __MOCK__ ? `模拟数据 · ${activity}` : activity
   const updated = current?.sampled_at == null ? undefined : time.format(current.sampled_at * 1000)
   const metrics = [
     { id: 'gpu', label: 'GPU', name: 'GPU 利用率（多设备取平均）', value: utilization != null ? `${number.format(utilization)}%` : '—' },
@@ -194,7 +193,7 @@ export function CardMonitor({ session, sessions, select }: {
       {sessions.length > 1 ? <select aria-label="监控实例" value={session.endpoint} onChange={event => select(event.target.value)}>
         {sessions.map((item, index) => <option key={item.endpoint} value={item.endpoint} title={item.endpoint}>{index + 1} · {item.gpu}</option>)}
       </select> : <b>{session.gpu}</b>}
-      <span className="resource-activity" role="status" title={updated ? `${activityText} · 采样于 ${updated}` : activityText}>{activityText}</span>
+      <span className="resource-activity" role="status" title={updated ? `${activity} · 采样于 ${updated}` : activity}>{activity}</span>
     </div>
     <dl className="resource-metrics" aria-label="最近 2 分钟，每 5 秒采样">
       {metrics.map(({ id, label, name, value }) => <div className={`resource-metric resource-${id}`} key={id} title={name}>
