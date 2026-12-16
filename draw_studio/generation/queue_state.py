@@ -980,7 +980,11 @@ def enqueue_internal(
                     raise
                 staged_video = stage_file(stage_src_video, studio.queue_refs_dir, prefix=".qref-video-")
 
-        # Phase 2: Commit under studio._lock (instant os.replace/os.link staging + strict durable queue.json write).
+        # Run optional pre-commit ownership callback strictly outside studio._lock (zero callbacks/SQLite under state locks).
+        if before_commit is not None and not bool(before_commit()):
+            return []
+
+        # Phase 2: Commit under studio._lock (nonblocking in-memory invalidation check + instant staging + strict queue.json write).
         pending: list[dict[str, Any]] = []
         with studio._lock:
             if studio._releasing_all or studio._closing:
@@ -1046,15 +1050,10 @@ def enqueue_internal(
                     "progress": None,
                 }
                 pending.append(job)
-            if before_commit is not None:
-                try:
-                    should_commit = bool(before_commit())
-                except Exception:
-                    studio._job_seq = previous_seq
-                    raise
-                if not should_commit:
-                    studio._job_seq = previous_seq
-                    return []
+            invalidated = getattr(studio, "_invalidated_job_ids", None)
+            if invalidated and any(job["id"] in invalidated for job in pending):
+                studio._job_seq = previous_seq
+                return []
             try:
                 last_index = len(pending) - 1
                 for idx_job, job in enumerate(pending):
@@ -1392,6 +1391,12 @@ def cancel_job(studio, job_id: str) -> bool:
         if not removed_queued:
             job = studio._running.get(job_id)
             if not job or job["status"] not in {"queued", "running"} or job.get("committing"):
+                invalidated = getattr(studio, "_invalidated_job_ids", None)
+                if invalidated is not None and (not job or not job.get("committing")):
+                    invalidated[job_id] = None
+                    invalidated.move_to_end(job_id)
+                    while len(invalidated) > 2048:
+                        invalidated.popitem(last=False)
                 return False
             if job.get("cancel_requested"):
                 return True

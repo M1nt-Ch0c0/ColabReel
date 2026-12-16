@@ -6,6 +6,7 @@ import inspect
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -78,6 +79,7 @@ class Studio:
         self._queue: collections.deque[dict] = collections.deque()
         self._running: dict[str, dict] = {}
         self._history: collections.deque[dict] = collections.deque(maxlen=100)
+        self._invalidated_job_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._runner: threading.Thread | None = None
         self._grab_canceled = False
         self._grabbing = False
@@ -680,6 +682,26 @@ class Studio:
 
     def cancel_grab(self) -> None:
         queue_state.cancel_grab(self)
+
+    def invalidate_job_ids(self, job_ids: Iterable[str]) -> None:
+        """Record canceled/superseded job IDs in memory so in-flight enqueues abort without locked callbacks."""
+        cleaned = [str(jid) for jid in job_ids if jid]
+        if not cleaned:
+            return
+        with self._work:
+            for jid in cleaned:
+                self._invalidated_job_ids[jid] = None
+                self._invalidated_job_ids.move_to_end(jid)
+            while len(self._invalidated_job_ids) > 2048:
+                self._invalidated_job_ids.popitem(last=False)
+            invalid_set = set(cleaned)
+            marked = False
+            for job in self._queue:
+                if str(job.get("id") or "") in invalid_set and not job.get("cancel_pending"):
+                    job["cancel_pending"] = True
+                    marked = True
+            if marked:
+                self._wake_runner_locked()
 
     # ── allocation, grab, release & execution ─────────────────────────
 

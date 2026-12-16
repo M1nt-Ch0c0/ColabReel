@@ -1746,7 +1746,8 @@ def test_3a_p1_04_before_commit_prevents_superseded_publish_and_reconciles_stale
         seen_before_commits: list[bool] = []
         seen_jids: list[str] = []
 
-        # Simulate W3F-1's exact enqueue_frozen(..., before_commit=...) contract inside studio._lock (Rank 30 -> Rank 50).
+        # Exercise real enqueue_frozen(..., before_commit=...) verifying before_commit runs strictly UNLOCKED
+        # and nonblocking in-memory invalidation aborts J1 cleanly at commit without ever running SQLite under studio._lock!
         def contract_enqueue(jobs, refs, last, video, *, lora_checks=None, grab=None, wait_for_gpu=False, before_commit=None):
             seen_before_commits.append(callable(before_commit))
             jid = jobs[0][0]
@@ -1754,12 +1755,22 @@ def test_3a_p1_04_before_commit_prevents_superseded_publish_and_reconciles_stale
             if len(seen_jids) == 1:
                 entered_first.set()
                 assert release_first.wait(5.0)
-            if before_commit is not None:
-                with rt.studio._lock:
-                    if not before_commit():
-                        return []
+
+            def checked_before_commit() -> bool:
+                checker.assert_unlocked("enqueue_frozen.before_commit")
+                return bool(before_commit()) if before_commit is not None else True
+
             with patch.object(rt.studio, "_start_runner_locked", return_value=None):
-                return orig_enqueue(jobs, refs, last, video, lora_checks=lora_checks, grab=grab, wait_for_gpu=wait_for_gpu)
+                return orig_enqueue(
+                    jobs,
+                    refs,
+                    last,
+                    video,
+                    lora_checks=lora_checks,
+                    grab=grab,
+                    wait_for_gpu=wait_for_gpu,
+                    before_commit=checked_before_commit,
+                )
 
         with patch.object(rt.studio, "enqueue_frozen", side_effect=contract_enqueue):
             t1 = threading.Thread(target=ops.approve, args=(oid,), daemon=True)

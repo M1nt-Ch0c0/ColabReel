@@ -2172,30 +2172,43 @@ def test_3a_p1_04_before_commit_hook_and_operation_queue_reconciliation(tmp_path
     payload = normalize_job({"prompt": "op frozen job", "has_image": True})
     payload["operation_id"] = "op_test_1"
 
-    # 1. before_commit returning False aborts cleanly under studio._lock without mutating _queue,
-    #    writing queue.json, or leaving staged/published ref files behind!
+    # 1. before_commit runs STRICTLY OUTSIDE studio._lock (zero blocking callbacks under state locks)
+    #    and returning False aborts cleanly without mutating _queue, writing queue.json, or leaving staged ref files behind!
     saw_lock_held = []
 
     def reject_commit() -> bool:
-        # Verify studio._lock is held (reentrant acquire succeeds, another thread cannot acquire).
-        blocked = threading.Event()
+        # Verify studio._lock is NOT held (another thread can acquire non-blocking immediately).
+        probed = threading.Event()
 
         def probe():
             got = studio._lock.acquire(blocking=False)
             if got:
                 studio._lock.release()
-            blocked.set()
+            probed.set()
             saw_lock_held.append(not got)
 
         t = threading.Thread(target=probe, daemon=True)
         t.start()
-        assert blocked.wait(2.0)
+        assert probed.wait(2.0)
         t.join(timeout=2.0)
         return False
 
     aborted = studio.enqueue_frozen([("j0001superseded", payload)], [ref_img], None, None, before_commit=reject_commit)
     assert aborted == []
-    assert saw_lock_held == [True]
+    assert saw_lock_held == [False]
+    assert len(studio._queue) == 0
+    assert not studio.queue_state_path.exists()
+    assert not list(studio.queue_refs_dir.glob("*")) if studio.queue_refs_dir.exists() else True
+
+    # 1b. Nonblocking in-memory invalidation between unlocked before_commit() and studio._lock commit aborts cleanly!
+    def invalidate_just_before_commit() -> bool:
+        studio.invalidate_job_ids(["j0001raced"])
+        return True
+
+    aborted_raced = studio.enqueue_frozen(
+        [("j0001raced", payload)], [ref_img], None, None, before_commit=invalidate_just_before_commit
+    )
+    assert aborted_raced == []
     assert len(studio._queue) == 0
     assert not studio.queue_state_path.exists()
     assert not list(studio.queue_refs_dir.glob("*")) if studio.queue_refs_dir.exists() else True

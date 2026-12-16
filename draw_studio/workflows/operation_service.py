@@ -1250,13 +1250,16 @@ class Operations:
         # Phase 3 (commit): reacquire op-lock -> short SQLite transaction revalidating item states.
         now = _now()
         reopenable: list[str] = []
+        prior_job_ids: list[str] = []
         with self._op_lock(operation_id):
             with self.store.transaction() as db:
                 op_cur, cur_items = self._rows(db, operation_id)
-                reopenable = [
-                    i["item_key"] for i in cur_items
+                reopen_items = [
+                    i for i in cur_items
                     if i["item_key"] in target_keys and i["state"] in {"canceled", "failed"}
                 ]
+                reopenable = [i["item_key"] for i in reopen_items]
+                prior_job_ids = [i["job_id"] for i in reopen_items if i.get("job_id")]
                 if reopenable:
                     db.executemany(
                         "UPDATE operation_items SET state='awaiting_approval',job_id=NULL,error=NULL,error_detail=NULL,updated_at=? "
@@ -1266,6 +1269,8 @@ class Operations:
                     db.execute("UPDATE operations SET cancel_reason=NULL WHERE operation_id=?", (operation_id,))
                     op_cur, cur_items = self._rows(db, operation_id)
                     self._aggregate_db(db, op_cur, cur_items)
+            if prior_job_ids and hasattr(self.studio, "invalidate_job_ids"):
+                self.studio.invalidate_job_ids(prior_job_ids)
             if not reopenable:
                 return self._public(op_cur, cur_items)
         self.studio.log(f"操作 {operation_id} 已重新打开待确认（{len(reopenable)} 项）")
@@ -1432,8 +1437,9 @@ class Operations:
             return self._public(*stale_snapshot)
 
         # Phase 3b (UNLOCKED): enqueue & reference staging execute with zero Operations/Studio/Gallery/SQLite locks held.
-        # Pass before_commit (executed inside studio._lock Rank 30 -> SQLite Rank 50, never acquiring _op_lock Rank 5)
-        # so canceled/superseded/deleted reservations abort cleanly without mutating _queue or writing queue.json.
+        # Pass before_commit (invoked unlocked before studio._lock) alongside nonblocking in-memory
+        # studio._invalidated_job_ids revalidation at commit so canceled/superseded/deleted reservations
+        # abort cleanly without ever running callbacks or SQLite under studio._lock.
         def _reservation_still_owned() -> bool:
             with self.store.transaction() as db:
                 if db.execute("SELECT 1 FROM operations WHERE operation_id=?", (operation_id,)).fetchone() is None:
@@ -1579,6 +1585,8 @@ class Operations:
                     self._aggregate_db(db, op, items)
                 elif active_job_ids:
                     db.execute("UPDATE operations SET cancel_reason=? WHERE operation_id=?", (reason, operation_id))
+            if (active_job_ids or unknown_job_ids) and hasattr(self.studio, "invalidate_job_ids"):
+                self.studio.invalidate_job_ids([*active_job_ids, *unknown_job_ids])
         # ALL locks (including _op_lock, studio._lock, store.lock) are released before calling studio.cancel_job().
         canceled_jobs = 0
         for jid in active_job_ids:
