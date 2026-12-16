@@ -323,35 +323,33 @@ function ClipEditor({ round }: { round: Round }) {
     finally { pending.current = false; setBusy(false) }
   }
   return <Modal wide title={`取帧与裁段 · ${rid(round.id)}`} icon={<Scissors size={16} />} onClose={close}>
-    {__MOCK__ ? <p className="help">取帧与裁段需要连接工作台的 FFmpeg 服务。</p> : <>
-      <video ref={video} className="clip-preview" src={media.round(round.id)} poster={round.has_thumb ? media.thumb(round) : undefined}
-        aria-label="源视频预览" controls preload="auto" playsInline onLoadedMetadata={e => {
-          const seconds = round.media_duration_s || e.currentTarget.duration
-          if (Number.isFinite(seconds) && seconds > 0) {
-            setDuration(seconds)
-            setEnd(prev => (prev.trim() === '' || prev === String(initialDuration ?? '') ? String(seconds) : prev))
-          }
-        }} onLoadedData={() => setReady(true)} onTimeUpdate={() => setCurrent(at())} onError={() => { setReady(false); setError('浏览器无法预览此视频，仍可按时间裁段或提取首尾帧。') }} />
-      <Seg ariaLabel="视频工具" value={tab} onChange={setTab} options={[{ id: 'frame', label: '取帧', icon: <ImageIcon size={14} /> }, { id: 'clip', label: '裁段', icon: <Scissors size={14} /> }]} />
-      {tab === 'frame' ? <div className="edit-toolbar">
-        <button className="btn sm" disabled={busy} onClick={() => void save('first')}>提取首帧</button>
-        <button className="btn sm primary" disabled={busy || !ready} onClick={() => void save('time')}>提取当前帧 · {current.toFixed(2)} 秒</button>
-        <button className="btn sm" disabled={busy} onClick={() => void save('last')}>提取尾帧</button>
-      </div> : <>
-        <div className="clip-times">
-          {([['开始', start, setStart], ['结束', end, setEnd]] as const).map(([label, value, set]) => <div key={label}>
-            <label className="field"><span className="fl">{label}（秒）</span><input type="number" min="0" max={duration ?? undefined} step="any" value={value} onChange={e => set(e.target.value)} /></label>
-            <button className="mini-link" disabled={!ready} onClick={() => set(String(+at().toFixed(4)))}>用当前时间</button>
-          </div>)}
-        </div>
-        <div className="edit-toolbar">
-          <label className="opt"><input type="checkbox" checked={mute} onChange={e => setMute(e.target.checked)} />移除音轨</label>
-          <button className="btn primary" disabled={busy || !valid} onClick={() => void save()}>保存片段{valid ? ` · ${+(endVal - startVal).toFixed(2)} 秒` : ''}</button>
-        </div>
-        {!valid && <p className="help">{duration !== null ? `请选择 0 到 ${duration.toFixed(2)} 秒之间的起止时间。` : '请填写不小于 0 且结束时间晚于开始时间的片段区间（秒）。'}</p>}
-      </>}
-      {busy && <p role="status" className="help">正在保存到作品库…</p>}
-      {error && <p role="alert" className="bad-text">{error}</p>}
+    <video ref={video} className="clip-preview" src={media.round(round.id)} poster={round.has_thumb ? media.thumb(round) : undefined}
+      aria-label="源视频预览" controls preload="auto" playsInline onLoadedMetadata={e => {
+        const seconds = round.media_duration_s || e.currentTarget.duration
+        if (Number.isFinite(seconds) && seconds > 0) {
+          setDuration(seconds)
+          setEnd(prev => (prev.trim() === '' || prev === String(initialDuration ?? '') ? String(seconds) : prev))
+        }
+      }} onLoadedData={() => setReady(true)} onTimeUpdate={() => setCurrent(at())} onError={() => { setReady(false); setError('浏览器无法预览此视频，仍可按时间裁段或提取首尾帧。') }} />
+    <Seg ariaLabel="视频工具" value={tab} onChange={setTab} options={[{ id: 'frame', label: '取帧', icon: <ImageIcon size={14} /> }, { id: 'clip', label: '裁段', icon: <Scissors size={14} /> }]} />
+    {tab === 'frame' ? <div className="edit-toolbar">
+      <button className="btn sm" disabled={busy} onClick={() => void save('first')}>提取首帧</button>
+      <button className="btn sm primary" disabled={busy || !ready} onClick={() => void save('time')}>提取当前帧 · {current.toFixed(2)} 秒</button>
+      <button className="btn sm" disabled={busy} onClick={() => void save('last')}>提取尾帧</button>
+    </div> : <>
+      <div className="clip-times">
+        {([['开始', start, setStart], ['结束', end, setEnd]] as const).map(([label, value, set]) => <div key={label}>
+          <label className="field"><span className="fl">{label}（秒）</span><input type="number" min="0" max={duration ?? undefined} step="any" value={value} onChange={e => set(e.target.value)} /></label>
+          <button className="mini-link" disabled={!ready} onClick={() => set(String(+at().toFixed(4)))}>用当前时间</button>
+        </div>)}
+      </div>
+      <div className="edit-toolbar">
+        <label className="opt"><input type="checkbox" checked={mute} onChange={e => setMute(e.target.checked)} />移除音轨</label>
+        <button className="btn primary" disabled={busy || !valid} onClick={() => void save()}>保存片段{valid ? ` · ${+(endVal - startVal).toFixed(2)} 秒` : ''}</button>
+      </div>
+      {!valid && <p className="help">{duration !== null ? `请选择 0 到 ${duration.toFixed(2)} 秒之间的起止时间。` : '请填写不小于 0 且结束时间晚于开始时间的片段区间（秒）。'}</p>}
     </>}
+    {busy && <p role="status" className="help">正在保存到作品库…</p>}
+    {error && <p role="alert" className="bad-text">{error}</p>}
   </Modal>
 }

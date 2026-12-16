@@ -260,7 +260,7 @@ export function Lightbox() {
           exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97 }}
           transition={reduce ? instant : { ...springSmall, opacity: fade }}
         >
-          {r.kind === 'video' && !__MOCK__ ? <video src={media.round(r.id)} controls autoPlay loop /> : <img src={media.round(r.id, r.mtime)} alt="" />}
+          {r.kind === 'video' ? <video src={media.round(r.id)} controls autoPlay loop /> : <img src={media.round(r.id, r.mtime)} alt="" />}
         </motion.div>
         <div className="lb-bar glass">
           <b>{rid(r.id)}</b><span className="dim">{r.width}×{r.height} · {ago(r.created_at)}</span>

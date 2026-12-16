@@ -3,7 +3,7 @@ import {
   GENERATED_INFRA_CONFIG_FIELDS,
   GENERATED_STEP_CATALOG,
   GENERATED_TEMPLATE_FIELDS,
-} from '../../mock/generatedCatalog'
+} from '../../api/generatedCatalog'
 
 export type Point = { x: number; y: number }
 

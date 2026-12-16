@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
 import { createServer } from 'vite'
 
 const nativeFetch = globalThis.fetch
@@ -24,50 +23,42 @@ function assertRawEnvelope(body, code) {
   assert.ok(body.details && typeof body.details === 'object' && !Array.isArray(body.details))
 }
 
-async function checkClient(mock) {
+async function checkClient() {
   const vite = await createServer({
-    configFile: false, appType: 'custom', define: { __MOCK__: JSON.stringify(mock) },
+    configFile: false, appType: 'custom',
     server: { middlewareMode: true, hmr: false, watch: null, ws: false },
   })
   try {
-    const { api, installMock, media, mockMedia } = await vite.ssrLoadModule('/src/api/client.ts')
-    if (mock) {
-      const { handle, chatImageUrl } = await vite.ssrLoadModule('/src/mock/server.ts')
-      mockMedia.chatImage = chatImageUrl
-      installMock(async (...args) => structuredClone(await handle(...args)))
-    } else {
-      let cookie
-      globalThis.fetch = async (path, init = {}) => {
-        const url = new URL(path, origin)
-        assert.equal(url.origin, origin.origin)
-        const headers = new Headers(init.headers)
-        if (cookie) headers.set('Cookie', cookie)
-        const res = await nativeFetch(url, { ...init, headers })
-        if (res.headers.has('Set-Cookie')) cookie = res.headers.get('Set-Cookie').split(';')[0]
-        return res
-      }
-      const unauth = await nativeFetch(new URL('/api/config', origin))
-      assert.equal(unauth.status, 401)
-      assertRawEnvelope(await unauth.json(), 'unauthorized')
+    const { api, media } = await vite.ssrLoadModule('/src/api/client.ts')
+    let cookie
+    globalThis.fetch = async (path, init = {}) => {
+      const url = new URL(path, origin)
+      assert.equal(url.origin, origin.origin)
+      const headers = new Headers(init.headers)
+      if (cookie) headers.set('Cookie', cookie)
+      const res = await nativeFetch(url, { ...init, headers })
+      if (res.headers.has('Set-Cookie')) cookie = res.headers.get('Set-Cookie').split(';')[0]
+      return res
     }
+    const unauth = await nativeFetch(new URL('/api/config', origin))
+    assert.equal(unauth.status, 401)
+    assertRawEnvelope(await unauth.json(), 'unauthorized')
     assert.equal('plugins' in api.wf, false)
     assert.equal((await api.login('contract-fixture')).ok, true)
-    if (!mock) {
-      for (const retired of ['/legacy', '/login', '/logout']) {
-        const res = await fetch(retired, { redirect: 'manual' })
-        assert.equal(res.status, 404)
-      }
-      const pluginsRes = await fetch('/api/workflows/agent/plugins')
-      assert.equal(pluginsRes.status, 404)
-      assertRawEnvelope(await pluginsRes.json(), 'not_found')
-      const badPreset = await fetch('/api/presets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'invalid' }),
-      })
-      assert.equal(badPreset.status, 400)
-      assertRawEnvelope(await badPreset.json(), 'invalid_argument')
+    for (const retired of ['/legacy', '/login', '/logout']) {
+      const res = await fetch(retired, { redirect: 'manual' })
+      assert.equal(res.status, 404)
     }
+    const pluginsRes = await fetch('/api/workflows/agent/plugins')
+    assert.equal(pluginsRes.status, 404)
+    assertRawEnvelope(await pluginsRes.json(), 'not_found')
+    const badPreset = await fetch('/api/presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'invalid' }),
+    })
+    assert.equal(badPreset.status, 400)
+    assertRawEnvelope(await badPreset.json(), 'invalid_argument')
     const initialSettings = await api.wf.agentSettings()
     assert.equal(typeof initialSettings.auto_confirm, 'boolean')
     assert.equal(typeof initialSettings.auto_confirm_held_only, 'boolean')
@@ -131,7 +122,7 @@ async function checkClient(mock) {
     assert.deepEqual(saved.attachments, [ref])
     assert.ok(!JSON.stringify(saved).includes(png))
     const imageUrl = media.chatImage(run.id, ref.id)
-    const fetched = mock ? await nativeFetch(imageUrl) : await fetch(imageUrl)
+    const fetched = await fetch(imageUrl)
     assert.equal(fetched.headers.get('content-type'), 'image/png')
     assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), Buffer.from(png, 'base64'))
     assert.deepEqual((await imageTurn([ref])).attachments, [ref])
@@ -155,50 +146,14 @@ async function checkClient(mock) {
     assert.deepEqual(lastTurn.operation_ids, [operationId])
     assert.equal(lastTurn.operation_id, operationId)
     assert.equal((await api.wf.cancel(run.id)).run.status, 'draft')
-    if (mock) {
-      const { colab } = await api.status(0)
-      const [a, b] = colab.sessions
-      assert.equal(a.name, b.name)
-      assert.equal(a.gpu, b.gpu)
-      assert.notEqual(a.endpoint, b.endpoint)
-      const image = { prompt: 'mock image', mode: 'image', gpu: a.gpu, seed: 0, steps: 10, width: 512, height: 512 }
-      const { jobs: [first, next] } = await api.generate({ ...image, count: 2, held_only: true, runtime_endpoint: a.endpoint })
-      const { jobs: [video] } = await api.generate({ ...image, mode: 'video', workflow_run_id: 'fixture' })
-      const status = await api.status(0)
-      assert.deepEqual(status.running.map(j => [j.id, j.runtime_endpoint]), [[first.id, a.endpoint], [video.id, b.endpoint]])
-      assert.deepEqual(status.queue.map(j => j.id), [next.id])
-      const approved = await api.wf.approveOperation(operationId, { held_only: true })
-      const [item] = approved.items
-      assert.ok((await api.status(0)).queue.some(job => job.id === item.job_id && job.held_only))
-      assert.equal((await api.wf.operation(operationId)).state, 'queued')
-      await api.wf.cancelOperation(operationId)
-      await assert.rejects(api.releaseEndpoint(a.endpoint), error => error.status === 409)
-      await api.cancelJob(first.id)
-      assert.deepEqual((await api.status(0)).running.map(j => j.id).sort(), [video.id, next.id].sort())
-      await api.cancelJob(next.id)
-      assert.equal((await api.releaseEndpoint(a.endpoint)).released, true)
-      assert.equal((await api.releaseEndpoint(a.endpoint)).released, false)
-      assert.deepEqual((await api.status(0)).running.map(j => j.id), [video.id])
-      await api.release()
-      assert.equal((await api.status(0)).running.length, 0)
-      const releaseDeadline = Date.now() + 3000
-      while (Date.now() < releaseDeadline && (await api.status(0)).phase === 'stopping') await delay(50)
-      assert.equal((await api.status(0)).phase, 'idle')
-      const staleOperation = await stageOperation(randomUUID().replaceAll('-', ''))
-      await api.wf.approveOperation(staleOperation, { held_only: true })
-      assert.equal((await api.wf.operation(staleOperation)).state, 'failed')
-      assert.deepEqual((await api.status(0)).colab.sessions, [])
-    } else {
-      await api.wf.cancelOperation(operationId)
-    }
+    await api.wf.cancelOperation(operationId)
     await api.wf.deleteRun(run.id)
     await assert.rejects(api.wf.run(run.id), error => assertErrorEnvelope(error, 404, 'not_found'))
-    console.log((mock ? 'Vite mock' : 'FastAPI') + ': client contract passed')
+    console.log('FastAPI: client contract passed')
   } finally {
     globalThis.fetch = nativeFetch
     await vite.close()
   }
 }
 
-await checkClient(false)
-await checkClient(true)
+await checkClient()

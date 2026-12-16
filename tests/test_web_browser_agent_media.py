@@ -14,7 +14,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from draw_studio.generation.parameters import normalize_job
 from draw_studio.workflows.copilot import _remember
-from test_web_browser import chrome, mock_bundle_path, signed_in_browser
+from test_web_browser import signed_in_browser
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import png
 
@@ -121,24 +121,6 @@ def test_clipboard_retry_stream_and_saved_chat():
                        all(image.get_property("naturalWidth") for image in d.find_elements(By.CSS_SELECTOR, thumbs)))
             assert driver.find_elements(By.CSS_SELECTOR, ".agent-exchange:last-child .agent-tools")
         assert rt.studio.refs_report() == before
-
-
-def test_offline_mock_image_only_turn_reloads():
-    page = mock_bundle_path()
-    with chrome() as driver:
-        driver.get(page.as_uri() + "?assistant=open")
-        wait = WebDriverWait(driver, 12)
-        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
-        paste(driver, [(f"still-{i}.png", "image/png", png((11, 5))) for i in range(5)])
-        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, ".agent-compose .agent-image-open img")) == 4)
-        for i in (1, 2, 3):
-            driver.find_element(By.CSS_SELECTOR, f'.agent-compose [aria-label="移除 still-{i}.png"]').click()
-        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-send"))).click()
-        for reload in (False, True):
-            if reload:
-                driver.refresh()
-            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer strong"), "1 张图片"))
-            wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".agent-user img").get_property("naturalWidth") == 11)
 
 
 def test_operation_cards_follow_their_latest_exchange_after_reload():

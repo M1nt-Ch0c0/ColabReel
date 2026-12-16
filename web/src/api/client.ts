@@ -1,5 +1,4 @@
-// 唯一的网络出口。组件只调用 api.xxx()，不直接 fetch。
-// mock 模式下请求交给 src/mock/server.ts，真实模式走同源 /api/*。
+// 唯一的网络出口。组件只调用 api.xxx()，不直接 fetch，全部走同源 /api/*。
 import type { components, paths } from './schema'
 import type {
   AgentEvent,
@@ -158,18 +157,6 @@ async function inPromptChat<T>(scope: string | null | undefined, submit: (key?: 
   }
 }
 
-type Handler = (
-  method: string,
-  path: string,
-  body: unknown,
-  query: URLSearchParams,
-) => Promise<{ status: number; json?: unknown; text?: string }>
-
-let mockHandler: Handler | null = null
-export const installMock = (h: Handler) => {
-  mockHandler = h
-}
-
 /** 相对路径，兼容部署在子路径下 */
 const BASE = ''
 const enc = encodeURIComponent
@@ -229,12 +216,6 @@ async function rawRequest(
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<unknown> {
-  if (__MOCK__ && mockHandler) {
-    const [p, qs] = relUrl.split('?')
-    const r = await mockHandler(method, p, body, new URLSearchParams(qs || ''))
-    if (r.status >= 400) throw toApiError(r.status, r.json)
-    return r.json
-  }
   const init: RequestInit = { method, credentials: 'same-origin', headers: {}, signal }
   if (body instanceof Blob) {
     init.body = body
@@ -318,147 +299,83 @@ async function ndjsonTurn(
     if (event.type === 'done') return event
     return undefined
   }
-  if (__MOCK__ && mockHandler) {
-    const res = await rawRequest('POST', `${relPath}?stream=1`, body, signal)
-    if (Array.isArray(res)) {
-      for (const event of res as AgentEvent[]) {
-        signal.throwIfAborted()
+  let res: Response
+  try {
+    res = await fetch(BASE + relPath, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err
+    throw new TransportError(0, err instanceof Error ? err.message : '网络请求失败', err)
+  }
+  if (res.status === 401) redirectToLoginOn401(relPath)
+  if (!res.ok) {
+    const payload = await res.json().catch(() => null)
+    throw toApiError(res.status, payload)
+  }
+  if (!res.body || !res.headers.get('Content-Type')?.includes('application/x-ndjson')) {
+    throw new TransportError(res.status, 'Expected NDJSON')
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  try {
+    while (true) {
+      const chunk = await reader.read()
+      if (!chunk.done) buffer += chunk.value
+      const lines = buffer.split('\n')
+      buffer = chunk.done ? '' : (lines.pop() ?? '')
+      for (const line of lines) {
+        if (!line.trim()) continue
+        let event: AgentEvent
+        try {
+          event = JSON.parse(line)
+        } catch (err) {
+          throw new TransportError(res.status, 'Invalid NDJSON event', err)
+        }
         const done = consume(event)
         if (done) return done
       }
-    } else {
-      const started = res as { phase: 'started'; events: AgentEvent[]; turn_id: string; key: string }
-      for (const event of started.events) {
-        signal.throwIfAborted()
-        const done = consume(event)
-        if (done) return done
-      }
-      await new Promise<void>((resolve, reject) => {
-        if (signal.aborted) {
-          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
-          return
-        }
-        const timer = setTimeout(() => {
-          signal.removeEventListener('abort', onAbort)
-          resolve()
-        }, 540)
-        function onAbort() {
-          clearTimeout(timer)
-          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
-        }
-        signal.addEventListener('abort', onAbort, { once: true })
-      })
-      signal.throwIfAborted()
-      const finalEvents = (await rawRequest(
-        'POST',
-        `${relPath}?finish=1`,
-        { key: started.key, turn_id: started.turn_id },
-        signal,
-      )) as AgentEvent[]
-      for (const event of finalEvents) {
-        signal.throwIfAborted()
-        const done = consume(event)
-        if (done) return done
-      }
+      if (chunk.done) break
     }
-  } else {
-    let res: Response
-    try {
-      res = await fetch(BASE + relPath, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal,
-      })
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err
-      throw new TransportError(0, err instanceof Error ? err.message : '网络请求失败', err)
-    }
-    if (res.status === 401) redirectToLoginOn401(relPath)
-    if (!res.ok) {
-      const payload = await res.json().catch(() => null)
-      throw toApiError(res.status, payload)
-    }
-    if (!res.body || !res.headers.get('Content-Type')?.includes('application/x-ndjson')) {
-      throw new TransportError(res.status, 'Expected NDJSON')
-    }
-    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
-    let buffer = ''
-    try {
-      while (true) {
-        const chunk = await reader.read()
-        if (!chunk.done) buffer += chunk.value
-        const lines = buffer.split('\n')
-        buffer = chunk.done ? '' : (lines.pop() ?? '')
-        for (const line of lines) {
-          if (!line.trim()) continue
-          let event: AgentEvent
-          try {
-            event = JSON.parse(line)
-          } catch (err) {
-            throw new TransportError(res.status, 'Invalid NDJSON event', err)
-          }
-          const done = consume(event)
-          if (done) return done
-        }
-        if (chunk.done) break
-      }
-    } finally {
-      await reader.cancel().catch(() => {})
-    }
+  } finally {
+    await reader.cancel().catch(() => {})
   }
   throw new TransportError(0, 'The stream ended before a result')
 }
 
-/** 媒体地址。mock 模式由 mock 层生成 data/blob URL */
+/** 媒体地址 */
 export const media = {
   chatImage: (key: string, id: string) =>
-    __MOCK__
-      ? mockMedia.chatImage(key, id)
-      : mediaUrl('/api/workflows/agent/conversations/{key}/images/{image_id}', {
-          path: { key, image_id: id },
-        }),
+    mediaUrl('/api/workflows/agent/conversations/{key}/images/{image_id}', {
+      path: { key, image_id: id },
+    }),
   round: (id: string, v?: number) =>
-    __MOCK__
-      ? mockMedia.round(id)
-      : mediaUrl('/api/rounds/{rid}', { path: { rid: id }, query: v ? { v } : undefined }),
+    mediaUrl('/api/rounds/{rid}', { path: { rid: id }, query: v ? { v } : undefined }),
   thumb: (r: Round) =>
-    __MOCK__
-      ? mockMedia.thumb(r.id)
-      : r.has_thumb
-        ? mediaUrl('/api/rounds/{rid}/thumb', { path: { rid: r.id }, query: { v: r.mtime } })
-        : mediaUrl('/api/rounds/{rid}', { path: { rid: r.id } }),
+    r.has_thumb
+      ? mediaUrl('/api/rounds/{rid}/thumb', { path: { rid: r.id }, query: { v: r.mtime } })
+      : mediaUrl('/api/rounds/{rid}', { path: { rid: r.id } }),
   download: (id: string) =>
-    __MOCK__
-      ? mockMedia.round(id)
-      : mediaUrl('/api/rounds/{rid}', { path: { rid: id }, query: { download: 1 } }),
+    mediaUrl('/api/rounds/{rid}', { path: { rid: id }, query: { download: 1 } }),
   trashThumb: (r: Round) =>
-    __MOCK__
-      ? mockMedia.thumb(r.id)
-      : r.has_thumb
-        ? mediaUrl('/api/trash/{rid}/thumb', { path: { rid: r.id } })
-        : mediaUrl('/api/trash/{rid}', { path: { rid: r.id } }),
+    r.has_thumb
+      ? mediaUrl('/api/trash/{rid}/thumb', { path: { rid: r.id } })
+      : mediaUrl('/api/trash/{rid}', { path: { rid: r.id } }),
   ref: (id: string, t: number) =>
-    __MOCK__ ? mockMedia.ref(id) : mediaUrl('/api/reference', { query: { id, t } }),
+    mediaUrl('/api/reference', { query: { id, t } }),
   videoRef: (id: string) =>
-    __MOCK__ ? mockMedia.ref(id) : mediaUrl('/api/video-reference', { query: { id } }),
+    mediaUrl('/api/video-reference', { query: { id } }),
   slot: (slot: 'first' | 'last', t: number) =>
-    __MOCK__ ? mockMedia.ref(slot) : mediaUrl('/api/reference', { query: { slot, t } }),
+    mediaUrl('/api/reference', { query: { slot, t } }),
   assetThumb: (runId: string, f: string) =>
-    __MOCK__
-      ? mockMedia.ref(f)
-      : mediaUrl('/api/workflows/runs/{run_id}/assets/{filename}', {
-          path: { run_id: runId, filename: f },
-          query: { thumb: 1 },
-        }),
-}
-
-export const mockMedia = {
-  chatImage: (_key: string, _id: string) => '',
-  round: (_id: string) => '',
-  thumb: (_id: string) => '',
-  ref: (_k: string) => '',
+    mediaUrl('/api/workflows/runs/{run_id}/assets/{filename}', {
+      path: { run_id: runId, filename: f },
+      query: { thumb: 1 },
+    }),
 }
 
 export const api = {

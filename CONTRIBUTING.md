@@ -45,7 +45,7 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 `Product quality` 按改动路径自动选择检查项：
 
 - **仅文档/元数据**（`README.md`、`CONTRIBUTING.md`、`AGENTS.md`、`docs/**/*.md`、`benchmarks/**/*.md`、`.agents/`、PR 模板与 ruleset）：在 `scope` 阶段做差异空白检查与轻量级文档/打包红线校验（跳过构建与测试分片）。
-- **仅前端**（`web/`）：构建生产与 mock 产物、执行 `npm run api:check`、`npm run catalog:check`、`verify_contracts.py`（含真实 `web/dist` 与单文件 `web/dist-mock` 产物检查）以及架构守卫 `tests/test_architecture_guards.py`（若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行 `core`）。
+- **仅前端**（`web/`）：构建生产产物、执行 `npm run api:check`、`npm run catalog:check`、`verify_contracts.py`（真实 FastAPI 契约与 `web/dist` 产物检查）以及架构守卫 `tests/test_architecture_guards.py`（若改动 `web/src/features/workflow/agentCopy.ts` 会同时运行 `core`）。
 - **仅核心单测或 `ruff.toml`**（普通 `tests/*.py`，不含契约 fixture 与专用 ML 测试）：运行轻量 `ruff check` 与 2 分片轻量 `core`（包含架构守卫 `tests/test_architecture_guards.py`，无需等待前端构建，也无需安装 PyTorch 或 Selenium）。
 - **后端生产代码**（`draw_studio/`、`tests/harness_fixture.py`、`tests/http_fixture.py`）：`build` 与 2 分片 `core`（含 `ruff check`）并行执行（`core` 使用合成静态目录，不依赖 `build` 产物）。
 - **H3 / 显存卸载 / Colab Worker 相关**（`draw_studio/colab/{__init__,worker,worker_*,qwen_image,model_registry,h3*,image_offload,memory_planner,diffusion_estimate}.py`、`draw_studio/generation/{diffusion_estimate,worker_bundle}.py`、`requirements-ci.txt` 及专用 ML 测试含 `tests/test_worker_bundle.py`）：额外运行 `ml` 测试套件（专用 ML 测试仅跑 `ml` 与 `ruff check`）。
@@ -54,13 +54,13 @@ GitHub 网页会自动带出模板。具体改动可用模板中的粗体范围�
 
 ## 本地开发入口
 
-按[部署与运维](docs/deployment.md#本机运行推荐)安装本地依赖。修改前端、暂时不连接 Colab 时，可用模拟数据预览界面：
+按[部署与运维](docs/deployment.md#本机运行推荐)安装本地依赖。开发前端时启动本地后端，并用 Vite 开发服务器代理 `/api`（无需连接真实 Colab 也可预览界面与工作流画布）：
 
 ```bash
-npm --prefix web run dev:mock
+npm --prefix web run dev
 ```
 
-模拟预览不会申请 GPU，也不能验证真实生成。不同模块的入口和状态归属见[后端设计](docs/backend-redesign.md)，接口见 [HTTP API](docs/API.md)。维护者的发布变量和部署配置见[发布说明](docs/deployment.md#github-自动发布维护者)。
+不同模块的入口和状态归属见[后端设计](docs/backend-redesign.md)，接口见 [HTTP API](docs/API.md)。维护者的发布变量和部署配置见[发布说明](docs/deployment.md#github-自动发布维护者)。
 
 
 ## 在本地复核 PR CI
@@ -76,7 +76,6 @@ npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
 npm --prefix web run build
-npm --prefix web run build:mock:bundle
 .venv/bin/python .github/scripts/verify_contracts.py
 .venv/bin/python -m pytest -q tests/test_architecture_guards.py
 .venv/bin/python .github/scripts/run_tests.py core
@@ -92,7 +91,7 @@ uv pip install --python .venv -r requirements-ci-browser.txt
 .venv/bin/python .github/scripts/run_tests.py browser
 ```
 
-`core` 收集全部非浏览器、非 ML 的产品、架构守卫与 CI 脚本单测，仅依赖 `requirements-ci-light.txt` 与 `ffmpeg/ffprobe`，不依赖构建后的 `web/dist`。`ml` 运行 H3 与 `image_offload` 的 CPU/PyTorch 测试。`browser` 收集 `tests/test_web_browser*.py`，依赖 `requirements-ci-browser.txt` 与最新构建的 `web/dist`、`web/dist-mock`，可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，意外跳过、失败和取消都会阻止检查通过。
+`core` 收集全部非浏览器、非 ML 的产品、架构守卫与 CI 脚本单测，仅依赖 `requirements-ci-light.txt` 与 `ffmpeg/ffprobe`，不依赖构建后的 `web/dist`。`ml` 运行 H3 与 `image_offload` 的 CPU/PyTorch 测试。`browser` 收集 `tests/test_web_browser*.py`，依赖 `requirements-ci-browser.txt` 与最新构建的 `web/dist`，可用 `COLABREEL_CHROME_BINARY` 和 `COLABREEL_CHROMEDRIVER` 指定浏览器与驱动路径。报告默认放在 `work/ci/`，意外跳过、失败和取消都会阻止检查通过。
 
 工程契约、锁顺序、环境隔离与代码生成规则见根目录 [AGENTS.md](AGENTS.md)。
 

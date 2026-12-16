@@ -11,7 +11,8 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from tests.http_fixture import png
-from tests.test_web_browser import SHORTCUT, chrome, mock_bundle_path, signed_in_browser
+from tests.resource_fixture import resource_cloud
+from tests.test_web_browser import SHORTCUT, signed_in_browser
 
 
 def test_filmstrip_gallery_and_lightbox_share_the_same_results():
@@ -68,11 +69,14 @@ def test_save_preset_shortcut_never_generates():
 
 
 def test_compact_workspace_preview_and_settings_navigation():
-    demo = mock_bundle_path()
-    with chrome() as driver:
+    with signed_in_browser() as (rt, driver, url), resource_cloud(rt.colab):
+        src = rt.root / "compact.png"
+        src.write_bytes(png(color="blue"))
+        rt.store.save(src, "image", {"prompt": "compact test", "width": 128, "height": 128})
+        rt.colab.status_report(force=True)
         driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": 320, "height": 710, "deviceScaleFactor": 1, "mobile": True})
-        driver.get(demo.as_uri())
+        driver.get(url)
         wait = WebDriverWait(driver, 10)
 
         def css(selector):
@@ -103,10 +107,10 @@ def test_compact_workspace_preview_and_settings_navigation():
 
 
 def test_docked_assistant_clears_the_monitor_and_open_library():
-    demo = mock_bundle_path()
-    with chrome() as driver:
+    with signed_in_browser() as (rt, driver, url), resource_cloud(rt.colab):
+        rt.colab.status_report(force=True)
         driver.set_window_size(1366, 850)
-        driver.get(demo.as_uri())
+        driver.get(url)
         wait = WebDriverWait(driver, 10)
 
         def click(selector):
