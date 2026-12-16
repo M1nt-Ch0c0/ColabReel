@@ -1981,7 +1981,6 @@ def test_kernel_api_callers_reject_302_redirects_and_keep_delete_404(tmp_path):
 
 def test_3a_p1_01_colab_incomplete_drain_raises_shutdown_drain_error_and_blocks_late_session_mutation(tmp_path, monkeypatch):
     import asyncio
-    import time
     from draw_studio.runtime import (
         ShutdownDrainError,
         _RETAINED_VOLUME_LOCKS,

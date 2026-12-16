@@ -381,7 +381,6 @@ def test_checkpoint_mmap_full_value_check_and_shared_shard(tmp_path):
 
 
 def test_cgroup_v1_malformed_lines_do_not_raise_index_error(tmp_path, monkeypatch):
-    from pathlib import Path
     from draw_studio.colab import h3_telemetry
 
     bad_cgroup = tmp_path / "cgroup"

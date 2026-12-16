@@ -316,8 +316,6 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
         converting = prior != quality
         base_convert_peak = max(ew + 62.1 if qe else 0.,
                                 dw + 61.7 + (ew if qe else 0.) if qd else 0.)
-        convert_peak = base_convert_peak if converting else 0.
-        cold_setup = (ew + dw + vae) / 2.0 + convert_peak * .35
         host_budgets = {}
         encs = ("full", "cpu") if qe else ("full", "cpu", "disk")
         dens = ("full", "cpu") if qd else ("full", "cpu", "disk")

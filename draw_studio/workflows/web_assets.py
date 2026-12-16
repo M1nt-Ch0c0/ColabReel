@@ -10,14 +10,8 @@ from html.parser import HTMLParser
 import requests
 
 from ..network.public_fetch import (
-    MAX_WEB_REDIRECTS,
-    PinnedAdapter,
-    ResolvedTarget,
     fetch_public_bytes as _fetch_public_bytes,
-    is_forbidden_ip as _is_forbidden_ip,
-    resolve_public_target,
-    sanitize_fetch_error as _sanitize_error,
-    validate_public_url,
+    validate_public_url as validate_public_url,
 )
 from ..network.routes import ProxyTransport, RouteSnapshot
 

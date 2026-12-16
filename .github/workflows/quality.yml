@@ -2,9 +2,9 @@ name: Product quality
 
 on:
   pull_request:
-    branches: [main]
+    branches: [dev, main]
   push:
-    branches: [main]
+    branches: [dev, main]
   workflow_call:
     inputs:
       include_browser:
@@ -52,10 +52,12 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Check changed paths
+      - name: Check changed paths and branch flow
         id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
           INCLUDE_BROWSER: ${{ inputs.include_browser }}
           SKIP_IMAGE: ${{ inputs.skip_image }}
         run: python3 .github/scripts/ci_scope.py
@@ -119,6 +121,9 @@ jobs:
       - uses: ./.github/actions/test-environment
         with:
           requirements: requirements-ci-light.txt
+      - name: Lint Python with ruff
+        if: matrix.shard == 1
+        run: ruff check app.py draw_studio tests .github/scripts
       - name: Ensure FFmpeg is installed
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
@@ -152,6 +157,9 @@ jobs:
       - uses: ./.github/actions/test-environment
         with:
           requirements: requirements-ci.txt
+      - name: Lint Python with ruff
+        if: needs.scope.outputs.run_core != 'true'
+        run: ruff check app.py draw_studio tests .github/scripts
       - name: Run ML suite
         env:
           CI_ARTIFACTS: ${{ runner.temp }}/test-evidence
