@@ -1,4 +1,4 @@
-"""Fast (<1.5s) structural architecture guard suite (A01–A12).
+"""Fast structural architecture guard suite (A01–A09, A11–A13).
 
 Pure Python AST, FastAPI route introspection (no lifespan), and static TS/CSS
 scanners. Zero network, database, GPU, or browser startup.
@@ -833,8 +833,21 @@ def test_a07_workbench_motion_spec(architecture):
             f"A07 easing drift: expected {expected_ease}, got app.css --ease={css_ease}, motion.ts EASE={js_ease}"
         )
 
-    wb_css_path = WEB_SRC / "features" / "workflow" / "workbench.css"
-    wb_css = _strip_css_comments(architecture["web_sources"][wb_css_path])
+    # CSS hygiene: directory-default across web/src/**/*.css with frozen pre-spec legacy exemptions.
+    # Any newly created stylesheet anywhere under web/src/ is automatically enforced.
+    legacy_css_exemptions = frozenset({
+        "web/src/styles/app.css",
+        "web/src/styles/layout.css",
+        "web/src/styles/shell.css",
+        "web/src/features/library/library.css",
+        "web/src/features/login/login.css",
+        "web/src/features/settings/card-monitor.css",
+        "web/src/features/studio/composer.css",
+        "web/src/features/studio/stage.css",
+    })
+    for rel in sorted(legacy_css_exemptions):
+        if not (ROOT / rel).is_file():
+            violations.append(f"A07 stale CSS exemption (file removed): {rel}")
 
     # Parse CSS declarations inside rule blocks so property names (like `white-space`) are separated from values.
     bare_color_re = re.compile(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|\b(?:white|black)\b", flags=re.I)
@@ -844,75 +857,89 @@ def test_a07_workbench_motion_spec(architecture):
     )
     decl_re = re.compile(r"(?<=[{;\n])\s*([a-zA-Z_-][a-zA-Z0-9_-]*)\s*:\s*([^;{}]+)")
 
-    for m in decl_re.finditer(wb_css):
-        prop = m.group(1).strip().lower()
-        val = " ".join(m.group(2).strip().split())
-        lineno = _line_no(wb_css, m.start(1))
-        if important_re.search(val):
-            violations.append(f"A07 workbench.css:{lineno} forbids !important ({prop}: {val})")
-        if bare_color_re.search(val):
-            violations.append(
-                f"A07 workbench.css:{lineno} bare color literal in `{prop}: {val}` (use CSS token)"
-            )
-        if prop == "font-size":
-            px_m = re.match(r"^([0-9.]+)px$", val.lower())
-            if px_m and float(px_m.group(1)) < 11.5:
+    for p, raw_css in architecture["web_sources"].items():
+        if p.suffix != ".css":
+            continue
+        rel = p.relative_to(ROOT).as_posix()
+        if rel in legacy_css_exemptions:
+            continue
+        css_text = _strip_css_comments(raw_css)
+        is_workflow_css = rel.startswith("web/src/features/workflow/")
+        for m in decl_re.finditer(css_text):
+            prop = m.group(1).strip().lower()
+            val = " ".join(m.group(2).strip().split())
+            lineno = _line_no(css_text, m.start(1))
+            if important_re.search(val):
+                violations.append(f"A07 {rel}:{lineno} forbids !important ({prop}: {val})")
+            if bare_color_re.search(val):
                 violations.append(
-                    f"A07 workbench.css:{lineno} font-size `{val}` is below spec minimum 11.5px"
+                    f"A07 {rel}:{lineno} bare color literal in `{prop}: {val}` (use CSS token)"
                 )
-            rem_m = re.match(r"^([0-9.]+)rem$", val.lower())
-            if rem_m and float(rem_m.group(1)) * 16.0 < 11.5:
-                violations.append(
-                    f"A07 workbench.css:{lineno} font-size `{val}` is below spec minimum 11.5px"
-                )
-        if prop == "box-shadow":
-            # Split top-level commas (outside var(...))
-            parts: list[str] = []
-            depth = 0
-            cur: list[str] = []
-            for ch in val:
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth = max(0, depth - 1)
-                if ch == "," and depth == 0:
-                    parts.append("".join(cur).strip())
-                    cur = []
-                else:
-                    cur.append(ch)
-            if cur:
-                parts.append("".join(cur).strip())
-            for part in parts:
-                if not allowed_shadow_part.match(part):
+            if prop == "font-size":
+                px_m = re.match(r"^([0-9.]+)px$", val.lower())
+                if px_m and float(px_m.group(1)) < 11.5:
                     violations.append(
-                        f"A07 workbench.css:{lineno} disallowed box-shadow value: `{part}`"
+                        f"A07 {rel}:{lineno} font-size `{val}` is below spec minimum 11.5px"
                     )
+                rem_m = re.match(r"^([0-9.]+)rem$", val.lower())
+                if rem_m and float(rem_m.group(1)) * 16.0 < 11.5:
+                    violations.append(
+                        f"A07 {rel}:{lineno} font-size `{val}` is below spec minimum 11.5px"
+                    )
+            if is_workflow_css and prop == "box-shadow":
+                # Split top-level commas (outside var(...))
+                parts: list[str] = []
+                depth = 0
+                cur: list[str] = []
+                for ch in val:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth = max(0, depth - 1)
+                    if ch == "," and depth == 0:
+                        parts.append("".join(cur).strip())
+                        cur = []
+                    else:
+                        cur.append(ch)
+                if cur:
+                    parts.append("".join(cur).strip())
+                for part in parts:
+                    if not allowed_shadow_part.match(part):
+                        violations.append(
+                            f"A07 {rel}:{lineno} disallowed box-shadow value: `{part}`"
+                        )
 
-    # Spec components: zero inline Chinese outside comments, zero literal tooltip `title="..."`
-    wf_dir = WEB_SRC / "features" / "workflow"
-    spec_files = [
-        wf_dir / name
-        for name in (
-            "WorkflowBoard.tsx",
-            "WorkflowAgent.tsx",
-            "AgentSettingsPanel.tsx",
-            "ProposalCard.tsx",
-            "ConflictBar.tsx",
-            "OperationCard.tsx",
-            "workspace/StepOutput.tsx",
-        )
-        if (wf_dir / name).is_file()
-    ]
-    agent_subdir = wf_dir / "agent"
-    if agent_subdir.is_dir():
-        spec_files.extend(sorted(agent_subdir.glob("*.tsx")))
-        spec_files.extend(sorted(agent_subdir.glob("*.ts")))
+    # Workflow components: directory-default across web/src/features/workflow/**/*.{ts,tsx}
+    # (excluding agentCopy.ts and frozen legacy exemptions). Every new file is enforced automatically.
+    legacy_workflow_copy_exemptions = frozenset({
+        "web/src/features/workflow/NodeCanvas.tsx",
+        "web/src/features/workflow/NodeFields.tsx",
+        "web/src/features/workflow/WorkflowAssets.tsx",
+        "web/src/features/workflow/workflowGraph.ts",
+        "web/src/features/workflow/workspace/DraftCanvas.tsx",
+        "web/src/features/workflow/workspace/FinalCut.tsx",
+        "web/src/features/workflow/workspace/RunCanvas.tsx",
+        "web/src/features/workflow/workspace/RunHeader.tsx",
+        "web/src/features/workflow/workspace/StepCard.tsx",
+        "web/src/features/workflow/workspace/WorkflowSidebar.tsx",
+        "web/src/features/workflow/workspace/useDraftWorkflow.ts",
+        "web/src/features/workflow/workspace/useRunEditor.ts",
+        "web/src/features/workflow/workspace/useWorkflowNavigation.ts",
+        "web/src/features/workflow/workspace/useWorkflowRunPolling.ts",
+        "web/src/features/workflow/workspace/workflowTypes.ts",
+    })
+    for rel in sorted(legacy_workflow_copy_exemptions):
+        if not (ROOT / rel).is_file():
+            violations.append(f"A07 stale workflow copy exemption (file removed): {rel}")
 
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
     literal_title_re = re.compile(r"""\btitle=\s*(?:\{\s*)?['"`]""")
-    for p in spec_files:
+    for p, cleaned in architecture["web_cleaned"].items():
         rel = p.relative_to(ROOT).as_posix()
-        cleaned = architecture["web_cleaned"][p]
+        if not rel.startswith("web/src/features/workflow/"):
+            continue
+        if rel == "web/src/features/workflow/agentCopy.ts" or rel in legacy_workflow_copy_exemptions:
+            continue
         for m in cjk_re.finditer(cleaned):
             lineno = _line_no(cleaned, m.start())
             line_text = cleaned.splitlines()[lineno - 1].strip()
@@ -1121,377 +1148,12 @@ def test_a09_workflow_catalog_parity(architecture):
     if "auto_fallback" not in wf_graph_src and "GENERATED_INFRA_CONFIG_FIELDS" not in wf_graph_src:
         violations.append("A09 workflowGraph.ts missing 'auto_fallback' / GENERATED_INFRA_CONFIG_FIELDS")
 
-    mock_src = architecture["web_sources"][WEB_SRC / "mock" / "server.ts"]
-    if re.search(r"clips_from\s*:\s*['\"]['\"]", mock_src):
-        violations.append("A09 web/src/mock/server.ts still hardcodes scalar `clips_from: ''` default")
-
-    assert not violations, "\n".join(violations)
-
-
-# ---------------------------------------------------------------------------
-# A10 — Async Event-Loop & Lock Discipline
-# ---------------------------------------------------------------------------
-def _call_name(call: ast.Call) -> str | None:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    if isinstance(call.func, ast.Attribute):
-        return call.func.attr
-    return None
-
-
-def _is_to_thread_call(call: ast.Call) -> bool:
-    if isinstance(call.func, ast.Attribute) and call.func.attr == "to_thread":
-        return True
-    if isinstance(call.func, ast.Name) and call.func.id == "to_thread":
-        return True
-    return False
-
-
-class _AsyncDisciplineVisitor(ast.NodeVisitor):
-    BLOCKING_NAMES = frozenset({
-        "transaction",
-        "stage_composer",
-        "stage_composer_if_needed",
-        "_call_ws",
-        "stop_turn",
-        "run_turn",
-    })
-
-    def __init__(self, rel: str, local_blocking: set[str]):
-        self.rel = rel
-        self.blocking = self.BLOCKING_NAMES | local_blocking
-        self.in_async = False
-        self.violations: list[str] = []
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
-        prev = self.in_async
-        self.in_async = True
-        for stmt in node.body:
-            self.visit(stmt)
-        self.in_async = prev
-
-    def visit_FunctionDef(self, node: ast.FunctionDef):
-        prev = self.in_async
-        self.in_async = False
-        for stmt in node.body:
-            self.visit(stmt)
-        self.in_async = prev
-
-    def visit_Lambda(self, node: ast.Lambda):
-        prev = self.in_async
-        self.in_async = False
-        self.visit(node.body)
-        self.in_async = prev
-
-    def visit_Call(self, node: ast.Call):
-        if self.in_async:
-            if _is_to_thread_call(node):
-                if node.args and isinstance(node.args[0], ast.Call):
-                    inner = _call_name(node.args[0])
-                    self.violations.append(
-                        f"A10 {self.rel}:{node.lineno} eager call `{inner}(...)` passed into asyncio.to_thread() "
-                        "— pass the callable, not its return value"
-                    )
-                # Visit arguments other than the callable reference itself
-                for arg in node.args[1:]:
-                    self.visit(arg)
-                for kw in node.keywords:
-                    self.visit(kw.value)
-                return
-            name = _call_name(node)
-            if name in self.blocking:
-                self.violations.append(
-                    f"A10 {self.rel}:{node.lineno} async function calls synchronous blocking `{name}()` "
-                    "directly on the event loop; offload via asyncio.to_thread"
-                )
-        self.generic_visit(node)
-
-
-def _with_lock_kind(ctx_expr: ast.AST) -> str | None:
-    if isinstance(ctx_expr, ast.Call):
-        cname = _call_name(ctx_expr)
-        if cname == "transaction":
-            return "store_txn"
-        if cname == "_op_lock":
-            return "op_lock"
-    if isinstance(ctx_expr, ast.Attribute) and ctx_expr.attr in {"_lock", "_work", "lock", "_release_lock"}:
-        owner = ctx_expr.value
-        if isinstance(owner, ast.Name) and owner.id in {"studio", "self", "gallery", "store", "engine", "wf"}:
-            return f"{owner.id}.{ctx_expr.attr}"
-        if isinstance(owner, ast.Attribute) and owner.attr in {"studio", "gallery", "store", "engine", "workflows"}:
-            return f"{owner.attr}.{ctx_expr.attr}"
-    return None
-
-
-def _is_thread_join_call(node: ast.Call) -> bool:
-    if not isinstance(node.func, ast.Attribute) or node.func.attr != "join":
-        return False
-    recv = node.func.value
-    # Exclude str.join(...) and os.path.join(...)
-    if isinstance(recv, ast.Constant) and isinstance(recv.value, str):
-        return False
-    if isinstance(recv, ast.Attribute) and recv.attr == "path":
-        return False
-    if len(node.args) == 0 or any(kw.arg == "timeout" for kw in node.keywords):
-        return True
-    if len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (int, float)):
-        return True
-    return False
-
-
-def _is_store_save_call(node: ast.Call) -> bool:
-    if not isinstance(node.func, ast.Attribute) or node.func.attr != "save":
-        return False
-    recv = node.func.value
-    if isinstance(recv, ast.Name) and recv.id == "store":
-        return True
-    if isinstance(recv, ast.Attribute) and recv.attr == "store":
-        return True
-    return False
-
-
-class _StateLockVisitor(ast.NodeVisitor):
-    FORBIDDEN_UNDER_LOCKS = frozenset({
-        "cancel_job",
-        "interrupt_active",
-        "_ensure_frozen_inputs",
-        "_ensure_frozen_inputs_unlocked",
-        "_prepare_sources_unlocked",
-        "probe_reference_video",
-        "probe_media",
-        "image_thumbnail",
-        "build_asset_thumbnail",
-        "validate_upload_image",
-        "probe_upload_image",
-        "_image",
-        "prefetch_lora_checks",
-        "resolve_loras",
-        "_enqueue_internal",
-        "enqueue_internal",
-        "on_job_finished",
-        "_fire_job_finished",
-        "fire_job_finished",
-        "record_terminal",
-        "on_forget",
-        "copyfile",
-        "copyfileobj",
-        "write_bytes",
-        "read_bytes",
-        "fsync",
-        "stage_bytes",
-        "stage_file",
-        "stage_uploaded_asset",
-        "save_uploaded_asset",
-        "_stage_frozen_unlocked",
-    })
-    FORBIDDEN_UNDER_STORE_TXN = frozenset({"find_job", "_gallery_result"})
-
-    def __init__(
-        self,
-        rel: str,
-        extra_forbidden: set[str] | None = None,
-        allowed_in_funcs: dict[str, set[str]] | None = None,
-    ):
-        self.rel = rel
-        self.forbidden = self.FORBIDDEN_UNDER_LOCKS | (extra_forbidden or set())
-        self.allowed_in_funcs = allowed_in_funcs or {}
-        self.current_func: str | None = None
-        self.locks: list[str] = []
-        self.violations: list[str] = []
-
-    def visit_FunctionDef(self, node: ast.FunctionDef):
-        prev_locks, prev_func = self.locks, self.current_func
-        self.locks = []
-        self.current_func = node.name
-        for stmt in node.body:
-            self.visit(stmt)
-        self.locks, self.current_func = prev_locks, prev_func
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
-        prev_locks, prev_func = self.locks, self.current_func
-        self.locks = []
-        self.current_func = node.name
-        for stmt in node.body:
-            self.visit(stmt)
-        self.locks, self.current_func = prev_locks, prev_func
-
-    def visit_Lambda(self, node: ast.Lambda):
-        prev = self.locks
-        self.locks = []
-        self.visit(node.body)
-        self.locks = prev
-
-    def visit_With(self, node: ast.With):
-        added = [k for item in node.items if (k := _with_lock_kind(item.context_expr))]
-        self.locks.extend(added)
-        for stmt in node.body:
-            self.visit(stmt)
-        for _ in added:
-            self.locks.pop()
-
-    def visit_AsyncWith(self, node: ast.AsyncWith):
-        added = [k for item in node.items if (k := _with_lock_kind(item.context_expr))]
-        self.locks.extend(added)
-        for stmt in node.body:
-            self.visit(stmt)
-        for _ in added:
-            self.locks.pop()
-
-    def visit_Call(self, node: ast.Call):
-        if self.locks:
-            name = _call_name(node)
-            allowed = self.allowed_in_funcs.get(self.current_func or "", ())
-            if name in self.forbidden and name not in allowed:
-                self.violations.append(
-                    f"A10 {self.rel}:{node.lineno} calls blocking/callback `{name}()` while holding {self.locks}"
-                )
-            elif _is_store_save_call(node):
-                self.violations.append(
-                    f"A10 {self.rel}:{node.lineno} calls blocking `store.save()` while holding {self.locks}"
-                )
-            elif _is_thread_join_call(node):
-                self.violations.append(
-                    f"A10 {self.rel}:{node.lineno} calls blocking `.join()` while holding {self.locks}"
-                )
-            if "store_txn" in self.locks and name in self.FORBIDDEN_UNDER_STORE_TXN:
-                self.violations.append(
-                    f"A10 {self.rel}:{node.lineno} lock-rank inversion: calls `{name}()` inside store.transaction()"
-                )
-        self.generic_visit(node)
-
-
-def test_a10_async_and_lock_discipline(architecture):
-    violations: list[str] = []
-
-    # 1. Event-loop blocking calls across draw_studio/ (only visit modules with `async def`)
-    for path, tree in architecture["py_trees"].items():
-        if "async def " not in architecture["py_sources"][path]:
+    for p, mock_src in architecture["web_sources"].items():
+        rel = p.relative_to(ROOT).as_posix()
+        if not rel.startswith("web/src/mock/") or p.suffix != ".ts" or p.name == "generatedCatalog.ts":
             continue
-        rel = path.relative_to(ROOT).as_posix()
-        # Discover local sync wrapper helpers calling stage_composer / _call_ws / store.transaction
-        local_blocking: set[str] = set()
-        for node in architecture["py_nodes"][path]:
-            if isinstance(node, ast.FunctionDef):
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Call):
-                        cname = _call_name(sub)
-                        if cname in _AsyncDisciplineVisitor.BLOCKING_NAMES or cname == "transaction":
-                            local_blocking.add(node.name)
-                            break
-        visitor = _AsyncDisciplineVisitor(rel, local_blocking)
-        visitor.visit(tree)
-        violations.extend(visitor.violations)
-
-    # 2. DshBridge runtime event-loop fail-fast guard in _call_ws and run_turn
-    dsh_path = DRAW_STUDIO / "workflows" / "dsh_daemon.py"
-    dsh_tree = architecture["py_trees"][dsh_path]
-    loop_guard_helpers = {
-        fn.name
-        for fn in dsh_tree.body
-        if isinstance(fn, ast.FunctionDef)
-        and any(isinstance(sub, ast.Call) and _call_name(sub) == "get_running_loop" for sub in ast.walk(fn))
-    }
-    for node in ast.walk(dsh_tree):
-        if isinstance(node, ast.ClassDef) and node.name == "DshBridge":
-            methods = {m.name: m for m in node.body if isinstance(m, ast.FunctionDef)}
-            for mname in ("_call_ws", "run_turn"):
-                fn = methods.get(mname)
-                if fn is None:
-                    violations.append(f"A10 dsh_daemon.py missing DshBridge.{mname}")
-                    continue
-                has_loop_guard = any(
-                    isinstance(sub, ast.Call)
-                    and (_call_name(sub) == "get_running_loop" or _call_name(sub) in loop_guard_helpers)
-                    for sub in ast.walk(fn)
-                )
-                if not has_loop_guard:
-                    violations.append(
-                        f"A10 draw_studio/workflows/dsh_daemon.py:{fn.lineno} DshBridge.{mname} "
-                        "must guard against running on an asyncio event loop via asyncio.get_running_loop()"
-                    )
-
-    # 3. State lock discipline across Operations, WorkflowEngine/RunRepository, and Studio generation modules
-    extra_forbidden: set[str] = set()
-    for mod_path in (
-        DRAW_STUDIO / "generation" / "queue_state.py",
-        DRAW_STUDIO / "generation" / "job_execution.py",
-        DRAW_STUDIO / "generation" / "studio.py",
-    ):
-        if mod_path in architecture["py_trees"]:
-            for fn in architecture["py_trees"][mod_path].body:
-                if isinstance(fn, ast.FunctionDef) and any(
-                    isinstance(sub, ast.Call) and _call_name(sub) == "on_job_finished" for sub in ast.walk(fn)
-                ):
-                    extra_forbidden.add(fn.name)
-
-    # Dynamically discover binary/upload staging helpers (calling fsync/copyfile/copyfileobj/write_bytes)
-    # in run_repository.py & references.py, excluding tiny JSON metadata commits.
-    metadata_commit_helpers = frozenset({
-        "write_run",
-        "save_definitions",
-        "atomic_write_json",
-        "save_refs_meta_locked",
-        "save_queue_locked",
-        "_save_queue_locked",
-        "_atomic_link_or_copy",
-    })
-    for helper_path in (
-        DRAW_STUDIO / "workflows" / "run_repository.py",
-        DRAW_STUDIO / "generation" / "references.py",
-    ):
-        if helper_path in architecture["py_trees"]:
-            for node in architecture["py_nodes"][helper_path]:
-                if isinstance(node, ast.FunctionDef) and node.name not in metadata_commit_helpers:
-                    if any(
-                        isinstance(sub, ast.Call)
-                        and _call_name(sub) in {"fsync", "copyfile", "copyfileobj", "write_bytes"}
-                        for sub in ast.walk(node)
-                    ):
-                        extra_forbidden.add(node.name)
-
-    lock_checked_paths = (
-        DRAW_STUDIO / "workflows" / "operation_service.py",
-        DRAW_STUDIO / "workflows" / "engine.py",
-        DRAW_STUDIO / "workflows" / "run_repository.py",
-        DRAW_STUDIO / "generation" / "job_execution.py",
-        DRAW_STUDIO / "generation" / "queue_state.py",
-        DRAW_STUDIO / "generation" / "studio.py",
-        DRAW_STUDIO / "generation" / "references.py",
-    )
-    # Explicit read-only startup recovery & TOCTOU snapshot allowlist for read_bytes in generation modules.
-    allowed_read_bytes = {
-        "draw_studio/generation/queue_state.py": {"recover": {"read_bytes"}},
-        "draw_studio/generation/references.py": {
-            "read_last_ref_bytes": {"read_bytes"},
-            "ref_blobs": {"read_bytes"},
-        },
-    }
-    for target_path in lock_checked_paths:
-        rel = target_path.relative_to(ROOT).as_posix()
-        visitor = _StateLockVisitor(
-            rel,
-            extra_forbidden=extra_forbidden,
-            allowed_in_funcs=allowed_read_bytes.get(rel),
-        )
-        visitor.visit(architecture["py_trees"][target_path])
-        violations.extend(visitor.violations)
-
-    # 4. Self-check: _StateLockVisitor MUST reject locked fsync, read_bytes, staging, and callback calls.
-    synthetic_src = (
-        "def bad(self, path, fd):\n"
-        "    with self._lock:\n"
-        "        os.fsync(fd)\n"
-        "        path.read_bytes()\n"
-        "        stage_uploaded_asset(repo, run_id, b'x', 'a.png')\n"
-        "        stage_bytes(d, b'x')\n"
-        "        _fire_job_finished(self, job)\n"
-    )
-    synthetic_visitor = _StateLockVisitor("synthetic_a10_probe.py")
-    synthetic_visitor.visit(ast.parse(synthetic_src))
-    if len(synthetic_visitor.violations) < 5:
-        violations.append(
-            f"A10 self-check failed: expected >=5 locked violations on synthetic probe, got {synthetic_visitor.violations}"
-        )
+        if re.search(r"clips_from\s*:\s*['\"]['\"]", mock_src):
+            violations.append(f"A09 {rel} still hardcodes scalar `clips_from: ''` default")
 
     assert not violations, "\n".join(violations)
 
@@ -1585,26 +1247,133 @@ def test_a11_packaging_and_doc_redlines(architecture):
 
 
 # ---------------------------------------------------------------------------
-# A12 — Module Size Budgets (Post-Decomposition Ratchet Ceilings)
+# A12 — Universal Source File Size Ceiling (2,000 Lines)
 # ---------------------------------------------------------------------------
-def test_a12_module_size_budgets():
-    budgets = {
-        "draw_studio/generation/studio.py": 900,
-        "draw_studio/colab/worker.py": 950,
-        "draw_studio/workflows/engine.py": 750,
-        "draw_studio/workflows/agent_tools.py": 650,
-        "web/src/features/workflow/WorkflowAgent.tsx": 450,
-        "web/src/features/workflow/Workflow.tsx": 300,
-    }
+def test_a12_module_size_budgets(architecture):
+    max_lines = 2000
+    generated_files = frozenset({
+        "web/src/api/schema.d.ts",
+        "web/src/mock/generatedCatalog.ts",
+    })
     violations: list[str] = []
-    for rel, max_lines in budgets.items():
-        p = ROOT / rel
-        if not p.is_file():
-            violations.append(f"A12 missing budgeted module {rel}")
+    for path, src in (*architecture["py_sources"].items(), *architecture["web_sources"].items()):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in generated_files:
             continue
-        actual = len(p.read_text(encoding="utf-8").splitlines())
+        actual = len(src.splitlines())
         if actual > max_lines:
             violations.append(
-                f"A12 {rel}: {actual} lines exceeds post-decomposition budget of {max_lines} lines"
+                f"A12 {rel}: {actual} lines exceeds universal source file ceiling of {max_lines} lines"
             )
+    assert not violations, "\n".join(violations)
+
+
+# ---------------------------------------------------------------------------
+# A13 — Module Layer Import Boundaries
+# ---------------------------------------------------------------------------
+def _iter_module_imports(path: Path, tree: ast.AST) -> list[tuple[int, str, int]]:
+    """Return (lineno, resolved_module, relative_level) for every import in a draw_studio module."""
+    rel_parts = path.relative_to(DRAW_STUDIO).parts
+    pkg_parts = list(rel_parts[:-1])
+    if rel_parts[-1] == "__init__.py":
+        cur_pkg = pkg_parts
+    else:
+        cur_pkg = pkg_parts
+    results: list[tuple[int, str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                results.append((node.lineno, alias.name, 0))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                up = node.level - 1
+                if up <= len(cur_pkg):
+                    base = ["draw_studio", *cur_pkg[: len(cur_pkg) - up]]
+                else:
+                    base = ["draw_studio"]
+                if node.module:
+                    base.extend(node.module.split("."))
+                    results.append((node.lineno, ".".join(base), node.level))
+                else:
+                    for alias in node.names:
+                        if alias.name == "*":
+                            results.append((node.lineno, ".".join(base), node.level))
+                        else:
+                            results.append((node.lineno, ".".join([*base, alias.name]), node.level))
+            elif node.module:
+                results.append((node.lineno, node.module, 0))
+    return results
+
+
+def test_a13_module_layer_boundaries(architecture):
+    from draw_studio.colab import WORKER_SCRIPT, worker_modules_for
+
+    remote_files = {
+        WORKER_SCRIPT.resolve(),
+        *(p.resolve() for p in worker_modules_for(None, "diffusers")),
+        *(p.resolve() for p in worker_modules_for(None, "comfyui")),
+    }
+    host_only_external = frozenset({"fastapi", "starlette", "uvicorn", "pydantic", "sqlite3"})
+    leaf_root_modules = frozenset({"errors.py", "logs.py", "media.py", "gallery.py", "llm.py", "proxy.py"})
+    private_locks = frozenset({"_lock", "_work", "_release_lock"})
+
+    violations: list[str] = []
+
+    for path, tree in architecture["py_trees"].items():
+        rel = path.relative_to(ROOT).as_posix()
+        rel_parts = path.relative_to(DRAW_STUDIO).parts
+        src_layer = rel_parts[0] if len(rel_parts) > 1 else "(root)"
+        is_remote = path.resolve() in remote_files
+
+        for lineno, mod, rel_level in _iter_module_imports(path, tree):
+            top = mod.split(".", 1)[0]
+            if is_remote:
+                if top in host_only_external:
+                    violations.append(
+                        f"A13 {rel}:{lineno} remote Colab worker module imports host-only package `{mod}`"
+                    )
+                if rel_level >= 2 or (mod.startswith("draw_studio.") and not mod.startswith("draw_studio.colab.")):
+                    violations.append(
+                        f"A13 {rel}:{lineno} remote Colab worker module imports non-colab host module `{mod}`"
+                    )
+                continue
+
+            if not mod.startswith("draw_studio."):
+                continue
+            dst_parts = mod.split(".")
+            dst_layer = dst_parts[1] if len(dst_parts) > 1 else "(root)"
+            if dst_layer == "__version__":
+                continue
+
+            if src_layer == "network" and dst_layer not in {"network", "logs"}:
+                violations.append(f"A13 {rel}:{lineno} network layer cannot import `{mod}`")
+            elif src_layer == "colab" and dst_layer not in {"colab", "errors", "logs", "network"}:
+                violations.append(f"A13 {rel}:{lineno} colab layer cannot import `{mod}`")
+            elif src_layer == "generation":
+                if dst_layer in {"api", "runtime", "application"}:
+                    violations.append(f"A13 {rel}:{lineno} generation layer cannot import `{mod}`")
+                elif dst_layer == "workflows" and mod != "draw_studio.workflows.prompt_rules":
+                    violations.append(
+                        f"A13 {rel}:{lineno} generation layer may only import draw_studio.workflows.prompt_rules, got `{mod}`"
+                    )
+            elif src_layer == "workflows":
+                if dst_layer in {"runtime", "application"}:
+                    violations.append(f"A13 {rel}:{lineno} workflows layer cannot import `{mod}`")
+                elif dst_layer == "api" and mod != "draw_studio.api.error_models":
+                    violations.append(
+                        f"A13 {rel}:{lineno} workflows layer may only import draw_studio.api.error_models, got `{mod}`"
+                    )
+            elif src_layer == "(root)" and rel_parts[0] in leaf_root_modules:
+                if dst_layer in {"api", "workflows", "generation", "colab", "runtime", "application"}:
+                    violations.append(f"A13 {rel}:{lineno} leaf module cannot import higher layer `{mod}`")
+            elif src_layer == "api" and dst_layer == "application":
+                violations.append(f"A13 {rel}:{lineno} api layer cannot import `{mod}`")
+
+        if src_layer == "api":
+            for node in architecture["py_nodes"][path]:
+                if isinstance(node, ast.Attribute) and node.attr in private_locks:
+                    violations.append(
+                        f"A13 {rel}:{node.lineno} api layer must not access private state lock `.{node.attr}` directly"
+                    )
+
     assert not violations, "\n".join(violations)

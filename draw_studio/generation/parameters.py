@@ -19,10 +19,7 @@ from .catalog import (
     VIDEO_WORKFLOWS,
 )
 from .hf_links import (
-    ALLOWED_MODEL_EXTS,
-    HF_HOSTS as _HF_HOSTS,
-    REPO_RE,
-    detect_weight_format as _detect_weight_format,
+    detect_weight_format as _detect_weight_format,  # noqa: F401
     parse_model_link,
     parse_model_repository,
     validate_rel_filename as _validate_rel_filename,

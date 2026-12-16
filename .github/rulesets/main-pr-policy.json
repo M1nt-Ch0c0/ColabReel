@@ -1,16 +1,23 @@
 {
-  "name": "PR policy on main",
+  "name": "PR policy on main and dev",
   "target": "branch",
   "enforcement": "active",
   "conditions": {
     "ref_name": {
       "include": [
-        "refs/heads/main"
+        "refs/heads/main",
+        "refs/heads/dev"
       ],
       "exclude": []
     }
   },
   "rules": [
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
     {
       "type": "pull_request",
       "parameters": {

@@ -37,7 +37,7 @@ from requests.exceptions import HTTPError
 from traitlets import Type, default
 
 from ..logs import redact_secrets
-from ..network.routes import DIRECT_ROUTE, ProxyTransport, RouteSnapshot
+from ..network.routes import ProxyTransport, RouteSnapshot
 from ..network.transport import (
     bind_routed_session,
     build_session,

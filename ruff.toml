@@ -1,0 +1,16 @@
+target-version = "py313"
+include = [
+    "app.py",
+    "draw_studio/**/*.py",
+    "tests/**/*.py",
+    ".github/scripts/**/*.py",
+]
+
+[lint]
+# Fast, low-noise bug and hygiene checks (syntax errors + Pyflakes).
+select = ["E9", "F"]
+
+[lint.per-file-ignores]
+# Pytest fixture functions imported from test_lora_compat shadow the module symbol in test parameters.
+"tests/test_diffusion_estimate.py" = ["F811"]
+"tests/test_web_browser_loras.py" = ["F811"]

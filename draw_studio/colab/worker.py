@@ -472,7 +472,6 @@ def _read_h3_components(
 
 def _run_video_job(job: dict, hf_token: str | None, *, attempt) -> None:
     import torch
-    from PIL import Image
 
     if attempt is None:
         raise ValueError("H3 v2 执行需要提供 Attempt 实例")

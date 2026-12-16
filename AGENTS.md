@@ -57,8 +57,8 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
 
 - Follow `docs/harness/ui-motion-spec.md`:
   - Keep `web/src/styles/app.css` `--ease: cubic-bezier(0.32, 0.72, 0, 1)` aligned with `web/src/ui/motion.ts` `EASE`.
-  - Use CSS tokens in `workbench.css` (zero bare hex/`rgb()`/`hsl()`/`white`/`black` literals, zero `!important`, spec-allowed `box-shadow` values or `none`, readable `>= 11.5px` labels).
-  - Keep all visible assistant Chinese copy in `agentCopy.ts` with zero `BANNED_INTERNAL_TERMS` (`DSH`, `pnpm`, `Harness`, `studio_`, etc.) and zero `dangerouslySetInnerHTML`.
+  - Use CSS tokens across all new stylesheets under `web/src/**/*.css` (directory-default in A07: zero bare hex/`rgb()`/`hsl()`/`white`/`black` literals, zero `!important`, readable `>= 11.5px` labels; plus spec-allowed `box-shadow` values or `none` under `web/src/features/workflow/**/*.css`).
+  - Keep all visible workflow/assistant Chinese copy in `agentCopy.ts` (directory-default across `web/src/features/workflow/**/*.{ts,tsx}`) with zero `BANNED_INTERNAL_TERMS` (`DSH`, `pnpm`, `Harness`, `studio_`, etc.) and zero `dangerouslySetInnerHTML`.
   - Respect `useReducedMotion()` and preserve `AgentSettings` (`auto_confirm`, `auto_confirm_held_only`) in `AgentSettingsPanel.tsx`.
 - After changing Python API models, catalogs, or workflow schemas, regenerate and verify:
   ```bash
@@ -68,15 +68,25 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
   PYTHON=.venv/bin/python npm --prefix web run catalog:check
   ```
 
-## 6. Local Verification & CI Commands
+## 6. Branch Flow, Local Verification & CI Commands
 
-Core tests run in parallel with `build` and require **no** built `web/dist` bundle. Production runtime Docker images contain Python 3.13 + FFmpeg only (**no** `node`, `npm`, or `pnpm`).
+- **Branch model (`main <- dev <- feature/* | fix/*`)**:
+  - Default branch is `dev`. Regular changes branch from `dev` as `feature/<slug>` or `fix/<slug>` and merge back into `dev` via PR.
+  - `main` only accepts PRs from `dev` (release promotion) or `hotfix/<slug>` (urgent fixes, then back-merge `main -> dev`).
+  - Both `dev` and `main` are protected by GitHub Ruleset requiring `PR CI`. Release tags (`v*`) must point to commits on `main`.
+- **Architecture guards & linting**:
+  - Structural guards cover `A01–A09` and `A11–A13` (concurrency/lock discipline is verified via code review + concurrency regression tests rather than static AST guard; `A12` enforces a universal `<= 2000`-line ceiling on non-generated source files; `A13` enforces `draw_studio/` module layer import boundaries).
+  - Python static linting uses lightweight `ruff` (`ruff.toml`, rules `E9` + `F`).
+  - Core tests run in parallel with `build` and require **no** built `web/dist` bundle. Production runtime Docker images contain Python 3.13 + FFmpeg only (**no** `node`, `npm`, or `pnpm`).
 
 ```bash
-# Fast (<1.5s) structural architecture guards (A01–A12)
+# Fast Python lint (E9 + Pyflakes)
+ruff check app.py draw_studio tests .github/scripts
+
+# Structural architecture guards (A01–A09, A11–A13)
 .venv/bin/python -m pytest -q tests/test_architecture_guards.py
 
-# CI scope & sharding tests
+# CI scope, branch flow & sharding tests
 .venv/bin/python -m pytest -q .github/scripts/test_ci_scope.py
 
 # Core suite (uses requirements-ci-light.txt; no PyTorch or web/dist required)
@@ -93,7 +103,7 @@ npm --prefix web run build
 npm --prefix web run build:mock:bundle
 .venv/bin/python .github/scripts/verify_contracts.py
 
-# Full Selenium browser E2E suite (requires requirements-ci-browser.txt + fresh web/dist & web/dist-mock)
+# Full Selenium browser E2E suite (runs on v* release tags and weekly schedule; requires requirements-ci-browser.txt + fresh web/dist & web/dist-mock)
 .venv/bin/python .github/scripts/run_tests.py browser
 
 # Production Docker image smoke (UID 1000, FFmpeg present, node/npm/pnpm absent, volume persistence)

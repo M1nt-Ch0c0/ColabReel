@@ -8,7 +8,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
-from test_lora_compat import FILE, QWEN_BASE, ROW, hub
+from test_lora_compat import FILE, QWEN_BASE, ROW, hub  # noqa: F401
 from test_web_browser import SHORTCUT, signed_in_browser
 
 
