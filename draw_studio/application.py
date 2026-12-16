@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, SecretStr
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
@@ -121,6 +121,10 @@ def create_app(*, root: Path | None = None, dist: Path | None = None, services: 
                 or active_turns
             ),
         }
+
+    @readable(app, "/favicon.ico", include_in_schema=False)
+    def favicon():
+        return Response(status_code=204)
 
     @readable(app, "/", include_in_schema=False)
     def index(request: Request):
