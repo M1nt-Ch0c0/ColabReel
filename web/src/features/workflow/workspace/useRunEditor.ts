@@ -6,7 +6,7 @@ import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import { snapshotFingerprint } from '../agent/agentTypes'
 import type { AgentBinding } from '../WorkflowAgent'
 import type { RunAction } from '../WorkflowAssets'
-import { LEGACY_PORTS, LEGACY_TEMPLATE_FIELDS, newNode, removeNode } from '../workflowGraph'
+import { LEGACY_PORTS, LEGACY_TEMPLATE_FIELDS, newNode, removeNode, validateWorkflowGraph } from '../workflowGraph'
 import {
   getRunCoordinator, notifyCoordinator, resumeCoordinatorQueue, scheduleCoordinator,
   serializeCoordinatorWrite, subscribeRunCoordinator, useRunSaveQueue, type RunCoordinator,
@@ -14,8 +14,41 @@ import {
 import { findOrphanedShotConflicts, overlayRetainedShotEdits, useShotEdits } from './useShotEdits'
 import type { CarriedChat, OutputEditor, PendingWrite, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(item => canonicalJson(item === undefined ? null : item)).join(',')}]`
+  const rec = value as Record<string, unknown>
+  const keys = Object.keys(rec).filter(k => rec[k] !== undefined).sort()
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(',')}}`
+}
+
 function jsonEq(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b)
+  if (a === undefined && b === undefined) return true
+  if (a === undefined || b === undefined) return false
+  return canonicalJson(a) === canonicalJson(b)
+}
+
+export class RebaseConflictError extends Error {
+  readonly code = 'revision_conflict' as const
+  readonly stepIds: string[]
+
+  constructor(message: string, stepIds: string[] = []) {
+    super(message)
+    this.name = 'RebaseConflictError'
+    this.stepIds = stepIds
+  }
+}
+
+export type RebaseAttempt =
+  | { ok: true; draft: { topic: string; workflow: WfDef }; idRemap: Map<string, string> }
+  | { ok: false; message: string; stepIds: string[] }
+
+export function applyCoordinatorOverlays(remoteRun: WfRun, entry: RunCoordinator): WfRun {
+  const retained = entry.conflict?.local ?? entry.retainedDraft
+  const withConfig = retained && (remoteRun.topic !== retained.topic || remoteRun.workflow !== retained.workflow)
+    ? { ...remoteRun, topic: retained.topic, workflow: retained.workflow }
+    : remoteRun
+  return overlayRetainedShotEdits(withConfig, entry)
 }
 
 const TEMPLATE_REF_RE = /\{\{(\s*)([A-Za-z0-9_-]+)((?:\.[A-Za-z0-9_.-]+)?\s*)\}\}/g
@@ -102,8 +135,63 @@ function insertRelativeStep(
   target.push(step)
 }
 
-function mergeStep(baseStep: WfStep | undefined, localStep: WfStep, remoteStep: WfStep): WfStep {
-  if (!baseStep) return localStep
+function valueReferencesAnyId(
+  value: unknown,
+  stepType: WfStep['type'],
+  isTemplate: boolean,
+  targetIds: ReadonlySet<string>,
+): boolean {
+  if (!targetIds.size) return false
+  if (isTemplate) {
+    if (typeof value !== 'string') return false
+    for (const match of value.matchAll(TEMPLATE_REF_RE)) {
+      const root = match[2]
+      if ((root === 'scene' && stepType === 'image_gen')
+        || (root === 'scene_count' && stepType === 'llm_script')) {
+        continue
+      }
+      if (targetIds.has(root)) return true
+    }
+    return false
+  }
+  if (typeof value === 'string') return targetIds.has(value)
+  if (Array.isArray(value)) return value.some(item => typeof item === 'string' && targetIds.has(item))
+  return false
+}
+
+function mergeStep(
+  baseStep: WfStep | undefined,
+  localStep: WfStep,
+  remoteStep: WfStep,
+  idRemap: ReadonlyMap<string, string>,
+  stepCatalog: readonly StepCatalogItem[],
+): { ok: true; step: WfStep } | { ok: false; stepId: string } {
+  if (!baseStep) {
+    if (localStep.type !== remoteStep.type || !jsonEq(localStep, remoteStep)) {
+      return { ok: false, stepId: localStep.id }
+    }
+    return { ok: true, step: structuredClone(localStep) }
+  }
+  if (
+    localStep.type !== baseStep.type
+    || remoteStep.type !== baseStep.type
+    || localStep.type !== remoteStep.type
+  ) {
+    // Treat a step type change as an identity replacement: preserve a unilateral replacement in full,
+    // or fail closed as a non-auto-mergeable conflict if both sides changed this step identity.
+    if (jsonEq(remoteStep, baseStep)) return { ok: true, step: structuredClone(localStep) }
+    if (jsonEq(localStep, baseStep)) return { ok: true, step: structuredClone(remoteStep) }
+    if (localStep.type === remoteStep.type && jsonEq(localStep, remoteStep)) {
+      return { ok: true, step: structuredClone(remoteStep) }
+    }
+    return { ok: false, stepId: localStep.id }
+  }
+
+  const cat = stepCatalog.find(c => c.type === localStep.type)
+  const portFields = new Set(Object.keys(cat?.input_ports ?? LEGACY_PORTS[localStep.type] ?? {}))
+  const tplFields = new Set(cat?.template_fields ?? LEGACY_TEMPLATE_FIELDS[localStep.type] ?? [])
+  const remappedTargets = new Set(idRemap.values())
+
   const keys = new Set([
     ...Object.keys(baseStep.config ?? {}),
     ...Object.keys(remoteStep.config ?? {}),
@@ -115,31 +203,51 @@ function mergeStep(baseStep: WfStep | undefined, localStep: WfStep, remoteStep: 
     const localVal = localStep.config?.[key]
     const remoteVal = remoteStep.config?.[key]
     const localChanged = !jsonEq(localVal, baseVal)
+    const remoteChanged = !jsonEq(remoteVal, baseVal)
+    if (
+      remappedTargets.size > 0
+      && localChanged
+      && remoteChanged
+      && !jsonEq(localVal, remoteVal)
+      && (portFields.has(key) || tplFields.has(key))
+      && valueReferencesAnyId(localVal, localStep.type, tplFields.has(key), remappedTargets)
+    ) {
+      return { ok: false, stepId: localStep.id }
+    }
     const chosen = localChanged ? localVal : remoteVal
     if (chosen !== undefined) config[key] = chosen
   }
   return {
-    ...remoteStep,
-    name: localStep.name !== baseStep.name ? localStep.name : remoteStep.name,
-    enabled: localStep.enabled !== baseStep.enabled ? localStep.enabled : remoteStep.enabled,
-    pause_after: localStep.pause_after !== baseStep.pause_after ? localStep.pause_after : remoteStep.pause_after,
-    position: !jsonEq(localStep.position, baseStep.position) ? localStep.position : remoteStep.position,
-    config,
+    ok: true,
+    step: {
+      ...remoteStep,
+      name: localStep.name !== baseStep.name ? localStep.name : remoteStep.name,
+      enabled: localStep.enabled !== baseStep.enabled ? localStep.enabled : remoteStep.enabled,
+      pause_after: localStep.pause_after !== baseStep.pause_after ? localStep.pause_after : remoteStep.pause_after,
+      position: !jsonEq(localStep.position, baseStep.position) ? localStep.position : remoteStep.position,
+      config,
+    },
   }
 }
 
-export function rebaseRunEdits(
+export function tryRebaseRunEdits(
   base: { topic: string; workflow: WfDef } | undefined,
   local: { topic: string; workflow: WfDef },
   remote: WfRun,
   stepCatalog: readonly StepCatalogItem[],
-): { topic: string; workflow: WfDef } {
+  pendingAssetStepIds?: ReadonlySet<string>,
+): RebaseAttempt {
+  const idRemap = new Map<string, string>()
   if (!base) {
     return {
-      topic: local.topic,
-      workflow: {
-        ...local.workflow,
-        variables: local.workflow.variables ?? {},
+      ok: true,
+      idRemap,
+      draft: {
+        topic: local.topic,
+        workflow: {
+          ...local.workflow,
+          variables: local.workflow.variables ?? {},
+        },
       },
     }
   }
@@ -155,8 +263,9 @@ export function rebaseRunEdits(
     if (val !== undefined) mergedVars[key] = val
   }
 
+  const hasPendingAssets = !!pendingAssetStepIds && pendingAssetStepIds.size > 0
   let steps: WfStep[]
-  if (jsonEq(local.workflow.steps, base.workflow.steps)) {
+  if (!hasPendingAssets && jsonEq(local.workflow.steps, base.workflow.steps)) {
     steps = structuredClone(remote.workflow.steps)
   } else if (jsonEq(remote.workflow.steps, base.workflow.steps)) {
     steps = structuredClone(local.workflow.steps)
@@ -165,22 +274,34 @@ export function rebaseRunEdits(
     const remoteById = new Map(remote.workflow.steps.map(s => [s.id, s]))
     const rawLocalById = new Map(local.workflow.steps.map(s => [s.id, s]))
 
-    // Detect concurrent additions sharing a deterministic newNode() ID and reassign the local copy cleanly.
+    // Iteratively remap concurrent same-ID additions and any dependent local-added steps so
+    // remote downstream links stay completely intact.
     const usedIds = new Set<string>([
       ...baseById.keys(),
       ...remoteById.keys(),
       ...rawLocalById.keys(),
     ])
-    const idRemap = new Map<string, string>()
-    for (const localStep of local.workflow.steps) {
-      if (!baseById.has(localStep.id) && remoteById.has(localStep.id)) {
-        const remoteStep = remoteById.get(localStep.id)!
-        if (!jsonEq(localStep, remoteStep)) {
-          idRemap.set(localStep.id, allocateUniqueStepId(localStep.id, usedIds))
+    let localSteps = structuredClone(local.workflow.steps)
+    for (let pass = 0; pass <= local.workflow.steps.length; pass++) {
+      let addedRemap = false
+      for (let i = 0; i < local.workflow.steps.length; i++) {
+        const origId = local.workflow.steps[i].id
+        if (baseById.has(origId) || !remoteById.has(origId) || idRemap.has(origId)) continue
+        const candidateLocal = localSteps[i]
+        const remoteStep = remoteById.get(origId)!
+        const hasLocalPendingFiles = pendingAssetStepIds?.has(origId) ?? false
+        if (!jsonEq(candidateLocal, remoteStep) || hasLocalPendingFiles) {
+          idRemap.set(origId, allocateUniqueStepId(origId, usedIds))
+          addedRemap = true
         }
       }
+      if (!addedRemap) break
+      localSteps = remapLocalStepIds(structuredClone(local.workflow.steps), idRemap, stepCatalog)
     }
-    const localSteps = remapLocalStepIds(structuredClone(local.workflow.steps), idRemap, stepCatalog)
+
+    const remappedPendingAssetIds = new Set<string>(
+      [...(pendingAssetStepIds ?? [])].map(id => idRemap.get(id) ?? id),
+    )
     const localById = new Map(localSteps.map(s => [s.id, s]))
 
     const baseOrder = base.workflow.steps.map(s => s.id)
@@ -189,6 +310,7 @@ export function rebaseRunEdits(
     const remoteReordered = !jsonEq(remoteSurviving, baseOrder.filter(id => remoteById.has(id)))
     const localReordered = !jsonEq(localSurviving, baseOrder.filter(id => localById.has(id)))
 
+    const conflictStepIds: string[] = []
     if (localReordered && !remoteReordered) {
       steps = []
       const emitted = new Set<string>()
@@ -196,9 +318,14 @@ export function rebaseRunEdits(
         const baseStep = baseById.get(localStep.id)
         const remoteStep = remoteById.get(localStep.id)
         if (remoteStep) {
-          steps.push(mergeStep(baseStep, localStep, remoteStep))
+          const merged = mergeStep(baseStep, localStep, remoteStep, idRemap, stepCatalog)
+          if (!merged.ok) {
+            conflictStepIds.push(merged.stepId)
+          } else {
+            steps.push(merged.step)
+          }
           emitted.add(localStep.id)
-        } else if (!baseStep || !jsonEq(localStep, baseStep)) {
+        } else if (!baseStep || !jsonEq(localStep, baseStep) || remappedPendingAssetIds.has(localStep.id)) {
           steps.push(structuredClone(localStep))
           emitted.add(localStep.id)
         }
@@ -226,36 +353,88 @@ export function rebaseRunEdits(
           }
           continue
         }
-        steps.push(mergeStep(baseStep, localStep, remoteStep))
+        const merged = mergeStep(baseStep, localStep, remoteStep, idRemap, stepCatalog)
+        if (!merged.ok) {
+          conflictStepIds.push(merged.stepId)
+        } else {
+          steps.push(merged.step)
+        }
         emitted.add(remoteStep.id)
       }
       for (let i = 0; i < localSteps.length; i++) {
         const localStep = localSteps[i]
         if (emitted.has(localStep.id)) continue
         const baseStep = baseById.get(localStep.id)
-        if (!baseStep || !jsonEq(localStep, baseStep)) {
+        if (!baseStep || !jsonEq(localStep, baseStep) || remappedPendingAssetIds.has(localStep.id)) {
           insertRelativeStep(steps, structuredClone(localStep), localSteps, i)
           emitted.add(localStep.id)
+        }
+      }
+    }
+
+    if (conflictStepIds.length > 0) {
+      return {
+        ok: false,
+        message: '节点在两端发生冲突，请点「覆盖保存」或「放弃修改」',
+        stepIds: [...new Set(conflictStepIds)],
+      }
+    }
+
+    const mergedValid = validateWorkflowGraph(steps, stepCatalog)
+    if (!mergedValid.ok) {
+      const localValid = validateWorkflowGraph(local.workflow.steps, stepCatalog)
+      const remoteValid = validateWorkflowGraph(remote.workflow.steps, stepCatalog)
+      if (localValid.ok && remoteValid.ok) {
+        return {
+          ok: false,
+          message: '节点连线在两端发生冲突，请点「覆盖保存」或「放弃修改」',
+          stepIds: [...new Set(mergedValid.issues.map(issue => issue.step_id).filter(Boolean))],
         }
       }
     }
   }
 
   return {
-    topic,
-    workflow: {
-      ...remote.workflow,
-      name: local.workflow.name !== base.workflow.name ? local.workflow.name : remote.workflow.name,
-      description: local.workflow.description !== base.workflow.description
-        ? local.workflow.description
-        : remote.workflow.description,
-      default_topic: local.workflow.default_topic !== base.workflow.default_topic
-        ? local.workflow.default_topic
-        : remote.workflow.default_topic,
-      variables: mergedVars,
-      steps,
+    ok: true,
+    idRemap,
+    draft: {
+      topic,
+      workflow: {
+        ...remote.workflow,
+        name: local.workflow.name !== base.workflow.name ? local.workflow.name : remote.workflow.name,
+        description: local.workflow.description !== base.workflow.description
+          ? local.workflow.description
+          : remote.workflow.description,
+        default_topic: local.workflow.default_topic !== base.workflow.default_topic
+          ? local.workflow.default_topic
+          : remote.workflow.default_topic,
+        variables: mergedVars,
+        steps,
+      },
     },
   }
+}
+
+export function rebaseRunEdits(
+  base: { topic: string; workflow: WfDef } | undefined,
+  local: { topic: string; workflow: WfDef },
+  remote: WfRun,
+  stepCatalog: readonly StepCatalogItem[],
+  pendingAssetStepIds?: ReadonlySet<string>,
+): { topic: string; workflow: WfDef } {
+  const result = tryRebaseRunEdits(base, local, remote, stepCatalog, pendingAssetStepIds)
+  if (!result.ok) {
+    throw new RebaseConflictError(result.message, result.stepIds)
+  }
+  return result.draft
+}
+
+function hasEntryPendingAssets(entry: RunCoordinator): boolean {
+  if (!entry.pendingAssets || entry.pendingAssets.size === 0) return false
+  for (const list of entry.pendingAssets.values()) {
+    if (list.length > 0) return true
+  }
+  return false
 }
 
 function nextSettledStatus(entry: RunCoordinator, ignoreConfigKey = false): RunCoordinator['status'] {
@@ -263,8 +442,122 @@ function nextSettledStatus(entry: RunCoordinator, ignoreConfigKey = false): RunC
   const otherPending = ignoreConfigKey
     ? [...entry.pending.keys()].some(key => key !== 'config')
     : entry.pending.size > 0
-  if (otherPending || entry.shotEdits.size > 0 || !!entry.retainedDraft) return 'pending'
+  if (otherPending || entry.shotEdits.size > 0 || !!entry.retainedDraft || hasEntryPendingAssets(entry)) {
+    return 'pending'
+  }
   return 'saved'
+}
+
+function mergeServerAssetFiles(draftWorkflow: WfDef, serverWorkflow: WfDef): WfDef {
+  const serverById = new Map(serverWorkflow.steps.map(step => [step.id, step]))
+  let changed = false
+  const steps = draftWorkflow.steps.map(step => {
+    if (step.type !== 'asset_input') return step
+    const serverStep = serverById.get(step.id)
+    if (!serverStep || serverStep.type !== 'asset_input') return step
+    const serverFiles = Array.isArray(serverStep.config?.asset_files)
+      ? (serverStep.config.asset_files as string[])
+      : []
+    const localFiles = Array.isArray(step.config?.asset_files)
+      ? (step.config.asset_files as string[])
+      : []
+    const merged = [...localFiles]
+    for (const fn of serverFiles) {
+      if (!merged.includes(fn)) merged.push(fn)
+    }
+    if (merged.length === localFiles.length) return step
+    changed = true
+    return { ...step, config: { ...step.config, asset_files: merged } }
+  })
+  return changed ? { ...draftWorkflow, steps } : draftWorkflow
+}
+
+async function flushPendingAssetsForRun(
+  runId: string,
+  baseRun: WfRun,
+  entry: RunCoordinator,
+  idRemap?: ReadonlyMap<string, string>,
+): Promise<{ run: WfRun; remaining: Map<string, File[]>; error: unknown; uploadedAny: boolean; refreshed: boolean }> {
+  const remaining = new Map<string, File[]>()
+  if (!entry.pendingAssets?.size) {
+    return { run: baseRun, remaining, error: null, uploadedAny: false, refreshed: false }
+  }
+  const entries = [...entry.pendingAssets.entries()]
+  let uploadedAny = false
+  let uploadError: unknown = null
+  for (const [origStepId, fileList] of entries) {
+    const targetStepId = idRemap?.get(origStepId) ?? origStepId
+    const targetStep = baseRun.workflow.steps.find(step => step.id === targetStepId && step.type === 'asset_input')
+    if (!targetStep || !fileList.length) continue
+    if (uploadError) {
+      remaining.set(targetStepId, [...fileList])
+      continue
+    }
+    for (let i = 0; i < fileList.length; i++) {
+      try {
+        await api.wf.uploadAsset(runId, fileList[i], targetStepId)
+        uploadedAny = true
+      } catch (err) {
+        remaining.set(targetStepId, fileList.slice(i))
+        uploadError = err
+        break
+      }
+    }
+  }
+  let latestRun = baseRun
+  let refreshed = false
+  if (uploadedAny) {
+    try {
+      latestRun = (await api.wf.run(runId)).run
+      refreshed = true
+    } catch {
+      /* keep latestRun when refresh fails transiently */
+    }
+  }
+  return { run: latestRun, remaining, error: uploadError, uploadedAny, refreshed }
+}
+
+function createPendingAssetsWriter(runId: string): PendingWrite {
+  const writeAssets: PendingWrite = async () => {
+    const liveEntry = getRunCoordinator(runId)
+    if (liveEntry.conflict || !hasEntryPendingAssets(liveEntry)) {
+      if (liveEntry.pending.get('assets') === writeAssets) liveEntry.pending.delete('assets')
+      return
+    }
+    liveEntry.status = 'saving'
+    notifyCoordinator(liveEntry)
+    const currentRun = useStore.getState().wfRun?.id === runId
+      ? useStore.getState().wfRun!
+      : (await api.wf.run(runId)).run
+    const result = await flushPendingAssetsForRun(runId, currentRun, liveEntry)
+    if (result.refreshed) {
+      if (result.run.editor_revision) liveEntry.acknowledgedRevision = result.run.editor_revision
+      liveEntry.baseSnapshot = { topic: result.run.topic, workflow: result.run.workflow }
+    }
+    if (result.remaining.size > 0) {
+      liveEntry.pendingAssets = result.remaining
+      liveEntry.status = 'error'
+      notifyCoordinator(liveEntry)
+      if (result.refreshed && useStore.getState().wfRun?.id === runId) {
+        useStore.getState().setWfRun(applyCoordinatorOverlays(result.run, liveEntry))
+      }
+      throw result.error
+    }
+    liveEntry.pendingAssets = undefined
+    if (liveEntry.pending.get('assets') === writeAssets) liveEntry.pending.delete('assets')
+    if (liveEntry.retainedDraft && result.refreshed) {
+      liveEntry.retainedDraft = {
+        ...liveEntry.retainedDraft,
+        workflow: mergeServerAssetFiles(liveEntry.retainedDraft.workflow, result.run.workflow),
+      }
+    }
+    liveEntry.status = nextSettledStatus(liveEntry)
+    notifyCoordinator(liveEntry)
+    if (result.refreshed && useStore.getState().wfRun?.id === runId) {
+      useStore.getState().setWfRun(applyCoordinatorOverlays(result.run, liveEntry))
+    }
+  }
+  return writeAssets
 }
 
 function createConflictRecoveryWriter(runId: string): PendingWrite {
@@ -397,20 +690,32 @@ export function useRunEditor(
     return next
   }, [])
 
-  // Restore retained local edits if returning to a run whose autosave is still pending/failed/conflicted.
+  // Restore retained local edits if returning to a run or if an external refresh (sidebar click / polling)
+  // replaced `wfRun` while autosaves, conflicts, or shot edits are still outstanding.
   useEffect(() => {
     const entry = getRunCoordinator(run.id)
-    const retained = entry.conflict?.local ?? entry.retainedDraft
-    if (!retained) return
-    setTopic(retained.topic)
     const current = useStore.getState().wfRun
+    if (current?.id !== run.id) return
     if (
-      current?.id === run.id
-      && (current.topic !== retained.topic || current.workflow !== retained.workflow)
+      entry.conflict
+      && !entry.resolvingConflict
+      && entry.conflict.remote.status === 'running'
+      && current.status !== 'running'
+      && (current.topic !== entry.conflict.local.topic || current.workflow !== entry.conflict.local.workflow)
     ) {
-      setRun({ ...current, topic: retained.topic, workflow: retained.workflow })
+      entry.conflict = { ...entry.conflict, remote: current }
+      if (current.editor_revision) entry.acknowledgedRevision = current.editor_revision
+      notifyCoordinator(entry)
     }
-  }, [run.id, setRun])
+    const retained = entry.conflict?.local ?? entry.retainedDraft
+    if (retained) {
+      setTopic(retained.topic)
+    }
+    const overlaid = applyCoordinatorOverlays(current, entry)
+    if (overlaid !== current) {
+      setRun(overlaid)
+    }
+  }, [run, setRun])
 
   useEffect(() => {
     const entry = getRunCoordinator(run.id)
@@ -433,11 +738,18 @@ export function useRunEditor(
     const current = useStore.getState().wfRun
     if (current?.id !== run.id) return
     const entry = getRunCoordinator(run.id)
-    const merged: WfRun = { ...current, ...next }
+    const retained = entry.conflict?.local ?? entry.retainedDraft
+    const baseCurrent: WfRun = retained && (current.topic !== retained.topic || current.workflow !== retained.workflow)
+      ? { ...current, topic: retained.topic, workflow: retained.workflow }
+      : current
+    const merged: WfRun = { ...baseCurrent, ...next }
     if (next.workflow) {
-      for (const s of current.workflow.steps) {
+      for (const s of baseCurrent.workflow.steps) {
         if (!merged.workflow.steps.some(step => step.id === s.id)) {
           shots.clearStepEdits(s.id)
+          if (entry.pendingAssets?.delete(s.id) && entry.pendingAssets.size === 0) {
+            entry.pendingAssets = undefined
+          }
         }
       }
     }
@@ -445,7 +757,7 @@ export function useRunEditor(
     const editGen = ++entry.editGeneration
 
     if (!entry.baseSnapshot && !entry.retainedDraft && !entry.conflict) {
-      entry.baseSnapshot = { topic: current.topic, workflow: current.workflow }
+      entry.baseSnapshot = { topic: baseCurrent.topic, workflow: baseCurrent.workflow }
     }
     const nextDraft = { topic: merged.topic, workflow: merged.workflow }
     entry.retainedDraft = nextDraft
@@ -482,6 +794,9 @@ export function useRunEditor(
           const remote = activeConflict.remote
           entry.conflict = null
           entry.retainedDraft = undefined
+          entry.pendingAssets?.clear()
+          entry.pendingAssets = undefined
+          entry.pending.delete('assets')
           entry.editGeneration++
           if (remote.editor_revision) entry.acknowledgedRevision = remote.editor_revision
           entry.baseSnapshot = { topic: remote.topic, workflow: remote.workflow }
@@ -497,22 +812,77 @@ export function useRunEditor(
           return
         }
 
-        const candidate = mode === 'rebase'
-          ? rebaseRunEdits(activeConflict.base, activeConflict.local, activeConflict.remote, data.step_catalog)
-          : activeConflict.local
+        let candidate = activeConflict.local
+        let idRemap: ReadonlyMap<string, string> | undefined
+        if (mode === 'rebase') {
+          const pendingAssetStepIds = entry.pendingAssets?.size
+            ? new Set([...entry.pendingAssets.entries()].filter(([, list]) => list.length > 0).map(([stepId]) => stepId))
+            : undefined
+          const rebased = tryRebaseRunEdits(
+            activeConflict.base,
+            activeConflict.local,
+            activeConflict.remote,
+            data.step_catalog,
+            pendingAssetStepIds,
+          )
+          if (!rebased.ok) {
+            toast(rebased.message, 'err')
+            return
+          }
+          candidate = rebased.draft
+          idRemap = rebased.idRemap
+        }
+
         const { run: saved } = await api.wf.update(run.id, {
           topic: candidate.topic,
           workflow: toWorkflowDraftWire(candidate.workflow),
           if_revision: activeConflict.remote.editor_revision || undefined,
         })
-        if (saved.editor_revision) entry.acknowledgedRevision = saved.editor_revision
-        entry.baseSnapshot = { topic: saved.topic, workflow: saved.workflow }
+        let committedRun = saved
+        if (hasEntryPendingAssets(entry)) {
+          const assetResult = await flushPendingAssetsForRun(run.id, saved, entry, idRemap)
+          committedRun = assetResult.run
+          if (assetResult.remaining.size > 0) {
+            if (committedRun.editor_revision) entry.acknowledgedRevision = committedRun.editor_revision
+            entry.baseSnapshot = { topic: committedRun.topic, workflow: committedRun.workflow }
+            entry.conflict = null
+            entry.pendingAssets = assetResult.remaining
+            entry.pending.delete('config')
+            entry.pending.set('assets', createPendingAssetsWriter(run.id))
+            if (entry.editGeneration === startGen) {
+              entry.retainedDraft = undefined
+              const overlaid = overlayRetainedShotEdits(committedRun, entry)
+              entry.status = 'error'
+              notifyCoordinator(entry)
+              bumpLocalEditSeq()
+              if (useStore.getState().wfRun?.id === run.id) {
+                setTopic(overlaid.topic)
+                setRun(overlaid)
+              }
+            } else if (entry.retainedDraft) {
+              entry.retainedDraft = {
+                ...entry.retainedDraft,
+                workflow: mergeServerAssetFiles(entry.retainedDraft.workflow, committedRun.workflow),
+              }
+              entry.pending.set('config', createConfigWriter(run.id, entry.retainedDraft, entry.editGeneration))
+              entry.status = 'error'
+              notifyCoordinator(entry)
+            }
+            reloadList = true
+            throw assetResult.error
+          }
+          entry.pendingAssets = undefined
+          entry.pending.delete('assets')
+        }
+
+        if (committedRun.editor_revision) entry.acknowledgedRevision = committedRun.editor_revision
+        entry.baseSnapshot = { topic: committedRun.topic, workflow: committedRun.workflow }
         entry.conflict = null
 
         if (entry.editGeneration === startGen) {
           entry.retainedDraft = undefined
           entry.pending.delete('config')
-          const overlaid = overlayRetainedShotEdits(saved, entry)
+          const overlaid = overlayRetainedShotEdits(committedRun, entry)
           entry.status = nextSettledStatus(entry)
           notifyCoordinator(entry)
           bumpLocalEditSeq()
@@ -521,10 +891,18 @@ export function useRunEditor(
             setRun(overlaid)
           }
           reloadList = true
-          toast(C.toast.saved, 'ok')
+          if (entry.shotConflicts.size > 0) {
+            toast(C.conflict.orphanedRunTitle(entry.shotConflicts.size), 'err')
+          } else {
+            toast(C.toast.saved, 'ok')
+          }
         } else if (entry.retainedDraft) {
           // A newer local edit arrived while this conflict resolution PATCH was in flight;
-          // preserve the newer draft and queue it against the freshly acknowledged revision.
+          // preserve the newer draft (and any newly uploaded asset_files) and queue it against the new revision.
+          entry.retainedDraft = {
+            ...entry.retainedDraft,
+            workflow: mergeServerAssetFiles(entry.retainedDraft.workflow, committedRun.workflow),
+          }
           entry.pending.set('config', createConfigWriter(run.id, entry.retainedDraft, entry.editGeneration))
           entry.status = 'pending'
           notifyCoordinator(entry)
@@ -567,8 +945,10 @@ export function useRunEditor(
   const updateWorkflow = useCallback((updater: WorkflowUpdate) => {
     const current = useStore.getState().wfRun
     if (current?.id !== run.id) return
-    const nextWorkflow = updater(current.workflow)
-    if (nextWorkflow === current.workflow) return
+    const entry = getRunCoordinator(run.id)
+    const currentWorkflow = entry.conflict?.local.workflow ?? entry.retainedDraft?.workflow ?? current.workflow
+    const nextWorkflow = updater(currentWorkflow)
+    if (nextWorkflow === currentWorkflow) return
     save({ workflow: nextWorkflow })
   }, [run.id, save])
 

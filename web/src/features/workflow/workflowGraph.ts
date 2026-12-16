@@ -165,8 +165,12 @@ export function removeNode(workflow: WfDef, id: string, catalog: Catalog) {
   return { ...workflow, steps }
 }
 
+const STEP_ID_PREFIX: Partial<Record<StepType, string>> = {
+  video_stitch: 'stitch',
+}
+
 export function newNode(catalog: StepCatalogItem, steps: WfStep[], position?: Point): WfStep {
-  const base = catalog.type.split('_')[0]
+  const base = STEP_ID_PREFIX[catalog.type] ?? catalog.type.split('_')[0]
   let id = base
   let n = 1
   while (steps.some(step => step.id === id)) id = `${base}_${++n}`

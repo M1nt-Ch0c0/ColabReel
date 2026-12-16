@@ -14,7 +14,7 @@ interface UseAgentCommandsArgs {
   setInput: Dispatch<SetStateAction<string>>
   fill: (text: string, opts?: { force?: boolean }) => void
   restoreImages: (images: ChatImage[]) => void
-  send: (text: string, consumeDraft?: boolean, command?: AgentCommandCall, images?: ChatImage[]) => Promise<void>
+  send: (text: string, consumeDraft?: boolean | 'slash', command?: AgentCommandCall, images?: ChatImage[]) => Promise<void>
   stop: () => Promise<void>
   selectTab: (tab: AgentTab) => void
   setDrawerOpen: (open: boolean) => void
@@ -118,7 +118,7 @@ export function useAgentCommands({
     }
     if (!scopeReady) return
     const rawText = args.trim() ? `/${cmd.name} ${args.trim()}` : `/${cmd.name}`
-    void send(rawText, true, {
+    void send(rawText, 'slash', {
       name: cmd.name,
       args: args.trim(),
       source: cmd.rawSource ?? cmd.source,

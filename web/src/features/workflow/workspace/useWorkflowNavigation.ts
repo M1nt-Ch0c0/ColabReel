@@ -3,7 +3,8 @@ import { api } from '../../../api/client'
 import type { WfDef, WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { useWorkflowSelection } from '../WorkflowBoard'
-import { flushRunSaves } from './useRunSaveQueue'
+import { applyCoordinatorOverlays } from './useRunEditor'
+import { flushRunSaves, getRunCoordinator, notifyCoordinator } from './useRunSaveQueue'
 import { workflowLink } from './workflowNavigation'
 import type { CarriedChat } from './workflowTypes'
 
@@ -40,19 +41,63 @@ export function useWorkflowNavigation() {
     const prevRunId = useStore.getState().wfRun?.id
     if (prevRunId) await flushRunSaves(prevRunId, { flushActiveInput: true })
     if (requestSeq.current !== req) return
+    const beforeCoord = getRunCoordinator(id)
+    const startEditGen = beforeCoord.editGeneration
+    const startShotEditGen = beforeCoord.shotEditGeneration
+    const startAckRev = beforeCoord.acknowledgedRevision
     try {
       const r = await api.wf.run(id)
       if (requestSeq.current === req) {
         committedGen.current++
+        const liveCoord = getRunCoordinator(id)
+        const currentStoreRun = useStore.getState().wfRun
+        const sameRun = currentStoreRun?.id === id
+        const mutatedDuringGet = liveCoord.editGeneration !== startEditGen
+          || liveCoord.shotEditGeneration !== startShotEditGen
+          || (!!startAckRev && liveCoord.acknowledgedRevision !== startAckRev)
+        if (sameRun && mutatedDuringGet) {
+          if (handoff) setCarriedChat({ runId: id, ...handoff })
+          setDraftState(null)
+          setLibrary(false)
+          return
+        }
+        if (
+          liveCoord.conflict
+          && !liveCoord.resolvingConflict
+          && r.run.editor_revision
+          && r.run.editor_revision !== liveCoord.conflict.remote.editor_revision
+        ) {
+          liveCoord.conflict = { ...liveCoord.conflict, remote: r.run }
+          liveCoord.acknowledgedRevision = r.run.editor_revision
+          notifyCoordinator(liveCoord)
+        }
+        let targetRun = r.run
+        if (
+          !sameRun
+          && !!startAckRev
+          && liveCoord.acknowledgedRevision !== startAckRev
+          && r.run.editor_revision === startAckRev
+          && liveCoord.baseSnapshot
+          && !liveCoord.conflict
+          && !liveCoord.retainedDraft
+        ) {
+          targetRun = {
+            ...r.run,
+            topic: liveCoord.baseSnapshot.topic,
+            workflow: liveCoord.baseSnapshot.workflow,
+            editor_revision: liveCoord.acknowledgedRevision ?? r.run.editor_revision,
+          }
+        }
+        const committed = applyCoordinatorOverlays(targetRun, liveCoord)
         const params = new URLSearchParams(location.search)
         const idToSelect = params.get('workflow') === id ? params.get('node') || '' : ''
-        const selectedId = r.run.workflow.steps.some(s => s.id === idToSelect) ? idToSelect : ''
+        const selectedId = committed.workflow.steps.some(s => s.id === idToSelect) ? idToSelect : ''
         selection.select(selectedId)
-        setCarriedChat(handoff ? { runId: r.run.id, ...handoff } : null)
+        setCarriedChat(handoff ? { runId: committed.id, ...handoff } : null)
         setDraftState(null)
-        setRun(r.run)
+        setRun(committed)
         setLibrary(false)
-        workflowLink(r.run.id, selectedId)
+        workflowLink(committed.id, selectedId)
       }
     } catch (e) {
       if (requestSeq.current === req) {
@@ -65,10 +110,11 @@ export function useWorkflowNavigation() {
     if (committedGen.current !== gen) return false
     committedGen.current++
     requestSeq.current++
+    const committed = applyCoordinatorOverlays(nextRun, getRunCoordinator(nextRun.id))
     setDraftState(null)
-    setRun(nextRun)
+    setRun(committed)
     setLibrary(false)
-    workflowLink(nextRun.id, '')
+    workflowLink(committed.id, '')
     return true
   }, [setRun])
 

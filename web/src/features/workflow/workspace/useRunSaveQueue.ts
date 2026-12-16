@@ -17,8 +17,10 @@ export interface RunCoordinator {
   acknowledgedRevision?: string
   baseSnapshot?: { topic: string; workflow: WfDef }
   retainedDraft?: { topic: string; workflow: WfDef }
+  pendingAssets?: Map<string, File[]>
   conflict: RunConflictState | null
   editGeneration: number
+  shotEditGeneration: number
   resolvingConflict: boolean
   shotEdits: Map<string, ShotEdit>
   shotConflicts: Map<string, ShotEditConflict>
@@ -34,6 +36,14 @@ export function getRunSaveToastSeq(): number {
   return flushToastSeq
 }
 
+function hasPendingAssets(entry: RunCoordinator): boolean {
+  if (!entry.pendingAssets || entry.pendingAssets.size === 0) return false
+  for (const list of entry.pendingAssets.values()) {
+    if (list.length > 0) return true
+  }
+  return false
+}
+
 function isEntryDirty(entry: RunCoordinator): boolean {
   return (
     entry.pending.size > 0
@@ -41,6 +51,7 @@ function isEntryDirty(entry: RunCoordinator): boolean {
     || entry.resolvingConflict
     || !!entry.conflict
     || !!entry.retainedDraft
+    || hasPendingAssets(entry)
     || entry.shotEdits.size > 0
     || entry.shotConflicts.size > 0
     || entry.status === 'pending'
@@ -114,6 +125,7 @@ export function getRunCoordinator(runId: string): RunCoordinator {
       status: 'saved',
       conflict: null,
       editGeneration: 0,
+      shotEditGeneration: 0,
       resolvingConflict: false,
       shotEdits: new Map(),
       shotConflicts: new Map(),
@@ -238,6 +250,7 @@ export async function flushCoordinator(
     && entry.shotConflicts.size === 0
     && entry.pending.size === 0
     && !entry.retainedDraft
+    && !hasPendingAssets(entry)
     && entry.shotEdits.size === 0
     && entry.status !== 'error'
     && entry.status !== 'conflict'
@@ -277,6 +290,8 @@ export function discardRunSaves(runId: string): void {
   entry.pending.clear()
   entry.conflict = null
   entry.retainedDraft = undefined
+  entry.pendingAssets?.clear()
+  entry.pendingAssets = undefined
   entry.resolvingConflict = false
   entry.shotEdits.clear()
   entry.shotConflicts.clear()
@@ -335,6 +350,7 @@ export function useRunSaveQueue(runId: string): RunSaveQueue {
       || current.resolvingConflict
       || !!current.conflict
       || !!current.retainedDraft
+      || hasPendingAssets(current)
       || current.shotEdits.size > 0
       || current.shotConflicts.size > 0
     )

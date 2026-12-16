@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type Dispatch, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import { api, ApiError, TransportError } from '../../../api/client'
 import type {
   AgentCommandCall, ChatImage, ChatImageRef, ErrorCode, Operation, SavedAgentExchange,
@@ -49,7 +49,7 @@ interface UseAgentTurnArgs {
   busy: boolean
   preview: PreviewState | null
   setPreview: React.Dispatch<React.SetStateAction<PreviewState | null>>
-  setInput: (value: string) => void
+  setInput: Dispatch<SetStateAction<string>>
   setUnread: (unread: boolean) => void
   shownRef: RefObject<{ open: boolean; tab: string; drawerOpen: boolean; preview: boolean }>
   chatImages: ReturnType<typeof useChatImages>
@@ -107,7 +107,7 @@ export function useAgentTurn({
 
   const send = useCallback(async (
     text: string,
-    consumeDraft = false,
+    consumeDraft: boolean | 'slash' = false,
     command?: AgentCommandCall,
     images: ChatImage[] = [],
   ) => {
@@ -144,7 +144,9 @@ export function useAgentTurn({
     requestRef.current = active
     dispatch({ type: 'TURN_START_PREPARING', scopeKey, conversationKey: targetKey, turnId: id })
 
-    if (consumeDraft) {
+    if (consumeDraft === 'slash' || (consumeDraft && command)) {
+      setInput(prev => (prev.trimStart().startsWith('/') ? '' : prev))
+    } else if (consumeDraft) {
       setInput('')
       chatImages.clear(targetKey)
     }

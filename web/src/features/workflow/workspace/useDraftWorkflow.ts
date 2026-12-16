@@ -58,6 +58,92 @@ function draftMatchesRun(
   return true
 }
 
+function withAttachedAsset(
+  draft: { topic: string; workflow: WfDef },
+  stepId: string,
+  filename: string,
+): { topic: string; workflow: WfDef } {
+  let changed = false
+  const steps = draft.workflow.steps.map(step => {
+    if (step.id !== stepId || step.type !== 'asset_input') return step
+    const prev = Array.isArray(step.config?.asset_files) ? (step.config.asset_files as string[]) : []
+    if (prev.includes(filename)) return step
+    changed = true
+    return { ...step, config: { ...step.config, asset_files: [...prev, filename] } }
+  })
+  return changed ? { ...draft, workflow: { ...draft.workflow, steps } } : draft
+}
+
+function withDetachedAsset(
+  draft: { topic: string; workflow: WfDef },
+  filename: string,
+): { topic: string; workflow: WfDef } {
+  let changed = false
+  const steps = draft.workflow.steps.map(step => {
+    if (step.type !== 'asset_input') return step
+    const prev = Array.isArray(step.config?.asset_files) ? (step.config.asset_files as string[]) : []
+    if (!prev.includes(filename)) return step
+    changed = true
+    return { ...step, config: { ...step.config, asset_files: prev.filter(item => item !== filename) } }
+  })
+  return changed ? { ...draft, workflow: { ...draft.workflow, steps } } : draft
+}
+
+function applyUploadedAssetsForSelection(
+  draft: { topic: string; workflow: WfDef },
+  allFiles: Record<string, File[]>,
+  uploadedFileMap: ReadonlyMap<File, { stepId: string; filename: string }>,
+): { topic: string; workflow: WfDef } {
+  let next = draft
+  for (const step of draft.workflow.steps) {
+    if (step.type !== 'asset_input') continue
+    for (const file of allFiles[step.id] || []) {
+      const uploaded = uploadedFileMap.get(file)
+      if (uploaded && uploaded.stepId === step.id) {
+        next = withAttachedAsset(next, step.id, uploaded.filename)
+      }
+    }
+  }
+  return next
+}
+
+function unUploadedDraftFiles(
+  workflow: WfDef,
+  allFiles: Record<string, File[]>,
+  uploadedFileMap: ReadonlyMap<File, { stepId: string; filename: string }>,
+  run?: WfRun,
+): Record<string, File[]> {
+  const remoteAssets = new Set((run?.assets ?? []).map(asset => asset.filename))
+  const pending: Record<string, File[]> = {}
+  for (const step of workflow.steps) {
+    if (step.type !== 'asset_input') continue
+    const list = (allFiles[step.id] || []).filter(file => {
+      const uploaded = uploadedFileMap.get(file)
+      return !(uploaded && uploaded.stepId === step.id && remoteAssets.has(uploaded.filename))
+    })
+    if (list.length > 0) {
+      pending[step.id] = list
+    }
+  }
+  return pending
+}
+
+function matchesExpectedPostAssetRun(
+  expected: { topic: string; workflow: WfDef },
+  expectedAssetNames: ReadonlySet<string>,
+  remoteRun: WfRun,
+  stepCatalog: readonly StepCatalogItem[],
+): boolean {
+  if (remoteRun.status !== 'draft') return false
+  if (!draftMatchesRun(expected, remoteRun, stepCatalog)) return false
+  const remoteAssetNames = new Set((remoteRun.assets ?? []).map(asset => asset.filename))
+  if (remoteAssetNames.size !== expectedAssetNames.size) return false
+  for (const name of expectedAssetNames) {
+    if (!remoteAssetNames.has(name)) return false
+  }
+  return true
+}
+
 export function useDraftWorkflow(
   tpl: WfDef,
   draftGen: number,
@@ -79,7 +165,8 @@ export function useDraftWorkflow(
   const attempted = useRef(false)
   const acknowledgedRevisionRef = useRef<string | undefined>(undefined)
   const initialSubmittedRef = useRef<{ topic: string; workflow: WfDef } | null>(null)
-  const uploadedAssetsRef = useRef(new Set<string>())
+  const uploadedAssetsRef = useRef(new Map<string, string>())
+  const uploadedFileMapRef = useRef(new Map<File, { stepId: string; filename: string }>())
   const localEditSeqRef = useRef(0)
   const wfRef = useRef(wf)
   wfRef.current = wf
@@ -127,7 +214,11 @@ export function useDraftWorkflow(
 
   const local = useCallback((id: string): DraftFiles => ({
     files: files[id] || [],
-    change: next => setFiles(all => ({ ...all, [id]: next })),
+    change: next => setFiles(all => {
+      const updated = { ...all, [id]: next }
+      filesRef.current = updated
+      return updated
+    }),
   }), [files])
 
   const remove = useCallback((id: string) => {
@@ -135,6 +226,7 @@ export function useDraftWorkflow(
     setFiles(all => {
       const next = { ...all }
       delete next[id]
+      filesRef.current = next
       return next
     })
     if (selection.selected === id) selection.select('')
@@ -174,35 +266,77 @@ export function useDraftWorkflow(
       if (!initialSubmittedRef.current) {
         initialSubmittedRef.current = { topic: currentTopic, workflow: structuredClone(currentWf) }
       }
-      const wireWf = toWorkflowDraftWire(currentWf)
+      const currentDraftWithUploaded = applyUploadedAssetsForSelection(
+        { topic: currentTopic, workflow: structuredClone(currentWf) },
+        currentFiles,
+        uploadedFileMapRef.current,
+      )
+      const wireWf = toWorkflowDraftWire(currentDraftWithUploaded.workflow)
       const { run } = await api.wf.createRun({ workflow: wireWf, topic: currentTopic, request_id: requestId })
-      if (run.status !== 'draft') {
-        await loadWf()
-        commitDraftRun(draftGen, run)
-        return
-      }
-      let currentRun = run
+
       const handoffConflict = async (remoteRun: WfRun): Promise<never> => {
         const entry = getRunCoordinator(remoteRun.id)
+        const prevState = {
+          acknowledgedRevision: entry.acknowledgedRevision,
+          baseSnapshot: entry.baseSnapshot,
+          retainedDraft: entry.retainedDraft,
+          pendingAssets: entry.pendingAssets,
+          conflict: entry.conflict,
+          status: entry.status,
+        }
+        const pendingFiles = unUploadedDraftFiles(currentWf, currentFiles, uploadedFileMapRef.current, remoteRun)
+        const localSnapshot = applyUploadedAssetsForSelection(
+          { topic: currentTopic, workflow: structuredClone(currentWf) },
+          currentFiles,
+          uploadedFileMapRef.current,
+        )
+        let baseSnapshot = initialSubmittedRef.current
+          ? structuredClone(initialSubmittedRef.current)
+          : undefined
+        if (baseSnapshot) {
+          for (const [filename, stepId] of uploadedAssetsRef.current.entries()) {
+            baseSnapshot = withAttachedAsset(baseSnapshot, stepId, filename)
+          }
+        }
         if (remoteRun.editor_revision) entry.acknowledgedRevision = remoteRun.editor_revision
-        entry.baseSnapshot = initialSubmittedRef.current ?? undefined
-        entry.retainedDraft = { topic: currentTopic, workflow: currentWf }
+        entry.baseSnapshot = baseSnapshot
+        entry.retainedDraft = localSnapshot
+        entry.pendingAssets = Object.keys(pendingFiles).length > 0
+          ? new Map(Object.entries(pendingFiles).map(([stepId, list]) => [stepId, [...list]]))
+          : undefined
         entry.conflict = {
-          local: { topic: currentTopic, workflow: currentWf },
+          local: localSnapshot,
           remote: remoteRun,
-          base: initialSubmittedRef.current ?? undefined,
+          base: baseSnapshot,
         }
         entry.status = 'conflict'
         notifyCoordinator(entry)
         await loadWf()
         if (!commitDraftRun(draftGen, remoteRun)) {
-          entry.conflict = null
-          entry.retainedDraft = undefined
-          entry.status = 'saved'
+          entry.acknowledgedRevision = prevState.acknowledgedRevision
+          entry.baseSnapshot = prevState.baseSnapshot
+          entry.retainedDraft = prevState.retainedDraft
+          entry.pendingAssets = prevState.pendingAssets
+          entry.conflict = prevState.conflict
+          entry.status = prevState.status
           notifyCoordinator(entry)
         }
         throw new ApiError(409, '', 'revision_conflict')
       }
+
+      if (run.status !== 'draft') {
+        const pendingFiles = unUploadedDraftFiles(currentWf, currentFiles, uploadedFileMapRef.current, run)
+        const hasPendingFiles = Object.keys(pendingFiles).length > 0
+        const matchesCurrent = draftMatchesRun(currentDraftWithUploaded, run, data.step_catalog)
+        if (!matchesCurrent || hasPendingFiles) {
+          await handoffConflict(run)
+        }
+        await loadWf()
+        commitDraftRun(draftGen, run)
+        return
+      }
+
+      let currentRun = run
 
       if (!retry) {
         if (run.editor_revision) acknowledgedRevisionRef.current = run.editor_revision
@@ -211,48 +345,75 @@ export function useDraftWorkflow(
           if (run.editor_revision && run.editor_revision !== acknowledgedRevisionRef.current) {
             await handoffConflict(run)
           }
-          const updated = await api.wf.update(run.id, {
-            topic: currentTopic,
-            workflow: wireWf,
-            if_revision: acknowledgedRevisionRef.current,
-          })
-          currentRun = updated.run
-          if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
+          try {
+            const updated = await api.wf.update(run.id, {
+              topic: currentTopic,
+              workflow: wireWf,
+              if_revision: acknowledgedRevisionRef.current,
+            })
+            currentRun = updated.run
+            if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
+          } catch (err) {
+            if (err instanceof ApiError && err.code === 'revision_conflict') {
+              const latest = await api.wf.run(run.id).catch(() => null)
+              await handoffConflict(latest?.run ?? run)
+            }
+            throw err
+          }
         } else {
           // First createRun response was lost (or never reached server). Never blindly adopt a foreign revision.
-          const currentDraft = { topic: currentTopic, workflow: currentWf }
           const matchesInitial = initialSubmittedRef.current
             ? draftMatchesRun(initialSubmittedRef.current, run, data.step_catalog)
             : false
-          const matchesCurrent = draftMatchesRun(currentDraft, run, data.step_catalog)
-          const hasForeignAssets = (run.assets?.length ?? 0) > 0 && uploadedAssetsRef.current.size === 0
+          const matchesCurrent = draftMatchesRun(currentDraftWithUploaded, run, data.step_catalog)
+          const hasForeignAssets = (run.assets ?? []).some(asset => !uploadedAssetsRef.current.has(asset.filename))
           if (hasForeignAssets || (!matchesInitial && !matchesCurrent)) {
             await handoffConflict(run)
           }
           if (matchesCurrent) {
             if (run.editor_revision) acknowledgedRevisionRef.current = run.editor_revision
           } else {
-            const updated = await api.wf.update(run.id, {
-              topic: currentTopic,
-              workflow: wireWf,
-              if_revision: run.editor_revision || undefined,
-            })
-            currentRun = updated.run
-            if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
+            try {
+              const updated = await api.wf.update(run.id, {
+                topic: currentTopic,
+                workflow: wireWf,
+                if_revision: run.editor_revision || undefined,
+              })
+              currentRun = updated.run
+              if (updated.run.editor_revision) acknowledgedRevisionRef.current = updated.run.editor_revision
+            } catch (err) {
+              if (err instanceof ApiError && err.code === 'revision_conflict') {
+                const latest = await api.wf.run(run.id).catch(() => null)
+                await handoffConflict(latest?.run ?? run)
+              }
+              throw err
+            }
           }
         }
       }
 
       const selectedFiles = new Set<string>()
       let mutatedAssets = false
+      let expectedSnapshot: { topic: string; workflow: WfDef } = {
+        topic: currentRun.topic,
+        workflow: structuredClone(currentRun.workflow),
+      }
+      const expectedAssetNames = new Set((currentRun.assets ?? []).map(asset => asset.filename))
+
       for (const step of currentWf.steps) {
         for (const file of currentFiles[step.id] || []) {
           const upload = await api.wf.uploadAsset(currentRun.id, file, step.id)
           selectedFiles.add(upload.filename)
-          uploadedAssetsRef.current.add(upload.filename)
+          uploadedAssetsRef.current.set(upload.filename, step.id)
+          uploadedFileMapRef.current.set(file, { stepId: step.id, filename: upload.filename })
           mutatedAssets = true
+          expectedSnapshot = withAttachedAsset(expectedSnapshot, step.id, upload.filename)
+          expectedAssetNames.add(upload.filename)
           const synced = await api.wf.run(currentRun.id).catch(() => null)
           if (synced?.run) {
+            if (!matchesExpectedPostAssetRun(expectedSnapshot, expectedAssetNames, synced.run, data.step_catalog)) {
+              await handoffConflict(synced.run)
+            }
             currentRun = synced.run
             if (synced.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
           }
@@ -260,13 +421,21 @@ export function useDraftWorkflow(
       }
       if (retry && uploadedAssetsRef.current.size > 0) {
         // Reconcile only assets previously uploaded by this draft; never remove assets added elsewhere.
-        for (const filename of [...uploadedAssetsRef.current]) {
+        for (const [filename] of [...uploadedAssetsRef.current.entries()]) {
           if (!selectedFiles.has(filename)) {
             await api.wf.deleteAsset(currentRun.id, filename)
             uploadedAssetsRef.current.delete(filename)
+            for (const [fileObj, meta] of uploadedFileMapRef.current.entries()) {
+              if (meta.filename === filename) uploadedFileMapRef.current.delete(fileObj)
+            }
             mutatedAssets = true
+            expectedSnapshot = withDetachedAsset(expectedSnapshot, filename)
+            expectedAssetNames.delete(filename)
             const synced = await api.wf.run(currentRun.id).catch(() => null)
             if (synced?.run) {
+              if (!matchesExpectedPostAssetRun(expectedSnapshot, expectedAssetNames, synced.run, data.step_catalog)) {
+                await handoffConflict(synced.run)
+              }
               currentRun = synced.run
               if (synced.run.editor_revision) acknowledgedRevisionRef.current = synced.run.editor_revision
             }
@@ -277,10 +446,24 @@ export function useDraftWorkflow(
       const latestRun = mutatedAssets
         ? (await api.wf.run(currentRun.id)).run
         : currentRun
+      if (mutatedAssets && !matchesExpectedPostAssetRun(expectedSnapshot, expectedAssetNames, latestRun, data.step_catalog)) {
+        await handoffConflict(latestRun)
+      }
       if (latestRun.editor_revision) acknowledgedRevisionRef.current = latestRun.editor_revision
-      const finalRun = execute
-        ? (await api.wf.start(currentRun.id, undefined, true, acknowledgedRevisionRef.current)).run
-        : latestRun
+      let finalRun: WfRun
+      if (execute) {
+        try {
+          finalRun = (await api.wf.start(currentRun.id, undefined, true, acknowledgedRevisionRef.current)).run
+        } catch (err) {
+          if (err instanceof ApiError && err.code === 'revision_conflict') {
+            const latest = await api.wf.run(currentRun.id).catch(() => null)
+            await handoffConflict(latest?.run ?? latestRun)
+          }
+          throw err
+        }
+      } else {
+        finalRun = latestRun
+      }
 
       await loadWf()
       if (!commitDraftRun(draftGen, finalRun)) return
@@ -317,9 +500,13 @@ export function useDraftWorkflow(
       fingerprint: snapshotFingerprint({ workflow: wfRef.current, topic: topicRef.current }),
     }),
     apply: async next => {
-      setFiles(all => Object.fromEntries(
-        Object.entries(all).filter(([id]) => next.workflow.steps.some(s => s.id === id && s.type === 'asset_input')),
-      ))
+      setFiles(all => {
+        const filtered = Object.fromEntries(
+          Object.entries(all).filter(([id]) => next.workflow.steps.some(s => s.id === id && s.type === 'asset_input')),
+        )
+        filesRef.current = filtered
+        return filtered
+      })
       wfRef.current = next.workflow
       topicRef.current = next.topic
       setWf(next.workflow)

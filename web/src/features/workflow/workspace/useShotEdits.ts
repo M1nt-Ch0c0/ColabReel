@@ -24,21 +24,74 @@ function findRemoteShot(
 }
 
 export function overlayRetainedShotEdits(run: WfRun, entry: RunCoordinator): WfRun {
-  const validStepIds = new Set(run.workflow.steps.map(step => step.id))
-  for (const key of [...entry.shotEdits.keys()]) {
+  const stepById = new Map(run.workflow.steps.map(step => [step.id, step]))
+  let coordinatorMutated = false
+
+  for (const [key, edit] of [...entry.shotEdits.entries()]) {
     const parts = key.split(':')
-    if (parts.length >= 3 && parts[0] === 'output' && !validStepIds.has(parts[1])) {
-      entry.shotEdits.delete(key)
-      entry.pending.delete(key)
+    if (parts.length < 3 || parts[0] !== 'output') continue
+    const stepId = parts[1]
+    const step = stepById.get(stepId)
+    const list = edit.field === 'keyframe_prompt' ? 'scenes' : 'items'
+    const state = step ? run.step_states[stepId] : undefined
+    const rows = state?.output?.[list] as OutputShot[] | undefined
+    const shotExists = !!step && Array.isArray(rows) && rows.some(item => item.shot_id === edit.shot_id)
+    if (!step || !shotExists) {
+      // Convert unsaved shot edits targeting remotely deleted steps or regenerated shots into
+      // recoverable orphan conflicts. Intentional local step deletion clears edits via clearStepEdits().
+      if (entry.pending.delete(key)) coordinatorMutated = true
+      const existing = entry.shotConflicts.get(key)
+      if (!existing || !existing.orphaned || existing.localValue !== edit.value) {
+        entry.shotConflicts.set(key, {
+          key,
+          shortKey: existing?.shortKey ?? outputKey(edit.shot_id, edit.field),
+          stepId,
+          shotId: edit.shot_id,
+          field: edit.field as EditablePrompt,
+          localValue: edit.value,
+          remoteValue: '',
+          remoteVersion: 0,
+          remoteGeneration: edit.generation,
+          remoteOutput: undefined,
+          orphaned: true,
+          shotNumber: existing?.shotNumber,
+        })
+        coordinatorMutated = true
+      }
     }
   }
-  for (const key of [...entry.shotConflicts.keys()]) {
+
+  for (const [key, conflict] of [...entry.shotConflicts.entries()]) {
     const parts = key.split(':')
-    if (parts.length >= 3 && parts[0] === 'output' && !validStepIds.has(parts[1])) {
-      entry.shotConflicts.delete(key)
-      entry.pending.delete(key)
+    if (parts.length < 3 || parts[0] !== 'output') continue
+    const stepId = parts[1]
+    const step = stepById.get(stepId)
+    const list = conflict.field === 'keyframe_prompt' ? 'scenes' : 'items'
+    const state = step ? run.step_states[stepId] : undefined
+    const rows = state?.output?.[list] as OutputShot[] | undefined
+    const shotExists = !!step && Array.isArray(rows) && rows.some(item => item.shot_id === conflict.shotId)
+    if (!step || !shotExists) {
+      if (entry.pending.delete(key)) coordinatorMutated = true
+      if (!conflict.orphaned) {
+        entry.shotConflicts.set(key, {
+          ...conflict,
+          remoteValue: '',
+          remoteVersion: 0,
+          remoteOutput: undefined,
+          orphaned: true,
+        })
+        coordinatorMutated = true
+      }
     }
   }
+
+  if (coordinatorMutated) {
+    if (entry.shotConflicts.size > 0 && entry.status !== 'conflict') {
+      entry.status = 'conflict'
+    }
+    notifyCoordinator(entry)
+  }
+
   if (!entry.shotEdits.size) return run
   let changed = false
   const nextStates = { ...run.step_states }
@@ -156,7 +209,7 @@ export function useShotEdits(runId: string, queue: RunSaveQueue) {
   // Restore any retained unsaved/conflicted shot edits when returning to this run.
   useEffect(() => {
     const coord = getRunCoordinator(runId)
-    if (!coord.shotEdits.size) return
+    if (!coord.shotEdits.size && !coord.shotConflicts.size) return
     const current = useStore.getState().wfRun
     if (!current || current.id !== runId) return
     const overlaid = overlayRetainedShotEdits(current, coord)
@@ -263,6 +316,7 @@ export function useShotEdits(runId: string, queue: RunSaveQueue) {
       value: text,
     }
     coord.shotEdits.set(key, edit)
+    coord.shotEditGeneration++
 
     // Update optimistic editor state immediately.
     const edited = rows.map(item => (item === row ? { ...item, [field]: text } : item))

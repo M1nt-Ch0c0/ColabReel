@@ -55,6 +55,7 @@ export function AgentComposer({
   const formRef = useRef<HTMLFormElement>(null)
   const slashTriggerRef = useRef<HTMLButtonElement>(null)
   const openedByButtonRef = useRef(false)
+  const stashedDraftRef = useRef<{ text: string; restoreOnClear: boolean } | null>(null)
   const dismissedRef = useRef(false)
   const prevSlashOpenRef = useRef(slashOpen)
   const [caret, setCaret] = useState(value.length)
@@ -72,7 +73,22 @@ export function AgentComposer({
   useEffect(() => {
     setDismissedSync(false)
     openedByButtonRef.current = false
+    stashedDraftRef.current = null
   }, [session, setDismissedSync])
+
+  // Restore any pre-menu draft stashed before completing a button-initiated slash command
+  // once command execution clears the temporary '/command' input.
+  useEffect(() => {
+    const stashed = stashedDraftRef.current
+    if (!stashed?.restoreOnClear) return
+    if (value === '') {
+      stashedDraftRef.current = null
+      onChange(stashed.text)
+      setCaret(stashed.text.length)
+    } else {
+      stashed.restoreOnClear = false
+    }
+  }, [onChange, recentVersion, value])
 
   const parsed = useMemo(() => parseSlash(value, caret), [value, caret])
   const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked && !commandState.previewing
@@ -244,6 +260,9 @@ export function AgentComposer({
   }
 
   function completeCommand(cmd: SlashCommand) {
+    if (!stashedDraftRef.current && value.trim().length > 0 && !value.trimStart().startsWith('/')) {
+      stashedDraftRef.current = { text: value, restoreOnClear: false }
+    }
     const next = `/${cmd.name}${cmd.argsHint ? ' ' : ''}`
     onChange(next)
     setCaret(next.length)
@@ -263,6 +282,9 @@ export function AgentComposer({
     if (hasImages && cmd.source !== 'app') {
       toast(C.agent.composer.imageCommand, 'err')
       return
+    }
+    if (stashedDraftRef.current) {
+      stashedDraftRef.current.restoreOnClear = true
     }
     recordRecentCommand(cmd.name)
     setRecentVersion(v => v + 1)
@@ -303,6 +325,7 @@ export function AgentComposer({
       }
     }
     if (disabled || submitDisabled || !imagesReady) return
+    stashedDraftRef.current = null
     onSlashOpenChange(false)
     onSubmit(raw)
   }
@@ -392,6 +415,22 @@ export function AgentComposer({
           event.preventDefault()
           event.stopPropagation()
           dismissSlash(true)
+          return
+        }
+        if (!menuVisible && event.key === 'Escape' && stashedDraftRef.current && value.trimStart().startsWith('/')) {
+          event.preventDefault()
+          event.stopPropagation()
+          const restored = stashedDraftRef.current.text
+          stashedDraftRef.current = null
+          onChange(restored)
+          setCaret(restored.length)
+          requestAnimationFrame(() => {
+            const el = textareaRef.current
+            if (el) {
+              el.focus({ preventScroll: true })
+              el.setSelectionRange(restored.length, restored.length)
+            }
+          })
         }
       }}
       onSubmit={event => {
@@ -455,6 +494,9 @@ export function AgentComposer({
           onChange={e => {
             const nextVal = e.target.value
             const nextCaret = e.currentTarget.selectionStart ?? nextVal.length
+            if (stashedDraftRef.current && !nextVal.trimStart().startsWith('/')) {
+              stashedDraftRef.current = null
+            }
             setDismissedSync(false)
             onChange(nextVal)
             setCaret(nextCaret)
