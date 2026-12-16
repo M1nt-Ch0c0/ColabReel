@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -292,6 +293,70 @@ class Operations:
         self._auto_retry_inflight: set[tuple[str, str, str]] = set()
         self._retry_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="op-retry")
         self._closed = False
+        if getattr(studio, "is_operation_job_active", None) is None:
+            studio.is_operation_job_active = self.is_job_active
+
+    def is_job_active(self, operation_id: str, job_id: str) -> bool:
+        """Return True iff SQLite still considers `job_id` an active item job for `operation_id`."""
+        if not operation_id or not job_id:
+            return False
+        with self.store.transaction() as db:
+            row = db.execute(
+                """SELECT i.state
+                   FROM operation_items i
+                   INNER JOIN operations o ON o.operation_id = i.operation_id
+                   WHERE i.operation_id = ? AND i.job_id = ?""",
+                (operation_id, job_id),
+            ).fetchone()
+        return bool(row is not None and row["state"] in ACTIVE)
+
+    def reconcile_studio_queue(self) -> list[str]:
+        """Cancel queued operation-owned Studio jobs whose SQLite reservation/ownership is no longer active."""
+        reconcile = getattr(self.studio, "reconcile_operation_queue", None)
+        if callable(reconcile):
+            return reconcile(self.is_job_active)
+        with self.studio._lock:
+            candidates = [
+                (op_id, str(j["id"]))
+                for j in self.studio._queue
+                if isinstance((op_id := (j.get("payload") or {}).get("operation_id")), str) and op_id
+            ]
+        canceled: list[str] = []
+        for op_id, jid in candidates:
+            if not self.is_job_active(op_id, jid) and self.studio.remove_queued(jid):
+                canceled.append(jid)
+        return canceled
+
+    @staticmethod
+    def _enqueue_accepts_before_commit(studio) -> bool:
+        fn = getattr(studio, "enqueue_frozen", None)
+        if fn is None:
+            return False
+        side_effect = getattr(fn, "side_effect", None)
+        if callable(side_effect):
+            try:
+                if "before_commit" in inspect.signature(side_effect).parameters:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        if "before_commit" in params:
+            return True
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            cls_fn = getattr(type(studio), "enqueue_frozen", None)
+            if cls_fn is not None and cls_fn is not fn:
+                try:
+                    cls_params = inspect.signature(cls_fn).parameters
+                except (TypeError, ValueError):
+                    return True
+                return "before_commit" in cls_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in cls_params.values()
+                )
+            return True
+        return False
 
     def shutdown(self) -> None:
         with self._auto_retry_lock:
@@ -1227,6 +1292,11 @@ class Operations:
             captured_cancel_reason = op.get("cancel_reason")
 
         # Phase 2 (UNLOCKED): LoRA prefetch, frozen-input verification, binary reads, held GPU preference.
+        if retry:
+            try:
+                self.reconcile_studio_queue()
+            except OSError as exc:
+                studio.log(f"重试前核对排队操作任务失败（稍后继续清理）：{exc}")
         checks = studio.prefetch_lora_checks(json.loads(i["frozen_input_json"]) for i in captured_targets)
         if not studio.colab.has_credentials():
             raise HarnessError("colab_unauthed")
@@ -1332,8 +1402,50 @@ class Operations:
             return self._public(*stale_snapshot)
 
         # Phase 3b (UNLOCKED): enqueue & reference staging execute with zero Operations/Studio/Gallery/SQLite locks held.
+        # Pass before_commit (executed inside studio._lock Rank 30 -> SQLite Rank 50, never acquiring _op_lock Rank 5)
+        # so canceled/superseded/deleted reservations abort cleanly without mutating _queue or writing queue.json.
+        def _reservation_still_owned() -> bool:
+            with self.store.transaction() as db:
+                if db.execute("SELECT 1 FROM operations WHERE operation_id=?", (operation_id,)).fetchone() is None:
+                    return False
+                cur_by_key = {
+                    row["item_key"]: row
+                    for row in db.execute(
+                        "SELECT item_key, job_id, state FROM operation_items WHERE operation_id=?",
+                        (operation_id,),
+                    ).fetchall()
+                }
+                for item, (reserved_jid, _) in zip(captured_targets, jobs, strict=True):
+                    live = cur_by_key.get(item["item_key"])
+                    if live is None or live["job_id"] != reserved_jid or live["state"] not in ACTIVE:
+                        return False
+            return True
+
+        enqueued: list[dict] | None = None
         try:
-            studio.enqueue_frozen(jobs, refs, last, video, lora_checks=checks, grab=grab, wait_for_gpu=wait_for_gpu)
+            if self._enqueue_accepts_before_commit(studio):
+                enqueued = studio.enqueue_frozen(
+                    jobs,
+                    refs,
+                    last,
+                    video,
+                    lora_checks=checks,
+                    grab=grab,
+                    wait_for_gpu=wait_for_gpu,
+                    before_commit=_reservation_still_owned,
+                )
+            elif _reservation_still_owned():
+                enqueued = studio.enqueue_frozen(
+                    jobs,
+                    refs,
+                    last,
+                    video,
+                    lora_checks=checks,
+                    grab=grab,
+                    wait_for_gpu=wait_for_gpu,
+                )
+            else:
+                enqueued = []
         except Exception as exc:
             enqueue_exc = exc
 
@@ -1380,21 +1492,26 @@ class Operations:
                 raise HarnessError("internal_error") from enqueue_exc
 
         # Cancel any enqueued reservation whose item was canceled, reopened, superseded by a retry, or deleted.
-        orphaned_jids: list[str] = []
-        with self._op_lock(operation_id):
-            with self.store.transaction() as db:
-                op_row = db.execute("SELECT 1 FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
-                if op_row is None:
-                    orphaned_jids = [jid for jid, _ in jobs]
-                else:
-                    _, cur_items = self._rows(db, operation_id)
-                    cur_by_key = {row["item_key"]: row for row in cur_items}
-                    for item, (reserved_jid, _) in zip(captured_targets, jobs, strict=True):
-                        live = cur_by_key.get(item["item_key"])
-                        if live is None or live["job_id"] != reserved_jid or live["state"] == "canceled":
-                            orphaned_jids.append(reserved_jid)
-        for jid in orphaned_jids:
-            studio.cancel_job(jid)
+        # When before_commit aborted cleanly (enqueued == []), nothing was committed to Studio's queue.
+        if not (isinstance(enqueued, list) and not enqueued):
+            orphaned_jids: list[str] = []
+            with self._op_lock(operation_id):
+                with self.store.transaction() as db:
+                    op_row = db.execute("SELECT 1 FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+                    if op_row is None:
+                        orphaned_jids = [jid for jid, _ in jobs]
+                    else:
+                        _, cur_items = self._rows(db, operation_id)
+                        cur_by_key = {row["item_key"]: row for row in cur_items}
+                        for item, (reserved_jid, _) in zip(captured_targets, jobs, strict=True):
+                            live = cur_by_key.get(item["item_key"])
+                            if live is None or live["job_id"] != reserved_jid or live["state"] == "canceled":
+                                orphaned_jids.append(reserved_jid)
+            for jid in orphaned_jids:
+                try:
+                    studio.cancel_job(jid)
+                except OSError as exc:
+                    studio.log(f"取消已失效的操作任务 {jid} 失败（将在调度或恢复时继续核对清理）：{exc}")
         if reconcile_after_error:
             self._reconcile_operation(operation_id)
         return self.get(operation_id)
@@ -1402,6 +1519,7 @@ class Operations:
     def cancel(self, operation_id, *, reason: str = "user_canceled"):
         """Mark cancelable items canceled and collect active job IDs, then release ALL locks before cancel_job HTTP."""
         active_job_ids: list[str] = []
+        unknown_job_ids: list[str] = []
         cancelable: list[str] = []
         with self._op_lock(operation_id):
             op, items = self._reconcile_operation(operation_id)
@@ -1415,6 +1533,10 @@ class Operations:
                 active_job_ids = [
                     item["job_id"] for item in items
                     if item["state"] in {"queued", "running"} and item.get("job_id")
+                ]
+                unknown_job_ids = [
+                    item["job_id"] for item in items
+                    if item["state"] == "unknown" and item.get("job_id")
                 ]
                 if cancelable:
                     now = _now()
@@ -1432,5 +1554,13 @@ class Operations:
         for jid in active_job_ids:
             if self.studio.cancel_job(jid):
                 canceled_jobs += 1
+        for jid in dict.fromkeys(unknown_job_ids):
+            if jid in active_job_ids:
+                continue
+            try:
+                if self.studio.cancel_job(jid):
+                    canceled_jobs += 1
+            except OSError as exc:
+                self.studio.log(f"取消待提交操作任务 {jid} 失败（将在调度或恢复时继续核对清理）：{exc}")
         self.studio.log(f"操作 {operation_id} 已取消（原因：{reason}，待确认项 {len(cancelable)}，活跃任务 {canceled_jobs}）")
         return self.get(operation_id)

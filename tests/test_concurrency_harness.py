@@ -1723,3 +1723,139 @@ def test_w2a_p1_16_existing_frozen_binaries_verify_persisted_sha256_digests(tmp_
         assert vid_err.value.code == "media_invalid"
         assert vid_err.value.details.get("reason") == "frozen_input_digest_mismatch"
         assert checker.violations == []
+
+
+# ── Wash-3 Regression Coverage (3A-P1-04, 3A-P1-05) ───────────────────────
+
+
+def test_3a_p1_04_before_commit_prevents_superseded_publish_and_reconciles_stale_op_jobs(tmp_path):
+    """3A-P1-04: before_commit aborts superseded enqueue inside studio._lock even under ENOSPC on cancel_job,
+    and is_job_active/reconcile_studio_queue remove stale operation-owned queued jobs."""
+    import errno
+
+    with instrumented_operation_env(tmp_path) as (rt, ops, checker):
+        scope = "cr_" + "e" * 32
+        op = ops.create(scope, "k-3a-p1-04", normalize_job({"mode": "image", "prompt": "Wash3 race"}))
+        oid = op["operation_id"]
+
+        assert rt.studio.is_operation_job_active == ops.is_job_active
+
+        entered_first = threading.Event()
+        release_first = threading.Event()
+        orig_enqueue = rt.studio.enqueue_frozen
+        seen_before_commits: list[bool] = []
+        seen_jids: list[str] = []
+
+        # Simulate W3F-1's exact enqueue_frozen(..., before_commit=...) contract inside studio._lock (Rank 30 -> Rank 50).
+        def contract_enqueue(jobs, refs, last, video, *, lora_checks=None, grab=None, wait_for_gpu=False, before_commit=None):
+            seen_before_commits.append(callable(before_commit))
+            jid = jobs[0][0]
+            seen_jids.append(jid)
+            if len(seen_jids) == 1:
+                entered_first.set()
+                assert release_first.wait(5.0)
+            if before_commit is not None:
+                with rt.studio._lock:
+                    if not before_commit():
+                        return []
+            with patch.object(rt.studio, "_start_runner_locked", return_value=None):
+                return orig_enqueue(jobs, refs, last, video, lora_checks=lora_checks, grab=grab, wait_for_gpu=wait_for_gpu)
+
+        with patch.object(rt.studio, "enqueue_frozen", side_effect=contract_enqueue):
+            t1 = threading.Thread(target=ops.approve, args=(oid,), daemon=True)
+            t1.start()
+            assert entered_first.wait(3.0)
+
+            # Cancel J1 while unknown, then retry as J2.
+            ops.cancel(oid, reason="user_canceled")
+            retried = ops.retry(oid)
+            j2 = retried["items"][0]["job_id"]
+            assert j2 is not None and j2 != seen_jids[0]
+
+            # Even if compensating cancel_job raises ENOSPC, before_commit aborts J1 cleanly before mutating _queue!
+            with patch.object(rt.studio, "cancel_job", side_effect=OSError(errno.ENOSPC, "No space left")):
+                release_first.set()
+                t1.join(timeout=5.0)
+                assert not t1.is_alive()
+
+        j1 = seen_jids[0]
+        assert seen_before_commits == [True, True]
+        assert ops.is_job_active(oid, j1) is False
+        assert ops.is_job_active(oid, j2) is True
+        assert ops.is_job_active("op_" + "9" * 24, j2) is False
+        with rt.studio._lock:
+            assert [j["id"] for j in rt.studio._queue] == [j2]
+        saved_queue = json.loads(rt.studio.queue_state_path.read_text(encoding="utf-8"))
+        assert [j["id"] for j in saved_queue["queue"]] == [j2]
+
+        # Even if a stale/superseded operation job somehow exists in Studio's queue (e.g. post-commit ENOSPC),
+        # reconcile_studio_queue removes stale jobs while keeping active J2 intact.
+        j_stale = "j" + "1" * 24
+        j_deleted_op = "j" + "2" * 24
+        with patch.object(rt.studio, "_start_runner_locked", return_value=None):
+            orig_enqueue(
+                [
+                    (j_stale, {**normalize_job({"mode": "image", "prompt": "stale"}), "operation_id": oid}),
+                    (j_deleted_op, {**normalize_job({"mode": "image", "prompt": "gone"}), "operation_id": "op_" + "9" * 24}),
+                ],
+                [],
+                None,
+                None,
+            )
+        removed = ops.reconcile_studio_queue()
+        assert set(removed) == {j_stale, j_deleted_op}
+        with rt.studio._lock:
+            assert [j["id"] for j in rt.studio._queue] == [j2]
+        assert checker.violations == []
+
+
+def test_3a_p1_05_run_prompt_turn_revalidates_preselected_scope_equal_key_without_resurrection(tmp_path):
+    """3A-P1-05: Preselected scope-equal cr_* keys are revalidated under TurnLease and touch_session(create_if_missing=False) never resurrects."""
+    from draw_studio.workflows.prompt_rules import PromptConversation
+
+    with local_runtime(tmp_path) as rt, stateful_model(tmp_path, runtime=rt):
+        store = rt.harness_store
+        scope = "cr_" + "f" * 32
+        key = store.prompt_session(scope, "image", None)
+        assert key == scope
+
+        # Delete the scope-equal cr_* session before run_prompt_turn runs (e.g. stale preselected key).
+        with rt.harness_sessions.deletion_guard((key,)):
+            rt.harness_sessions.forget(tmp_path, key)
+            store.delete_session(key)
+        assert store.get_session(key) is None
+
+        # Preselected key == scope MUST fail closed with session_busy without running turn or resurrecting disk/SQLite.
+        conv = PromptConversation.composer("image", scope)
+        conv.key = key
+        with patch.object(rt.dsh, "run_turn", side_effect=AssertionError("must not execute on deleted cr_* session")):
+            with pytest.raises(HarnessError) as err:
+                copilot.run_prompt_turn(rt, conv, "guide", "user", [], "test", timeout=10)
+
+        assert err.value.code == "session_busy"
+        assert store.get_session(key) is None
+        assert not (profile_home(tmp_path) / "conversations" / key).exists()
+        assert not rt.harness_sessions.is_turn_active(key)
+
+        # HarnessStore.touch_session(..., create_if_missing=False) refuses to resurrect missing rows.
+        assert store.touch_session(
+            key, scope=scope, workspace="image", title="zombie", preview="zombie",
+            increment_count=True, activate=False, create_if_missing=False,
+        ) is None
+        assert store.get_session(key) is None
+
+        # Defense-in-depth: even if SQLite row vanishes during turn execution, finalization does not resurrect disk or SQLite.
+        key2 = store.prompt_session(scope, "image", None)
+        assert key2 == scope
+        conv2 = PromptConversation.composer("image", scope)
+        conv2.key = key2
+
+        def delete_during_turn(*_args, **_kwargs):
+            store.delete_session(key2)
+            return "rewritten prompt"
+
+        with patch.object(rt.dsh, "run_turn", side_effect=delete_during_turn):
+            answer, _ = copilot.run_prompt_turn(rt, conv2, "guide", "user", [], "test", timeout=10)
+        assert answer == "rewritten prompt"
+        assert store.get_session(key2) is None
+        assert not (profile_home(tmp_path) / "conversations" / key2 / "recent.json").exists()

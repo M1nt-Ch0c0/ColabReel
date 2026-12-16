@@ -1780,6 +1780,99 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual(res["asset"]["height"], 128)
         self.assertTrue(_os.path.isfile(self.wf.asset_path(run["id"], res["filename"])))
 
+    def test_3a_p1_10_web_asset_strips_embedded_signed_urls_from_page_summary_and_alt(self) -> None:
+        """3A-P1-10: Any http(s):// query strings, fragments, and userinfo inside page_summary/alt are stripped before call_llm."""
+        # Direct unit checks for sanitize_text_urls edge cases.
+        self.assertEqual(
+            web_assets.sanitize_text_urls(
+                "See (https://cdn.example.com/a.png?md5=abc123&expires=1799999999#frag), "
+                "https://en.wikipedia.org/wiki/Cat_(animal)?sig=xyz "
+                "and 查看https://user:pw@cdn.example.com/b.jpg?e=1&s=2，高清。"
+            ),
+            "See (https://cdn.example.com/a.png), "
+            "https://en.wikipedia.org/wiki/Cat_(animal) "
+            "and 查看https://cdn.example.com/b.jpg，高清。",
+        )
+        self.assertEqual(web_assets.sanitize_text_urls("plain text without links"), "plain text without links")
+
+        html_doc = (
+            b"<html><head><title>Showcase https://cdn.example.com/banner.png?md5=title_md5_secret&amp;expires=1799999990#title_frag</title></head><body>"
+            b'<a href="https://cdn.example.com/imgs/a.png?md5=abc123md5&amp;expires=1799999999#h1" '
+            b'title="Link https://cdn.example.com/imgs/a.png?md5=title_alt_md5&amp;expires=1800000001">'
+            b"https://cdn.example.com/imgs/a.png?md5=abc123md5&amp;expires=1799999999#h1</a>"
+            b'<img src="https://cdn.example.com/imgs/b.png?md5=img_md5_2&amp;expires=1799999998" '
+            b'alt="Reference (https://user:pw_alt@cdn.example.com/imgs/b.png?md5=alt_md5_2&amp;expires=1799999998#frag2)" />'
+            b"<p>\xe6\x9f\xa5\xe7\x9c\x8b https://cdn.example.com/extra.jpg?e=999&amp;s=opaque_sig_99\xef\xbc\x8c\xe9\xab\x98\xe6\xb8\x85\xe5\x8e\x9f\xe5\x9b\xbe\xe3\x80\x82</p>"
+            b"</body></html>"
+        )
+        img_png = make_png(256, 256, (100, 150, 210))
+        fetched_urls: list[str] = []
+        llm_prompts: list[str] = []
+
+        def fake_fetch(url: str, **kwargs):
+            fetched_urls.append(url)
+            if url == "https://site.example.com/gallery":
+                return html_doc, "text/html; charset=utf-8", url
+            return img_png, "image/png", url
+
+        def fake_call_llm(messages, **kwargs):
+            llm_prompts.append(json.dumps(messages, ensure_ascii=False))
+            return '{"selected": [0], "reason": "Best match"}', "fixture-model"
+
+        run = self.wf.create_run({
+            "topic": "Showcase",
+            "workflow": {
+                "name": "Embedded Signed URL Stripping",
+                "steps": [
+                    {
+                        "id": "web_refs",
+                        "type": "web_asset_fetch",
+                        "config": {"url": "https://site.example.com/gallery", "max_images": 1},
+                    },
+                ],
+            },
+        })
+        with mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch), \
+             mock.patch.object(self.studio, "call_llm", side_effect=fake_call_llm):
+            self.wf.start_run(run["id"])
+            done = self._wait_run_not_running(run["id"])
+
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual(len(llm_prompts), 1)
+        prompt_text = llm_prompts[0]
+        # Sanitized URLs remain informative in page_summary and alt text.
+        self.assertIn("https://cdn.example.com/banner.png", prompt_text)
+        self.assertIn("https://cdn.example.com/imgs/a.png", prompt_text)
+        self.assertIn("https://cdn.example.com/imgs/b.png", prompt_text)
+        self.assertIn("https://cdn.example.com/extra.jpg", prompt_text)
+        # NO query parameters, values, fragments, or credentials may reach call_llm() or step output!
+        leaked_tokens = (
+            "md5=",
+            "abc123md5",
+            "expires=",
+            "1799999999",
+            "1799999998",
+            "1799999990",
+            "1800000001",
+            "title_md5_secret",
+            "title_frag",
+            "title_alt_md5",
+            "img_md5_2",
+            "alt_md5_2",
+            "pw_alt",
+            "frag2",
+            "opaque_sig_99",
+            "#h1",
+        )
+        for secret in leaked_tokens:
+            self.assertNotIn(secret, prompt_text)
+        # Local download still received the full original signed URL.
+        self.assertIn("https://cdn.example.com/imgs/a.png?md5=abc123md5&expires=1799999999#h1", fetched_urls)
+        out = done["step_states"]["web_refs"]["output"]
+        serialized_out = json.dumps(out, ensure_ascii=False)
+        for secret in leaked_tokens:
+            self.assertNotIn(secret, serialized_out)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(StudioV3Tests)

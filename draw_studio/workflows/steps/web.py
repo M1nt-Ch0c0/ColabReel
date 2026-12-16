@@ -37,7 +37,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
         else:
             parser = web_assets.PageImageExtractor(final_url)
             parser.feed(raw.decode("utf-8", errors="replace"))
-            page_summary = f"Title: {parser.title}\n" + " ".join(parser.text_parts)[:1200]
+            page_summary = web_assets.sanitize_text_urls(f"Title: {parser.title}\n" + " ".join(parser.text_parts))[:1200]
             for img in parser.images[:40]:
                 img["page_url"] = final_url
                 candidates.append(img)
@@ -103,10 +103,10 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 safe_loc = redact_secrets(
                     web_assets.sanitize_url(str(c.get("url") or ""), include_scheme=False)
                 )[:160]
-                alt_text = redact_secrets(str(c.get("alt") or ""))[:120]
+                alt_text = redact_secrets(web_assets.sanitize_text_urls(str(c.get("alt") or "")))[:120]
                 prefix = f"[第 {c['scene_index']} 镜] " if c.get("scene_index") is not None else ""
                 cand_lines.append(f"{i}. {prefix}path={safe_loc or c.get('source', 'image')} | alt={alt_text}")
-            safe_summary = redact_secrets(page_summary[:600]) if page_summary else ""
+            safe_summary = redact_secrets(web_assets.sanitize_text_urls(page_summary))[:600] if page_summary else ""
             prompt = (
                 f"主题：{run.get('topic') or ''}\n"
                 f"筛选要求：{instruction}\n"
@@ -181,7 +181,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 "filename": fname,
                 "source_url": web_assets.sanitize_url(final_img_url, include_scheme=True) or redact_secrets(final_img_url),
                 "page_url": web_assets.sanitize_url(raw_page_url, include_scheme=True) if raw_page_url else "",
-                "title": cand.get("alt") or f"参考图 #{len(saved) + 1}",
+                "title": redact_secrets(web_assets.sanitize_text_urls(str(cand.get("alt") or ""))) or f"参考图 #{len(saved) + 1}",
                 "bytes": len(img_bytes),
                 "width": w,
                 "height": h,
@@ -204,7 +204,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
     return {
         "source_url": web_assets.sanitize_url(direct_url, include_scheme=True) if direct_url else "",
         "search_query": search_query,
-        "page_summary": redact_secrets(page_summary[:600]),
+        "page_summary": redact_secrets(web_assets.sanitize_text_urls(page_summary))[:600],
         "images": saved,
         "count": len(saved),
     }

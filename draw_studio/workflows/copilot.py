@@ -46,6 +46,34 @@ class TurnLease:
     scope_deleted_generation: int = 0
 
 
+def _load_recent_exchanges_strict(root, key) -> list[dict]:
+    """Strictly load existing recent.json for read-modify-write.
+
+    Returns ``[]`` only when ``recent.json`` genuinely does not exist. Raises
+    ``OSError`` or ``ValueError`` (including ``UnicodeDecodeError`` and
+    ``json.JSONDecodeError``) when an existing file is unreadable or corrupt.
+    """
+    path = harness_paths.profile_home(root) / "conversations" / key / "recent.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    rows = json.loads(raw)
+    if not isinstance(rows, list):
+        raise ValueError("expected a list of exchanges")
+    valid: list[dict] = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.get("state") not in {"done", "error", "stopped"}
+            or not all(isinstance(row.get(k), str) for k in ("id", "user", "answer"))
+            or not isinstance(row.get("tools"), list)
+        ):
+            raise ValueError("invalid exchange entry in recent.json")
+        valid.append({**row, "tools": [tool for tool in row["tools"] if isinstance(tool, dict)]})
+    return valid[-24:]
+
+
 def recent_exchanges(root, key):
     path = harness_paths.profile_home(root) / "conversations" / key / "recent.json"
     try:
@@ -64,14 +92,15 @@ def recent_exchanges(root, key):
 
 
 def _remember(root, key, exchange):
+    existing = _load_recent_exchanges_strict(root, key)
     directory = harness_paths.private_dir(harness_paths.profile_home(root) / "conversations") / key
     harness_paths.private_dir(directory)
-    rows = [*recent_exchanges(root, key)[-23:], exchange]
+    rows = [*existing[-23:], exchange]
     harness_paths.write_private(
         directory / "recent.json",
         json.dumps(rows, ensure_ascii=False),
     )
-    prune_images(root, key, rows)
+    prune_images(root, key, rows, history_loaded=True)
 
 
 def _history(rows):
@@ -467,19 +496,15 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         row["direct"] = True
 
     # Reserve scope/key BEFORE session selection so concurrent DELETE cannot race selection -> registration,
-    # then acquire TurnLease and revalidate the selected session/run under the lease.
+    # then acquire TurnLease and revalidate the selected session/run under the lease (including scope-equal cr_*/wr_* keys).
     with runtime.harness_sessions.reserve_scope(conversation.scope, conversation.key):
         workflows = getattr(runtime, "workflows", None)
         if conversation.run_id and workflows is not None and not workflows.get_run(conversation.run_id):
             raise HarnessError("not_found")
-        selected_from_store = False
         if conversation.key:
             key = conversation.key
-            if key != conversation.scope or AGENT_SESSION_KEY.fullmatch(key):
-                selected_from_store = True
         else:
             key = store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
-            selected_from_store = True
             if conversation.parallel_step and (
                 _has_interactive_exchanges(runtime.root, key)
                 or runtime.harness_sessions.is_turn_active(key)
@@ -499,7 +524,6 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             key = store.create_session(scope=conversation.scope, workspace=conversation.workspace,
                                        run_id=conversation.run_id, title=conversation.title,
                                        activate=False, background=True)["key"]
-            selected_from_store = True
             lease = runtime.harness_sessions.register_turn(
                 key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
             )
@@ -508,10 +532,9 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
                 raise HarnessError("session_busy")
             if conversation.run_id and workflows is not None and not workflows.get_run(conversation.run_id):
                 raise HarnessError("not_found")
-            if selected_from_store:
-                current = store.get_session(key)
-                if current is None or (key != conversation.scope and current["scope"] != conversation.scope):
-                    raise HarnessError("session_busy")
+            current = store.get_session(key)
+            if current is None or current["scope"] != conversation.scope:
+                raise HarnessError("session_busy")
         except BaseException:
             runtime.harness_sessions.clear_turn(lease)
             raise
@@ -561,23 +584,28 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         try:
             with runtime.harness_sessions.finalization_gate(key):
                 if runtime.harness_sessions.can_persist(lease):
-                    _remember(runtime.root, key, finished)
-                    preview = (
-                        f"步骤「{conversation.title or conversation.step_id}」已完成"
-                        if conversation.parallel_step and finished["state"] == "done"
-                        else finished["answer"]
-                    )
-                    store.touch_session(
-                        key,
-                        scope=conversation.scope,
-                        workspace=conversation.workspace,
-                        run_id=conversation.run_id,
-                        title=conversation.title,
-                        preview=preview,
-                        increment_count=True,
-                        activate=False,
-                        background=bool(conversation.parallel_step and key != conversation.scope),
-                    )
+                    current = store.get_session(key)
+                    if current is not None and current["scope"] == conversation.scope:
+                        _remember(runtime.root, key, finished)
+                        preview = (
+                            f"步骤「{conversation.title or conversation.step_id}」已完成"
+                            if conversation.parallel_step and finished["state"] == "done"
+                            else finished["answer"]
+                        )
+                        store.touch_session(
+                            key,
+                            scope=conversation.scope,
+                            workspace=conversation.workspace,
+                            run_id=conversation.run_id,
+                            title=conversation.title,
+                            preview=preview,
+                            increment_count=True,
+                            activate=False,
+                            background=bool(conversation.parallel_step and key != conversation.scope),
+                            create_if_missing=False,
+                        )
+        except (OSError, ValueError) as exc:
+            log.warning("Could not persist prompt conversation history (%s)", type(exc).__name__)
         finally:
             runtime.harness_sessions.clear_turn(lease)
 

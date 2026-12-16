@@ -73,6 +73,41 @@ def sanitize_url(url: str, *, include_scheme: bool = True) -> str:
     return f"{scheme}://{netloc}{path}" if include_scheme else f"{netloc}{path}"
 
 
+_EMBEDDED_URL_RE = re.compile(r"https?://[^\s<>\"'`\u3000-\u303f\uff00-\uffef]+", re.IGNORECASE)
+_URL_TRAILING_PUNCT = ".,;:!?'\""
+_URL_CLOSERS = {")": "(", "]": "[", "}": "{"}
+
+
+def sanitize_text_urls(text: str) -> str:
+    """Strip userinfo, query parameters, and fragments from any http(s):// URL embedded in text."""
+    raw = str(text or "")
+    if not raw or "://" not in raw:
+        return raw
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        end = len(token)
+        while end > 0:
+            ch = token[end - 1]
+            if ch in _URL_TRAILING_PUNCT:
+                end -= 1
+                continue
+            opener = _URL_CLOSERS.get(ch)
+            if opener is not None and token[:end].count(ch) > token[:end].count(opener):
+                end -= 1
+                continue
+            break
+        core = token[:end]
+        suffix = token[end:]
+        cleaned = sanitize_url(core, include_scheme=True)
+        if not cleaned:
+            cleaned = core.split("#", 1)[0].split("?", 1)[0]
+            cleaned = re.sub(r"^(https?://)[^/@]+@", r"\1", cleaned, flags=re.IGNORECASE)
+        return cleaned + suffix
+
+    return _EMBEDDED_URL_RE.sub(_replace, raw)
+
+
 def image_extension(data: bytes) -> str | None:
     if len(data) < 32:
         return None
@@ -112,7 +147,7 @@ class PageImageExtractor(HTMLParser):
         self.images.append({
             "url": full,
             "display_url": sanitize_url(full, include_scheme=False)[:180],
-            "alt": (alt or "").strip()[:160],
+            "alt": sanitize_text_urls((alt or "").strip())[:160],
             "source": source,
         })
 
@@ -176,10 +211,11 @@ class PageImageExtractor(HTMLParser):
         txt = " ".join(data.split())
         if not txt:
             return
+        clean_txt = sanitize_text_urls(txt)
         if self._in_title:
-            self.title = (self.title + " " + txt).strip()[:200]
+            self.title = sanitize_text_urls((self.title + " " + clean_txt).strip())[:200]
         elif len(self.text_parts) < 120:
-            self.text_parts.append(txt[:200])
+            self.text_parts.append(clean_txt[:200])
 
 
 def search_wikimedia_images(
@@ -236,7 +272,7 @@ def search_wikimedia_images(
         out.append({
             "url": img_url,
             "display_url": sanitize_url(img_url, include_scheme=False)[:180],
-            "alt": f"{title} — {desc}".strip(" —")[:200],
+            "alt": sanitize_text_urls(f"{title} — {desc}".strip(" —"))[:200],
             "page_url": str(ii.get("descriptionurl") or url),
             "source": "wikimedia",
         })

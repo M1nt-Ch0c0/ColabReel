@@ -1981,6 +1981,59 @@ class WebTests(unittest.TestCase):
             self.assertEqual(head.content, b"")
             self.assertEqual(head.headers.get("content-range"), f"bytes */{len(sample)}")
 
+    def test_3a_p1_05_prompt_api_reserves_scope_before_selection_and_blocks_concurrent_delete(self):
+        from draw_studio.generation import prompt_service
+
+        scope = "cr_" + "a" * 32
+        self.s.harness_store.prompt_session(scope, "image", None)
+
+        # 1. Pause model resolution AFTER /api/prompt selected cr_* -> DELETE must return 409 session_busy!
+        orig_resolve = prompt_service.resolve_llm_target
+        delete_status: list[int] = []
+        delete_code: list[str] = []
+
+        def pause_during_model_resolve(*args, **kwargs):
+            resp = self.req("DELETE", f"/api/workflows/agent/conversations/{scope}", expected=409)
+            delete_status.append(resp.status_code)
+            delete_code.append(resp.json()["code"])
+            return orig_resolve(*args, **kwargs)
+
+        host = {"routable": True, "default_model": {"provider": "host", "model": "model-a"}}
+        with patch.object(self.s.dsh, "status", return_value=host), \
+             patch.object(self.s.dsh, "run_turn", return_value="detailed prompt"), \
+             patch.object(prompt_service, "resolve_llm_target", side_effect=pause_during_model_resolve):
+            res = self.req("POST", "/api/prompt", json={"text": "日落海港", "composer_scope": scope}, expected=200)
+            self.assertEqual(res.json()["prompt"], "detailed prompt")
+
+        self.assertEqual(delete_status, [409])
+        self.assertEqual(delete_code, ["session_busy"])
+        self.assertIsNotNone(self.s.harness_store.get_session(scope))
+
+        # 2. When active session is an as_* sub-session under cr_*, /api/prompt also reserves the selected as_* key.
+        sub = self.s.harness_store.create_session(scope=scope, workspace="image", title="sub", activate=True)
+        sub_key = sub["key"]
+        sub_delete_codes: list[str] = []
+
+        def pause_for_sub_delete(*args, **kwargs):
+            resp = self.req("DELETE", f"/api/workflows/agent/conversations/{sub_key}", expected=409)
+            sub_delete_codes.append(resp.json()["code"])
+            return orig_resolve(*args, **kwargs)
+
+        with patch.object(self.s.dsh, "status", return_value=host), \
+             patch.object(self.s.dsh, "run_turn", return_value="sub prompt"), \
+             patch.object(prompt_service, "resolve_llm_target", side_effect=pause_for_sub_delete):
+            res = self.req("POST", "/api/prompt", json={"text": "雪夜灯火", "composer_scope": scope}, expected=200)
+            self.assertEqual(res.json()["prompt"], "sub prompt")
+        self.assertEqual(sub_delete_codes, ["session_busy"])
+
+        # 3. While DELETE holds deletion_guard(scope), /api/prompt fails closed with 409 session_busy BEFORE prompt_session.
+        scope2 = "cr_" + "b" * 32
+        with self.s.harness_sessions.deletion_guard((scope2,)):
+            with patch.object(self.s.harness_store, "prompt_session", side_effect=AssertionError("must not select during delete")):
+                resp = self.req("POST", "/api/prompt", json={"text": "海雾", "composer_scope": scope2}, expected=409)
+                self.assert_error_envelope(resp, "session_busy")
+        self.assertIsNone(self.s.harness_store.get_session(scope2))
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

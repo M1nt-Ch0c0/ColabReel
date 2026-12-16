@@ -954,11 +954,14 @@ class HarnessStore:
         increment_count: bool = False,
         activate: bool = True,
         background: bool = False,
-    ) -> dict:
+        create_if_missing: bool = True,
+    ) -> dict | None:
         ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
         with self.transaction() as db:
             existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            if existing is None and not create_if_missing:
+                return None
             eff_scope = existing["scope"] if existing is not None else scope
             if activate:
                 db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (eff_scope,))

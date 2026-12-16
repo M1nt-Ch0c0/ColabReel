@@ -304,13 +304,100 @@ class HarnessRuntimeTests(unittest.TestCase):
         recent.write_text("{broken")
         with self.assertLogs(copilot.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
+        with self.assertRaises(ValueError):
+            copilot._remember(self.root, KEY, {"id": "one", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
+        self.assertEqual(recent.read_text(encoding="utf-8"), "{broken")
+        recent.unlink()
         copilot._remember(self.root, KEY, {"id": "one", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
         self.assertEqual([row["id"] for row in copilot.recent_exchanges(self.root, KEY)], ["one"])
+        self.assertEqual(stat.S_IMODE(recent.stat().st_mode), 0o600)
         recent.write_text('{"bad":"shape"}')
         with self.assertLogs(copilot.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
+        with self.assertRaises(ValueError):
+            copilot._remember(self.root, KEY, {"id": "two", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
+        self.assertEqual(recent.read_text(encoding="utf-8"), '{"bad":"shape"}')
         self.assertEqual(stat.S_IMODE(conv_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(plugins.profile_home(self.root).stat().st_mode), 0o700)
+
+    def test_3a_p1_09_unreadable_or_corrupt_recent_json_preserves_history_and_attachments(self):
+        from draw_studio.workflows import prompt_rules
+        from draw_studio.workflows.chat_images import prune_images
+
+        img_ref = ChatImageRef(id="c" * 64, name="kept.png", size=4)
+        folder = image_folder(self.root, KEY)
+        save_images(self.root, KEY, [(img_ref, b"1234")])
+        copilot._remember(
+            self.root,
+            KEY,
+            {
+                "id": "ex-1",
+                "user": "first",
+                "answer": "first reply",
+                "state": "done",
+                "tools": [],
+                "attachments": [img_ref.model_dump()],
+            },
+        )
+        recent = plugins.profile_home(self.root) / "conversations" / KEY / "recent.json"
+        original_bytes = recent.read_bytes()
+        img_path = folder / img_ref.id
+        self.assertTrue(img_path.is_file())
+
+        # 1. Explicit history_loaded=False never deletes attachments.
+        self.assertFalse(prune_images(self.root, KEY, [], history_loaded=False))
+        self.assertTrue(img_path.is_file())
+
+        # 2. Unreadable recent.json (chmod 000 when non-root, plus simulated PermissionError) preserves history & image.
+        next_exchange = {"id": "ex-2", "user": "second", "answer": "second reply", "state": "done", "tools": []}
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            recent.chmod(0o000)
+            try:
+                with self.assertRaises(OSError):
+                    copilot._remember(self.root, KEY, next_exchange)
+                self.assertFalse(prune_images(self.root, KEY, []))
+                self.assertTrue(img_path.is_file())
+            finally:
+                recent.chmod(0o600)
+            self.assertEqual(recent.read_bytes(), original_bytes)
+
+        orig_read_text = Path.read_text
+
+        def deny_recent(path_self, *args, **kwargs):
+            if path_self == recent:
+                raise PermissionError("unreadable recent.json")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", deny_recent):
+            with self.assertRaises(PermissionError):
+                copilot._remember(self.root, KEY, next_exchange)
+            self.assertFalse(prune_images(self.root, KEY, []))
+        self.assertEqual(recent.read_bytes(), original_bytes)
+        self.assertTrue(img_path.is_file())
+
+        # 3. End-to-end run_prompt_turn with unreadable recent.json returns answer, preserves history/image & message_count.
+        with local_runtime(self.root) as rt, stateful_model(self.root, runtime=rt):
+            rt.harness_store.prompt_session(KEY, "image", None)
+            before_session = rt.harness_store.get_session(KEY)
+            conv = prompt_rules.PromptConversation.composer("image", KEY)
+            conv.key = KEY
+            with patch.object(Path, "read_text", deny_recent), \
+                 patch.object(rt.dsh, "run_turn", return_value="rewritten"):
+                with self.assertLogs(copilot.__name__, level="WARNING"):
+                    answer, _ = copilot.run_prompt_turn(rt, conv, "guide", "user", [], "test", timeout=10)
+            self.assertEqual(answer, "rewritten")
+            self.assertEqual(recent.read_bytes(), original_bytes)
+            self.assertTrue(img_path.is_file())
+            self.assertEqual(rt.harness_store.get_session(KEY)["message_count"], before_session["message_count"])
+
+        # 4. Invalid UTF-8 bytes in recent.json also refuse clobber and skip attachment pruning.
+        corrupt_bytes = b"\xff\xfe\x00not-utf8"
+        recent.write_bytes(corrupt_bytes)
+        with self.assertRaises(UnicodeDecodeError):
+            copilot._remember(self.root, KEY, next_exchange)
+        self.assertEqual(recent.read_bytes(), corrupt_bytes)
+        self.assertFalse(prune_images(self.root, KEY, []))
+        self.assertTrue(img_path.is_file())
 
     def test_chat_images_expire_with_the_last_retained_reference(self):
         first = ChatImageRef(id="a" * 64, name="first.png", size=1)
