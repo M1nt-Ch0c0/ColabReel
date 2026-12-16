@@ -1,5 +1,6 @@
 import { ArrowUpToLine, Play, Save } from 'lucide-react'
 import type { WfDef, WfRun } from '../../../api/types'
+import { AutoOffloadBadge, workflowUsesAutoOffload } from '../../../ui/OffloadField'
 import { AGENT_COPY as C } from '../agentCopy'
 import { StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
@@ -121,6 +122,8 @@ export function DraftCanvas({ tpl, draftGen, openRun, commitDraftRun, selection 
           ))}
         </div>
       </div>
+
+      {workflowUsesAutoOffload(wf.steps) && <AutoOffloadBadge className="wf-offload-footer" />}
     </div>
   )
 }

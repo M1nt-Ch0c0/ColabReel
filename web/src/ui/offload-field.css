@@ -1,0 +1,92 @@
+.offload-field {
+  padding: 8px 10px;
+  gap: 6px;
+  border-radius: var(--r);
+  background: var(--shade);
+}
+.offload-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.offload-state {
+  font-size: 11.5px;
+  font-weight: 550;
+  font-family: var(--mono);
+  color: var(--muted);
+  padding: 2px 7px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.offload-state.on {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.offload-field .help {
+  color: var(--fg-soft);
+  line-height: 1.45;
+}
+.offload-field .btn {
+  align-self: flex-start;
+}
+
+.autooffload-powered {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px var(--gutter, 20px);
+  border-top: 1px solid var(--line);
+}
+.autooffload-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--shade);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.4;
+  text-decoration: none;
+  transition: border-color .15s var(--ease), background .15s var(--ease);
+}
+.autooffload-badge:hover {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong));
+  background: var(--surface);
+}
+.autooffload-prefix {
+  color: var(--muted);
+}
+.autooffload-logo {
+  width: 17px;
+  height: 17px;
+  border-radius: 4.5px;
+  flex: none;
+}
+.autooffload-name {
+  font-weight: 640;
+  letter-spacing: -.01em;
+  color: var(--fg);
+}
+.autooffload-ver {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 620;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.autooffload-badge svg {
+  color: var(--muted);
+  flex: none;
+}
+.autooffload-badge:hover svg {
+  color: var(--accent);
+}

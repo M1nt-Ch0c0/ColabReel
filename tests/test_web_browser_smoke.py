@@ -45,18 +45,22 @@ def test_video_planner_quality_preference_and_algorithm_link_in_each_studio():
             driver.get(page)
             wait.until(EC.element_to_be_clickable((By.XPATH, "//header//button[normalize-space(.)='视频']"))).click()
             field = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".offload-field")))
-            assert field.accessible_name == "Auto Offload V2"
-            assert "磁盘" in field.text
+            assert field.accessible_name == "AutoOffload V2.0"
+            assert "默认 BF16" in field.text
             assert not driver.find_elements(By.XPATH, "//select[option[@value='component'] or option[@value='int8_encoder']]")
-            link = field.find_element(By.TAG_NAME, "a")
-            assert link.accessible_name.strip() == "算法图解"
+            powered = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".autooffload-powered")))
+            assert powered.accessible_name == "AutoOffload V2.0"
+            link = powered.find_element(By.CSS_SELECTOR, "a.autooffload-badge")
+            assert "Powered by" in link.text and "AutoOffload" in link.text and "V2.0" in link.text
             assert link.get_attribute("href") == atlas
+            assert link.find_element(By.CSS_SELECTOR, "img.autooffload-logo").get_property("naturalWidth") > 0
             switch = (By.CSS_SELECTOR, ".offload-field [role=switch]")
             control = field.find_element(By.CSS_SELECTOR, "[role=switch]")
-            assert control.accessible_name == "允许按需降低精度"
+            assert control.accessible_name == "允许量化"
             assert control.get_attribute("aria-checked") == "false"
             control.click()
             wait.until(lambda d: d.find_element(*switch).get_attribute("aria-checked") == "true")
+            assert "按需 INT8" in driver.find_element(By.CSS_SELECTOR, ".offload-field").text
             if page != demo.as_uri():
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".preset-bar .btn"))).click()
                 wait.until(EC.element_to_be_clickable((By.ID, "name-prompt"))).send_keys(

@@ -239,8 +239,6 @@ fieldset.node-fields:empty { display: none; }
 .node-assets, .node-assets .asset-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .node-fields figcaption { position: absolute; left: 0; bottom: 0; padding: 1px 4px; background: var(--bg-2); color: var(--fg); font-size: 11.5px; }
 .node-fields .ref-x { opacity: 1; }
-.node-fields .offload-heading { flex-wrap: wrap; }
-.node-fields .offload-field .help { line-height: 1.45; }
 .node-fields input, .node-fields select { max-width: 100%; }
 .graph-node button:focus-visible { outline-offset: -2px; }
 .graph-footer > span, .var-name, .var-value,

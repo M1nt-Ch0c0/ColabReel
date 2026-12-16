@@ -26,7 +26,8 @@ def test_workflow_card_reuses_recent_lora_and_checks_the_selected_engine(hub):
         def control(selector):
             return wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, card + selector)))
 
-        assert control(".offload-field").accessible_name == "Auto Offload V2"
+        assert not driver.find_elements(By.CSS_SELECTOR, card + ".offload-field")
+        assert wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".wf-offload-footer"))).accessible_name == "AutoOffload V2.0"
         control(".lora-field summary").click()
         Select(control('select[aria-label="重用最近 LoRA"]')).select_by_index(1)
         result = (By.CSS_SELECTOR, card + ".lora-result")
@@ -39,7 +40,7 @@ def test_workflow_card_reuses_recent_lora_and_checks_the_selected_engine(hub):
         saved = rt.workflows.get_run(run["id"])["workflow"]["steps"][0]["config"]["loras"]
         assert [(r["repo_id"], r["weight_name"], r["scale"]) for r in saved] == [(ROW["repo_id"], FILE, ROW["scale"])]
         control('[aria-label="生图引擎"] button:last-child').click()
-        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, card + ".offload-field")))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".wf-offload-footer")))
 
 
 def test_lora_reuse_and_out_of_order_model_checks(hub):
@@ -67,8 +68,9 @@ def test_lora_reuse_and_out_of_order_model_checks(hub):
              patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)), \
              patch.object(rt.studio, "enqueue", wraps=rt.studio.enqueue) as submitted:
             driver.get(url)
-            planner = css(".offload-field")
-            assert planner.accessible_name == "Auto Offload V2" and not planner.find_elements(By.TAG_NAME, "button")
+            planner = css(".autooffload-powered")
+            assert planner.accessible_name == "AutoOffload V2.0" and not planner.find_elements(By.TAG_NAME, "button")
+            assert not driver.find_elements(By.CSS_SELECTOR, ".offload-field")
             css('textarea[rows="4"]').send_keys("studio race")
             css(".lora-field summary").click()
             repo = css('input[aria-label="LoRA 1 仓库"]')
@@ -106,12 +108,12 @@ def test_lora_reuse_and_out_of_order_model_checks(hub):
             wait.until(lambda _: len(rt.studio.snapshot()["queue"]) == 1)
             assert submitted.call_count == 1
             button("ComfyUI").click()
-            assert not driver.find_elements(By.CSS_SELECTOR, ".offload-field")
+            assert not driver.find_elements(By.CSS_SELECTOR, ".autooffload-powered")
             text(".lora-result", "无法判定")
             button("Omni BF16 · 35步精细").click()
             Select(css('select[aria-label="重用最近 LoRA"]')).select_by_index(1)
             text(".lora-result", "基础模型匹配")
             button("视频").click()
-            assert css(".offload-field [role=switch]").accessible_name == "允许按需降低精度"
+            assert css(".offload-field [role=switch]").accessible_name == "允许量化"
             text(".lora-result", "不匹配")
             assert not css("button.go").is_enabled()

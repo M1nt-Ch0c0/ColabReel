@@ -331,15 +331,13 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
         value={loraRows(config.loras)}
         onChange={loras => patch({ loras })}
       />
-      {video ? (
+      {video && (
         <OffloadField
           kind="video"
           mode={videoOffloadMode(config)}
           precision={config.h3_precision || 'bf16'}
           onChange={h3_precision => patch({ h3_precision, offload_mode: 'auto', auto_offload: true })}
         />
-      ) : (
-        <OffloadField kind="image" engine={config.engine} />
       )}
     </>
   )

@@ -4,6 +4,7 @@ import { api } from '../../../api/client'
 import { toWorkflowTemplateWire, type WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { NamePrompt } from '../../../ui/NamePrompt'
+import { AutoOffloadBadge, workflowUsesAutoOffload } from '../../../ui/OffloadField'
 import { AGENT_COPY as C } from '../agentCopy'
 import { activeStepJob, formatJobProgress, StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
@@ -158,6 +159,8 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
           </div>
         </div>
       )}
+
+      {workflowUsesAutoOffload(run.workflow.steps) && <AutoOffloadBadge className="wf-offload-footer" />}
 
       {savingTpl && (
         <NamePrompt
