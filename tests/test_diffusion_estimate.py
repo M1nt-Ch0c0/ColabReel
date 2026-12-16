@@ -904,3 +904,27 @@ def test_cross_host_redirect_strips_authorization_header(monkeypatch):
                 assert res.ok and got == hdr_obj
                 assert hub_auth == ["Bearer hf_super_secret_token"]
                 assert cdn_auth == [None]
+
+
+def test_blocked_route_handled_without_raising_proxy_blocked_error(hub):
+    from draw_studio.generation import hub_metadata
+    from draw_studio.network.routes import RouteSnapshot
+
+    preview._CACHE.clear()
+    blocked = RouteSnapshot(profile_id="broken", revision=1, blocked=True)
+
+    r_read = hub_metadata.read_detailed("/api/models/demo/repo/revision/main", "", route=blocked)
+    assert not r_read.ok and r_read.error == "network" and r_read.transient is True
+
+    hdr_single, r_single = hub_metadata.safetensors_header_detailed("demo/repo", SHA, "model.safetensors", "", route=blocked)
+    assert hdr_single == {} and not r_single.ok and r_single.error == "network" and r_single.transient is True
+
+    with hub_metadata.session_pool(route=blocked) as pool:
+        hdr_pooled, r_pooled = hub_metadata.safetensors_header_detailed(
+            "demo/repo", SHA, "model.safetensors", "", route=blocked, session_pool=pool
+        )
+        assert hdr_pooled == {} and not r_pooled.ok and r_pooled.error == "network" and r_pooled.transient is True
+
+    with pytest.raises(ValueError, match="无法读取仓库元数据"):
+        estimate(image(model="demo/repo"), route=blocked)
+    assert not hub.calls

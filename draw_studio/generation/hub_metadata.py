@@ -203,19 +203,20 @@ def read_detailed(
         # Keep differently signed CDN range redirects out of the same HTTP cache entry.
         params = {"range": f"{start}-{end}"}
 
+    active_session: requests.Session | None = None
     owned_session: requests.Session | None = None
     checked_out_pool: SessionPool | None = None
-    if session is not None:
-        active_session = session
-    elif session_pool is not None:
-        active_session = session_pool.acquire()
-        checked_out_pool = session_pool
-    else:
-        active_session = _new_session(resolve_route(route, transport))
-        owned_session = active_session
-
     discard = False
     try:
+        if session is not None:
+            active_session = session
+        elif session_pool is not None:
+            active_session = session_pool.acquire()
+            checked_out_pool = session_pool
+        else:
+            active_session = _new_session(resolve_route(route, transport))
+            owned_session = active_session
+
         with active_session.get(
             HUB + path,
             headers=headers,
@@ -284,7 +285,7 @@ def read_detailed(
         discard = True
         return ReadResult(None, status=None, error="network", transient=True)
     finally:
-        if checked_out_pool is not None:
+        if checked_out_pool is not None and active_session is not None:
             checked_out_pool.release(active_session, discard=discard)
         elif owned_session is not None:
             try:
@@ -348,7 +349,10 @@ def safetensors_header_detailed(
     path = file_url(repo, revision, file)
     local_session: requests.Session | None = None
     if session is None and session_pool is None:
-        local_session = _new_session(resolve_route(route, transport))
+        try:
+            local_session = _new_session(resolve_route(route, transport))
+        except (requests.RequestException, TransportError, OSError, EOFError):
+            return {}, ReadResult(None, status=None, error="network", transient=True)
     try:
         use_session = session if session is not None else local_session
         first_res = read_detailed(
