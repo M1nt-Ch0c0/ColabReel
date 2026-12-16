@@ -1,7 +1,12 @@
 import { ArrowUpRight } from 'lucide-react'
-import { h3PrecisionOptions, type Engine, type H3Precision, type OffloadMode } from '../api/types'
+import { h3PrecisionOptions, type Engine, type H3Precision, type OffloadMode, type WfStep } from '../api/types'
+import autoOffloadMark from '../assets/autooffload.svg'
+import { cx } from '../lib/util'
 import { useStore } from '../store/store'
 import { Toggle } from './Overlay'
+import './offload-field.css'
+
+export const AUTO_OFFLOAD_ATLAS_URL = 'https://colabreel-architecture-atlas.xyjjm1ntch0c0.chatgpt.site/#/p/gen-h3-v2'
 
 type VideoProps = {
   mode: OffloadMode
@@ -11,27 +16,62 @@ type VideoProps = {
 }
 type Props = { kind: 'image'; engine?: Engine } | ({ kind: 'video' } & VideoProps)
 
+export function workflowUsesAutoOffload(steps: readonly WfStep[]): boolean {
+  return steps.some(step => step.type === 'video_gen' || (step.type === 'image_gen' && step.config?.engine !== 'comfyui'))
+}
+
+export function AutoOffloadBadge({ className }: { className?: string }) {
+  return (
+    <div className={cx('autooffload-powered', className)} role="group" aria-label="AutoOffload V2.0">
+      <a
+        href={AUTO_OFFLOAD_ATLAS_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="autooffload-badge"
+        title="查看 AutoOffload V2.0 算法图解"
+      >
+        <span className="autooffload-prefix">Powered by</span>
+        <img className="autooffload-logo" src={autoOffloadMark} alt="" aria-hidden="true" />
+        <strong className="autooffload-name">AutoOffload</strong>
+        <span className="autooffload-ver">V2.0</span>
+        <ArrowUpRight size={12} aria-hidden="true" />
+      </a>
+    </div>
+  )
+}
+
 export function OffloadField(props: Props) {
   const video = props.kind === 'video'
   const modeLabel = useStore(s => video ? s.cfg?.video_offload_modes.find(o => o.id === props.mode)?.label : undefined)
-  if (!video && props.engine === 'comfyui') return null
-  const automatic = video && props.mode === 'auto' && (props.precision === 'bf16' || props.precision === 'auto_int8')
+  if (!video) return null
+  const automatic = props.mode === 'auto' && (props.precision === 'bf16' || props.precision === 'auto_int8')
+  const quantOn = props.precision === 'auto_int8'
   return (
-    <div className="field wide offload-field" role="group" aria-label="Auto Offload V2">
-      <div className="block-h offload-heading">
-        <span className="fl"><strong>Auto Offload V2</strong> 显存卸载引擎</span>
-        {video && <a href="https://colabreel-architecture-atlas.xyjjm1ntch0c0.chatgpt.site/#/p/gen-h3-v2" target="_blank" rel="noopener noreferrer">
-          算法图解<ArrowUpRight size={13} aria-hidden="true" />
-        </a>}
-      </div>
-      {!video ? <p className="help">引擎根据模型组件、画幅、参考图和可用内存，自动规划各阶段的显存卸载。</p> : automatic ? <>
-        <p className="help">引擎根据素材、可用内存和预计耗时，决定哪些权重留在显存，哪些从主存或磁盘按需载入。</p>
-        <Toggle on={props.precision === 'auto_int8'} disabled={props.disabled} onChange={allow => props.onChange(allow ? 'auto_int8' : 'bf16')}>允许按需降低精度</Toggle>
-        <p className="help">默认保留 BF16。开启后也可选用 INT8，画面细节和动作可能变化。</p>
-      </> : <>
-        <p className="help">沿用已保存的设置 · {modeLabel ?? props.mode}卸载 · {h3PrecisionOptions.find(([id]) => id === props.precision)?.[1] ?? props.precision}</p>
-        <button type="button" className="btn sm" disabled={props.disabled} onClick={() => props.onChange('bf16')}>改用自动规划（原精度）</button>
-      </>}
+    <div className="field wide offload-field" role="group" aria-label="AutoOffload V2.0">
+      {automatic ? (
+        <div className="offload-row">
+          <Toggle
+            on={quantOn}
+            disabled={props.disabled}
+            onChange={allow => props.onChange(allow ? 'auto_int8' : 'bf16')}
+            title="默认保留 BF16 原精度；开启后显存吃紧时按需启用 INT8 量化，画面细节和动作可能变化"
+          >
+            允许量化
+          </Toggle>
+          <span className={cx('offload-state', quantOn && 'on')}>
+            {quantOn ? '按需 INT8' : '默认 BF16'}
+          </span>
+        </div>
+      ) : (
+        <>
+          <p className="help">
+            沿用已保存的设置 · {modeLabel ?? props.mode}卸载 · {h3PrecisionOptions.find(([id]) => id === props.precision)?.[1] ?? props.precision}
+          </p>
+          <button type="button" className="btn sm" disabled={props.disabled} onClick={() => props.onChange('bf16')}>
+            改用自动规划（原精度）
+          </button>
+        </>
+      )}
     </div>
   )
 }

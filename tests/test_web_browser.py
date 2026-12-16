@@ -897,7 +897,7 @@ class BrowserTest(unittest.TestCase):
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.trash-tile[title="white model"]'))).click()
                 wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, '[role="dialog"]')))
                 dropdown(clip, "参考视频用途").select_by_value("motion")
-                toggle(clip, "允许按需降低精度").click()
+                toggle(clip, "允许量化").click()
                 dropdown(clip, "运行 GPU").select_by_value("held-back")
                 follow = open_step("后续镜头")
                 saved_plan = follow.find_element(By.CSS_SELECTOR, ".offload-field")

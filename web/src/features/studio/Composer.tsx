@@ -18,7 +18,7 @@ import { HeldSession } from '../../ui/HeldSession'
 import { ComfyFields } from '../../ui/ComfyFields'
 import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
 import { NamePrompt } from '../../ui/NamePrompt'
-import { OffloadField } from '../../ui/OffloadField'
+import { AutoOffloadBadge, OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
 import { useDismissiblePopover } from '../../ui/useDismissiblePopover'
 import type { Draft } from '../../store/store'
@@ -291,8 +291,8 @@ export function Composer() {
               <button className="iconbtn" title="恢复为随机" onClick={() => patch({ seed: '-1' })}><RefreshCw size={15} /></button>
             </div>
           </Field>
-          {video ? <OffloadField kind="video" mode={draft.offload} precision={draft.precision || 'bf16'}
-            onChange={precision => patch({ offload: 'auto', precision })} /> : <OffloadField kind="image" engine={draft.engine} />}
+          {video && <OffloadField kind="video" mode={draft.offload} precision={draft.precision || 'bf16'}
+            onChange={precision => patch({ offload: 'auto', precision })} />}
         </section>
 
         <LoraField target={{ mode: video ? 'video' : 'image', model: video ? (draft.videoModel || 'minimax-h3') : draft.model, engine: draft.engine, comfy: comfyPayload(draft) }}
@@ -302,6 +302,8 @@ export function Composer() {
           <div className="block-h"><h2><Cpu size={16} />算力</h2><button className="btn sm ghost" onClick={() => open('settings', { focus: 'compute' })}>{grabbing ? '查看进度' : '抢卡'}</button></div>
           <GpuPicker />
         </section>
+
+        {(video || draft.engine !== 'comfyui') && <AutoOffloadBadge />}
       </div>
 
       <footer className="go-bar">
