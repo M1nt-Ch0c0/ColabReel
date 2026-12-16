@@ -14,6 +14,12 @@ from ..definitions import render_template
 from . import extract_json_object, get_scenes, safe_int, template_ctx
 
 
+def _is_rate_limited(exc: Exception) -> bool:
+    # The public fetch layer sanitizes requests errors and keeps the original as its cause.
+    http_error = exc if isinstance(exc, HTTPError) else exc.__cause__
+    return isinstance(http_error, HTTPError) and http_error.response is not None and http_error.response.status_code == 429
+
+
 def _short_commons_query(query: str) -> str:
     """One fallback for long plain text; preserve custom Commons search syntax."""
     if not all(c.isalnum() or c.isspace() or c in "-'" for c in query):
@@ -84,7 +90,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                     engine._append_run_log(run, detail)
                     overloaded = (
                         isinstance(exc, web_assets.WikimediaSearchError) and exc.overloaded
-                        or isinstance(exc, HTTPError) and getattr(exc.response, "status_code", None) == 429
+                        or _is_rate_limited(exc)
                     )
                 else:
                     query_cache[q] = found
@@ -226,7 +232,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 entry["scene_index"] = cand["scene_index"]
             saved.append(entry)
         except Exception as exc:
-            if host and isinstance(exc, HTTPError) and getattr(exc.response, "status_code", None) == 429:
+            if host and _is_rate_limited(exc):
                 # Do not hammer this origin or retry before its Retry-After.
                 rate_limited_hosts.add(host)
             clean_exc = redact_secrets(web_assets.sanitize_text_urls(str(exc)))

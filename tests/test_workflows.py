@@ -1535,6 +1535,8 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 1)
 
     def test_web_asset_fetch_does_not_keep_trying_a_rate_limited_image_host(self) -> None:
+        import socket
+
         import requests
 
         run = self.wf.create_run({
@@ -1545,22 +1547,36 @@ class StudioV3Tests(unittest.TestCase):
         })
         urls = ["https://uploads.example/a.png", "https://uploads.example/b.png", "https://thumbs.example/c.png"]
         candidates = [{"url": url, "source": "wikimedia"} for url in urls]
-        response = requests.Response()
-        response.status_code = 429
-        response.headers["Retry-After"] = "10"
         png = make_png(256, 256, (25, 60, 110))
+        requested = []
+        headers = []
 
         def fetch(url, **kwargs):
-            if url.startswith("https://uploads.example/"):
-                raise requests.HTTPError("HTTP 429 Too Many Requests", response=response)
-            return png, "image/png", url
+            requested.append(url)
+            headers.append(kwargs["headers"])
+            response = requests.Response()
+            response.url = url
+            response.status_code = 429 if url.startswith("https://uploads.example/") else 200
+            response.reason = "Too Many Requests" if response.status_code == 429 else "OK"
+            response.headers.update({"Retry-After": "10", "Content-Type": "image/png"})
+            response._content = png
+            response._content_consumed = True
+            return response
 
+        session = mock.MagicMock()
+        session.__enter__.return_value = session
+        session.get.side_effect = fetch
+        dns = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443))]
+        # Stub only DNS and the transport, not fetch_public_bytes: the real wrapper
+        # sanitizes and chains RequestException before it gets back to the step.
         with mock.patch.object(web_assets, "search_wikimedia_images", return_value=candidates), \
-             mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fetch) as download:
+             mock.patch("socket.getaddrinfo", return_value=dns), \
+             mock.patch.object(web_assets.requests, "Session", return_value=session):
             self.wf.start_run(run["id"])
             done = self._wait_run_not_running(run["id"])
         self.assertEqual(done["status"], "done", done["error"])
-        self.assertEqual([c.args[0] for c in download.call_args_list], [urls[0], urls[2]])
+        self.assertEqual(requested, [urls[0], urls[2]])
+        self.assertTrue(all("(https://github.com/M1nt-Ch0c0/ColabReel)" in h["User-Agent"] for h in headers))
 
     def test_web_assets_search_wikimedia_forwards_transport_and_route(self) -> None:
         """W1-P1-11: search_wikimedia_images forwards transport/route into fetch_public_bytes."""
