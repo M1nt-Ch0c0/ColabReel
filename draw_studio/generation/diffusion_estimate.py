@@ -9,7 +9,13 @@ import re
 from threading import BoundedSemaphore, Lock
 import time
 
-from ..colab.diffusion_estimate import DiffusionEstimate, EstimateInput, Metadata, estimate_from_metadata
+from ..colab.diffusion_estimate import (
+    DiffusionEstimate,
+    EstimateInput,
+    Metadata,
+    canonical_video_workflow,
+    estimate_from_metadata,
+)
 from ..colab.model_registry import (
     BUILTIN_MODEL_SPECS,
     MODEL_SPECS_BY_ID,
@@ -27,6 +33,7 @@ _MAX_PENDING = 24
 _READERS = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="diffusion-metadata")
 _PENDING = BoundedSemaphore(_MAX_PENDING)
 _MAX_FILES = 48
+_MAX_INDEX_ENTRIES = 64
 
 _ROLE = {
     "transformer": "denoise",
@@ -46,7 +53,37 @@ _SKIP_COMPONENTS = frozenset({
     "feature_extractor",
     "image_processor",
     "video_processor",
+    "guider",
 })
+_SKIP_COMPONENT_SUFFIXES = (
+    "_scheduler",
+    "_tokenizer",
+    "_processor",
+    "_feature_extractor",
+    "_guider",
+)
+_SKIP_CLASS_SUFFIXES = (
+    "Scheduler",
+    "Tokenizer",
+    "TokenizerFast",
+    "ImageProcessor",
+    "VideoProcessor",
+    "FeatureExtractor",
+    "Guider",
+)
+_WEIGHT_FILE_SUFFIXES = (
+    ".safetensors",
+    ".safetensors.index.json",
+    ".bin",
+    ".bin.index.json",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".onnx",
+    ".gguf",
+    ".msgpack",
+    ".h5",
+)
 _DTYPE_BYTES: dict[str, int] = {
     "F16": 2,
     "BF16": 2,
@@ -243,6 +280,50 @@ def _metadata(
     return data
 
 
+def _is_modular_index(index_name: str, index: dict, pipeline: str) -> bool:
+    if index_name == "modular_model_index.json" or pipeline.endswith("ModularPipeline"):
+        return True
+    blocks_class = index.get("_blocks_class_name")
+    if isinstance(blocks_class, str) and blocks_class.strip():
+        return True
+    return any(
+        not name.startswith("_")
+        and isinstance(declaration, list)
+        and len(declaration) == 3
+        and isinstance(declaration[2], dict)
+        for name, declaration in index.items()
+    )
+
+
+def _weighted_subfolders(files: dict[str, int | None]) -> frozenset[str]:
+    weighted: set[str] = set()
+    for path in files:
+        if "/" not in path or not path.lower().endswith(_WEIGHT_FILE_SUFFIXES):
+            continue
+        parent = path.rsplit("/", 1)[0]
+        while parent and parent not in weighted:
+            weighted.add(parent)
+            if "/" not in parent:
+                break
+            parent = parent.rsplit("/", 1)[0]
+    return frozenset(weighted)
+
+
+def _is_non_weight_component(
+    base: str,
+    cls_name: str,
+    subfolder: str,
+    weighted_subfolders: frozenset[str],
+) -> bool:
+    if subfolder.rstrip("/") in weighted_subfolders:
+        return False
+    return (
+        base in _SKIP_COMPONENTS
+        or base.endswith(_SKIP_COMPONENT_SUFFIXES)
+        or cls_name.endswith(_SKIP_CLASS_SUFFIXES)
+    )
+
+
 def _parse_component_declaration(name: str, declaration, *, modular: bool) -> tuple[str, str, str] | None:
     if name.startswith("_") or not isinstance(declaration, list):
         return None
@@ -258,6 +339,53 @@ def _parse_component_declaration(name: str, declaration, *, modular: bool) -> tu
     if len(declaration) != 2 or not declaration[1]:
         return None
     return str(declaration[0] or ""), str(declaration[1] or ""), name
+
+
+def _parse_index(
+    index_name: str,
+    index: dict,
+    weighted_subfolders: frozenset[str],
+    workflow: str,
+) -> tuple[str, bool, dict[str, str], dict[str, str], dict[str, str]]:
+    if len(index) > _MAX_INDEX_ENTRIES:
+        raise ValueError("模型组件超出预估范围")
+    pipeline = index.get("_class_name")
+    if not isinstance(pipeline, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,120}(?:Modular)?Pipeline", pipeline):
+        raise ValueError("无法识别 Diffusers 管线，请检查仓库权限或模型索引")
+
+    modular = _is_modular_index(index_name, index, pipeline)
+    has_both_h3_denoisers = "transformer" in index and "transformer_ref" in index
+    preferred_h3_denoiser = "transformer_ref" if workflow == "ref2va" else "transformer"
+
+    roles: dict[str, str] = {}
+    libraries: dict[str, str] = {}
+    subfolders: dict[str, str] = {}
+
+    for name, declaration in index.items():
+        parsed = _parse_component_declaration(name, declaration, modular=modular)
+        if parsed is None:
+            continue
+        lib, cls_name, subfolder = parsed
+        base = re.sub(r"_\d+$", "", name)
+        if _is_non_weight_component(base, cls_name, subfolder, weighted_subfolders):
+            continue
+        if has_both_h3_denoisers and name in ("transformer", "transformer_ref") and name != preferred_h3_denoiser:
+            continue
+        if not re.fullmatch(r"[a-zA-Z0-9_]{1,64}", name) or len(roles) >= 12:
+            raise ValueError("模型组件超出预估范围")
+        role = _ROLE.get(base, "other")
+        if role == "denoise":
+            if lib == "transformers" or (not modular and lib != "diffusers"):
+                raise ValueError("需要由 Diffusers 声明的扩散去噪器")
+            if modular and lib != "diffusers" and "transformer" not in cls_name.lower() and "unet" not in cls_name.lower():
+                raise ValueError("需要由 Diffusers 声明的扩散去噪器")
+        roles[name] = role
+        libraries[name] = lib
+        subfolders[name] = subfolder
+
+    if "denoise" not in roles.values():
+        raise ValueError("未找到扩散去噪器，无法预估该仓库")
+    return pipeline, modular, roles, libraries, subfolders
 
 
 def _inspect(
@@ -281,52 +409,27 @@ def _inspect(
             or hub.read(path, token, route=route, transport=transport)
         )
 
-    modular = False
-    if "model_index.json" in files:
-        index_name = "model_index.json"
-    elif "modular_model_index.json" in files:
-        index_name = "modular_model_index.json"
-        modular = True
-    else:
-        raise ValueError("需要包含 model_index.json 或 modular_model_index.json 的 Diffusers 扩散管线，单文件或独立语言模型暂不支持")
+    candidates = [name for name in ("model_index.json", "modular_model_index.json") if name in files]
+    if not candidates:
+        raise ValueError(
+            "需要包含 model_index.json 或 modular_model_index.json 的 Diffusers 扩散管线，单文件或独立语言模型暂不支持"
+        )
 
-    index = config(index_name)
-    pipeline = index.get("_class_name")
-    if not isinstance(pipeline, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,120}(?:Modular)?Pipeline", pipeline):
-        raise ValueError("无法识别 Diffusers 管线，请检查仓库权限或模型索引")
+    weighted_subfolders = _weighted_subfolders(files)
+    parsed_index: tuple[str, bool, dict[str, str], dict[str, str], dict[str, str]] | None = None
+    last_error: ValueError | None = None
+    for index_name in candidates:
+        try:
+            parsed_index = _parse_index(index_name, config(index_name), weighted_subfolders, workflow)
+            break
+        except ValueError as exc:
+            last_error = exc
+    if parsed_index is None:
+        assert last_error is not None
+        raise last_error
 
-    has_both_h3_denoisers = "transformer" in index and "transformer_ref" in index
-    preferred_h3_denoiser = "transformer_ref" if workflow == "ref2va" else "transformer"
-
-    roles: dict[str, str] = {}
-    libraries: dict[str, str] = {}
-    subfolders: dict[str, str] = {}
+    pipeline, modular, roles, libraries, subfolders = parsed_index
     notes: list[str] = []
-
-    for name, declaration in index.items():
-        parsed = _parse_component_declaration(name, declaration, modular=modular)
-        if parsed is None:
-            continue
-        lib, cls_name, subfolder = parsed
-        base = re.sub(r"_\d+$", "", name)
-        if base in _SKIP_COMPONENTS:
-            continue
-        if has_both_h3_denoisers and name in ("transformer", "transformer_ref") and name != preferred_h3_denoiser:
-            continue
-        if not re.fullmatch(r"[a-zA-Z0-9_]{1,64}", name) or len(roles) >= 12:
-            raise ValueError("模型组件超出预估范围")
-        role = _ROLE.get(base, "other")
-        if role == "denoise":
-            if lib == "transformers" or (not modular and lib != "diffusers"):
-                raise ValueError("需要由 Diffusers 声明的扩散去噪器")
-            if modular and lib != "diffusers" and "transformer" not in cls_name.lower() and "unet" not in cls_name.lower():
-                raise ValueError("需要由 Diffusers 声明的扩散去噪器")
-        roles[name] = role
-        libraries[name] = lib
-        subfolders[name] = subfolder
-
-    if "denoise" not in roles.values():
-        raise ValueError("未找到扩散去噪器，无法预估该仓库")
 
     sizes: dict[str, int] = {}
     if gguf_repo:
@@ -392,7 +495,11 @@ def estimate(
         q5 = MODEL_SPECS_BY_ID["qwen-2.1-q5"]
         gguf_repo = _repository(params.gguf_repo or q5.gguf_default_repo) if gguf else ""
         gguf_file = (params.gguf_file or q5.gguf_default_file) if gguf else ""
-    active_workflow = workflow or params.workflow or ""
+    active_workflow = (
+        canonical_video_workflow(workflow or params.workflow)
+        if params.mode == "video"
+        else ""
+    )
     meta = _metadata(
         repo,
         gguf_repo,

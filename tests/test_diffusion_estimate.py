@@ -474,3 +474,268 @@ def test_submit_bounded_timeout_cancellation_releases_all_semaphore_permits():
     finally:
         for _ in range(acquired):
             preview._PENDING.release()
+
+
+def test_real_minimax_h3_dual_index_audio_scheduler_and_cache(hub):
+    """Reproduces the live MiniMaxAI/MiniMax-H3 repo where both model_index.json and modular_model_index.json
+    exist with 3-element modular declarations, _blocks_class_name, processor, and audio_scheduler."""
+    preview._CACHE.clear()
+    repo = "MiniMaxAI/MiniMax-H3"
+    root = f"{repo}/resolve/{SHA}/"
+    files = [
+        "model_index.json",
+        "modular_model_index.json",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+        "audio_vae/config.json",
+        "audio_vae/diffusion_pytorch_model.safetensors",
+        "transformer/config.json",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "transformer_ref/config.json",
+        "transformer_ref/diffusion_pytorch_model.safetensors",
+        "scheduler/scheduler_config.json",
+        "audio_scheduler/scheduler_config.json",
+    ]
+    hub.repo(repo, files=files)
+
+    def mod_decl(lib: str, cls_name: str, sub: str):
+        return [
+            lib,
+            cls_name,
+            {
+                "type_hint": [lib, cls_name],
+                "pretrained_model_name_or_path": repo,
+                "subfolder": sub,
+                "variant": None,
+                "revision": None,
+            },
+        ]
+
+    index_doc = {
+        "_class_name": "MiniMaxH3ModularPipeline",
+        "_diffusers_version": "0.36.0.dev0",
+        "_blocks_class_name": "MiniMaxH3Blocks",
+        "text_encoder": mod_decl("transformers", "Qwen3VLForConditionalGeneration", "text_encoder"),
+        "tokenizer": mod_decl("transformers", "Qwen2TokenizerFast", "tokenizer"),
+        "processor": mod_decl("transformers", "Qwen3VLProcessor", "processor"),
+        "vae": mod_decl("diffusers", "AutoencoderKLMiniMaxH3", "vae"),
+        "audio_vae": mod_decl("diffusers", "AutoencoderKLMiniMaxH3Audio", "audio_vae"),
+        "transformer": mod_decl("diffusers", "MiniMaxH3Transformer3DModel", "transformer"),
+        "transformer_ref": mod_decl("diffusers", "MiniMaxH3Transformer3DModel", "transformer_ref"),
+        "scheduler": mod_decl("diffusers", "MiniMaxH3Scheduler", "scheduler"),
+        "audio_scheduler": mod_decl("diffusers", "MiniMaxH3Scheduler", "audio_scheduler"),
+    }
+    hub.docs[root + "model_index.json"] = index_doc
+    hub.docs[root + "modular_model_index.json"] = dict(index_doc)
+    hub.docs[root + "text_encoder/config.json"] = {"hidden_size": 4096}
+    hub.docs[root + "vae/config.json"] = {"_class_name": "AutoencoderKLMiniMaxH3"}
+    hub.docs[root + "audio_vae/config.json"] = {"_class_name": "AutoencoderKLMiniMaxH3Audio"}
+    hub.docs[root + "transformer/config.json"] = {"_class_name": "MiniMaxH3Transformer3DModel", "hidden_size": 5376}
+    hub.docs[root + "transformer_ref/config.json"] = {"_class_name": "MiniMaxH3Transformer3DModel", "hidden_size": 5376}
+
+    def header_gib(gib: int):
+        elems = gib * (2**30) // 2
+        return {"__metadata__": {"format": "pt"}, "w": {"dtype": "BF16", "shape": [1024, elems // 1024], "data_offsets": [0, gib * (2**30)]}}
+
+    hub.headers[root + "text_encoder/model.safetensors"] = header_gib(1)
+    hub.headers[root + "vae/diffusion_pytorch_model.safetensors"] = header_gib(1)
+    hub.headers[root + "audio_vae/diffusion_pytorch_model.safetensors"] = header_gib(1)
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = header_gib(2)
+    hub.headers[root + "transformer_ref/diffusion_pytorch_model.safetensors"] = header_gib(3)
+
+    t2va = estimate(EstimateInput(model="minimax-h3", mode="video", width=768, height=432, frames=121, workflow="t2va"))
+    assert t2va.pipeline == "MiniMaxH3ModularPipeline"
+    assert set(t2va.components_gib) == {"text_encoder", "vae", "audio_vae", "transformer"}
+    assert t2va.weights_gib == pytest.approx(5.0)
+    assert t2va.resident_gib is not None and t2va.component_gib is not None
+    assert not any("缺少" in n or "audio_scheduler" in n for n in t2va.notes), t2va.notes
+    assert len(preview._CACHE) == 1
+    # Resolved on first candidate (model_index.json) without fetching modular_model_index.json.
+    assert not any(name.endswith("modular_model_index.json") for name, _ in hub.calls)
+
+    # Canonical workflow cache key: None and legacy t2v share cache with t2va (zero extra hub calls).
+    calls_after_t2va = len(hub.calls)
+    t2v_cached = estimate(EstimateInput(model="minimax-h3", mode="video", width=768, height=432, frames=121, workflow="t2v"))
+    default_cached = estimate(EstimateInput(model="minimax-h3", mode="video", width=768, height=432, frames=121))
+    assert len(hub.calls) == calls_after_t2va
+    assert t2v_cached.weights_gib == pytest.approx(5.0)
+    assert default_cached.weights_gib == pytest.approx(5.0)
+
+    # fl2va and ref2va both succeed with zero missing-weight notes; ref2va stays cache-isolated and picks transformer_ref.
+    fl2va = estimate(EstimateInput(model="minimax-h3", mode="video", width=768, height=432, frames=121, workflow="fl2va"))
+    assert set(fl2va.components_gib) == {"text_encoder", "vae", "audio_vae", "transformer"}
+    assert fl2va.weights_gib == pytest.approx(5.0)
+    assert not any("缺少" in n or "audio_scheduler" in n for n in fl2va.notes), fl2va.notes
+
+    ref2va = estimate(EstimateInput(model="minimax-h3", mode="video", width=768, height=432, frames=121, workflow="ref2va"))
+    assert set(ref2va.components_gib) == {"text_encoder", "vae", "audio_vae", "transformer_ref"}
+    assert ref2va.weights_gib == pytest.approx(6.0)
+    assert ref2va.resident_gib is not None and ref2va.component_gib is not None
+    assert not any("缺少" in n or "audio_scheduler" in n for n in ref2va.notes), ref2va.notes
+
+
+def test_dual_index_classic_diffusers_preserves_canonical_pipeline(hub):
+    """When a classic Diffusers repo also ships an optional modular_model_index.json, model_index.json wins."""
+    root = pipeline(hub)
+    hub.docs[f"api/models/{QWEN}/revision/main"]["siblings"].append({"rfilename": "modular_model_index.json"})
+    hub.docs[root + "modular_model_index.json"] = {
+        "_class_name": "QwenImage21ModularPipeline",
+        "_blocks_class_name": "QwenImage21Blocks",
+        "transformer": ["diffusers", "ExampleTransformer", {"subfolder": "transformer"}],
+    }
+    result = estimate(image())
+    assert result.pipeline == "QwenImage21Pipeline"
+    assert result.weights_gib == 4
+    assert not any(name.endswith("modular_model_index.json") for name, _ in hub.calls)
+
+
+def test_stub_model_index_falls_back_to_modular_model_index(hub):
+    """When model_index.json is a stub/invalid, _inspect cleanly falls back to modular_model_index.json."""
+    preview._CACHE.clear()
+    repo = "demo/stub-dual"
+    root = f"{repo}/resolve/{SHA}/"
+    hub.repo(
+        repo,
+        files=[
+            "model_index.json",
+            "modular_model_index.json",
+            "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ],
+    )
+    hub.docs[root + "model_index.json"] = {"_diffusers_version": "0.36.0"}
+    hub.docs[root + "modular_model_index.json"] = {
+        "_class_name": "DemoModularPipeline",
+        "_blocks_class_name": "DemoBlocks",
+        "transformer": ["diffusers", "DemoTransformer", {"subfolder": "transformer"}],
+        "vae": ["diffusers", "DemoVAE", {"subfolder": "vae"}],
+        "guider": ["diffusers", "ClassifierFreeGuider", {"subfolder": "guider"}],
+    }
+    hub.docs[root + "transformer/config.json"] = {"num_attention_heads": 16, "attention_head_dim": 64, "num_layers": 16}
+    hub.docs[root + "vae/config.json"] = {"scale_factor_spatial": 8}
+    header = {
+        "__metadata__": {"format": "pt"},
+        "w": {"dtype": "BF16", "shape": [1024, 524288], "data_offsets": [0, 2**30]},
+    }
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = header
+    hub.headers[root + "vae/diffusion_pytorch_model.safetensors"] = header
+
+    result = estimate(image(model=repo))
+    assert result.pipeline == "DemoModularPipeline"
+    assert set(result.components_gib) == {"transformer", "vae"}
+    assert result.weights_gib == pytest.approx(2.0)
+    assert result.notes == []
+
+
+def test_non_weight_skip_guardrail_keeps_weighted_tokenizer_and_skips_weightless_guider(hub):
+    """Weight-bearing components (e.g. speech_tokenizer with .safetensors) are never skipped,
+    while weightless audio_scheduler / guider components are skipped cleanly."""
+    preview._CACHE.clear()
+    repo = "demo/codec-guardrail"
+    root = f"{repo}/resolve/{SHA}/"
+    hub.repo(
+        repo,
+        files=[
+            "model_index.json",
+            "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "speech_tokenizer/config.json",
+            "speech_tokenizer/model.safetensors",
+            "audio_scheduler/scheduler_config.json",
+            "guider/config.json",
+        ],
+    )
+    hub.docs[root + "model_index.json"] = {
+        "_class_name": "CodecModularPipeline",
+        "_blocks_class_name": "CodecBlocks",
+        "transformer": ["diffusers", "CodecTransformer", {"subfolder": "transformer"}],
+        "speech_tokenizer": ["transformers", "NeuralSpeechTokenizer", {"subfolder": "speech_tokenizer"}],
+        "audio_scheduler": ["diffusers", "FlowScheduler", {"subfolder": "audio_scheduler"}],
+        "guider": ["diffusers", "AdaptiveGuider", {"subfolder": "guider"}],
+    }
+    hub.docs[root + "transformer/config.json"] = {"num_attention_heads": 8, "attention_head_dim": 64, "num_layers": 8}
+    hub.docs[root + "speech_tokenizer/config.json"] = {"hidden_size": 1024}
+    header = {
+        "__metadata__": {"format": "pt"},
+        "w": {"dtype": "BF16", "shape": [1024, 524288], "data_offsets": [0, 2**30]},
+    }
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = header
+    hub.headers[root + "speech_tokenizer/model.safetensors"] = header
+
+    result = estimate(image(model=repo))
+    assert set(result.components_gib) == {"transformer", "speech_tokenizer"}
+    assert result.weights_gib == pytest.approx(2.0)
+    assert not any("缺少" in n or "audio_scheduler" in n or "guider" in n for n in result.notes), result.notes
+    assert len(preview._CACHE) == 1
+
+
+def test_non_safetensors_neural_component_withholds_aggregate_estimate(hub):
+    """A suffix-matched neural component backed by non-safetensors weights (e.g. pytorch_model.bin)
+    must not be silently skipped and must withhold aggregate totals and cache population."""
+    preview._CACHE.clear()
+    repo = "demo/bin-tokenizer"
+    root = f"{repo}/resolve/{SHA}/"
+    hub.repo(
+        repo,
+        files=[
+            "model_index.json",
+            "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "speech_tokenizer/config.json",
+            "speech_tokenizer/pytorch_model.bin",
+            "audio_scheduler/scheduler_config.json",
+        ],
+    )
+    hub.docs[root + "model_index.json"] = {
+        "_class_name": "CodecModularPipeline",
+        "_blocks_class_name": "CodecBlocks",
+        "transformer": ["diffusers", "CodecTransformer", {"subfolder": "transformer"}],
+        "speech_tokenizer": ["transformers", "NeuralSpeechTokenizer", {"subfolder": "speech_tokenizer"}],
+        "audio_scheduler": ["diffusers", "FlowScheduler", {"subfolder": "audio_scheduler"}],
+    }
+    hub.docs[root + "transformer/config.json"] = {"num_attention_heads": 8, "attention_head_dim": 64, "num_layers": 8}
+    hub.docs[root + "speech_tokenizer/config.json"] = {"hidden_size": 1024}
+    hub.headers[root + "transformer/diffusion_pytorch_model.safetensors"] = {
+        "__metadata__": {"format": "pt"},
+        "w": {"dtype": "BF16", "shape": [1024, 524288], "data_offsets": [0, 2**30]},
+    }
+
+    result = estimate(image(model=repo))
+    assert set(result.components_gib) == {"transformer"}
+    assert result.weights_gib is result.resident_gib is result.component_gib is None
+    assert any("speech_tokenizer" in n for n in result.notes), result.notes
+    assert not any("audio_scheduler" in n for n in result.notes), result.notes
+    assert len(preview._CACHE) == 0
+
+
+def test_excessive_skipped_index_entries_rejected_and_nested_weights_indexed(hub):
+    """Oversized model_index.json declarations fail fast before component scanning, and
+    _weighted_subfolders pre-indexes nested weight paths in O(F)."""
+    preview._CACHE.clear()
+    repo = "demo/oversized-index"
+    root = f"{repo}/resolve/{SHA}/"
+    hub.repo(repo, files=["model_index.json", "transformer/diffusion_pytorch_model.safetensors"])
+    index_doc = {
+        "_class_name": "DemoModularPipeline",
+        "transformer": ["diffusers", "DemoTransformer", {"subfolder": "transformer"}],
+    }
+    for i in range(preview._MAX_INDEX_ENTRIES + 5):
+        index_doc[f"extra_scheduler_{i}"] = ["diffusers", "FlowScheduler", {"subfolder": f"s{i}"}]
+    hub.docs[root + "model_index.json"] = index_doc
+    with pytest.raises(ValueError, match="超出预估范围"):
+        estimate(image(model=repo))
+
+    indexed = preview._weighted_subfolders(
+        {
+            "speech_tokenizer/sub/pytorch_model.bin": 100,
+            "audio_scheduler/scheduler_config.json": 10,
+            "root.safetensors": 10,
+        }
+    )
+    assert "speech_tokenizer/sub" in indexed
+    assert "speech_tokenizer" in indexed
+    assert "audio_scheduler" not in indexed
