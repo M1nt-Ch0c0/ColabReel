@@ -106,6 +106,7 @@ def signed_in_browser():
             with serving(app) as url, chrome() as driver:
                 driver.get(url + "/healthz")
                 driver.add_cookie({"name": "qp_auth", "value": "browser-test", "path": "/"})
+                driver.get_log("browser")
                 yield app.state.runtime, driver, url
 
 

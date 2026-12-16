@@ -67,6 +67,20 @@ def test_health_starts_without_contacting_colab():
             status_report.assert_not_called()
 
 
+def test_favicon_returns_204_without_auth():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        secret = root / "secret.env"
+        secret.write_text("password=fixture-password\ntoken=fixture-token\n")
+        with patch.dict(os.environ, {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), \
+             serving(create_app(root=root)) as url, requests.Session() as session:
+            session.trust_env = False
+            for method in ("GET", "HEAD"):
+                response = session.request(method, url + "/favicon.ico", timeout=5)
+                assert response.status_code == 204
+                assert response.content == b""
+
+
 def test_missing_dist_returns_503():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
