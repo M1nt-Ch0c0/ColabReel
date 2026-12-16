@@ -856,12 +856,17 @@ class OperationTests(unittest.TestCase):
         return self.runtime.store.save(source, "image", {}), source.read_bytes()
 
     def finish(self, job_id, state, rid=None):
+        from draw_studio.generation import queue_state
+
         with self.studio._lock:
             job = next(j for j in self.studio._queue if j["id"] == job_id)
             self.studio._queue.remove(job)
             job.update(status=state, round_id=rid)
-            self.studio._remember_job(job)
+            evicted_id, pending = queue_state.remember_job_locked(self.studio, job)
             self.studio._save_state_locked()
+        if evicted_id:
+            queue_state.cleanup_job_refs_best_effort(self.studio, evicted_id)
+        queue_state.dispatch_job_finished(self.studio, [pending])
 
     def test_idempotent_submit_freezes_video_and_ordered_images(self):
         from tests.http_fixture import mp4
