@@ -2140,3 +2140,80 @@ def test_3a_p1_02_shutdown_cancels_colab_retry_backoff_and_bounds_joins(tmp_path
         release_hung.set()
         t_hung.join(timeout=2.0)
         rt2.harness_store.close()
+
+
+def test_ensure_session_optimistically_populates_status_cache_before_bg_refresh(tmp_path):
+    import time
+
+    backend = client.ColabBackend(tmp_path, lambda _line: None)
+    backend.token_path.write_text("{}", encoding="utf-8")
+    backend._status_cache = {
+        "authed": True, "ok": True, "email": "u@example.com", "error": "",
+        "checked_at": 1000, "balance": 100.0, "rate_per_hour": 0.0, "assignments_count": 0,
+        "eligible_gpus": ["L4"], "eligible_tpus": [], "sessions": [], "any_running": False,
+        "hf_token_set": False, "refreshing": False,
+    }
+    backend._status_at = time.time()
+
+    live = _live_assignment("ep-l4-1", "https://l4.invalid", "L4")
+    fake_cloud = Mock(spec=client.Client)
+    fake_cloud.session = Mock()
+    fake_cloud.list_assignments.return_value = [live]
+    with patch.object(backend, "_client", return_value=fake_cloud), \
+         patch.object(backend, "_trigger_bg_refresh"):
+        sess = backend.ensure_session(gpu="L4", prefer_held=True)
+        assert sess.endpoint == "ep-l4-1"
+        # Even after grab_worker calls invalidate_status(), status_report(blocking=False)
+        # immediately exposes the held session while background refresh is in flight.
+        backend.invalidate_status()
+        rep = backend.status_report(blocking=False)
+        assert rep["refreshing"] is True
+        assert rep["any_running"] is True
+        assert [s["endpoint"] for s in rep["sessions"]] == ["ep-l4-1"]
+        assert rep["sessions"][0]["gpu"] == "L4"
+
+        # Stale optimistic write after a concurrent release must NOT resurrect or bump generation.
+        gen_before_release = backend._status_generation
+        backend._released_endpoint("ep-l4-1")
+        gen_after_release = backend._status_generation
+        backend._remember_session_in_status_cache(sess, expected_generation=gen_before_release)
+        assert backend._status_generation == gen_after_release
+        rep_after = backend.status_report(blocking=False)
+        assert rep_after["sessions"] == [] and rep_after["any_running"] is False
+
+        # Cold-boot cache (None) is populated immediately when generation matches.
+        backend._status_cache = None
+        gen_cold = backend._status_generation
+        backend._remember_session_in_status_cache(sess, expected_generation=gen_cold)
+        rep_cold = backend.status_report(blocking=False)
+        assert [s["endpoint"] for s in rep_cold["sessions"]] == ["ep-l4-1"] and rep_cold["any_running"] is True
+
+
+def test_h3_progress_handles_load_substages_vram_staging_and_step1_rate_guard():
+    from draw_studio.generation.studio import _h3_progress
+
+    load_ev = {
+        "event": "progress", "stage": "load", "substage": "Fetching 12 files",
+        "pct": 42, "detail": "21.0/50.0 GiB", "rate": "88.5 MB/s",
+    }
+    assert _h3_progress(load_ev, 29) == {
+        "label": "H3 加载模型 · Fetching 12 files",
+        "pct": 42, "detail": "21.0/50.0 GiB", "rate": "88.5 MB/s",
+    }
+    stage_ev = {
+        "event": "progress", "stage": "denoise.stage_weights",
+        "pct": 55, "detail": "34.0/61.7 GiB", "rate": "0.3 GiB/s",
+    }
+    assert _h3_progress(stage_ev, 29) == {
+        "label": "H3 载入显存", "pct": 55, "detail": "34.0/61.7 GiB", "rate": "0.3 GiB/s",
+    }
+    # Step 1 without step_s must NOT synthesize a polluted fallback rate from denoise_start_s.
+    step1 = {"event": "progress", "stage": "denoise.denoise", "forwards_finished": 1, "elapsed_s": 320.0}
+    assert _h3_progress(step1, 29, denoise_start_s=20.0) == {
+        "label": "H3 去噪", "pct": 3, "detail": "1/29", "rate": "",
+    }
+    # Step 2 fallback still works when step_s is absent.
+    step2 = {"event": "heartbeat", "stage": "denoise.denoise", "forwards_finished": 2, "elapsed_s": 40.0}
+    assert _h3_progress(step2, 29, denoise_start_s=20.0) == {
+        "label": "H3 去噪", "pct": 7, "detail": "2/29", "rate": "10.0s/step",
+    }

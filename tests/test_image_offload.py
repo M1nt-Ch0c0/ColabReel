@@ -392,7 +392,79 @@ def test_image_job_emits_step_progress_via_callback(tmp_path, monkeypatch, capsy
     assert len(events) == 4
     assert [e["pct"] for e in events] == [25, 50, 75, 100]
     assert [e["detail"] for e in events] == ["1/4", "2/4", "3/4", "4/4"]
-    assert all(e["label"] == "图像去噪" and ("s/step" in e["rate"] or "step/s" in e["rate"]) for e in events)
+    assert events[0]["label"] == "图像去噪" and events[0]["rate"] == ""
+    assert all(e["label"] == "图像去噪" and ("s/step" in e["rate"] or "step/s" in e["rate"]) for e in events[1:])
+
+
+def test_image_step_rate_skips_step1_encoding_and_uses_rolling_median(tmp_path, monkeypatch, capsys):
+    import json as _json
+
+    # Simulate 82.1s encoding+prefill on step 1, early warmup spikes, then steady 7.3s steps.
+    deltas = [82.1, 25.0, 18.0, 12.0, 7.3, 7.3, 7.3, 7.3, 7.3, 7.3]
+    clock = [100.0]
+    calls = [0]
+
+    def fake_monotonic():
+        # First call sets initial last_t before pipe(); each subsequent call advances by deltas[i].
+        if calls[0] == 0:
+            calls[0] += 1
+            return clock[0]
+        idx = min(calls[0] - 1, len(deltas) - 1)
+        clock[0] += deltas[idx]
+        calls[0] += 1
+        return clock[0]
+
+    monkeypatch.setattr(worker, "_CACHE", dict(key=None, pipe=None, plan=None, manager=None, loras=[]))
+    monkeypatch.setattr(planner, "_resources", lambda *args: Resources(39.1, 83.5, 100))
+    monkeypatch.setattr(planner, "describe_component", lambda name, module: PROFILE.components[name])
+    monkeypatch.setattr(planner, "_apply", lambda pipe, profile, mode: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    generator = torch.Generator
+    monkeypatch.setattr(torch, "Generator", lambda device: generator("cpu"))
+    monkeypatch.setattr(worker, "_save_thumb", lambda image: None)
+    monkeypatch.setattr(worker.time, "monotonic", fake_monotonic)
+    out_file = tmp_path / "generated.png"
+    orig_path = worker.Path
+    monkeypatch.setattr(worker, "Path", lambda p: out_file if p == "/content/generated.png" else orig_path(p))
+
+    class StepPipe:
+        model_cpu_offload_seq = "text_encoder->transformer->vae"
+        enable_model_cpu_offload = lambda self: None
+
+        def __init__(self):
+            self.text_encoder = torch.nn.Identity()
+            self.transformer = torch.nn.Identity()
+            self.vae = torch.nn.Module()
+            self.vae.encoder, self.vae.decoder = torch.nn.Identity(), torch.nn.Identity()
+
+        def __call__(self, *, prompt, width, height, num_inference_steps, generator,
+                     negative_prompt=" ", true_cfg_scale=5.0, callback_on_step_end=None, **_kw):
+            state = {"latents": torch.zeros(1)}
+            for i in range(num_inference_steps):
+                state = callback_on_step_end(self, i, i, state)
+            return SimpleNamespace(images=[Image.new("RGB", (width, height))])
+
+    monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: StepPipe())
+    worker._run_image_job(
+        dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=len(deltas), cfg=5.0, prompt="test"), None
+    )
+    events = [_json.loads(line[12:]) for line in capsys.readouterr().out.splitlines() if line.startswith("IMGPROGRESS ")]
+    assert len(events) == len(deltas)
+    assert events[0]["rate"] == ""
+    assert events[-1]["rate"] == "7.3s/step"
+
+    # torch.cuda.synchronize() OOM must propagate (never be swallowed by step-rate timing).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    monkeypatch.setattr(worker, "_gpu_vram_gb", lambda: (39.1, 39.1))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: (_ for _ in ()).throw(torch.OutOfMemoryError("sync oom")))
+    with pytest.raises(torch.OutOfMemoryError, match="sync oom"):
+        worker._run_image_job(
+            dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=2, cfg=5.0, prompt="test"), None
+        )
 
 
 def test_worker_caches_and_reuses_ref_hashes(tmp_path, monkeypatch):

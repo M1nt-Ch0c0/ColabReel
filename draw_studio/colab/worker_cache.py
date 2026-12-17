@@ -140,6 +140,7 @@ def clear_cache(worker: Any) -> None:
     worker._clear_last_exception()
     layout = cache.pop("h3_layout", None)
     stray_spool = cache.pop("h3_spool", None)
+    spool_lock_fd = cache.pop("h3_spool_lock_fd", None)
     h3_owner_flag = bool(cache.pop("h3_owner", False))
     key_str = str(cache.get("key") or "")
     # Detect H3 v2 ownership explicitly (including partial preparation before Layout commit).
@@ -262,6 +263,11 @@ def clear_cache(worker: Any) -> None:
     finally:
         if stray_spool is not None:
             shutil.rmtree(stray_spool, ignore_errors=True)
+        if isinstance(spool_lock_fd, int):
+            try:
+                os.close(spool_lock_fd)
+            except OSError:
+                pass
         offload_root = worker.Path("/content/offload_cache")
         if offload_root.exists():
             shutil.rmtree(offload_root, ignore_errors=True)

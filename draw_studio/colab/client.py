@@ -299,6 +299,7 @@ class ColabBackend:
         self._status_generation = 0
         self._runtime_lock = threading.Lock()
         self._runtimes: dict[str, tuple[SessionState, ColabRuntime]] = {}
+        self._busy_probe: Optional[Callable[[str], bool]] = None
         self._resource_monitor = ResourceMonitor(transport=self._transport)
         self._gpu_health_lock = threading.Lock()
         self._gpu_health: dict[str, dict[str, Any]] = {}
@@ -647,6 +648,73 @@ class ColabBackend:
 
     # ── Status & Compute Units (non-blocking background refresh) ──────
 
+    def set_busy_probe(self, probe: Optional[Callable[[str], bool]]) -> None:
+        self._busy_probe = probe
+
+    def _is_endpoint_busy(self, endpoint: str) -> bool:
+        with self._runtime_lock:
+            if endpoint in self._runtimes:
+                return True
+        probe = self._busy_probe
+        return bool(probe(endpoint)) if probe is not None else False
+
+    def _remember_session_in_status_cache(
+        self,
+        session: SessionState,
+        *,
+        expected_generation: int | None = None,
+        drop_endpoint: str | None = None,
+    ) -> None:
+        shape_enum = Shape[session.machine_shape] if session.machine_shape in Shape.__members__ else Shape.STANDARD
+        row = {
+            "name": session.name,
+            "endpoint": session.endpoint,
+            "gpu": "CPU" if session.accelerator == "NONE" else session.accelerator,
+            "shape": shape_display_label(shape_enum),
+            "variant": session.variant if session.variant in ("GPU", "TPU", "CPU") else "GPU",
+        }
+        try:
+            hf_token_set = bool(self.get_hf_token())
+        except OSError:
+            hf_token_set = False
+        with self._status_lock:
+            if expected_generation is not None and self._status_generation != expected_generation:
+                return
+            self._status_generation += 1
+            self._status_at = 0.0
+            self._resource_monitor = ResourceMonitor(transport=self._transport)
+            if self._closed.is_set() or not self.has_credentials():
+                return
+            excluded = {session.endpoint}
+            if drop_endpoint:
+                excluded.add(drop_endpoint)
+            if self._status_cache and self._status_cache.get("authed") and self._status_cache.get("ok"):
+                rows = [s for s in self._status_cache.get("sessions", []) if s.get("endpoint") not in excluded]
+                rows.append(row)
+                self._status_cache = dict(
+                    self._status_cache,
+                    sessions=rows,
+                    any_running=True,
+                    assignments_count=len(rows),
+                )
+            else:
+                self._status_cache = {
+                    "authed": True,
+                    "ok": True,
+                    "email": self._email_cache,
+                    "error": "",
+                    "checked_at": 0,
+                    "balance": self._status_cache.get("balance") if self._status_cache else None,
+                    "rate_per_hour": self._status_cache.get("rate_per_hour") if self._status_cache else None,
+                    "assignments_count": 1,
+                    "eligible_gpus": list(self._status_cache.get("eligible_gpus") or []) if self._status_cache else [],
+                    "eligible_tpus": list(self._status_cache.get("eligible_tpus") or []) if self._status_cache else [],
+                    "sessions": [row],
+                    "any_running": True,
+                    "hf_token_set": hf_token_set,
+                    "refreshing": False,
+                }
+
     def invalidate_status(self) -> None:
         with self._status_lock:
             self._status_generation += 1
@@ -658,7 +726,9 @@ class ColabBackend:
             monitor = self._resource_monitor
             if not self.has_credentials():
                 return ResourceReport(state="not_connected", instances=[])
-            report = monitor.read(endpoint, self._client, route=self._route_for(endpoint))
+            report = monitor.read(
+                endpoint, self._client, route=self._route_for(endpoint), is_busy=self._is_endpoint_busy
+            )
             if monitor is self._resource_monitor:
                 return report
         return ResourceReport(state="inventory_unavailable", instances=[], endpoint=endpoint)
@@ -1196,6 +1266,8 @@ class ColabBackend:
         client = self._open_client(active_route)
         self._register_active_client(client)
         try:
+            with self._status_lock:
+                list_gen = self._status_generation
             assignments = self._retry_transient(
                 "查询 Colab 运行时列表",
                 client.list_assignments,
@@ -1213,7 +1285,9 @@ class ColabBackend:
                 for live in assignments:
                     if live.endpoint and live.variant.name == "GPU" and live.accelerator.value in GPU_MAP:
                         cached = owned_by_endpoint.get(live.endpoint)
-                        return self._held_session(live, cached, cached.name if cached else f"held-{live.endpoint}")
+                        s = self._held_session(live, cached, cached.name if cached else f"held-{live.endpoint}")
+                        self._remember_session_in_status_cache(s, expected_generation=list_gen)
+                        return s
 
             if not prefer_held and not allocate_new:
                 if existing_live:
@@ -1228,7 +1302,7 @@ class ColabBackend:
                             f"复用运行中的 Colab {live.accelerator.value}（{shape_display_label(live.machine_shape)}），"
                             "沿用常驻 Kernel 与已缓存模型"
                         )
-                        self.invalidate_status()
+                        self._remember_session_in_status_cache(existing_live, expected_generation=list_gen)
                         return existing_live
 
                 # Adopt an existing live assignment with matching GPU without releasing or overwriting other held cards.
@@ -1240,7 +1314,7 @@ class ColabBackend:
                         self._save_session(s)
                         self._record_gpu_health(a.accelerator.value, "ok", 200, "运行中")
                         self.log(f"接管已有 Colab {a.accelerator.value} 实例 {a.endpoint}")
-                        self.invalidate_status()
+                        self._remember_session_in_status_cache(s, expected_generation=list_gen)
                         return s
 
             held_gpus = [a for a in assignments if a.endpoint and a.variant.name == "GPU" and a.accelerator.value in GPU_MAP]
@@ -1327,6 +1401,8 @@ class ColabBackend:
                             + ("（High-RAM）" if shape == Shape.HIGH_RAM else "")
                             + f" 运行时{ctx}…"
                         )
+                        with self._status_lock:
+                            assign_gen = self._status_generation
                         try:
                             res = self._assign_with_retries(
                                 client, cand_key, cand_acc, shape, cancel_check=effective_cancel, retries_override=per_gpu_retries
@@ -1439,7 +1515,7 @@ class ColabBackend:
                             commit_fn()
                         if on_allocated:
                             on_allocated()
-                        self.invalidate_status()
+                        self._remember_session_in_status_cache(s, expected_generation=assign_gen)
                         self.log(f"Colab {cand_key} 已就绪（{p_label + ' · ' if p_label else ''}{s.endpoint}）")
                         return s
 

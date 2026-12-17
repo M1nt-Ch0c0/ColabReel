@@ -482,6 +482,8 @@ def _build_h3_prepare_fixture(monkeypatch, tmp_path, *, hw_gpu=66.0, hw_ram=164.
         return d
 
     monkeypatch.setattr(h3_runner.tempfile, "mkdtemp", tracking_mkdtemp)
+    monkeypatch.setattr(h3_runner.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(h3_runner, "_OFFLOAD_CACHE_DIR", tmp_path / "offload_cache")
     monkeypatch.setattr(h3_runner, "reclaim_host", lambda _torch: None)
     monkeypatch.setattr(h3_runner, "versions", lambda _torch, repo="": {
         "torch": "2.6", "cuda": "12.4", "gpu": "TestGPU", "cc": [9, 0],

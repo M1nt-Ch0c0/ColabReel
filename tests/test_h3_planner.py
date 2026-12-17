@@ -423,7 +423,7 @@ def test_group_files_disk_backing_treats_signature_change_as_cold_reload():
     plan_warm_mmap = choose_plan(shape, tight, precision="int8_both", cached=both_mmap, mode="component")
     assert plan_warm_mmap["signature"] == sig_both_new
     # Reloading int8_both from group_files to a different signature needs convert_peak (~141.4 GiB) + room > 120 GiB RAM
-    with pytest.raises(ValueError, match="主存或落盘空间不足"):
+    with pytest.raises(ValueError, match="主存不足"):
         choose_plan(shape, tight, precision="int8_both", cached=both_grouped, mode="component")
 
 
@@ -519,3 +519,162 @@ def test_checkpoint_last_encoder_layer_uses_contract_not_hardcoded_shas(tmp_path
         encoding="utf-8",
     )
     assert h3_runner._checkpoint_last_encoder_layer(tmp_path) is None
+
+
+def test_infeasible_plan_reports_exact_generic_bottlenecks_and_reclaims_stale_offload_cache(tmp_path, monkeypatch):
+    from pathlib import Path
+    from draw_studio.colab import h3_runner
+    from draw_studio.colab.memory_planner import InfeasiblePlanError
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf_hub"))
+
+    shape = H3Shape(1280, 768, 243, 30, ((1024, 768),), workflow="fl2va")
+
+    # 1. RAM-only bottleneck (e.g. 21.8 GiB VRAM, 48.9 GiB RAM, 150 GiB disk): must blame RAM only with real numbers.
+    with pytest.raises(InfeasiblePlanError) as ram_exc:
+        choose_plan(shape, Resources(21.8, 48.9, 150.0), precision="auto_int8")
+    ram_msg = str(ram_exc.value)
+    assert ram_exc.value.bottlenecks == ("ram",)
+    assert "主存不足" in ram_msg and "48.9 GiB" in ram_msg and "65.1 GiB" in ram_msg
+    assert "显存不足" not in ram_msg and "落盘空间不足" not in ram_msg
+
+    # 2. Disk-vs-RAM tradeoff (e.g. 39.5 GiB VRAM, 72.0 GiB RAM, 70.0 GiB disk): accurate wording (not "不落盘").
+    with pytest.raises(InfeasiblePlanError) as disk_exc:
+        choose_plan(shape, Resources(39.5, 72.0, 70.0), precision="auto_int8")
+    disk_msg = str(disk_exc.value)
+    assert "disk" in disk_exc.value.bottlenecks and "ram" in disk_exc.value.bottlenecks
+    assert "落盘空间不足" in disk_msg and "按当前磁盘余量最低需" in disk_msg and "不落盘" not in disk_msg
+    assert "显存不足" not in disk_msg
+
+    # 3. Multi-axis miss (e.g. 14.7 GiB VRAM, 11.0 GiB RAM, 80.0 GiB disk): reports VRAM + RAM numbers without blaming disk.
+    with pytest.raises(InfeasiblePlanError) as multi_exc:
+        choose_plan(shape, Resources(14.7, 11.0, 80.0), precision="auto_int8")
+    assert set(multi_exc.value.bottlenecks) == {"gpu", "ram"}
+    assert "显存不足" in str(multi_exc.value) and "主存不足" in str(multi_exc.value)
+
+    # 4. Only dead lock-owned H3 spools & same-FS offload cache are reclaimed; live-locked & foreign dirs stay intact.
+    orphan = tmp_path / "h3-groups-orphan"
+    live_other = tmp_path / "h3-groups-live-other"
+    foreign = tmp_path / "h3-groups-foreign"
+    active = tmp_path / "h3-groups-active"
+    offload = tmp_path / "offload_cache"
+    for folder, size in (
+        (orphan, 1024 * 1024), (live_other, 1024 * 1024), (foreign, 512 * 1024),
+        (active, 2 * 1024 * 1024), (offload, 512 * 1024),
+    ):
+        folder.mkdir()
+        (folder / "blob.bin").write_bytes(b"x" * size)
+    # Mark orphan as previously owned (unlocked); hold an active flock on live_other.
+    (orphan / h3_runner._SPOOL_LOCK_NAME).write_bytes(b"")
+    live_fd = h3_runner._acquire_spool_lock(live_other)
+    try:
+        avail_gib, reclaimed_gib = h3_runner._available_disk_gib(tmp_path, active, offload_cache=offload)
+        assert not orphan.exists() and not offload.exists()
+        assert active.exists() and live_other.exists() and foreign.exists()
+        assert avail_gib > 0 and reclaimed_gib == pytest.approx((1024 + 2048 + 512) / (1024 ** 2), rel=0.05)
+    finally:
+        h3_runner._release_spool_lock(live_fd)
+
+    # 5. _other_model_cache_gib includes ComfyUI direct-downloaded models without counting symlinks.
+    comfy_models = tmp_path / "content" / "ComfyUI" / "models"
+    comfy_models.mkdir(parents=True)
+    real_blob = comfy_models / "direct.safetensors"
+    real_blob.write_bytes(b"y" * (2 * 1024 * 1024))
+    (comfy_models / "linked.safetensors").symlink_to(real_blob)
+    other_gib = h3_runner._other_model_cache_gib(
+        tmp_path, "MiniMaxAI/MiniMax-H3",
+        path_cls=lambda p: tmp_path / p.lstrip("/") if p.startswith("/content/") else Path(p),
+    )
+    assert other_gib >= (2 * 1024 * 1024) / (1024 ** 3) - 1e-6
+
+
+def test_h3_vram_staging_substage_tqdm_bridge_and_calibration(tmp_path, capsys):
+    from contextlib import contextmanager
+    from draw_studio.colab import h3_telemetry
+
+    # 1. trace_pipeline pre-stages full/partial denoiser in denoise.stage_weights BEFORE denoise.denoise.
+    events = []
+
+    class FakeTrace:
+        def __init__(self):
+            self.name = None
+            self.torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+
+        @contextmanager
+        def stage(self, name):
+            self.name = name
+            events.append(("stage_start", name))
+            try:
+                yield
+            finally:
+                events.append(("stage_end", name))
+                self.name = None
+
+        def report_progress(self, **kw):
+            events.append(("progress", self.name, kw))
+
+    denoiser = object()
+
+    class FakeLayout:
+        den_name = "transformer"
+        modes = {"transformer": "full"}
+        active = None
+        modules = {"transformer": denoiser}
+
+        def activate(self, name, *, on_progress=None):
+            self.active = name
+            if on_progress:
+                on_progress(0, 60 * h3_telemetry.GIB)
+                on_progress(60 * h3_telemetry.GIB, 60 * h3_telemetry.GIB)
+
+        def release(self):
+            events.append(("release",))
+
+    pipe = SimpleNamespace(_blocks=SimpleNamespace(sub_blocks={"denoise.denoise": lambda p, s: events.append(("denoise_body",))}))
+    trace = FakeTrace()
+    with h3_telemetry.trace_pipeline(pipe, trace, denoiser, FakeLayout()):
+        pipe._blocks.sub_blocks["denoise.denoise"](pipe, None)
+
+    stage_order = [e for e in events if e[0] in ("stage_start", "denoise_body")]
+    assert stage_order == [
+        ("stage_start", "denoise.stage_weights"),
+        ("stage_start", "denoise.denoise"),
+        ("denoise_body",),
+    ]
+    prog_events = [e for e in events if e[0] == "progress"]
+    assert prog_events[0][1] == "denoise.stage_weights" and prog_events[-1][2]["pct"] == 100
+    assert "正在将去噪器权重载入显存" in capsys.readouterr().out
+
+    # 2. step_calibration keeps post-denoise output free of pre-denoise staging time and adds it to first.
+    row = dict(
+        attempt="a1", step_bucket="sb", cache="checkpoint", signature="bf16/cpu/full/50/0",
+        previous_signature=None, checkpoint="ready",
+        stage_seconds={
+            "probe": 1.0, "load": 5.0, "text_encoder": 10.0,
+            "denoise.stage_weights": 280.0, "denoise.denoise": 70.0,
+            "decode.video": 6.0, "export": 1.0,
+        },
+        step_times={"first": 20.0, "steady": 10.0},
+        step_total_s=70.0,
+    )
+    cal = h3_telemetry.step_calibration([row], "sb", {}, "ready")["bf16/cpu/full/50/0"]
+    assert cal["output"] == pytest.approx(7.0)
+    assert cal["first"] == pytest.approx(300.0)
+    assert cal["steady"] == pytest.approx(10.0)
+
+    # 3. bridge_tqdm forwards updates for enabled (incl. miniters>1 iter), non-TTY disabled, and iterable bars.
+    tqdm_mod = pytest.importorskip("tqdm.std")
+    seen_tqdm = []
+    fake_trace = SimpleNamespace(report_progress=lambda **kw: seen_tqdm.append(kw))
+    with h3_telemetry.bridge_tqdm(fake_trace, min_interval=0.0):
+        with tqdm_mod.tqdm(total=2 * h3_telemetry.GIB, unit="B", desc="model-00001.safetensors", disable=True) as bar:
+            bar.update(h3_telemetry.GIB)
+            bar.update(h3_telemetry.GIB)
+        for _ in tqdm_mod.tqdm(range(3), desc="Loading checkpoint shards", disable=True):
+            pass
+        for _ in tqdm_mod.tqdm(range(3), desc="Enabled shards", disable=False, miniters=2):
+            pass
+    assert seen_tqdm[0]["substage"] == "model-00001.safetensors" and seen_tqdm[0]["pct"] == 50
+    assert seen_tqdm[1]["pct"] == 100 and "2.0/2.0 GiB" in seen_tqdm[1]["detail"]
+    assert seen_tqdm[4]["substage"] == "Loading checkpoint shards" and seen_tqdm[4]["detail"] == "3/3"
+    assert seen_tqdm[-1]["substage"] == "Enabled shards" and seen_tqdm[-1]["detail"] == "3/3" and seen_tqdm[-1]["pct"] == 100

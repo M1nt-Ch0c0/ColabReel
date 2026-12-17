@@ -330,7 +330,7 @@ class BlockSwap:
         self.peak_gib = peak_gib
         self.max_extra = max_extra
 
-    def enter(self):
+    def enter(self, *, on_progress=None):
         torch = self.torch
         all_tensors = list(dict.fromkeys((*self.model.parameters(), *self.model.buffers())))
         self.shadows = {t: t.detach() for t in all_tensors}
@@ -356,9 +356,17 @@ class BlockSwap:
         self.copy_events = []
         self.compute_events = []
         try:
+            res_total = sum(t.numel() * t.element_size() for t in self.resident)
+            copied = 0
+            if on_progress and res_total > 0:
+                on_progress(0, res_total)
             for t in self.resident:
                 t.data = self.shadows[t].to("cuda")
-                self.last_transfer += t.numel() * t.element_size()
+                nbytes = t.numel() * t.element_size()
+                self.last_transfer += nbytes
+                copied += nbytes
+                if on_progress and res_total > 0:
+                    on_progress(copied, res_total)
             for _ in range(2):
                 self.slots.append(dict(cpu=[torch.empty_like(t, device="cpu", pin_memory=True) for t in first],
                                        gpu=[torch.empty_like(t, device="cuda") for t in first],
@@ -674,6 +682,7 @@ class Layout:
         self.modes.update(text_encoder=pl["encoder"], **{den_name: pl["denoiser"]})
         if pl["denoiser"] == "resident":
             self.modes = dict.fromkeys(self.modules, "resident")
+        self.den_name = den_name
         self.swap = BlockSwap(self.modules[den_name], pl["keep"], torch) if pl["denoiser"] == "partial" else None
         self.active = None
         self.full_shadow = {}
@@ -707,7 +716,7 @@ class Layout:
             self.close(discard=True)
             raise
 
-    def activate(self, name):
+    def activate(self, name, *, on_progress=None):
         if name == self.active:
             return
         self.release()
@@ -718,14 +727,26 @@ class Layout:
             self.h2d += self.model_bytes[name]
             params = list(module.parameters())
             if all(type(t) in (self.torch.nn.Parameter, self.torch.Tensor) for t in params):
+                total_bytes = sum(t.numel() * t.element_size() for t in params)
+                copied = 0
+                if on_progress and total_bytes > 0:
+                    on_progress(0, total_bytes)
                 self.full_shadow = {t: t.detach() for t in params}
                 for t, cpu in self.full_shadow.items():
                     t.data = cpu.to("cuda")
+                    copied += t.numel() * t.element_size()
+                    if on_progress and total_bytes > 0:
+                        on_progress(copied, total_bytes)
                 self._buffers_to(module, "cuda")
             else:
+                total_bytes = self.model_bytes[name]
+                if on_progress and total_bytes > 0:
+                    on_progress(0, total_bytes)
                 module.to("cuda")
+                if on_progress and total_bytes > 0:
+                    on_progress(total_bytes, total_bytes)
         elif mode == "partial":
-            self.swap.enter()
+            self.swap.enter(on_progress=on_progress)
 
     @staticmethod
     def _buffers_to(module, device):
