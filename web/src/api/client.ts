@@ -403,7 +403,7 @@ export const api = {
   clearQueue: () => json('post', '/api/queue/clear'),
   setIdle: (idle_minutes: number) => json('post', '/api/settings', { body: { idle_minutes } }),
 
-  rounds: () => json('get', '/api/rounds', { query: { limit: 0 } }),
+  rounds: (signal?: AbortSignal) => json('get', '/api/rounds', { query: { limit: 0 }, signal }),
   importMedia: (file: File, kind: Round['kind']) =>
     upload('post', '/api/rounds/import', { query: { kind, name: file.name }, body: file }),
   crop: (id: string, box: CropBox) =>
@@ -535,7 +535,7 @@ export const api = {
     agentSettings: () => json('get', '/api/workflows/agent/settings'),
     updateAgentSettings: (b: AgentSettingsPatch) =>
       json('patch', '/api/workflows/agent/settings', { body: b }),
-    dsh: () => json('get', '/api/workflows/agent/dsh'),
+    dsh: (signal?: AbortSignal) => json('get', '/api/workflows/agent/dsh', { signal }),
     selectDshModel: (provider: string, model: string) =>
       json('post', '/api/workflows/agent/dsh/model', { body: { provider, model } }),
     rotateDshToken: () => json('post', '/api/workflows/agent/dsh/token/rotate'),
@@ -603,9 +603,10 @@ export const api = {
       }) as Promise<{ ok: boolean; custom: WfDef[] }>,
     createRun: (b: CreateRunBody) =>
       json('post', '/api/workflows/runs', { body: b }) as Promise<{ ok: boolean; run: WfRun }>,
-    run: (id: string) =>
+    run: (id: string, signal?: AbortSignal) =>
       json('get', '/api/workflows/runs/{run_id}', {
         path: { run_id: id },
+        signal,
       }) as Promise<{ run: WfRun }>,
     update: (id: string, b: UpdateRunBody) =>
       json('patch', '/api/workflows/runs/{run_id}', {

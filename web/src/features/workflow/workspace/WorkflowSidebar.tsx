@@ -1,4 +1,4 @@
-import { History, LayoutTemplate, Pause, Plus, WandSparkles, X } from 'lucide-react'
+import { History, LayoutTemplate, MessageSquare, Pause, Plus, WandSparkles, X } from 'lucide-react'
 import type { KeyboardEvent } from 'react'
 import { api } from '../../../api/client'
 import type { WfDef } from '../../../api/types'
@@ -16,8 +16,10 @@ function activateRow(event: KeyboardEvent<HTMLDivElement>) {
   event.currentTarget.click()
 }
 
-export function WorkflowSidebar({ draft, onOpen, openRun }: {
+export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openRun }: {
   draft: WfDef | null
+  agentOpen: boolean
+  onToggleAgent: () => void
   onOpen: (d: WfDef, withAgent?: boolean) => void
   openRun: (id: string, handoff?: CarriedChat) => void
 }) {
@@ -63,6 +65,17 @@ export function WorkflowSidebar({ draft, onOpen, openRun }: {
           <button className="btn ghost" onClick={() => onOpen(blankWorkflow(), true)}>
             <WandSparkles size={15} />
             {C.board.withAgent}
+          </button>
+        )}
+        {(draft || run) && (
+          <button
+            type="button"
+            className={cx('btn ghost', agentOpen && 'on')}
+            aria-pressed={agentOpen}
+            onClick={onToggleAgent}
+          >
+            <MessageSquare size={15} />
+            {agentOpen ? C.board.closeAgent : C.board.openAgent}
           </button>
         )}
         <div className="wf-side-h">

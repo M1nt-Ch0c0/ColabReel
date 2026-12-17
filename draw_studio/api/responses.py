@@ -595,6 +595,7 @@ class VideoDefaults(OpenRecord):
     num_frames: int
     workflow: VideoWorkflow
     offload_mode: OffloadMode
+    h3_precision: H3Precision
     model: str
 
 
@@ -831,6 +832,7 @@ class AgentEventTool(BaseModel):
     refresh_run: bool | None = None
     refresh_library: bool | None = None
     created_run_id: str | None = None
+    promoted_run_id: str | None = None
     open_run_id: str | None = None
 
 
@@ -869,6 +871,12 @@ class AgentEventError(BaseModel):
     code: ErrorCode
     message: str
     reason: str | None = None
+    editor: dict[str, Any] | None = None
+    base_revision: str | None = None
+    editor_saved: bool | None = None
+    editor_conflict: bool | None = None
+    editor_revision: str | None = None
+    editor_error_code: ErrorCode | None = None
     attachments: list[dict[str, Any]] | None = None
     run_updated: list[dict[str, Any]] | None = None
     refresh_run: bool | None = None

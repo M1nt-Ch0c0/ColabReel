@@ -1,0 +1,389 @@
+import assert from 'node:assert/strict'
+import { after, before, describe, test } from 'node:test'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createServer } from 'vite'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const webRoot = resolve(__dirname, '..')
+
+function createMemoryStorage() {
+  const map = new Map()
+  return {
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(String(k), String(v)) },
+    removeItem: k => { map.delete(k) },
+    clear: () => { map.clear() },
+    key: i => [...map.keys()][i] ?? null,
+    get length() { return map.size },
+  }
+}
+
+Object.defineProperty(globalThis, 'localStorage', { value: createMemoryStorage(), configurable: true, writable: true })
+globalThis.location ??= { search: '', pathname: '/', href: 'http://127.0.0.1/', hash: '' }
+globalThis.window ??= {
+  location: globalThis.location,
+  localStorage: globalThis.localStorage,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  setTimeout: globalThis.setTimeout,
+  clearTimeout: globalThis.clearTimeout,
+  matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+}
+globalThis.document ??= {
+  visibilityState: 'visible',
+  hidden: false,
+  documentElement: { dataset: {}, style: { setProperty: () => {} } },
+  addEventListener: () => {},
+  removeEventListener: () => {},
+}
+
+let vite
+let plainSnippet
+let AGENT_COPY, errorCopy, findBannedTerms
+let normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire
+let isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint
+let getSecondaryEditorSaveError, resolveDisconnectReason
+let shouldAdvanceHostHealth
+let selectCarriedRows, isPendingRunActionVisible
+let mergeHistory
+let reconcileDetachedOutcome
+let isDescriptionDirty, resolveDescriptionCommit
+let tryRebaseRunEdits, canCommitAgentRefresh
+let shouldConflictInitialDraftCreate
+let useStore
+
+const makeStep = (id, name = '分镜') => ({
+  id, name, type: 'llm_script', enabled: true, pause_after: false,
+  config: { scene_count: 3, style_prompt: '' },
+})
+
+const makeWf = (over = {}) => ({
+  id: 'wf1', name: '深夜拉面馆', description: '初始简介', steps: [makeStep('s1')], variables: {}, ...over,
+})
+
+const makeRun = (over = {}) => ({
+  id: 'run_1', status: 'draft', topic: '雨夜拉面', editor_revision: 'rev1',
+  workflow: makeWf(), step_states: {}, logs: [], assets: [], created_at: 1, updated_at: 1, ...over,
+})
+
+before(async () => {
+  vite = await createServer({
+    root: webRoot, configFile: false, appType: 'custom',
+    server: { middlewareMode: true, hmr: false, watch: null, ws: false },
+  })
+  ;({ plainSnippet } = await vite.ssrLoadModule('/src/features/workflow/agent/plainSnippet.ts'))
+  ;({ AGENT_COPY, errorCopy, findBannedTerms } = await vite.ssrLoadModule('/src/features/workflow/agentCopy.ts'))
+  ;({ normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire } = await vite.ssrLoadModule('/src/api/types.ts'))
+  ;({ isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint } = await vite.ssrLoadModule('/src/features/workflow/agent/agentTypes.ts'))
+  ;({ getSecondaryEditorSaveError, resolveDisconnectReason } = await vite.ssrLoadModule('/src/features/workflow/agent/AgentErrorRow.tsx'))
+  ;({ shouldAdvanceHostHealth } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentHost.ts'))
+  ;({ selectCarriedRows, isPendingRunActionVisible } = await vite.ssrLoadModule('/src/features/workflow/agent/agentSelectors.ts'))
+  ;({ mergeHistory } = await vite.ssrLoadModule('/src/features/workflow/agent/agentHistory.ts'))
+  ;({ reconcileDetachedOutcome } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts'))
+  ;({ isDescriptionDirty, resolveDescriptionCommit } = await vite.ssrLoadModule('/src/features/workflow/workspace/WorkflowDescription.tsx'))
+  ;({ tryRebaseRunEdits, canCommitAgentRefresh } = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunEditor.ts'))
+  ;({ shouldConflictInitialDraftCreate } = await vite.ssrLoadModule('/src/features/workflow/workspace/useDraftWorkflow.ts'))
+  ;({ useStore } = await vite.ssrLoadModule('/src/store/store.ts'))
+})
+
+after(async () => { await vite?.close() })
+
+describe('#99-fe plainSnippet', () => {
+  test('strips headings, emphasis, code, fences, links, tables and stays idempotent', () => {
+    const samples = [
+      '### 方案 **6 × 10s** 与 `image_gen` [文档](https://example.com) **截断',
+      '```ts\nconst x = 1\n```\n| 镜头 | 画面 |\n| --- | --- |\n| 1 | 雨夜<br/>霓虹 |',
+      '> - ***重点*** 与 ~~旧方案~~ 和 ![图](https://a.test/i.png)',
+      '保留 snake_case_var 和 2 * 3 = 6 与 \\# 标题',
+      '---\n普通正文',
+    ]
+    assert.equal(plainSnippet(samples[0]), '方案 6 × 10s 与 image_gen 文档 截断')
+    assert.equal(plainSnippet(samples[1]), 'const x = 1 镜头 画面 1 雨夜 霓虹')
+    assert.equal(plainSnippet(samples[2]), '重点 与 旧方案 和 图')
+    assert.equal(plainSnippet(samples[3]), '保留 snake_case_var 和 2 * 3 = 6 与 标题')
+    assert.equal(plainSnippet(samples[4]), '普通正文')
+    for (const s of samples) {
+      const once = plainSnippet(s)
+      assert.equal(plainSnippet(once), once, `not idempotent: ${once}`)
+    }
+  })
+
+  test('slices to 320 chars first (O(1)) without splitting surrogate pairs', () => {
+    const huge = `${'a'.repeat(319)}😀${'**'.repeat(25000)}`
+    const t0 = performance.now()
+    const out = plainSnippet(huge)
+    assert.ok(performance.now() - t0 < 100)
+    assert.equal(out.length, 319)
+    assert.ok(!/[\ud800-\udfff]/.test(out))
+  })
+})
+
+describe('#110-fe host disconnect copy & health watermark', () => {
+  test('never shows offline copy when genuinely connected, and blocks stale cached recovery', () => {
+    const liveRecovered = isHostRecoveredAfterDisconnect({
+      connected: true, hostHealthySeq: 2, hostDisconnectWatermark: 2, disconnectedAtSeq: 2,
+    })
+    assert.equal(liveRecovered, true)
+    const reasonOk = resolveDisconnectReason({
+      code: 'host_disconnected', rawReason: 'mid_turn_disconnect', hasToolsOrAnswer: true, recovered: liveRecovered,
+    })
+    assert.equal(reasonOk, 'mid_turn_reconnected')
+    assert.equal(errorCopy('host_disconnected', reasonOk).text, '回复中途连接中断，助手端已恢复')
+
+    const staleCached = isHostRecoveredAfterDisconnect({
+      connected: true, hostHealthySeq: 1, hostDisconnectWatermark: 2, disconnectedAtSeq: 2,
+    })
+    assert.equal(staleCached, false)
+    const reasonStillDown = resolveDisconnectReason({
+      code: 'host_disconnected', rawReason: 'mid_turn_disconnect', hasToolsOrAnswer: true, recovered: staleCached,
+    })
+    assert.equal(reasonStillDown, 'mid_turn_disconnect')
+    assert.equal(errorCopy('host_disconnected', reasonStillDown).text, '回复中途连接中断')
+
+    const nonMidTurnRecovered = resolveDisconnectReason({
+      code: 'host_disconnected', rawReason: 'host_offline', hasToolsOrAnswer: false, recovered: true,
+    })
+    assert.equal(nonMidTurnRecovered, 'host_reconnected')
+    assert.ok(!errorCopy('host_disconnected', nonMidTurnRecovered).text.includes('没连上'))
+
+    assert.equal(shouldAdvanceHostHealth(true, 1, 2), false)
+    assert.equal(shouldAdvanceHostHealth(true, 2, 2), true)
+    assert.equal(shouldAdvanceHostHealth(false, 2, 2), false)
+  })
+})
+
+describe('#111-fe recoverable editor snapshot & base_revision', () => {
+  test('detached stopped draft auto-applies when clean, blocks clobbering when user edited', async () => {
+    const baseWf = makeWf()
+    const nextWf = makeWf({ name: '更新后拉面馆' })
+    const baseEditor = { topic: '雨夜拉面', workflow: baseWf }
+    const nextEditor = { topic: '雨夜拉面', workflow: nextWf }
+    const baseToken = { localEditSequence: 1, fingerprint: snapshotFingerprint(baseEditor) }
+
+    // Clean draft: applies staged snapshot cleanly
+    let appliedArg = null
+    const patchesClean = []
+    await reconcileDetachedOutcome({
+      row: { id: 't1', user: '改名', answer: '', tools: [], state: 'stopped', editor: nextEditor, base_revision: null },
+      handoff: { id: 't1', key: 'wr_1', baseToken, baseEditor },
+      activeKeyRef: { current: 'wr_1' },
+      latestBinding: {
+        current: {
+          editor: baseEditor, localEditSequence: 1,
+          getEditorToken: () => baseToken,
+          apply: async ed => { appliedArg = ed; return { editor: ed, token: { localEditSequence: 2, fingerprint: snapshotFingerprint(ed) } } },
+          openRun: () => {}, run: () => {},
+        },
+      },
+      dispatch: a => patchesClean.push(a),
+      handledRemoteEditors: { current: new Set() },
+    })
+    assert.equal(appliedArg?.workflow.name, '更新后拉面馆')
+    assert.equal(patchesClean[0]?.patch?.editor_saved, true)
+
+    // Dirty human edit during turn: never clobbers!
+    let dirtyApplied = false
+    const patchesDirty = []
+    await reconcileDetachedOutcome({
+      row: { id: 't2', user: '改名', answer: '', tools: [], state: 'error', editor: nextEditor, base_revision: null },
+      handoff: { id: 't2', key: 'wr_1', baseToken, baseEditor },
+      activeKeyRef: { current: 'wr_1' },
+      latestBinding: {
+        current: {
+          editor: { topic: '人类改了主题', workflow: baseWf }, localEditSequence: 2,
+          getEditorToken: () => ({ localEditSequence: 2, fingerprint: 'changed' }),
+          apply: async ed => { dirtyApplied = true; return ed },
+          openRun: () => {}, run: () => {},
+        },
+      },
+      dispatch: a => patchesDirty.push(a),
+      handledRemoteEditors: { current: new Set() },
+    })
+    assert.equal(dirtyApplied, false)
+    assert.equal(patchesDirty[0]?.patch?.editor_conflict, true)
+  })
+
+  test('secondary save failure surfaces recovery action & mergeHistory retains snapshot fields', () => {
+    const editor = { topic: 't', workflow: makeWf() }
+    const sec = getSecondaryEditorSaveError({
+      state: 'stopped', editor_saved: false, editor_error_code: 'internal_error', editor,
+    })
+    assert.deepEqual(sec, { code: 'internal_error', hasSnapshot: true, duplicatePrimaryText: false })
+    assert.equal(getSecondaryEditorSaveError({ state: 'stopped', editor_conflict: true, editor_saved: false, editor }), null)
+    assert.equal(resolveEditorOutcome({ runId: 'r1', attached: true, outcome: { editor_saved: false, editor_error_code: 'internal_error' }, editor }).kind, 'error')
+
+    const merged = mergeHistory(
+      [{ id: 'e1', user: 'u', answer: '', tools: [], state: 'error', error_code: 'host_disconnected', error_reason: 'mid_turn_disconnect', base_revision: 'rev1', editor }],
+      [{ id: 'e1', user: 'u', answer: '', tools: [], state: 'error', error: { code: 'host_disconnected', disconnectedAtSeq: 3 } }],
+    )
+    assert.equal(merged[0].error_reason, 'mid_turn_disconnect')
+    assert.equal(merged[0].base_revision, 'rev1')
+    assert.equal(merged[0].error?.disconnectedAtSeq, 3)
+    assert.ok(merged[0].editor)
+
+    // R1-11: timeline poll must not resurrect already-recovered save failure
+    const afterRecover = mergeHistory(
+      [{ id: 'e2', user: 'u', answer: '', tools: [], state: 'stopped', editor_saved: false, editor_error_code: 'internal_error', editor }],
+      [{ id: 'e2', user: 'u', answer: '', tools: [], state: 'stopped', applied: '已更新工作流', editor_saved: true, editor_conflict: false, editor_error_code: null, editor: null }],
+    )
+    assert.equal(afterRecover[0].editor_saved, true)
+    assert.equal(afterRecover[0].editor, null)
+    assert.equal(afterRecover[0].editor_error_code, null)
+    assert.equal(afterRecover[0].applied, '已更新工作流')
+  })
+})
+
+describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
+  test('R1-08: selectCarriedRows blocks wr_* leak once resolved and never uses provisional fallback for history', () => {
+    const asCarried = { fromKey: 'as_draft_1', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_draft_1', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 1)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_other', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
+    // Provisional display allowed ONLY before scope resolves, never for outgoing turnHistory (resolvedScope omitted)
+    const wrCarried = { fromKey: 'wr_draft_a', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', resolvedScope: '', carriedChat: wrCarried, exchanges: [] }).length, 1)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', resolvedScope: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 0)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 0)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_draft_a', scopeKey: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 1)
+  })
+
+  test('R1-04/R1-05: detached promotion respects nav/files guards & validates pendingAction by editorRevision', async () => {
+    useStore.setState({ workspace: 'workflow', loadWf: async () => {} })
+    const baseEditor = { topic: '雨夜', workflow: makeWf() }
+    const baseToken = { localEditSequence: 1, fingerprint: snapshotFingerprint(baseEditor) }
+    const row = {
+      id: 'p1', user: '创建', answer: '好了', tools: [], state: 'done',
+      created_run_id: 'run_new', base_revision: 'rev_promoted', run_request: { step_id: '', single_step: false },
+    }
+
+    // 1. Explicit navigation or unuploaded local files block auto-open
+    let opened = null
+    for (const overrides of [{ getNavIntentSeq: () => 2 }, { getNavIntentSeq: () => 1, hasPendingFiles: () => true }]) {
+      await reconcileDetachedOutcome({
+        row,
+        handoff: { id: 'p1', key: 'wr_1', baseToken, baseEditor, navIntentSeq: 1 },
+        activeKeyRef: { current: 'wr_1' },
+        latestBinding: {
+          current: {
+            editor: baseEditor, localEditSequence: 1, ...overrides,
+            apply: async e => e, openRun: (id, h) => { opened = { id, h } }, run: () => {},
+          },
+        },
+        dispatch: () => {},
+        handledRemoteEditors: { current: new Set() },
+      })
+      assert.equal(opened, null)
+    }
+
+    // 2. Clean untouched draft auto-opens with pendingAction carrying editorRevision
+    await reconcileDetachedOutcome({
+      row,
+      handoff: { id: 'p1', key: 'wr_1', baseToken, baseEditor, navIntentSeq: 2 },
+      activeKeyRef: { current: 'wr_1' },
+      latestBinding: {
+        current: {
+          editor: baseEditor, localEditSequence: 1,
+          getNavIntentSeq: () => 2, hasDirtyInlineEdit: () => false, hasPendingFiles: () => false,
+          apply: async e => e, openRun: (id, h) => { opened = { id, h } }, run: () => {},
+        },
+      },
+      dispatch: () => {},
+      handledRemoteEditors: { current: new Set() },
+    })
+    assert.equal(opened?.id, 'run_new')
+    const pa = opened?.h?.pendingAction
+    assert.equal(pa?.exchangeId, 'p1')
+    assert.equal(pa?.editorRevision, 'rev_promoted')
+
+    // R1-04: saved run matches promoted editorRevision even when workflow differs from blank fingerprint
+    const promotedEditor = { topic: '新主题', workflow: makeWf({ name: '已创建工作流' }) }
+    assert.equal(isPendingRunActionVisible({
+      preview: null, pendingAction: pa,
+      binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_promoted', localEditSequence: 0 },
+    }), true)
+    assert.equal(isPendingRunActionVisible({
+      preview: null, pendingAction: pa,
+      binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_promoted', localEditSequence: 1 },
+    }), false)
+    assert.equal(isPendingRunActionVisible({
+      preview: null, pendingAction: pa,
+      binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_other', localEditSequence: 0 },
+    }), false)
+  })
+})
+
+describe('#116-fe description blur guard & legacy tolerance', () => {
+  test('blur without editing never undoes a newly persisted assistant edit', () => {
+    assert.equal(isDescriptionDirty(true, '旧简介', '旧简介'), false)
+    assert.equal(isDescriptionDirty(true, '新简介', '旧简介'), true)
+    assert.deepEqual(
+      resolveDescriptionCommit({ draft: '旧简介', baseDescription: '旧简介', currentValue: '助手新简介' }),
+      { kind: 'noop' },
+    )
+    const upd = resolveDescriptionCommit({ draft: '  用户新简介  ', baseDescription: '旧简介', currentValue: '旧简介' })
+    assert.equal(upd.kind, 'update')
+    assert.equal(upd.value, '用户新简介')
+  })
+
+  test('normalizes legacy workflows missing description or id', () => {
+    const legacyWf = { name: '旧模板', steps: [makeStep('s1')] }
+    const norm = normalizeWorkflowDef(legacyWf)
+    assert.equal(norm.id, '')
+    assert.equal(norm.description, '')
+    const wire = toWorkflowDraftWire(legacyWf)
+    assert.equal(wire.description, '')
+    const normRun = normalizeWorkflowRun(makeRun({ workflow: legacyWf }))
+    assert.equal(normRun.workflow.description, '')
+  })
+})
+
+describe('#135 rebase & copy contracts (#98/#101/#108)', () => {
+  test('tryRebaseRunEdits merges disjoint edits and fails closed on conflicting fields or missing base', () => {
+    const base = { topic: '旧主题', workflow: makeWf({ description: '旧简介' }) }
+    const local = { topic: '新主题', workflow: makeWf({ description: '旧简介' }) }
+    const remote = makeRun({ topic: '旧主题', workflow: makeWf({ description: '助手简介' }) })
+    const ok = tryRebaseRunEdits(base, local, remote, [])
+    assert.equal(ok.ok, true)
+    assert.equal(ok.draft.topic, '新主题')
+    assert.equal(ok.draft.workflow.description, '助手简介')
+
+    const conflict = tryRebaseRunEdits(base, { topic: '旧主题', workflow: makeWf({ description: '我的简介' }) }, remote, [])
+    assert.equal(conflict.ok, false)
+    assert.equal(conflict.message, AGENT_COPY.conflict.rebaseFieldConflict)
+
+    const noBase = tryRebaseRunEdits(undefined, local, remote, [])
+    assert.equal(noBase.ok, false)
+    assert.equal(noBase.message, AGENT_COPY.conflict.rebaseNoBase)
+  })
+
+  test('AGENT_COPY.agent.topbar & session copy satisfy contract with zero banned terms', () => {
+    assert.deepEqual(Object.keys(AGENT_COPY.agent.topbar).sort(), ['close', 'connect', 'connectTitle', 'connected', 'open'])
+    for (const val of Object.values(AGENT_COPY.agent.topbar)) {
+      assert.deepEqual(findBannedTerms(val, 'ui'), [])
+    }
+    assert.ok(AGENT_COPY.agent.session.backToSettings)
+    assert.ok(AGENT_COPY.agent.session.untitledWorkflow)
+  })
+
+  test('R1-01 & R1-07: initial draft create detects promoted mismatch & refreshAgent rejects stale ackRev', () => {
+    const localDraft = { topic: '用户修改后的主题', workflow: makeWf() }
+    const promotedRemote = makeRun({ topic: '助手创建的旧主题', workflow: makeWf() })
+    assert.equal(shouldConflictInitialDraftCreate(localDraft, promotedRemote, [], new Set()), true)
+    assert.equal(shouldConflictInitialDraftCreate({ topic: promotedRemote.topic, workflow: makeWf() }, promotedRemote, [], new Set()), false)
+    const withForeignAsset = makeRun({ topic: promotedRemote.topic, workflow: makeWf(), assets: [{ filename: 'a.png' }] })
+    assert.equal(shouldConflictInitialDraftCreate({ topic: promotedRemote.topic, workflow: makeWf() }, withForeignAsset, [], new Set()), true)
+
+    // R2-1: canonicalizable video_gen model repo ID matches canonical short ID without false 409
+    const vStep = model => ({ id: 'v1', name: '视频', type: 'video_gen', enabled: true, pause_after: false, config: { model } })
+    const repoDraft = { topic: '雨夜拉面', workflow: makeWf({ steps: [vStep('MiniMaxAI/MiniMax-H3')] }) }
+    const canonRun = makeRun({ topic: '雨夜拉面', workflow: makeWf({ steps: [vStep('minimax-h3')] }) })
+    assert.equal(shouldConflictInitialDraftCreate(repoDraft, canonRun, [], new Set()), false)
+    const diffDraft = { topic: '雨夜拉面', workflow: makeWf({ steps: [vStep('wan-2.1')] }) }
+    assert.equal(shouldConflictInitialDraftCreate(diffDraft, canonRun, [], new Set()), true)
+
+    assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev2', hasPending: false, hasRetainedDraft: false }), false)
+    assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev1', hasPending: false, hasRetainedDraft: false }), true)
+    assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev1', hasPending: true, hasRetainedDraft: false }), false)
+  })
+})

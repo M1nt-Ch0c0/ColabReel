@@ -1,8 +1,14 @@
 import type { RunShotUpdate, RunStatus, SavedAgentExchange, ShotField, WfDef, WfRun, WfStep } from '../../../api/types'
+import type { OpenRunOptions, PendingRunAction } from '../agent/agentTypes'
 import type { useWorkflowSelection } from '../WorkflowBoard'
 
 export type Selection = ReturnType<typeof useWorkflowSelection>
-export type CarriedChat = { fromKey: string; exchanges: SavedAgentExchange[] }
+export type CarriedChat = { fromKey: string; exchanges: SavedAgentExchange[]; pendingAction?: PendingRunAction | null }
+export type { OpenRunOptions, PendingRunAction }
+export interface OpenTplOptions {
+  draftId?: string
+  pendingAction?: PendingRunAction | null
+}
 export type EditablePrompt = 'keyframe_prompt' | 'video_prompt'
 
 export type WorkflowUpdate = (previous: WfDef) => WfDef

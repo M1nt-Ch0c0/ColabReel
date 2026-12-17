@@ -2,11 +2,14 @@ import { MessageSquare } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
+import { ApiError } from '../../api/client'
+import type { ChatImageRef, SavedAgentExchange } from '../../api/types'
 import { clamp } from '../../lib/util'
+import { useStore } from '../../store/store'
 import { fade, instant, quick, spring, springSmall } from '../../ui/motion'
 import { ResizeHandle, syncSavedPanelWidths } from '../../ui/ResizeHandle'
 import type { StashedSlashDraft } from './AgentComposer'
-import { AGENT_COPY as C } from './agentCopy'
+import { AGENT_COPY as C, errorCopy } from './agentCopy'
 import { AgentSettingsPanel } from './AgentSettingsPanel'
 import { SessionHistoryDrawer } from './SessionHistoryDrawer'
 import { useChatImages } from './useChatImages'
@@ -14,10 +17,13 @@ import { AgentConversation } from './agent/AgentConversation'
 import { AgentHeader } from './agent/AgentHeader'
 import { agentReducer, INITIAL_AGENT_STATE } from './agent/agentReducer'
 import {
-  selectBusy, selectCarriedRows, selectEmptyHeading, selectOperationLayout,
+  isPendingRunActionVisible, selectBusy, selectCarriedRows, selectEmptyHeading, selectOperationLayout,
   selectStopping, selectSuggestions, selectTrackingDetached, selectWritingExchange,
 } from './agent/agentSelectors'
-import { captureEditorToken, editorTokenKey, type AgentBinding, type AgentTab } from './agent/agentTypes'
+import {
+  captureEditorToken, editorTokenKey, sceneCountLabel, unwrapAppliedEditor,
+  type AgentBinding, type AgentTab, type Exchange,
+} from './agent/agentTypes'
 import { useAgentCommands } from './agent/useAgentCommands'
 import { useAgentDock } from './agent/useAgentDock'
 import { useAgentHost } from './agent/useAgentHost'
@@ -34,6 +40,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   clearSelection: () => void; open: boolean; setOpen: (open: boolean) => void
 }) {
   const reduce = useReducedMotion()
+  const toast = useStore(s => s.toast)
   const chat = C.agent
   const scopeKey = binding.runId || binding.composerScope || (binding.draftId ? 'wr_' + binding.draftId : '')
   const titleId = useId(), drawerId = useId()
@@ -96,13 +103,31 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     || state.conversationLoadedKey === session.activeKey || state.exchanges.length > 0
 
   const carriedRows = useMemo(() => selectCarriedRows({
-    preview: session.preview, activeKey: session.activeKey, scopeKey,
+    preview: session.preview, activeKey: session.activeKey, scopeKey, resolvedScope: session.resolvedScope,
     carriedChat: binding.carriedChat, exchanges: state.exchanges,
-  }), [binding.carriedChat, scopeKey, session.activeKey, session.preview, state.exchanges])
-  const displayExchanges = useMemo(
+  }), [binding.carriedChat, scopeKey, session.activeKey, session.preview, session.resolvedScope, state.exchanges])
+  const baseExchanges = useMemo(
     () => (session.preview ? session.preview.exchanges : [...carriedRows, ...state.exchanges]),
     [carriedRows, session.preview, state.exchanges],
   )
+  const activeToken = editorTokenKey(captureEditorToken(binding))
+  const activePendingAction = binding.pendingAction ?? binding.carriedChat?.pendingAction ?? null
+  const pendingActionVisible = isPendingRunActionVisible({
+    preview: session.preview,
+    pendingAction: activePendingAction,
+    binding,
+  })
+  const pendingToken = pendingActionVisible ? activeToken : ''
+  const displayExchanges = useMemo(() => {
+    if (!pendingActionVisible || !activePendingAction) return baseExchanges
+    let changed = false
+    const next = baseExchanges.map(row => {
+      if (row.id !== activePendingAction.exchangeId || row.action) return row
+      changed = true
+      return { ...row, action: activePendingAction.action, editorToken: pendingToken }
+    })
+    return changed ? next : baseExchanges
+  }, [activePendingAction, baseExchanges, pendingActionVisible, pendingToken])
   const carriedIdSet = useMemo(() => new Set(carriedRows.map(row => row.id)), [carriedRows])
 
   const ops = useAgentOperations({
@@ -137,7 +162,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     chatImages, rememberOperations: ops.rememberOperations, prunePinnedBottom: ops.prunePinnedBottom,
     triggerOpsSync: ops.triggerSync, triggerTimelineSync: timeline.triggerTimelineSync,
     upsertSession: session.sessionsHook.upsertSession, reloadSessions: session.sessionsHook.reload,
-    handledRemoteEditors,
+    handledRemoteEditors, onHostDisconnected: host.notifyHostDisconnected, onPromotedRun: session.notePromotedRun,
   })
   hasLocalReqRef.current = turn.hasActiveLocalRequest
   abortLocalTurnRef.current = () => { turn.requestRef.current?.controller.abort() }
@@ -160,7 +185,12 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }, [input, tab])
 
   const selectTab = useCallback((next: AgentTab) => {
-    if (tab === next) return
+    session.setDrawerOpen(false)
+    if (tab === next) {
+      if (next === 'chat') setUnread(false)
+      dismissPopovers()
+      return
+    }
     if (next !== 'chat' && stashedSlashDraftRef.current?.restoreOnClear) {
       const stashed = stashedSlashDraftRef.current
       stashedSlashDraftRef.current = null
@@ -170,7 +200,43 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     if (next === 'chat') setUnread(false)
     dismissPopovers()
     setTab(next)
-  }, [dismissPopovers, tab])
+  }, [dismissPopovers, session.setDrawerOpen, tab])
+
+  const openRunWithChat = useCallback((runId: string) => {
+    const cur = latestBinding.current
+    if (cur.runId || cur.workspace) {
+      cur.openRun(runId)
+      return
+    }
+    const handoffRows: SavedAgentExchange[] = displayExchanges.map(row => ({
+      ...row,
+      state: row.state === 'stale' ? 'done' as const : row.state,
+      attachments: row.attachments?.filter((img): img is ChatImageRef => 'id' in img),
+    }))
+    cur.openRun(runId, { fromKey: session.activeKeyRef.current, exchanges: handoffRows })
+  }, [displayExchanges, session.activeKeyRef])
+
+  const handleApplyRecoveredEditor = useCallback(async (item: Exchange, forceOverwrite = false) => {
+    if (!item.editor) return
+    const current = latestBinding.current
+    const before = current.editor
+    try {
+      const { editor } = unwrapAppliedEditor(
+        await current.apply(item.editor, forceOverwrite ? null : (item.base_revision ?? null), { forceOverwrite }),
+      )
+      dispatch({
+        type: 'AMEND_EXCHANGE',
+        id: item.id,
+        patch: { applied: sceneCountLabel(before, editor) ?? chat.applied.workflow, editor_saved: true, editor_conflict: false, editor_error_code: null, editor: null },
+      })
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'revision_conflict') {
+        dispatch({ type: 'AMEND_EXCHANGE', id: item.id, patch: { editor_conflict: true, staleDismissed: false } })
+        void current.refresh?.().catch(() => {})
+      }
+      toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
+    }
+  }, [chat.applied.workflow, toast])
 
   const fill = useCallback((text: string, opts?: { force?: boolean }) => {
     if (latestBinding.current.locked || (session.preview && !opts?.force)) return
@@ -298,7 +364,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           />
 
           <SessionHistoryDrawer
-            id={drawerId} open={session.drawerOpen} scopeKey={scopeKey} activeKey={session.activeKey}
+            id={drawerId} open={session.drawerOpen}
+            backLabel={tab === 'settings' ? chat.session.backToSettings : chat.session.back}
+            scopeKey={scopeKey} activeKey={session.activeKey}
             sessions={session.sessionsHook.sessions} failed={session.sessionsHook.failed} pending={session.pending}
             onRetry={() => { if (session.scopeResolveError) session.retryResolveScope(); void session.sessionsHook.reload() }}
             onClose={() => { session.setDrawerOpen(false); requestAnimationFrame(() => historyBtnRef.current?.focus({ preventScroll: true })) }}
@@ -321,8 +389,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             ) : (
               <AgentConversation
                 binding={binding} step={step} selectedShot={selectedShot} preview={session.preview}
-                activeKey={session.activeKey} activeToken={editorTokenKey(captureEditorToken(binding))}
-                dsh={host.dsh} connected={host.connected} retryingConnect={host.retryingConnect}
+                activeKey={session.activeKey} activeToken={activeToken}
+                dsh={host.dsh} connected={host.connected}
+                hostHealthySeq={host.hostHealthySeq} hostDisconnectWatermark={host.hostDisconnectWatermark}
+                retryingConnect={host.retryingConnect}
                 autoConfirmEnabled={!!host.agentSettings?.auto_confirm} conversationReady={conversationReady}
                 displayExchanges={displayExchanges} displayOperations={displayOperations} opLayout={opLayout}
                 carriedIdSet={carriedIdSet} emptyHeading={selectEmptyHeading(binding.workspace, step)}
@@ -360,7 +430,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   onUpdateOperation: next => ops.rememberOperations([next]), onRefreshOperations: ops.triggerSync,
                   onAmend: (id, patch) => dispatch({ type: 'AMEND_EXCHANGE', id, patch }),
                   onResend: (text, imgs, cmd) => void turn.send(text, false, cmd, imgs),
-                  onErrorAction: handleErrorAction, onRunAction: binding.run, onOpenRun: binding.openRun,
+                  onErrorAction: handleErrorAction,
+                  onApplyRecoveredEditor: handleApplyRecoveredEditor,
+                  onRunAction: req => { binding.consumePendingAction?.(); binding.run(req) },
+                  onOpenRun: openRunWithChat,
                   onCancelPending: session.handleCancelPending, onConfirmPending: session.handleConfirmPending,
                   onCancelClear: () => session.setClearConfirm(false), onConfirmClear: () => void session.executeClearSession(),
                 }}

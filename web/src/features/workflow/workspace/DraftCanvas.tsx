@@ -6,20 +6,35 @@ import { StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
 import { StepCard } from './StepCard'
 import { useDraftWorkflow } from './useDraftWorkflow'
+import { WorkflowDescription } from './WorkflowDescription'
 import { WorkflowTopic } from './WorkflowTopic'
-import { jumpToSection, type CarriedChat, type Selection } from './workflowTypes'
+import { jumpToSection, type CarriedChat, type OpenRunOptions, type PendingRunAction, type Selection } from './workflowTypes'
 
-export function DraftCanvas({ tpl, draftGen, openRun, commitDraftRun, selection }: {
+export function DraftCanvas({
+  tpl, draftGen, initialDraftId, pendingAction, consumePendingAction,
+  isNavGenCurrent, getExplicitNavSeq, openRun, commitDraftRun, selection,
+}: {
   tpl: WfDef
   draftGen: number
-  openRun: (id: string, handoff?: CarriedChat) => void
+  initialDraftId?: string
+  pendingAction?: PendingRunAction | null
+  consumePendingAction?: () => void
+  isNavGenCurrent?: (gen: number) => boolean
+  getExplicitNavSeq?: () => number
+  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void
   commitDraftRun: (gen: number, run: WfRun) => boolean
   selection: Selection
 }) {
   const {
-    data, wf, topic, setTopic, pending, starting, local,
+    data, wf, topic, setTopic, pending, starting, local, setInlineDirty,
     updateWorkflow, updateStep, remove, addStep, moveStep, start, agentBinding,
-  } = useDraftWorkflow(tpl, draftGen, openRun, commitDraftRun, selection)
+  } = useDraftWorkflow(tpl, draftGen, openRun, commitDraftRun, selection, {
+    initialDraftId,
+    pendingAction,
+    consumePendingAction,
+    isNavGenCurrent,
+    getExplicitNavSeq,
+  })
 
   return (
     <div className="run" inert={starting}>
@@ -66,7 +81,12 @@ export function DraftCanvas({ tpl, draftGen, openRun, commitDraftRun, selection 
             )}
           </button>
         </div>
-        {wf.description && <p className="dim">{wf.description}</p>}
+        <WorkflowDescription
+          value={wf.description}
+          disabled={starting}
+          onChange={description => updateWorkflow(prev => ({ ...prev, description }))}
+          onDirtyChange={setInlineDirty}
+        />
         <WorkflowTopic value={topic} onChange={setTopic} />
       </div>
 

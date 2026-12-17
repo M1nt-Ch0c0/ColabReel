@@ -85,6 +85,7 @@ jobs:
           npm run api:check
           npm run catalog:check
           npm run build
+          npm run test:unit
       - name: Verify frontend client contracts and built web assets
         run: python .github/scripts/verify_contracts.py
       - name: Run architecture guards for frontend-only changes

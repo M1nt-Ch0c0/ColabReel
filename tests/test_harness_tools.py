@@ -338,8 +338,18 @@ class HarnessToolTests(unittest.TestCase):
             saved = tools.call("studio_manage_template", {"op": "save", "name": "Saved cut"})
             template_id = saved["template_id"]
             self.assertEqual(runtime.workflows.get_workflow(template_id)["steps"][0]["config"]["asset_files"], [])
-            self.assertIn({"id": template_id, "name": "Saved cut", "description": "", "builtin": False, "step_count": 4},
-                          tools.call("studio_list_templates", {}))
+            self.assertIn(
+                {
+                    "id": template_id, "name": "Saved cut", "description": "", "builtin": False, "step_count": 4,
+                    "steps": [
+                        {"id": "refs", "type": "asset_input", "name": "视觉资产输入"},
+                        {"id": "script", "type": "llm_script", "name": "AI 脚本与分镜"},
+                        {"id": "prompts", "type": "h3_prompt", "name": "H3 多模态写视频词"},
+                        {"id": "clips", "type": "video_gen", "name": "逐镜生成视频+音频"},
+                    ],
+                },
+                tools.call("studio_list_templates", {}),
+            )
             args = {"template_id": template_id, "request_id": "f" * 32}
             draft = tools.call("studio_create_draft", args)
             self.assertEqual(tools.call("studio_create_draft", args), draft)
@@ -654,3 +664,206 @@ class HarnessToolTests(unittest.TestCase):
                 self.assertEqual(tool_done["open_run_id"], "wr_" + "e" * 32)
                 persisted = runtime.workflows.get_run(created["run_id"])
                 self.assertEqual(persisted["workflow"]["steps"][0]["config"]["gpu"], "A100")
+
+    def test_batched_discovery_catalog_sizes_and_context_summary(self):
+        tools = editor(step("script", "llm_script"), step("clips", "video_gen"))
+        all_nodes = tools.call("studio_list_nodes", {})
+        self.assertEqual(len(all_nodes), 7)
+        video_node = next(n for n in all_nodes if n["type"] == "video_gen")
+        self.assertEqual(video_node["name"], video_node["label"])
+        self.assertIn("default_config", video_node)
+        self.assertEqual(
+            set(video_node["config_options"]["h3_precision"]),
+            {"bf16", "auto_int8", "int8_encoder", "int8_denoiser", "int8_both"},
+        )
+        self.assertIn("允许量化", video_node["config_notes"]["h3_precision"])
+        self.assertIn("17*n + 5", video_node["config_notes"]["num_frames"])
+
+        summary = tools.call("studio_list_nodes", {"detail": "summary"})
+        self.assertEqual(len(summary), 7)
+        self.assertNotIn("default_config", summary[0])
+        self.assertEqual(summary[0]["name"], summary[0]["label"])
+        subset = tools.call("studio_list_nodes", {"step_types": ["video_gen", "video_stitch", "video_gen"]})
+        self.assertEqual([n["type"] for n in subset], ["video_gen", "video_stitch"])
+        self.assertEqual(subset[1]["config_options"]["transition"], ["cut", "fade", "none"])
+        self.assert_code("invalid_argument", tools.call, "studio_list_nodes", {"step_type": "video_gen", "step_types": ["video_gen"]})
+
+        multi = tools.call("studio_get_catalog", {"sections": ["image", "video", "limits"]})
+        self.assertEqual(set(multi.keys()), {"image", "video", "limits"})
+        self.assertIn({"label": "16:9", "width": 1280, "height": 768}, multi["image"]["size_presets"])
+        self.assertEqual(multi["video"]["fps"], 24)
+        self.assertEqual([p["frames"] for p in multi["video"]["frame_presets"]], [124, 175, 243, 345])
+        self.assertEqual(multi["video"]["defaults"]["h3_precision"], "bf16")
+        self.assertEqual(multi["limits"]["scene_count_max"], 8)
+        self.assertEqual((multi["limits"]["frames_align_step"], multi["limits"]["frames_align_offset"]), (17, 5))
+        all_cat = tools.call("studio_get_catalog", {"section": "all"})
+        self.assertEqual(tools.call("studio_get_catalog", {}), all_cat)
+        self.assert_code("invalid_argument", tools.call, "studio_get_catalog", {"section": "video", "sections": ["limits"]})
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            run = runtime.workflows.create_run({
+                "topic": "Night",
+                "workflow": {
+                    "name": "Cut", "description": "6 步短片", "variables": {"mood": "noir"},
+                    "steps": [step("script", "llm_script"), step("clips", "video_gen")],
+                },
+            })
+            ctx = EditorTools(runtime, run, run_id=run["id"]).call("studio_read_context", {})
+            self.assertEqual(ctx["workflow"]["description"], "6 步短片")
+            self.assertEqual(ctx["workflow"]["step_count"], 2)
+            self.assertEqual([s["id"] for s in ctx["workflow"]["steps"]], ["script", "clips"])
+            self.assertEqual(ctx["workflow"]["variable_names"], ["mood"])
+
+    def test_h3_frames_alignment_precision_and_description_mutations(self):
+        from draw_studio.generation.catalog import STUDIO_BUILTIN_PRESETS, is_h3_frames_aligned
+
+        ref_preset = next(p for p in STUDIO_BUILTIN_PRESETS if p["id"] == "builtin:vid-h3-ref2va-7s")
+        self.assertEqual(ref_preset["num_frames"], 175)
+        self.assertTrue(is_h3_frames_aligned(ref_preset["num_frames"]))
+
+        tools = editor(step("h3", "h3_prompt"), step("clips", "video_gen", prompts_from="h3"))
+        err = self.assert_code("invalid_argument", self.edit, tools, operation("update_step", step_id="clips", config={"num_frames": 244}))
+        self.assertIn("17*n + 5", err.details["reason"])
+        self.assertIn("243", err.details["hint"])
+        self.edit(
+            tools,
+            operation("update_step", step_id="h3", config={"num_frames": 243}),
+            operation("update_step", step_id="clips", config={"num_frames": 243, "h3_precision": "auto_int8"}),
+            operation("set_description", description="新流程简介"),
+        )
+        self.assertEqual(self.config(tools, "clips")["num_frames"], 243)
+        self.assertEqual(self.config(tools, "clips")["h3_precision"], "auto_int8")
+        self.assertEqual(tools.editor["workflow"]["description"], "新流程简介")
+        self.edit(tools, operation("set_description", text=""))
+        self.assertEqual(tools.editor["workflow"]["description"], "")
+        self.edit(tools, operation("rename_workflow", name="新名", description="同步副标题"))
+        self.assertEqual((tools.editor["workflow"]["name"], tools.editor["workflow"]["description"]), ("新名", "同步副标题"))
+        self.assert_code("invalid_argument", self.edit, tools, operation("set_description", text="a", description="b"))
+
+        prec_err = self.assert_code("invalid_argument", self.edit, tools, operation("update_step", step_id="clips", config={"h3_precision": "fp8"}))
+        self.assertIn("允许量化", prec_err.details["reason"])
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            # studio_generation also enforces 17*n+5 alignment
+            vid_tools = EditorTools(runtime, {"topic": "", "workflow": {"name": "V", "steps": []}}, workspace="video",
+                                    composer={"mode": "video", "prompt": "Ocean", "workflow": "t2va"})
+            self.assert_code("invalid_argument", vid_tools.call, "studio_generation", {"op": "edit_composer", "spec": {"num_frames": 180}})
+            ok_patch = vid_tools.call("studio_generation", {"op": "edit_composer", "spec": {"num_frames": 175, "h3_precision": "auto_int8"}})
+            self.assertEqual(ok_patch["composer_patch"]["changes"]["num_frames"], 175)
+            self.assertEqual(ok_patch["composer_patch"]["changes"]["h3_precision"], "auto_int8")
+
+            # validate_workflow flags legacy unaligned frames and h3_prompt/video_gen mismatch
+            run = runtime.workflows.create_run({
+                "workflow": {
+                    "name": "LegacyFrames",
+                    "steps": [step("h3", "h3_prompt", num_frames=175), step("clips", "video_gen", prompts_from="h3", num_frames=244)],
+                },
+            })
+            preflight = EditorTools(runtime, run, run_id=run["id"]).call("studio_validate_workflow", {})
+            self.assertFalse(preflight["valid"])
+            self.assertTrue(any(i["code"] == "num_frames_unaligned" and i["aligned_frames"] == 260 for i in preflight["issues"]))
+            self.assertTrue(any(w["code"] == "num_frames_mismatch" for w in preflight["warnings"]))
+
+    def test_immediate_flush_conflict_ephemeral_cas_promotion_and_leaf_locks(self):
+        from draw_studio.workflows.agent_bridge import ToolBridge
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            run = runtime.workflows.create_run({"topic": "V1", "workflow": {"name": "Cut", "steps": [step("script", "llm_script")]}})
+            rid = run["id"]
+            tools = EditorTools(runtime, run, run_id=rid, revision=editor_revision(run))
+            bridge = ToolBridge(runtime=runtime)
+            emitted: list[dict] = []
+
+            # Verify leaf-lock discipline: neither ToolBridge.lock nor EditorTools.lock is held during WorkflowEngine calls
+            orig_update = runtime.workflows.update_run_config
+            lock_states: list[tuple[bool, bool]] = []
+
+            def spy_update(target_rid, patch):
+                bridge_held = not bridge.lock.acquire(blocking=False)
+                if not bridge_held:
+                    bridge.lock.release()
+                # Probe EditorTools.lock from another thread (RLock is reentrant on same thread)
+                ed_held = [False]
+
+                def probe():
+                    got = tools.lock.acquire(blocking=False)
+                    ed_held[0] = not got
+                    if got:
+                        tools.lock.release()
+
+                t = threading.Thread(target=probe)
+                t.start()
+                t.join(timeout=2)
+                lock_states.append((bridge_held, ed_held[0]))
+                return orig_update(target_rid, patch)
+
+            with patch.object(runtime.workflows, "update_run_config", side_effect=spy_update):
+                with bridge.bind(tools, emitted.append, threading.Event(), session_id="as_" + "a" * 32):
+                    r1 = bridge.handle("/tool", {"session_id": "as_" + "a" * 32, "name": "studio_edit_workflow", "args": {"operations": [operation("set_topic", text="V2")]}})
+                    r2 = bridge.handle("/tool", {"session_id": "as_" + "a" * 32, "name": "studio_edit_workflow", "args": {"operations": [operation("set_description", description="Desc2")]}})
+                    self.assertEqual((r1["state"], r1["saved"]), ("saved", True))
+                    self.assertEqual((r2["state"], r2["saved"]), ("saved", True))
+                    # Both calls emit per-call refresh_run (#135)
+                    done_events = [e for e in emitted if e["type"] == "tool" and e["ok"] is True]
+                    self.assertEqual([e.get("refresh_run") for e in done_events], [True, True])
+                    self.assertEqual(lock_states, [(False, False), (False, False)])
+                    self.assertEqual(tools.edit_save_outcome["editor_saved"], True)
+                    self.assertEqual(tools.edit_save_outcome["editor_revision"], r2["revision"])
+
+                    # External human edit causes revision_conflict; staged edits stay recoverable (#111-be)
+                    runtime.workflows.update_run_config(rid, {"topic": "HumanEdit", "workflow": runtime.workflows.get_run(rid)["workflow"]})
+                    r3 = bridge.handle("/tool", {"session_id": "as_" + "a" * 32, "name": "studio_edit_workflow", "args": {"operations": [operation("set_topic", text="StaleAgentEdit")]}})
+                    self.assertEqual((r3["state"], r3["saved"], r3["conflict"], r3["error_code"]), ("conflict", False, True, "revision_conflict"))
+                    self.assertEqual(tools.editor["topic"], "StaleAgentEdit")
+                    self.assertNotEqual(tools.editor, tools.original)
+                    self.assertEqual(tools.edit_save_outcome, {
+                        "editor_saved": False, "editor_conflict": True, "editor_revision": None, "editor_error_code": "revision_conflict",
+                    })
+
+            # Direct unbumped editor mutation flushes cleanly and records edit_save_outcome
+            fresh = runtime.workflows.get_run(rid)
+            direct_ed = EditorTools(runtime, fresh, run_id=rid, revision=editor_revision(fresh))
+            direct_ed.editor["topic"] = "DirectMutation"
+            saved_direct, outcome_direct = direct_ed.flush_saved_edits()
+            self.assertIsNotNone(saved_direct)
+            self.assertEqual((direct_ed.original["topic"], outcome_direct["editor_saved"]), ("DirectMutation", True))
+            self.assertEqual(outcome_direct["editor_revision"], direct_ed.revision)
+
+            # Ephemeral flush rejects revision conflict rather than silently clobbering newer human edits
+            stale_ed = EditorTools(runtime, fresh, run_id=rid, revision="stale-rev")
+            self.edit(stale_ed, operation("set_topic", text="EphemeralClobber"))
+            self.assert_code("revision_conflict", lambda: stale_ed.flush_saved_edits(ephemeral=True, require_revision=True))
+
+            # Draft promotion validates canonical workflow match & emits promoted_run_id (#111-be)
+            draft_hex = "d" * 32
+            draft_scope = "wr_" + draft_hex
+            existing = runtime.workflows.create_run({
+                "request_id": draft_hex,
+                "topic": "HumanSavedDraft",
+                "workflow": {"name": "Human", "steps": [step("script", "llm_script")]},
+            })
+            conflict_tools = EditorTools(runtime, {"topic": "AgentDraft", "workflow": {"name": "Agent", "steps": [step("script", "llm_script")]}},
+                                         scope=draft_scope, workspace="workflow")
+            self.assert_code("revision_conflict", conflict_tools.call, "studio_create_draft", {"request_id": draft_hex})
+
+            promo_hex = "c" * 32
+            promo_tools = EditorTools(runtime, {"topic": "Launch", "workflow": {"name": "Promo", "steps": [step("script", "llm_script")]}},
+                                      scope="wr_" + promo_hex, workspace="workflow")
+            promo_events: list[dict] = []
+            with bridge.bind(promo_tools, promo_events.append, threading.Event(), session_id="as_" + "b" * 32):
+                res = bridge.handle("/tool", {"session_id": "as_" + "b" * 32, "name": "studio_create_draft", "args": {}})
+            self.assertEqual(res["run_id"], "wr_" + promo_hex)
+            self.assertEqual(promo_tools.promoted_run_id, "wr_" + promo_hex)
+            promo_ev = next(e for e in promo_events if e["type"] == "tool" and e["ok"] is True)
+            self.assertEqual(promo_ev["promoted_run_id"], "wr_" + promo_hex)
+            self.assertEqual(promo_ev["open_run_id"], "wr_" + promo_hex)
+            self.assertEqual(existing["id"], draft_scope)
+
+            # R1-03: direct host promotion keeps arbitrary host session_id ephemeral (never inserts invalid Studio key)
+            host_sid = "dsh-web-draft-1"
+            bridge.handle("/tool", {"session_id": host_sid, "name": "studio_edit_workflow", "args": {"operations": [operation("add_step", step_id="script", step_type="llm_script")]}})
+            host_res = bridge.handle("/tool", {"session_id": host_sid, "name": "studio_create_draft", "args": {}})
+            self.assertIsNone(runtime.harness_store.get_session(host_sid))
+            self.assertEqual(runtime.harness_store.list_sessions(scope=host_res["run_id"]), [])
+            follow = bridge.handle("/tool", {"session_id": host_sid, "name": "studio_read_workflow", "args": {}})
+            self.assertEqual(follow["steps"][0]["id"], "script")

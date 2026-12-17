@@ -310,6 +310,7 @@ class Store:
     ) -> dict:
         with self._lock:
             items = [self._item(self.rounds, rid, p) for rid, p in self._media_in(self.rounds).items()]
+            rev = self.rev
         stats = {
             "count": len(items),
             "images": sum(1 for i in items if i["kind"] == "image"),
@@ -348,7 +349,7 @@ class Store:
             items = items[offset:]
         if limit:
             items = items[:limit]
-        return {"rounds": items, "total": total, "stats": stats, "rev": self.rev}
+        return {"rounds": items, "total": total, "stats": stats, "rev": rev}
 
     def get(self, rid: str) -> dict | None:
         if not self.valid_id(rid):

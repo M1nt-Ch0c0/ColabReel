@@ -8,6 +8,7 @@ import { expand, instant } from '../../../ui/motion'
 import { AGENT_COPY as C } from '../agentCopy'
 import type { RunAction } from '../WorkflowAssets'
 import { FinalCut } from './FinalCut'
+import { WorkflowDescription, type DescriptionEditMeta } from './WorkflowDescription'
 import { WorkflowTopic } from './WorkflowTopic'
 import {
   jumpToSection, RUN_TAG, RUN_ZH, type RunConflictState, type SaveStatus, type ShotEditConflict,
@@ -26,6 +27,8 @@ interface RunHeaderProps {
   reviewStepIds: string[]
   finalRid?: string
   onTopicChange: (value: string) => void
+  onDescriptionChange: (value: string, meta?: DescriptionEditMeta) => void
+  onDescriptionDirtyChange?: (dirty: boolean) => void
   onFlush: () => void
   onResolveConflict: (mode: 'rebase' | 'overwrite' | 'discard') => void
   onDismissOrphanedShots: () => void
@@ -38,7 +41,7 @@ interface RunHeaderProps {
 
 export function RunHeader({
   run, topic, done, running, activeProgressText, configSave, conflict, orphanedShotConflicts,
-  logOpen, reviewStepIds, finalRid, onTopicChange, onFlush, onResolveConflict,
+  logOpen, reviewStepIds, finalRid, onTopicChange, onDescriptionChange, onDescriptionDirtyChange, onFlush, onResolveConflict,
   onDismissOrphanedShots, onToggleLog, onOpenSaveTpl, onAct, onReviewStep, getRevision,
 }: RunHeaderProps) {
   const reduce = useReducedMotion()
@@ -82,7 +85,13 @@ export function RunHeader({
           </button>
         )}
       </div>
-      {run.workflow.description && <p className="dim">{run.workflow.description}</p>}
+      <WorkflowDescription
+        value={run.workflow.description}
+        disabled={running}
+        getRevision={getRevision}
+        onChange={onDescriptionChange}
+        onDirtyChange={onDescriptionDirtyChange}
+      />
       <WorkflowTopic value={topic} disabled={running} onChange={onTopicChange} />
       <div
         className="run-prog"
@@ -97,12 +106,14 @@ export function RunHeader({
         <div className="conflict-bar" role="status">
           <div className="warnbox">
             <CircleAlert size={14} />
-            <span className="grow">{C.conflict.runTitle}</span>
+            <span className="grow">{conflict.base ? C.conflict.runTitle : C.conflict.runTitleNoBase}</span>
             <div className="conflict-actions">
-              <button type="button" className="btn sm primary" onClick={() => onResolveConflict('rebase')}>
-                {C.conflict.rebase}
-              </button>
-              <button type="button" className="btn sm" onClick={() => onResolveConflict('overwrite')}>
+              {conflict.base && (
+                <button type="button" className="btn sm primary" onClick={() => onResolveConflict('rebase')}>
+                  {C.conflict.rebase}
+                </button>
+              )}
+              <button type="button" className={conflict.base ? 'btn sm' : 'btn sm primary'} onClick={() => onResolveConflict('overwrite')}>
                 {C.conflict.overwrite}
               </button>
               <button type="button" className="btn sm ghost" onClick={() => onResolveConflict('discard')}>
