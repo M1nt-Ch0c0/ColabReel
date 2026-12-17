@@ -34,6 +34,9 @@ _PORT_CONDITIONS = {
     "extra_ref_sources": _VIDEO_REFERENCE_SOURCE,
     "clips_from": {"field": "clip_round_ids", "empty": True},
 }
+_STEP_PORT_CONDITIONS = {
+    ("web_asset_fetch", "scenes_from"): {"field": "url", "empty": True},
+}
 # These are the fields actually passed to render_template in the step executors.
 TEMPLATE_FIELDS = {
     "llm_script": ("instruction",),
@@ -50,25 +53,36 @@ def auto_chain_enabled(config: dict) -> bool:
     return isinstance(raw, dict) and bool(raw.get("enabled"))
 
 
+def _port_condition(kind: str | None, field: str) -> dict | None:
+    if kind and (kind, field) in _STEP_PORT_CONDITIONS:
+        return _STEP_PORT_CONDITIONS[(kind, field)]
+    return _PORT_CONDITIONS.get(field)
+
+
 def input_ports(kind: str) -> dict:
     return {
         field: {
             "source_types": list(SOURCE_TYPES[field]),
             "multiple": field in MULTI_PORTS,
-            "active_when": _PORT_CONDITIONS[field].copy() if field in _PORT_CONDITIONS else None,
+            "active_when": cond.copy() if (cond := _port_condition(kind, field)) else None,
         }
         for field in INPUT_FIELDS.get(kind, ())
     }
 
 
-def active_port(field: str, config: dict) -> bool:
+def active_port(field: str, config: dict, kind: str | None = None) -> bool:
     if field == "video_from" and auto_chain_enabled(config):
         return True
-    condition = _PORT_CONDITIONS.get(field)
+    condition = _port_condition(kind, field)
     if condition is None:
         return True
     value = config.get(condition["field"])
-    return not value if "empty" in condition else value == condition["equals"]
+    if "empty" in condition:
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return not trimmed or bool(VAR_RE.search(trimmed))
+        return not value
+    return value == condition["equals"]
 
 
 def template_source(kind: str, token: str) -> str:
@@ -81,7 +95,7 @@ def template_source(kind: str, token: str) -> str:
 def input_values(step: dict) -> dict:
     kind, cfg = step["type"], step["config"]
     fields = (*INPUT_FIELDS.get(kind, ()), *TEMPLATE_FIELDS.get(kind, ()))
-    return {f: cfg[f] for f in fields if cfg.get(f) and active_port(f, cfg)}
+    return {f: cfg[f] for f in fields if cfg.get(f) and active_port(f, cfg, kind)}
 
 
 def clips_from_list(value) -> list[str]:
@@ -124,7 +138,7 @@ class WorkflowGraph:
                 if cfg[field]:
                     self._issue(sid, field, "", f"{sid}（{kind}）没有输入端口 {field}")
             for field in fields:
-                if field not in cfg or not active_port(field, cfg):
+                if field not in cfg or not active_port(field, cfg, kind):
                     continue
                 value = cfg[field]
                 if field == "clips_from":

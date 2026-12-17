@@ -1,4 +1,4 @@
-"""Browser regressions for Workflow & AI Assistant UI fixes (#98, #99, #105, #106, #108, #110, #115, #116, #118-#120, #123, #125, #141, #156)."""
+"""Browser regressions for Workflow & AI Assistant UI fixes (#98, #99, #105, #106, #108, #110, #115, #116, #118-#120, #123, #125, #126, #132, #141, #147, #151, #155, #156)."""
 import threading
 import time
 from unittest.mock import patch
@@ -171,6 +171,150 @@ def test_zero_run_launcher_sidebar_toggle_topic_autogrow_and_description():
         # #116: clear description restores empty add button
         driver.find_element(By.CSS_SELECTOR, "button[aria-label='清空简介']").click()
         wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".wf-desc-add")))
+
+
+def test_workflow_engine_ui_progress_partial_stale_truncation_and_web_priority():
+    """Verifies #126 (batch + denoise progress), #132 (partial output + checkpoint resume buttons),
+    #147 (max_scenes truncation warning & sync), #151 (stale output tag/banner after paused edit),
+    and #155 (web_asset_fetch fallback query label & source mode hint)."""
+    with signed_in_browser() as (rt, driver, url):
+        p1 = rt.root / "k1.png"
+        p1.write_bytes(png((128, 128)))
+        r1 = rt.store.save(p1, "image", {"prompt": "shot 1"})
+        r2 = rt.store.save(p1, "image", {"prompt": "shot 2"})
+
+        run = rt.workflows.create_run({
+            "topic": "海边灯塔与纸飞机",
+            "workflow": {
+                "name": "Wave2 Workflow UI",
+                "steps": [
+                    {"id": "script", "name": "1. AI 分镜", "type": "llm_script", "config": {"scene_count": 8, "instruction": "初版"}},
+                    {"id": "web_refs", "name": "2. 网页找图", "type": "web_asset_fetch", "pause_after": True, "config": {"scenes_from": "script", "search_query": "lighthouse cliff", "max_images": 2}},
+                    {"id": "keyframes", "name": "3. 生成关键帧", "type": "image_gen", "config": {"scenes_from": "script", "ref_sources": ["web_refs"], "max_scenes": 6}},
+                ],
+            },
+        })
+        rid = run["id"]
+
+        # Seed paused run after script + web_refs done, then edit script.instruction -> #151 stale state
+        rt.workflows.update_step_output(rid, "script", {
+            "scenes": [{"index": i, "title": f"镜头{i}", "keyframe_prompt": f"kf {i}"} for i in range(1, 9)],
+            "count": 8,
+        })
+        rt.workflows.update_step_output(rid, "web_refs", {
+            "query_mode": "fallback_query",
+            "used_queries": ["scene q", "lighthouse cliff"],
+            "images": [],
+            "count": 0,
+        })
+        with rt.workflows._lock:
+            raw = rt.workflows._read_run_locked(rid, sync_shots=False)
+            raw["status"] = "paused"
+            raw["paused_step_id"] = "web_refs"
+            raw["paused_step_ids"] = ["web_refs"]
+            raw["pause_reason"] = "已在「2. 网页找图」后暂停，请检查或编辑结果后继续"
+            raw["step_states"]["keyframes"].update(
+                status="error",
+                error="Connection was lost.",
+                progress="执行失败",
+                output={"items": [{"scene_index": 1, "round_id": r1}, {"scene_index": 2, "round_id": r2}], "round_ids": [r1, r2], "count": 2, "partial": True, "completed": 2, "total": 6},
+                scene_jobs={"1:1": {"round_id": r1}},
+            )
+            rt.workflows._write_run_locked(raw)
+
+        edited = {
+            **rt.workflows.get_run(rid)["workflow"],
+            "steps": [
+                {**s, "config": {**s["config"], "instruction": "修改后指令"}} if s["id"] == "script" else s
+                for s in rt.workflows.get_run(rid)["workflow"]["steps"]
+            ],
+        }
+        rt.workflows.update_run_config(rid, {"workflow": edited})
+        # Re-seed non-stale partial failed keyframes so we can inspect #132 + #147 + #151 + #155 in one page load
+        with rt.workflows._lock:
+            raw2 = rt.workflows._read_run_locked(rid, sync_shots=False)
+            raw2["step_states"]["keyframes"].pop("stale", None)
+            raw2["step_states"]["keyframes"].update(
+                status="error",
+                error="Connection was lost.",
+                progress="执行失败",
+                output={"items": [{"scene_index": 1, "round_id": r1}, {"scene_index": 2, "round_id": r2}], "round_ids": [r1, r2], "count": 2, "partial": True, "completed": 2, "total": 6},
+                scene_jobs={"1:1": {"round_id": r1}},
+            )
+            rt.workflows._write_run_locked(raw2)
+
+        driver.set_window_size(1440, 960)
+        driver.get(f"{url}/?workflow={rid}")
+        wait = WebDriverWait(driver, 12)
+
+        # #151: Pause banner reflects config update & script shows stale tag + warning
+        banner = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".wf-review")))
+        assert "旧产出将被覆盖" in banner.text
+        assert "已在「2. 网页找图」后暂停" not in banner.text
+        script_hdr = driver.find_element(By.ID, "workflow-step-script")
+        assert "旧产出待重跑" in script_hdr.text
+        script_hdr.click()
+        wait.until(lambda _: "下方为旧产出" in driver.find_element(By.XPATH, "//*[@id='workflow-step-script']/..").text)
+
+        # #155: web_refs shows fallback query label & source mode hint
+        web_node = driver.find_element(By.CSS_SELECTOR, '.graph-node[data-step-id="web_refs"]')
+        assert "兜底搜索词" in web_node.text
+        assert "按分镜逐镜检索" in web_node.text
+
+        # #132 & #147: keyframes card is auto-expanded (error), shows partial output + checkpoint buttons + max_scenes warning
+        kf_card = driver.find_element(By.XPATH, "//*[@id='workflow-step-keyframes']/..")
+        assert "已完成 2/6 镜，继续将从第 3 镜续跑" in kf_card.text
+        assert "继续未完成镜头" in kf_card.text
+        assert "重新生成全部" in kf_card.text
+        assert "当前上限 6 镜，上游分镜有 8 镜" in kf_card.text
+        sync_btn = kf_card.find_element(By.XPATH, ".//button[contains(., '同步为 8 镜')]")
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", sync_btn)
+        sync_btn.click()
+        wait.until(lambda _: "当前上限 6 镜" not in driver.find_element(By.XPATH, "//*[@id='workflow-step-keyframes']/..").text)
+
+        # #126: Running batch step keeps scene index + title alongside denoising progress across all 3 views
+        entered, release = threading.Event(), threading.Event()
+        live_job = {
+            "id": "j_img_126", "status": "running", "mode": "image", "engine": "diffusers", "comfy": None,
+            "model": "qwen-2.1-bf16", "workflow": None, "gpu": "A100", "held_only": True, "runtime_endpoint": "ep-1",
+            "width": 1280, "height": 768, "steps": 35, "seed": 1, "prompt": "p",
+            "created_at": int(time.time()), "started_at": int(time.time()), "finished_at": None,
+            "stage": "generating", "progress": {"label": "图像去噪", "pct": 3, "detail": "1/35", "rate": "82.1s/step"},
+            "round_id": None, "boot_s": None, "infer_s": None, "error": "", "retryable": False, "retried_as": None,
+            "workflow_run_id": rid, "workflow_step_id": "keyframes",
+        }
+        orig_run_step = rt.workflows._run_step
+
+        def slow_kf(run_obj, step_obj, *args, **kwargs):
+            if step_obj["id"] == "keyframes":
+                rt.workflows._set_step_progress(rid, "keyframes", "正在生成关键帧 1/6：雨夜进店", active_job_id="j_img_126")
+                entered.set()
+                assert release.wait(15)
+                return {"items": [], "round_ids": [], "count": 0}
+            return orig_run_step(run_obj, step_obj, *args, **kwargs)
+
+        def fake_snap():
+            return {
+                "phase": "generating", "error": "", "error_id": None, "active_gpu": "A100",
+                "idle_minutes": 10, "idle_deadline": None, "current": live_job, "running": [live_job],
+                "queue": [], "history": [], "releasing_endpoints": [],
+            }
+
+        # Mark script & web_refs done so single-step keyframes retry starts cleanly
+        rt.workflows.update_step_output(rid, "script", {"scenes": [{"index": 1, "title": "雨夜进店", "keyframe_prompt": "kf"}], "count": 1})
+        rt.workflows.update_step_output(rid, "web_refs", {"images": [], "count": 0})
+        with patch.object(rt.studio, "snapshot", side_effect=fake_snap), \
+             patch.object(rt.workflows, "_run_step", side_effect=slow_kf):
+            try:
+                rt.workflows.start_run(rid, from_step_id="keyframes", single_step=True)
+                assert entered.wait(8)
+                expected = "正在生成关键帧 1/6：雨夜进店 · 图像去噪 3% · 1/35 · 82.1s/step"
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title .run-live-tag"), expected))
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.graph-node[data-step-id="keyframes"] .graph-progress'), expected))
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".step.s-running .step-live-progress"), expected))
+            finally:
+                release.set()
+        wait.until(lambda _: rt.workflows.get_run(rid)["status"] != "running")
 
 
 def test_workflow_ui_wave2_polish():

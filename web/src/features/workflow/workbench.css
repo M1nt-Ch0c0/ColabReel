@@ -99,6 +99,9 @@
 .step-live-progress .bar { width: 100%; }
 .step-name { max-width: 280px; font-weight: 600; }
 .step-out { display: flex; flex-direction: column; gap: 10px; padding: 12px; background: var(--shade); }
+.node-field-warn { align-items: center; flex-wrap: wrap; gap: 8px; }
+.node-field-warn span { flex: 1 1 160px; overflow-wrap: anywhere; }
+.node-source-mode { margin: 0; font-size: 12px; line-height: 1.5; color: var(--fg-soft); }
 .scenes { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .scene { display: flex; flex-direction: column; padding: 12px; background: var(--surface); }
 .scene b { font-size: 13px; }

@@ -145,7 +145,7 @@ class ToolBridge:
 
     def _flush_editor_edits(
         self, editor: EditorTools, *, ephemeral: bool, snapshot_revision: str | None,
-    ) -> tuple[bool, bool, str | None, str | None]:
+    ) -> tuple[bool, bool, str | None, str | None, list[str]]:
         runtime = self.runtime if self.runtime is not None else getattr(editor, "runtime", None)
         saved_run, outcome = editor.flush_saved_edits(
             runtime=runtime, ephemeral=ephemeral, raise_on_error=ephemeral,
@@ -153,10 +153,15 @@ class ToolBridge:
         )
         if saved_run is not None:
             rev = outcome.get("editor_revision") if isinstance(outcome, dict) else editor_revision(saved_run)
-            return True, False, None, rev
+            stale_steps = [
+                step["id"]
+                for step in saved_run.get("workflow", {}).get("steps", ())
+                if (saved_run.get("step_states", {}).get(step["id"]) or {}).get("stale")
+            ]
+            return True, False, None, rev, stale_steps
         if isinstance(outcome, dict) and outcome.get("editor_saved") is False:
-            return False, bool(outcome.get("editor_conflict")), outcome.get("editor_error_code"), None
-        return False, False, None, None
+            return False, bool(outcome.get("editor_conflict")), outcome.get("editor_error_code"), None, []
+        return False, False, None, None, []
 
     def handle(self, path, body, *, cancel=None):
         if cancel is not None and cancel.is_set():
@@ -287,9 +292,9 @@ class ToolBridge:
                                 raise
                             value["delivery"] = "pending_browser"
                             value["composer_patch_revision"] = staged_rev
-                        flushed_saved, flushed_conflict, flushed_err, flushed_rev = (False, False, None, None)
+                        flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = (False, False, None, None, [])
                         if name == "studio_edit_workflow" or (name == "studio_manage_run_assets" and isinstance(args, dict) and args.get("op") != "list"):
-                            flushed_saved, flushed_conflict, flushed_err, flushed_rev = self._flush_editor_edits(
+                            flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = self._flush_editor_edits(
                                 editor, ephemeral=ephemeral, snapshot_revision=snapshot_revision
                             )
                         with editor.lock:
@@ -310,7 +315,13 @@ class ToolBridge:
                                 self._evict_ephemeral_locked()
                         if name == "studio_edit_workflow" and isinstance(value, dict) and value.get("state") == "awaiting_editor":
                             if flushed_saved:
-                                value = {**value, "state": "saved", "saved": True, "revision": flushed_rev or cur_revision}
+                                value = {
+                                    **value,
+                                    "state": "saved",
+                                    "saved": True,
+                                    "revision": flushed_rev or cur_revision,
+                                    **({"invalidated_steps": invalidated_steps} if invalidated_steps else {}),
+                                }
                             elif flushed_conflict:
                                 value = {**value, "state": "conflict", "saved": False, "conflict": True, "error_code": flushed_err}
                             elif flushed_err:

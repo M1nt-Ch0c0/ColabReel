@@ -1026,6 +1026,7 @@ def start(
         single_step=body.single_step,
         draft_only=body.draft_only,
         if_revision=body.if_revision,
+        clear_checkpoint=body.clear_checkpoint,
     )
     return {"ok": True, "run": _public_run(run)}
 
@@ -1050,6 +1051,7 @@ def retry(
         from_step_id=step_id,
         single_step=body.single_step,
         if_revision=body.if_revision,
+        clear_checkpoint=body.clear_checkpoint,
     )
     return {"ok": True, "run": _public_run(run)}
 

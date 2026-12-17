@@ -14,12 +14,33 @@ export function formatJobProgress(progress?: Progress | null): string {
   return [head, progress.detail, progress.rate].filter(Boolean).join(' · ')
 }
 
-export function activeStepJob(step: WfStep, status?: Status | null, runId?: string | null) {
+export function formatStepLiveProgress(
+  stepProgress?: string | null,
+  jobProgress?: Progress | string | null,
+  options?: { preparing?: boolean },
+): string {
+  const stepText = (stepProgress || '').trim()
+  const jobText = typeof jobProgress === 'string' ? jobProgress.trim() : formatJobProgress(jobProgress)
+  if (!jobText) return stepText
+  if (!stepText || options?.preparing || stepText === jobText) return jobText
+  if (jobText.startsWith(stepText)) return jobText
+  return `${stepText} · ${jobText}`
+}
+
+export function activeStepJob(
+  step: WfStep,
+  status?: Status | null,
+  runId?: string | null,
+  activeJobId?: string | null,
+) {
   if (!status || !runId || (step.type !== 'image_gen' && step.type !== 'video_gen')) return null
   const mode = step.type === 'image_gen' ? 'image' : 'video'
   const jobs = status.running?.length ? status.running : (status.current ? [status.current] : [])
   const matches = (j: typeof jobs[number]) =>
-    j.mode === mode && j.workflow_run_id === runId && j.workflow_step_id === step.id
+    j.mode === mode
+    && j.workflow_run_id === runId
+    && j.workflow_step_id === step.id
+    && (!activeJobId || j.id === activeJobId)
   return jobs.find(j => matches(j) && j.progress) || jobs.find(matches) || null
 }
 
@@ -617,9 +638,11 @@ export function NodeCanvas({
               const input = inputs.get(step.id)!
               const Icon = NODE_ICONS[step.type]
               const state = run?.step_states[step.id]
-              const activeJob = state?.status === 'running' ? activeStepJob(step, appStatus, run?.id) : null
+              const activeJob = state?.status === 'running' ? activeStepJob(step, appStatus, run?.id, state.active_job_id) : null
               const gpuLabel = resolveNodeGpuLabel(step, activeJob, appStatus, gpus)
-              const progressText = (state?.status === 'running' ? formatJobProgress(activeJob?.progress) : '') || state?.progress
+              const progressText = state?.status === 'running'
+                ? formatStepLiveProgress(state.progress, activeJob?.progress, { preparing: state.progress_preparing })
+                : (state?.progress || '')
               return (
                 <article
                   key={step.id}

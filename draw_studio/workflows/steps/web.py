@@ -24,10 +24,15 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
     candidates: list[dict[str, Any]] = []
     page_summary = ""
     search_failures: list[str] = []
+    used_queries: list[str] = []
+    query_mode = "search_query"
     transport = getattr(engine.studio, "proxies", None)
 
     if direct_url:
+        query_mode = "direct_url"
         safe_direct_disp = web_assets.sanitize_url(direct_url, include_scheme=False) or redact_secrets(direct_url)
+        if scenes_from or search_query:
+            engine._append_run_log(run, f"已指定目标网页，直接抓取：{safe_direct_disp[:60]}（忽略分镜与搜索词）")
         engine._set_step_progress(run["id"], step["id"], f"正在抓取网页：{safe_direct_disp[:60]}…")
         raw, ctype, final_url = web_assets.fetch_public_bytes(
             direct_url, max_bytes=web_assets.MAX_WEB_HTML_BYTES, timeout=25, transport=transport,
@@ -44,13 +49,17 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
     else:
         scene_list = get_scenes(run, scenes_from) if scenes_from else []
         if scene_list:
+            query_mode = "scenes"
             query_cache: dict[str, list[dict[str, str]]] = {}
-            for pos, sc in enumerate(scene_list[:6], start=1):
+            for pos, sc in enumerate(scene_list[:8], start=1):
                 if engine._cancel_event.is_set():
                     raise StepCanceled()
                 sc_idx = safe_int(sc.get("index"), pos, low=1)
-                q = str(sc.get("search_query") or "").strip() or search_query or str(run.get("topic") or "architecture studio reference")
+                q = str(sc.get("search_query") or "").strip()
+                if not q:
+                    continue
                 if q not in query_cache:
+                    used_queries.append(redact_secrets(q))
                     engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索第 {sc_idx} 镜图库：{q[:45]}…")
                     try:
                         query_cache[q] = web_assets.search_wikimedia_images(q, limit=10, transport=transport)
@@ -61,14 +70,21 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                         engine._append_run_log(run, detail)
                 for cand in query_cache[q]:
                     candidates.append({**cand, "scene_index": sc_idx})
-            if not candidates and search_query and search_query not in query_cache:
-                engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{search_query[:50]}…")
+            if used_queries:
+                summary_q = " / ".join(q[:40] for q in used_queries[:3]) + (" 等" if len(used_queries) > 3 else "")
+                fallback_note = "（节点搜索词作为兜底）" if search_query else ""
+                engine._append_run_log(run, f"按分镜逐镜检索图库（{len(used_queries)} 个词：{summary_q}）{fallback_note}")
+            fallback_q = search_query or str(run.get("topic") or "architecture studio reference")
+            if not candidates and fallback_q and fallback_q not in query_cache:
+                query_mode = "fallback_query"
+                used_queries.append(redact_secrets(fallback_q))
+                engine._append_run_log(run, f"各镜检索词未命中候选图，降级使用兜底搜索词：「{redact_secrets(fallback_q)[:60]}」")
+                engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{fallback_q[:50]}…")
                 try:
-                    first_sc_idx = safe_int(scene_list[0].get("index"), 1, low=1)
-                    for cand in web_assets.search_wikimedia_images(search_query, limit=10, transport=transport):
-                        candidates.append({**cand, "scene_index": first_sc_idx})
+                    for cand in web_assets.search_wikimedia_images(fallback_q, limit=10, transport=transport):
+                        candidates.append(dict(cand))
                 except Exception as exc:
-                    detail = redact_secrets(f"兜底检索「{search_query[:40]}」失败：{exc}")
+                    detail = redact_secrets(f"兜底检索「{fallback_q[:40]}」失败：{exc}")
                     search_failures.append(detail)
                     engine._append_run_log(run, detail)
         else:
@@ -76,6 +92,8 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
             for q in queries[:3]:
                 if engine._cancel_event.is_set():
                     raise StepCanceled()
+                used_queries.append(redact_secrets(q))
+                engine._append_run_log(run, f"按节点搜索词检索图库：「{redact_secrets(q)[:60]}」")
                 engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{q[:50]}…")
                 try:
                     found = web_assets.search_wikimedia_images(q, limit=10, transport=transport)
@@ -204,6 +222,8 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
     return {
         "source_url": web_assets.sanitize_url(direct_url, include_scheme=True) if direct_url else "",
         "search_query": search_query,
+        "query_mode": query_mode,
+        "used_queries": used_queries,
         "page_summary": redact_secrets(web_assets.sanitize_text_urls(page_summary))[:600],
         "images": saved,
         "count": len(saved),

@@ -633,10 +633,10 @@ export const api = {
       json('post', '/api/workflows/runs/{run_id}/cancel', {
         path: { run_id: id },
       }) as Promise<{ ok: boolean; run: WfRun }>,
-    retry: (id: string, step: string, single_step = true, if_revision?: string) =>
+    retry: (id: string, step: string, single_step = true, if_revision?: string, clear_checkpoint = false) =>
       json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/retry', {
         path: { run_id: id, step_id: step },
-        body: { single_step, if_revision },
+        body: { single_step, if_revision, ...(clear_checkpoint ? { clear_checkpoint: true } : {}) },
       }) as Promise<{ ok: boolean; run: WfRun }>,
     saveShotEdits: (id: string, step: string, shot_edits: ShotEdit[]) =>
       json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/output', {

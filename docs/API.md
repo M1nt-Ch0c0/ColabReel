@@ -469,7 +469,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 就绪节点并行执行，消费者等待所有上游写入输出。各节点的实时状态在 `run.step_states`，多个节点同时运行时，兼容字段 `current_step_id` 返回其中一个节点。某个节点失败时，其下游保持等待，其他可执行分支可以完成。禁用的节点记为 `skipped`，仍依赖其输出的步骤需要先断开输入或重新启用来源。触发 `pause_after` 后，已开始的分支会先完成，再进入可编辑的暂停状态。继续会使用已提交的输出。重试指定节点会重跑该节点及其传递下游，`single_step=true` 只重跑指定节点。局部重跑要求所选范围以外的上游已完成。单独分支的执行遇到检查点或服务重启时，继续仍遵循原有范围。
 
-`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。切换模式或临时指定手选片段时，暂停使用的连线仍存于配置。恢复相应模式或清空手选列表后，连线重新参与校验和调度。删除来源节点时也会清除暂停使用的连线。
+`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`ref_sources` 与 `extra_ref_sources` 收集参考图时：`asset_input` 广播全部已绑定素材；`web_asset_fetch` 带 `scene_index` 时按镜头匹配（缺镜轮询），无 `scene_index` 时全局广播；`image_gen` 仅产出单张完整图片时（含无 `scenes_from`、`max_scenes=1`、`scene_index=k` 或单图 `bind_rounds`）广播给全部镜头，多镜产出时严格按 `scene_index` 匹配且不以第 1 镜替补缺镜。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。切换模式或临时指定手选片段时，暂停使用的连线仍存于配置。恢复相应模式或清空手选列表后，连线重新参与校验和调度。删除来源节点时也会清除暂停使用的连线。
 
 ## 创作助手接口
 

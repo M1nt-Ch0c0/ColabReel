@@ -12,7 +12,7 @@ import { OffloadField } from '../../ui/OffloadField'
 import { Field, Slider, Toggle } from '../../ui/Overlay'
 import { AGENT_COPY as C } from './agentCopy'
 import { AssetInputs, GalleryItems, type DraftFiles, type RunAction } from './WorkflowAssets'
-import { accepts, activeFields, autoChainEnabled, normalizeMultiSource, PORT_LABELS, setSource } from './workflowGraph'
+import { accepts, activeFields, autoChainEnabled, hasTemplateExpr, normalizeMultiSource, PORT_LABELS, setSource } from './workflowGraph'
 import type { StepUpdate } from './workspace/workflowTypes'
 
 type ConfigUpdater = WfStep['config'] | ((prevConfig: WfStep['config']) => WfStep['config'])
@@ -252,8 +252,21 @@ function loraRows(raw: unknown): Lora[] {
   })
 }
 
-function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
+function Generation({ config, patch, video, steps, disabled }: FieldProps & { video: boolean; steps?: WfStep[]; disabled: boolean }) {
   const limits = useStore(s => s.cfg?.limits)
+  const hasScenesSource = !video && Boolean(String(config.scenes_from || '').trim())
+  const upstreamScript = hasScenesSource && config.scene_index == null
+    ? steps?.find(
+      s => s.id === config.scenes_from
+        && s.type === 'llm_script'
+        && s.enabled
+        && (s.config.output_format || 'storyboard') !== 'text',
+    )
+    : undefined
+  const scriptScenes = typeof upstreamScript?.config.scene_count === 'number' ? upstreamScript.config.scene_count : undefined
+  const maxScenesVal = typeof config.max_scenes === 'number' ? config.max_scenes : 8
+  const truncatesScript = scriptScenes !== undefined && maxScenesVal < scriptScenes
+
   return (
     <>
       {video ? (
@@ -264,6 +277,21 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
           <Field label="提示词模板">
             <textarea rows={2} value={config.prompt_template} onChange={e => patch({ prompt_template: e.target.value })} />
           </Field>
+          {hasScenesSource && config.scene_index == null && (
+            <Field label={C.nodeFields.maxScenesLabel}>
+              <Slider label={C.nodeFields.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
+            </Field>
+          )}
+          {truncatesScript && (
+            <div className="warnbox node-field-warn" role="status">
+              <span>{C.nodeFields.maxScenesTruncate(maxScenesVal, scriptScenes)}</span>
+              {!disabled && (
+                <button type="button" className="btn sm" onClick={() => patch({ max_scenes: scriptScenes })}>
+                  {C.nodeFields.syncMaxScenes(scriptScenes)}
+                </button>
+              )}
+            </div>
+          )}
         </>
       )}
       <div className="field">
@@ -272,7 +300,13 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
       </div>
       <RuntimeField value={config.runtime_endpoint || ''} change={runtime_endpoint => patch({ runtime_endpoint })} />
       <details className="fold node-sampling">
-        <summary>尺寸与采样 · {config.steps} 步 · CFG {config.cfg}</summary>
+        <summary>
+          {C.nodeFields.samplingSummary(
+            config.steps,
+            config.cfg,
+            !video && config.scene_index == null ? maxScenesVal : undefined,
+          )}
+        </summary>
         <div className="g2">
           {(['width', 'height'] as const).map((key, i) => {
             const currentValue = typeof config[key] === 'number' ? config[key] : undefined
@@ -310,9 +344,11 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
             <Field label="提示词前缀">
               <input type="text" value={config.prompt_prefix || ''} onChange={e => patch({ prompt_prefix: e.target.value })} />
             </Field>
-            <Field label="最多镜头">
-              <Slider label="最多镜头" min={1} max={8} value={config.max_scenes} onChange={max_scenes => patch({ max_scenes })} />
-            </Field>
+            {(!hasScenesSource || config.scene_index != null) && (
+              <Field label={C.nodeFields.maxScenesLabel}>
+                <Slider label={C.nodeFields.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
+              </Field>
+            )}
           </>
         )}
         {video && (
@@ -345,8 +381,9 @@ function Generation({ config, patch, video }: FieldProps & { video: boolean }) {
   )
 }
 
-export function NodeFields({ step, disabled, onUpdateStep, run, local, onAct }: {
+export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, onAct }: {
   step: WfStep
+  steps?: WfStep[]
   disabled: boolean
   onUpdateStep: (updater: StepUpdate) => void
   run?: WfRun
@@ -411,14 +448,36 @@ export function NodeFields({ step, disabled, onUpdateStep, run, local, onAct }: 
         </>
       )
       break
-    case 'web_asset_fetch':
+    case 'web_asset_fetch': {
+      const rawUrl = String(config.url || '').trim()
+      const hasUrl = Boolean(rawUrl) && !hasTemplateExpr(rawUrl)
+      const hasScenes = Boolean(String(config.scenes_from || '').trim())
+      const queryLabel = hasScenes && !hasUrl ? C.nodeFields.webFallbackQueryLabel : C.nodeFields.webQueryLabel
+      const queryHint = hasUrl
+        ? C.nodeFields.webQueryIgnoredByUrl
+        : hasScenes
+          ? C.nodeFields.webQueryFallbackHint
+          : C.nodeFields.webQueryActiveHint
+      const urlHint = hasUrl ? C.nodeFields.webUrlActiveHint : C.nodeFields.webUrlHint
       body = (
         <>
-          <Field label="搜索词">
+          <p className="help node-source-mode">
+            {hasUrl
+              ? C.nodeFields.webSourceModeUrl
+              : hasScenes
+                ? C.nodeFields.webSourceModeScenes
+                : C.nodeFields.webSourceModeQuery}
+          </p>
+          <Field label={queryLabel} hint={queryHint}>
             <input type="text" value={config.search_query || ''} onChange={e => patch({ search_query: e.target.value })} />
           </Field>
-          <Field label="目标网页">
-            <input type="url" placeholder="粘贴网址" value={config.url || ''} onChange={e => patch({ url: e.target.value })} />
+          {hasScenes && !hasUrl && !disabled && (
+            <button type="button" className="btn sm ghost" onClick={() => patch({ scenes_from: '' })}>
+              {C.nodeFields.webUseQueryOnly}
+            </button>
+          )}
+          <Field label={C.nodeFields.webUrlLabel} hint={urlHint}>
+            <input type="url" placeholder={C.nodeFields.webUrlPlaceholder} value={config.url || ''} onChange={e => patch({ url: e.target.value })} />
           </Field>
           <Field label="最多张数">
             <Slider label="最多张数" min={1} max={6} value={config.max_images} onChange={max_images => patch({ max_images })} />
@@ -427,6 +486,7 @@ export function NodeFields({ step, disabled, onUpdateStep, run, local, onAct }: 
         </>
       )
       break
+    }
     case 'h3_prompt':
       body = (
         <>
@@ -437,7 +497,7 @@ export function NodeFields({ step, disabled, onUpdateStep, run, local, onAct }: 
       break
     case 'image_gen':
     case 'video_gen':
-      body = <Generation config={config} patch={patch} video={step.type === 'video_gen'} />
+      body = <Generation config={config} patch={patch} video={step.type === 'video_gen'} steps={steps} disabled={disabled} />
       break
     case 'video_stitch':
       body = (

@@ -62,13 +62,18 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
     scenes_from = str(cfg.get("scenes_from") or "").strip()
     scenes = get_scenes(run, scenes_from)
     target_scene = normalize_scene_index(cfg.get("scene_index"))
-    max_scenes = safe_int(cfg.get("max_scenes"), 6, low=1, high=8)
+    max_scenes = safe_int(cfg.get("max_scenes"), 8, low=1, high=8)
     if target_scene is not None:
         if scenes:
             scenes = select_scenes(scenes, target_scene)
         else:
             scenes = [{"index": target_scene, "title": f"镜头 {target_scene}", "keyframe_prompt": run.get("topic") or ""}]
     elif scenes:
+        if len(scenes) > max_scenes:
+            engine._append_run_log(
+                run,
+                f"步骤「{step['name']}」的 max_scenes={max_scenes} 小于上游分镜数（{len(scenes)}），仅处理前 {max_scenes} 镜",
+            )
         scenes = scenes[:max_scenes]
     else:
         scenes = [{"index": 1, "title": "单张关键帧", "keyframe_prompt": run.get("topic") or ""}]
@@ -85,7 +90,6 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             raise StepCanceled()
         sc_idx = target_scene if target_scene is not None else safe_int(sc.get("index"), pos, low=1)
         scene_key = f"{pos}:{sc_idx}"
-        engine._set_step_progress(run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}")
         ctx = template_ctx(run, {"scene": sc})
         prompt = render_template(prompt_tpl, ctx).strip()
         if prefix:
@@ -129,11 +133,22 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
         rid, seed_val, attach_job_id = reconcile_scene_job(
             engine, prev_entry, expected_kind="image", fingerprint=fp,
         )
-        if rid is None:
+        completed_entry: dict[str, Any] | None = None
+        if rid is not None:
+            engine._append_run_log(run, f"复用已完成关键帧 {pos}/{len(scenes)}（#{rid}），跳过重算")
+            if isinstance(prev_entry, dict):
+                completed_entry = {**prev_entry, "round_id": rid, "scene_index": sc_idx, "fingerprint": fp, "seed": seed_val}
+        else:
             if attach_job_id is not None:
                 job_id = attach_job_id
+                engine._set_step_progress(
+                    run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}", active_job_id=job_id
+                )
             else:
                 reserved_job_id = "j" + secrets.token_hex(12)
+                engine._set_step_progress(
+                    run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}", active_job_id=reserved_job_id
+                )
                 reservation = {
                     "job_id": reserved_job_id,
                     "round_id": None,
@@ -146,16 +161,20 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
                         raise StepCanceled()
                 existing_jobs[scene_key] = dict(reservation)
                 job_id = _enqueue_preallocated_image(engine.studio, reserved_job_id, payload, ref_blobs)
-                if job_id != reserved_job_id and hasattr(engine, "_record_step_scene_job"):
-                    updated_res = {**reservation, "job_id": job_id}
-                    try:
-                        if engine._record_step_scene_job(run["id"], step["id"], scene_key, updated_res) is False:
+                if job_id != reserved_job_id:
+                    engine._set_step_progress(
+                        run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}", active_job_id=job_id
+                    )
+                    if hasattr(engine, "_record_step_scene_job"):
+                        updated_res = {**reservation, "job_id": job_id}
+                        try:
+                            if engine._record_step_scene_job(run["id"], step["id"], scene_key, updated_res) is False:
+                                _best_effort_cancel(engine.studio, job_id)
+                                raise StepCanceled()
+                        except BaseException:
                             _best_effort_cancel(engine.studio, job_id)
-                            raise StepCanceled()
-                    except BaseException:
-                        _best_effort_cancel(engine.studio, job_id)
-                        raise
-                    existing_jobs[scene_key] = updated_res
+                            raise
+                        existing_jobs[scene_key] = updated_res
             done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
             if done.get("status") == "canceled":
                 raise JobCanceled()
@@ -163,13 +182,7 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
                 raise RuntimeError(f"第 {pos} 镜关键帧生成失败：{done.get('error') or done.get('status')}")
             rid = str(done["round_id"])
             seed_val = done.get("seed")
-            if hasattr(engine, "_record_step_scene_job"):
-                engine._record_step_scene_job(
-                    run["id"],
-                    step["id"],
-                    scene_key,
-                    {"job_id": job_id, "round_id": rid, "scene_index": sc_idx, "fingerprint": fp, "seed": seed_val},
-                )
+            completed_entry = {"job_id": job_id, "round_id": rid, "scene_index": sc_idx, "fingerprint": fp, "seed": seed_val}
         round_ids.append(rid)
         items.append({
             "scene_index": sc_idx,
@@ -179,5 +192,22 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             "ref_count": len(ref_blobs),
             "seed": seed_val,
         })
+        partial_out = (
+            {
+                "items": items,
+                "round_ids": round_ids,
+                "count": len(items),
+                "partial": True,
+                "completed": len(items),
+                "total": len(scenes),
+            }
+            if len(scenes) > 1 and pos < len(scenes)
+            else None
+        )
+        if completed_entry is not None and hasattr(engine, "_record_step_scene_job"):
+            if partial_out is not None:
+                engine._record_step_scene_job(run["id"], step["id"], scene_key, completed_entry, partial_output=partial_out)
+            elif prev_entry != completed_entry:
+                engine._record_step_scene_job(run["id"], step["id"], scene_key, completed_entry)
 
     return {"items": items, "round_ids": round_ids, "count": len(items)}

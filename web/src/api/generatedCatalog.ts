@@ -53,7 +53,10 @@ export const GENERATED_STEP_CATALOG = [
           "llm_script"
         ],
         "multiple": false,
-        "active_when": null
+        "active_when": {
+          "field": "url",
+          "empty": true
+        }
       }
     },
     "template_fields": [
@@ -91,7 +94,7 @@ export const GENERATED_STEP_CATALOG = [
       "height": 768,
       "steps": 35,
       "cfg": 5,
-      "max_scenes": 6,
+      "max_scenes": 8,
       "loras": []
     },
     "input_ports": {
