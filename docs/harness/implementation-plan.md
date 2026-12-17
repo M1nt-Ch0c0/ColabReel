@@ -57,32 +57,32 @@
 所有工具在 `hello_ack` 握手时按固定顺序静态下发，不依赖两跳动态发现：
 
 ### A. 上下文与目录（2）
-1. `studio_read_context` — 读取当前工作区（`workflow | image | video`）、活动运行/草稿、选中步骤/镜头、独立创作台草稿摘要、参考槽摘要与当前修订号。
-2. `studio_get_catalog` — 按分区（`image | video | comfy | limits | nodes`）读取合法模型、视频模式、卸载模式与参数边界。
+1. `studio_read_context` — 读取当前工作区（`workflow | image | video`）、活动运行/草稿、工作流步骤摘要与 `held_gpus`、`agent_settings`、选中步骤/镜头、独立创作台草稿摘要、参考槽摘要与当前修订号。
+2. `studio_get_catalog` — 支持 `section`（含 `all`）或 `sections[]` 批量查询 `image | video | comfy | limits | nodes`，暴露合法模型、`size_presets`、视频模式、卸载模式、`h3_precisions`、`frame_alignment`/`frame_presets`、`video_tasks` 与工作流上下界。
 
 ### B. 工作流、模板与运行（9）
-3. `studio_list_templates` — 列出内置与自定义工作流模板摘要。
-4. `studio_manage_template` — `op: "save" | "delete"`，保存或删除自定义模板（自动剔除运行专属 `asset_files`，保护内置模板）。
+3. `studio_list_templates` — 列出内置与自定义工作流模板摘要及各模板的 `steps` 拓扑摘要。
+4. `studio_manage_template` — `op: "save" | "delete"`，保存（支持覆盖 `name`/`description`）或删除自定义模板（自动剔除运行专属 `asset_files`，保护内置模板）。
 5. `studio_list_runs` — 列出工作流运行与草稿摘要（含进度、状态、成片 ID）。
-6. `studio_create_draft` — 从模板或定义创建持久化草稿（支持 `request_id` 幂等）。
+6. `studio_create_draft` — 从模板、工作流定义或当前草稿创建持久化运行记录（支持 `request_id` 幂等；未保存草稿页自动复用 `draft_id` 并承接会话与活动编辑视图）。
 7. `studio_read_workflow` — 读取当前工作流主题、变量、步骤列表、选中步骤状态与有界产出摘要。
-8. `studio_list_nodes` — 列出节点目录或查询单个 `step_type` 的配置字段与默认值。
-9. `studio_edit_workflow` — 原子暂存 `operations[]`（`set_topic` / `rename_workflow` / `add_step` / `update_step` / `move_step` / `remove_step` / `set_variable` / `remove_variable`），完整支持 `video_from`、`video_round_id`、`video_task`、`last_frame_round_id`、`offload_mode`、`position` 与严格类型/范围校验。
-10. `studio_validate_workflow` — 运行前干跑预检：上游连线（含 `video_from`）、缺失素材、未定义 `{{vars.*}}` 引用与受影响步骤。
-11. `studio_manage_run_assets` — `op: "list" | "bind_rounds" | "remove"`，查询/绑定画廊作品编号到 `asset_input` 或移除运行素材。
+8. `studio_list_nodes` — 空参数 `{}` 一次返回全部 7 类节点的完整定义（含 `name`、`default_config`、`input_ports`、`config_options`、`config_notes`），也支持 `step_type`、`step_types` 筛选或 `detail="summary"` 仅看摘要。
+9. `studio_edit_workflow` — 原子编辑 `operations[]`（最多 64 项：`set_topic` / `set_description` / `rename_workflow` / `add_step` / `update_step` / `move_step` / `remove_step` / `set_variable` / `remove_variable`），已保存运行立即落盘持久化，完整支持 `video_from`、`video_round_id`、`video_task`、`last_frame_round_id`、`offload_mode`、`h3_precision`、`position`、H3 `num_frames` `17*n+5` 对齐与严格类型/范围校验。
+10. `studio_validate_workflow` — 运行前干跑预检：上游连线（含 `video_from`）、缺失素材、未定义 `{{vars.*}}` 引用、MiniMax-H3 `num_frames` `17*n+5` 对齐、`h3_prompt`/`video_gen` 帧数一致性警告与受影响步骤。
+11. `studio_manage_run_assets` — `op: "list" | "bind_rounds" | "remove"`，查询/绑定画廊作品编号到 `asset_input` 或 `image_gen` 步骤，或移除运行素材。
 
 ### C. 逐镜读写、改写与执行控制（6）
 12. `studio_read_shots` — 读取 `llm_script`（`scenes`）与 `h3_prompt`（`items`）的镜头列表，每镜含稳定 `shot_id`、`generation`、字段版本、关联关键帧/片段编号。
-13. `studio_rewrite_prompt` — 调用 `Studio.write_prompt_rich` 为指定镜头（`keyframe_prompt` / `video_prompt`）或独立创作台提示词生成候选稿，落库为持久化 `proposal`（返回 `proposal_id`、`before`、`after`、`references_used`、`readset`、`writeset`），与节点内「AI 改写」按钮完全共用同一服务。
+13. `studio_rewrite_prompt` — 两段式提示词改写：先传 `instruction`（及可选 `target`/`run_id`/`step_id`/`shot_ids`/`field`/`reference_round_ids`）读取当前素材、附图与官方写作规范并拿到 `plan_id`，再提交 `plan_id` 与有序 `texts` 生成持久化 `proposal` 候选卡（与节点内「AI 改写」共享同一提案与 CAS 服务）。
 14. `studio_apply_shot_edits` — 按 `proposal_id` 或显式逐镜字段补丁写回镜头输出，支持 `atomicity: "all" | "per_shot"` 与字段级 CAS，返回 `applied`、`conflicts`、`undo_id`。
 15. `studio_undo_change` — 按 `undo_id` 撤销最近一次字段写回（校验目标字段当前版本未再被修改）。
-16. `studio_request_run` — 向界面提交启动/继续/单步重试运行请求（交付前按最终草稿复检目标步骤与启用状态，由用户在界面确认执行）。
-17. `studio_run_status` — `op: "watch" | "cancel"`，查询运行进度与增量日志，或停止指定运行（由 `studio_watch_run` 与 `studio_cancel_run` 归并，总计 **26 个**静态创作工具）。
+16. `studio_request_run` — 向界面提交启动/继续/单步重试运行请求（交付前按最终草稿复检目标步骤与启用状态；若助手界面开启 `auto_confirm` 且满足 `auto_confirm_held_only`，传 `auto_confirm=true` 可直接启动）。
+17. `studio_run_status` — `op: "watch" | "cancel"`，查询运行进度与增量日志，支持 `wait_until`（`terminal | paused_or_terminal | changed`）与 `timeout_ms` 阻塞等待状态变化，或停止指定运行（由 `studio_watch_run` 与 `studio_cancel_run` 归并，总计 **26 个**静态创作工具）。
 
 ### D. 作品库、参考图与媒体编辑（5）
-18. `studio_find_assets` — 按 `query`、`kind`、`starred`、`offset`、`limit` 检索作品库，返回有界摘要。
+18. `studio_find_assets` — 按 `query`、`kind`、`starred`、`round_ids`、`created_after`、`created_before`、`offset`、`limit`（最多 50）检索作品库，返回有界摘要。
 19. `studio_inspect_asset` — 按 `round_id`（保留前导零）读取单件作品白名单元数据、尺寸/时长、来源关系与生成参数。
-20. `studio_edit_media` — `op: "crop" | "extract_frame" | "clip_video"`，复用 `draw_studio.media` 执行裁图、取帧、裁段并返回新作品 `round_id`。
+20. `studio_edit_media` — `op: "crop" | "extract_frame" | "clip_video"`，复用 `draw_studio.media` 执行裁图、取帧、裁段（`end_s > 0`）并返回新作品 `round_id`。
 21. `studio_prepare_mask` — 校验并持久化局部重绘蒙版句柄 `mask_id`（`source_id` + 归一化笔迹），或返回打开画笔选区弹层的 UI 引导。
 22. `studio_references` — `op: "read" | "use_round" | "remove" | "clear"`，读取/绑定/移除/清空首帧、尾帧、视频参考与有序参考图（保持白模动作人设图顺序语义）。
 
@@ -92,8 +92,8 @@
 25. `studio_generation` — `op: "edit_composer" | "prepare" | "submit_image" | "submit_video"`：
     - `edit_composer`：向前端独立创作台提交参数修改提案（由前端应用到 Zustand `draft`）；
     - `prepare`：调用 `normalize_job` 做参数归一化与输入校验；
-    - `submit_image` / `submit_video`：冻结参考图/尾帧/视频/蒙版快照，按 `idempotency_key` 创建 `awaiting_approval` 状态的 `Operation`，返回 `operation_id` 供用户在界面一键确认入队（避免模型未经确认直接扣卡）。
-26. `studio_jobs` — `op: "list" | "read" | "cancel" | "retry" | "watch"`，查看队列/单条任务/操作账本进度，支持 `watch` 阻塞等待任务变化（用户取消返回 `turn_stopped`），按精确 `job_id` 取消排队或运行中任务（在 `Studio._lock` 内校验目标 `job_id`），按冻结快照重试失败任务。
+    - `submit_image` / `submit_video`：冻结参考图/尾帧/视频/蒙版快照，按 `idempotency_key`（已取消同键可重提）创建 `Operation`，支持 `retry_once=true`（失败后自动重试一次）及在助手开启自动确认时传 `auto_confirm=true` 直接入队，否则返回 `awaiting_approval` 确认卡。
+26. `studio_jobs` — `op: "list" | "read" | "cancel" | "retry" | "watch"`，支持按 `limit`/`offset`/`status` 分页筛选队列与操作账本、支持 `watch`（`wait_until` + `timeout_ms`）阻塞等待任务变化（用户取消返回 `turn_stopped`）、按精确 `job_id` 取消排队或运行中任务（在 `Studio._lock` 内校验目标 `job_id`）、按冻结快照重试失败/已取消操作（助手开启自动确认时支持 `auto_confirm=true` 直接重试）。
 
 > 注：连同上面拆分共 **26 个静态创作工具**，零运维工具，与 `draw_studio/workflows/tool_schema.py:TOOLS`（经 `draw_studio/workflows/agent_tools.py` 导出）一一对应。
 

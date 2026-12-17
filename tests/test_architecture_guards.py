@@ -317,8 +317,74 @@ def test_a02_openapi_wire_contract(architecture):
 # ---------------------------------------------------------------------------
 # A03 — Retired Surface Absent & Skill/Doc Tool Registry Parity
 # ---------------------------------------------------------------------------
+def _unwrap_pydantic_prop(prop: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
+    if "$ref" in prop:
+        prop = defs.get(prop["$ref"].rsplit("/", 1)[-1], prop)
+    if "anyOf" in prop:
+        non_null = [b for b in prop["anyOf"] if b.get("type") != "null"]
+        if len(non_null) == 1:
+            merged = dict(_unwrap_pydantic_prop(non_null[0], defs))
+            for k, v in prop.items():
+                if k != "anyOf":
+                    merged.setdefault(k, v)
+            return merged
+    return prop
+
+
+def _check_schema_matches_pydantic(
+    label: str,
+    tool_schema: dict[str, Any],
+    model_cls: type[BaseModel],
+    violations: list[str],
+    *,
+    allowed_extra: frozenset[str] = frozenset(),
+    allowed_unrequired: frozenset[str] = frozenset(),
+) -> None:
+    model_schema = model_cls.model_json_schema()
+    defs = model_schema.get("$defs", {})
+    model_props = model_schema.get("properties", {})
+    tool_props = tool_schema.get("properties", {})
+    if missing := sorted(set(model_props) - set(tool_props)):
+        violations.append(f"A03 {label}: missing properties from {model_cls.__name__}: {missing}")
+    if extra := sorted(set(tool_props) - set(model_props) - set(allowed_extra)):
+        violations.append(f"A03 {label}: undocumented extra properties vs {model_cls.__name__}: {extra}")
+    if missing_req := sorted(set(model_schema.get("required") or ()) - set(tool_schema.get("required") or ()) - set(allowed_unrequired)):
+        violations.append(f"A03 {label}: missing required fields from {model_cls.__name__}: {missing_req}")
+    for name, raw_p in model_props.items():
+        if name not in tool_props:
+            continue
+        t, p = tool_props[name], _unwrap_pydantic_prop(raw_p, defs)
+        if "enum" in p and set(t.get("enum") or ()) != set(p["enum"]):
+            violations.append(f"A03 {label}.{name}: enum drift tool={sorted(t.get('enum') or ())} vs pydantic={sorted(p['enum'])}")
+        if "pattern" in p and t.get("pattern") != p["pattern"]:
+            violations.append(f"A03 {label}.{name}: pattern drift tool={t.get('pattern')!r} vs pydantic={p['pattern']!r}")
+        if "exclusiveMinimum" in p:
+            gt, t_gt, t_ge = p["exclusiveMinimum"], t.get("exclusiveMinimum"), t.get("minimum")
+            if not ((t_gt is not None and t_gt >= gt) or (t.get("type") == "integer" and t_ge is not None and t_ge > gt)):
+                violations.append(f"A03 {label}.{name}: requires exclusiveMinimum>{gt}, got {t!r}")
+        if "minimum" in p and not ((t.get("minimum") is not None and t["minimum"] >= p["minimum"]) or (t.get("exclusiveMinimum") is not None and t["exclusiveMinimum"] >= p["minimum"])):
+            violations.append(f"A03 {label}.{name}: requires minimum>={p['minimum']}, got {t!r}")
+        for key, op_lt in (("maximum", False), ("minLength", True), ("maxLength", False), ("minItems", True), ("maxItems", False)):
+            if key in p:
+                tv = t.get(key)
+                if tv is None or (tv < p[key] if op_lt else tv > p[key]):
+                    violations.append(f"A03 {label}.{name}: requires {key}{'>=' if op_lt else '<='}{p[key]}, got {t!r}")
+        if isinstance(p.get("items"), dict):
+            pi = _unwrap_pydantic_prop(p["items"], defs)
+            ti = t.get("items") if isinstance(t.get("items"), dict) else {}
+            if "pattern" in pi and ti.get("pattern") != pi["pattern"]:
+                violations.append(f"A03 {label}.{name}[]: item pattern drift {ti.get('pattern')!r} vs {pi['pattern']!r}")
+            if "enum" in pi and set(ti.get("enum") or ()) != set(pi["enum"]):
+                violations.append(f"A03 {label}.{name}[]: item enum drift {sorted(ti.get('enum') or ())} vs {sorted(pi['enum'])}")
+
+
 def test_a03_retired_surface_absent(architecture):
-    from draw_studio.workflows.agent_tools import TOOLS
+    from draw_studio.colab.memory_planner import PRECISIONS
+    from draw_studio.generation.catalog import IMAGE_SIZES, STUDIO_BUILTIN_PRESETS, VIDEO_FPS, is_h3_frames_aligned
+    from draw_studio.workflows.agent_tools import CATALOG, CONFIG_OPTIONS, EDIT_OPS_MAX, OP_SCHEMA, OPERATIONS, TOOLS
+    from draw_studio.workflows.creative_service import GenerationSpec, JobAction, LibraryAction, MediaEdit, ReferencesAction, VideoTask
+    from draw_studio.workflows.definitions import BUILTIN_WORKFLOWS, STEP_CATALOG
+    from draw_studio.workflows.shot_service import RewriteInput, ShotEdit
 
     violations: list[str] = []
     registered_paths = {ctx.path for ctx in architecture["routes"]}
@@ -379,6 +445,71 @@ def test_a03_retired_surface_absent(architecture):
             violations.append(
                 f"A03 docs/harness/tool-catalog.md omits registered tools: {missing_doc[:15]}"
             )
+
+    impl_plan = DOCS_DIR / "harness" / "implementation-plan.md"
+    if impl_plan.is_file() and "Studio.write_prompt_rich" in impl_plan.read_text(encoding="utf-8"):
+        violations.append("A03 docs/harness/implementation-plan.md retains stale Studio.write_prompt_rich description")
+
+    # Schema <-> Pydantic validator parity (never silently skip missing properties).
+    _check_schema_matches_pydantic("studio_edit_media", TOOLS["studio_edit_media"][1], MediaEdit, violations)
+    _check_schema_matches_pydantic("studio_references", TOOLS["studio_references"][1], ReferencesAction, violations)
+    _check_schema_matches_pydantic("studio_library_actions", TOOLS["studio_library_actions"][1], LibraryAction, violations)
+    _check_schema_matches_pydantic("studio_jobs", TOOLS["studio_jobs"][1], JobAction, violations)
+    _check_schema_matches_pydantic(
+        "studio_rewrite_prompt", TOOLS["studio_rewrite_prompt"][1], RewriteInput, violations,
+        allowed_extra=frozenset({"plan_id", "run_id", "step_id", "target", "texts"}),
+        allowed_unrequired=frozenset({"instruction"}),
+    )
+    _check_schema_matches_pydantic(
+        "studio_apply_shot_edits.edits[]", TOOLS["studio_apply_shot_edits"][1]["properties"]["edits"]["items"], ShotEdit, violations,
+    )
+    gen_desc = TOOLS["studio_generation"][1]["properties"]["spec"].get("description", "")
+    if missing_spec := sorted(f for f in GenerationSpec.model_fields if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(f)}(?![A-Za-z0-9_])", gen_desc)):
+        violations.append(f"A03 studio_generation.spec.description omits GenerationSpec fields: {missing_spec}")
+    if set(OP_SCHEMA["properties"]["op"]["enum"]) != set(OPERATIONS):
+        violations.append("A03 OP_SCHEMA op enum drifted from OPERATIONS keys")
+    if TOOLS["studio_edit_workflow"][1]["properties"]["operations"].get("maxItems") != EDIT_OPS_MAX:
+        violations.append("A03 studio_edit_workflow operations.maxItems drifted from EDIT_OPS_MAX")
+
+    # Catalog & node option projection parity (#104, #112, #114, #117).
+    exposed_opts: dict[str, set[str]] = {}
+    for node in CATALOG["nodes"]:
+        if not node.get("name") or node.get("name") != node.get("label"):
+            violations.append(f"A03 CATALOG['nodes'][{node.get('type')!r}] must expose matching 'name' and 'label'")
+        for key, vals in (node.get("config_options") or {}).items():
+            exposed_opts.setdefault(key, set()).update(vals)
+    for key, allowed in CONFIG_OPTIONS.items():
+        if exposed_opts.get(key) != set(allowed):
+            violations.append(f"A03 CATALOG['nodes'] config_options[{key!r}] drifted: {sorted(exposed_opts.get(key, ()))} vs {sorted(allowed)}")
+
+    if not any(s.get("width") == 1280 and s.get("height") == 768 for s in IMAGE_SIZES):
+        violations.append("A03 IMAGE_SIZES must include 1280x768")
+    if CATALOG["image"].get("size_presets") != IMAGE_SIZES:
+        violations.append("A03 CATALOG['image']['size_presets'] drifted from IMAGE_SIZES")
+
+    vcat = CATALOG["video"]
+    if {item["id"] for item in vcat.get("h3_precisions", ())} != set(PRECISIONS):
+        violations.append("A03 CATALOG['video']['h3_precisions'] drifted from PRECISIONS")
+    if vcat.get("defaults", {}).get("h3_precision") not in set(PRECISIONS):
+        violations.append("A03 CATALOG['video']['defaults'] missing valid h3_precision")
+    if not set(get_args(VideoTask)) <= set(vcat.get("video_tasks", ())):
+        violations.append("A03 CATALOG['video']['video_tasks'] omits GenerationSpec.video_task values")
+    if vcat.get("fps") != VIDEO_FPS or any(not is_h3_frames_aligned(p.get("frames")) for p in vcat.get("frame_presets", ())):
+        violations.append("A03 CATALOG['video'] fps/frame_presets misaligned")
+    req_limits = {"scene_count_max", "workflow_steps_max", "video_fps", "frames_align_step", "frames_align_offset", "frames_aligned_min", "frames_aligned_max"}
+    if missing_lim := sorted(req_limits - set(CATALOG["limits"])):
+        violations.append(f"A03 CATALOG['limits'] missing bounds: {missing_lim}")
+
+    for preset in STUDIO_BUILTIN_PRESETS:
+        if preset.get("mode") == "video" and "num_frames" in preset and not is_h3_frames_aligned(preset["num_frames"]):
+            violations.append(f"A03 STUDIO_BUILTIN_PRESETS[{preset['id']!r}] unaligned num_frames={preset['num_frames']}")
+    for node in STEP_CATALOG:
+        if node["type"] in ("h3_prompt", "video_gen") and not is_h3_frames_aligned(node["default_config"].get("num_frames")):
+            violations.append(f"A03 STEP_CATALOG[{node['type']!r}] unaligned num_frames")
+    for tpl in BUILTIN_WORKFLOWS:
+        for st in tpl.get("steps", ()):
+            if st.get("type") in ("h3_prompt", "video_gen") and "num_frames" in (st.get("config") or {}) and not is_h3_frames_aligned(st["config"]["num_frames"]):
+                violations.append(f"A03 BUILTIN_WORKFLOWS[{tpl['id']!r}].{st['id']} unaligned num_frames")
 
     assert not violations, "\n".join(violations)
 
