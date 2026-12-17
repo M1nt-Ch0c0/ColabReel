@@ -1,6 +1,8 @@
 """Creative only adapters for media, references, presets and generation."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+import copy
 import os
 import re
 from typing import Annotated, Any, Literal
@@ -9,7 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, Stri
 
 from .. import media
 from ..errors import StateConflict
-from ..generation.catalog import COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS
+from ..generation.catalog import (
+    COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_FPS, is_h3_frames_aligned, nearest_h3_frames,
+)
 from ..generation.parameters import normalize_job, normalize_loras, parse_model_link
 from .harness_errors import HarnessError, invalid_argument
 from .operation_service import MaskId, MaskInput, _read_fd_bounded, round_media
@@ -343,6 +347,26 @@ def _agent_settings(runtime) -> dict:
     return {"auto_confirm": False, "auto_confirm_held_only": True}
 
 
+def validate_h3_num_frames(num_frames: int, field: str = "spec.num_frames") -> int:
+    if not LIMITS["frames_min"] <= num_frames <= LIMITS["frames_max"]:
+        raise invalid_argument(
+            f"num_frames 须在 {LIMITS['frames_min']}–{LIMITS['frames_max']} 之间且对齐 MiniMax-H3 的 17*n + 5 规则（24 fps）",
+            field, hint="常用预设：124≈5.2s、175≈7.3s、243≈10.1s、345≈14.4s",
+        )
+    if not is_h3_frames_aligned(num_frames):
+        lo, hi = nearest_h3_frames(num_frames)
+        near = f"{lo}（{lo / VIDEO_FPS:.2f}s）" if lo == hi else f"{lo}（{lo / VIDEO_FPS:.2f}s）或 {hi}（{hi / VIDEO_FPS:.2f}s）"
+        raise invalid_argument(
+            f"num_frames={num_frames} 未对齐 MiniMax-H3 的 17*n + 5 规则（24 fps），实际推理会向上对齐到 {hi} 帧（{hi / VIDEO_FPS:.2f}s）",
+            field, hint=f"请改用对齐帧数（最接近：{near}；常用预设：124≈5.2s、175≈7.3s、243≈10.1s、345≈14.4s）",
+        )
+    return num_frames
+
+
+def _editor_lock(editor):
+    return getattr(editor, "lock", None) or nullcontext()
+
+
 def generation(editor, args):
     op = args["op"]
     if op not in ("edit_composer", "prepare", "submit_image", "submit_video"):
@@ -350,9 +374,11 @@ def generation(editor, args):
     raw_spec = args.get("spec", {})
     clear_mask = isinstance(raw_spec, dict) and "mask_id" in raw_spec and raw_spec["mask_id"] is None
     changes = GenerationSpec.model_validate(raw_spec).model_dump(exclude_none=True)
-    context = editor.composer or {}
+    with _editor_lock(editor):
+        context, workspace = copy.deepcopy(editor.composer or {}), editor.workspace
+        prior_patch, scope = copy.deepcopy(editor.composer_patch), editor.scope
     base = {k: v for k, v in context.items() if k != "revision"}
-    mode = changes.get("mode") or (editor.workspace if editor.workspace in ("image", "video") else "image")
+    mode = changes.get("mode") or (workspace if workspace in ("image", "video") else "image")
     if op in ("submit_image", "submit_video"):
         mode = op.removeprefix("submit_")
         if changes.get("mode", mode) != mode:
@@ -361,10 +387,12 @@ def generation(editor, args):
     incompatible = checked_fields & (VIDEO_FIELDS if mode == "image" else IMAGE_FIELDS)
     if incompatible:
         raise invalid_argument(f"{mode} 模式不支持这些字段", *(f"spec.{key}" for key in sorted(incompatible)))
+    if mode == "video" and "num_frames" in changes:
+        changes["num_frames"] = validate_h3_num_frames(changes["num_frames"], "spec.num_frames")
     service = editor.runtime.operations
     if op == "edit_composer":
-        if editor.workspace not in ("image", "video") or mode != editor.workspace:
-            raise invalid_argument(f"当前工作区为 {editor.workspace}，编辑创作台需要对应的图片或视频工作区",
+        if workspace not in ("image", "video") or mode != workspace:
+            raise invalid_argument(f"当前工作区为 {workspace}，编辑创作台需要对应的图片或视频工作区",
                                    "workspace", "spec.mode", hint="从对应创作台打开此会话")
         if "idempotency_key" in args:
             raise invalid_argument("只有提交生成时需要幂等键", "idempotency_key")
@@ -376,7 +404,7 @@ def generation(editor, args):
             raise invalid_argument("请用 studio_references 调整参考素材", *(f"spec.{key}" for key in sorted(refs)))
         if mask_id := changes.get("mask_id"):
             service.get_mask(mask_id)
-        prev_changes = (editor.composer_patch or {}).get("changes") or {}
+        prev_changes = (prior_patch or {}).get("changes") or {}
         if mode == "image" and "mask_id" not in changes and (changes.get("chain") is True or changes.get("has_image") is False):
             if prev_changes.get("mask_id") or ("mask_id" not in prev_changes and base.get("mask_id")):
                 clear_mask = True
@@ -399,14 +427,15 @@ def generation(editor, args):
             **({"mask_id": None} if clear_mask else {}),
             **({"chain": False} if clear_chain else {}),
         }
-        patch = {"workspace": mode, "base_revision": context.get("revision"), "changes": emitted}
-        if editor.composer_patch:
-            patch["changes"] = merge_spec(editor.composer_patch["changes"], emitted)
-        editor.composer_patch = patch
-        return {"composer_patch": patch}
+        with _editor_lock(editor):
+            patch = {"workspace": mode, "base_revision": context.get("revision"), "changes": emitted}
+            if editor.composer_patch:
+                patch["changes"] = merge_spec(editor.composer_patch["changes"], emitted)
+            editor.composer_patch = patch
+            return {"composer_patch": copy.deepcopy(patch)}
 
-    active = editor.composer_patch["changes"] if editor.composer_patch else {}
-    draft = merge_spec(base, active) if editor.workspace == mode else {}
+    active = prior_patch["changes"] if prior_patch else {}
+    draft = merge_spec(base, active) if workspace == mode else {}
     raw = merge_spec(draft, changes, {"mode": mode})
     if (clear_mask or ("mask_id" not in changes and (
             ("mask_id" in active and active["mask_id"] is None)
@@ -452,8 +481,9 @@ def generation(editor, args):
             "references": {"images": len(refs), "last": bool(last), "video": bool(video), "mask": bool(mask_id)},
         }
 
-    operation = service.create(editor.scope, args.get("idempotency_key"), normalized, mask_id, retry_once=bool(args.get("retry_once")))
-    editor.operation_ids.append(operation["operation_id"])
+    operation = service.create(scope, args.get("idempotency_key"), normalized, mask_id, retry_once=bool(args.get("retry_once")))
+    with _editor_lock(editor):
+        editor.operation_ids.append(operation["operation_id"])
     result: dict[str, Any] = {"operation": operation, "operation_id": operation["operation_id"]}
     if args.get("auto_confirm"):
         policy = _agent_settings(editor.runtime)
@@ -509,6 +539,8 @@ def jobs(editor, args: JobAction, *, cancel=None):
         keys = ("id", "status", "mode", "model", "round_id", "progress", "stage", "error", "created_at", "finished_at")
         return {k: job[k] for k in keys if k in job and job[k] not in (None, "")}
 
+    with _editor_lock(editor):
+        scope = editor.scope
     op, job_id, operation_id = args.op, args.job_id, args.operation_id
     if op == "list" and not job_id and not operation_id:
         state = studio.snapshot()
@@ -523,11 +555,11 @@ def jobs(editor, args: JobAction, *, cancel=None):
             "queue": [summary(row) for row in state["queue"]],
             "history": [summary(row) for row in history_rows],
             "history_total": history_total,
-            "operations": operations.list(editor.scope, op_limit, offset=offset, status=op_status),
+            "operations": operations.list(scope, op_limit, offset=offset, status=op_status),
         }
     if op == "cancel":
         if operation_id and not job_id:
-            operations.get(operation_id, scope=editor.scope)
+            operations.get(operation_id, scope=scope)
             canceled = operations.cancel(operation_id, reason="agent_canceled")
             return {"operation": canceled, "cancel_requested": True}
         if job_id and not operation_id:
@@ -547,7 +579,7 @@ def jobs(editor, args: JobAction, *, cancel=None):
         timeout_ms = 15_000 if args.timeout_ms is None else args.timeout_ms
 
         def snapshot_target():
-            op_rec = operations.get(operation_id, scope=editor.scope) if operation_id else operations.for_job(job_id, scope=editor.scope)
+            op_rec = operations.get(operation_id, scope=scope) if operation_id else operations.for_job(job_id, scope=scope)
             if op_rec:
                 return "operation", op_rec, op_rec["state"]
             job_rec = studio.find_job(job_id)
@@ -575,7 +607,7 @@ def jobs(editor, args: JobAction, *, cancel=None):
         )
         return {kind_key: payload, "matched": matched, "timed_out": not matched, "wait_until": wait_until}
 
-    operation = operations.get(operation_id, scope=editor.scope) if operation_id else operations.for_job(job_id, scope=editor.scope)
+    operation = operations.get(operation_id, scope=scope) if operation_id else operations.for_job(job_id, scope=scope)
     if op == "retry":
         if not operation:
             raise HarnessError("approval_required")
@@ -586,17 +618,24 @@ def jobs(editor, args: JobAction, *, cancel=None):
         if not retryable:
             raise invalid_argument("只有已失败或已取消的任务可以重试", "op")
         item_keys = [item["item_key"] for item in retryable] if job_id else None
+        denied_auto_confirm = False
         if args.auto_confirm:
             policy = _agent_settings(runtime)
             if policy.get("auto_confirm"):
                 held_only = bool(policy.get("auto_confirm_held_only", True))
                 operation = operations.retry(operation["operation_id"], item_keys, held_only=held_only)
-                editor.operation_ids.append(operation["operation_id"])
+                with _editor_lock(editor):
+                    editor.operation_ids.append(operation["operation_id"])
                 return {"operation": operation, "auto_confirmed": True, "retry_requires_approval": False}
+            denied_auto_confirm = True
         if any(item["state"] == "canceled" for item in retryable):
             operation = operations.reopen(operation["operation_id"], item_keys)
-        editor.operation_ids.append(operation["operation_id"])
-        return {"operation": operation, "retry_requires_approval": True}
+        with _editor_lock(editor):
+            editor.operation_ids.append(operation["operation_id"])
+        result: dict[str, Any] = {"operation": operation, "retry_requires_approval": True}
+        if denied_auto_confirm:
+            result.update(auto_confirmed=False, auto_confirm_denied=True, auto_confirm_reason="disabled_in_assistant")
+        return result
     if operation:
         return {"operation": operation}
     if job := studio.find_job(job_id):
@@ -610,8 +649,10 @@ def prepare_mask(editor, args):
         raise invalid_argument("需要有效的图片作品编号", "source_id")
     if "strokes" in args:
         mask = editor.runtime.operations.create_mask(MaskInput.model_validate(args))
-        editor.mask_editor = {"source_id": rid, "mask_id": mask["mask_id"]}
+        with _editor_lock(editor):
+            editor.mask_editor = {"source_id": rid, "mask_id": mask["mask_id"]}
         return mask
     round_media(editor.runtime.store, rid, "image")
-    editor.mask_editor = {"source_id": rid, "mask_id": None}
-    return {"mask_editor": editor.mask_editor}
+    with _editor_lock(editor):
+        editor.mask_editor = {"source_id": rid, "mask_id": None}
+        return {"mask_editor": dict(editor.mask_editor)}

@@ -97,13 +97,13 @@ STUDIO_BUILTIN_PRESETS = [
     {
         "id": "builtin:vid-h3-ref2va-7s",
         "builtin": True,
-        "name": "H3 多图角色参考 · 7.5s",
+        "name": "H3 多图角色参考 · 7.3s",
         "mode": "video",
         "workflow": "ref2va",
         "gpu": "H100",
         "width": 1280,
         "height": 768,
-        "num_frames": 180,
+        "num_frames": 175,
         "steps": 30,
         "cfg": 5.0,
         "auto_offload": True,
@@ -258,6 +258,14 @@ GPUS = [
     {"id": "T4", "label": "T4", "hint": "仅轻量测试"},
 ]
 IMAGE_MODELS = catalog_entries("image")
+IMAGE_SIZES = [
+    {"label": label, "width": w, "height": h}
+    for label, w, h in (
+        ("1:1", 1024, 1024), ("2:3", 768, 1152), ("3:2", 1152, 768),
+        ("3:4", 896, 1152), ("4:3", 1152, 896), ("9:16", 768, 1280),
+        ("16:9", 1280, 768), ("2:3 高清", 1024, 1536), ("3:2 高清", 1536, 1024),
+    )
+]
 VIDEO_MODELS = catalog_entries("video")
 VIDEO_WORKFLOWS = [
     {"id": "t2va", "label": "文生视频 + 音频", "needs": []},
@@ -269,6 +277,18 @@ VIDEO_OFFLOAD_MODES = [
     {"id": "component", "label": "组件级", "hint": "每次载入一个完整组件"},
     {"id": "group", "label": "逐层", "hint": "从主存或磁盘分组载入模型层"},
     {"id": "none", "label": "关闭", "hint": "模型权重常驻显存"},
+]
+VIDEO_H3_PRECISIONS = [
+    {"id": "bf16", "label": "BF16 · 原精度", "hint": "默认原精度，对应界面「允许量化」关闭", "ui_allow_quant": False},
+    {"id": "auto_int8", "label": "自动 · 允许 INT8", "hint": "显存紧张时按需启用 INT8 量化，对应界面「允许量化」开启（推荐）", "ui_allow_quant": True},
+    {"id": "int8_encoder", "label": "仅编码器 INT8", "hint": "手动仅量化编码器（退出自动规划开关）"},
+    {"id": "int8_denoiser", "label": "仅去噪器 INT8", "hint": "手动仅量化去噪器（退出自动规划开关）"},
+    {"id": "int8_both", "label": "编码器与去噪器 INT8", "hint": "手动同时量化编码器与去噪器（退出自动规划开关）"},
+]
+VIDEO_FPS, VIDEO_FRAME_ALIGN_STEP, VIDEO_FRAME_ALIGN_OFFSET = 24, 17, 5
+VIDEO_FRAME_PRESETS = [
+    {"frames": f, "label": label, "duration_s": round(f / VIDEO_FPS, 2)}
+    for f, label in ((124, "5 秒"), (175, "7 秒"), (243, "10 秒"), (345, "14 秒"))
 ]
 
 
@@ -283,9 +303,34 @@ LIMITS = {
     "prompt_max": 12000, "negative_max": 1200, "upload_max_mb": 12, "video_upload_max_mb": 64,
     "queue_max": QUEUE_MAX,
 }
+VIDEO_ALIGNED_FRAMES: tuple[int, ...] = tuple(
+    f for f in range(LIMITS["frames_min"], LIMITS["frames_max"] + 1)
+    if (f - VIDEO_FRAME_ALIGN_OFFSET) % VIDEO_FRAME_ALIGN_STEP == 0
+)
+
+
+def align_h3_frames(num_frames: int) -> int:
+    """Align frame count upward to the nearest MiniMax-H3 `17*n + 5` value within `[frames_min, frames_max]`."""
+    clamped = max(LIMITS["frames_min"], min(LIMITS["frames_max"], int(num_frames)))
+    return min(LIMITS["frames_max"], clamped + (VIDEO_FRAME_ALIGN_OFFSET - clamped) % VIDEO_FRAME_ALIGN_STEP)
+
+
+def is_h3_frames_aligned(num_frames: object) -> bool:
+    return (
+        type(num_frames) is int
+        and LIMITS["frames_min"] <= num_frames <= LIMITS["frames_max"]
+        and (num_frames - VIDEO_FRAME_ALIGN_OFFSET) % VIDEO_FRAME_ALIGN_STEP == 0
+    )
+
+
+def nearest_h3_frames(num_frames: int) -> tuple[int, int]:
+    """Return `(lower_or_equal, upper_or_equal)` aligned `17*n + 5` frame counts around `num_frames`."""
+    return max((f for f in VIDEO_ALIGNED_FRAMES if f <= num_frames), default=VIDEO_ALIGNED_FRAMES[0]), align_h3_frames(num_frames)
+
+
 DEFAULTS = {
     "image": {"width": 768, "height": 1152, "steps": 35, "cfg": 5.0, "model": DEFAULT_IMAGE_MODEL_ID},
-    "video": {"width": 1280, "height": 768, "steps": 30, "cfg": 5.0, "num_frames": 124, "workflow": "t2va", "offload_mode": "auto", "model": DEFAULT_VIDEO_MODEL_ID},
+    "video": {"width": 1280, "height": 768, "steps": 30, "cfg": 5.0, "num_frames": 124, "workflow": "t2va", "offload_mode": "auto", "h3_precision": "bf16", "model": DEFAULT_VIDEO_MODEL_ID},
     "gpu": "A100",
     "gpu_pool": ["A100"],
     "poll_rounds": 2,
