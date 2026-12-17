@@ -171,6 +171,18 @@ def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str
                 run.update(status="done", error="", pause_reason="", paused_step_id="", paused_step_ids=[])
             elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
                 run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤", paused_step_id="", paused_step_ids=[])
+            elif run["status"] == "paused":
+                prev_ids = run.get("paused_step_ids") or ([run["paused_step_id"]] if run.get("paused_step_id") else [])
+                valid_ids = normalize_paused_step_ids(norm["steps"], prev_ids, states=new_states)
+                prev_list = list(prev_ids) if isinstance(prev_ids, list) else []
+                if valid_ids != prev_list or str(run.get("paused_step_id") or "") != (valid_ids[0] if valid_ids else ""):
+                    run["paused_step_ids"] = valid_ids
+                    run["paused_step_id"] = valid_ids[0] if valid_ids else ""
+                    run["pause_reason"] = (
+                        format_pause_reason(norm["steps"], valid_ids)
+                        if valid_ids
+                        else "工作流连接已更新，继续可执行受影响的步骤"
+                    )
     return removed
 
 
@@ -426,7 +438,8 @@ class RunRepository:
                 if step["id"] not in states:
                     states[step["id"]] = pending_step()
         legacy_checkpoint = data.setdefault("paused_step_id", "")
-        data.setdefault("paused_step_ids", [legacy_checkpoint] if legacy_checkpoint else [])
+        if not isinstance(data.get("paused_step_ids"), list):
+            data["paused_step_ids"] = [legacy_checkpoint] if isinstance(legacy_checkpoint, str) and legacy_checkpoint else []
         return data
 
     def write_run(self, run: dict[str, Any], *, touch: bool = True, create: bool = False) -> Path:
@@ -551,21 +564,49 @@ class RunRepository:
         return fname, ext
 
 
+def normalize_paused_step_ids(
+    steps: list[dict[str, Any]],
+    raw_ids: Any,
+    *,
+    states: dict[str, Any] | None = None,
+) -> list[str]:
+    """Deduplicate checkpoint step IDs and order them by workflow step order."""
+    wanted = {sid for sid in (raw_ids if isinstance(raw_ids, list) else []) if isinstance(sid, str) and sid}
+    return [
+        step["id"]
+        for step in steps
+        if step["id"] in wanted
+        and (states is None or (states.get(step["id"]) or {}).get("status") == "done")
+    ]
+
+
+def format_pause_reason(steps: list[dict[str, Any]], checkpoint_ids: list[str]) -> str:
+    names = {step["id"]: str(step.get("name") or step["id"]) for step in steps}
+    targets = "、".join(f"「{names[sid]}」" for sid in checkpoint_ids if sid in names)
+    if targets:
+        return f"已在{targets}后暂停，请检查或编辑结果后继续"
+    return "所选步骤已完成，可继续执行剩余步骤"
+
+
 def finish_execution_state(
     run: dict[str, Any],
     scope: set[str],
     graph: WorkflowGraph,
     *,
     canceled: bool,
+    paused_step_ids: list[str] | None = None,
 ) -> str:
     """Compute terminal/paused status & message for `run`, mutating `run` in place."""
     from ..logs import redact_secrets
 
+    steps = run["workflow"]["steps"]
     states = run["step_states"]
+    raw_checkpoints = run.get("paused_step_ids", []) if paused_step_ids is None else paused_step_ids
+    ordered_checkpoints = normalize_paused_step_ids(steps, raw_checkpoints, states=states)
     pending = [sid for sid, state in states.items() if sid in scope and state["status"] == "pending"]
     failures = [
         f"步骤「{step['name']}」失败：{states[step['id']]['error']}"
-        for step in run["workflow"]["steps"]
+        for step in steps
         if states[step["id"]]["status"] == "error"
     ]
     skipped = {sid for sid, state in states.items() if state["status"] == "skipped"}
@@ -582,24 +623,20 @@ def finish_execution_state(
         status, message = "error", "。".join(failures)
     elif blocked:
         status, message = "error", f"以下步骤依赖已禁用的上游：{'；'.join(blocked)}"
-    elif pending and not run["pause_reason"]:
+    elif pending and not ordered_checkpoints:
         status, message = "error", f"以下步骤无法继续执行：{'、'.join(sorted(pending))}"
     elif all(s["status"] in {"done", "skipped"} for s in states.values()):
         status, message = "done", "工作流全部步骤执行完成！"
     else:
-        status, message = "paused", run["pause_reason"] or "所选步骤已完成，可继续执行剩余步骤"
-    checkpoint_ids = run.get("paused_step_ids", []) if status == "paused" else []
-    if len(checkpoint_ids) > 1:
-        names = {step["id"]: step["name"] for step in run["workflow"]["steps"]}
-        targets = "、".join(f"「{names[sid]}」" for sid in checkpoint_ids if sid in names)
-        if targets:
-            message = f"已在{targets}后暂停，请检查或编辑结果后继续"
+        status = "paused"
+        message = format_pause_reason(steps, ordered_checkpoints)
+    checkpoint_ids = ordered_checkpoints if status == "paused" else []
     message = redact_secrets(message)
     run.update(
         status=status,
         error=message if status == "error" else "",
         pause_reason=message if status == "paused" else "",
-        paused_step_id=str(run.get("paused_step_id") or "") if status == "paused" else "",
+        paused_step_id=checkpoint_ids[0] if checkpoint_ids else "",
         paused_step_ids=checkpoint_ids,
         current_step_id=None,
     )

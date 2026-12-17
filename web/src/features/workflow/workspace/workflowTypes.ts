@@ -102,15 +102,15 @@ export function pausedReviewStepIds(run?: WfRun): string[] {
   const steps = run.workflow.steps
   const isDoneStep = (id: string) =>
     steps.some(s => s.id === id) && run.step_states[id]?.status === 'done'
-  const checkpointIds = run.paused_step_ids?.filter(isDoneStep)
-  if (checkpointIds?.length) return checkpointIds
+  const checkpointIds = Array.from(new Set(run.paused_step_ids ?? [])).filter(isDoneStep)
+  if (checkpointIds.length) return checkpointIds
   if (run.paused_step_id && isDoneStep(run.paused_step_id)) {
     return [run.paused_step_id]
   }
-  const byReason = steps.find(
-    s => run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`),
-  )
-  if (byReason) return [byReason.id]
+  const byReason = steps
+    .filter(s => run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`))
+    .map(s => s.id)
+  if (byReason.length) return byReason
   const pauseDone = steps.filter(s => s.pause_after && run.step_states[s.id]?.status === 'done')
   if (pauseDone.length) {
     return [pauseDone.reduce((best, s) => {
