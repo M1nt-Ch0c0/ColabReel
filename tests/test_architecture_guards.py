@@ -1,4 +1,4 @@
-"""Fast structural architecture guard suite (A01–A09, A11–A13).
+"""Fast structural architecture guard suite (A01–A09, A11, A13).
 
 Pure Python AST, FastAPI route introspection (no lifespan), and static TS/CSS
 scanners. Zero network, database, GPU, or browser startup.
@@ -1338,28 +1338,6 @@ def test_a11_packaging_and_doc_redlines(architecture):
                     f"A11 {md.relative_to(ROOT)}:{_line_no(text, m.start())} contains unrelated 'CPA' term"
                 )
 
-    assert not violations, "\n".join(violations)
-
-
-# ---------------------------------------------------------------------------
-# A12 — Universal Source File Size Ceiling (2,000 Lines)
-# ---------------------------------------------------------------------------
-def test_a12_module_size_budgets(architecture):
-    max_lines = 2000
-    generated_files = frozenset({
-        "web/src/api/schema.d.ts",
-        "web/src/api/generatedCatalog.ts",
-    })
-    violations: list[str] = []
-    for path, src in (*architecture["py_sources"].items(), *architecture["web_sources"].items()):
-        rel = path.relative_to(ROOT).as_posix()
-        if rel in generated_files:
-            continue
-        actual = len(src.splitlines())
-        if actual > max_lines:
-            violations.append(
-                f"A12 {rel}: {actual} lines exceeds universal source file ceiling of {max_lines} lines"
-            )
     assert not violations, "\n".join(violations)
 
 

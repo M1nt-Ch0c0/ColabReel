@@ -75,7 +75,7 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
   - `main` only accepts PRs from `dev` (release promotion) or `hotfix/<slug>` (urgent fixes, then back-merge `main -> dev`).
   - Both `dev` and `main` are protected by GitHub Ruleset requiring `PR CI`. Release tags (`v*`) must point to commits on `main`.
 - **Architecture guards & linting**:
-  - Structural guards cover `A01–A09` and `A11–A13` (concurrency/lock discipline is verified via code review + concurrency regression tests rather than static AST guard; `A12` enforces a universal `<= 2000`-line ceiling on non-generated source files; `A13` enforces `draw_studio/` module layer import boundaries).
+  - Structural guards cover `A01–A09`, `A11`, and `A13` (concurrency/lock discipline is verified via code review + concurrency regression tests rather than static AST guard; `A13` enforces `draw_studio/` module layer import boundaries; keep modules cohesive by responsibility rather than enforcing a mechanical line-count ceiling).
   - Python static linting uses lightweight `ruff` (`ruff.toml`, rules `E9` + `F`).
   - Core tests run in parallel with `build` and require **no** built `web/dist` bundle. Production runtime Docker images contain Python 3.13 + FFmpeg only (**no** `node`, `npm`, or `pnpm`).
 
@@ -83,7 +83,7 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
 # Fast Python lint (E9 + Pyflakes)
 ruff check app.py draw_studio tests .github/scripts
 
-# Structural architecture guards (A01–A09, A11–A13)
+# Structural architecture guards (A01–A09, A11, A13)
 .venv/bin/python -m pytest -q tests/test_architecture_guards.py
 
 # CI scope, branch flow & sharding tests
