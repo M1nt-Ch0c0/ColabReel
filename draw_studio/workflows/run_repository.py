@@ -175,10 +175,19 @@ def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str
         affected = WorkflowGraph(norm["steps"]).descendants(changed)
         for sid in affected:
             state = new_states[sid]
+            old = old_steps.get(sid)
+            step_kind = next((st["type"] for st in norm["steps"] if st["id"] == sid), None)
             prev_output = state.get("output") or {}
             if isinstance(prev_output, dict) and prev_output.get("partial"):
                 prev_output = {k: v for k, v in prev_output.items() if k not in {"partial", "completed", "total"}}
             next_state = {**pending_step(state), "output": prev_output}
+            if (
+                old is not None
+                and old.get("type") == step_kind
+                and isinstance(state.get("scene_jobs"), dict)
+                and state["scene_jobs"]
+            ):
+                next_state["scene_jobs"] = copy.deepcopy(state["scene_jobs"])
             if prev_output and (state.get("status") != "pending" or state.get("stale")):
                 next_state["stale"] = True
             new_states[sid] = next_state

@@ -2019,14 +2019,14 @@ class StudioV3Tests(unittest.TestCase):
         """#132 & #134: Incremental partial output survives failure, step retry/cancel preserves scene_jobs,
         clear_checkpoint forces restart, offload changes keep fingerprint, and failure is logged once."""
         from draw_studio.errors import StateConflict
-        from draw_studio.workflows.steps import reconcile_scene_job, scene_job_fingerprint
+        from draw_studio.workflows.steps import legacy_video_scene_fingerprints, reconcile_scene_job, scene_job_fingerprint
 
-        # Offload/precision tuning does not invalidate scene_job_fingerprint, and legacy digests still reconcile
+        # Offload/precision tuning does not invalidate scene_job_fingerprint, and legacy digests still reconcile even after tuning
         base_payload = {"mode": "video", "prompt": "waves", "width": 1280, "height": 768, "offload_mode": "auto", "auto_offload": True, "h3_precision": "bf16"}
-        tuned_payload = {**base_payload, "offload_mode": "group", "auto_offload": False, "h3_precision": "auto_int8"}
-        new_fp = scene_job_fingerprint(base_payload)
+        tuned_payload = {**base_payload, "offload_mode": "group", "auto_offload": True, "h3_precision": "auto_int8"}
+        new_fp = scene_job_fingerprint(tuned_payload)
         legacy_fp = scene_job_fingerprint(base_payload, include_offload=True)
-        self.assertEqual(new_fp, scene_job_fingerprint(tuned_payload))
+        self.assertEqual(new_fp, scene_job_fingerprint(base_payload))
         self.assertNotEqual(new_fp, legacy_fp)
         v_legacy = self.store.save(self._make_tiny_mp4("legacy_fp.mp4"), "video", {"prompt": "waves"})
         rec_rid, _, _ = reconcile_scene_job(
@@ -2034,7 +2034,7 @@ class StudioV3Tests(unittest.TestCase):
             {"fingerprint": legacy_fp, "round_id": v_legacy, "seed": 9},
             expected_kind="video",
             fingerprint=new_fp,
-            legacy_fingerprint=legacy_fp,
+            legacy_fingerprints=legacy_video_scene_fingerprints(tuned_payload),
         )
         self.assertEqual(rec_rid, v_legacy)
 
@@ -2122,12 +2122,23 @@ class StudioV3Tests(unittest.TestCase):
             self.assertEqual(done2["status"], "done", done2["error"])
             self.assertEqual(len(submitted) - before_resume, 1)
 
-            # clear_checkpoint=True rejects while a checkpointed job is still queued/running in Studio
+            # clear_checkpoint=True rejects while a checkpointed job is still queued/running in Studio,
+            # even after a scene-selection edit (max_scenes 6 -> 8) invalidates the step
             fail_third["active"] = True
             self.wf.start_run(run["id"], from_step_id="keyframes", single_step=True)
             self._wait_run_not_running(run["id"])
             last_jid = next(iter(reversed(created_jobs)))
             created_jobs[last_jid]["status"] = "running"
+            cur_wf = self.wf.get_run(run["id"])["workflow"]
+            self.wf.update_run_config(run["id"], {
+                "workflow": {
+                    **cur_wf,
+                    "steps": [
+                        {**s, "config": {**s["config"], "max_scenes": 7}} if s["id"] == "keyframes" else s
+                        for s in cur_wf["steps"]
+                    ],
+                },
+            })
             with self.assertRaises(StateConflict):
                 self.wf.start_run(run["id"], from_step_id="keyframes", single_step=True, clear_checkpoint=True)
             created_jobs[last_jid]["status"] = "error"
@@ -2254,6 +2265,17 @@ class StudioV3Tests(unittest.TestCase):
         }
         url_res = validate_workflow(SimpleNamespace(store=self.store, workflows=self.wf), None, url_wf)
         self.assertTrue(url_res["valid"], url_res)
+
+        # Template URL ({{vars.url}}) may render empty at runtime, so scenes_from stays an active dependency
+        from draw_studio.workflows.graph import WorkflowGraph
+        tpl_url_wf = {
+            "variables": {"url": ""},
+            "steps": [
+                {"id": "script", "type": "llm_script", "enabled": True, "config": {"scene_count": 3}},
+                {"id": "web_refs", "type": "web_asset_fetch", "enabled": True, "config": {"scenes_from": "script", "url": "{{vars.url}}"}},
+            ],
+        }
+        self.assertIn("script", WorkflowGraph(tpl_url_wf["steps"]).parents["web_refs"])
 
         # 8-scene web_asset_fetch + truncation log on image_gen(max_scenes=6)
         run = self.wf.create_run({

@@ -12,7 +12,7 @@ import { OffloadField } from '../../ui/OffloadField'
 import { Field, Slider, Toggle } from '../../ui/Overlay'
 import { AGENT_COPY as C } from './agentCopy'
 import { AssetInputs, GalleryItems, type DraftFiles, type RunAction } from './WorkflowAssets'
-import { accepts, activeFields, autoChainEnabled, normalizeMultiSource, PORT_LABELS, setSource } from './workflowGraph'
+import { accepts, activeFields, autoChainEnabled, hasTemplateExpr, normalizeMultiSource, PORT_LABELS, setSource } from './workflowGraph'
 import type { StepUpdate } from './workspace/workflowTypes'
 
 type ConfigUpdater = WfStep['config'] | ((prevConfig: WfStep['config']) => WfStep['config'])
@@ -448,7 +448,8 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
       )
       break
     case 'web_asset_fetch': {
-      const hasUrl = Boolean(String(config.url || '').trim())
+      const rawUrl = String(config.url || '').trim()
+      const hasUrl = Boolean(rawUrl) && !hasTemplateExpr(rawUrl)
       const hasScenes = Boolean(String(config.scenes_from || '').trim())
       const queryLabel = hasScenes && !hasUrl ? C.nodeFields.webFallbackQueryLabel : C.nodeFields.webQueryLabel
       const queryHint = hasUrl

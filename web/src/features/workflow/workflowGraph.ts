@@ -41,6 +41,11 @@ const TEMPLATE_LABEL: Record<string, string> = {
   prompt_template: '提示词模板',
 }
 const TEMPLATE = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g
+const TEMPLATE_CHECK = /\{\{\s*[A-Za-z0-9_.-]+\s*\}\}/
+
+export function hasTemplateExpr(value: string): boolean {
+  return TEMPLATE_CHECK.test(value)
+}
 
 export const OUTPUT_LABEL: Record<StepType, string> = {
   asset_input: '素材',
@@ -75,7 +80,10 @@ export function activeFields({ type, config }: Pick<WfStep, 'type' | 'config'>, 
     if (!condition) return true
     const value = config[condition.field]
     if ('equals' in condition) return value === condition.equals
-    if (typeof value === 'string') return !value.trim()
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      return !trimmed || hasTemplateExpr(trimmed)
+    }
     return Array.isArray(value) ? value.length === 0 : !value
   })
 }

@@ -15,6 +15,7 @@ from ..graph import active_port
 from . import (
     get_scenes,
     keyframe_items,
+    legacy_video_scene_fingerprints,
     load_keyframe_blob,
     match_item_for_scene,
     reconcile_scene_job,
@@ -205,13 +206,13 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
             runtime_endpoint=cfg.get("runtime_endpoint", ""),
         )
         fp = scene_job_fingerprint(payload, ref_blobs, tail)
-        legacy_fp = (
-            scene_job_fingerprint(payload, ref_blobs, tail, include_offload=True)
+        legacy_fps = (
+            legacy_video_scene_fingerprints(payload, ref_blobs, tail)
             if isinstance(prev_entry, dict) and prev_entry.get("fingerprint") != fp
-            else None
+            else ()
         )
         rid, seed_val, attach_job_id = reconcile_scene_job(
-            engine, prev_entry, expected_kind="video", fingerprint=fp, legacy_fingerprint=legacy_fp,
+            engine, prev_entry, expected_kind="video", fingerprint=fp, legacy_fingerprints=legacy_fps,
         )
         completed_entry: dict[str, Any] | None = None
         if rid is not None:

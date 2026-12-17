@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...gallery import probe_image_dimensions
-from ...generation.catalog import LIMITS
+from ...generation.catalog import LIMITS, VIDEO_H3_PRECISIONS, VIDEO_OFFLOAD_MODES
 from ...generation.masked_edit import source_image
 from ..graph import active_port
 
@@ -355,16 +355,37 @@ def scene_job_fingerprint(
     return hasher.hexdigest()
 
 
+def legacy_video_scene_fingerprints(
+    payload: dict[str, Any],
+    ref_blobs: list[bytes] | tuple[bytes, ...] = (),
+    last_ref: bytes | None = None,
+) -> set[str]:
+    """Legacy digests (pre-offload-exclusion) across all valid offload/precision combinations."""
+    digests = {scene_job_fingerprint(payload, ref_blobs, last_ref, include_offload=True)}
+    for mode_item in VIDEO_OFFLOAD_MODES:
+        mode = mode_item["id"]
+        for prec_item in VIDEO_H3_PRECISIONS:
+            digests.add(
+                scene_job_fingerprint(
+                    {**payload, "offload_mode": mode, "auto_offload": mode != "none", "h3_precision": prec_item["id"]},
+                    ref_blobs,
+                    last_ref,
+                    include_offload=True,
+                )
+            )
+    return digests
+
+
 def reconcile_scene_job(
     engine: Any,
     prev_entry: dict[str, Any] | None,
     *,
     expected_kind: str,
     fingerprint: str,
-    legacy_fingerprint: str | None = None,
+    legacy_fingerprints: set[str] | tuple[str, ...] = (),
 ) -> tuple[str | None, Any, str | None]:
     """Return `(completed_round_id, seed, existing_job_id_to_wait)` from persisted per-scene state."""
-    accepted = {fingerprint} | ({legacy_fingerprint} if legacy_fingerprint else set())
+    accepted = {fingerprint, *legacy_fingerprints}
     if not isinstance(prev_entry, dict) or prev_entry.get("fingerprint") not in accepted:
         return None, None, None
 

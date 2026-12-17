@@ -78,7 +78,10 @@ def active_port(field: str, config: dict, kind: str | None = None) -> bool:
         return True
     value = config.get(condition["field"])
     if "empty" in condition:
-        return not value.strip() if isinstance(value, str) else not value
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return not trimmed or bool(VAR_RE.search(trimmed))
+        return not value
     return value == condition["equals"]
 
 
