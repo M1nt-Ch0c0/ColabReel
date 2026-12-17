@@ -115,5 +115,11 @@ def test_lora_reuse_and_out_of_order_model_checks(hub):
             text(".lora-result", "基础模型匹配")
             button("视频").click()
             assert css(".offload-field [role=switch]").accessible_name == "允许量化"
+            # Image LoRA must not leak into video mode; submit remains enabled until an incompatible video LoRA is added.
+            wait.until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".lora-result"))
+            assert css("button.go").is_enabled()
+            if not css(".lora-field").get_attribute("open"):
+                css(".lora-field summary").click()
+            Select(css('select[aria-label="重用最近 LoRA"]')).select_by_index(1)
             text(".lora-result", "不匹配")
             assert not css("button.go").is_enabled()

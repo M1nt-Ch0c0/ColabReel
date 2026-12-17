@@ -577,8 +577,12 @@ def test_graph_refs_label_selection_highlight_and_resizable_workflow_panels():
         drag(driver, (sx, sy), (sx + 80, sy))
         sw1 = driver.execute_script("return Math.round(arguments[0].getBoundingClientRect().width)", wf_side)
         assert sw1 >= sw0 + 60
-        launch_w = driver.execute_script("return Math.round(document.querySelector('.agent-launch').getBoundingClientRect().width)")
-        assert abs(launch_w - (sw1 - 24)) <= 4
+        launch_rect = driver.execute_script(
+            "const r = document.querySelector('.agent-launch').getBoundingClientRect();"
+            "return { left: Math.round(r.left), right: Math.round(r.right), vw: window.innerWidth }"
+        )
+        assert launch_rect["right"] >= launch_rect["vw"] - 24
+        assert launch_rect["left"] > sw1
 
         css(".agent-launch").click()
         agent = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="right"]')))
