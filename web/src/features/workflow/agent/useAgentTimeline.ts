@@ -5,7 +5,7 @@ import type { AgentSession, ErrorCode, Operation, SavedAgentExchange } from '../
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import { publishProposalStatus } from '../ProposalCard'
-import { exchangeOperationIds } from './agentHistory'
+import { exchangeOperationIds, savedProposals } from './agentHistory'
 import type { AgentAction, AgentConversationState } from './agentReducer'
 import {
   captureEditorToken, editorTokenKey, isEditorUnchanged, resolveEditorOutcome, sceneCountLabel,
@@ -222,7 +222,8 @@ interface UseAgentTimelineArgs {
   stateRef: RefObject<AgentConversationState>
   dispatch: Dispatch<AgentAction>
   operationRef: RefObject<Operation[]>
-  getActiveLocalTurnId: () => string | null
+  isLocallyOwnedTurn: (turnId: string) => boolean
+  hasActiveLocalTurn: () => boolean
   shownRef: RefObject<{ open: boolean; tab: string; drawerOpen: boolean; preview: boolean }>
   handledRemoteEditors: RefObject<Set<string>>
   setOpen: (open: boolean) => void
@@ -237,7 +238,7 @@ interface UseAgentTimelineArgs {
 
 export function useAgentTimeline({
   scopeKey, activeKey, activeKeyRef, resolvedScope, open, trackingDetached,
-  latestBinding, stateRef, dispatch, operationRef, getActiveLocalTurnId,
+  latestBinding, stateRef, dispatch, operationRef, isLocallyOwnedTurn, hasActiveLocalTurn,
   shownRef, handledRemoteEditors, setOpen, setTab, setPreview, setDrawerOpen, setUnread,
   triggerOpsSync, upsertSession, reloadSessions,
 }: UseAgentTimelineArgs) {
@@ -391,7 +392,7 @@ export function useAgentTimeline({
       initializedForKeyRef.current = targetKey
       wasWritingRef.current = pending
 
-      const hasLocalReq = !!getActiveLocalTurnId()
+      const hasLocalReq = hasActiveLocalTurn()
       if (needsOpsSync || (remoteFinished && !hasLocalReq)) {
         triggerOpsSync()
       }
@@ -434,7 +435,7 @@ export function useAgentTimeline({
       }
     }
   }, [
-    activeKey, activeKeyRef, dispatch, getActiveLocalTurnId, handledRemoteEditors, latestBinding,
+    activeKey, activeKeyRef, dispatch, handledRemoteEditors, hasActiveLocalTurn, latestBinding,
     open, operationRef, reloadSessions, resolvedScope, scopeKey, setPreview, setUnread,
     shownRef, stateRef, toast, trackingDetached, triggerOpsSync,
   ])
@@ -459,11 +460,10 @@ export function useAgentTimeline({
       return
     }
     if (payload.session_key !== activeKey) return
-    const localTurnId = getActiveLocalTurnId()
-    const isLocallyOwned = !!localTurnId && localTurnId === payload.turn_id
+    const isLocallyOwned = !!payload.turn_id && isLocallyOwnedTurn(payload.turn_id)
 
     if (payload.phase === 'started') {
-      if (!isLocallyOwned && payload.exchange) {
+      if (!isLocallyOwned && payload.exchange && !payload.exchange.background) {
         wasWritingRef.current = true
         dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: activeKey, exchange: payload.exchange })
       }
@@ -473,7 +473,9 @@ export function useAgentTimeline({
     if (payload.phase === 'delta') {
       if (isLocallyOwned) return
       if (payload.exchange) {
-        dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: activeKey, exchange: payload.exchange })
+        if (!payload.exchange.background) {
+          dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: activeKey, exchange: payload.exchange })
+        }
       } else if (payload.event) {
         const ev = payload.event
         if (ev.type === 'text_delta') {
@@ -495,8 +497,17 @@ export function useAgentTimeline({
 
     // Terminal phase: done / error / stopped
     if (isLocallyOwned) return
-    const row = payload.exchange
-    if (!row) return
+    const rawRow = payload.exchange
+    if (!rawRow || rawRow.background) return
+    const resultProposals = payload.result?.type === 'done' && Array.isArray(payload.result.proposals)
+      ? payload.result.proposals
+      : undefined
+    const row: SavedAgentExchange = resultProposals?.length
+      ? { ...rawRow, proposals: savedProposals(resultProposals, rawRow.proposals) }
+      : rawRow
+    if (resultProposals?.length) {
+      for (const proposal of resultProposals) publishProposalStatus(proposal)
+    }
     wasWritingRef.current = false
     if (row.state === 'done') seenDoneRef.current.add(row.id)
     const handoff = stateRef.current.detachedTurns[row.id]
@@ -519,8 +530,7 @@ export function useAgentTimeline({
   useStudioEvent('question', frame => {
     const q = frame.data
     if (q.session_key !== activeKey) return
-    const localTurnId = getActiveLocalTurnId()
-    if (localTurnId && localTurnId === q.turn_id) return
+    if (q.turn_id && isLocallyOwnedTurn(q.turn_id)) return
     if (q.outcome) {
       dispatch({
         type: 'RESOLVE_QUESTION',

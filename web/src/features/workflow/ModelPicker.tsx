@@ -144,24 +144,28 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
     return rows
   }, [filteredGroups])
 
+  const latestPickerDataRef = useRef({ groups, dsh, showSearch })
+  latestPickerDataRef.current = { groups, dsh, showSearch }
+
   useEffect(() => {
     if (!open) return
     if (document.activeElement instanceof HTMLElement && !pickerRef.current?.contains(document.activeElement)) {
       returnFocusRef.current = document.activeElement
     }
+    const { groups: currentGroups, dsh: currentDsh, showSearch: canSearch } = latestPickerDataRef.current
     setQuery(initialQuery)
     const q = initialQuery.trim().toLowerCase()
     const initialList: FlatOption[] = []
     if (!q) {
-      for (const g of groups) {
+      for (const g of currentGroups) {
         for (const m of g.models) {
           initialList.push({ provider: g.id, providerName: g.name, model: m.id, label: m.name || m.id })
         }
       }
     } else {
-      const matched = matchModel(groups, dsh?.routable_providers ?? [], initialQuery)
+      const matched = matchModel(currentGroups, currentDsh?.routable_providers ?? [], initialQuery)
       const matchedSet = new Set(matched.map(m => `${m.provider}::${m.model}`))
-      for (const g of groups) {
+      for (const g of currentGroups) {
         for (const m of g.models) {
           if (matchedSet.has(`${g.id}::${m.id}`)) {
             initialList.push({ provider: g.id, providerName: g.name, model: m.id, label: m.name || m.id })
@@ -170,14 +174,14 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
       }
     }
     const currentIdx = initialList.findIndex(
-      opt => opt.provider === dsh?.default_model?.provider && opt.model === dsh?.default_model?.model,
+      opt => opt.provider === currentDsh?.default_model?.provider && opt.model === currentDsh?.default_model?.model,
     )
     setActiveIndex(currentIdx >= 0 ? currentIdx : 0)
     requestAnimationFrame(() => {
-      if (showSearch) searchRef.current?.focus({ preventScroll: true })
+      if (canSearch) searchRef.current?.focus({ preventScroll: true })
       else listRef.current?.focus({ preventScroll: true })
     })
-  }, [open, initialQuery, groups, dsh?.default_model?.provider, dsh?.default_model?.model, dsh?.routable_providers, showSearch])
+  }, [open, initialQuery])
 
   useEffect(() => {
     if (activeIndex >= flatOptions.length) setActiveIndex(Math.max(0, flatOptions.length - 1))

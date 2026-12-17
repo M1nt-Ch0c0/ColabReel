@@ -2,6 +2,7 @@ import { CheckCheck } from 'lucide-react'
 import { useState } from 'react'
 import { api, ApiError } from '../../api/client'
 import type { Proposal, RunShotUpdate } from '../../api/types'
+import { now } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { AGENT_COPY as C, errorCopy } from './agentCopy'
 import { publishProposalStatus, WorkflowProposal } from './ProposalCard'
@@ -51,9 +52,9 @@ export function ProposalGroup({
     )
   }
 
-  const nowMs = Date.now()
+  const nowSec = now()
   const pendingShotProposals = proposals.filter(
-    p => p.kind !== 'composer' && p.status === 'pending' && p.expires_at * 1000 > nowMs,
+    p => p.kind !== 'composer' && p.status === 'pending' && p.expires_at > nowSec,
   )
   const visible = expanded ? proposals : proposals.slice(0, DEFAULT_VISIBLE)
   const hiddenCount = proposals.length - visible.length

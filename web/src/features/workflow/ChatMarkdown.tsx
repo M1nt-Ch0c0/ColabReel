@@ -1,6 +1,6 @@
 import { Check, Copy } from 'lucide-react'
 import {
-  Children, Fragment, isValidElement, memo, useCallback, useEffect, useLayoutEffect,
+  Children, cloneElement, Fragment, isValidElement, memo, useCallback, useEffect, useLayoutEffect,
   useMemo, useRef, useState, type ReactElement, type ReactNode,
 } from 'react'
 import Markdown, { type Components } from 'react-markdown'
@@ -12,12 +12,22 @@ export type StageRefTarget =
   | { kind: 'round'; id: string; label: string }
   | { kind: 'shot'; n: number; label: string }
 
+const MEDIA_ORIGIN = 'https://studio.invalid'
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/ // eslint-disable-line no-control-regex
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i
+
 export function safeStudioMediaUrl(url: string): string | undefined {
   const trimmed = url.trim()
   if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) return undefined
-  if (/(?:^|\/)\.\.(?:\/|$|\?)/.test(trimmed)) return undefined
-  if (!/^\/api\/(?:rounds|workflows|reference)(?:\/|\?|$)/.test(trimmed)) return undefined
-  return trimmed
+  if (CONTROL_CHAR_RE.test(trimmed) || ENCODED_TRAVERSAL_RE.test(trimmed)) return undefined
+  try {
+    const parsed = new URL(trimmed, MEDIA_ORIGIN)
+    if (parsed.origin !== MEDIA_ORIGIN) return undefined
+    if (!/^\/api\/(?:rounds|workflows|reference)(?:\/|$)/.test(parsed.pathname)) return undefined
+    return `${parsed.pathname}${parsed.search}`
+  } catch {
+    return undefined
+  }
 }
 
 function safeMarkdownUrl(url: string, key?: string): string {
@@ -161,13 +171,7 @@ function renderStageChips(
     const tag = (node as ReactElement).type
     if (tag === 'code' || tag === 'pre' || tag === 'a' || tag === 'button') return node
     if (node.props.children === undefined) return node
-    return {
-      ...node,
-      props: {
-        ...node.props,
-        children: renderStageChips(node.props.children, onStageRef, knownRoundIds),
-      },
-    }
+    return cloneElement(node, undefined, renderStageChips(node.props.children, onStageRef, knownRoundIds))
   }
   return node
 }

@@ -23,6 +23,7 @@ import { LoraField } from '../../ui/LoraField'
 import { useDismissiblePopover } from '../../ui/useDismissiblePopover'
 import type { Draft } from '../../store/store'
 import { WorkflowAgent } from '../workflow/WorkflowAgent'
+import { commitRemoteWorkflowRun } from '../workflow/workspace/useRunSaveQueue'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
 import '../workflow/workbench.css'
 import './composer.css'
@@ -66,7 +67,7 @@ function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video';
     openRun: async id => {
       try {
         const { run } = await api.wf.run(id)
-        useStore.getState().setWfRun(run)
+        commitRemoteWorkflowRun(run, { force: true })
         useStore.getState().setWorkspace('workflow')
       } catch (e) {
         useStore.getState().toast(e instanceof Error ? e.message : '打开工作流失败', 'err')

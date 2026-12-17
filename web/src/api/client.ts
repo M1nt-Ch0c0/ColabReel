@@ -191,9 +191,20 @@ async function inPromptChat<T>(scope: string | null | undefined, submit: (key?: 
 const BASE = ''
 const enc = encodeURIComponent
 
-function redirectToLoginOn401(relPath: string): void {
+const unauthorizedHandlers = new Set<() => void>()
+
+export function registerUnauthorizedHandler(handler: () => void): () => void {
+  unauthorizedHandlers.add(handler)
+  return () => { unauthorizedHandlers.delete(handler) }
+}
+
+export function redirectToLoginOn401(relPath = ''): void {
+  if (relPath === 'api/login') return
+  for (const handler of [...unauthorizedHandlers]) {
+    try { handler() } catch { /* isolate handler errors */ }
+  }
   if (typeof location === 'undefined') return
-  if (relPath === 'api/login' || location.hash.startsWith('#login?')) return
+  if (location.hash.startsWith('#login?')) return
   const view = new URLSearchParams(location.hash.slice(1))
   location.hash = view.has('monitor') ? 'login?' + view.toString() : 'login'
 }

@@ -318,7 +318,7 @@ describe('SSE event bus client and store snapshot/round/run push appliers', () =
     assert.deepEqual(received, [5, 6])
     assert.equal(bus.getLastSeq(), 6)
 
-    es.emit('reset', { seq: 10, topic: 'reset', ts: 3, data: { reason: 'overflow' } }, '10')
+    es.emit('reset', { seq: 10, topic: 'reset', ts: 3, reason: 'queue_overflow' }, '10')
     assert.equal(resets, 1)
     assert.equal(bus.getLastSeq(), 10)
 
@@ -326,6 +326,32 @@ describe('SSE event bus client and store snapshot/round/run push appliers', () =
     assert.equal(es.closed, false, 'source stays open while reset subscriber remains')
     unsub2()
     assert.equal(es.closed, true, 'source closes once all subscribers detach')
+
+    // 401 auth probe failure stops reconnect loop immediately, resets lastSeq, and triggers onUnauthorized
+    const unauthSources = []
+    let unauthorizedCalls = 0
+    let scheduledTimers = 0
+    const unauthBus = new eventsMod.StudioEventStream({
+      createEventSource: url => {
+        const s = new FakeEventSource(url)
+        unauthSources.push(s)
+        return s
+      },
+      probeAuth: async () => false,
+      onUnauthorized: () => { unauthorizedCalls++ },
+      setTimeoutFn: () => { scheduledTimers++; return 1 },
+      isHidden: () => false,
+    })
+    const off = unauthBus.subscribe('studio', () => {})
+    assert.equal(unauthSources.length, 1)
+    unauthSources[0].emit('studio', { seq: 7, topic: 'studio', ts: 4, data: { ok: 1 } }, '7')
+    assert.equal(unauthBus.getLastSeq(), 7)
+    unauthSources[0].onerror?.(new Event('error'))
+    await flush()
+    assert.equal(unauthorizedCalls, 1, '401 probe must invoke onUnauthorized once')
+    assert.equal(scheduledTimers, 0, '401 probe must NOT schedule reconnect timers')
+    assert.equal(unauthBus.getLastSeq(), null, '401 stop must clear lastSeq')
+    off()
   })
 
   test('store applyRoundEvent handles upsert/delete/restore/purge and applyStudioSnapshot syncs without selectPollInterval', () => {

@@ -61,8 +61,21 @@ interface UseAgentTurnArgs {
   upsertSession: (patch: { key: string; title?: string }) => void
   reloadSessions: () => Promise<void>
   handledRemoteEditors: RefObject<Set<string>>
+  localTurnIdsRef: RefObject<Set<string>>
   onHostDisconnected?: () => number
   onPromotedRun?: (runId: string) => void
+}
+
+const MAX_LOCAL_TURN_IDS = 64
+
+function trackLocalTurnId(set: Set<string>, turnId: string) {
+  set.delete(turnId)
+  set.add(turnId)
+  while (set.size > MAX_LOCAL_TURN_IDS) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
 }
 
 function waitCancellable(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -84,7 +97,7 @@ export function useAgentTurn({
   scopeKey, activeKeyRef, scopeReadyRef, sessionTransitioningRef, latestBinding, selected, selectedShot,
   stateRef, dispatch, busy, preview, setPreview, setInput, setUnread, shownRef,
   chatImages, rememberOperations, prunePinnedBottom, triggerOpsSync, triggerTimelineSync,
-  upsertSession, reloadSessions, handledRemoteEditors, onHostDisconnected, onPromotedRun,
+  upsertSession, reloadSessions, handledRemoteEditors, localTurnIdsRef, onHostDisconnected, onPromotedRun,
 }: UseAgentTurnArgs) {
   const toast = useStore(s => s.toast)
   const requestRef = useRef<ActiveStreamState | null>(null)
@@ -133,6 +146,7 @@ export function useAgentTurn({
     const targetKey = activeKeyRef.current
     const isCurrentSession = () => mountedRef.current && activeKeyRef.current === targetKey
     const id = requestId()
+    trackLocalTurnId(localTurnIdsRef.current, id)
     const active: ActiveStreamState = {
       controller: new AbortController(),
       id,
@@ -617,6 +631,7 @@ export function useAgentTurn({
           /* Fall through to detached reconciliation. */
         }
         detached = true
+        localTurnIdsRef.current.delete(id)
         if (isCurrentSession()) {
           dispatch({ type: 'AMEND_EXCHANGE', id, patch: { fresh: false } })
           dispatch({ type: 'TURN_DETACHED', turnId: id, handoff: active.handoff })
@@ -709,6 +724,7 @@ export function useAgentTurn({
         }
         if (shouldDetach) {
           detached = true
+          localTurnIdsRef.current.delete(id)
           if (isCurrentSession()) {
             dispatch({ type: 'AMEND_EXCHANGE', id, patch: { fresh: false } })
             dispatch({ type: 'TURN_DETACHED', turnId: id, handoff: active.handoff })
@@ -799,7 +815,7 @@ export function useAgentTurn({
     }
   }, [
     activeKeyRef, busy, chatImages, clearStopResources, dispatch, handledRemoteEditors,
-    latestBinding, onHostDisconnected, onPromotedRun, preview, prunePinnedBottom, reloadSessions, rememberOperations, scopeKey,
+    latestBinding, localTurnIdsRef, onHostDisconnected, onPromotedRun, preview, prunePinnedBottom, reloadSessions, rememberOperations, scopeKey,
     scopeReadyRef, selected, selectedShot, sessionTransitioningRef, setInput, setPreview, setUnread,
     shownRef, stateRef, toast, triggerOpsSync, triggerTimelineSync, upsertSession,
   ])

@@ -145,9 +145,17 @@ export function AgentExchangeRow({
     [blocks],
   )
   const hasTextBlock = !!blocks?.some(b => b.type === 'text' && b.text.trim())
+  const firstVisibleProposalBlockIdx = useMemo(() => {
+    if (!blocks) return -1
+    return blocks.findIndex(b => b.type === 'proposal' && proposalsById.has(b.proposal_id))
+  }, [blocks, proposalsById])
 
   const remainingQuestions = (item.questions ?? []).filter(q => !blockQuestionIds.has(q.request_id))
-  const remainingProposals = visibleProposals.filter(p => !blockProposalIds.has(p.proposal_id))
+  // When a turn emits multiple proposals inside blocks[], render them together as one ProposalGroup at the first proposal block.
+  const coalesceProposalsInBlock = visibleProposals.length > 1 && firstVisibleProposalBlockIdx >= 0
+  const remainingProposals = coalesceProposalsInBlock
+    ? []
+    : visibleProposals.filter(p => !blockProposalIds.has(p.proposal_id))
   const remainingOperations = ownedOperations.filter(op => !blockOperationIds.has(op.operation_id))
 
   return (
@@ -251,6 +259,23 @@ export function AgentExchangeRow({
             if (block.type === 'proposal') {
               const proposal = proposalsById.get(block.proposal_id)
               if (!proposal) return null
+              if (coalesceProposalsInBlock) {
+                if (index !== firstVisibleProposalBlockIdx) return null
+                return (
+                  <Fragment key="prop-group">
+                    <ProposalGroup
+                      proposals={visibleProposals}
+                      animateEntry={!!item.fresh && !preview}
+                      disabled={preview || locked || !connected || busy || binding.status === 'running'}
+                      beforeWrite={onBeforeWrite}
+                      onUpdate={onShotUpdate}
+                      onChange={onUpdateProposal}
+                      onRegenerateComposer={p => onResend(p.target.instruction, item.attachments)}
+                      onDismiss={pid => onDismissProposal(item.id, pid)}
+                    />
+                  </Fragment>
+                )
+              }
               return (
                 <Fragment key={`prop-${proposal.proposal_id}`}>
                   <ProposalGroup

@@ -547,6 +547,39 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
     assert.equal(st.exchanges[0].questions?.length, 1)
     assert.equal(st.exchanges[0].questions[0].request_id, 'q1')
 
+    // Terminal exchange rejects late incremental SSE deltas/thinking/questions and working regression
+    st = reducerMod.agentReducer(st, { type: 'AMEND_EXCHANGE', id: 't1', patch: { state: 'stale', answer: 'Final answer' } })
+    const beforeLate = st.exchanges[0]
+    st = reducerMod.agentReducer(st, { type: 'APPEND_DELTA', id: 't1', text: 'DUPLICATE' })
+    st = reducerMod.agentReducer(st, { type: 'APPEND_THINKING', id: 't1', text: 'LATE' })
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_QUESTION',
+      id: 't1',
+      batch: { request_id: 'q-late', turn_id: 't1', questions: [{ id: 'f', question: 'Late?', options: [] }], outcome: null, answers: null },
+    })
+    assert.equal(st.exchanges[0], beforeLate, 'late incremental deltas/questions must be ignored once terminal')
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'k1',
+      exchange: { id: 't1', user: 'hi', answer: 'working...', state: 'working', tools: [] },
+    })
+    assert.equal(st.exchanges[0].state, 'stale', 'working SSE frame must never regress terminal exchange')
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'k1',
+      exchange: { id: 't1', user: 'hi', answer: 'Final answer', state: 'done', tools: [], blocks: [{ type: 'proposal', proposal_id: 'pr_1' }] },
+      terminal: true,
+    })
+    assert.equal(st.exchanges[0].state, 'stale', 'terminal done SSE must preserve undismissed stale conflict state')
+    st = reducerMod.agentReducer(st, {
+      type: 'UPDATE_PROPOSAL',
+      proposal: {
+        proposal_id: 'pr_1', kind: 'shot', status: 'pending', expires_at: 9999999999,
+        before: [], after: [], readset: [], target: { instruction: 'x' },
+      },
+    })
+    assert.equal(st.exchanges[0].proposals?.some(p => p.proposal_id === 'pr_1'), true, 'UPDATE_PROPOSAL must hydrate proposals referenced in blocks[]')
+
     // Host approval waiting state maps to 'approval' in AgentStatusCapsule
     assert.equal(
       capsuleMod.hostState({ connected: true, routable: true, host_approval: { state: 'waiting' } }),
@@ -590,14 +623,18 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
     assert.equal(overlaid.step_states.script.output.scenes[0].keyframe_prompt, 'local draft')
     queueMod.discardRunSaves('wr_coord')
 
-    // safeStudioMediaUrl allows only same-origin studio media paths and blocks external/traversal URLs
+    // safeStudioMediaUrl allows only same-origin studio media paths and blocks external/encoded/fragment traversal URLs
     const mdMod = await vite.ssrLoadModule('/src/features/workflow/ChatMarkdown.tsx')
-    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/0042/thumb'), '/api/rounds/0042/thumb')
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/0042/thumb?v=1'), '/api/rounds/0042/thumb?v=1')
     assert.equal(mdMod.safeStudioMediaUrl('/api/workflows/runs/wr_1/assets/a.png'), '/api/workflows/runs/wr_1/assets/a.png')
     assert.equal(mdMod.safeStudioMediaUrl('/api/reference/first'), '/api/reference/first')
     assert.equal(mdMod.safeStudioMediaUrl('https://evil.example/a.png'), undefined)
     assert.equal(mdMod.safeStudioMediaUrl('//evil.example/a.png'), undefined)
     assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/../secrets'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/..#x'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/%2e%2e/config'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/..%2fconfig'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/001\x00.png'), undefined)
     assert.equal(mdMod.safeStudioMediaUrl('javascript:alert(1)'), undefined)
 
     // Structured commandBubbleParts never misclassifies leading-slash file paths like /workspace/a.png

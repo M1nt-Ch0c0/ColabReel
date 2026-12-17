@@ -147,6 +147,8 @@ export interface EventSourceLike {
 
 export interface StudioEventStreamOptions {
   createEventSource?: (url: string) => EventSourceLike
+  probeAuth?: () => Promise<boolean>
+  onUnauthorized?: () => void
   backoffMs?: readonly number[]
   degradedCalibrationMs?: number
   setTimeoutFn?: typeof setTimeout
@@ -159,6 +161,20 @@ export interface StudioEventStreamOptions {
 const DEFAULT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const
 const DEFAULT_DEGRADED_MS = 15000
 const ES_OPEN = 1
+
+async function defaultProbeAuth(): Promise<boolean> {
+  if (typeof fetch !== 'function') return true
+  try {
+    const res = await fetch(buildUrl('/api/config'), {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+    return res.status !== 401
+  } catch {
+    return true
+  }
+}
 
 function parseSseFrame(raw: string): StudioSseEvent | null {
   try {
@@ -174,6 +190,8 @@ function parseSseFrame(raw: string): StudioSseEvent | null {
 
 export class StudioEventStream {
   private readonly createEs: ((url: string) => EventSourceLike) | null
+  private readonly probeAuthFn: () => Promise<boolean>
+  private onUnauthorizedFn: (() => void) | null
   private readonly backoffMs: readonly number[]
   private readonly degradedCalibrationMs: number
   private readonly setTimer: typeof setTimeout
@@ -195,10 +213,14 @@ export class StudioEventStream {
   private degradedTimer: ReturnType<typeof setTimeout> | null = null
   private degradedFired = false
   private listenersAttached = false
+  private authProbing = false
+  private authProbeGen = 0
 
   constructor(options: StudioEventStreamOptions = {}) {
     this.createEs = options.createEventSource
       ?? (typeof EventSource !== 'undefined' ? url => new EventSource(url, { withCredentials: true }) : null)
+    this.probeAuthFn = options.probeAuth ?? defaultProbeAuth
+    this.onUnauthorizedFn = options.onUnauthorized ?? null
     this.backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS
     this.degradedCalibrationMs = options.degradedCalibrationMs ?? DEFAULT_DEGRADED_MS
     this.setTimer = options.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms))
@@ -212,6 +234,10 @@ export class StudioEventStream {
       if (target === 'document' && typeof document !== 'undefined') document.removeEventListener(type, fn)
     })
     this.isHidden = options.isHidden ?? (() => typeof document !== 'undefined' && document.hidden)
+  }
+
+  setUnauthorizedHandler(handler: (() => void) | null): void {
+    this.onUnauthorizedFn = handler
   }
 
   getLastSeq(): number | null {
@@ -396,8 +422,29 @@ export class StudioEventStream {
       if (this.es !== socket) return
       this.setConnected(false)
       this.closeSocket()
-      this.scheduleReconnect()
+      this.handleSocketError()
     }
+  }
+
+  private handleSocketError(): void {
+    if (!this.active || this.authProbing) return
+    this.authProbing = true
+    const gen = ++this.authProbeGen
+    void this.probeAuthFn().then(authed => {
+      if (gen !== this.authProbeGen) return
+      this.authProbing = false
+      if (!this.active) return
+      if (!authed) {
+        this.stop({ resetSeq: true })
+        try { this.onUnauthorizedFn?.() } catch { /* isolate unauthorized handler errors */ }
+        return
+      }
+      this.scheduleReconnect()
+    }, () => {
+      if (gen !== this.authProbeGen) return
+      this.authProbing = false
+      if (this.active) this.scheduleReconnect()
+    })
   }
 
   start(): void {
@@ -407,14 +454,19 @@ export class StudioEventStream {
     this.connectNow()
   }
 
-  stop(): void {
+  stop(options?: { resetSeq?: boolean }): void {
     this.active = false
+    this.authProbing = false
+    this.authProbeGen += 1
     this.clearTimers()
     this.closeSocket()
     this.detachGlobalListeners()
     this.setConnected(false)
     this.reconnectAttempt = 0
     this.degradedFired = false
+    if (options?.resetSeq) {
+      this.lastSeq = null
+    }
   }
 
   private syncLifecycle(): void {

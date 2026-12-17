@@ -207,7 +207,7 @@ export function startComposerBridge(key: string, workspace: 'image' | 'video'): 
         shared = ''
         requestSync(0)
       }
-    })
+    }).catch(() => {})
   })
 
   const unsubscribeReset = studioEvents.subscribeReset(() => {

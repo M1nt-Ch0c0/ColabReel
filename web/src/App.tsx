@@ -2,7 +2,7 @@ import { adjacentRound, galleryResults } from './features/library/gallery'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { useStudioEvent, useStudioReset } from './api/events'
+import { studioEvents, useStudioEvent, useStudioReset } from './api/events'
 import { useStore } from './store/store'
 import { Topbar } from './ui/Topbar'
 import { ConfirmHost, useConfirm } from './ui/Overlay'
@@ -18,12 +18,26 @@ import { SettingsSheet } from './features/settings/Settings'
 import { LogsSheet } from './features/console/Logs'
 import { WorkflowWorkspace } from './features/workflow/Workflow'
 import { Login } from './features/login/Login'
-import { api } from './api/client'
+import { api, redirectToLoginOn401, registerUnauthorizedHandler } from './api/client'
 import { cx } from './lib/util'
 
 export function App() {
   const [hash, setHash] = useState(location.hash)
   useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f) }, [])
+  useEffect(() => {
+    const clearSession = () => {
+      studioEvents.stop({ resetSeq: true })
+      useStore.setState({ booted: false })
+    }
+    const unregisterHttp401 = registerUnauthorizedHandler(clearSession)
+    studioEvents.setUnauthorizedHandler(() => {
+      redirectToLoginOn401()
+    })
+    return () => {
+      unregisterHttp401()
+      studioEvents.setUnauthorizedHandler(null)
+    }
+  }, [])
   if (hash === '#login' || hash.startsWith('#login?')) return <Login />
   return <Studio monitorEndpoint={new URLSearchParams(hash.slice(1)).get('monitor')} />
 }

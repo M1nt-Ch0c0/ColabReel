@@ -62,6 +62,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const latestBinding = useRef(binding)
   latestBinding.current = binding
   const handledRemoteEditors = useRef(new Set<string>())
+  const localTurnIdsRef = useRef(new Set<string>())
 
   const dismissPopovers = useCallback(() => { setSlashOpen(false); setModelOpen(false) }, [])
   const host = useAgentHost(open, tab)
@@ -131,10 +132,14 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const scopeReadyRef = useRef(scopeReady)
   scopeReadyRef.current = scopeReady
 
-  const getActiveLocalTurnId = useCallback(
-    () => (stateRef.current.turn.phase === 'preparing' || stateRef.current.turn.phase === 'streaming')
-      ? stateRef.current.turn.turnId
-      : null,
+  const isLocallyOwnedTurn = useCallback(
+    (turnId: string) => !!turnId && localTurnIdsRef.current.has(turnId),
+    [],
+  )
+  const hasActiveLocalTurn = useCallback(
+    () => stateRef.current.turn.phase === 'preparing'
+      || stateRef.current.turn.phase === 'streaming'
+      || stateRef.current.turn.phase === 'stopping',
     [],
   )
 
@@ -142,7 +147,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     scopeKey, activeKey: scope.activeKey, activeKeyRef: scope.activeKeyRef,
     resolvedScope: scope.resolvedScope, open, trackingDetached,
     latestBinding, stateRef, dispatch, operationRef: ops.operationRef,
-    getActiveLocalTurnId, shownRef, handledRemoteEditors, setOpen, setTab,
+    isLocallyOwnedTurn, hasActiveLocalTurn, shownRef, handledRemoteEditors, setOpen, setTab,
     setPreview: scope.setPreview, setDrawerOpen: scope.setDrawerOpen, setUnread,
     triggerOpsSync: ops.triggerSync, upsertSession: scope.sessionsHook.upsertSession,
     reloadSessions: scope.sessionsHook.reload,
@@ -156,7 +161,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     chatImages, rememberOperations: ops.rememberOperations, prunePinnedBottom: ops.prunePinnedBottom,
     triggerOpsSync: ops.triggerSync, triggerTimelineSync: timeline.triggerTimelineSync,
     upsertSession: scope.sessionsHook.upsertSession, reloadSessions: scope.sessionsHook.reload,
-    handledRemoteEditors, onHostDisconnected: host.notifyHostDisconnected, onPromotedRun: scope.notePromotedRun,
+    handledRemoteEditors, localTurnIdsRef, onHostDisconnected: host.notifyHostDisconnected, onPromotedRun: scope.notePromotedRun,
   })
 
   const hasActiveTurn = useCallback(

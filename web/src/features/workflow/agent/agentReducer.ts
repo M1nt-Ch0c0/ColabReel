@@ -116,7 +116,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'APPEND_DELTA': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id) return row
+        if (row.id !== action.id || row.state !== 'working') return row
         changed = true
         return {
           ...row,
@@ -130,7 +130,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'UPSERT_TEXT_SEGMENT': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id) return row
+        if (row.id !== action.id || row.state !== 'working') return row
         changed = true
         const blocks = appendOrUpdateTextBlock(row.blocks, 'text', action.text, action.blockId, true)
         const combinedText = blocks
@@ -145,7 +145,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'APPEND_THINKING': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id) return row
+        if (row.id !== action.id || row.state !== 'working') return row
         changed = true
         return {
           ...row,
@@ -158,7 +158,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'UPSERT_PLAN': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id) return row
+        if (row.id !== action.id || row.state !== 'working') return row
         changed = true
         return { ...row, blocks: upsertPlanBlock(row.blocks, action.items) }
       })
@@ -168,7 +168,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'UPSERT_HOST_APPROVAL': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id) return row
+        if (row.id !== action.id || row.state !== 'working') return row
         changed = true
         return {
           ...row,
@@ -185,7 +185,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'UPSERT_TOOL': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id) return row
+        if (row.id !== action.id || row.state !== 'working') return row
         changed = true
         const idx = action.tool.call_id ? row.tools.findIndex(item => item.call_id === action.tool.call_id) : -1
         const tools = idx < 0
@@ -205,7 +205,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'UPSERT_QUESTION': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id) return row
+        if (row.id !== action.id || row.state !== 'working') return row
         changed = true
         return {
           ...row,
@@ -250,8 +250,11 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
 
     case 'UPDATE_PROPOSAL': {
       let changed = false
+      const pid = action.proposal.proposal_id
       const exchanges = state.exchanges.map(row => {
-        if (!row.proposals?.some(item => item.proposal_id === action.proposal.proposal_id)) return row
+        const hasProposal = row.proposals?.some(item => item.proposal_id === pid)
+        const hasBlockRef = row.blocks?.some(b => b.type === 'proposal' && b.proposal_id === pid)
+        if (!hasProposal && !hasBlockRef) return row
         changed = true
         return { ...row, proposals: savedProposals([action.proposal], row.proposals) }
       })
@@ -286,8 +289,10 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
       const existingIdx = state.exchanges.findIndex(row => row.id === incoming.id)
       const own = existingIdx >= 0 ? state.exchanges[existingIdx] : undefined
       const serverIsTerminal = incoming.state !== 'working'
+      // Never regress a locally settled exchange back to 'working' on out-of-order SSE frames.
+      if (own && own.state !== 'working' && !serverIsTerminal) return state
       const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
-      const nextRow = normalizeExchangeEditorOutcome({
+      const baseMerged = normalizeExchangeEditorOutcome({
         ...incoming,
         ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
         tools: (incoming.tools ?? []).filter(t => typeof t.name === 'string'),
@@ -305,8 +310,17 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         applied: own?.applied,
         action: own?.action,
         editorToken: own?.editorToken,
+        error: own?.error && incoming.state === 'error'
+          ? { ...own.error, code: own.error.code ?? incoming.error_code ?? undefined, reason: own.error.reason ?? incoming.error_reason ?? undefined }
+          : undefined,
         dismissedProposalIds: own?.dismissedProposalIds,
       }, own?.staleDismissed)
+
+      const nextRow = own?.state === 'stale' && !own.staleDismissed && incoming.state === 'done'
+        ? { ...baseMerged, state: 'stale' as const }
+        : own?.state === 'error' && own.error && (incoming.state === 'error' || (incoming.state === 'done' && (incoming.editor_saved === false || !!incoming.editor_error_code)))
+          ? { ...baseMerged, state: 'error' as const, error: own.error }
+          : baseMerged
 
       if (own && exchangeEqual(own, nextRow)) {
         if (action.terminal && state.turn.turnId === incoming.id) {
