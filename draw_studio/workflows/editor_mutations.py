@@ -11,6 +11,8 @@ import re
 from typing import Any
 import uuid
 
+from pydantic import ValidationError
+
 from ..gallery import Store
 from ..generation.catalog import LIMITS, VIDEO_FPS, align_h3_frames, is_h3_frames_aligned
 from ..generation.parameters import normalize_loras, validate_video_model
@@ -29,7 +31,7 @@ from .definitions import (
     workflow_variables,
 )
 from .graph import INFRA_CONFIG_FIELDS, SOURCE_TYPES, TEMPLATE_FIELDS, WorkflowGraph, disconnect_source
-from .harness_errors import HarnessError, invalid_argument
+from .harness_errors import HarnessError, invalid_argument, validation_error
 from .tool_schema import BOUNDS, CONFIG_OPTIONS, GPU_IDS, OPERATIONS, STEP_TYPES
 
 _STUDIO_SESSION_KEY_RE = re.compile(r"(?:wr_[A-Za-z0-9_-]{4,48}|(?:cr|as)_[a-f0-9]{32})")
@@ -148,9 +150,27 @@ def _config_value(key: str, value: Any, default: Any, *, step_type: str = "", cu
 
 
 def apply_operation(editor: dict, op: dict) -> None:
-    kind = op.get("op") if isinstance(op, dict) else None
-    if not isinstance(kind, str) or kind not in OPERATIONS or op.keys() - OPERATIONS[kind]:
-        raise ValueError("操作名称或参数无效")
+    if not isinstance(op, dict):
+        raise invalid_argument(
+            "操作项需要 JSON 对象",
+            "op",
+            hint="operations 的每一项必须是包含 op 字段的 JSON 对象",
+        )
+    kind = op.get("op")
+    if not isinstance(kind, str) or kind not in OPERATIONS:
+        raise invalid_argument(
+            f"不支持的操作名称：{kind!r}",
+            "op",
+            hint=f"允许的 op：{', '.join(OPERATIONS)}",
+        )
+    extra = sorted(op.keys() - OPERATIONS[kind])
+    if extra:
+        allowed_keys = ", ".join(sorted(OPERATIONS[kind] - {"op"}))
+        raise invalid_argument(
+            f"op={kind} 不支持字段：{', '.join(extra)}",
+            *extra,
+            hint=f"{kind} 允许的字段：{allowed_keys}",
+        )
     wf, steps = editor["workflow"], editor["workflow"]["steps"]
     if kind in ("set_variable", "remove_variable"):
         key = _text(op.get("name"), "变量名", 48)
@@ -588,6 +608,13 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
     view = editor_tools._view(run)
     steps = view["workflow"]["steps"]
     selected = next((step for step in steps if step["id"] == selected_id), None)
+    composer_changes = (composer_patch or {}).get("changes") or {}
+    merged_composer = creative.merge_spec(composer, composer_changes) if composer or composer_patch else None
+    if merged_composer is not None:
+        if merged_composer.get("engine") == "diffusers":
+            merged_composer.pop("comfy", None)
+        if "mask_id" in composer_changes and composer_changes["mask_id"] is None:
+            merged_composer.pop("has_local_mask", None)
     return {
         **compute,
         "workspace": workspace,
@@ -608,11 +635,7 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
             "steps": [{"id": s["id"], "type": s["type"], "name": s.get("name", ""), "enabled": bool(s.get("enabled", True))} for s in steps],
             "variable_names": sorted((view["workflow"].get("variables") or {}).keys()),
         },
-        "composer": (
-            creative.merge_spec(composer, (composer_patch or {}).get("changes"))
-            if composer or composer_patch
-            else None
-        ),
+        "composer": merged_composer,
         "references": {
             "image_count": len(refs.get("items", ())),
             "first": bool(refs.get("first", {}).get("set")),
@@ -915,6 +938,28 @@ def request_run_tool(editor_tools: Any, args: dict, run: dict | None) -> dict:
     return {"requested": True, "started": True, "auto_confirmed": True, "state": "running", "run_id": target_rid}
 
 
+def _operation_error(idx: int, op: Any, exc: HarnessError | ValueError) -> HarnessError:
+    op_name = op.get("op") if isinstance(op, dict) and isinstance(op.get("op"), str) else None
+    raw_sid = op.get("step_id") if isinstance(op, dict) and isinstance(op.get("step_id"), str) else ""
+    step_id = raw_sid.strip() or None
+    base = exc if isinstance(exc, HarnessError) else invalid_argument(str(exc))
+    details = dict(base.details)
+    details["operation_index"] = idx
+    if op_name:
+        details.setdefault("op", op_name)
+    if step_id:
+        details.setdefault("step_id", step_id)
+    if base.code == "invalid_argument":
+        reason = str(details.get("reason") or "")
+        prefix = f"operations[{idx}]" if (not op_name or reason.startswith(f"op={op_name} ")) else f"operations[{idx}] (op={op_name})"
+        details["reason"] = f"{prefix}：{reason}" if reason else prefix
+        fields = list(details.get("fields") or ())
+        if not fields:
+            fields = [f"operations[{idx}]"]
+        details["fields"] = fields
+    return HarnessError(base.code, status=base.status, message=base.message, details=details)
+
+
 def edit_workflow_tool(editor_tools: Any, args: dict) -> dict:
     from .tool_schema import DRAFT_SIZE_MAX, EDIT_OPS_MAX
 
@@ -925,8 +970,13 @@ def edit_workflow_tool(editor_tools: Any, args: dict) -> dict:
         candidate = copy.deepcopy(editor_tools.editor)
         old_steps = copy.deepcopy(editor_tools.editor["workflow"]["steps"])
         has_run_id = bool(editor_tools.run_id)
-    for op in ops:
-        apply_operation(candidate, op)
+    for idx, op in enumerate(ops):
+        try:
+            apply_operation(candidate, op)
+        except ValidationError as exc:
+            raise _operation_error(idx, op, validation_error(exc.errors(include_input=False), prefix=("config", "comfy"))) from exc
+        except (HarnessError, ValueError) as exc:
+            raise _operation_error(idx, op, exc) from exc
     wf = candidate["workflow"]
     if len(wf["steps"]) > STEPS_MAX or len(json.dumps(candidate, ensure_ascii=False, allow_nan=False)) > DRAFT_SIZE_MAX:
         raise ValueError("草稿超过工作流大小限制")

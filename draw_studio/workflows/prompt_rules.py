@@ -1,6 +1,7 @@
 """Prompt-rewriting rules and skill reference loaders shared between dsh skills and Studio."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -94,6 +95,7 @@ class PromptConversation:
     key: str | None = None
     proposal_id: str | None = None
     parallel_step: bool = False
+    on_progress: Callable[[str, int], None] | None = None
 
     @classmethod
     def composer(cls, mode: str, scope: str | None = None):

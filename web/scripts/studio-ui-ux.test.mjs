@@ -42,7 +42,7 @@ globalThis.localStorage = createMemoryStorage()
 globalThis.sessionStorage = createMemoryStorage()
 globalThis.location = { search: '', hash: '', href: 'http://127.0.0.1/' }
 
-let vite, storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod
+let vite, storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod, galleryMod
 
 const SAMPLE_CONFIG = {
   version: 'test',
@@ -92,13 +92,14 @@ function resetStore() {
 
 before(async () => {
   vite = await createServer({ root: webRoot, logLevel: 'silent', server: { middlewareMode: true } })
-  ;[storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod] = await Promise.all([
+  ;[storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod, galleryMod] = await Promise.all([
     vite.ssrLoadModule('/src/store/store.ts'),
     vite.ssrLoadModule('/src/features/workflow/useComposerBridge.ts'),
     vite.ssrLoadModule('/src/ui/Topbar.tsx'),
     vite.ssrLoadModule('/src/ui/GenerationFields.tsx'),
     vite.ssrLoadModule('/src/features/studio/Composer.tsx'),
     vite.ssrLoadModule('/src/api/client.ts'),
+    vite.ssrLoadModule('/src/features/library/gallery.ts'),
   ])
 })
 after(async () => { await vite?.close() })
@@ -343,5 +344,94 @@ describe('#105 / #114 / #117 assistant drawer, h3_precision hydration, and 1280x
     assert.equal(IMAGE_SIZES[resolveActiveSizePresetIndex(IMAGE_SIZES, 768, 1280)].label, '9:16')
     assert.equal(VIDEO_SIZES[0].width, 1280)
     assert.equal(IMAGE_SIZES[resolveActiveSizePresetIndex(IMAGE_SIZES, 1536, 1024)].label, '3:2 高清')
+  })
+})
+
+describe('#152 / #153 / #154 assistant engine sync, reference toggle sync, and multi-keyword gallery search', () => {
+  test('switches engine in applyAssistantComposerPatch across comfyui <-> diffusers and syncs reference flags', async () => {
+    resetStore()
+    const s = storeMod.useStore
+    s.getState().patchDraft({ engine: 'comfyui', model: 'flux2-dev', useRef: false, chain: true })
+    const rev1 = s.getState().draftRevision
+
+    // #152: patch with diffusers model (even without explicit engine) switches engine to diffusers.
+    const ok1 = await storeMod.applyAssistantComposerPatch({
+      workspace: 'image', base_revision: rev1, changes: { model: 'qwen-2.1-bf16' },
+    })
+    assert.equal(ok1, true)
+    assert.equal(s.getState().draft.engine, 'diffusers')
+    assert.equal(s.getState().draft.model, 'qwen-2.1-bf16')
+    assert.equal(storeMod.assistantComposerContext().engine, 'diffusers')
+
+    // Reverse: switching from diffusers -> comfyui uses clean template defaults rather than stale hidden draft.comfy*.
+    s.getState().patchDraft({
+      comfySampler: 'heun', comfyScheduler: 'karras', comfyTe: 'stale/te', comfyVae: 'stale/vae',
+    })
+    s.setState({
+      cfg: {
+        ...SAMPLE_CONFIG,
+        comfy: {
+          ...SAMPLE_CONFIG.comfy,
+          templates: [{
+            id: 'qwen-image-2.1', label: 'Qwen 2.1', clip_type: 'qwen_image',
+            defaults: { text_encoder: 'default/te', vae: 'default/vae', sampler: 'euler', scheduler: 'simple' },
+          }],
+        },
+      },
+    })
+    const rev2 = s.getState().draftRevision
+    const ok2 = await storeMod.applyAssistantComposerPatch({
+      workspace: 'image', base_revision: rev2, changes: { comfy: { diffusion: 'org/repo :: diff.gguf' } },
+    })
+    assert.equal(ok2, true)
+    assert.equal(s.getState().draft.engine, 'comfyui')
+    assert.equal(s.getState().draft.comfyDiff, 'org/repo :: diff.gguf')
+    assert.equal(s.getState().draft.comfySampler, 'euler')
+    assert.equal(s.getState().draft.comfyScheduler, 'simple')
+    assert.equal(s.getState().draft.comfyTe, 'default/te')
+    assert.equal(s.getState().draft.comfyVae, 'default/vae')
+
+    // Already in comfyui: partial comfy patch preserves current comfy fields.
+    const rev2b = s.getState().draftRevision
+    const ok2b = await storeMod.applyAssistantComposerPatch({
+      workspace: 'image', base_revision: rev2b, changes: { comfy: { sampler: 'heun' } },
+    })
+    assert.equal(ok2b, true)
+    assert.equal(s.getState().draft.comfyDiff, 'org/repo :: diff.gguf')
+    assert.equal(s.getState().draft.comfySampler, 'heun')
+
+    // #153: reused historical local mask (editMask != null, maskId == null) exposes has_local_mask=true,
+    // and reference patch clears editMask/maskId and turns on useRef.
+    s.getState().patchDraft({ editMask: { source_id: '001', strokes: [] }, maskId: null, chain: false, useRef: false })
+    assert.equal(storeMod.assistantComposerContext().has_local_mask, true)
+    const rev3 = s.getState().draftRevision
+    const ok3 = await storeMod.applyAssistantComposerPatch({
+      workspace: 'image', base_revision: rev3, changes: { has_image: true, chain: false, mask_id: null },
+    })
+    assert.equal(ok3, true)
+    assert.equal(s.getState().draft.useRef, true)
+    assert.equal(s.getState().draft.chain, false)
+    assert.equal(s.getState().draft.maskId, null)
+    assert.equal(s.getState().draft.editMask, null)
+    assert.equal(storeMod.assistantComposerContext().has_local_mask, undefined)
+  })
+
+  test('matches multi-keyword whitespace queries, fullwidth spaces, idea, model, and #id exactly', () => {
+    const rounds = [
+      { id: '001', kind: 'image', prompt: '一只可爱的橘猫坐在深夜拉面馆吧台前', model: 'qwen-2.1-bf16', starred: false },
+      { id: '002', kind: 'image', prompt: 'Orange tabby cat inside a glowing ramen shop', idea: '深夜拉面馆里的橘猫', model: 'flux2-dev', starred: true },
+      { id: '010', kind: 'image', prompt: 'mountain sunrise', model: 'flux2-dev', starred: false },
+    ]
+    const search = q => galleryMod.galleryResults(rounds, { kind: '', starred: false, q }).map(r => r.id)
+    assert.deepEqual(search('橘猫 拉面馆'), ['001', '002'])
+    assert.deepEqual(search('橘猫\u3000拉面馆'), ['001', '002'])
+    assert.deepEqual(search('ORANGE   ramen'), ['002'])
+    assert.deepEqual(search('橘猫 ramen'), ['002'])
+    assert.deepEqual(search('qwen 橘猫'), ['001'])
+    assert.deepEqual(search('#001'), ['001'])
+    assert.deepEqual(search('#1'), ['001'])
+    assert.deepEqual(search('1'), ['001'])
+    assert.deepEqual(search('#002 拉面馆'), ['002'])
+    assert.deepEqual(search('橘猫 不存在词'), [])
   })
 })
