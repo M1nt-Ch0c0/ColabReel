@@ -12,6 +12,32 @@ export interface ModelFeedback {
   readonly warn?: boolean
 }
 
+export interface ModelSuggestionOption {
+  readonly id: string
+  readonly label?: string
+}
+
+export function dedupeImageModelOptions(
+  builtins?: readonly Pick<ModelInfo, 'id' | 'label'>[],
+  recent?: readonly string[],
+): ModelSuggestionOption[] {
+  const seen = new Set<string>()
+  const out: ModelSuggestionOption[] = []
+  for (const m of builtins || []) {
+    const id = m.id.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, label: m.label })
+  }
+  for (const raw of recent || []) {
+    const id = raw.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id })
+  }
+  return out
+}
+
 export function describeDiffusersModel(raw: string, builtins: readonly ModelInfo[] = []): ModelFeedback {
   const value = raw.trim()
   if (!value) {

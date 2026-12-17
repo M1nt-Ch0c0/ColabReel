@@ -451,3 +451,36 @@ describe('#121 / #122 / #130 telemetry grace, grab-ready flash, and warm kernel 
     assert.equal(topbarComputeState(coldStarting, []).label, '正在拉起')
   })
 })
+
+describe('#140 / #150 non-modal logs toggle & openWorkflowRun navigation', () => {
+  test('toggles logs independently from modal sheets and routes openWorkflowRun cleanly', () => {
+    resetStore()
+    const s = storeMod.useStore
+    assert.equal(s.getState().logsOpen, false)
+    s.getState().toggleLogs()
+    assert.equal(s.getState().logsOpen, true)
+    assert.equal(s.getState().sheet, null)
+    s.getState().toggleLogs()
+    assert.equal(s.getState().logsOpen, false)
+
+    // Opening logs from Settings closes Settings modal and activates non-modal logsOpen (and closes assistant)
+    s.getState().setAssistantOpen(true)
+    s.getState().openSheet('settings')
+    assert.equal(s.getState().sheet, 'settings')
+    s.getState().openSheet('logs')
+    assert.equal(s.getState().sheet, null)
+    assert.equal(s.getState().logsOpen, true)
+    assert.equal(s.getState().assistantOpen, false)
+
+    // Opening assistant closes logs panel cleanly so logs never occlude assistant
+    s.getState().toggleAssistant()
+    assert.equal(s.getState().assistantOpen, true)
+    assert.equal(s.getState().logsOpen, false)
+
+    // #150 openWorkflowRun switches to workflow workspace and clears stale wfRun
+    s.setState({ workspace: 'video', wfRun: { id: 'wr_old' } })
+    s.getState().openWorkflowRun('wr_target', 'clips')
+    assert.equal(s.getState().workspace, 'workflow')
+    assert.equal(s.getState().wfRun, null)
+  })
+})

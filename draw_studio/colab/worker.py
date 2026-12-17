@@ -36,6 +36,12 @@ COMFY_BASE_URL = f"http://127.0.0.1:{COMFY_PORT}"
 MODELS_DIR = Path("/content/models")
 LORAS_DIR = Path("/content/loras")
 REF_CACHE_DIR = Path("/content/ref_cache")
+JOB_STATUS_PATH = Path("/content/.job_status.json")
+STALE_OUTPUT_PATHS = (
+    Path("/content/generated.png"),
+    Path("/content/generated.mp4"),
+    Path("/content/generated_thumb.jpg"),
+)
 
 if "_CACHE" not in globals():
     _CACHE: dict[str, Any] = {
@@ -642,43 +648,79 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt) -> None:
     _release_transient_vram(pipe, plan)
 
 
+def _write_job_status(job_id: str, state: str, **extra: Any) -> None:
+    if not job_id:
+        return
+    payload: dict[str, Any] = {
+        "job_id": job_id,
+        "state": state,
+        "updated_at": round(time.time(), 3),
+        **extra,
+    }
+    try:
+        JOB_STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = JOB_STATUS_PATH.with_name(f"{JOB_STATUS_PATH.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, JOB_STATUS_PATH)
+    except OSError:
+        pass
+
+
 def run_job(job_path: str = "/content/job.json") -> None:
     _clear_last_exception()
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     hf_token = os.environ.get("HF_TOKEN") or ""
+    job_id = str(job.get("job_id") or "").strip()
     mode = str(job.get("mode") or "image")
     engine = str(job.get("engine") or "diffusers")
-    Path("/content/generated_thumb.jpg").unlink(missing_ok=True)
+    for stale in STALE_OUTPUT_PATHS:
+        stale.unlink(missing_ok=True)
+    _write_job_status(job_id, "running", mode=mode)
 
-    if mode == "image" and engine == "comfyui":
-        import torch
+    try:
+        if mode == "image" and engine == "comfyui":
+            import torch
 
-        if not torch.cuda.is_available():
-            raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
-        gpu_name = torch.cuda.get_device_name(0)
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
-        print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) · 引擎=ComfyUI", flush=True)
-        _run_comfy_image_job(job, hf_token, vram_gb)
-        return
+            if not torch.cuda.is_available():
+                raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+            print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) · 引擎=ComfyUI", flush=True)
+            _run_comfy_image_job(job, hf_token, vram_gb)
+        else:
+            _comfy_free_vram()
+            ensure_env()
+            import torch
 
-    _comfy_free_vram()
-    ensure_env()
-    import torch
+            if not torch.cuda.is_available():
+                raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+            print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM)", flush=True)
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
-    gpu_name = torch.cuda.get_device_name(0)
-    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
-    print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM)", flush=True)
+            if mode == "video":
+                try:
+                    _worker_module("h3_runner").run(sys.modules[__name__], job, hf_token)
+                except (Exception, KeyboardInterrupt):
+                    _clear_cache()
+                    raise
+            else:
+                _run_image_job(job, hf_token)
+    except KeyboardInterrupt:
+        _write_job_status(job_id, "canceled")
+        raise
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        if hf_token:
+            err_text = err_text.replace(hf_token, "[REDACTED]")
+        _write_job_status(job_id, "error", error=err_text[:500])
+        raise
 
-    if mode == "video":
-        try:
-            _worker_module("h3_runner").run(sys.modules[__name__], job, hf_token)
-        except (Exception, KeyboardInterrupt):
-            _clear_cache()
-            raise
-    else:
-        _run_image_job(job, hf_token)
+    _write_job_status(
+        job_id,
+        "done",
+        output="generated.mp4" if mode == "video" else "generated.png",
+    )
 
 
 if __name__ == "__main__":

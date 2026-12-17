@@ -39,47 +39,50 @@ export function DraftCanvas({
   return (
     <div className="run" inert={starting}>
       <div className="run-head glass">
-        <div className="row between">
+        <div className="run-head-bar">
           <div className="run-title">
-            <h2>{wf.name}</h2>
-            <span className="tag">未保存</span>
-            <span className="dim tabular">{wf.steps.length} 步</span>
+            <div className="run-title-main">
+              <h2>{wf.name}</h2>
+              <span className="tag">未保存</span>
+              <span className="dim tabular">{wf.steps.length} 步</span>
+            </div>
           </div>
-          <span className="grow" />
-          <button
-            className="btn sm ghost"
-            disabled={starting || !wf.steps.length}
-            onClick={() => void start(false)}
-          >
-            {pending === 'save' ? (
-              <>
-                <span className="spinner" />
-                正在保存
-              </>
-            ) : (
-              <>
-                <Save size={13} />
-                {C.board.saveDraft}
-              </>
-            )}
-          </button>
-          <button
-            className="btn sm primary"
-            disabled={starting || !wf.steps.some(s => s.enabled)}
-            onClick={() => void start()}
-          >
-            {pending === 'run' ? (
-              <>
-                <span className="spinner" />
-                正在启动
-              </>
-            ) : (
-              <>
-                <Play size={13} />
-                {C.agent.run.start}
-              </>
-            )}
-          </button>
+          <div className="run-actions">
+            <button
+              className="btn sm ghost"
+              disabled={starting || !wf.steps.length}
+              onClick={() => void start(false)}
+            >
+              {pending === 'save' ? (
+                <>
+                  <span className="spinner" />
+                  正在保存
+                </>
+              ) : (
+                <>
+                  <Save size={13} />
+                  {C.board.saveDraft}
+                </>
+              )}
+            </button>
+            <button
+              className="btn sm primary"
+              disabled={starting || !wf.steps.some(s => s.enabled)}
+              onClick={() => void start()}
+            >
+              {pending === 'run' ? (
+                <>
+                  <span className="spinner" />
+                  正在启动
+                </>
+              ) : (
+                <>
+                  <Play size={13} />
+                  {C.agent.run.start}
+                </>
+              )}
+            </button>
+          </div>
         </div>
         <WorkflowDescription
           value={wf.description}

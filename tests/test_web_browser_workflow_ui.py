@@ -1,4 +1,8 @@
-"""Browser regressions for Workflow & AI Assistant UI fixes (#98, #99, #105, #106, #108, #110, #115, #116)."""
+"""Browser regressions for Workflow & AI Assistant UI fixes (#98, #99, #105, #106, #108, #110, #115, #116, #118-#120, #123, #125, #141, #156)."""
+import threading
+import time
+from unittest.mock import patch
+
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
@@ -7,6 +11,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from draw_studio.workflows import copilot
 from test_web_browser import signed_in_browser
 from tests.harness_fixture import stateful_model
+from tests.http_fixture import png
 
 
 def test_assistant_drawer_snippets_context_table_and_disconnect():
@@ -166,3 +171,203 @@ def test_zero_run_launcher_sidebar_toggle_topic_autogrow_and_description():
         # #116: clear description restores empty add button
         driver.find_element(By.CSS_SELECTOR, "button[aria-label='清空简介']").click()
         wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".wf-desc-add")))
+
+
+def test_workflow_ui_wave2_polish():
+    """Verifies #118 (canvas node GPU label), #119 (sidebar live step progress sync),
+    #120 (grouped header actions), #123 (StepOutput lightbox for rounds & web assets),
+    #125 (deduped image model datalist), #141 (withAgent button persists on template draft),
+    and #156 (unambiguous multi-source order & asset counts)."""
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+        img_file = rt.root / "wf_out.png"
+        img_file.write_bytes(png(size=(640, 400), color="teal"))
+        r1 = rt.store.save(img_file, "image", {"prompt": "kf 1", "width": 640, "height": 400})
+        img_file.write_bytes(png(size=(640, 400), color="coral"))
+        r2 = rt.store.save(img_file, "image", {"prompt": "kf 2", "width": 640, "height": 400})
+
+        rt.studio.add_recent_model("qwen-2.1-q5")
+        rt.studio.add_recent_model("org/custom-diffusers")
+
+        run = rt.workflows.create_run({
+            "topic": "雨夜拉面馆的猫",
+            "workflow": {
+                "name": "深夜拉面馆的猫｜60 秒·6 镜",
+                "steps": [
+                    {"id": "character_assets", "name": "1. 角色人设图资产", "type": "asset_input", "config": {"asset_files": [], "round_ids": []}},
+                    {"id": "web_refs", "name": "2. 网页找图参考", "type": "web_asset_fetch", "config": {"search_query": "ramen cat"}},
+                    {
+                        "id": "keyframes", "name": "3. 融合生关键帧", "type": "image_gen",
+                        "config": {"gpu": "A100", "runtime_endpoint": "", "ref_sources": ["web_refs", "character_assets"]},
+                    },
+                    {"id": "clips", "name": "4. 生成音画视频", "type": "video_gen", "config": {"gpu": "A100", "runtime_endpoint": ""}},
+                ],
+            },
+        })
+        rid = run["id"]
+        a1 = rt.workflows.upload_asset(rid, png(size=(320, 200), color="navy"), label="web_1")["asset"]["filename"]
+        a2 = rt.workflows.upload_asset(rid, png(size=(320, 200), color="green"), label="web_2")["asset"]["filename"]
+
+        # Seed completed outputs for first 3 steps so StepOutput & SourceFields counts are populated.
+        saved = rt.workflows._repo.read_run(rid)
+        saved["step_states"]["character_assets"].update(status="done", output={"asset_files": [], "round_ids": [], "count": 0})
+        saved["step_states"]["web_refs"].update(
+            status="done",
+            output={
+                "images": [
+                    {"filename": a1, "title": "白模参考 A"},
+                    {"filename": a2, "title": "白模参考 B"},
+                ],
+                "count": 2,
+            },
+        )
+        saved["step_states"]["keyframes"].update(status="done", output={"round_ids": [r1, r2]})
+        rt.workflows._repo.write_run(saved)
+
+        l4_report = {
+            **rt.colab.status_report(),
+            "authed": True, "ok": True, "any_running": True, "checked_at": int(time.time()),
+            "sessions": [{"gpu": "L4", "name": "L4-01", "shape": "STANDARD", "endpoint": "ep-l4"}],
+        }
+        live_job = {
+            "id": "j_wf_l4", "status": "running", "mode": "video", "engine": "diffusers", "comfy": None,
+            "model": "MiniMax-H3", "workflow": "fl2va", "gpu": "L4", "held_only": True, "runtime_endpoint": "ep-l4",
+            "width": 1280, "height": 768, "steps": 30, "seed": 7, "prompt": "cat at ramen shop",
+            "created_at": int(time.time()), "started_at": int(time.time()), "finished_at": None,
+            "stage": "generating", "progress": {"label": "H3 去噪", "pct": 42, "detail": "13/30", "rate": "5.2s/step · 剩余 1m28s"},
+            "round_id": None, "boot_s": None, "infer_s": None, "error": "", "retryable": False, "retried_as": None,
+            "workflow_run_id": rid, "workflow_step_id": "clips",
+        }
+
+        entered, release = threading.Event(), threading.Event()
+
+        def fake_step(run_obj, step_obj, *args, **kwargs):
+            if step_obj["id"] == "clips":
+                entered.set()
+                assert release.wait(20)
+                return {"items": [], "round_ids": []}
+            return run_obj["step_states"][step_obj["id"]]["output"]
+
+        snap_running = {"active": False}
+
+        def snap():
+            if not snap_running["active"]:
+                return {
+                    "phase": "ready", "error": "", "error_id": None, "active_gpu": "L4",
+                    "idle_minutes": 10, "idle_deadline": None, "current": None, "running": [],
+                    "queue": [], "history": [], "releasing_endpoints": [],
+                }
+            return {
+                "phase": "generating", "error": "", "error_id": None, "active_gpu": "L4",
+                "idle_minutes": 10, "idle_deadline": None, "current": live_job, "running": [live_job],
+                "queue": [], "history": [], "releasing_endpoints": [],
+            }
+
+        with patch.object(rt.colab, "status_report", return_value=l4_report), \
+             patch.object(rt.studio, "snapshot", side_effect=snap), \
+             patch.object(rt.workflows, "_run_step", side_effect=fake_step):
+            driver.set_window_size(1440, 900)
+            driver.get(f"{url}/?workflow={rid}")
+            wait = WebDriverWait(driver, 12)
+
+            # #118: canvas GPU nodes reflect held L4 and never show legacy A100
+            kf_meta = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.graph-node[data-step-id="keyframes"] .graph-label small')))
+            clips_meta = driver.find_element(By.CSS_SELECTOR, '.graph-node[data-step-id="clips"] .graph-label small')
+            assert "L4" in kf_meta.text and "A100" not in kf_meta.text, kf_meta.text
+            assert "L4" in clips_meta.text and "A100" not in clips_meta.text, clips_meta.text
+
+            # Expand keyframes step card to verify #123, #125, and #156
+            kf_hdr = wait.until(EC.element_to_be_clickable((By.ID, "workflow-step-keyframes")))
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});", kf_hdr)
+            kf_hdr.click()
+
+            # #125: datalist options are deduplicated while retaining builtin label and custom repo
+            kf_card = kf_hdr.find_element(By.XPATH, "./ancestor::li[contains(@class,'step')]")
+            dl_vals = driver.execute_script(
+                "return [...arguments[0].querySelectorAll('datalist option')].map(o => ({v: o.value, t: o.textContent.trim()}));",
+                kf_card,
+            )
+            vals = [x["v"] for x in dl_vals]
+            assert len(vals) == len(set(vals)), dl_vals
+            assert "qwen-2.1-q5" in vals and "org/custom-diffusers" in vals
+            assert next(x["t"] for x in dl_vals if x["v"] == "qwen-2.1-q5")
+
+            # #156: multi-source chips show unambiguous order + asset counts instead of bare · 1 / · 2
+            ref_fieldset = kf_card.find_element(By.CSS_SELECTOR, 'fieldset[aria-label="节点输入"]')
+            assert "按选中顺序传入" in ref_fieldset.text
+            chips = {c.text: c.get_attribute("aria-label") for c in ref_fieldset.find_elements(By.CSS_SELECTOR, ".chip")}
+            assert any("顺序 1" in txt and "网页找图参考" in txt and "(2 张)" in txt for txt in chips), chips
+            assert any("顺序 2" in txt and "角色人设图资产" in txt and "(0 张)" in txt for txt in chips), chips
+            assert not any("· 1" in txt or "· 2" in txt for txt in chips), chips
+
+            # #123: StepOutput round thumbnail opens Lightbox with scoped navigation and closes on Escape
+            thumb_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#workflow-step-keyframes ~ .step-b .out-open")))
+            thumb_btn.click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.lightbox[role="dialog"]')))
+            lb_src = wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".lb-media img.media-full").get_attribute("src"))
+            assert "/api/rounds/" in lb_src and "/thumb" not in lb_src
+            driver.find_element(By.CSS_SELECTOR, ".lightbox .vnav.r").click()
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".lb-bar b"), "#2"))
+            driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lightbox")))
+
+            # #123: web_asset_fetch thumbnail opens Lightbox with full-res asset URL (no thumb=1)
+            web_hdr = wait.until(EC.element_to_be_clickable((By.ID, "workflow-step-web_refs")))
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});", web_hdr)
+            web_hdr.click()
+            web_thumb = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#workflow-step-web_refs ~ .step-b .out-open")))
+            web_thumb.click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.lightbox[role="dialog"]')))
+            asset_src = driver.find_element(By.CSS_SELECTOR, ".lb-media img.media-full").get_attribute("src")
+            assert f"/assets/{a1}" in asset_src and "thumb=1" not in asset_src
+            driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lightbox")))
+
+            # #119 + #120: open docked assistant at 1440px, start running clips step from step 4
+            driver.find_element(By.CSS_SELECTOR, ".agent-launch").click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="right"]')))
+            snap_running["active"] = True
+            try:
+                rt.workflows.start_run(rid, from_step_id="clips")
+                assert entered.wait(8)
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title"), "H3 去噪 42%"))
+
+                # #119: left sidebar run card matches live 3/4 steps and 75% progress width
+                wait.until(lambda d: "3/4 步" in d.find_element(By.CSS_SELECTOR, '.wf-side .wf-item[aria-current="true"]').text)
+                bar_w = driver.execute_script(
+                    "return document.querySelector('.wf-side .wf-item[aria-current=\"true\"] .mini-prog i').style.width;",
+                )
+                assert bar_w == "75%", bar_w
+
+                # #120: header action buttons stay grouped tightly on one line at the top right
+                layout_metrics = driver.execute_script("""
+                    const bar = document.querySelector('.run-head-bar').getBoundingClientRect();
+                    const titleMain = document.querySelector('.run-title-main').getBoundingClientRect();
+                    const btns = [...document.querySelectorAll('.run-actions > button')].map(b => b.getBoundingClientRect());
+                    const gaps = btns.slice(1).map((r, i) => r.left - btns[i].right);
+                    return {
+                        count: btns.length,
+                        sameRow: Math.max(...btns.map(b => b.top)) - Math.min(...btns.map(b => b.top)) <= 2,
+                        alignedTop: Math.abs(btns[0].top - titleMain.top) <= 6,
+                        maxGap: Math.max(0, ...gaps),
+                        rightAligned: Math.abs(btns[btns.length - 1].right - bar.right) <= 2,
+                    };
+                """)
+                assert layout_metrics["count"] == 3, layout_metrics
+                assert layout_metrics["sameRow"], layout_metrics
+                assert layout_metrics["alignedTop"], layout_metrics
+                assert layout_metrics["maxGap"] <= 12, layout_metrics
+                assert layout_metrics["rightAligned"], layout_metrics
+            finally:
+                release.set()
+                snap_running["active"] = False
+
+            wait.until(lambda _: rt.workflows.get_run(rid)["status"] != "running")
+            driver.find_element(By.CSS_SELECTOR, ".agent-head button[aria-label='收起']").click()
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".workflow-agent")))
+
+            # #141: clicking a builtin template enters unsaved DraftCanvas while keeping 用助手创建工作流 visible
+            tpl_item = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".wf-side .wf-list .wf-item")))
+            tpl_item.click()
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-head .tag"), "未保存"))
+            with_agent_btn = driver.find_element(By.XPATH, "//aside[contains(@class,'wf-side')]//button[contains(., '用助手创建工作流')]")
+            assert with_agent_btn.is_displayed()

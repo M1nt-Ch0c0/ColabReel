@@ -61,12 +61,10 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
           <Plus size={15} />
           {C.board.blank}
         </button>
-        {(!draft || run) && (
-          <button className="btn ghost" onClick={() => onOpen(blankWorkflow(), true)}>
-            <WandSparkles size={15} />
-            {C.board.withAgent}
-          </button>
-        )}
+        <button className="btn ghost" onClick={() => onOpen(blankWorkflow(), true)}>
+          <WandSparkles size={15} />
+          {C.board.withAgent}
+        </button>
         {(draft || run) && (
           <button
             type="button"

@@ -48,11 +48,16 @@ from ..logs import redact_secrets
 from ..network.routes import ProxyTransport, RouteSnapshot
 from ..network.transport import RoutedSessionMixin, default_ca_bundle, ensure_route_allowed
 from .jupyter_transport import (
+    KernelConnectionLostError,
+    REMOTE_JOB_STATUS_PATH,
     RoutedColabRuntime as ColabRuntime,
     RoutedContentsClient as ContentsClient,
+    RuntimeGoneError,
     apply_default_timeout,
     configure_session,
     create_session,
+    is_ws_connection_lost,
+    reconcile_lost_execution,
 )
 from .resources import ResourceMonitor, ResourceReport
 
@@ -206,6 +211,8 @@ def _is_socks_ruleset_error(exc: BaseException) -> bool:
 
 
 def _is_transient_network_error(exc: BaseException) -> bool:
+    if is_ws_connection_lost(exc):
+        return True
     types: list[type[BaseException]] = [
         requests.exceptions.ConnectionError,
         requests.exceptions.Timeout,
@@ -1233,6 +1240,7 @@ class ColabBackend:
         proxy_hooks: Optional[list[tuple[Any, ...]]] = None,
         on_attempt: Optional[Callable[[str, int, str], None]] = None,
         prefer_held: bool = False,
+        allocate_new: bool = False,
         on_allocated: Optional[Callable[[], None]] = None,
         route: RouteSnapshot | None = None,
         proxy_routes: Optional[list[tuple[str, RouteSnapshot]]] = None,
@@ -1268,6 +1276,9 @@ class ColabBackend:
             by_ep = {a.endpoint: a for a in assignments}
             local = self._local_sessions()
             existing = local.get(session_name)
+            existing_live = existing if (existing and existing.endpoint in by_ep) else None
+            if existing and not existing_live:
+                self._forget_endpoint(existing.endpoint)
 
             if prefer_held:
                 owned_by_endpoint = {s.endpoint: s for s in local.values()}
@@ -1278,43 +1289,37 @@ class ColabBackend:
                         self._remember_session_in_status_cache(s, expected_generation=list_gen)
                         return s
 
-            dropped_endpoint: Optional[str] = None
-            if not prefer_held and existing and existing.endpoint in by_ep:
-                live = by_ep[existing.endpoint]
-                if live.accelerator == accelerator or (len(candidates) > 1 and live.accelerator.value in candidates):
-                    existing.token = live.runtime_proxy_info.token
-                    existing.url = live.runtime_proxy_info.url
-                    existing.token_expires_at = live.runtime_proxy_info.expires_at()
-                    self._save_session(existing)
-                    self._record_gpu_health(live.accelerator.value, "ok", 200, "运行中")
-                    self.log(
-                        f"复用运行中的 Colab {live.accelerator.value}（{shape_display_label(live.machine_shape)}），"
-                        "沿用常驻 Kernel 与已缓存模型"
-                    )
-                    self._remember_session_in_status_cache(existing, expected_generation=list_gen)
-                    return existing
-                self.log(
-                    f"切换 GPU：{existing.accelerator} → {'/'.join(candidates)}，先释放旧运行时 {existing.endpoint}"
-                )
-                self._unassign_endpoint(client, existing.endpoint)
-                self._forget_endpoint(existing.endpoint)
-                dropped_endpoint = existing.endpoint
+            if not prefer_held and not allocate_new:
+                if existing_live:
+                    live = by_ep[existing_live.endpoint]
+                    if live.accelerator == accelerator or (len(candidates) > 1 and live.accelerator.value in candidates):
+                        existing_live.token = live.runtime_proxy_info.token
+                        existing_live.url = live.runtime_proxy_info.url
+                        existing_live.token_expires_at = live.runtime_proxy_info.expires_at()
+                        self._save_session(existing_live)
+                        self._record_gpu_health(live.accelerator.value, "ok", 200, "运行中")
+                        self.log(
+                            f"复用运行中的 Colab {live.accelerator.value}（{shape_display_label(live.machine_shape)}），"
+                            "沿用常驻 Kernel 与已缓存模型"
+                        )
+                        self._remember_session_in_status_cache(existing_live, expected_generation=list_gen)
+                        return existing_live
 
-            # Also check if there's an existing assignment with matching GPU we can adopt
-            for a in assignments:
-                if a.accelerator == accelerator or (len(candidates) > 1 and a.accelerator.value in candidates):
-                    previous = next((s for s in local.values() if s.endpoint == a.endpoint), None)
-                    s = self._held_session(a, previous, session_name)
-                    with self._sessions_lock:
-                        if previous and previous.name != session_name:
-                            self._forget_endpoint(a.endpoint)
+                # Adopt an existing live assignment with matching GPU without releasing or overwriting other held cards.
+                for a in assignments:
+                    if a.accelerator == accelerator or (len(candidates) > 1 and a.accelerator.value in candidates):
+                        previous = next((s for s in local.values() if s.endpoint == a.endpoint), None)
+                        adopt_name = previous.name if previous else (f"held-{a.endpoint}" if existing_live else session_name)
+                        s = self._held_session(a, previous, adopt_name)
                         self._save_session(s)
-                    self._record_gpu_health(a.accelerator.value, "ok", 200, "运行中")
-                    self.log(f"接管已有 Colab {a.accelerator.value} 实例 {a.endpoint}")
-                    self._remember_session_in_status_cache(
-                        s, expected_generation=list_gen, drop_endpoint=dropped_endpoint
-                    )
-                    return s
+                        self._record_gpu_health(a.accelerator.value, "ok", 200, "运行中")
+                        self.log(f"接管已有 Colab {a.accelerator.value} 实例 {a.endpoint}")
+                        self._remember_session_in_status_cache(s, expected_generation=list_gen)
+                        return s
+
+            held_gpus = [a for a in assignments if a.endpoint and a.variant.name == "GPU" and a.accelerator.value in GPU_MAP]
+            if held_gpus:
+                self.log(f"保留现有 {len(held_gpus)} 台运行中 GPU，向 Google Colab 追加申请 {'/'.join(candidates)}…")
 
             rounds = max(1, min(10, int(poll_rounds or 1)))
             if proxy_routes is not None:
@@ -1404,8 +1409,12 @@ class ColabBackend:
                             )
                         except TooManyAssignmentsError as exc:
                             self._record_gpu_health(cand_key, "error", 412, "活跃实例过多")
+                            if held_gpus:
+                                raise RuntimeError(
+                                    "当前已持有实例达到 Colab 并发上限（HTTP 412），现有运行中 GPU 未受影响。请先手动释放不需要的旧卡后再重试。"
+                                ) from exc
                             raise RuntimeError(
-                                "Colab 拒绝分配（活跃实例过多或当前卡型暂时无库存）。请先点「释放算力」或换一档 GPU 重试。"
+                                "Colab 拒绝分配（活跃实例过多或当前卡型暂时无库存，HTTP 412）。请先释放不需要的实例或换一档 GPU 重试。"
                             ) from exc
                         except ColabRequestError as exc:
                             code = exc.response.status_code if exc.response is not None else None
@@ -1482,8 +1491,9 @@ class ColabBackend:
                             raise RuntimeError(f"当前出口未能连接 Google Colab，{cand_key} 申请失败。请检查出口线路后重试。") from exc
 
                         self._record_gpu_health(cand_key, "ok", 200, "已就绪")
+                        target_name = f"held-{res.endpoint}" if existing_live else session_name
                         s = SessionState(
-                            name=session_name,
+                            name=target_name,
                             token=res.runtime_proxy_info.token,
                             url=res.runtime_proxy_info.url,
                             endpoint=res.endpoint,
@@ -1505,9 +1515,7 @@ class ColabBackend:
                             commit_fn()
                         if on_allocated:
                             on_allocated()
-                        self._remember_session_in_status_cache(
-                            s, expected_generation=assign_gen, drop_endpoint=dropped_endpoint
-                        )
+                        self._remember_session_in_status_cache(s, expected_generation=assign_gen)
                         self.log(f"Colab {cand_key} 已就绪（{p_label + ' · ' if p_label else ''}{s.endpoint}）")
                         return s
 
@@ -1526,9 +1534,10 @@ class ColabBackend:
             self._unregister_active_client(client)
             _close_client(client)
 
-    def refresh_session(self, session: SessionState) -> SessionState:
+    def refresh_session(self, session: SessionState, *, force: bool = False) -> SessionState:
         if (
-            session.token_expires_at
+            not force
+            and session.token_expires_at
             and session.token_expires_at - datetime.now(timezone.utc) > TOKEN_REFRESH_MARGIN
         ):
             return session
@@ -1546,7 +1555,7 @@ class ColabBackend:
         }
         if session.endpoint not in by_ep:
             self._forget_endpoint(session.endpoint)
-            raise RuntimeError("Colab 运行时已断开或被回收，请重新点击生成")
+            raise RuntimeGoneError("Colab 运行时已断开或被回收，请重新点击生成")
         live = by_ep[session.endpoint]
         session.token = live.runtime_proxy_info.token
         session.url = live.runtime_proxy_info.url
@@ -1670,6 +1679,17 @@ class ColabBackend:
                 return str(item.get("execution_state") or "")
         return None
 
+    def _probe_kernel_state(self, session: SessionState) -> str:
+        if not session or not session.kernel_id:
+            return "absent"
+        kernels = self._list_kernels(session)
+        if kernels is None:
+            raise KernelConnectionLostError("无法查询远端 Colab Kernel 状态")
+        for item in kernels:
+            if item.get("id") == session.kernel_id:
+                return str(item.get("execution_state") or "")
+        return "absent"
+
     def _reconcile_kernels(self, session: SessionState) -> Optional[str]:
         """Adopt an existing live kernel and shut down any duplicate/orphan kernels."""
         kernels = self._list_kernels(session)
@@ -1749,176 +1769,215 @@ class ColabBackend:
         cancel_check: Optional[Callable[[], bool]] = None,
         idle_timeout: float = 0.0,
         progress_cb: Optional[Callable[[dict], None]] = None,
+        job_id: Optional[str] = None,
     ) -> list[dict]:
-        session = self.refresh_session(session)
-        self._ensure_kernel_idle(session)
-
-        def on_kernel(kid: str) -> None:
-            session.kernel_id = kid
-            self._save_session(session)
-
-        def on_sess(sid: str) -> None:
-            session.session_id = sid
-            self._save_session(session)
-
         effective_cancel = self._effective_cancel(cancel_check)
-        runtime: Optional[ColabRuntime] = None
-        session_route = self._route_for(session)
-        for attempt in range(1, 5):
-            if effective_cancel():
-                raise JobCanceled("任务已取消")
-            candidate = ColabRuntime(
-                session.url,
-                session.token,
-                session_name=session.name,
-                kernel_id=session.kernel_id,
-                session_id=session.session_id,
-                on_kernel_started=on_kernel,
-                on_session_started=on_sess,
-                route=session_route,
-                transport=self._transport,
-            )
-            with self._runtime_lock:
-                self._runtimes[session.endpoint] = (session, candidate)
-            try:
-                candidate.execute_code(
-                    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                    timeout=60.0,
+        max_runs = 3 if job_id else 1
+        outputs: list[dict] = []
+        errors: list[str] = []
+
+        for run_idx in range(1, max_runs + 1):
+            session = self.refresh_session(session)
+            self._ensure_kernel_idle(session)
+
+            def on_kernel(kid: str) -> None:
+                session.kernel_id = kid
+                self._save_session(session)
+
+            def on_sess(sid: str) -> None:
+                session.session_id = sid
+                self._save_session(session)
+
+            runtime: Optional[ColabRuntime] = None
+            session_route = self._route_for(session)
+            for attempt in range(1, 5):
+                if effective_cancel():
+                    raise JobCanceled("任务已取消")
+                candidate = ColabRuntime(
+                    session.url,
+                    session.token,
+                    session_name=session.name,
+                    kernel_id=session.kernel_id,
+                    session_id=session.session_id,
+                    on_kernel_started=on_kernel,
+                    on_session_started=on_sess,
+                    route=session_route,
+                    transport=self._transport,
+                    on_log=self.log,
                 )
-                runtime = candidate
+                with self._runtime_lock:
+                    self._runtimes[session.endpoint] = (session, candidate)
+                try:
+                    candidate.execute_code(
+                        "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                        timeout=60.0,
+                    )
+                    runtime = candidate
+                    break
+                except Exception as exc:
+                    with self._runtime_lock:
+                        self._runtimes.pop(session.endpoint, None)
+                    try:
+                        candidate.stop(shutdown_kernel=False)
+                    except (RuntimeError, OSError):
+                        pass
+                    if effective_cancel():
+                        raise JobCanceled("任务已取消") from exc
+                    if not _is_transient_network_error(exc):
+                        raise
+                    if attempt >= 4:
+                        if _is_socks_ruleset_error(exc):
+                            raise RuntimeError(_format_network_error("连接 Colab Kernel", exc)) from exc
+                        raise
+                    delay = min(6.0, 1.5 * (2 ** (attempt - 1)))
+                    self.log(
+                        f"连接 Colab Kernel 遇到临时网络/代理错误（{redact_secrets(str(exc))[:140]}），"
+                        f"{delay:.1f} 秒后第 {attempt + 1}/4 次重试…"
+                    )
+                    self._sleep_with_cancel(delay, effective_cancel)
+
+            assert runtime is not None
+
+            stream_buf = {"line": ""}
+            errors = []
+            last_completed_tqdm = {"key": ""}
+
+            def handle_line(raw_line: str) -> None:
+                clean = strip_ansi(raw_line).strip()
+                if not clean:
+                    return
+                if clean.startswith("H3METRIC ") and len(clean) <= 32768:
+                    try:
+                        event = json.loads(clean[9:])
+                        if (event.get("v") == 2 and isinstance(event.get("seq"), int)
+                                and isinstance(event.get("attempt"), str) and isinstance(event.get("event"), str)):
+                            if progress_cb:
+                                progress_cb({"h3_event": event})
+                            if event["event"] in ("plan", "oom", "finish"):
+                                self.log(f"H3 {event['event']} · {event.get('signature') or event.get('status') or event.get('stage')}")
+                            return
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+                if clean.startswith("IMGPROGRESS ") and len(clean) <= 4096:
+                    try:
+                        pinfo = json.loads(clean[12:])
+                        if isinstance(pinfo, dict) and "pct" in pinfo:
+                            if progress_cb:
+                                try:
+                                    payload = {
+                                        "label": str(pinfo.get("label") or "")[:80],
+                                        "pct": pinfo.get("pct"),
+                                        "detail": str(pinfo.get("detail") or "")[:80],
+                                        "rate": str(pinfo.get("rate") or "")[:60],
+                                    }
+                                    stage = str(pinfo.get("stage") or "").strip()[:40]
+                                    if stage:
+                                        payload["stage"] = stage
+                                    progress_cb(payload)
+                                except (TypeError, ValueError, RuntimeError):
+                                    pass
+                            return
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+                if "hf_" in clean.lower() and "token" in clean.lower():
+                    return
+                info = parse_tqdm_line(clean)
+                if info is not None:
+                    if progress_cb:
+                        try:
+                            progress_cb(info)
+                        except (TypeError, ValueError, RuntimeError):
+                            pass
+                    if info["pct"] >= 100:
+                        key = f"{info['label']}|{info['detail']}"
+                        if key != last_completed_tqdm["key"]:
+                            last_completed_tqdm["key"] = key
+                            self.log(redact_secrets(clean)[-300:])
+                    return
+                self.log(redact_secrets(clean)[-400:])
+
+            def emit_text(chunk: str) -> None:
+                if not chunk:
+                    return
+                text = chunk.replace("\r\n", "\n").replace("\r", "\n")
+                lines = (stream_buf["line"] + text).split("\n")
+                stream_buf["line"] = lines.pop()
+                for ln in lines:
+                    handle_line(ln)
+                # tqdm often writes a full progress bar without trailing \r/\n until next tick.
+                tail = stream_buf["line"]
+                if tail and "%|" in tail:
+                    info = parse_tqdm_line(tail)
+                    if info is not None:
+                        handle_line(tail)
+                        stream_buf["line"] = ""
+
+            def hook(out: dict) -> None:
+                if effective_cancel():
+                    self._interrupt_kernel(session)
+                    runtime.stop(shutdown_kernel=False)
+                    raise JobCanceled("任务已取消")
+                otype = out.get("output_type")
+                if otype == "stream":
+                    emit_text(str(out.get("text") or ""))
+                elif otype == "error":
+                    ename = out.get("ename", "Error")
+                    evalue = redact_secrets(str(out.get("evalue", "")))
+                    tb = out.get("traceback") or []
+                    summary = f"{ename}: {evalue}"
+                    errors.append(summary)
+                    self.log("ERR " + summary[:350])
+                    for tb_line in tb[-4:]:
+                        for sub in strip_ansi(str(tb_line)).splitlines():
+                            if sub.strip():
+                                self.log("  " + redact_secrets(sub.strip())[-350:])
+
+            try:
+                try:
+                    if effective_cancel():
+                        raise JobCanceled("任务已取消")
+                    outputs = runtime.execute_code(
+                        code,
+                        output_hook=hook,
+                        timeout=None if idle_timeout <= 0 else idle_timeout,
+                    )
+                    if stream_buf["line"].strip():
+                        handle_line(stream_buf["line"])
+                finally:
+                    with self._runtime_lock:
+                        self._runtimes.pop(session.endpoint, None)
+                    runtime.stop(shutdown_kernel=False)
                 break
             except Exception as exc:
-                with self._runtime_lock:
-                    self._runtimes.pop(session.endpoint, None)
-                try:
-                    candidate.stop(shutdown_kernel=False)
-                except (RuntimeError, OSError):
-                    pass
                 if effective_cancel():
                     raise JobCanceled("任务已取消") from exc
-                if not _is_transient_network_error(exc):
+                if not job_id or not is_ws_connection_lost(exc):
                     raise
-                if attempt >= 4:
-                    if _is_socks_ruleset_error(exc):
-                        raise RuntimeError(_format_network_error("连接 Colab Kernel", exc)) from exc
-                    raise
-                delay = min(6.0, 1.5 * (2 ** (attempt - 1)))
-                self.log(
-                    f"连接 Colab Kernel 遇到临时网络/代理错误（{redact_secrets(str(exc))[:140]}），"
-                    f"{delay:.1f} 秒后第 {attempt + 1}/4 次重试…"
+                self.log(f"Colab 执行通道中断（{redact_secrets(str(exc))[:140]}），正在核对远端任务状态…")
+                def _refresh_in_place(force: bool) -> SessionState:
+                    nonlocal session
+                    session = self.refresh_session(session, force=force) if force else self.refresh_session(session)
+                    return session
+
+                outcome = reconcile_lost_execution(
+                    job_id=job_id,
+                    refresh_session=_refresh_in_place,
+                    kernel_state=lambda: self._probe_kernel_state(session),
+                    read_status=lambda: self._contents_client(session).read_json(REMOTE_JOB_STATUS_PATH, timeout=(5, 10)),
+                    interrupt_kernel=lambda: self._interrupt_kernel(session),
+                    sleep=lambda delay: self._sleep_with_cancel(delay, effective_cancel),
+                    cancel_check=effective_cancel,
+                    log=self.log,
                 )
+                if outcome == "done":
+                    return []
+                if run_idx >= max_runs:
+                    raise KernelConnectionLostError(
+                        f"Colab WebSocket 多次中断（已重试 {max_runs - 1} 次），任务未完成：{redact_secrets(str(exc))[:140]}"
+                    ) from exc
+                delay = min(6.0, 2.0 * run_idx)
+                self.log(f"远端 Kernel 空闲且任务尚未启动，{delay:.0f} 秒后第 {run_idx + 1}/{max_runs} 次自动重连执行…")
                 self._sleep_with_cancel(delay, effective_cancel)
-
-        assert runtime is not None
-
-        stream_buf = {"line": ""}
-        errors: list[str] = []
-        last_completed_tqdm = {"key": ""}
-
-        def handle_line(raw_line: str) -> None:
-            clean = strip_ansi(raw_line).strip()
-            if not clean:
-                return
-            if clean.startswith("H3METRIC ") and len(clean) <= 32768:
-                try:
-                    event = json.loads(clean[9:])
-                    if (event.get("v") == 2 and isinstance(event.get("seq"), int)
-                            and isinstance(event.get("attempt"), str) and isinstance(event.get("event"), str)):
-                        if progress_cb:
-                            progress_cb({"h3_event": event})
-                        if event["event"] in ("plan", "oom", "finish"):
-                            self.log(f"H3 {event['event']} · {event.get('signature') or event.get('status') or event.get('stage')}")
-                        return
-                except (ValueError, TypeError, AttributeError):
-                    pass
-            if clean.startswith("IMGPROGRESS ") and len(clean) <= 4096:
-                try:
-                    pinfo = json.loads(clean[12:])
-                    if isinstance(pinfo, dict) and "pct" in pinfo:
-                        if progress_cb:
-                            try:
-                                payload = {
-                                    "label": str(pinfo.get("label") or "")[:80],
-                                    "pct": pinfo.get("pct"),
-                                    "detail": str(pinfo.get("detail") or "")[:80],
-                                    "rate": str(pinfo.get("rate") or "")[:60],
-                                }
-                                stage = str(pinfo.get("stage") or "").strip()[:40]
-                                if stage:
-                                    payload["stage"] = stage
-                                progress_cb(payload)
-                            except (TypeError, ValueError, RuntimeError):
-                                pass
-                        return
-                except (ValueError, TypeError, AttributeError):
-                    pass
-            if "hf_" in clean.lower() and "token" in clean.lower():
-                return
-            info = parse_tqdm_line(clean)
-            if info is not None:
-                if progress_cb:
-                    try:
-                        progress_cb(info)
-                    except (TypeError, ValueError, RuntimeError):
-                        pass
-                if info["pct"] >= 100:
-                    key = f"{info['label']}|{info['detail']}"
-                    if key != last_completed_tqdm["key"]:
-                        last_completed_tqdm["key"] = key
-                        self.log(redact_secrets(clean)[-300:])
-                return
-            self.log(redact_secrets(clean)[-400:])
-
-        def emit_text(chunk: str) -> None:
-            if not chunk:
-                return
-            text = chunk.replace("\r\n", "\n").replace("\r", "\n")
-            lines = (stream_buf["line"] + text).split("\n")
-            stream_buf["line"] = lines.pop()
-            for ln in lines:
-                handle_line(ln)
-            # tqdm often writes a full progress bar without trailing \r/\n until next tick.
-            tail = stream_buf["line"]
-            if tail and "%|" in tail:
-                info = parse_tqdm_line(tail)
-                if info is not None:
-                    handle_line(tail)
-                    stream_buf["line"] = ""
-
-        def hook(out: dict) -> None:
-            if cancel_check and cancel_check():
-                self._interrupt_kernel(session)
-                runtime.stop(shutdown_kernel=False)
-                raise JobCanceled("任务已取消")
-            otype = out.get("output_type")
-            if otype == "stream":
-                emit_text(str(out.get("text") or ""))
-            elif otype == "error":
-                ename = out.get("ename", "Error")
-                evalue = redact_secrets(str(out.get("evalue", "")))
-                tb = out.get("traceback") or []
-                summary = f"{ename}: {evalue}"
-                errors.append(summary)
-                self.log("ERR " + summary[:350])
-                for tb_line in tb[-4:]:
-                    for sub in strip_ansi(str(tb_line)).splitlines():
-                        if sub.strip():
-                            self.log("  " + redact_secrets(sub.strip())[-350:])
-
-        try:
-            if cancel_check and cancel_check():
-                raise JobCanceled("任务已取消")
-            outputs = runtime.execute_code(
-                code,
-                output_hook=hook,
-                timeout=None if idle_timeout <= 0 else idle_timeout,
-            )
-            if stream_buf["line"].strip():
-                handle_line(stream_buf["line"])
-        finally:
-            with self._runtime_lock:
-                self._runtimes.pop(session.endpoint, None)
-            runtime.stop(shutdown_kernel=False)
 
         for out in outputs:
             if out.get("output_type") == "error":

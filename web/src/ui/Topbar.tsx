@@ -81,6 +81,8 @@ export function Topbar() {
   const setWs = useStore(s => s.setWorkspace)
   const open = useStore(s => s.openSheet)
   const logs = useStore(s => s.logs)
+  const logsOpen = useStore(s => s.logsOpen)
+  const toggleLogs = useStore(s => s.toggleLogs)
   const libOpen = useStore(s => s.libraryOpen)
   const setLibOpen = useStore(s => s.setLibraryOpen)
   const assistantOpen = useStore(s => s.assistantOpen)
@@ -174,7 +176,7 @@ export function Topbar() {
             <LayoutGrid size={16} /><span className="library-label">作品库</span>{roundsReady && <span className="tabular dim">{roundCount}</span>}
           </button>
         )}
-        <button className="iconbtn" onClick={() => open('logs')} title="实时日志 (L)" aria-label="实时日志"><ScrollText size={17} />{logs.length > 0 && <span className="badge-dot" />}</button>
+        <button className={cx('iconbtn', logsOpen && 'on')} onClick={toggleLogs} title="实时日志 (L)" aria-label="实时日志" aria-pressed={logsOpen}><ScrollText size={17} />{logs.length > 0 && <span className="badge-dot" />}</button>
         <ThemeToggle />
         <button className="iconbtn" onClick={() => open('settings')} title="设置"><Settings size={17} /></button>
         <button className="iconbtn" title="退出登录" disabled={loggingOut} onClick={() => void logout()}><LogOut size={17} /></button>
