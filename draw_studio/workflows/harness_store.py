@@ -192,6 +192,7 @@ _PREVIEW_INLINE_RULES = (
 _PREVIEW_RESIDUAL_RE = re.compile(r"(?:`+|\*{2,}|~~|(?<!\w)_{2,}(?!\w))")
 _PREVIEW_HR_RE = re.compile(r"^(?:[-*_][ \t]*){3,}$")
 _PREVIEW_REF_DEF_RE = re.compile(r"^[ \t]*\[[^\]\n]{1,120}\]:[ \t]*\S")
+_STUDIO_SESSION_KEY_RE = re.compile(r"(?:wr_[A-Za-z0-9_-]{4,48}|(?:cr|as)_[a-f0-9]{32})")
 
 
 def _is_table_sep(cell: str) -> bool:
@@ -1082,12 +1083,13 @@ class HarnessStore:
             if active_key:
                 row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (active_key,)).fetchone()
                 if row is None:
-                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (run_id,))
-                    db.execute(
-                        """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
-                           VALUES (?, ?, ?, ?, ?, 0, '', 1, 0, ?, ?)""",
-                        (active_key, run_id, clean_title, ws, run_id, now, now),
-                    )
+                    if isinstance(active_key, str) and _STUDIO_SESSION_KEY_RE.fullmatch(active_key):
+                        db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (run_id,))
+                        db.execute(
+                            """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
+                               VALUES (?, ?, ?, ?, ?, 0, '', 1, 0, ?, ?)""",
+                            (active_key, run_id, clean_title, ws, run_id, now, now),
+                        )
                 elif row["scope"] in (old_scope, run_id) and (row["run_id"] is None or row["run_id"] == run_id):
                     db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ? AND key != ?", (run_id, active_key))
                     db.execute(
@@ -1157,19 +1159,30 @@ class HarnessStore:
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
         return self._session_dict(active) if active else None
 
+    @staticmethod
+    def _owned_scope_keys_db(db, scope: str) -> list[str]:
+        rows = db.execute("SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope)).fetchall()
+        keys = [row["key"] for row in rows]
+        owner = db.execute("SELECT scope, run_id FROM agent_sessions WHERE key = ?", (scope,)).fetchone()
+        if owner is None or owner["scope"] == scope or owner["run_id"] == scope:
+            return list(dict.fromkeys([scope, *keys]))
+        return list(dict.fromkeys(keys))
+
     def delete_scope_sessions(self, scope: str) -> list[str]:
-        """Transactionally cascade-delete sessions, composers, proposals, undo records, and non-active operations for a scope/run."""
+        """Transactionally cascade-delete sessions, composers, proposals, undo records, and non-active operations owned by a scope/run."""
         deleted_op_ids: list[str] = []
         with self.transaction() as db:
-            rows = db.execute("SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope)).fetchall()
-            keys = [row["key"] for row in rows]
-            all_keys = list(dict.fromkeys([scope, *keys]))
-            placeholders = ",".join("?" for _ in all_keys)
-            db.executemany("DELETE FROM agent_composers WHERE key = ?", ((key,) for key in all_keys))
-            db.execute("DELETE FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope))
-            db.execute(f"DELETE FROM proposals WHERE scope_key IN ({placeholders}) OR run_id = ?", (*all_keys, scope))
-            db.execute(f"DELETE FROM undo_records WHERE scope_key IN ({placeholders}) OR run_id = ?", (*all_keys, scope))
-            deleted_op_ids = self._delete_non_active_operations_db(db, all_keys)
+            owned_keys = self._owned_scope_keys_db(db, scope)
+            if owned_keys:
+                placeholders = ",".join("?" for _ in owned_keys)
+                db.executemany("DELETE FROM agent_composers WHERE key = ?", ((key,) for key in owned_keys))
+                db.execute("DELETE FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope))
+                db.execute(f"DELETE FROM proposals WHERE scope_key IN ({placeholders}) OR run_id = ?", (*owned_keys, scope))
+                db.execute(f"DELETE FROM undo_records WHERE scope_key IN ({placeholders}) OR run_id = ?", (*owned_keys, scope))
+                deleted_op_ids = self._delete_non_active_operations_db(db, owned_keys)
+            else:
+                db.execute("DELETE FROM proposals WHERE run_id = ?", (scope,))
+                db.execute("DELETE FROM undo_records WHERE run_id = ?", (scope,))
         for op_id in deleted_op_ids:
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
-        return keys
+        return owned_keys

@@ -982,26 +982,33 @@ def update_run(run_id: str, body: UpdateRunInput, s: State) -> responses.Updated
 def delete_run(run_id: str, s: State) -> responses.Ok:
     if not RUN_ID_RE.fullmatch(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
-    scope_keys = {run_id, *s.harness_store.session_keys_for_run(run_id)}
-    extra_keys: list[str] = []
+
+    def _owned_guard_keys() -> set[str]:
+        keys = set(s.harness_store.session_keys_for_run(run_id))
+        owner = s.harness_store.get_session(run_id)
+        if owner is None or owner["scope"] == run_id or owner["run_id"] == run_id:
+            keys.add(run_id)
+        return keys
+
+    scope_keys = _owned_guard_keys()
+    forget_keys: list[str] = []
     for _ in range(3):
         with s.harness_sessions.deletion_guard(scope_keys):
-            latest_keys = {run_id, *s.harness_store.session_keys_for_run(run_id)}
+            latest_keys = _owned_guard_keys()
             if not latest_keys.issubset(scope_keys):
                 scope_keys |= latest_keys
                 continue
             if not s.workflows.delete_run(run_id):
                 raise HTTPException(404, "工作流运行记录不存在")
-            extra_keys = s.harness_store.delete_scope_sessions(run_id)
-            for extra_key in extra_keys:
-                s.harness_sessions.forget(s.root, extra_key)
-            s.harness_sessions.forget(s.root, run_id)
+            forget_keys = s.harness_store.delete_scope_sessions(run_id)
+            for key in forget_keys:
+                s.harness_sessions.forget(s.root, key)
             break
     else:
         raise HarnessError("session_busy")
     dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
     if dsh_forget is not None:
-        for key in {run_id, *extra_keys}:
+        for key in forget_keys:
             dsh_forget(key)
     return {"ok": True}
 
