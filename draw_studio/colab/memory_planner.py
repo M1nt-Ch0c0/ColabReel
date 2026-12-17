@@ -257,6 +257,74 @@ def _host_budget(em, dm, ew, dw, vae, block, room, convert_peak, mapped_origins)
     return ram, disk, e_disk, d_disk
 
 
+class InfeasiblePlanError(ValueError):
+    """Structured infeasibility error exposing which resource axes blocked all candidates."""
+
+    def __init__(self, message: str, *, bottlenecks: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.bottlenecks = bottlenecks
+
+
+def _diagnose_infeasible(
+    evaluated: list[tuple[float, float, float]],
+    hw: Resources,
+    usable: float,
+    failures: set[str],
+) -> InfeasiblePlanError:
+    """Build a generic, quantitative infeasibility diagnosis from all evaluated candidates."""
+    avail = f"当前可用显存 {hw.gpu:.1f} GiB / 预算 {usable:.1f} GiB / 主存 {hw.ram:.1f} GiB / 磁盘 {hw.disk:.1f} GiB"
+    if not evaluated:
+        reasons = "、".join(sorted(failures) or ["已用尽允许的候选"])
+        return InfeasiblePlanError(f"H3 无可行计划：{reasons}（{avail}）")
+
+    gpu_only = [g for g, r, d in evaluated if g > usable and r <= hw.ram and d <= hw.disk]
+    ram_only = [r for g, r, d in evaluated if g <= usable and r > hw.ram and d <= hw.disk]
+    disk_only = [d for g, r, d in evaluated if g <= usable and r <= hw.ram and d > hw.disk]
+
+    single_parts: list[str] = []
+    bottlenecks: list[str] = []
+    if disk_only:
+        bottlenecks.append("disk")
+        single_parts.append(f"落盘空间不足（最低需 {min(disk_only):.1f} GiB，当前可用 {hw.disk:.1f} GiB）")
+    if ram_only:
+        bottlenecks.append("ram")
+        label = "按当前磁盘余量最低需" if disk_only else "最低需"
+        single_parts.append(f"主存不足（{label} {min(ram_only):.1f} GiB，当前可用 {hw.ram:.1f} GiB）")
+    if gpu_only:
+        bottlenecks.append("gpu")
+        single_parts.append(f"显存不足（阶段峰值最低需 {min(gpu_only):.1f} GiB，可用预算 {usable:.1f} GiB）")
+    if single_parts:
+        return InfeasiblePlanError(
+            f"H3 无可行计划：{' 或 '.join(single_parts)}；{avail}",
+            bottlenecks=tuple(bottlenecks),
+        )
+
+    def _miss_key(item: tuple[float, float, float]) -> tuple[int, float]:
+        g, r, d = item
+        g_gap, r_gap, d_gap = max(0., g - usable), max(0., r - hw.ram), max(0., d - hw.disk)
+        axes = int(g_gap > 0) + int(r_gap > 0) + int(d_gap > 0)
+        rel = g_gap / max(1., usable) + r_gap / max(1., hw.ram) + d_gap / max(1., hw.disk)
+        return (axes, rel)
+
+    best_g, best_r, best_d = min(evaluated, key=_miss_key)
+    parts: list[str] = []
+    if best_g > usable:
+        bottlenecks.append("gpu")
+        parts.append(f"显存不足（阶段峰值最低需 {best_g:.1f} GiB，可用预算 {usable:.1f} GiB）")
+    if best_r > hw.ram:
+        bottlenecks.append("ram")
+        parts.append(f"主存不足（最低需 {best_r:.1f} GiB，当前可用 {hw.ram:.1f} GiB）")
+    if best_d > hw.disk:
+        bottlenecks.append("disk")
+        parts.append(f"落盘空间不足（最低需 {best_d:.1f} GiB，当前可用 {hw.disk:.1f} GiB）")
+    if not parts:
+        parts = sorted(failures) or ["已用尽允许的候选"]
+    return InfeasiblePlanError(
+        f"H3 无可行计划：{'、'.join(parts)}；{avail}",
+        bottlenecks=tuple(bottlenecks),
+    )
+
+
 def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16", cached=None,
                 measured=None, capture=True, allow_partial=True, has_lora=False, retry=0,
                 rejected=(), feedback=None, block_count=50, safety_gib=0.0, resolved=None, step_samples=None,
@@ -299,6 +367,7 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
         chunks.append((chunk, *h3_activation(enc, rows, chunk, capture), step_compute))
     hits = []
     failures = set()
+    evaluated: list[tuple[float, float, float]] = []
     precisions = PRECISIONS[:-1] if precision == "auto_int8" else (precision,)
     for quality in precisions:
         qe = quality in ("int8_encoder", "int8_both")
@@ -346,9 +415,6 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                 if stage_limits and any(stage[name] >= ceiling for name, ceiling in stage_limits.items()):
                     failures.add("未降低已失败阶段的预计峰值")
                     continue
-                if gpu > usable:
-                    failures.add("GPU 阶段峰值超预算")
-                    continue
                 pl = Placement(quality, em, dm, keep, chunk)
                 signature = pl.signature
                 cold = converting or (grouped and old != signature)
@@ -357,10 +423,26 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                     host_budgets[pair] = _host_budget(em, dm, ew, dw, vae, block, room,
                                                       base_convert_peak if cold else 0., hw.mapped_origins)
                 ram, disk, e_disk, d_disk = host_budgets[pair]
-                if ram > hw.ram or disk * 1.06 > hw.disk:
-                    failures.add("主存或落盘空间不足")
-                    continue
+                disk_req = disk * 1.06
                 observation = feedback.get(signature, {})
+                if not rejected or signature not in rejected:
+                    eff_gpu = gpu
+                    if observation and observation.get("excess_by_stage"):
+                        by_stage = observation["excess_by_stage"]
+                        for sname, sval in stage.items():
+                            eff_gpu = max(eff_gpu, sval + by_stage.get(sname, 0.))
+                    elif observation:
+                        eff_gpu += observation.get("excess", 0.)
+                    evaluated.append((eff_gpu, ram, disk_req))
+                if gpu > usable:
+                    failures.add("GPU 阶段峰值超预算")
+                    continue
+                if ram > hw.ram or disk_req > hw.disk:
+                    if ram > hw.ram:
+                        failures.add("主存不足")
+                    if disk_req > hw.disk:
+                        failures.add("落盘空间不足")
+                    continue
                 full_hit = resident and old == signature
                 first_den = 0. if full_hit else dw
                 tail = (block_count - keep) * block if dm == "partial" else (
@@ -396,7 +478,7 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
                                       excluded=rejected, observations=feedback,
                                       measured_time=[k for k, terms in step_samples.items() if terms.get("steady") or terms.get("first")])
     if best is None:
-        raise ValueError("H3 无可行计划：" + "、".join(sorted(failures) or ["已用尽允许的候选"]))
+        raise _diagnose_infeasible(evaluated, hw, usable, failures)
     result = asdict(best)
     obs = feedback.get(best.placement.signature, {})
     result.update(signature=best.placement.signature, precision=best.placement.precision, features=features,

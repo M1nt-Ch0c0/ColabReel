@@ -270,3 +270,45 @@ def test_sampler_uses_injected_proxy_transport():
     assert reading.ram_total_bytes == 1024 and reading.ram_used_bytes == 512
     assert len(seen) == 2 and all(r == route and allow is False for r, _, allow in seen)
     assert len(transport.sessions) == 1 and transport.sessions[0].closed is True
+
+
+def test_unreachable_grace_window_for_busy_kernel_active_job_and_inventory_blip(monitor, monkeypatch):
+    m = monitor
+    # 1. Previously busy kernel retains metrics when BOTH /resources and /kernels time out (unreachable).
+    first = m.read("west")["reading"]
+    assert first["status"] == "online" and first["kernel"] == "busy"
+    m.clock.monotonic.return_value += 6
+    m.clock.time.return_value += 6
+    m.cloud.resources["west"] = Response(status_code=504)
+    m.cloud.kernels["west"] = Response(status_code=504)
+    during_grace = m.read("west")["reading"]
+    assert during_grace["status"] == "online" and during_grace["kernel"] == "busy"
+    assert during_grace["sampled_at"] == 2500 and during_grace["ram_total_bytes"] == 16 << 30
+
+    # Transient inventory lookup failure preserves the sampler's last_online cache upon recovery.
+    m.clock.monotonic.return_value += 6
+    m.cloud.inventory_ok = False
+    assert m.read("west")["state"] == "inventory_unavailable"
+    m.clock.monotonic.return_value += 6
+    m.cloud.inventory_ok = True
+    still_in_grace = m.read("west")["reading"]
+    assert still_in_grace["status"] == "online" and still_in_grace["kernel"] == "busy"
+
+    # Once BUSY_GRACE_SECONDS expires, drops cleanly to unreachable.
+    m.clock.monotonic.return_value += resources.BUSY_GRACE_SECONDS
+    expired = m.read("west")["reading"]
+    assert expired["status"] == "unreachable" and expired["kernel"] == "unknown"
+    assert expired["gpus"] == [] and expired["ram_total_bytes"] is None
+
+    # 2. Previously idle kernel with an active job stage (busy_hint) also survives a transient dual timeout.
+    m.cloud.resources["east"] = {"memory": {"totalBytes": 16 << 30, "freeBytes": 8 << 30}, "gpus": []}
+    m.cloud.kernels["east"] = [{"id": "k", "execution_state": "idle"}]
+    east_ok = m.read("east")["reading"]
+    assert east_ok["status"] == "online" and east_ok["kernel"] == "idle"
+    monkeypatch.setattr(m.rt.studio, "job_stage_on", lambda ep: "generating" if ep == "east" else None)
+    m.clock.monotonic.return_value += 6
+    m.cloud.resources["east"] = Response(status_code=504)
+    m.cloud.kernels["east"] = Response(status_code=504)
+    east_grace = m.read("east")["reading"]
+    assert east_grace["status"] == "online" and east_grace["kernel"] == "busy"
+    assert east_grace["ram_total_bytes"] == 16 << 30

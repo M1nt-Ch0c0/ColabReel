@@ -30,10 +30,18 @@ _JOB_ID_RE = re.compile(r"j[a-z0-9]{1,40}")
 
 
 def h3_progress(event: dict, total, denoise_start_s=None):
-    """Show real worker boundaries. Percentages apply only to completed denoiser calls."""
-    if event["event"] not in ("stage_start", "heartbeat"):
+    """Show real worker boundaries. Percentages apply only to completed denoiser calls or measured transfers."""
+    if event["event"] not in ("stage_start", "heartbeat", "progress"):
         return None
     stage = event.get("stage") or ""
+    if stage == "denoise.stage_weights":
+        pct = event.get("pct")
+        return dict(
+            label="H3 载入显存",
+            pct=pct if isinstance(pct, int) else None,
+            detail=str(event.get("detail") or ""),
+            rate=str(event.get("rate") or ""),
+        )
     if stage == "denoise.denoise":
         if not total:  # unavailable or lost plan event
             done = event.get("forwards_finished", 0)
@@ -44,7 +52,7 @@ def h3_progress(event: dict, total, denoise_start_s=None):
             return dict(label="H3 去噪", pct=None, detail=f"已完成 {done} 轮" if done else "", rate=rate)
         done = min(total, event.get("forwards_finished", 0))
         step_s = event.get("step_s")
-        if (type(step_s) not in (int, float) or step_s <= 0) and done > 0 and denoise_start_s is not None:
+        if (type(step_s) not in (int, float) or step_s <= 0) and done >= 2 and denoise_start_s is not None:
             elapsed_s = event.get("elapsed_s")
             if type(elapsed_s) in (int, float) and elapsed_s > denoise_start_s:
                 step_s = (elapsed_s - denoise_start_s) / done
@@ -66,7 +74,15 @@ def h3_progress(event: dict, total, denoise_start_s=None):
         "export": "封装视频",
     }.get(stage.split(".")[0])
     if label:
-        return dict(label="H3 " + label, pct=None, detail="", rate="")
+        substage = str(event.get("substage") or "").strip()
+        full_label = f"H3 {label} · {substage}" if substage else f"H3 {label}"
+        pct = event.get("pct")
+        return dict(
+            label=full_label,
+            pct=pct if isinstance(pct, int) else None,
+            detail=str(event.get("detail") or ""),
+            rate=str(event.get("rate") or ""),
+        )
     return None
 
 
@@ -648,7 +664,8 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                 if p["mode"] != "video":
                     return
                 event = info["h3_event"]
-                record_memory(studio, job, event)
+                if event.get("event") != "progress":
+                    record_memory(studio, job, event)
                 attempt = event["attempt"]
                 with studio._lock:
                     # The kernel stream may replay output after reconnecting. Keep its

@@ -148,6 +148,7 @@ class _Sampler:
         *,
         transport: ProxyTransport | None = None,
         route: RouteSnapshot | None = None,
+        busy_hint: bool = False,
     ) -> ResourceReading:
         eff_transport = transport if transport is not None else self._transport
         eff_route = route if route is not None else self._route
@@ -192,17 +193,20 @@ class _Sampler:
             )
             after_mono = time.monotonic()
             with self._cond:
+                was_busy = self.last_online is not None and self.last_online.kernel == "busy"
+                busy = kernel == "busy" or busy_hint or (status == "unreachable" and was_busy)
                 if measured:
                     self.last_online = reading
                     self.last_online_at = after_mono
                 elif (
-                    kernel == "busy"
+                    busy
                     and status in ("metrics_unavailable", "unreachable")
                     and self.last_online is not None
                     and (after_mono - self.last_online_at) <= BUSY_GRACE_SECONDS
                 ):
-                    reading = self.last_online.model_copy(update={"kernel": "busy"})
-                elif status == "access_denied" or kernel != "busy":
+                    effective_kernel = kernel if kernel != "unknown" else "busy"
+                    reading = self.last_online.model_copy(update={"kernel": effective_kernel})
+                else:
                     self.last_online = None
                     self.last_online_at = 0.0
                 self.last = reading
@@ -267,8 +271,8 @@ class ResourceMonitor:
                     self._targets = targets
                     self._available = True
                 else:
-                    # A failed account lookup cannot establish that a card was released.
-                    self._targets = {}
+                    # A failed account lookup cannot establish that a card was released;
+                    # preserve per-endpoint samplers so transient control-plane blips keep history.
                     self._available = False
                 self._expires = time.monotonic() + TTL_SECONDS
                 self._refreshing = False
@@ -292,19 +296,25 @@ class ResourceMonitor:
         client_factory: Callable[[], Client],
         *,
         route: RouteSnapshot | None = None,
+        is_busy: Callable[[str], bool] | None = None,
     ) -> ResourceReport:
         self._ensure_fresh(client_factory)
         with self._lock:
+            if not self._available:
+                return self._selection(endpoint)
             selected = endpoint or next(iter(self._targets), None)
             if selected is None or selected not in self._targets:
                 return self._selection(selected)
             assignment, sampler = self._targets[selected]
-        reading = sampler.read(assignment.runtime_proxy_info, transport=self._transport, route=route)
+        busy_hint = bool(is_busy(selected)) if is_busy is not None else False
+        reading = sampler.read(
+            assignment.runtime_proxy_info, transport=self._transport, route=route, busy_hint=busy_hint
+        )
         with self._lock:
             # A concurrent lookup may have observed a release, proxy replacement or
             # account lookup failure during a slow resource GET.
             report = self._selection(selected)
             target = self._targets.get(selected)
-            if target and target[1] is sampler:
+            if self._available and target and target[1] is sampler:
                 report.reading = reading
             return report

@@ -35,7 +35,22 @@ def test_topbar_monitor_updates_live_and_switches_cards_without_a_new_tab():
         driver.set_window_size(1560, 950)
         driver.get(url)
         wait = WebDriverWait(driver, 15)
-        with patch.object(rt.studio, "job_stage_on", side_effect=lambda ep: "generating" if ep == "east" else None):
+        from draw_studio.generation.queue_state import job_public
+
+        orig_snapshot = rt.studio.snapshot
+        east_job = job_public({
+            "id": "j-monitor-east", "status": "running", "stage": "generating",
+            "runtime_endpoint": "east", "runtime_gpu": "G4",
+            "payload": {"prompt": "monitor fixture", "gpu": "G4", "held_only": True},
+        })
+
+        def snapshot_with_east():
+            snap = orig_snapshot()
+            snap["current"] = east_job
+            snap["running"] = [east_job]
+            return snap
+
+        with patch.object(rt.studio, "snapshot", side_effect=snapshot_with_east):
             wait.until(EC.text_to_be_present_in_element(ACTIVITY, "正在生成"))
             panel = driver.find_element(*MONITOR)
             assert "100%" in panel.text and "57 / 95.6 GiB" in panel.text

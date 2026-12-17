@@ -11,6 +11,7 @@ from pathlib import Path
 import statistics
 import threading
 import time
+import weakref
 
 
 GIB = 1024 ** 3
@@ -179,8 +180,31 @@ class Trace:
         self.evaluations = 0
         self.output_s = 0.
         self.stage_start = self.start
+        self.substage = None
+        self._last_reported_done = 0
+        self._last_progress_emit = 0.
         self.done = {}
         self.thread = threading.Thread(target=self._watch, daemon=True)
+
+    def report_progress(self, *, substage=None, pct=None, detail="", rate="", min_interval=0.):
+        now = time.monotonic()
+        with self.lock:
+            if not self.name:
+                return
+            if min_interval > 0 and (now - self._last_progress_emit) < min_interval and pct != 100:
+                return
+            fields = {}
+            if substage:
+                fields["substage"] = str(substage)[:64]
+            if isinstance(pct, int):
+                fields["pct"] = max(0, min(100, pct))
+            if detail:
+                fields["detail"] = str(detail)[:80]
+            if rate:
+                fields["rate"] = str(rate)[:60]
+            self.substage = fields or None
+            self._last_progress_emit = now
+            self.emit("progress", stage=self.name, **fields)
 
     def emit(self, event, **fields):
         with self.lock:
@@ -219,6 +243,12 @@ class Trace:
                 progress["eta_remaining_s"] = eta
         return progress
 
+    def _denoise_step_s(self):
+        if len(self.completed_ms) < 2:
+            return None
+        valid_ms = [ms for ms in self.completed_ms[1:] if math.isfinite(ms) and ms > 0]
+        return round(statistics.median(valid_ms) / 1000, 3) if valid_ms else None
+
     def _watch(self):
         last = time.monotonic()
         while not self.stop.wait(self.interval):
@@ -230,18 +260,28 @@ class Trace:
                             self.low_samples = self.low_samples + 1 if vals.get("host_free", float("inf")) < self.host_floor else 0
                             if self.low_samples == 2:
                                 self.emit("host_pressure", stage=self.name, host_free=vals["host_free"], floor=self.host_floor)
-                        if time.monotonic() - last >= 15:
+                        now = time.monotonic()
+                        if now - last >= 15:
                             prog = self._progress()
-                            if self.name == "denoise.denoise" and self.completed_ms:
-                                valid_ms = [
-                                    ms for ms in (self.completed_ms[1:] or self.completed_ms)
-                                    if math.isfinite(ms) and ms > 0
-                                ]
-                                if valid_ms:
-                                    prog["step_s"] = round(statistics.median(valid_ms) / 1000, 3)
+                            if self.name == "denoise.denoise":
+                                step_s = self._denoise_step_s()
+                                if step_s is not None:
+                                    prog["step_s"] = step_s
+                                self._last_reported_done = prog["forwards_finished"]
+                            elif self.substage:
+                                prog.update(self.substage)
                             self.emit("heartbeat", stage=self.name, **prog,
                                       **{k: round(v, 3) for k, v in vals.items()})
-                            last = time.monotonic()
+                            last = now
+                        elif self.name == "denoise.denoise" and (now - self._last_progress_emit) >= 1.5:
+                            prog = self._progress()
+                            if prog["forwards_finished"] > self._last_reported_done:
+                                self._last_reported_done = prog["forwards_finished"]
+                                step_s = self._denoise_step_s()
+                                if step_s is not None:
+                                    prog["step_s"] = step_s
+                                self._last_progress_emit = now
+                                self.emit("progress", stage=self.name, **prog)
             except (RuntimeError, OSError):
                 pass
 
@@ -271,6 +311,9 @@ class Trace:
                 raise RuntimeError("overlapping H3 telemetry stages")
             self.name = name
             self.stage_start = time.monotonic()
+            self.substage = None
+            self._last_reported_done = 0
+            self._last_progress_emit = 0.
             self.high = {}
             if self.torch.cuda.is_available():
                 self.torch.cuda.reset_peak_memory_stats()
@@ -300,6 +343,7 @@ class Trace:
                 self.emit("stage_end", stage=name, seconds=round(elapsed, 3), ok=success,
                           cpu_io=cpu_io,
                           **{k: round(v, 3) for k, v in self.high.items()})
+                self.substage = None
                 self.name = None
 
     def check_host(self, current=None):
@@ -309,9 +353,129 @@ class Trace:
                 raise HostPressure(f"可用主存仅余 {current:.2f} GiB，低于 {self.host_floor:.2f} GiB 保留量")
 
 
+@contextmanager
+def bridge_tqdm(trace, *, min_interval=1.5):
+    """Forward tqdm download/shard-load progress into H3METRIC regardless of TTY or ipywidgets."""
+    if trace is None or not hasattr(trace, "report_progress"):
+        yield
+        return
+    try:
+        from tqdm.std import tqdm as std_tqdm
+    except ImportError:
+        yield
+        return
+    orig_init = std_tqdm.__init__
+    orig_update = std_tqdm.update
+    orig_iter = std_tqdm.__iter__
+    lock = threading.Lock()
+    meta: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    last_t = [0.0]
+
+    def _record_meta(bar, kwargs):
+        with lock:
+            meta[bar] = {
+                "desc": str(kwargs.get("desc") or getattr(bar, "desc", "") or "").strip(" :\t")[:48],
+                "unit": str(kwargs.get("unit") or getattr(bar, "unit", "") or ""),
+                "unit_scale": bool(kwargs.get("unit_scale", getattr(bar, "unit_scale", False))),
+                "n": float(kwargs.get("initial") or getattr(bar, "n", 0) or 0),
+                "t0": time.monotonic(),
+            }
+
+    def _emit_delta(bar, delta, *, from_iter=False):
+        try:
+            now = time.monotonic()
+            with lock:
+                st = meta.get(bar)
+                if st is None:
+                    st = {
+                        "desc": str(getattr(bar, "desc", "") or "").strip(" :\t")[:48],
+                        "unit": str(getattr(bar, "unit", "") or ""),
+                        "unit_scale": bool(getattr(bar, "unit_scale", False)),
+                        "n": float(getattr(bar, "n", 0) or 0),
+                        "t0": now,
+                    }
+                    meta[bar] = st
+                disabled = bool(getattr(bar, "disable", False))
+                if disabled or from_iter:
+                    st["n"] = max(0.0, st["n"] + (delta or 0))
+                    cur = max(st["n"], float(getattr(bar, "n", 0) or 0)) if not disabled else st["n"]
+                else:
+                    cur = float(getattr(bar, "n", 0) or 0)
+                    st["n"] = cur
+                if cur <= 0:
+                    return
+                total = getattr(bar, "total", None)
+                done = bool(total and total > 0 and cur >= total)
+                if not done and (now - last_t[0]) < min_interval:
+                    return
+                unit = str(getattr(bar, "unit", "") or st["unit"])
+                unit_scale = bool(getattr(bar, "unit_scale", st["unit_scale"]))
+                is_bytes = unit in ("B", "iB") or (unit_scale and (total or cur) >= 1024 ** 2)
+                if is_bytes and total and total < 1024 ** 2:
+                    return
+                desc = str(getattr(bar, "desc", "") or st["desc"]).strip(" :\t")[:48]
+                elapsed = max(0.05, now - st["t0"])
+                last_t[0] = now
+            pct = max(0, min(100, round(100 * cur / total))) if (total and total > 0) else None
+            if is_bytes:
+                if total and total >= GIB:
+                    detail = f"{cur / GIB:.1f}/{total / GIB:.1f} GiB"
+                elif total and total > 0:
+                    detail = f"{cur / 1024 ** 2:.0f}/{total / 1024 ** 2:.0f} MiB"
+                elif cur >= 1024 ** 2:
+                    detail = f"{cur / GIB:.1f} GiB" if cur >= GIB else f"{cur / 1024 ** 2:.0f} MiB"
+                else:
+                    return
+            elif total and total > 0:
+                detail = f"{int(cur)}/{int(total)}"
+            else:
+                return
+            raw_rate = None
+            if not disabled:
+                raw_rate = (getattr(bar, "format_dict", None) or {}).get("rate")
+            if not (isinstance(raw_rate, (int, float)) and math.isfinite(raw_rate) and raw_rate > 0):
+                raw_rate = cur / elapsed
+            rate = ""
+            if isinstance(raw_rate, (int, float)) and math.isfinite(raw_rate) and raw_rate > 0:
+                if is_bytes:
+                    rate = f"{raw_rate / 1024 ** 2:.1f} MB/s"
+                else:
+                    rate = f"{raw_rate:.1f}it/s" if raw_rate >= 1.0 else f"{1.0 / raw_rate:.1f}s/it"
+            trace.report_progress(substage=desc or None, pct=pct, detail=detail, rate=rate)
+        except Exception:
+            pass
+
+    def wrapped_init(bar, *args, **kwargs):
+        orig_init(bar, *args, **kwargs)
+        try:
+            _record_meta(bar, kwargs)
+        except Exception:
+            pass
+
+    def wrapped_update(bar, n=1):
+        res = orig_update(bar, n=n)
+        _emit_delta(bar, n)
+        return res
+
+    def wrapped_iter(bar):
+        for item in orig_iter(bar):
+            yield item
+            _emit_delta(bar, 1, from_iter=True)
+
+    std_tqdm.__init__ = wrapped_init
+    std_tqdm.update = wrapped_update
+    std_tqdm.__iter__ = wrapped_iter
+    try:
+        yield
+    finally:
+        std_tqdm.__init__ = orig_init
+        std_tqdm.update = orig_update
+        std_tqdm.__iter__ = orig_iter
+
+
 class _TimedBlock:
-    def __init__(self, block, name, trace, on_exit=None):
-        self.block, self.name, self.trace, self.on_exit = block, name, trace, on_exit
+    def __init__(self, block, name, trace, on_exit=None, on_enter=None):
+        self.block, self.name, self.trace, self.on_exit, self.on_enter = block, name, trace, on_exit, on_enter
 
     def __getattr__(self, key):
         return getattr(self.block, key)
@@ -321,6 +485,8 @@ class _TimedBlock:
         return deepcopy(self.block, memo)
 
     def __call__(self, pipe, state):
+        if self.on_enter is not None:
+            self.on_enter()
         with self.trace.stage(self.name):
             output = self.block(pipe, state)
             if self.on_exit is not None:
@@ -335,10 +501,54 @@ def trace_pipeline(pipe, trace, denoiser, layout=None):
     stages = pipe._blocks.sub_blocks
     old = dict(stages)
     names = list(old)
+    den_name = getattr(layout, "den_name", None)
+    if den_name is None and layout is not None and denoiser is not None:
+        den_name = next((k for k, m in getattr(layout, "modules", {}).items() if m is denoiser), None)
+
+    def stage_denoiser():
+        if layout is None or den_name is None or not callable(getattr(layout, "activate", None)):
+            return
+        mode = getattr(layout, "modes", {}).get(den_name)
+        if mode not in ("full", "partial") or getattr(layout, "active", None) == den_name:
+            return
+        t0 = time.monotonic()
+        last_emit = [0.0]
+        logged_start = [False]
+        final_total = [0]
+
+        def on_copy(copied, total):
+            if total <= 0:
+                return
+            final_total[0] = total
+            if not logged_start[0]:
+                logged_start[0] = True
+                print(f"正在将去噪器权重载入显存（{total / GIB:.1f} GiB）…", flush=True)
+            now = time.monotonic()
+            if 0 < copied < total and (now - last_emit[0]) < 1.5:
+                return
+            last_emit[0] = now
+            pct = max(0, min(100, round(100 * copied / total)))
+            elapsed = max(0.05, now - t0)
+            rate = f"{copied / GIB / elapsed:.1f} GiB/s" if copied > 0 else ""
+            if hasattr(trace, "report_progress"):
+                trace.report_progress(pct=pct, detail=f"{copied / GIB:.1f}/{total / GIB:.1f} GiB", rate=rate)
+
+        with trace.stage("denoise.stage_weights"):
+            layout.activate(den_name, on_progress=on_copy)
+        if logged_start[0] and final_total[0] > 0:
+            print(
+                f"去噪器权重已载入显存（{final_total[0] / GIB:.1f} GiB，用时 {time.monotonic() - t0:.1f}s）",
+                flush=True,
+            )
+
     for i, key in enumerate(names):
         next_stage = names[i + 1] if i + 1 < len(names) else None
         boundary = stage_role(key) != stage_role(next_stage) or (key == "decode.video" and next_stage == "decode.audio")
-        stages[key] = _TimedBlock(old[key], key, trace, layout.release if layout is not None and boundary else None)
+        stages[key] = _TimedBlock(
+            old[key], key, trace,
+            on_exit=layout.release if layout is not None and boundary else None,
+            on_enter=stage_denoiser if key == "denoise.denoise" else None,
+        )
     pairs = []
     handles = []
     torch = trace.torch
@@ -502,18 +712,21 @@ def step_calibration(records, bucket, old, checkpoint=None):
         encode = sum(v for k, v in stages.items() if stage_role(k) == "encode")
         if any(stage_role(k) == "encode" for k in stages):
             terms.setdefault("encode", []).append(encode)
+        stage_weights_s = stages.get("denoise.stage_weights", 0.)
         if any(k.split(".")[0] == "decode" for k in stages) and "export" in stages:
             if row.get("step_total_s") is not None and "load" in stages and encode:
                 # A CPU wait after the last forward may already be in the CUDA event envelope.
                 elapsed = sum(v for k, v in stages.items() if k != "probe")
-                remaining = max(0., elapsed - stages["load"] - encode - row["step_total_s"])
+                remaining = max(0., elapsed - stages["load"] - encode - row["step_total_s"] - stage_weights_s)
             else:
                 remaining = sum(v for k, v in stages.items() if k.split(".")[0] in ("media", "before_encode", "vae_encoder", "decode", "export")
-                                or k.startswith("denoise.") and k != "denoise.denoise")
+                                or k.startswith("denoise.") and k not in ("denoise.denoise", "denoise.stage_weights"))
             terms.setdefault("output", []).append(remaining)
         for term, seconds in row.get("step_times", {}).items():
-            if term == "steady" or cache_match:
+            if term == "steady":
                 terms.setdefault(term, []).append(seconds)
+            elif cache_match:
+                terms.setdefault(term, []).append(seconds + (stage_weights_s if term == "first" else 0.))
     return {sig: {k: statistics.median(v) for k, v in terms.items()} for sig, terms in grouped.items()}
 
 
