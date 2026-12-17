@@ -61,7 +61,7 @@ export type Config = Omit<S['StudioConfig'], 'gpus' | 'image_models' | 'video_mo
   limits: Limits
   defaults: Omit<StripIndex<S['StudioDefaults']>, 'image' | 'video'> & {
     image: StripIndex<S['ImageDefaults']>
-    video: StripIndex<S['VideoDefaults']> & { h3_precision?: H3Precision }
+    video: StripIndex<S['VideoDefaults']>
   }
 }
 
@@ -140,15 +140,10 @@ export type ChatImageRef = S['ChatImageRef']
 export type ChatImage = ChatImageRef | (S['ChatImageUpload'] & { size: number })
 export type AgentSettings = S['AgentSettings']
 export type AgentSettingsPatch = S['AgentSettingsPatch']
-export type DshStatus = S['DshStatus'] & {
-  min_plugin_version?: string
-  plugin_outdated?: boolean
-}
+export type DshStatus = S['DshStatus']
 export type DshCommandItem = S['DshCommandItem']
 export type AgentCommandCall = S['AgentCommandCall']
-export type AgentSession = S['AgentSession'] & {
-  workflow_name?: string | null
-}
+export type AgentSession = S['AgentSession']
 export type CreateSessionBody = S['AgentSessionCreate']
 export type Shot = S['Shot']
 export type ShotEdit = S['ShotEdit']
@@ -448,27 +443,12 @@ export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'editor' 
   tools: AgentTool[]
   editor?: EditorSnapshot | null
   run_request?: AgentRunRequest | null
-  base_revision?: string | null
-  error_reason?: string | null
 }
 
-export type AgentErrorEvent = {
-  type: 'error'
-  code: ErrorCode
-  message: string
-  reason?: 'session_archived' | 'session_blocked' | string | null
+export type AgentErrorEvent = Omit<S['AgentEventError'], 'editor' | 'attachments' | 'run_updated'> & {
   editor?: EditorSnapshot | null
-  base_revision?: string | null
-  editor_saved?: boolean | null
-  editor_conflict?: boolean | null
-  editor_revision?: string | null
-  editor_error_code?: ErrorCode | null
   attachments?: ChatImageRef[] | null
   run_updated?: RunShotUpdate[] | null
-  refresh_run?: boolean | null
-  refresh_library?: boolean | null
-  created_run_id?: string | null
-  open_run_id?: string | null
 }
 
 export type AgentEvent =

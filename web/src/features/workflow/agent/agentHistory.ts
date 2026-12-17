@@ -294,6 +294,7 @@ export function mergeHistory(
     const preserveActiveWorking = (isActivelyStreaming && own?.state === 'working')
       || (!!own?.fresh && row.state === 'working')
 
+    const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
     let merged: Exchange
     if (
       own && !reconcileTurnIds?.has(row.id) && (
@@ -306,16 +307,16 @@ export function mergeHistory(
       merged = {
         ...own,
         error_reason: own.error_reason ?? row.error_reason,
-        editor: row.editor ?? own.editor,
+        editor: locallyRecovered ? null : (row.editor ?? own.editor),
         base_revision: row.base_revision ?? own.base_revision,
         attachments: row.attachments?.length ? row.attachments : own.attachments,
         proposals,
         operation_ids,
         created_run_id: own.created_run_id ?? row.created_run_id,
-        editor_saved: row.editor_saved ?? own.editor_saved,
-        editor_conflict: row.editor_conflict ?? own.editor_conflict,
+        editor_saved: locallyRecovered ? true : (row.editor_saved ?? own.editor_saved),
+        editor_conflict: locallyRecovered ? false : (row.editor_conflict ?? own.editor_conflict),
         editor_revision: row.editor_revision ?? own.editor_revision,
-        editor_error_code: row.editor_error_code ?? own.editor_error_code,
+        editor_error_code: locallyRecovered ? null : (row.editor_error_code ?? own.editor_error_code),
         questions: ((own.fresh || isActivelyStreaming) && own.state === 'working' && !serverIsTerminal)
           ? own.questions
           : (questions ?? own.questions),
@@ -323,6 +324,7 @@ export function mergeHistory(
     } else {
       merged = normalizeExchangeEditorOutcome({
         ...row,
+        ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
         fresh: serverIsTerminal ? false : own?.fresh,
         command: own?.command,

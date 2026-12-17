@@ -144,6 +144,16 @@ function matchesExpectedPostAssetRun(
   return true
 }
 
+export function shouldConflictInitialDraftCreate(
+  currentDraft: { topic: string; workflow: WfDef },
+  remoteRun: WfRun,
+  stepCatalog: readonly StepCatalogItem[],
+  uploadedAssets: { has(filename: string): boolean },
+): boolean {
+  const hasForeignAssets = (remoteRun.assets ?? []).some(asset => !uploadedAssets.has(asset.filename))
+  return hasForeignAssets || !draftMatchesRun(currentDraft, remoteRun, stepCatalog)
+}
+
 export function useDraftWorkflow(
   tpl: WfDef,
   draftGen: number,
@@ -290,7 +300,7 @@ export function useDraftWorkflow(
       const { run: createdRun } = await api.wf.createRun({ workflow: wireWf, topic: currentTopic, request_id: requestId })
       const run = normalizeWorkflowRun(createdRun)
 
-      const handoffConflict = async (remoteRun: WfRun): Promise<never> => {
+      const handoffConflict = async (remoteRun: WfRun, includeBase = !!acknowledgedRevisionRef.current): Promise<never> => {
         const entry = getRunCoordinator(remoteRun.id)
         const prevState = {
           acknowledgedRevision: entry.acknowledgedRevision,
@@ -306,7 +316,7 @@ export function useDraftWorkflow(
           currentFiles,
           uploadedFileMapRef.current,
         )
-        let baseSnapshot = initialSubmittedRef.current
+        let baseSnapshot = includeBase && initialSubmittedRef.current
           ? structuredClone(initialSubmittedRef.current)
           : undefined
         if (baseSnapshot) {
@@ -355,6 +365,9 @@ export function useDraftWorkflow(
       let currentRun = run
 
       if (!retry) {
+        if (shouldConflictInitialDraftCreate(currentDraftWithUploaded, run, data.step_catalog, uploadedAssetsRef.current)) {
+          await handoffConflict(run, false)
+        }
         if (run.editor_revision) acknowledgedRevisionRef.current = run.editor_revision
       } else {
         if (acknowledgedRevisionRef.current) {
@@ -516,6 +529,7 @@ export function useDraftWorkflow(
     isLifecycleCurrent: () => mountedRef.current && (opts?.isNavGenCurrent ? opts.isNavGenCurrent(draftGen) : true),
     getNavIntentSeq: opts?.getExplicitNavSeq,
     hasDirtyInlineEdit: () => dirtyInlineRef.current,
+    hasPendingFiles: () => Object.values(filesRef.current).some(list => list.length > 0),
     getEditorToken: () => ({
       localEditSequence: localEditSeqRef.current,
       fingerprint: snapshotFingerprint({ workflow: wfRef.current, topic: topicRef.current }),

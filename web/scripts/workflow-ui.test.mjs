@@ -45,11 +45,12 @@ let normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire
 let isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint
 let getSecondaryEditorSaveError, resolveDisconnectReason
 let shouldAdvanceHostHealth
-let selectCarriedRows
+let selectCarriedRows, isPendingRunActionVisible
 let mergeHistory
 let reconcileDetachedOutcome
 let isDescriptionDirty, resolveDescriptionCommit
-let tryRebaseRunEdits
+let tryRebaseRunEdits, canCommitAgentRefresh
+let shouldConflictInitialDraftCreate
 let useStore
 
 const makeStep = (id, name = '分镜') => ({
@@ -77,11 +78,12 @@ before(async () => {
   ;({ isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint } = await vite.ssrLoadModule('/src/features/workflow/agent/agentTypes.ts'))
   ;({ getSecondaryEditorSaveError, resolveDisconnectReason } = await vite.ssrLoadModule('/src/features/workflow/agent/AgentErrorRow.tsx'))
   ;({ shouldAdvanceHostHealth } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentHost.ts'))
-  ;({ selectCarriedRows } = await vite.ssrLoadModule('/src/features/workflow/agent/agentSelectors.ts'))
+  ;({ selectCarriedRows, isPendingRunActionVisible } = await vite.ssrLoadModule('/src/features/workflow/agent/agentSelectors.ts'))
   ;({ mergeHistory } = await vite.ssrLoadModule('/src/features/workflow/agent/agentHistory.ts'))
   ;({ reconcileDetachedOutcome } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts'))
   ;({ isDescriptionDirty, resolveDescriptionCommit } = await vite.ssrLoadModule('/src/features/workflow/workspace/WorkflowDescription.tsx'))
-  ;({ tryRebaseRunEdits } = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunEditor.ts'))
+  ;({ tryRebaseRunEdits, canCommitAgentRefresh } = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunEditor.ts'))
+  ;({ shouldConflictInitialDraftCreate } = await vite.ssrLoadModule('/src/features/workflow/workspace/useDraftWorkflow.ts'))
   ;({ useStore } = await vite.ssrLoadModule('/src/store/store.ts'))
 })
 
@@ -219,42 +221,58 @@ describe('#111-fe recoverable editor snapshot & base_revision', () => {
     assert.equal(merged[0].base_revision, 'rev1')
     assert.equal(merged[0].error?.disconnectedAtSeq, 3)
     assert.ok(merged[0].editor)
+
+    // R1-11: timeline poll must not resurrect already-recovered save failure
+    const afterRecover = mergeHistory(
+      [{ id: 'e2', user: 'u', answer: '', tools: [], state: 'stopped', editor_saved: false, editor_error_code: 'internal_error', editor }],
+      [{ id: 'e2', user: 'u', answer: '', tools: [], state: 'stopped', applied: '已更新工作流', editor_saved: true, editor_conflict: false, editor_error_code: null, editor: null }],
+    )
+    assert.equal(afterRecover[0].editor_saved, true)
+    assert.equal(afterRecover[0].editor, null)
+    assert.equal(afterRecover[0].editor_error_code, null)
+    assert.equal(afterRecover[0].applied, '已更新工作流')
   })
 })
 
 describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
-  test('selectCarriedRows preserves promoted session key without flash', () => {
-    const carried = { fromKey: 'as_draft_1', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_draft_1', scopeKey: 'run_9', carriedChat: carried, exchanges: [] }).length, 1)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', carriedChat: carried, exchanges: [] }).length, 1)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_other', scopeKey: 'run_9', carriedChat: carried, exchanges: [] }).length, 0)
+  test('R1-08: selectCarriedRows matches promoted session without leaking across sessions', () => {
+    const asCarried = { fromKey: 'as_draft_1', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_draft_1', scopeKey: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 1)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_other', scopeKey: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
+    const legacyDraft = { fromKey: 'wr_draft_1', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', carriedChat: legacyDraft, exchanges: [] }).length, 1)
   })
 
-  test('detached draft promotion respects explicit navigation & dirty inline edits, preserves run_request', async () => {
+  test('R1-04/R1-05: detached promotion respects nav/files guards & validates pendingAction by editorRevision', async () => {
     useStore.setState({ workspace: 'workflow', loadWf: async () => {} })
     const baseEditor = { topic: '雨夜', workflow: makeWf() }
     const baseToken = { localEditSequence: 1, fingerprint: snapshotFingerprint(baseEditor) }
-    const row = { id: 'p1', user: '创建', answer: '好了', tools: [], state: 'done', created_run_id: 'run_new', run_request: { step_id: '', single_step: false } }
+    const row = {
+      id: 'p1', user: '创建', answer: '好了', tools: [], state: 'done',
+      created_run_id: 'run_new', base_revision: 'rev_promoted', run_request: { step_id: '', single_step: false },
+    }
 
-    // 1. Explicit navigation during turn blocks auto-open
+    // 1. Explicit navigation or unuploaded local files block auto-open
     let opened = null
-    await reconcileDetachedOutcome({
-      row,
-      handoff: { id: 'p1', key: 'wr_1', baseToken, baseEditor, navIntentSeq: 1 },
-      activeKeyRef: { current: 'wr_1' },
-      latestBinding: {
-        current: {
-          editor: baseEditor, localEditSequence: 1,
-          getNavIntentSeq: () => 2,
-          apply: async e => e, openRun: (id, h) => { opened = { id, h } }, run: () => {},
+    for (const overrides of [{ getNavIntentSeq: () => 2 }, { getNavIntentSeq: () => 1, hasPendingFiles: () => true }]) {
+      await reconcileDetachedOutcome({
+        row,
+        handoff: { id: 'p1', key: 'wr_1', baseToken, baseEditor, navIntentSeq: 1 },
+        activeKeyRef: { current: 'wr_1' },
+        latestBinding: {
+          current: {
+            editor: baseEditor, localEditSequence: 1, ...overrides,
+            apply: async e => e, openRun: (id, h) => { opened = { id, h } }, run: () => {},
+          },
         },
-      },
-      dispatch: () => {},
-      handledRemoteEditors: { current: new Set() },
-    })
-    assert.equal(opened, null)
+        dispatch: () => {},
+        handledRemoteEditors: { current: new Set() },
+      })
+      assert.equal(opened, null)
+    }
 
-    // 2. Clean untouched draft auto-opens with preserved pendingAction
+    // 2. Clean untouched draft auto-opens with pendingAction carrying editorRevision
     await reconcileDetachedOutcome({
       row,
       handoff: { id: 'p1', key: 'wr_1', baseToken, baseEditor, navIntentSeq: 2 },
@@ -262,7 +280,7 @@ describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
       latestBinding: {
         current: {
           editor: baseEditor, localEditSequence: 1,
-          getNavIntentSeq: () => 2, hasDirtyInlineEdit: () => false,
+          getNavIntentSeq: () => 2, hasDirtyInlineEdit: () => false, hasPendingFiles: () => false,
           apply: async e => e, openRun: (id, h) => { opened = { id, h } }, run: () => {},
         },
       },
@@ -270,7 +288,24 @@ describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
       handledRemoteEditors: { current: new Set() },
     })
     assert.equal(opened?.id, 'run_new')
-    assert.equal(opened?.h?.pendingAction?.exchangeId, 'p1')
+    const pa = opened?.h?.pendingAction
+    assert.equal(pa?.exchangeId, 'p1')
+    assert.equal(pa?.editorRevision, 'rev_promoted')
+
+    // R1-04: saved run matches promoted editorRevision even when workflow differs from blank fingerprint
+    const promotedEditor = { topic: '新主题', workflow: makeWf({ name: '已创建工作流' }) }
+    assert.equal(isPendingRunActionVisible({
+      preview: null, pendingAction: pa,
+      binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_promoted', localEditSequence: 0 },
+    }), true)
+    assert.equal(isPendingRunActionVisible({
+      preview: null, pendingAction: pa,
+      binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_promoted', localEditSequence: 1 },
+    }), false)
+    assert.equal(isPendingRunActionVisible({
+      preview: null, pendingAction: pa,
+      binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_other', localEditSequence: 0 },
+    }), false)
   })
 })
 
@@ -325,5 +360,18 @@ describe('#135 rebase & copy contracts (#98/#101/#108)', () => {
     }
     assert.ok(AGENT_COPY.agent.session.backToSettings)
     assert.ok(AGENT_COPY.agent.session.untitledWorkflow)
+  })
+
+  test('R1-01 & R1-07: initial draft create detects promoted mismatch & refreshAgent rejects stale ackRev', () => {
+    const localDraft = { topic: '用户修改后的主题', workflow: makeWf() }
+    const promotedRemote = makeRun({ topic: '助手创建的旧主题', workflow: makeWf() })
+    assert.equal(shouldConflictInitialDraftCreate(localDraft, promotedRemote, [], new Set()), true)
+    assert.equal(shouldConflictInitialDraftCreate({ topic: promotedRemote.topic, workflow: makeWf() }, promotedRemote, [], new Set()), false)
+    const withForeignAsset = makeRun({ topic: promotedRemote.topic, workflow: makeWf(), assets: [{ filename: 'a.png' }] })
+    assert.equal(shouldConflictInitialDraftCreate({ topic: promotedRemote.topic, workflow: makeWf() }, withForeignAsset, [], new Set()), true)
+
+    assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev2', hasPending: false, hasRetainedDraft: false }), false)
+    assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev1', hasPending: false, hasRetainedDraft: false }), true)
+    assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev1', hasPending: true, hasRetainedDraft: false }), false)
   })
 })

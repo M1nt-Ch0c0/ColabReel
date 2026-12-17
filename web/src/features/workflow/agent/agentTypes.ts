@@ -12,7 +12,12 @@ export function unwrapAppliedEditor(result: AppliedEditorResult): { editor: Edit
   return 'editor' in result ? result : { editor: result }
 }
 
-export type PendingRunAction = { exchangeId: string; action: AgentRunRequest; fingerprint: string }
+export type PendingRunAction = {
+  exchangeId: string
+  action: AgentRunRequest
+  fingerprint: string
+  editorRevision?: string | null
+}
 export type OpenRunOptions = { auto?: boolean; guard?: () => boolean }
 export type ApplyEditorMeta = { exchangeId?: string; runRequest?: AgentRunRequest | null; forceOverwrite?: boolean }
 
@@ -31,6 +36,7 @@ export interface AgentBinding {
   beforeSend?: () => Promise<boolean>
   apply: (next: EditorSnapshot, revision: string | null, meta?: ApplyEditorMeta) => Promise<AppliedEditorResult>
   refresh?: () => Promise<EditorSnapshot | void>
+  getRevision?: () => string | undefined
   getEditorToken?: () => EditorToken
   onShotUpdate?: (update: RunShotUpdate, output?: Record<string, unknown>) => void
   openRun: (
@@ -39,11 +45,13 @@ export interface AgentBinding {
     opts?: OpenRunOptions,
   ) => void
   carriedChat?: { fromKey: string; exchanges: SavedAgentExchange[]; pendingAction?: PendingRunAction | null } | null
+  clearCarriedChat?: () => void
   pendingAction?: PendingRunAction | null
   consumePendingAction?: () => void
   isLifecycleCurrent?: () => boolean
   getNavIntentSeq?: () => number
   hasDirtyInlineEdit?: () => boolean
+  hasPendingFiles?: () => boolean
   run: (request: AgentRunRequest) => void
 }
 

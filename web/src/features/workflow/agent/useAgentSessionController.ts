@@ -191,9 +191,10 @@ export function useAgentSessionController({
       clearImages(created.key)
     }
     switchActiveSession(created.key, !sameKey)
+    binding.clearCarriedChat?.()
     setDrawerOpen(false)
     setTab('chat')
-  }, [binding.composerScope, binding.draftId, binding.runId, binding.workspace, clearImages, hasActiveTurn, scopeKey, sessionsHook, setTab, switchActiveSession])
+  }, [binding.clearCarriedChat, binding.composerScope, binding.draftId, binding.runId, binding.workspace, clearImages, hasActiveTurn, scopeKey, sessionsHook, setTab, switchActiveSession])
 
   const executeNewSession = useCallback(async () => {
     await runSessionTransition(async () => {
@@ -212,13 +213,14 @@ export function useAgentSessionController({
         await sessionsHook.activate(targetKey)
         if (prevScopeRef.current !== startScope || hasActiveTurn()) return
         switchActiveSession(targetKey)
+        binding.clearCarriedChat?.()
         setDrawerOpen(false)
         setTab('chat')
       } catch (err) {
         toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
       }
     })
-  }, [hasActiveTurn, runSessionTransition, scopeKey, sessionsHook, setTab, switchActiveSession, toast])
+  }, [binding.clearCarriedChat, hasActiveTurn, runSessionTransition, scopeKey, sessionsHook, setTab, switchActiveSession, toast])
 
   const removeSessionUnchecked = useCallback(async (targetKey: string) => {
     const startScope = scopeKey
@@ -230,12 +232,14 @@ export function useAgentSessionController({
       if (hasActiveTurn()) return next_active
       const nextKey = next_active?.key ?? scopeKey
       switchActiveSession(nextKey, false)
+      binding.clearCarriedChat?.()
       if (nextKey === targetKey) triggerTimelineSync()
-    } else if (preview?.session.key === targetKey) {
-      setPreview(null)
+    } else {
+      if (binding.carriedChat?.fromKey === targetKey) binding.clearCarriedChat?.()
+      if (preview?.session.key === targetKey) setPreview(null)
     }
     return next_active
-  }, [clearImages, hasActiveTurn, preview?.session.key, scopeKey, sessionsHook, switchActiveSession, triggerTimelineSync])
+  }, [binding.carriedChat?.fromKey, binding.clearCarriedChat, clearImages, hasActiveTurn, preview?.session.key, scopeKey, sessionsHook, switchActiveSession, triggerTimelineSync])
 
   const executeClearSession = useCallback(async () => {
     await runSessionTransition(async () => {
