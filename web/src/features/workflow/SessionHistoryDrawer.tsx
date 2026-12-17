@@ -10,6 +10,7 @@ import { plainSnippet } from './agent/plainSnippet'
 export interface PendingAction {
   kind: 'switch' | 'new' | 'clear' | 'delete'
   key?: string
+  session?: AgentSession
 }
 
 export interface SessionHistoryDrawerProps {

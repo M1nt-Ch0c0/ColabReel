@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from 'react'
 import { api, ApiError } from '../../../api/client'
 import type { AgentSession, Operation } from '../../../api/types'
-import { useStore } from '../../../store/store'
+import { assistantComposerScope, useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import type { PendingAction } from '../SessionHistoryDrawer'
 import { useAgentSessions } from '../useAgentSessions'
@@ -119,6 +119,25 @@ export function useAgentSessionController({
       return
     }
     let alive = true
+    const resolveFromSessions = () => {
+      void api.wf.sessions({ scope: scopeKey, limit: 30 }).then(res => {
+        if (!alive) return
+        const carriedKey = binding.carriedChat?.fromKey
+        const carriedMatch = carriedKey ? res.sessions.find(s => s.scope === scopeKey && s.key === carriedKey && !s.background) : undefined
+        const activeSession = carriedMatch ?? res.sessions.find(s => s.scope === scopeKey && s.active && !s.background)
+        const resolvedKey = activeSession?.key || scopeKey
+        if (resolvedKey !== activeKeyRef.current && !hasActiveTurn() && !sessionTransitioningRef.current) {
+          switchActiveSession(resolvedKey, false, true)
+        }
+        setResolvedScope(scopeKey)
+        setScopeResolveError(false)
+      }).catch(() => {
+        if (!alive) return
+        // Preserve unresolved/error state instead of silently falling back to the default scope key.
+        setResolvedScope(prev => (prev === scopeKey ? '' : prev))
+        setScopeResolveError(true)
+      })
+    }
     const targetOpen = openAfterScope.current
     if (targetOpen && targetOpen.scope === scopeKey) {
       openAfterScope.current = null
@@ -129,31 +148,19 @@ export function useAgentSessionController({
         }
         setResolvedScope(scopeKey)
         setScopeResolveError(false)
-      }).catch(() => {
+      }).catch(err => {
         if (!alive) return
+        if (err instanceof ApiError && (err.code === 'session_busy' || err.code === 'not_found')) {
+          resolveFromSessions()
+          return
+        }
         openAfterScope.current = targetOpen
         setResolvedScope(prev => (prev === scopeKey ? '' : prev))
         setScopeResolveError(true)
       })
       return () => { alive = false }
     }
-    void api.wf.sessions({ scope: scopeKey, limit: 30 }).then(res => {
-      if (!alive) return
-      const carriedKey = binding.carriedChat?.fromKey
-      const carriedMatch = carriedKey ? res.sessions.find(s => s.scope === scopeKey && s.key === carriedKey && !s.background) : undefined
-      const activeSession = carriedMatch ?? res.sessions.find(s => s.scope === scopeKey && s.active && !s.background)
-      const resolvedKey = activeSession?.key || scopeKey
-      if (resolvedKey !== activeKeyRef.current && !hasActiveTurn() && !sessionTransitioningRef.current) {
-        switchActiveSession(resolvedKey, false, true)
-      }
-      setResolvedScope(scopeKey)
-      setScopeResolveError(false)
-    }).catch(() => {
-      if (!alive) return
-      // Preserve unresolved/error state instead of silently falling back to the default scope key.
-      setResolvedScope(prev => (prev === scopeKey ? '' : prev))
-      setScopeResolveError(true)
-    })
+    resolveFromSessions()
     return () => { alive = false }
   }, [scopeKey, scopeRetrySeq]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -285,6 +292,31 @@ export function useAgentSessionController({
     void executeNewSession()
   }, [busy, executeNewSession])
 
+  const executeOpenTargetSession = useCallback(async (s: AgentSession) => {
+    if (s.run_id && s.run_id !== scopeKey) {
+      openAfterScope.current = { scope: s.run_id, key: s.key }
+      try {
+        await api.wf.activateSession(s.key)
+      } catch { /* 若激活受阻仍切到目标工作流 */ }
+      setPreview(null)
+      setDrawerOpen(false)
+      setTab('chat')
+      useStore.getState().setAssistantOpen(true)
+      binding.openRun(s.run_id)
+      return
+    }
+    if ((s.workspace === 'image' || s.workspace === 'video') && s.scope === assistantComposerScope() && s.scope !== scopeKey) {
+      try {
+        await api.wf.activateSession(s.key)
+      } catch { /* 若激活受阻仍切到目标工作区 */ }
+      setPreview(null)
+      setDrawerOpen(false)
+      setTab('chat')
+      useStore.getState().setAssistantOpen(true)
+      useStore.getState().setWorkspace(s.workspace)
+    }
+  }, [binding, scopeKey, setTab])
+
   const handleOpenSession = useCallback(async (s: AgentSession) => {
     if (sessionTransitioningRef.current) return
     if (s.key === activeKeyRef.current) {
@@ -299,6 +331,18 @@ export function useAgentSessionController({
         return
       }
       await executeSwitchSession(s.key)
+      return
+    }
+    const canNavigateRun = !!s.run_id && s.run_id !== scopeKey
+    const canNavigateComposer = (s.workspace === 'image' || s.workspace === 'video')
+      && s.scope === assistantComposerScope()
+      && s.scope !== scopeKey
+    if (canNavigateRun || canNavigateComposer) {
+      if (busy) {
+        setPending({ kind: 'switch', key: s.key, session: s })
+        return
+      }
+      await executeOpenTargetSession(s)
       return
     }
     try {
@@ -322,7 +366,7 @@ export function useAgentSessionController({
     } catch {
       toast(C.toast.historyFailed, 'err')
     }
-  }, [busy, executeSwitchSession, scopeKey, setTab, toast])
+  }, [busy, executeOpenTargetSession, executeSwitchSession, scopeKey, setTab, toast])
 
   const handleDeleteSession = useCallback(async (s: AgentSession) => {
     if (s.running || sessionTransitioningRef.current) return
@@ -335,10 +379,13 @@ export function useAgentSessionController({
 
   const runPendingAction = useCallback((action: PendingAction) => {
     if (action.kind === 'new') void executeNewSession()
-    else if (action.kind === 'switch' && action.key) void executeSwitchSession(action.key)
+    else if (action.kind === 'switch') {
+      if (action.session && action.session.scope !== scopeKey) void executeOpenTargetSession(action.session)
+      else if (action.key) void executeSwitchSession(action.key)
+    }
     else if (action.kind === 'clear') void executeClearSession()
     else if (action.kind === 'delete' && action.key) void executeDeleteSession(action.key)
-  }, [executeClearSession, executeDeleteSession, executeNewSession, executeSwitchSession])
+  }, [executeClearSession, executeDeleteSession, executeNewSession, executeOpenTargetSession, executeSwitchSession, scopeKey])
 
   const handleConfirmPending = useCallback(() => {
     if (!pending) return
@@ -371,14 +418,8 @@ export function useAgentSessionController({
   }, [busy, pending, runPendingAction])
 
   const handleOpenAndContinue = useCallback(async (s: AgentSession) => {
-    if (!s.run_id) return
-    openAfterScope.current = { scope: s.run_id, key: s.key }
-    try {
-      await api.wf.activateSession(s.key)
-    } catch { /* 若激活受阻仍切到目标工作流 */ }
-    setPreview(null)
-    binding.openRun(s.run_id)
-  }, [binding])
+    await executeOpenTargetSession(s)
+  }, [executeOpenTargetSession])
 
   const notePromotedRun = useCallback((runId: string) => {
     if (runId && activeKeyRef.current) {

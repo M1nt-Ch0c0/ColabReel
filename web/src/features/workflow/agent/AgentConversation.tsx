@@ -154,7 +154,7 @@ export function AgentConversation({
               <button type="button" className="btn sm ghost" onClick={actions.onExitPreview}>
                 {chat.session.backToCurrent}
               </button>
-              {preview.session.run_id && (
+              {preview.session.run_id && preview.session.run_id !== binding.runId && (
                 <button type="button" className="btn sm primary" onClick={() => actions.onOpenAndContinue(preview.session)}>
                   {chat.session.openAndContinue}
                 </button>

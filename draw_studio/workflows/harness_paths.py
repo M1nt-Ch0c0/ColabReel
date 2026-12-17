@@ -28,6 +28,19 @@ def write_private(path: Path, text: str):
             temporary.unlink(missing_ok=True)
 
 
+def write_private_bytes(path: Path, data: bytes):
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as pending:
+        temporary = Path(pending.name)
+        try:
+            pending.write(data)
+            pending.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def prune_profiles(root):
     """Clean up legacy versioned profile directories left over from earlier versions."""
     legacy = profile_home(root) / "profiles"
