@@ -11,7 +11,7 @@ import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
 import { useRunEditor } from './useRunEditor'
-import { jumpToSection, pausedReviewStepId, type CarriedChat, type OpenRunOptions, type Selection } from './workflowTypes'
+import { jumpToSection, pausedReviewStepIds, type CarriedChat, type OpenRunOptions, type Selection } from './workflowTypes'
 
 export function RunCanvas({ run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat }: {
   run: WfRun
@@ -58,7 +58,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
     .reverse()
     .map(s => run.step_states[s.id]?.output?.final_round_id)
     .find(Boolean) as string | undefined
-  const reviewStepId = pausedReviewStepId(run)
+  const reviewStepIds = pausedReviewStepIds(run)
   const activeStep = running
     ? run.workflow.steps.find(s => run.step_states[s.id]?.status === 'running' || run.current_step_id === s.id)
     : undefined
@@ -79,7 +79,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
         conflict={conflict}
         orphanedShotConflicts={orphanedShotConflicts}
         logOpen={logOpen}
-        reviewStepId={reviewStepId}
+        reviewStepIds={reviewStepIds}
         finalRid={finalRid}
         onTopicChange={updateTopic}
         onDescriptionChange={updateDescription}
@@ -131,7 +131,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
             step={s}
             idx={i}
             state={run.step_states[s.id]}
-            pausedTarget={reviewStepId === s.id}
+            pausedTarget={reviewStepIds.includes(s.id)}
             expandSignal={reviewExpandSeq}
             select={selection.select}
             onUpdateStep={updater => updateStep(s.id, updater)}

@@ -333,6 +333,7 @@ export const AGENT_COPY = {
     inspectResult: '查看产出',
     shotCount: (n: number) => `${n} 镜`,
     review: '检查步骤与产出',
+    reviewStep: (name: string): string => `去审核：${name}`,
     back: '返回画布',
     canvas: '节点画布',
     variables: '变量',
