@@ -51,6 +51,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Studio Events */
+        get: operations["studio_events_api_events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/config": {
         parameters: {
             query?: never;
@@ -580,108 +597,6 @@ export interface paths {
         put?: never;
         /** Hf Token */
         post: operations["hf_token_api_colab_hf_token_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/llm": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Providers */
-        get: operations["list_providers_api_llm_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/llm/providers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Save Provider */
-        post: operations["save_provider_api_llm_providers_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/llm/providers/{provider_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Delete Provider */
-        delete: operations["delete_provider_api_llm_providers__provider_id__delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/llm/providers/{provider_id}/models": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Fetch Models */
-        post: operations["fetch_models_api_llm_providers__provider_id__models_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/llm/providers/{provider_id}/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Test Provider */
-        post: operations["test_provider_api_llm_providers__provider_id__test_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/llm/active": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Select Provider */
-        post: operations["select_provider_api_llm_active_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2021,6 +1936,13 @@ export interface components {
             answer: string;
             /** Tools */
             tools: components["schemas"]["TimelineTool"][];
+            /** Blocks */
+            blocks?: {
+                [key: string]: unknown;
+            }[];
+            command?: components["schemas"]["AgentCommandCall"] | null;
+            /** Workspace */
+            workspace?: ("workflow" | "image" | "video") | null;
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
@@ -2220,11 +2142,6 @@ export interface components {
             command?: components["schemas"]["AgentCommandCall"] | null;
             /** Turn Id */
             turn_id?: string | null;
-            /**
-             * Reload Plugins
-             * @default false
-             */
-            reload_plugins?: boolean;
         };
         /** AnswerAgentQuestion */
         AnswerAgentQuestion: {
@@ -2793,6 +2710,7 @@ export interface components {
              * @default false
              */
             writing?: boolean;
+            pending_question?: components["schemas"]["TimelineQuestionBatch"] | null;
             /** Revision */
             revision?: string | null;
         };
@@ -2939,6 +2857,22 @@ export interface components {
              */
             source?: string;
         };
+        /** DshHostApproval */
+        DshHostApproval: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "waiting" | "resolved";
+            /** Session Id */
+            session_id?: string | null;
+            /** Turn Id */
+            turn_id?: string | null;
+            /** Kind */
+            kind?: string | null;
+            /** Summary */
+            summary?: string | null;
+        };
         /** DshModelGroup */
         DshModelGroup: {
             /** Id */
@@ -3055,6 +2989,11 @@ export interface components {
              * @default false
              */
             plugin_outdated?: boolean;
+            /** Capabilities */
+            capabilities?: {
+                [key: string]: boolean;
+            };
+            host_approval?: components["schemas"]["DshHostApproval"] | null;
             /**
              * Bridge Token
              * @default
@@ -3134,6 +3073,11 @@ export interface components {
              * @default null
              */
             hint?: string | null;
+            /**
+             * Next Step
+             * @default null
+             */
+            next_step?: string | null;
             /**
              * Limit Bytes
              * @default null
@@ -3447,6 +3391,22 @@ export interface components {
             /** Poll All Proxies */
             poll_all_proxies: boolean;
         };
+        /** H3PrecisionInfo */
+        H3PrecisionInfo: {
+            /**
+             * Id
+             * @enum {string}
+             */
+            id: "bf16" | "int8_encoder" | "int8_denoiser" | "int8_both" | "auto_int8";
+            /** Label */
+            label: string;
+            /** Hint */
+            hint: string;
+            /** Ui Allow Quant */
+            ui_allow_quant?: boolean;
+        } & {
+            [key: string]: unknown;
+        };
         /** H3PromptConfig */
         H3PromptConfig: {
             /** Scenes From */
@@ -3625,6 +3585,15 @@ export interface components {
             type: "image_gen";
             config?: components["schemas"]["ImageGenConfig"];
         };
+        /** ImageSizePreset */
+        ImageSizePreset: {
+            /** Label */
+            label: string;
+            /** Width */
+            width: number;
+            /** Height */
+            height: number;
+        };
         /** InlineRewrite */
         InlineRewrite: {
             /** Shot Ids */
@@ -3693,12 +3662,6 @@ export interface components {
              */
             type: "llm_script";
             config?: components["schemas"]["LlmScriptConfig"];
-        };
-        /** LlmState */
-        LlmState: {
-            /** Providers */
-            providers: components["schemas"]["ProviderInfo"][];
-            active: components["schemas"]["Selection"] | null;
         };
         /** Lora */
         Lora: {
@@ -4217,7 +4180,7 @@ export interface components {
             /** Needs Compute */
             needs_compute: boolean;
             /** Error Code */
-            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
+            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
             /** Error Detail */
             error_detail?: string | null;
             /** Cancel Reason */
@@ -4260,7 +4223,7 @@ export interface components {
             /** Round Id */
             round_id: string | null;
             /** Error Code */
-            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
+            error_code?: ("invalid_argument" | "not_found" | "revision_conflict" | "shot_conflict" | "busy" | "running_locked" | "draft_already_saved" | "model_unconfigured" | "model_error" | "host_disconnected" | "session_busy" | "turn_stopped" | "turn_timeout" | "plugin_unavailable" | "approval_required" | "queue_full" | "colab_unauthed" | "media_invalid" | "tool_limit_reached" | "internal_error") | null;
             /** Error Detail */
             error_detail?: string | null;
             /**
@@ -4351,11 +4314,6 @@ export interface components {
             /** Custom */
             custom: components["schemas"]["StudioPreset"][];
         };
-        /** Probe */
-        Probe: {
-            /** Model */
-            model?: string | null;
-        };
         /** ProbeOutcome */
         ProbeOutcome: {
             /** Ok */
@@ -4380,17 +4338,6 @@ export interface components {
             text?: string;
             /** Model */
             model?: string | null;
-        };
-        /** ProbeResult */
-        ProbeResult: {
-            /** Ok */
-            ok: boolean;
-            /** Ms */
-            ms: number;
-            /** Model */
-            model: string;
-            /** Error */
-            error: string;
         };
         /** ProfileInput */
         ProfileInput: {
@@ -4476,52 +4423,6 @@ export interface components {
             n: number;
             /** Text */
             text: string;
-        };
-        /** ProviderInfo */
-        ProviderInfo: {
-            /** Id */
-            id: string;
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "openai" | "anthropic" | "gemini";
-            /** Name */
-            name: string;
-            /** Base Url */
-            base_url: string;
-            /** Key Set */
-            key_set: boolean;
-            /** Key Masked */
-            key_masked: string;
-            /** Models */
-            models: string[];
-            /** Models Fetched At */
-            models_fetched_at: number | null;
-            /** Enhanced Rewrite */
-            enhanced_rewrite: boolean;
-            /** Legacy Template */
-            legacy_template: boolean;
-        };
-        /** ProviderInput */
-        ProviderInput: {
-            /** Id */
-            id?: string | null;
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "openai" | "anthropic" | "gemini";
-            /** Name */
-            name: string;
-            /** Base Url */
-            base_url: string;
-            /** Api Key */
-            api_key?: string | null;
-            /** Models */
-            models?: string[] | null;
-            /** Enhanced Rewrite */
-            enhanced_rewrite?: boolean | null;
         };
         /** ProxyInfo */
         ProxyInfo: {
@@ -4989,10 +4890,6 @@ export interface components {
             video_task?: ("edit" | "continue" | "motion") | null;
             /** Edit Source Id */
             edit_source_id?: string | null;
-            /** Provider Id */
-            provider_id?: string | null;
-            /** Model */
-            model?: string | null;
         };
         /** RewriteResult */
         RewriteResult: {
@@ -5116,13 +5013,6 @@ export interface components {
             references: components["schemas"]["References"];
             /** Slot */
             slot: string;
-        };
-        /** Selection */
-        Selection: {
-            /** Provider Id */
-            provider_id: string;
-            /** Model */
-            model: string;
         };
         /** Shot */
         Shot: {
@@ -5389,6 +5279,8 @@ export interface components {
             gpus: components["schemas"]["GpuInfo"][];
             /** Image Models */
             image_models: components["schemas"]["ModelInfo"][];
+            /** Image Sizes */
+            image_sizes: components["schemas"]["ImageSizePreset"][];
             /** Video Models */
             video_models: components["schemas"]["ModelInfo"][];
             /** Recent Models */
@@ -5397,6 +5289,15 @@ export interface components {
             video_workflows: components["schemas"]["VideoWorkflowInfo"][];
             /** Video Offload Modes */
             video_offload_modes: components["schemas"]["OffloadInfo"][];
+            /** Video H3 Precisions */
+            video_h3_precisions: components["schemas"]["H3PrecisionInfo"][];
+            /** Video Frame Presets */
+            video_frame_presets: components["schemas"]["VideoFramePreset"][];
+            /** Video Fps */
+            video_fps: number;
+            video_frame_alignment: components["schemas"]["VideoFrameAlignment"];
+            /** Video Tasks */
+            video_tasks: ("edit" | "continue" | "motion")[];
             comfy: components["schemas"]["ComfyCatalog"];
             studio_presets: components["schemas"]["Presets"];
             /** Workflow Step Catalog */
@@ -5684,6 +5585,10 @@ export interface components {
             by_tool: {
                 [key: string]: components["schemas"]["ToolStats"];
             };
+            /** By Tool Op */
+            by_tool_op?: {
+                [key: string]: components["schemas"]["ToolStats"];
+            };
             /** By Error */
             by_error: {
                 [key: string]: number;
@@ -5723,6 +5628,13 @@ export interface components {
             answer: string;
             /** Tools */
             tools: components["schemas"]["TimelineTool"][];
+            /** Blocks */
+            blocks?: {
+                [key: string]: unknown;
+            }[];
+            command?: components["schemas"]["AgentCommandCall"] | null;
+            /** Workspace */
+            workspace?: ("workflow" | "image" | "video") | null;
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
             /** Operation Id */
@@ -5790,6 +5702,8 @@ export interface components {
         TimelineQuestionBatch: {
             /** Request Id */
             request_id: string;
+            /** Turn Id */
+            turn_id?: string | null;
             /** Questions */
             questions: components["schemas"]["TimelineQuestion"][];
             /** Outcome */
@@ -5829,6 +5743,10 @@ export interface components {
             call_id?: string | null;
             /** Code */
             code?: ("invalid_argument" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "state_conflict" | "gone" | "payload_too_large" | "range_not_satisfiable" | "rate_limited" | "internal_error" | "upstream_error" | "service_unavailable" | "media_invalid" | "model_unconfigured" | "colab_unauthed" | "tool_limit_reached" | "revision_conflict" | "shot_conflict" | "busy" | "session_busy" | "running_locked" | "draft_already_saved" | "host_disconnected" | "plugin_unavailable" | "approval_required" | "queue_full" | "model_error" | "turn_timeout" | "turn_stopped") | null;
+            /** Summary */
+            summary?: string | null;
+            /** Error */
+            error?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -5966,6 +5884,30 @@ export interface components {
             model: string;
         } & {
             [key: string]: unknown;
+        };
+        /** VideoFrameAlignment */
+        VideoFrameAlignment: {
+            /** Fps */
+            fps: number;
+            /** Step */
+            step: number;
+            /** Offset */
+            offset: number;
+            /** Min */
+            min: number;
+            /** Max */
+            max: number;
+            /** Valid Values */
+            valid_values: number[];
+        };
+        /** VideoFramePreset */
+        VideoFramePreset: {
+            /** Frames */
+            frames: number;
+            /** Label */
+            label: string;
+            /** Duration S */
+            duration_s: number;
         };
         /** VideoGenConfig */
         VideoGenConfig: {
@@ -6340,6 +6282,21 @@ export interface components {
             /** Updated At */
             updated_at?: number | null;
         };
+        /** AgentEventAssistantSegment */
+        AgentEventAssistantSegment: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "assistant_segment";
+            /** Text */
+            text: string;
+            /**
+             * Block Id
+             * @default null
+             */
+            block_id?: string | null;
+        };
         /** AgentEventDone */
         AgentEventDone: {
             /**
@@ -6349,6 +6306,13 @@ export interface components {
             type: "done";
             /** Message */
             message: string;
+            /**
+             * Blocks
+             * @default null
+             */
+            blocks?: {
+                [key: string]: unknown;
+            }[] | null;
             /**
              * Editor
              * @default null
@@ -6476,6 +6440,13 @@ export interface components {
              */
             reason?: string | null;
             /**
+             * Blocks
+             * @default null
+             */
+            blocks?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
              * Editor
              * @default null
              */
@@ -6507,6 +6478,18 @@ export interface components {
              * @default null
              */
             editor_error_code?: ("invalid_argument" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "state_conflict" | "gone" | "payload_too_large" | "range_not_satisfiable" | "rate_limited" | "internal_error" | "upstream_error" | "service_unavailable" | "media_invalid" | "model_unconfigured" | "colab_unauthed" | "tool_limit_reached" | "revision_conflict" | "shot_conflict" | "busy" | "session_busy" | "running_locked" | "draft_already_saved" | "host_disconnected" | "plugin_unavailable" | "approval_required" | "queue_full" | "model_error" | "turn_timeout" | "turn_stopped") | null;
+            /**
+             * Composer Patch
+             * @default null
+             */
+            composer_patch?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Composer Patch Revision
+             * @default null
+             */
+            composer_patch_revision?: string | null;
             /**
              * Attachments
              * @default null
@@ -6549,6 +6532,39 @@ export interface components {
              * @enum {string}
              */
             type: "heartbeat";
+        };
+        /** AgentEventHostApproval */
+        AgentEventHostApproval: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "host_approval";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "waiting" | "resolved";
+            /**
+             * Kind
+             * @default null
+             */
+            kind?: string | null;
+            /**
+             * Summary
+             * @default null
+             */
+            summary?: string | null;
+        };
+        /** AgentEventPlan */
+        AgentEventPlan: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "plan";
+            /** Items */
+            items: components["schemas"]["AgentPlanItem"][];
         };
         /** AgentEventQuestion */
         AgentEventQuestion: {
@@ -6624,15 +6640,22 @@ export interface components {
              */
             process_id?: number | null;
             /**
-             * Key
+             * Model
              * @default null
              */
-            key?: string | null;
+            model?: string | null;
+        };
+        /** AgentEventSessionUpdated */
+        AgentEventSessionUpdated: {
             /**
-             * Title
-             * @default null
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
              */
-            title?: string | null;
+            type: "session_updated";
+            /** Key */
+            key: string;
+            /** Title */
+            title: string;
         };
         /** AgentEventStarted */
         AgentEventStarted: {
@@ -6653,6 +6676,41 @@ export interface components {
             type: "text_delta";
             /** Text */
             text: string;
+            /**
+             * Block Id
+             * @default null
+             */
+            block_id?: string | null;
+        };
+        /** AgentEventThinking */
+        AgentEventThinking: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "thinking";
+            /** Text */
+            text: string;
+            /**
+             * Block Id
+             * @default null
+             */
+            block_id?: string | null;
+        };
+        /** AgentEventThinkingDelta */
+        AgentEventThinkingDelta: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "thinking_delta";
+            /** Text */
+            text: string;
+            /**
+             * Block Id
+             * @default null
+             */
+            block_id?: string | null;
         };
         /** AgentEventTool */
         AgentEventTool: {
@@ -6683,6 +6741,16 @@ export interface components {
              * @default null
              */
             code?: ("invalid_argument" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "state_conflict" | "gone" | "payload_too_large" | "range_not_satisfiable" | "rate_limited" | "internal_error" | "upstream_error" | "service_unavailable" | "media_invalid" | "model_unconfigured" | "colab_unauthed" | "tool_limit_reached" | "revision_conflict" | "shot_conflict" | "busy" | "session_busy" | "running_locked" | "draft_already_saved" | "host_disconnected" | "plugin_unavailable" | "approval_required" | "queue_full" | "model_error" | "turn_timeout" | "turn_stopped") | null;
+            /**
+             * Summary
+             * @default null
+             */
+            summary?: string | null;
+            /**
+             * Error
+             * @default null
+             */
+            error?: string | null;
             /**
              * Operations
              * @default null
@@ -6730,8 +6798,62 @@ export interface components {
              */
             open_run_id?: string | null;
         };
+        /** AgentPlanItem */
+        AgentPlanItem: {
+            /**
+             * Id
+             * @default null
+             */
+            id?: string | null;
+            /** Content */
+            content: string;
+            /**
+             * Status
+             * @default pending
+             */
+            status?: string;
+        };
         /** AgentEvent */
-        AgentEvent: components["schemas"]["AgentEventStarted"] | components["schemas"]["AgentEventSession"] | components["schemas"]["AgentEventTool"] | components["schemas"]["AgentEventHeartbeat"] | components["schemas"]["AgentEventQuestion"] | components["schemas"]["AgentEventQuestionResolved"] | components["schemas"]["AgentEventTextDelta"] | components["schemas"]["AgentEventError"] | components["schemas"]["AgentEventDone"];
+        AgentEvent: components["schemas"]["AgentEventStarted"] | components["schemas"]["AgentEventSession"] | components["schemas"]["AgentEventSessionUpdated"] | components["schemas"]["AgentEventTool"] | components["schemas"]["AgentEventHeartbeat"] | components["schemas"]["AgentEventQuestion"] | components["schemas"]["AgentEventQuestionResolved"] | components["schemas"]["AgentEventTextDelta"] | components["schemas"]["AgentEventThinkingDelta"] | components["schemas"]["AgentEventThinking"] | components["schemas"]["AgentEventAssistantSegment"] | components["schemas"]["AgentEventPlan"] | components["schemas"]["AgentEventHostApproval"] | components["schemas"]["AgentEventError"] | components["schemas"]["AgentEventDone"];
+        /** StudioSseEvent */
+        StudioSseEvent: {
+            /** Seq */
+            seq: number;
+            /**
+             * Topic
+             * @enum {string}
+             */
+            topic: "ready" | "reset" | "run" | "operation" | "proposal" | "question" | "exchange" | "composer" | "host" | "studio" | "round";
+            /**
+             * Key
+             * @default null
+             */
+            key?: string | null;
+            /** Ts */
+            ts: number;
+            /**
+             * Data
+             * @default null
+             */
+            data?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Reason
+             * @default null
+             */
+            reason?: ("history_gap" | "queue_overflow" | "server_restarted") | null;
+            /**
+             * Oldest Seq
+             * @default null
+             */
+            oldest_seq?: number | null;
+            /**
+             * Latest Seq
+             * @default null
+             */
+            latest_seq?: number | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -6819,6 +6941,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Ok"];
+                };
+            };
+            /** @description 统一错误响应 */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    studio_events_api_events_get: {
+        parameters: {
+            query?: {
+                since?: number | null;
+                topics?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 统一实时事件流（text/event-stream）：支持 Last-Event-ID / ?since 断点补发与越界 reset，覆盖 ready、reset、run、operation、proposal、question、exchange、composer、host、studio、round 主题。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description 统一错误响应 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description 统一错误响应 */
@@ -8163,243 +8326,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TokenState"];
-                };
-            };
-            /** @description 统一错误响应 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description 统一错误响应 */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    list_providers_api_llm_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LlmState"];
-                };
-            };
-            /** @description 统一错误响应 */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    save_provider_api_llm_providers_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ProviderInput"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LlmState"];
-                };
-            };
-            /** @description 统一错误响应 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description 统一错误响应 */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    delete_provider_api_llm_providers__provider_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                provider_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LlmState"];
-                };
-            };
-            /** @description 统一错误响应 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description 统一错误响应 */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    fetch_models_api_llm_providers__provider_id__models_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                provider_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LlmState"];
-                };
-            };
-            /** @description 统一错误响应 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description 统一错误响应 */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    test_provider_api_llm_providers__provider_id__test_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                provider_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["Probe"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProbeResult"];
-                };
-            };
-            /** @description 统一错误响应 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description 统一错误响应 */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    select_provider_api_llm_active_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["Selection"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LlmState"];
                 };
             };
             /** @description 统一错误响应 */
@@ -10852,7 +10778,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 逐行 JSON 事件（started、session、tool、text_delta、question、question_resolved、heartbeat、done 或 error） */
+            /** @description 逐行 JSON 事件（started、session、session_updated、tool、text_delta、thinking_delta、thinking、assistant_segment、plan、host_approval、question、question_resolved、heartbeat、done 或 error） */
             200: {
                 headers: {
                     [name: string]: unknown;

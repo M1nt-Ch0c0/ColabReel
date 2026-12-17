@@ -1,4 +1,5 @@
 import type { components, paths } from './schema'
+import { GENERATED_STEP_WIRE_KEYS } from './generatedCatalog'
 
 // ── Generated OpenAPI Wire Types ─────────────────────────────────────────────
 type S = components['schemas']
@@ -14,6 +15,7 @@ export type ErrorEnvelope = S['ErrorEnvelope']
 export type ErrorDetails = S['ErrorDetails']
 export type ErrorCode = ErrorEnvelope['code']
 export type AgentErrorCode = ErrorCode
+export type StudioSseEvent = S['StudioSseEvent']
 
 export type Mode = StripIndex<S['MediaItem']>['kind']
 export type Engine = StripIndex<S['QueueJob']>['engine']
@@ -28,6 +30,10 @@ export type StepStatus = StripIndex<S['StepState']>['status']
 
 export type GpuInfo = StripIndex<S['GpuInfo']>
 export type ModelInfo = StripIndex<S['ModelInfo']>
+export type ImageSizePreset = S['ImageSizePreset']
+export type H3PrecisionInfo = StripIndex<S['H3PrecisionInfo']>
+export type VideoFramePreset = S['VideoFramePreset']
+export type VideoFrameAlignment = S['VideoFrameAlignment']
 export type VideoWorkflowInfo = StripIndex<S['VideoWorkflowInfo']>
 export type OffloadInfo = StripIndex<S['OffloadInfo']>
 export type ComfyTemplate = StripIndex<S['ComfyTemplate']>
@@ -42,12 +48,13 @@ export type Limits = StripIndex<S['StudioLimits']>
 export type PortCondition = S['PortEqualsCondition'] | S['PortEmptyCondition']
 export type PortSpec = S['PortSpec']
 export type StepCatalogItem = StripIndex<S['StepCatalogItem']>
-export type Config = Omit<S['StudioConfig'], 'gpus' | 'image_models' | 'video_models' | 'video_workflows' | 'video_offload_modes' | 'comfy' | 'studio_presets' | 'workflow_step_catalog' | 'limits' | 'defaults'> & {
+export type Config = Omit<S['StudioConfig'], 'gpus' | 'image_models' | 'video_models' | 'video_workflows' | 'video_offload_modes' | 'video_h3_precisions' | 'comfy' | 'studio_presets' | 'workflow_step_catalog' | 'limits' | 'defaults'> & {
   gpus: GpuInfo[]
   image_models: ModelInfo[]
   video_models: ModelInfo[]
   video_workflows: VideoWorkflowInfo[]
   video_offload_modes: OffloadInfo[]
+  video_h3_precisions: H3PrecisionInfo[]
   comfy: {
     templates: ComfyTemplate[]
     samplers: string[]
@@ -129,17 +136,13 @@ export type AssetUpload = S['AssetUpload']
 
 export type RewriteBody = S['Rewrite']
 export type RewriteResult = S['RewriteResult']
-export type ProbeResult = S['ProbeResult']
 export type SessionResult = S['Ok']
-export type LlmProvider = S['ProviderInfo']
-export type LlmKind = LlmProvider['kind']
-export type LlmState = S['LlmState']
-export type LlmProviderBody = S['ProviderInput']
 
 export type ChatImageRef = S['ChatImageRef']
 export type ChatImage = ChatImageRef | (S['ChatImageUpload'] & { size: number })
 export type AgentSettings = S['AgentSettings']
 export type AgentSettingsPatch = S['AgentSettingsPatch']
+export type DshHostApproval = S['DshHostApproval']
 export type DshStatus = S['DshStatus']
 export type DshCommandItem = S['DshCommandItem']
 export type AgentCommandCall = S['AgentCommandCall']
@@ -297,32 +300,9 @@ export type WfRun = Omit<StripIndex<S['WorkflowRun']>, 'workflow' | 'step_states
   assets: StripIndex<S['WorkflowAsset']>[]
 }
 
-const STEP_WIRE_KEYS: Record<StepType, readonly string[]> = {
-  asset_input: ['role', 'asset_files', 'round_ids', 'note'],
-  llm_script: ['scene_count', 'output_format', 'instruction'],
-  web_asset_fetch: ['url', 'search_query', 'scenes_from', 'instruction', 'max_images'],
-  image_gen: [
-    'scenes_from', 'ref_sources', 'scene_index', 'prompt_template', 'prompt_prefix', 'engine', 'model', 'comfy',
-    'custom_transformer_repo', 'custom_transformer_file', 'runtime_endpoint', 'negative', 'seed', 'gpu', 'gpu_pool',
-    'poll_rounds', 'poll_all_proxies', 'auto_fallback', 'width', 'height', 'steps', 'cfg', 'max_scenes', 'loras',
-    'lint', 'pose_guard',
-  ],
-  h3_prompt: [
-    'scenes_from', 'keyframe_from', 'extra_ref_sources', 'scene_index', 'workflow', 'video_from', 'video_round_id',
-    'video_task', 'last_frame_round_id', 'num_frames', 'instruction', 'scene_lock',
-  ],
-  video_gen: [
-    'scenes_from', 'keyframe_from', 'prompts_from', 'extra_ref_sources', 'scene_index', 'model', 'workflow',
-    'video_from', 'video_round_id', 'video_task', 'auto_chain', 'last_frame_round_id', 'runtime_endpoint',
-    'negative', 'seed', 'gpu', 'gpu_pool', 'poll_rounds', 'poll_all_proxies', 'auto_fallback', 'width', 'height',
-    'num_frames', 'h3_precision', 'steps', 'cfg', 'offload_mode', 'auto_offload', 'loras',
-  ],
-  video_stitch: ['clips_from', 'clip_round_ids', 'transition', 'fade_s', 'target_width', 'target_height', 'fps'],
-}
-
 function pickStepConfig(type: StepType, raw: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!raw || typeof raw !== 'object') return {}
-  const allowed = STEP_WIRE_KEYS[type]
+  const allowed = GENERATED_STEP_WIRE_KEYS[type]
   const out: Record<string, unknown> = {}
   for (const key of allowed) {
     if (Object.hasOwn(raw, key) && raw[key] !== undefined) {
@@ -437,6 +417,8 @@ export interface AgentTool {
   ok: boolean | null
   call_id?: string
   code?: ErrorCode
+  summary?: string | null
+  error?: string | null
 }
 
 export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'editor' | 'run_request'> & {
@@ -445,15 +427,17 @@ export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'editor' 
   run_request?: AgentRunRequest | null
 }
 
-export type AgentErrorEvent = Omit<S['AgentEventError'], 'editor' | 'attachments' | 'run_updated'> & {
+export type AgentErrorEvent = Omit<S['AgentEventError'], 'editor' | 'attachments' | 'run_updated' | 'composer_patch'> & {
   editor?: EditorSnapshot | null
   attachments?: ChatImageRef[] | null
   run_updated?: RunShotUpdate[] | null
+  composer_patch?: ComposerPatch | null
 }
 
 export type AgentEvent =
   | S['AgentEventStarted']
   | S['AgentEventSession']
+  | S['AgentEventSessionUpdated']
   | ({
       type: 'tool'
       operations?: Operation[]
@@ -469,10 +453,16 @@ export type AgentEvent =
   | ({ type: 'question' } & AgentQuestionBatch)
   | S['AgentEventQuestionResolved']
   | S['AgentEventTextDelta']
+  | S['AgentEventThinkingDelta']
+  | S['AgentEventThinking']
+  | S['AgentEventAssistantSegment']
+  | S['AgentEventPlan']
+  | S['AgentEventHostApproval']
   | AgentErrorEvent
   | {
       type: 'done'
       message: string
+      blocks?: Record<string, unknown>[] | null
       editor: EditorSnapshot | null
       run_request: AgentRunRequest | null
       base_revision: string | null

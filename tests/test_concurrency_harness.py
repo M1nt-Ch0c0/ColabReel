@@ -761,24 +761,32 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
             with store.transaction() as db:
                 db.execute("UPDATE agent_sessions SET active=?, updated_at=? WHERE key=?", (is_active, ts_iso, k))
 
-        # 1. Default prune_history=False (CPA boot safety): ONLY cleans expired transient records & orphan dirs.
+        # 1. Default prune_history=False (boot safety): preserves SQLite history rows & legacy digestless binaries,
+        # while always reclaiming expired transient records, stale >7d awaiting_approval states, heavy binaries, and orphan dirs.
         boot_stats = store.prune_expired(
             active_keys={active_sess},
             is_saved_run=lambda k: k == saved_run,
             now=now,
         )
         assert boot_stats["purged_operations"] == 0
-        assert boot_stats["expired_awaiting_ops"] == 0
+        assert boot_stats["expired_awaiting_ops"] == 1
+        assert boot_stats["cleaned_binary_ops"] == 3
         assert boot_stats["pruned_sessions"] == 0
         assert boot_stats["removed_orphan_dirs"] == 1
         assert store.get_proposal("pr_" + "a" * 24) is None
         assert not orphan_dir.exists()
-        assert (store.inputs_dir / op_purge / "image0.bin").exists()
-        assert (store.inputs_dir / op_failed / "image0.bin").exists()
+        assert not (store.inputs_dir / op_purge / "image0.bin").exists()
+        assert (store.inputs_dir / op_purge / "image0.jpg").exists()
+        assert not (store.inputs_dir / op_failed / "image0.bin").exists()
+        assert (store.inputs_dir / op_failed / "image0.jpg").exists()
+        assert not (store.inputs_dir / op_await / "image0.bin").exists()
+        # Legacy record lacking SHA-256 digests and active running ops keep their frozen binaries intact!
+        assert (store.inputs_dir / op_legacy_failed / "image0.bin").exists()
+        assert (store.inputs_dir / op_active / "image0.bin").exists()
         assert store.get_session(orphan_draft) is not None
         assert store.get_session(selected_active) is not None
 
-        # 2. Opt-in prune_history=True cleans expired history while protecting active/selected/saved/legacy-digestless!
+        # 2. Opt-in prune_history=True cleans expired history rows while protecting active/selected/saved/legacy-digestless!
         stats = store.prune_expired(
             active_keys={active_sess},
             is_saved_run=lambda k: k == saved_run,
@@ -786,7 +794,7 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
             now=now,
         )
         assert stats["purged_operations"] >= 1
-        assert stats["expired_awaiting_ops"] >= 1
+        assert stats["expired_awaiting_ops"] == 0
         with store.lock:
             def op_state(oid):
                 r = store.db.execute("SELECT state FROM operations WHERE operation_id=?", (oid,)).fetchone()

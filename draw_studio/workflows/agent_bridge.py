@@ -8,10 +8,20 @@ import threading
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
 
-from .agent_tools import TOOLS, EditorTools, editor_revision
+from .agent_tools import (
+    TOOLS,
+    EditorTools,
+    editor_revision,
+    tool_flushes_workflow_edits,
+    tool_meta,
+    tool_needs_mutation_lock,
+    tool_produces_operation,
+    tool_stages_composer,
+)
 from .composer_sessions import read_composer, stage_composer, sync_composer
 from .engine import RUN_ID_RE
 from .harness_errors import HarnessError, invalid_argument
+from ..logs import redact_secrets
 
 EPHEMERAL_CAP = 32
 log = logging.getLogger(__name__)
@@ -22,6 +32,20 @@ def tool_event(name, args, call_id, ok):
     if isinstance(args, dict) and "op" in args:
         event["op"] = args["op"] if isinstance(args["op"], str) else None
     return event
+
+
+def _summarize_tool_result(value) -> str:
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for k in ("state", "status", "round_id", "operation_id", "proposal_id", "run_id", "created_run_id", "count"):
+            v = value.get(k)
+            if v not in (None, "", []):
+                parts.append(f"{k}={v}")
+        if parts:
+            return redact_secrets(", ".join(parts))[:200]
+    elif isinstance(value, list):
+        return f"{len(value)} 项"
+    return ""
 
 
 class ToolBridge:
@@ -239,14 +263,11 @@ class ToolBridge:
                 name, args = body.get("name"), body.get("args")
                 if not isinstance(name, str) or name not in TOOLS:
                     raise HarnessError("invalid_argument")
+                meta = tool_meta(name)
                 call_id = secrets.token_hex(8)
                 emit(tool_event(name, args, call_id, None))
-                ok, code, proposal_id, updates = False, "internal_error", None, {}
-                needs_mut = (
-                    name in ("studio_edit_workflow", "studio_create_draft", "studio_request_run")
-                    or (name == "studio_manage_run_assets" and isinstance(args, dict) and args.get("op") != "list")
-                    or (name == "studio_run_status" and isinstance(args, dict) and args.get("op") == "cancel")
-                )
+                ok, code, err_summary, res_summary, proposal_id, updates = False, "internal_error", "", "", None, {}
+                needs_mut = tool_needs_mutation_lock(name, args)
                 mut_ctx = getattr(editor, "_mutation_lock", None) if needs_mut else None
                 try:
                     with mut_ctx or nullcontext():
@@ -263,13 +284,18 @@ class ToolBridge:
                             and isinstance(args, dict) and args.get("op") == "edit_composer"
                             and (missing_composer or not session_id)
                         ):
-                            raise invalid_argument("此会话尚未同步创作台草稿", "composer", hint="在图片或视频创作台打开此会话")
+                            raise invalid_argument(
+                                "此会话尚未同步创作台草稿",
+                                "composer",
+                                hint="在图片或视频创作台打开此会话",
+                                next_step="打开创作台同步草稿后重试 edit_composer",
+                            )
                         value = editor.call(name, args, cancel=cancel)
                         if missing_composer and name == "studio_read_context":
                             value["hint"] = "在图片或视频创作台打开此会话以同步提示词"
                             if not session:
                                 value["workspace"] = None
-                        if ephemeral and name in ("studio_generation", "studio_references") and "composer_patch" in value:
+                        if ephemeral and tool_stages_composer(name, args) and isinstance(value, dict) and "composer_patch" in value:
                             try:
                                 staged_rev = stage_composer(self.runtime.harness_store, session_id, value["composer_patch"])
                             except HarnessError as exc:
@@ -287,13 +313,26 @@ class ToolBridge:
                                             "references_updated": True,
                                             "reason": f"参考槽已更新，但创作台草稿已变化，未能自动同步 {field_label}",
                                             "hint": hint,
+                                            "next_step": "调用 studio_read_context({}) 刷新草稿版本",
                                         },
                                     ) from exc
                                 raise
                             value["delivery"] = "pending_browser"
                             value["composer_patch_revision"] = staged_rev
+                            events = getattr(self.runtime, "events", None)
+                            if events is not None:
+                                events.publish(
+                                    "composer",
+                                    {
+                                        "session_key": session_id,
+                                        "workspace": value["composer_patch"].get("workspace"),
+                                        "revision": staged_rev,
+                                        "patch": {**value["composer_patch"], "revision": staged_rev},
+                                    },
+                                    key=session_id,
+                                )
                         flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = (False, False, None, None, [])
-                        if name == "studio_edit_workflow" or (name == "studio_manage_run_assets" and isinstance(args, dict) and args.get("op") != "list"):
+                        if tool_flushes_workflow_edits(name, args):
                             flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = self._flush_editor_edits(
                                 editor, ephemeral=ephemeral, snapshot_revision=snapshot_revision
                             )
@@ -326,12 +365,11 @@ class ToolBridge:
                                 value = {**value, "state": "conflict", "saved": False, "conflict": True, "error_code": flushed_err}
                             elif flushed_err:
                                 value = {**value, "saved": False, "error_code": flushed_err}
-                        if name == "studio_rewrite_prompt":
+                        if meta and meta.produces_proposal and isinstance(value, dict):
                             proposal_id = value.get("proposal_id")
-                        if name in ("studio_generation", "studio_jobs") and isinstance(args, dict) and args.get("op") in ("submit_image", "submit_video", "retry"):
-                            if "operation" in value:
-                                updates["operations"] = [value["operation"]]
-                        if name in ("studio_generation", "studio_references") and "composer_patch" in value:
+                        if tool_produces_operation(name, args) and isinstance(value, dict) and "operation" in value:
+                            updates["operations"] = [value["operation"]]
+                        if tool_stages_composer(name, args) and isinstance(value, dict) and "composer_patch" in value:
                             updates["composer_patch"] = value["composer_patch"]
                         if new_run_updates:
                             updates["run_updated"] = new_run_updates
@@ -353,18 +391,25 @@ class ToolBridge:
                             for key in ("run_updated", "refresh_run", "refresh_library", "created_run_id", "open_run_id", "promoted_run_id"):
                                 if key in updates:
                                     value.setdefault(key, updates[key])
+                        res_summary = _summarize_tool_result(value)
                         ok = True
                         return value
                 except HarnessError as exc:
                     code = exc.code
+                    err_summary = redact_secrets(str(exc.details.get("reason") or exc.message or ""))[:200]
                     raise
                 except Exception as exc:
                     log.exception("Tool bridge call %s failed", name)
+                    err_summary = redact_secrets(str(exc))[:200]
                     raise HarnessError("internal_error") from exc
                 finally:
                     result = {**tool_event(name, args, call_id, ok), **updates}
+                    if ok and res_summary:
+                        result["summary"] = res_summary
                     if not ok:
                         result["code"] = code
+                        if err_summary:
+                            result["error"] = err_summary
                     if proposal_id:
                         result["_proposal_id"] = proposal_id
                     emit(result)

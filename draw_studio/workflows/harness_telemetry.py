@@ -50,6 +50,7 @@ class TurnTelemetry:
     def observe(self, event):
         if not self.store:
             return
+        pending_write = None
         with self.lock:
             if self.closed:
                 return
@@ -66,55 +67,102 @@ class TurnTelemetry:
                 name = name if name in TOOLS else "plugin"
                 self.sequence += 1
                 self.started[call_id] = (self.sequence, name, op, time.monotonic(), (name, op) in self.failed)
-            else:
-                self._complete(call_id, event["ok"], event.get("code"), event.get("_proposal_id"))
+                return
+            pending_write = self._pop_completed_locked(
+                call_id, event["ok"], event.get("code"), event.get("_proposal_id"),
+            )
+        if pending_write is not None:
+            metric_id = self._write_metric_unlocked(*pending_write)
+            if metric_id is not None:
+                with self.lock:
+                    self.last_metric_id = metric_id
 
-    def _complete(self, call_id, ok, code, proposal_id=None):
+    def _pop_completed_locked(self, call_id, ok, code, proposal_id=None):
         if (call := self.started.pop(call_id, None)) is None:
-            return
+            return None
         sequence, name, op, started_at, retry = call
         if ok:
             self.failed.discard((name, op))
         else:
             self.failed.add((name, op))
+        return (
+            sequence,
+            name,
+            op,
+            bool(ok),
+            None if ok else (code if code in AGENT_ERROR_CODES else "internal_error"),
+            int(retry),
+            max(0, round(1000 * (time.monotonic() - started_at))),
+            proposal_id,
+            self.model,
+        )
+
+    def _write_metric_unlocked(self, sequence, name, op, ok, error_code, retry, latency_ms, proposal_id, model):
         try:
-            self.last_metric_id = self.store.tool_metric(
-                turn_id=self.turn_id, conversation_key=self.scope, call_seq=sequence, model=self.model,
-                tool_name=name, op=op, ok=ok, error_code=None if ok else code if code in AGENT_ERROR_CODES else "internal_error",
-                retry_in_turn=int(retry), latency_ms=max(0, round(1000 * (time.monotonic() - started_at))),
+            return self.store.tool_metric(
+                turn_id=self.turn_id,
+                conversation_key=self.scope,
+                call_seq=sequence,
+                model=model,
+                tool_name=name,
+                op=op,
+                ok=ok,
+                error_code=error_code,
+                retry_in_turn=retry,
+                latency_ms=latency_ms,
                 proposal_id=proposal_id,
             )
         except Exception as exc:
             self.log(f"助手统计写入失败 ({type(exc).__name__})")
+            return None
 
     def record_model(self, model, key=None):
-        self.model = safe_model(model, (*self.secrets, key))
+        cleaned = safe_model(model, (*self.secrets, key))
+        lock = getattr(self, "lock", None)
+        if lock is not None:
+            with lock:
+                self.model = cleaned
+        else:
+            self.model = cleaned
 
     def finish(self, error_code=None):
         if not self.store:
             return
         with self.lock:
-            try:
-                for call_id in list(self.started):
-                    self._complete(call_id, False, error_code)
-                hit = _clamp_token_count(self.hit)
-                miss = _clamp_token_count(self.miss)
-                if hit or miss:
-                    try:
-                        if self.last_metric_id is not None:
-                            self.store.tool_usage(self.last_metric_id, hit, miss)
-                        elif hasattr(self.store, "turn_usage"):
-                            self.store.turn_usage(
-                                turn_id=self.turn_id,
-                                conversation_key=self.scope,
-                                model=self.model,
-                                hit=hit,
-                                miss=miss,
-                                error_code=error_code if error_code in AGENT_ERROR_CODES else None,
-                            )
-                    except Exception as exc:
-                        self.log(f"助手统计写入失败 ({type(exc).__name__})")
-            except Exception as exc:
-                self.log(f"助手统计收尾失败 ({type(exc).__name__})")
-            finally:
-                self.closed = True
+            if self.closed:
+                return
+            self.closed = True
+            pending_writes = [
+                item
+                for call_id in list(self.started)
+                if (item := self._pop_completed_locked(call_id, False, error_code)) is not None
+            ]
+            hit = _clamp_token_count(self.hit)
+            miss = _clamp_token_count(self.miss)
+            last_metric_id = self.last_metric_id
+            model = self.model
+        try:
+            for item in pending_writes:
+                metric_id = self._write_metric_unlocked(*item)
+                if metric_id is not None:
+                    last_metric_id = metric_id
+            if last_metric_id is not None:
+                with self.lock:
+                    self.last_metric_id = last_metric_id
+            if hit or miss:
+                try:
+                    if last_metric_id is not None:
+                        self.store.tool_usage(last_metric_id, hit, miss)
+                    elif hasattr(self.store, "turn_usage"):
+                        self.store.turn_usage(
+                            turn_id=self.turn_id,
+                            conversation_key=self.scope,
+                            model=model,
+                            hit=hit,
+                            miss=miss,
+                            error_code=error_code if error_code in AGENT_ERROR_CODES else None,
+                        )
+                except Exception as exc:
+                    self.log(f"助手统计写入失败 ({type(exc).__name__})")
+        except Exception as exc:
+            self.log(f"助手统计收尾失败 ({type(exc).__name__})")

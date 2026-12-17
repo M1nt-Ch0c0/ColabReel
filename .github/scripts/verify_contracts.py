@@ -128,6 +128,8 @@ def verify_built_web_assets(url: str, dist: Path | None = None) -> None:
     for retired in ("/legacy", "/login", "/logout"):
         retired_res = requests.get(url + retired, timeout=5, allow_redirects=False)
         assert retired_res.status_code == 404, f"Retired route {retired} returned {retired_res.status_code}"
+    retired_llm = requests.get(url + "/api/llm", headers={"Authorization": "Bearer fixture-only"}, timeout=5, allow_redirects=False)
+    assert retired_llm.status_code == 404, f"Retired route /api/llm returned {retired_llm.status_code}"
 
     print(f"Built web bundle verified ({len(js_refs)} js, {len(css_refs)} css)", flush=True)
 
@@ -140,10 +142,8 @@ def main():
         app = create_app(root=root)
         with patch.dict(os.environ, {"QP_SECRET": str(secret)}), serving(app) as url, stateful_model(
             root, runtime=app.state.runtime, url=url
-        ) as (gateway, _):
+        ):
             verify_built_web_assets(url)
-            app.state.runtime.studio.llm.save(kind="openai", name="fixture", base_url_value=gateway,
-                                              api_key="fixture", models=["test"])
             subprocess.run(["node", "scripts/client-contract.mjs", url], cwd=ROOT / "web", check=True, timeout=150)
 
 

@@ -14,11 +14,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
 from . import __version__, release_version
-from .api import generation, library, llm, proxies, purge, workflows
+from .api import events, generation, library, llm, proxies, purge, workflows
 from .api.core import COOKIE, HttpBoundary, LoginAttempts, State, media_file, readable
 from .api.error_models import ErrorEnvelope
 from .api.errors import problem_response
-from .api.responses import AgentEvent, Health, Ok
+from .api.responses import AgentEvent, Health, Ok, StudioSseEvent
 from .errors import LlmError, StateConflict
 from .proxy import ProxyNotFound
 from .runtime import Runtime, open_runtime
@@ -151,7 +151,7 @@ def create_app(*, root: Path | None = None, dist: Path | None = None, services: 
     def logout():
         return cookie(JSONResponse({"ok": True}), "", 0)
 
-    for module in (generation, llm, proxies, library, workflows, purge):
+    for module in (events, generation, llm, proxies, library, workflows, purge):
         app.include_router(module.router)
     app.mount("/assets", Assets(directory=web / "assets", check_dir=False), name="assets")
     default_schema = app.openapi
@@ -177,6 +177,10 @@ def create_app(*, root: Path | None = None, dist: Path | None = None, services: 
         for def_name, def_schema in event_schema.pop("$defs", {}).items():
             schemas[def_name] = def_schema
         schemas["AgentEvent"] = event_schema
+        sse_schema = StudioSseEvent.model_json_schema(ref_template="#/components/schemas/{model}")
+        for def_name, def_schema in sse_schema.pop("$defs", {}).items():
+            schemas[def_name] = def_schema
+        schemas["StudioSseEvent"] = sse_schema
 
         error_ref = {
             "description": "统一错误响应",

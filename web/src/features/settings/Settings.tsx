@@ -41,7 +41,7 @@ export function SettingsSheet() {
     setActive(id)
   }
   useLayoutEffect(() => {
-    if (focus === 'host' || focus === 'llm') jump('host')
+    if (focus === 'host') jump('host')
     if (focus === 'compute' && hasStatus) jump('compute')
   }, [focus, hasStatus])
 
@@ -340,7 +340,7 @@ function DshBox() {
   useEffect(() => { void loadDsh() }, [loadDsh])
 
   const routableSet = new Set(dsh?.routable_providers ?? [])
-  const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
+  const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0)
   const value = dsh?.default_model ? `${dsh.default_model.provider}::${dsh.default_model.model}` : ''
   const backendUrl = typeof window !== 'undefined' ? window.location.origin : ''
 
@@ -370,7 +370,7 @@ function DshBox() {
     if (!provider || !model) return
     setSaving(true)
     try {
-      useStore.getState().setDshStatus(await api.wf.selectDshModel(provider, model), 'dsh')
+      useStore.getState().setDshStatus(await api.wf.selectDshModel(provider, model))
       toast(`已切换到 ${model}`, 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : '切换模型失败', 'err')

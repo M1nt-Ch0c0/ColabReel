@@ -620,14 +620,29 @@ def generation(editor, args):
         policy = _agent_settings(editor.runtime)
         if policy.get("auto_confirm"):
             held_only = bool(policy.get("auto_confirm_held_only", True))
-            operation = service.approve(operation["operation_id"], held_only=held_only)
-            result["operation"] = operation
-            result["auto_confirmed"] = True
+            if held_only and _creative_held_gpu_missing(editor, normalized.get("runtime_endpoint")):
+                result["auto_confirmed"] = False
+                result["auto_confirm_denied"] = True
+                result["auto_confirm_reason"] = "held_gpu_required"
+            else:
+                operation = service.approve(operation["operation_id"], held_only=held_only)
+                result["operation"] = operation
+                result["auto_confirmed"] = True
         else:
             result["auto_confirmed"] = False
             result["auto_confirm_denied"] = True
             result["auto_confirm_reason"] = "disabled_in_assistant"
     return result
+
+
+def _creative_held_gpu_missing(editor, runtime_endpoint: str | None = None) -> bool:
+    held_fn = getattr(editor, "_held_gpu_sessions", None)
+    held = held_fn() if callable(held_fn) else []
+    held_endpoints = {item["endpoint"] for item in held if isinstance(item, dict) and item.get("endpoint")}
+    if not held_endpoints:
+        return True
+    ep = str(runtime_endpoint or "").strip()
+    return bool(ep and ep not in held_endpoints)
 
 
 def _normalize(raw, *, transient=False):
@@ -749,23 +764,28 @@ def jobs(editor, args: JobAction, *, cancel=None):
         if not retryable:
             raise invalid_argument("只有已失败或已取消的任务可以重试", "op")
         item_keys = [item["item_key"] for item in retryable] if job_id else None
-        denied_auto_confirm = False
+        denied_reason: str | None = None
         if args.auto_confirm:
             policy = _agent_settings(runtime)
             if policy.get("auto_confirm"):
                 held_only = bool(policy.get("auto_confirm_held_only", True))
-                operation = operations.retry(operation["operation_id"], item_keys, held_only=held_only)
-                with _editor_lock(editor):
-                    editor.operation_ids.append(operation["operation_id"])
-                return {"operation": operation, "auto_confirmed": True, "retry_requires_approval": False}
-            denied_auto_confirm = True
+                spec_endpoint = (operation.get("summary") or {}).get("runtime_endpoint") if isinstance(operation.get("summary"), dict) else None
+                if held_only and _creative_held_gpu_missing(editor, spec_endpoint):
+                    denied_reason = "held_gpu_required"
+                else:
+                    operation = operations.retry(operation["operation_id"], item_keys, held_only=held_only)
+                    with _editor_lock(editor):
+                        editor.operation_ids.append(operation["operation_id"])
+                    return {"operation": operation, "auto_confirmed": True, "retry_requires_approval": False}
+            else:
+                denied_reason = "disabled_in_assistant"
         if any(item["state"] == "canceled" for item in retryable):
             operation = operations.reopen(operation["operation_id"], item_keys)
         with _editor_lock(editor):
             editor.operation_ids.append(operation["operation_id"])
         result: dict[str, Any] = {"operation": operation, "retry_requires_approval": True}
-        if denied_auto_confirm:
-            result.update(auto_confirmed=False, auto_confirm_denied=True, auto_confirm_reason="disabled_in_assistant")
+        if denied_reason is not None:
+            result.update(auto_confirmed=False, auto_confirm_denied=True, auto_confirm_reason=denied_reason)
         return result
     if operation:
         return {"operation": operation}

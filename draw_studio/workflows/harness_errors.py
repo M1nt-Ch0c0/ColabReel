@@ -5,26 +5,6 @@ from typing import Literal, get_args
 
 from ..api.error_models import ERROR_CODES, ErrorCode, HTTP_ERROR_DEFAULTS
 
-HarnessErrorCode = Literal[
-    "invalid_argument",
-    "not_found",
-    "revision_conflict",
-    "shot_conflict",
-    "busy",
-    "running_locked",
-    "draft_already_saved",
-    "model_unconfigured",
-    "model_error",
-    "turn_stopped",
-    "turn_timeout",
-    "plugin_unavailable",
-    "approval_required",
-    "queue_full",
-    "colab_unauthed",
-    "media_invalid",
-    "tool_limit_reached",
-    "internal_error",
-]
 AgentErrorCode = Literal[
     "invalid_argument",
     "not_found",
@@ -47,12 +27,22 @@ AgentErrorCode = Literal[
     "tool_limit_reached",
     "internal_error",
 ]
+HarnessErrorCode = AgentErrorCode
 
-HARNESS_ERROR_CODES: tuple[str, ...] = get_args(HarnessErrorCode)
 AGENT_ERROR_CODES: tuple[str, ...] = get_args(AgentErrorCode)
+HARNESS_ERROR_CODES: tuple[str, ...] = AGENT_ERROR_CODES
 ERROR_DEFAULTS: dict[str, tuple[int, str]] = {
     code: HTTP_ERROR_DEFAULTS[code] for code in ERROR_CODES
 }
+PERSISTED_ERROR_REASONS: frozenset[str] = frozenset({
+    "session_archived",
+    "session_blocked",
+    "turn_blocked",
+    "question_expired",
+    "host_disconnected",
+    "host_offline",
+    "mid_turn_disconnect",
+})
 
 
 class HarnessError(Exception):
@@ -75,21 +65,24 @@ class HarnessError(Exception):
 
     def event(self) -> dict:
         event = {"type": "error", "code": self.code, "message": self.message}
-        if self.details.get("reason") in ("session_archived", "session_blocked", "turn_blocked", "question_expired"):
-            event["reason"] = self.details["reason"]
+        reason = self.details.get("reason")
+        if isinstance(reason, str) and reason in PERSISTED_ERROR_REASONS:
+            event["reason"] = reason
         return event
 
 
-def invalid_argument(reason: str, *fields: str, hint: str = "") -> HarnessError:
+def invalid_argument(reason: str, *fields: str, hint: str = "", next_step: str = "") -> HarnessError:
     details: dict[str, object] = {"reason": reason}
     if fields:
         details["fields"] = list(fields)
     if hint:
         details["hint"] = hint
+    if next_step:
+        details["next_step"] = next_step
     return HarnessError("invalid_argument", details=details)
 
 
-def validation_error(errors, *, prefix=(), strip_source=False):
+def validation_error(errors, *, prefix=(), strip_source=False, hint: str = "", next_step: str = ""):
     fields = []
     reasons = []
     for error in errors:
@@ -98,7 +91,7 @@ def validation_error(errors, *, prefix=(), strip_source=False):
         if field not in fields:
             fields.append(field)
         reasons.append(f"{field} {error['msg']}")
-    return invalid_argument("，".join(reasons), *fields)
+    return invalid_argument("，".join(reasons), *fields, hint=hint, next_step=next_step)
 
 
 def host_disconnected_error() -> HarnessError:

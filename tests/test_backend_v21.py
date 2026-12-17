@@ -498,18 +498,29 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
             assert {key: os.environ.get(key) for key in (*PROXY_ENV, *BYPASS_ENV)} == old_env
             assert "localhost" in st.proxies.snapshot().bypass
             assert st.proxies.should_bypass(f"http://127.0.0.1:{port}/v1")
-            st.llm.save(kind="openai", name="Local fixture", base_url_value=f"http://127.0.0.1:{port}/v1",
-                        api_key="test-key", models=["fixture-model"])
+
+            seen_turns: list[dict] = []
+
+            class FakeDsh:
+                connected = True
+
+                def status(self, wait=False):
+                    return {"routable": True, "default_model": {"provider": "openai", "model": "fixture-model"}}
+
+            def fake_prompt_turn(conv, guide, user, images, model, *, timeout):
+                seen_turns.append({"guide": guide, "user": user, "images": list(images), "model": model})
+                return "clean enhanced prompt", model
+
+            st.dsh = FakeDsh()
+            st.prompt_turn = fake_prompt_turn
+
             # The selected model receives the existing reference image.
             rich_img = st.write_prompt_rich("两张图融合", mode="image", editing=True, ref_count=2)
             assert rich_img["prompt"] == "clean enhanced prompt"
             assert rich_img["model"] == "fixture-model"
             assert rich_img["images_used"] == 1
-            last_body = seen_bodies[-1]
-            assert last_body["model"] == "fixture-model"
-            user_content = last_body["messages"][-1]["content"]
-            assert isinstance(user_content, list)
-            assert any(p.get("type") == "image_url" for p in user_content)
+            assert seen_turns[-1]["model"] == "fixture-model"
+            assert len(seen_turns[-1]["images"]) == 1
 
             # Multi-ref add / promote legacy / remove / upload
             rep0 = st.refs_report()
@@ -524,17 +535,16 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
             rich_ref2va = st.write_prompt_rich("赛博街头漫步", mode="video", workflow="ref2va", num_frames=175)
             assert rich_ref2va["images_used"] == 3
             assert "六段式" in rich_ref2va["format"]
-            sys_ref = seen_bodies[-1]["messages"][0]["content"]
+            sys_ref = seen_turns[-1]["guide"]
             assert "# Full-Reference Mode Rewrite Output Format Guide" in sys_ref
             assert "subject_definitions" in sys_ref and "retention_analysis" in sys_ref and "non_diegetic_music" in sys_ref
-            img_parts = [p for p in seen_bodies[-1]["messages"][-1]["content"] if p.get("type") == "image_url"]
-            assert len(img_parts) == 3
+            assert len(seen_turns[-1]["images"]) == 3
 
             # Video T2VA: text-only official H3 guide with the standard rewrite settings
             rich_t2va = st.write_prompt_rich("雨夜城市", mode="video", workflow="t2va", num_frames=124)
             assert rich_t2va["images_used"] == 0
             assert "三段式" in rich_t2va["format"] and "破甲" not in rich_t2va["format"]
-            sys_base = seen_bodies[-1]["messages"][0]["content"]
+            sys_base = seen_turns[-1]["guide"]
             assert "# Video Prompt Writing Guide" in sys_base
             assert "integrated_multimodal_description" in sys_base and "overall_soundscape" in sys_base
 
@@ -543,7 +553,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
             rich_fl2va = st.write_prompt_rich("从白天过渡到夜晚", mode="video", workflow="fl2va", num_frames=124, has_last_image=True)
             assert rich_fl2va["images_used"] == 2
             assert "FL2VA" in rich_fl2va["format"]
-            assert "5.17" in seen_bodies[-1]["messages"][0]["content"]
+            assert "5.17" in seen_turns[-1]["guide"]
 
             st.enqueue(normalize_job({"prompt": "multi ref test", "has_image": True}))
             deadline = time.time() + 5.0

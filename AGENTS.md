@@ -6,14 +6,15 @@ Authoritative invariants for contributors and automated agents working in `Colab
 
 | Domain | Canonical Owner | Rule |
 |---|---|---|
-| ASGI app, middleware, OpenAPI | `draw_studio/application.py`, `draw_studio/api/core.py` | Keep route handlers thin; never re-add `/legacy`, `/login`, `/logout`, or `/api/workflows/agent/plugins*`. |
+| ASGI app, middleware, OpenAPI | `draw_studio/application.py`, `draw_studio/api/core.py` | Keep route handlers thin; never re-add `/legacy`, `/login`, `/logout`, `/api/llm*`, or `/api/workflows/agent/plugins*`. |
 | Unified HTTP error contract | `draw_studio/api/error_models.py`, `draw_studio/api/errors.py`, `draw_studio/workflows/harness_errors.py` | Every non-2xx JSON `/api/*` response uses `{error, code, details}` (`ErrorEnvelope`, zero HTTP `422` in OpenAPI). |
 | Typed request/response models | `draw_studio/api/requests/{generation,library,workflows}.py`, `draw_studio/api/responses.py` | Zero top-level bare `dict` JSON bodies on `/api/*`. Use `extra="forbid"` and `model_dump(exclude_unset=True)` where omission matters. |
-| Service lifecycle & volume lock | `draw_studio/runtime.py` | Single worker per persistent data volume (`.studio.lock`). Never break on-disk compatibility (`queue.json`, `refs.json`, `run.json`, `state.sqlite3`, `llm.sqlite3`, `proxies.json`). |
+| Real-time SSE event bus | `draw_studio/events.py`, `draw_studio/api/events.py` | Single `GET /api/events` SSE stream with monotonic `seq`, `Last-Event-ID` ring-buffer replay, and `reset` on gap/overflow/restart. Publish strictly outside state locks. |
+| Service lifecycle & volume lock | `draw_studio/runtime.py` | Single worker per persistent data volume (`.studio.lock`). Never break on-disk compatibility (`queue.json`, `refs.json`, `run.json`, `state.sqlite3`, `proxies.json`). All LLM/assistant traffic routes exclusively via the connected host bridge (`DshBridge`). |
 | Model specs & catalogs | `draw_studio/colab/model_registry.py`, `draw_studio/generation/catalog.py`, `draw_studio/generation/parameters.py` | Derive model tables and arch widths from `model_registry.py`; never duplicate model lists or widths. |
 | Hugging Face URL/repo parsing | Backend: `draw_studio/generation/hf_links.py`<br>Frontend: `web/src/lib/hfLinks.ts` | Single parser per language (supporting `huggingface.co`, `hf.co`, `hf-mirror.com` and `.gguf` precedence). Never add inline HF regexes elsewhere. |
-| Workflow schema & ports | `draw_studio/workflows/definitions.py`, `draw_studio/workflows/graph.py` | Multi-port defaults must be `list` (`video_stitch.clips_from == []`); `video_gen.offload_mode == "auto"`; `INFRA_CONFIG_FIELDS` includes `auto_fallback`. |
-| Assistant tool registry | `draw_studio/workflows/tool_schema.py` (`TOOLS`, re-exported by `draw_studio/workflows/agent_tools.py`) | Skills (`draw_studio/workflows/skills/**/*.md`), `dsh_daemon.py`, `agentCopy.ts`, and `docs/harness/tool-catalog.md` must match `TOOLS` exactly. Never reference retired `studio_shot_timing`. |
+| Workflow schema & ports | `draw_studio/workflows/definitions.py`, `draw_studio/workflows/graph.py` | Multi-port defaults must be `list` (`video_stitch.clips_from == []`); `video_gen.offload_mode == "auto"`; `INFRA_CONFIG_FIELDS` includes `auto_fallback`. `STEP_WIRE_KEYS` is generated into `generatedCatalog.ts`. |
+| Assistant tool & prompt registry | `draw_studio/workflows/tool_schema.py` (`TOOLS` + `TOOL_META`), `draw_studio/workflows/workbench_prompt.py` | Skills (`draw_studio/workflows/skills/**/*.md`), `dsh_daemon.py`, `agentCopy.ts`, and `docs/harness/tool-catalog.md` must match `TOOLS` exactly. Never reference retired `studio_shot_timing`. |
 | Network routing & SSRF fetch | `draw_studio/network/{routes,transport,public_fetch}.py` | Per-request `RouteSnapshot` / `ProxyTransport` only; DNS-pinned public fetch fails closed (no remote DNS bypass). |
 | Frontend API & workflow catalog | `web/src/api/client.ts`, `web/src/api/schema.d.ts`, `web/src/api/generatedCatalog.ts` | Never hand-edit generated files. Regenerate via `api:types` and `catalog:gen`. |
 | Assistant UI copy & motion | `web/src/features/workflow/agentCopy.ts`, `web/src/ui/motion.ts`, `docs/harness/ui-motion-spec.md` | All visible assistant Chinese copy belongs in `agentCopy.ts`. |
@@ -30,7 +31,7 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
 | 30 | `Studio._lock` / `Studio._work` | Queue, running jobs, reference slots, scheduler state |
 | 40 | `Store._lock` | Gallery rounds, trash, `latest.*` atomic publication |
 | 50 | `HarnessStore.lock` | SQLite connection & transactions (`_..._db(db)` helpers) |
-| Isolated | `HarnessSessions.lock`, `DshBridge._lock`, `ProxyProfiles._lock`, `ToolBridge.lock` | Leaf registries; never acquire ranked locks while holding an isolated lock |
+| Isolated | `EventBus._lock`, `HarnessSessions.lock`, `DshBridge._lock`, `ProxyProfiles._lock`, `ToolBridge.lock`, `EditorTools.lock` | Leaf registries; never acquire ranked locks while holding an isolated lock |
 
 **Non-negotiable concurrency rules:**
 1. **Zero blocking I/O under state locks**: No HTTP calls (`interrupt_active`, OAuth, HF metadata, proxy probes), `ffprobe`/FFmpeg subprocesses, Pillow decode/thumbnailing, `Thread.join()`, or callbacks while holding state locks. Use the 3-phase pattern: *snapshot under short lock → execute unlocked → reacquire, revalidate & commit*.

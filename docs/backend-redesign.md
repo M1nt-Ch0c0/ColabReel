@@ -14,17 +14,17 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 | `generation/` | `catalog.py`（派生自 `colab/model_registry.py`）提供模型、预设与限制，`hf_links.py` 与 `parameters.py` 负责唯一的 HF 链接解析与参数归一化，`studio.py` 作为薄门面协调 `preferences`、`references`、`queue_state`、`allocation`、`job_execution`、`prompt_service`、`worker_bundle` 协作模块。 |
 | `colab/` | `model_registry.py` 定义模型唯一事实源，`client.py`、`jupyter_transport.py`、`resources.py` 在宿主机通过显式代理通道申请 GPU、访问 Jupyter 和传输文件。`__init__.py:worker_modules_for()` 统一维护上传至远端的 `worker.py`、`worker_*.py`、H3 v2（`memory_planner`、`h3_execution`、`h3_runner`、`h3_telemetry`）与 `image_offload`/`qwen_image` 清单。 |
 | `workflows/` | `definitions.py` 与 `graph.py` 定义步骤目录、端口与模板；`engine.py` 委托 `run_repository.py` 与 `steps/*` 负责运行、人工审核与恢复；`agent_tools.py` 委托 `tool_schema.py`、`editor_mutations.py`、`watch.py` 暴露注册工具；`dsh_daemon.py`、`copilot.py`、`operation_service.py`、`harness_store.py` 承载反向 WebSocket 助手端桥接与操作账本。H3 提示词指南随包放在 `draw_studio/workflows/prompts/h3/references/`。 |
-| `gallery.py`、`llm.py` | `Store` 管理作品文件、回收站与 `latest.*` 原子替换。`llm.py` 负责 `$QP_ROOT/private/llm.sqlite3` 事务和原生协议请求，`api/llm.py` 定义允许对外返回的字段。 |
+| `gallery.py`、`events.py` | `Store` 管理作品文件、回收站与 `latest.*` 原子替换；`events.py`（`EventBus`）与 `api/events.py`（`GET /api/events`）提供带断点补发与越界重置的统一 SSE 推送通道。 |
 
 ### 核心运行架构要点
 
 | 项目 | 实现及验收入口 |
 |---|---|
-| G1 多服务商改写 | 设置中添加、编辑、测试服务商，拉取或手填模型。创作台下拉框选择模型，图像改写、分镜、候选图筛选、H3 提示词共用选择器。 |
+| G1 纯助手端模型路由 | 所有提示词改写（`POST /api/prompt`）、工作流 LLM 节点与对话助手统一经已连接的助手端（`DshBridge` 反向 WebSocket，`min_plugin_version = 1.4.0`）路由模型与能力，已永久移除 `draw_studio/llm.py` 及 `/api/llm*`。 |
 | G2 静态页面 | `GET /` 公开提供 `web/dist/index.html`，HTML 使用 `no-store`，`/assets/` 下的指纹资源可缓存一年。静态目录限定在构建产物内。旧兼容页面（`/legacy`、`/login`、`/logout`）与 `legacy_ui.py` 已永久移除，全部返回 404。 |
-| G3 JSON 会话 | 首页请求受保护配置得到 401 后显示 `#login`（保留 `?monitor=` 深链）。React 调用 `POST /api/login` 和 `POST /api/logout`，每 IP 10 分钟 8 次失败触发 429 限流。 |
+| G3 JSON 会话与 SSE | 首页请求受保护配置得到 401 后显示 `#login`（保留 `?monitor=` 深链）。React 调用 `POST /api/login` 和 `POST /api/logout`，每 IP 10 分钟 8 次失败触发 429 限流；登录后通过单一 `GET /api/events` 接收实时状态推送。 |
 | G4 暂停可见 | `GET /api/status` 的 `workflow_active` 优先显示执行中的实例，然后显示最近更新的暂停实例。顶栏显示“待审核”和完成步数。`/healthz` 的 `busy` 覆盖运行中任务、队列、工作流、释放中的算力与活跃助手回合。 |
-| G5 改写凭据 | 服务商、密钥和模型选择使用设置页或认证 API 管理。全新数据卷从空列表开始。 |
+| G5 动态提示词与技能下发 | 插件握手 `hello_ack` 动态下发工具列表（含 `TOOL_META`）、主系统提示词与打包技能（`workflows/workbench_prompt.py`），每轮仅附紧凑动态上下文；旧插件自动回退注入静态技能正文。 |
 | G6 素材缩略图 | 工作流素材格和网页选图结果请求原地址加 `?thumb=1`。服务端首次读取时生成最长边 480px 的 JPEG，返回私有缓存和 ETag。旧运行的图片也可按需生成。 |
 | G7 草稿素材 | 选模板、改步骤和选本地图都留在浏览器。点运行后创建草稿记录、上传图片，全部成功才启动。上传失败可移除有问题的文件，直接重试同一份草稿。 |
 
@@ -36,33 +36,18 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 
 所有 `/api/*` 非 2xx JSON 响应均使用统一错误信封 `{"error":"中文说明","code":"stable_error_code","details":{}}`（OpenAPI 中单一注册 `#/components/schemas/ErrorEnvelope`，无 HTTP `422` 泄漏）。输入校验失败返回 400（`invalid_argument`），未登录返回 401（`unauthorized`），资源不存在返回 404（`not_found`），状态冲突返回 409。HTTP 写请求体通用上限为 16 MiB，参考视频与作品导入（`POST /api/video-reference`、`POST /api/rounds/import`）放宽至 64 MiB；工作流图片限 PNG、JPEG、WebP 且每张至多 12 MiB（12–16 MiB 返回 400 `invalid_argument`，超过 16 MiB 返回 413 `payload_too_large`）。作品下载支持 HEAD、ETag、Range 和附件下载。客户端请求用相对地址，反向代理挂在子路径时，请从带结尾斜杠的入口访问并转发剥离前缀后的路径。
 
-登录后访问 `GET /api/openapi.json` 可读取运行版本的完整强类型契约（包含完整 `paths` 与请求/响应模型）。变更 Python 模型或目录常量后，执行 `PYTHON=.venv/bin/python npm --prefix web run api:types` 与 `catalog:gen`；CI 通过 `npm run api:check` 与 `npm run catalog:check` 核对生成文件。完整接口见 [HTTP API](API.md)。
+登录后访问 `GET /api/openapi.json` 可读取运行版本的完整强类型契约（包含完整 `paths`、`ErrorEnvelope`、`AgentEvent` 与 `StudioSseEvent`）。变更 Python 模型或目录常量后，执行 `PYTHON=.venv/bin/python npm --prefix web run api:types` 与 `catalog:gen`；CI 通过 `npm run api:check` 与 `npm run catalog:check` 核对生成文件。完整接口见 [HTTP API](API.md)。
 
-## 改写模型
+## 改写模型与助手端桥接
 
 | 方法与路径 | 输入 | 成功响应 |
 |---|---|---|
-| GET `/api/llm` | — | `{providers, active}` |
-| POST `/api/llm/providers` | `{id?, kind, name, base_url, api_key?, models?, enhanced_rewrite?}` | 完整状态。省略 id 创建，指定 id 更新。 |
-| DELETE `/api/llm/providers/{id}` | — | 删除后的完整状态 |
-| POST `/api/llm/providers/{id}/models` | `{}` | 拉取完成后的完整状态 |
-| POST `/api/llm/providers/{id}/test` | `{model?}` | `{ok, ms, model, error}`。发起一次真实短对话，服务商拒绝或超时会得到 `ok:false`。 |
-| POST `/api/llm/active` | `{provider_id, model}` | 完整状态 |
-| POST `/api/prompt` | 原改写参数，可加 `provider_id` 与 `model` | `{prompt, model, format, images_used}` |
+| GET `/api/workflows/agent/dsh` | — | 助手端连接状态、能力协商 `capabilities`、审批状态 `host_approval`、可用模型分组与技能列表 |
+| POST `/api/workflows/agent/dsh/model` | `{provider, model}` | 切换助手端默认模型并返回最新状态 |
+| POST `/api/prompt` | 改写文本与参考图上下文（纯助手端路由，拒绝已移除的 `provider_id`/`model`） | `{prompt, model, format, images_used}` |
+| GET `/api/events` | `Last-Event-ID` / `?since=` / `?topics=` | 实时 `text/event-stream` 推送流 |
 
-服务商对象包含 `id, kind, name, base_url, key_set, key_masked, models, models_fetched_at, enhanced_rewrite, legacy_template`，拉取时间为 Unix 秒或 null。新增需要 Key，更新时空 Key 保留原值。省略 `models` 保留现有列表，传 `[]` 表示清空。当前选择始终指向一个有 Key 且有该模型的服务商。删除或清空当前模型后，按添加顺序选择第一家可用服务商的第一个模型，全部为空则返回 `active:null`。
-
-增强改写按服务商保存，`enhanced_rewrite` 默认关闭。启用后，创作台和 H3 改写会额外描述画面细节并约束输出格式。旧服务商沿用已保存的增强开关，`legacy_template` 仅记录历史来源。工作台每次改写只向所选模型提交一次请求，拒绝或失败直接返回给调用方。
-
-单次改写可同时指定服务商与模型，这只影响该请求。省略两者会在开始调用时读取当前选择，未配置返回 400。服务端从参考图槽位、最新作品或工作流的镜头素材获取图片，保留首尾帧和多图顺序。工作流每次调用时读取当前选择，审核期间切换模型会作用于后续调用。
-
-| 协议 | 对话地址、鉴权、图片格式 | 模型列表 |
-|---|---|---|
-| OpenAI 兼容 | BASE 已含网关前缀和所需的 `/v1`，追加 `/chat/completions`。Bearer 鉴权，发送 `messages` 与 `image_url`。 | `/models` 的 `data[].id` |
-| Anthropic | BASE 追加 `/v1/messages`。用 `x-api-key` 与版本头发送顶层 `system`、`max_tokens` 和 base64 image block。 | `/v1/models`，用 `after_id` 翻页 |
-| Gemini | BASE 追加 `/v1beta/models/{model}:generateContent`。用 `x-goog-api-key` 发送 `systemInstruction`、`contents` 和 `inlineData`。 | `/v1beta/models`，跟随 `nextPageToken`，只保留支持 `generateContent` 的模型，去掉 `models/` 前缀。 |
-
-本机和内网网关沿用直连策略，公网请求使用服务配置的出站环境。请求带超时，携带 Key 的请求禁止跟随重定向。上游错误只返回状态或可操作的错误说明。模型列表翻页全部成功才提交，拉取期间配置被修改会返回 409。上游认证失败在改写接口返回 502，浏览器会话继续有效。
+服务端从参考图槽位、最新作品或工作流的镜头素材获取图片，保留首尾帧和多图顺序，并通过已连接的助手端执行单次模型调用（未连接返回 `409 host_disconnected`，未配置可路由模型返回 `400 model_unconfigured`）。工作流每次调用时读取当前助手端默认模型，审核期间切换模型会作用于后续调用。
 
 ## 工作流步骤参数
 
@@ -87,7 +72,7 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 
 ## 持久化、重试和升级
 
-- 服务商、密钥和当前选择一起保存在 `$QP_ROOT/private/llm.sqlite3`。私有目录创建权限 0700，文件权限 0600。SQLite 事务同时提交模型列表与当前选择，网络请求在事务外执行。升级时保留现有服务商 ID、密钥与当前选择。只在旧环境文件中填过网关的用户，需在设置页添加一次服务商。
+- 模型服务商、密钥与默认模型配置由宿主机助手端管理（服务端不再创建或读写 `llm.sqlite3`）。工作台会话、提案、操作账本与助手偏好保存在权限 0600 的 `$QP_ROOT/private/workflow-harness/state.sqlite3`（父目录 0700）。
 - 出口线路和当前选择原子写入权限 0600 的 `$QP_ROOT/private/proxies.json`。第一次启动会读取已配的 `proxy_url`、`proxy_url_<id>`、旧自定义代理文件和队列里的线路选择。之后以设置页保存的数据为准，删除后重启也会保留这次删除。
 - 已排队的生成任务和参考图快照仍保存在 `out/queue.json` 和 `out/queue_refs/`。启动时恢复排队任务，有 Colab 凭据即可继续消费。重启时正在执行的单个生成任务记为中断。工作流则保留已完成步骤，将中断步骤改回待执行，用户点击继续后从该步骤重新开始。浏览器刷新只重新读取这些状态。
 - 运行中的摘要直接读取当前实例。暂停摘要在保存运行记录时更新，在启动恢复时重建。高频状态轮询只访问当前记录和内存中的暂停摘要。

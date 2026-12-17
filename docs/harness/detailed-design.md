@@ -192,7 +192,7 @@ sequenceDiagram
 | 工具桥 | 每进程 loopback 私有令牌，Python→原生停止通道与 JS→编辑器工具通道分开。每轮绑定最新草稿。 | 限制请求体、超时、调用次数、返回体和域。`tool_telemetry` 与 trace 只保留脱敏摘要。插件内部读上下文走专用只读路径，不污染用户工具事件和调用额度。针对后台插件以独立租约绑定最小能力。 |
 | 扩展边界 | 宿主机助手端自行管理插件、技能、命令与模型凭据，通过反向 WebSocket 上报只读摘要；服务端已移除本地插件安装逻辑（`agent_plugins.py` 与 `/api/workflows/agent/plugins*`）。 | 服务端仅维护 26 个受控创作工具与 `GET/PATCH /api/workflows/agent/settings` 行为开关，保持最小信任面。 |
 | 桥接协议演进 | 反向 WebSocket 帧协议（`hello`/`probe`/`hello_ack`/`ping`/`pong`/`status_update`/`stream`/`response`/`rpc_to_studio`/`rpc_from_studio`/`rpc_cancel`/`request`/`cancel`/`question`/`question_resolved`）保持向后兼容。 | 协议变更需同步更新集成模拟夹具 `tests/harness_fixture.py` 与真实/模拟契约检查 `verify_contracts.py`。 |
-| 模型凭据 | 模型密钥与服务商配置留在宿主机助手端或独立明文 SQLite 文件（`$QP_ROOT/private/llm.sqlite3`，不加密，依赖父目录 `0700` 与文件权限 `0600` 的 OS 权限隔离），API 响应、工具上下文与日志绝不回显密钥原文。 | 宿主机代理请求按请求传入显式 `RouteSnapshot`，严禁修改进程级 `os.environ`。 |
+| 模型凭据 | 模型密钥与服务商配置仅留在宿主机助手端（服务端已移除 `llm.py` 与 `/api/llm*`），API 响应、工具上下文与日志绝不回显密钥原文。 | 宿主机代理请求按请求传入显式 `RouteSnapshot`，严禁修改进程级 `os.environ`。 |
 | 成本、网络、管理 | provider 变更、代理切换、抢卡/释放和账号断开具有全局影响。 | 单次 provider 覆盖与全局 active 分开。禁止模型读回密钥、OAuth code 和 Cookie。 |
 | 部署 | `Dockerfile` 构建阶段用 Node 22 编译 `web/dist`，最终 Python 3.13 运行时镜像仅含 Python 依赖、FFmpeg/ffprobe 与静态前端产物（不含 Node 或包管理器）。Studio 为单 worker，独占 `.studio.lock`。 | 容器冒烟脚本 `image_smoke.py` 在断网隔离卷下校验 UID 1000、FFmpeg 存在、Node 工具链缺席、统一 `ErrorEnvelope` 与跨重启持久化。 |
 

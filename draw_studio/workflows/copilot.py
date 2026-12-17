@@ -14,8 +14,8 @@ from collections import Counter
 from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from functools import cache
 from pathlib import Path
+from typing import Any
 
 from ..logs import redact_secrets
 from . import harness_paths
@@ -23,26 +23,30 @@ from .agent_tools import EditorTools
 from .chat_images import image_folder, prune_images, save_images
 from .composer_sessions import stage_composer
 from .dsh_daemon import TURN_IDLE_SECONDS
-from .harness_errors import HarnessError, host_disconnected_error
+from .harness_errors import PERSISTED_ERROR_REASONS, HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
+from .workbench_prompt import build_context_note, legacy_workbench_skill
 
 DRAFT_KEY = re.compile(r"wr_[a-f0-9]{32}")
 COMPOSER_KEY = re.compile(r"cr_[a-f0-9]{32}")
 AGENT_SESSION_KEY = re.compile(r"as_[a-f0-9]{32}")
 DRAFT_TTL_SECONDS = 7 * 86400
-_PERSISTED_ERROR_REASONS = frozenset({
-    "session_archived", "session_blocked", "turn_blocked",
-    "question_expired", "host_disconnected", "host_offline", "mid_turn_disconnect",
-})
+_PERSISTED_ERROR_REASONS = PERSISTED_ERROR_REASONS
 log = logging.getLogger(__name__)
 
 
 def _error_event(exc: HarnessError) -> dict:
-    event = exc.event()
-    reason = exc.details.get("reason")
-    if "reason" not in event and isinstance(reason, str) and reason in _PERSISTED_ERROR_REASONS:
-        event["reason"] = reason
-    return event
+    return exc.event()
+
+
+def _publish_sse(runtime, topic: str, payload: dict[str, Any], *, key: str | None = None) -> None:
+    events = getattr(runtime, "events", None)
+    if events is None:
+        return
+    try:
+        events.publish(topic, payload, key=key)
+    except Exception:
+        log.debug("Failed to publish SSE %s event", topic, exc_info=True)
 
 
 @dataclass(slots=True)
@@ -123,6 +127,8 @@ _FORKED_EXCHANGE_KEEP_FIELDS = (
     "user",
     "answer",
     "tools",
+    "blocks",
+    "workspace",
     "state",
     "attachments",
     "command",
@@ -138,10 +144,14 @@ _FORKED_EXCHANGE_KEEP_FIELDS = (
 def _sanitize_forked_exchange(row: dict) -> dict:
     clean = {k: row[k] for k in _FORKED_EXCHANGE_KEEP_FIELDS if k in row}
     clean["tools"] = [dict(tool) for tool in row.get("tools", ()) if isinstance(tool, dict)]
+    if isinstance(row.get("blocks"), list):
+        clean["blocks"] = [copy.deepcopy(block) for block in row["blocks"] if isinstance(block, dict)]
     if isinstance(row.get("attachments"), list):
         clean["attachments"] = [dict(att) for att in row["attachments"] if isinstance(att, dict)]
     if isinstance(row.get("questions"), list):
         clean["questions"] = [dict(q) for q in row["questions"] if isinstance(q, dict)]
+    if isinstance(row.get("command"), dict):
+        clean["command"] = dict(row["command"])
     return clean
 
 
@@ -246,7 +256,7 @@ def _history(rows):
 
 
 def _direct_history(rows):
-    # Native host already owns past native turns. Only forward subsequent Studio-provider exchanges.
+    # Preserve compatibility for older sessions that contained legacy direct turns before upgrade.
     rows = [row for row in rows if not row.get("background")]
     start = len(rows)
     while start and (rows[start - 1].get("direct") or rows[start - 1]["state"] != "done"):
@@ -254,37 +264,45 @@ def _direct_history(rows):
     return _history(rows[start:])
 
 
+def _prior_workspace(rows: list[dict]) -> str | None:
+    for row in reversed(rows):
+        if row.get("background"):
+            continue
+        ws = row.get("workspace")
+        if ws in ("workflow", "image", "video"):
+            return ws
+    return None
+
+
 def _has_interactive_exchanges(root, key: str) -> bool:
     return any(not row.get("background") and "instructions" not in row for row in recent_exchanges(root, key))
 
 
-@cache
 def _workbench_skill(workflow: bool) -> str:
-    folder = Path(__file__).with_name("skills") / "colabreel-workbench"
-    skill = (folder / "SKILL.md").read_text(encoding="utf-8")
-    section = (folder / ("workflow.md" if workflow else "composer.md")).read_text(encoding="utf-8")
-    return f'<skill_content name="colabreel-workbench">\n{skill}\n{section}</skill_content>'
+    return legacy_workbench_skill(workflow)
 
 
-def _context_note(editor) -> str:
-    parts = [f"工作区={editor.workspace}"]
-    if editor.run_id:
-        parts.append(f"运行={editor.run_id}")
-    if editor.selected:
-        parts.append(f"选中节点={editor.selected}")
-    if editor.selected_shot:
-        parts.append(f"选中镜头={editor.selected_shot}")
-    # The plugin prepends this to the new host message, including on session reuse.
-    return "，".join(parts) + "\n\n" + _workbench_skill(editor.workspace == "workflow")
+def _context_note(
+    editor,
+    *,
+    prior_workspace: str | None = None,
+    dynamic_system_prompt: bool = True,
+) -> str:
+    return build_context_note(
+        editor,
+        prior_workspace=prior_workspace,
+        dynamic_system_prompt=dynamic_system_prompt,
+    )
 
 
 class HarnessSessions:
-    """Coordinate TurnLeases, deletion reservations, and finalization gates against resurrection races."""
+    """Coordinate TurnLeases, pending questions, deletion reservations, and finalization gates."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.active_turns: dict[str, TurnLease] = {}
         self.prompt_exchanges: dict[str, dict] = {}
+        self.pending_questions: dict[str, dict] = {}
         self.shot_rewrites: Counter[str] = Counter()
         self._generations: dict[str, int] = {}
         self._deleted_generations: dict[str, int] = {}
@@ -390,6 +408,25 @@ class HarnessSessions:
         with self.lock:
             return self.prompt_exchanges.get(key), key in self.active_turns or key in self.shot_rewrites
 
+    def pending_question(self, key: str) -> dict | None:
+        with self.lock:
+            q = self.pending_questions.get(key)
+            return copy.deepcopy(q) if isinstance(q, dict) else None
+
+    def set_pending_question(self, key: str, question: dict, *, lease: TurnLease | None = None) -> None:
+        with self.lock:
+            if lease is not None and self.active_turns.get(key) is not lease:
+                return
+            self.pending_questions[key] = copy.deepcopy(question)
+
+    def clear_pending_question(self, key: str, request_id: str | None = None) -> None:
+        with self.lock:
+            existing = self.pending_questions.get(key)
+            if existing is None:
+                return
+            if request_id is None or existing.get("request_id") == request_id:
+                self.pending_questions.pop(key, None)
+
     def publish_exchange(self, key: str, exchange: dict, *, lease: TurnLease | None = None):
         with self.lock:
             if lease is not None and self.active_turns.get(key) is not lease:
@@ -431,10 +468,12 @@ class HarnessSessions:
                 if self.active_turns.get(lease.key) is lease:
                     self.active_turns.pop(lease.key, None)
                     self.prompt_exchanges.pop(lease.key, None)
+                    self.pending_questions.pop(lease.key, None)
                 lease_to_signal = lease
             else:
                 lease_to_signal = self.active_turns.pop(key_or_lease, None)
                 self.prompt_exchanges.pop(key_or_lease, None)
+                self.pending_questions.pop(key_or_lease, None)
         if lease_to_signal is not None:
             lease_to_signal.done_event.set()
 
@@ -562,8 +601,6 @@ class HarnessSessions:
                 if folder.is_dir():
                     shutil.rmtree(folder, ignore_errors=True)
         finally:
-            # Always release _deleting even if wait_timeout expires; _deleted_generations
-            # already blocks the slow worker from resurrecting this key.
             with self.lock:
                 self._deleting[key] -= 1
                 if self._deleting[key] <= 0:
@@ -617,7 +654,7 @@ class HarnessSessions:
 
 
 def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple[str, ...]]:
-    """Prefer connected host active model; fall back to legacy Studio provider if configured."""
+    """Resolve the active model strictly from the connected host DSH instance."""
     dsh = getattr(runtime, "dsh", None)
     if dsh is None or not dsh.connected:
         raise host_disconnected_error()
@@ -625,35 +662,32 @@ def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple
     dm = st.get("default_model") or {}
     if st.get("routable") and dm.get("provider") and dm.get("model"):
         return None, None, str(dm["model"]), ()
-    llm = getattr(runtime.studio, "llm", None)
-    if llm is not None:
-        try:
-            provider, model = llm.resolve()
-            return f"studio-{provider.id}", model, model, (provider.key,)
-        except ValueError:
-            pass
     raise HarnessError("model_unconfigured")
 
 
-def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeout, direct=None, native_provider=None):
-    """Submit a writing request to the selected conversation and keep its answer for the caller."""
+def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeout):
+    """Submit a writing request to the paired DSH host and persist the exchange."""
     store = runtime.harness_store
     turn_id = secrets.token_hex(16)
     cancel = threading.Event() if conversation.cancel is None else conversation.cancel
     text = f"{conversation.title}\n\n{user}"
-    row = {"id": turn_id, "user": text, "instructions": guide, "images": [label for label, _ in images],
-           "answer": "", "tools": [], "state": "working"}
+    row = {
+        "id": turn_id,
+        "user": text,
+        "instructions": guide,
+        "images": [label for label, _ in images],
+        "answer": "",
+        "tools": [],
+        "workspace": conversation.workspace,
+        "state": "working",
+    }
     if conversation.parallel_step:
         row["background"] = True
         if conversation.step_id:
             row["step_id"] = conversation.step_id
     if conversation.proposal_id:
         row["proposal_ids"] = [conversation.proposal_id]
-    if direct:
-        row["direct"] = True
 
-    # Reserve scope/key BEFORE session selection so concurrent DELETE cannot race selection -> registration,
-    # then acquire TurnLease and revalidate the selected session/run under the lease (including scope-equal cr_*/wr_* keys).
     with runtime.harness_sessions.reserve_scope(conversation.scope, conversation.key):
         workflows = getattr(runtime, "workflows", None)
         if conversation.run_id and workflows is not None and not workflows.get_run(conversation.run_id):
@@ -676,11 +710,14 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         except HarnessError as exc:
             if exc.code != "busy" or not conversation.parallel_step:
                 raise
-            # A native chat accepts one turn at a time. Keep simultaneous node turns in
-            # separate chats under the same run without changing the selected chat.
-            key = store.create_session(scope=conversation.scope, workspace=conversation.workspace,
-                                       run_id=conversation.run_id, title=conversation.title,
-                                       activate=False, background=True)["key"]
+            key = store.create_session(
+                scope=conversation.scope,
+                workspace=conversation.workspace,
+                run_id=conversation.run_id,
+                title=conversation.title,
+                activate=False,
+                background=True,
+            )["key"]
             lease = runtime.harness_sessions.register_turn(
                 key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
             )
@@ -696,43 +733,53 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             runtime.harness_sessions.clear_turn(lease)
             raise
     conversation.key = key
+    _publish_sse(runtime, "exchange", {"session_key": key, "turn_id": turn_id, "phase": "started", "exchange": copy.deepcopy(row)}, key=key)
     finished = {**row, "state": "error", "answer": ""}
     try:
         rows = [] if conversation.parallel_step else recent_exchanges(runtime.root, key)
         prior = _history(rows)
         if cancel.is_set():
             raise HarnessError("turn_stopped", status=409)
-        if direct:
-            answer = direct(prior)
-        else:
-            snapshot = {"topic": "", "workflow": {"name": conversation.title, "steps": []}}
-            editor = EditorTools(runtime, snapshot, selected=conversation.step_id, run_id=conversation.run_id,
-                                 scope=key, workspace=conversation.workspace)
-            editor.writing_only = True
+        snapshot = {"topic": "", "workflow": {"name": conversation.title, "steps": []}}
+        editor = EditorTools(
+            runtime,
+            snapshot,
+            selected=conversation.step_id,
+            run_id=conversation.run_id,
+            scope=key,
+            workspace=conversation.workspace,
+        )
+        editor.writing_only = True
 
-            chars = 0
+        chars = 0
 
-            def on_event(event):
-                nonlocal model, chars
-                if event["type"] == "session" and event.get("model"):
-                    model = event["model"]
-                    if conversation.on_progress:
-                        conversation.on_progress(model, chars)
-                elif event["type"] == "text_delta" and event.get("text"):
-                    chars += len(event["text"])
-                    if conversation.on_progress:
-                        conversation.on_progress(model, chars)
+        def on_event(event):
+            nonlocal model, chars
+            if event["type"] == "session" and event.get("model"):
+                model = event["model"]
+                if conversation.on_progress:
+                    conversation.on_progress(model, chars)
+            elif event["type"] == "text_delta" and event.get("text"):
+                chars += len(event["text"])
+                if conversation.on_progress:
+                    conversation.on_progress(model, chars)
 
-            idle_seconds = min(float(timeout), TURN_IDLE_SECONDS) if conversation.parallel_step else float(timeout)
-            dsh_session_id = store.resolve_dsh_session_id(key)
-            answer = runtime.dsh.run_turn(editor, dsh_session_id, turn_id, text + "\n\n写作要求\n" + guide,
-                                          prior, on_event, cancel, images=images, timeout_seconds=idle_seconds,
-                                          # Nested prompt rewrites keep a fixed cap; parallel workflow steps
-                                          # retain the idle window while allowing their own total timeout ceiling.
-                                          max_seconds=timeout,
-                                          context_note="当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。",
-                                          local_history=_direct_history(rows), provider=native_provider,
-                                          model=model if native_provider else None)
+        idle_seconds = min(float(timeout), TURN_IDLE_SECONDS) if conversation.parallel_step else float(timeout)
+        dsh_session_id = store.resolve_dsh_session_id(key)
+        answer = runtime.dsh.run_turn(
+            editor,
+            dsh_session_id,
+            turn_id,
+            text + "\n\n写作要求\n" + guide,
+            prior,
+            on_event,
+            cancel,
+            images=images,
+            timeout_seconds=idle_seconds,
+            max_seconds=timeout,
+            context_note="当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。",
+            local_history=_direct_history(rows),
+        )
         if cancel.is_set():
             raise HarnessError("turn_stopped", status=409)
         if not isinstance(answer, str) or not answer.strip():
@@ -748,7 +795,7 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         if isinstance(exc, HarnessError):
             finished["error_code"] = exc.code
             reason = exc.details.get("reason")
-            if isinstance(reason, str) and reason in _PERSISTED_ERROR_REASONS:
+            if isinstance(reason, str) and reason in PERSISTED_ERROR_REASONS:
                 finished["error_reason"] = reason
         if isinstance(exc, HarnessError) and exc.code == "turn_stopped":
             raise HarnessError("turn_stopped", status=409) from exc
@@ -781,6 +828,581 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             log.warning("Could not persist prompt conversation history (%s)", type(exc).__name__)
         finally:
             runtime.harness_sessions.clear_turn(lease)
+            _publish_sse(
+                runtime,
+                "exchange",
+                {"session_key": key, "turn_id": turn_id, "phase": finished["state"], "exchange": copy.deepcopy(finished)},
+                key=key,
+            )
+
+
+class _ComposerStager:
+    """Thread-safe one-shot stager for browser composer patches (normal, error, and disconnect paths)."""
+
+    def __init__(self, editor: EditorTools, conversation_key: str | None, disconnected: threading.Event) -> None:
+        self.editor = editor
+        self.conversation_key = conversation_key
+        self.disconnected = disconnected
+        self._lock = threading.Lock()
+        self._state = "unready"  # unready -> ready -> staging -> staged | failed
+        self._staged_revision: str | None = None
+
+    def stage_if_needed(self, *, from_worker: bool = False, force: bool = False) -> tuple[dict | None, str | None]:
+        store = getattr(self.editor.runtime, "harness_store", None)
+        with self.editor.lock:
+            patch = copy.deepcopy(self.editor.composer_patch) if isinstance(self.editor.composer_patch, dict) else None
+            composer_client = getattr(self.editor, "composer_client", "")
+        if not (self.conversation_key and patch and store is not None):
+            return patch, None
+        with self._lock:
+            if from_worker:
+                if self._state == "unready":
+                    self._state = "ready"
+                if self._state in ("staging", "staged"):
+                    return patch, self._staged_revision
+                if not (force or composer_client or self.disconnected.is_set()):
+                    return patch, None
+                self._state = "staging"
+            else:
+                if self._state != "ready":
+                    return patch, (self._staged_revision if self._state == "staged" else None)
+                self._state = "staging"
+        try:
+            staged_rev = stage_composer(store, self.conversation_key, patch)
+        except Exception as exc:
+            with self._lock:
+                self._state = "failed"
+            self.editor.runtime.log(f"后台同步创作台修改失败 ({type(exc).__name__})")
+            return patch, None
+        with self._lock:
+            self._staged_revision = staged_rev
+            self._state = "staged"
+        _publish_sse(
+            self.editor.runtime,
+            "composer",
+            {
+                "session_key": self.conversation_key,
+                "workspace": patch.get("workspace"),
+                "revision": staged_rev,
+                "patch": {**patch, "revision": staged_rev},
+            },
+            key=self.conversation_key,
+        )
+        return patch, staged_rev
+
+
+class _TurnRecorder:
+    """Maintain ordered process blocks, live tools, pending questions, and persisted exchange row."""
+
+    def __init__(
+        self,
+        *,
+        runtime,
+        editor: EditorTools,
+        lease: TurnLease,
+        exchange_id: str,
+        session_key: str,
+        conversation_key: str | None,
+        prompt: str,
+        workspace: str,
+        command: dict | None,
+    ) -> None:
+        self.runtime = runtime
+        self.editor = editor
+        self.lease = lease
+        self.exchange_id = exchange_id
+        self.session_key = session_key
+        self.conversation_key = conversation_key
+        self.tools_used: list[dict] = []
+        self.live_tools: list[dict] = []
+        self.live_questions: list[dict] = []
+        self.blocks: list[dict] = []
+        self._seen_block_proposals: set[str] = set()
+        self._seen_block_operations: set[str] = set()
+        self.row: dict[str, Any] = {
+            "id": exchange_id,
+            "user": prompt,
+            "answer": "",
+            "tools": self.tools_used,
+            "blocks": self.blocks,
+            "workspace": workspace,
+            "state": "working",
+        }
+        if command is not None:
+            self.row["command"] = copy.deepcopy(command)
+
+    def _append_or_update_text_block(self, block_type: str, text: str, block_id: str | None, *, replace: bool = False) -> None:
+        if block_id:
+            for block in reversed(self.blocks):
+                if block.get("type") == block_type and block.get("block_id") == block_id:
+                    block["text"] = text if replace else (block["text"] + text)
+                    return
+        elif self.blocks and self.blocks[-1].get("type") == block_type and not self.blocks[-1].get("block_id"):
+            self.blocks[-1]["text"] = text if replace else (self.blocks[-1]["text"] + text)
+            return
+        entry: dict[str, Any] = {"type": block_type, "text": text}
+        if block_id:
+            entry["block_id"] = block_id
+        self.blocks.append(entry)
+
+    def record_operations(self) -> list[str]:
+        with self.editor.lock:
+            touched = self.editor.operation_ids.copy()
+        deduped = list(dict.fromkeys(touched))
+        self.row["operation_ids"] = deduped
+        self.row["operation_id"] = touched[-1] if touched else None
+        return deduped
+
+    def snapshot(self) -> dict[str, Any]:
+        op_ids = self.record_operations()
+        with self.editor.lock:
+            proposal_ids = list(dict.fromkeys(self.editor.proposal_ids))
+            created_run_id = getattr(self.editor, "created_run_id", None)
+        snap = {
+            **self.row,
+            "tools": [dict(tool) for tool in self.live_tools],
+            "blocks": copy.deepcopy(self.blocks),
+            "operation_ids": op_ids,
+            "proposal_ids": proposal_ids,
+            "questions": [copy.deepcopy(batch) for batch in self.live_questions],
+        }
+        if created_run_id:
+            snap["created_run_id"] = created_run_id
+        return snap
+
+    def publish_snapshot(self, *, sse_phase: str | None = None, sse_event: dict | None = None) -> None:
+        if not self.conversation_key:
+            return
+        snap = self.snapshot()
+        self.runtime.harness_sessions.publish_exchange(self.session_key, snap, lease=self.lease)
+        if sse_phase is not None:
+            payload: dict[str, Any] = {
+                "session_key": self.conversation_key,
+                "turn_id": self.exchange_id,
+                "phase": sse_phase,
+            }
+            if sse_event is not None:
+                payload["event"] = sse_event
+            if sse_phase != "delta" or sse_event is None or sse_event.get("type") not in ("text_delta", "thinking_delta"):
+                payload["exchange"] = snap
+            _publish_sse(self.runtime, "exchange", payload, key=self.conversation_key)
+
+    def handle_event(self, event: dict, metrics: TurnTelemetry | None) -> dict | None:
+        """Process one bridge/tool stream event, updating blocks/session state and returning wire event (or None)."""
+        event_type = event["type"]
+        block_id = event.get("block_id") if isinstance(event.get("block_id"), str) else None
+
+        if event_type == "text_delta":
+            text = event["text"]
+            self.row["answer"] += text
+            self._append_or_update_text_block("text", text, block_id, replace=False)
+        elif event_type == "assistant_segment":
+            self._append_or_update_text_block("text", event["text"], block_id, replace=True)
+        elif event_type == "thinking_delta":
+            self._append_or_update_text_block("thinking", event["text"], block_id, replace=False)
+        elif event_type == "thinking":
+            self._append_or_update_text_block("thinking", event["text"], block_id, replace=True)
+        elif event_type == "session" and event.get("model"):
+            with self.editor.lock:
+                self.editor.model = event["model"]
+        elif event_type in ("tool", "_usage"):
+            if metrics is not None:
+                metrics.observe(event)
+            if event_type == "_usage":
+                return None
+            entry = {k: event[k] for k in ("name", "op", "ok", "call_id", "code", "summary", "error") if k in event}
+            call_id = entry.get("call_id")
+            index = next((i for i, item in enumerate(self.live_tools) if call_id and item.get("call_id") == call_id), -1)
+            if index < 0:
+                self.live_tools.append(entry)
+            else:
+                self.live_tools[index] = entry
+            if event["ok"] is not None:
+                self.tools_used.append({k: event[k] for k in ("name", "op", "ok") if k in event})
+            block_idx = next(
+                (i for i, b in enumerate(self.blocks) if b.get("type") == "tool" and call_id and b.get("call_id") == call_id),
+                -1,
+            )
+            tool_block = {"type": "tool", **entry}
+            if block_idx < 0:
+                self.blocks.append(tool_block)
+            else:
+                self.blocks[block_idx] = tool_block
+            prop_id = event.get("_proposal_id")
+            if isinstance(prop_id, str) and prop_id and prop_id not in self._seen_block_proposals:
+                self._seen_block_proposals.add(prop_id)
+                self.blocks.append({"type": "proposal", "proposal_id": prop_id})
+            for op_rec in event.get("operations") or ():
+                oid = op_rec.get("operation_id") if isinstance(op_rec, dict) else None
+                if isinstance(oid, str) and oid and oid not in self._seen_block_operations:
+                    self._seen_block_operations.add(oid)
+                    self.blocks.append({"type": "operation", "operation_id": oid})
+        elif event_type == "plan":
+            items = copy.deepcopy(event.get("items") or [])
+            if self.blocks and self.blocks[-1].get("type") == "plan":
+                self.blocks[-1]["items"] = items
+            else:
+                self.blocks.append({"type": "plan", "items": items})
+        elif event_type == "host_approval":
+            appr_state = event.get("state")
+            appr_entry = {k: event[k] for k in ("state", "kind", "summary") if k in event}
+            if appr_state == "resolved":
+                updated = False
+                for block in reversed(self.blocks):
+                    if block.get("type") == "host_approval" and block.get("state") == "waiting":
+                        block.update(appr_entry)
+                        updated = True
+                        break
+                if not updated:
+                    self.blocks.append({"type": "host_approval", **appr_entry})
+            else:
+                self.blocks.append({"type": "host_approval", **appr_entry})
+        elif event_type == "question":
+            req_id = event.get("request_id")
+            batch = {
+                "request_id": req_id,
+                "turn_id": self.exchange_id,
+                "questions": copy.deepcopy(event.get("questions") or []),
+            }
+            self.live_questions[:] = [q for q in self.live_questions if q.get("request_id") != req_id] + [batch]
+            q_idx = next(
+                (i for i, b in enumerate(self.blocks) if b.get("type") == "question" and b.get("request_id") == req_id),
+                -1,
+            )
+            q_block = {"type": "question", **copy.deepcopy(batch)}
+            if q_idx < 0:
+                self.blocks.append(q_block)
+            else:
+                self.blocks[q_idx] = q_block
+            if self.conversation_key:
+                self.runtime.harness_sessions.set_pending_question(self.conversation_key, batch, lease=self.lease)
+                _publish_sse(
+                    self.runtime,
+                    "question",
+                    {
+                        "session_key": self.conversation_key,
+                        "turn_id": self.exchange_id,
+                        "request_id": req_id,
+                        "questions": batch["questions"],
+                        "outcome": None,
+                        "answers": None,
+                    },
+                    key=self.conversation_key,
+                )
+        elif event_type == "question_resolved":
+            req_id = event.get("request_id")
+            outcome = event.get("outcome")
+            answers = event.get("answers")
+            resolved_questions: list[dict] = []
+            for q in self.live_questions:
+                if q.get("request_id") == req_id:
+                    resolved_questions = copy.deepcopy(q.get("questions") or [])
+            self.live_questions[:] = [
+                {**q, "outcome": outcome, "answers": answers}
+                if q.get("request_id") == req_id else q
+                for q in self.live_questions
+            ]
+            for block in self.blocks:
+                if block.get("type") == "question" and block.get("request_id") == req_id:
+                    block["outcome"] = outcome
+                    if answers is not None:
+                        block["answers"] = copy.deepcopy(answers)
+            if self.conversation_key:
+                self.runtime.harness_sessions.clear_pending_question(self.conversation_key, req_id)
+                _publish_sse(
+                    self.runtime,
+                    "question",
+                    {
+                        "session_key": self.conversation_key,
+                        "turn_id": self.exchange_id,
+                        "request_id": req_id,
+                        "questions": resolved_questions,
+                        "outcome": outcome,
+                        "answers": answers,
+                    },
+                    key=self.conversation_key,
+                )
+
+        wire = {key: value for key, value in event.items() if key != "_proposal_id"}
+        operations_changed = bool(event.get("operations"))
+        if operations_changed:
+            self.record_operations()
+        if self.conversation_key and (
+            event_type in (
+                "text_delta", "assistant_segment", "thinking_delta", "thinking",
+                "tool", "plan", "host_approval", "question", "question_resolved",
+            )
+            or operations_changed
+        ):
+            self.publish_snapshot(sse_phase="delta", sse_event=wire)
+        return wire
+
+    def reconcile_final_answer(self, answer: str) -> None:
+        if not answer.strip():
+            return
+        if self.blocks and self.blocks[-1].get("type") == "text":
+            self.blocks[-1]["text"] = answer
+        else:
+            self.blocks.append({"type": "text", "text": answer})
+
+    def cancel_open_questions(self) -> list[dict]:
+        cancelled_batches: list[dict] = []
+        if not self.live_questions:
+            return cancelled_batches
+        updated: list[dict] = []
+        for batch in self.live_questions:
+            if batch.get("outcome"):
+                updated.append(dict(batch))
+            else:
+                closed = {**batch, "outcome": "cancelled"}
+                updated.append(closed)
+                cancelled_batches.append(closed)
+        self.live_questions[:] = updated
+        for block in self.blocks:
+            if block.get("type") == "question" and not block.get("outcome"):
+                block["outcome"] = "cancelled"
+        if self.conversation_key and cancelled_batches:
+            for batch in cancelled_batches:
+                req_id = batch.get("request_id")
+                self.runtime.harness_sessions.clear_pending_question(self.conversation_key, req_id)
+                _publish_sse(
+                    self.runtime,
+                    "question",
+                    {
+                        "session_key": self.conversation_key,
+                        "turn_id": self.exchange_id,
+                        "request_id": req_id,
+                        "questions": batch.get("questions") or [],
+                        "outcome": "cancelled",
+                        "answers": None,
+                    },
+                    key=self.conversation_key,
+                )
+        return updated
+
+
+def _snapshot_editor_state(editor: EditorTools) -> dict[str, Any]:
+    with editor.lock:
+        return {
+            "proposal_ids": list(dict.fromkeys(editor.proposal_ids)),
+            "operation_ids": list(dict.fromkeys(editor.operation_ids)),
+            "composer_patch": copy.deepcopy(editor.composer_patch) if isinstance(editor.composer_patch, dict) else None,
+            "mask_editor": copy.deepcopy(editor.mask_editor),
+            "run_updates": copy.deepcopy(editor.run_updates),
+            "refresh_run": editor.refresh_run,
+            "refresh_library": editor.refresh_library,
+            "created_run_id": getattr(editor, "created_run_id", None),
+            "promoted_run_id": getattr(editor, "promoted_run_id", None),
+            "run_id": editor.run_id,
+            "workspace": editor.workspace,
+            "revision": editor.revision,
+        }
+
+
+def _flush_editor_edits_for_turn(
+    runtime,
+    editor: EditorTools,
+    lease: TurnLease,
+    conversation_key: str | None,
+    base_revision: str | None,
+) -> tuple[dict | None, dict | None, dict | None, str | None, str | None]:
+    saved_run, outcome = (
+        editor.flush_saved_edits(
+            runtime=runtime,
+            snapshot_revision=base_revision,
+            can_persist=lambda: runtime.harness_sessions.can_persist(lease),
+        )
+        if conversation_key
+        else (None, None)
+    )
+    with editor.lock:
+        dirty_snap = copy.deepcopy(editor.editor) if editor.editor != editor.original else None
+        cur_base_rev = editor.revision or base_revision
+        cur_run_id = editor.run_id
+    return saved_run, (outcome if isinstance(outcome, dict) else None), dirty_snap, cur_base_rev, cur_run_id
+
+
+def _validate_and_resolve_turn(
+    runtime,
+    editor: EditorTools,
+    lease: TurnLease,
+    eff_scope: str,
+    conversation_key: str | None,
+    session_key: str,
+) -> tuple[str | None, str | None, str, tuple[str, ...], str]:
+    resolved = _resolve_model_for_turn(runtime)
+    with editor.lock:
+        ed_run_id = editor.run_id
+        ed_workspace = editor.workspace
+    if ed_run_id:
+        if not runtime.workflows.get_run(ed_run_id):
+            raise HarnessError("not_found")
+    elif ed_workspace == "workflow":
+        draft_check_key = eff_scope if DRAFT_KEY.fullmatch(eff_scope) else conversation_key
+        if draft_check_key and runtime.workflows.get_run(draft_check_key):
+            raise HarnessError("draft_already_saved", details={"run_id": draft_check_key})
+    if not runtime.harness_sessions.can_persist(lease):
+        raise HarnessError("session_busy")
+    store = getattr(runtime, "harness_store", None)
+    resolved_dsh_sid = (
+        store.resolve_dsh_session_id(conversation_key)
+        if conversation_key and store is not None
+        else session_key
+    )
+    return (*resolved, resolved_dsh_sid)
+
+
+def _finalize_error_result(
+    result: dict[str, Any],
+    *,
+    runtime,
+    editor: EditorTools,
+    lease: TurnLease,
+    stager: _ComposerStager,
+    edits_flushed: bool,
+    conversation_key: str | None,
+    base_revision: str | None,
+    initial_run_id: str | None,
+) -> None:
+    if not edits_flushed:
+        err_saved_run, err_out, err_dirty, err_base_rev, err_run_id = _flush_editor_edits_for_turn(
+            runtime, editor, lease, conversation_key, base_revision,
+        )
+        err_saved = err_out.get("editor_saved") if err_out else None
+        err_rev = err_out.get("editor_revision") if err_out else None
+        if err_saved is not None:
+            result.update(
+                editor_saved=err_saved,
+                editor_conflict=err_out.get("editor_conflict"),
+                editor_error_code=err_out.get("editor_error_code"),
+            )
+            if err_rev is not None:
+                result["editor_revision"] = err_rev
+        if err_saved_run is not None or err_saved is True:
+            with editor.lock:
+                editor.refresh_run = editor.refresh_library = True
+            if err_rev or err_base_rev:
+                result["base_revision"] = err_rev or err_base_rev
+        elif (err_saved is False or (not err_run_id and _snapshot_editor_state(editor)["workspace"] == "workflow")) and err_dirty is not None:
+            result["editor"] = err_dirty
+            if err_base_rev is not None:
+                result["base_revision"] = err_base_rev
+
+    # Preserve committed composer patches even when the turn fails/times out/stops later.
+    comp_patch, comp_rev = stager.stage_if_needed(from_worker=True, force=True)
+    if comp_patch is not None:
+        result["composer_patch"] = comp_patch
+        if comp_rev:
+            result["composer_patch_revision"] = comp_rev
+
+    snap = _snapshot_editor_state(editor)
+    if snap["run_updates"]:
+        result["run_updated"] = snap["run_updates"]
+    if snap["refresh_run"]:
+        result["refresh_run"] = True
+    if snap["refresh_library"]:
+        result["refresh_library"] = True
+    if snap["created_run_id"]:
+        result["created_run_id"] = snap["created_run_id"]
+        if snap["created_run_id"] != initial_run_id:
+            result["open_run_id"] = snap["created_run_id"]
+
+
+def _persist_turn_exchange(
+    *,
+    runtime,
+    editor: EditorTools,
+    lease: TurnLease,
+    recorder: _TurnRecorder,
+    result: dict[str, Any],
+    conversation_key: str,
+    dsh_session_id: str,
+    eff_scope: str,
+    prompt: str,
+    emit,
+) -> None:
+    row = recorder.row
+    if result["type"] == "done":
+        row.update(state="done", answer=result["message"])
+        if result.get("run_request") is not None:
+            row["run_request"] = result["run_request"]
+    else:
+        row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
+        reason = result.get("reason")
+        if isinstance(reason, str) and reason in PERSISTED_ERROR_REASONS:
+            row["error_reason"] = reason
+
+    ed_snap = _snapshot_editor_state(editor)
+    if result.get("editor") is not None and (not ed_snap["run_id"] and ed_snap["workspace"] == "workflow" or result.get("editor_saved") is False):
+        row["editor"] = result["editor"]
+    for key_name in ("editor_saved", "editor_conflict", "editor_revision", "editor_error_code"):
+        if key_name in result:
+            row[key_name] = result[key_name]
+    if result.get("base_revision") is not None:
+        row["base_revision"] = result["base_revision"]
+
+    recorder.record_operations()
+    row["proposal_ids"] = ed_snap["proposal_ids"]
+    cancelled_questions = recorder.cancel_open_questions()
+    if cancelled_questions:
+        row["questions"] = cancelled_questions
+    row["blocks"] = copy.deepcopy(recorder.blocks)
+    if ed_snap["created_run_id"]:
+        row["created_run_id"] = ed_snap["created_run_id"]
+
+    persisted_source = False
+    persisted_scope = eff_scope
+    try:
+        with runtime.harness_sessions.finalization_gate(conversation_key):
+            if runtime.harness_sessions.can_persist(lease):
+                _remember(runtime.root, conversation_key, row)
+                persisted_source = True
+                if row.get("attachments"):
+                    result["attachments"] = row["attachments"]
+                store = getattr(runtime, "harness_store", None)
+                if store is not None:
+                    with runtime.harness_sessions.lock:
+                        target_scope = lease.scope
+                    persisted_scope = target_scope
+                    target_run_id = ed_snap["run_id"] or ed_snap["promoted_run_id"]
+                    preview_arg = row["answer"] if (result["type"] == "done" or row["answer"]) else None
+                    touched = store.touch_session(
+                        conversation_key,
+                        scope=target_scope,
+                        workspace=ed_snap["workspace"],
+                        run_id=target_run_id,
+                        title=prompt.strip()[:48],
+                        preview=preview_arg,
+                        increment_count=True,
+                        activate=True,
+                    )
+                    emit({"type": "session_updated", "key": conversation_key, "title": touched["title"]})
+    except Exception as exc:
+        runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
+
+    created_run_for_handoff = ed_snap["created_run_id"]
+    if persisted_source and created_run_for_handoff and created_run_for_handoff != persisted_scope:
+        _fork_session_to_created_run(
+            runtime,
+            source_key=conversation_key,
+            source_dsh_session_id=dsh_session_id,
+            created_run_id=created_run_for_handoff,
+            prompt_title=prompt.strip()[:48],
+            preview_text=row["answer"],
+        )
+
+    _publish_sse(
+        runtime,
+        "exchange",
+        {
+            "session_key": conversation_key,
+            "turn_id": recorder.exchange_id,
+            "phase": row["state"],
+            "exchange": copy.deepcopy(row),
+            "result": copy.deepcopy(result),
+        },
+        key=conversation_key,
+    )
 
 
 async def turn_events(
@@ -796,41 +1418,9 @@ async def turn_events(
     images=(),
 ):
     loop = asyncio.get_running_loop()
-    queue = asyncio.Queue()
+    queue: asyncio.Queue = asyncio.Queue()
     cancel, disconnected = threading.Event(), threading.Event()
-    composer_lock = threading.Lock()
-    composer_state = "unready"  # unready -> ready -> staging -> staged | failed
-    composer_staged_revision: str | None = None
-
-    def stage_composer_if_needed(*, from_worker: bool = False) -> str | None:
-        nonlocal composer_state, composer_staged_revision
-        store = getattr(editor.runtime, "harness_store", None)
-        if not (conversation_key and editor.composer_patch and store is not None):
-            return None
-        with composer_lock:
-            if from_worker:
-                if composer_state == "unready":
-                    composer_state = "ready"
-                if composer_state in ("staging", "staged"):
-                    return composer_staged_revision
-                if not (getattr(editor, "composer_client", "") or disconnected.is_set()):
-                    return None
-                composer_state = "staging"
-            else:
-                if composer_state != "ready":
-                    return composer_staged_revision if composer_state == "staged" else None
-                composer_state = "staging"
-        try:
-            staged_rev = stage_composer(store, conversation_key, editor.composer_patch)
-        except Exception as exc:
-            with composer_lock:
-                composer_state = "failed"
-            editor.runtime.log(f"后台同步创作台修改失败 ({type(exc).__name__})")
-            return None
-        with composer_lock:
-            composer_staged_revision = staged_rev
-            composer_state = "staged"
-        return staged_rev
+    stager = _ComposerStager(editor, conversation_key, disconnected)
 
     def emit(event):
         if not disconnected.is_set():
@@ -844,14 +1434,16 @@ async def turn_events(
     runtime = editor.runtime
     exchange_id = turn_id or secrets.token_hex(16)
     session_key = conversation_key or ("once-" + secrets.token_hex(16))
-    initial_run_id = getattr(editor, "initial_run_id", editor.run_id)
-    eff_scope = session_scope or initial_run_id or session_key
-    if editor.revision is None and base_revision is not None:
-        editor.revision = base_revision
-    editor.session_scope = eff_scope
-    editor.cancel = cancel
+    with editor.lock:
+        initial_run_id = getattr(editor, "initial_run_id", editor.run_id)
+        workspace = editor.workspace
+        eff_scope = session_scope or initial_run_id or session_key
+        if editor.revision is None and base_revision is not None:
+            editor.revision = base_revision
+        editor.session_scope = eff_scope
+        editor.cancel = cancel
 
-    # Register TurnLease FIRST (blocking concurrent deletion), then offload SQLite/run validation off the event loop.
+    # Register TurnLease FIRST (blocking concurrent deletion), then offload validation off the event loop.
     try:
         lease = runtime.harness_sessions.register_turn(
             session_key, exchange_id, cancel, scope=eff_scope, has_worker=True,
@@ -859,29 +1451,13 @@ async def turn_events(
     except HarnessError as exc:
         yield _error_event(exc)
         return
-    editor.lease = lease
-
-    def _validate_and_resolve_turn():
-        resolved = _resolve_model_for_turn(runtime)
-        if editor.run_id:
-            if not runtime.workflows.get_run(editor.run_id):
-                raise HarnessError("not_found")
-        elif editor.workspace == "workflow":
-            draft_check_key = eff_scope if DRAFT_KEY.fullmatch(eff_scope) else conversation_key
-            if draft_check_key and runtime.workflows.get_run(draft_check_key):
-                raise HarnessError("draft_already_saved", details={"run_id": draft_check_key})
-        if not runtime.harness_sessions.can_persist(lease):
-            raise HarnessError("session_busy")
-        store = getattr(runtime, "harness_store", None)
-        resolved_dsh_sid = (
-            store.resolve_dsh_session_id(conversation_key)
-            if conversation_key and store is not None
-            else session_key
-        )
-        return (*resolved, resolved_dsh_sid)
+    with editor.lock:
+        editor.lease = lease
 
     try:
-        dsh_provider, dsh_model, display_model, secrets_tuple, dsh_session_id = await asyncio.to_thread(_validate_and_resolve_turn)
+        dsh_provider, dsh_model, display_model, secrets_tuple, dsh_session_id = await asyncio.to_thread(
+            _validate_and_resolve_turn, runtime, editor, lease, eff_scope, conversation_key, session_key,
+        )
     except HarnessError as exc:
         runtime.harness_sessions.clear_turn(lease)
         yield _error_event(exc)
@@ -891,107 +1467,48 @@ async def turn_events(
         raise
 
     def worker():
-        tools_used = []
-        live_tools = []
-        live_questions = []
-        metrics = None
-        row = {"id": exchange_id, "user": prompt, "answer": "", "tools": tools_used, "state": "working"}
+        recorder = _TurnRecorder(
+            runtime=runtime,
+            editor=editor,
+            lease=lease,
+            exchange_id=exchange_id,
+            session_key=session_key,
+            conversation_key=conversation_key,
+            prompt=prompt,
+            workspace=workspace,
+            command=command,
+        )
+        metrics: TurnTelemetry | None = None
         edits_flushed = False
-
-        def flush_workflow_edits():
-            nonlocal edits_flushed
-            edits_flushed = True
-            saved_run, outcome = (
-                editor.flush_saved_edits(
-                    runtime=runtime,
-                    snapshot_revision=base_revision,
-                    can_persist=lambda: runtime.harness_sessions.can_persist(lease),
-                )
-                if conversation_key
-                else (None, None)
-            )
-            with editor.lock:
-                dirty_snap = copy.deepcopy(editor.editor) if editor.editor != editor.original else None
-                cur_base_rev = editor.revision or base_revision
-                cur_run_id = editor.run_id
-            return saved_run, (outcome if isinstance(outcome, dict) else None), dirty_snap, cur_base_rev, cur_run_id
-
-        def record_operations():
-            touched = editor.operation_ids.copy()
-            row["operation_ids"] = list(dict.fromkeys(touched))
-            # Preserve the last touch separately for older timeline readers.
-            row["operation_id"] = touched[-1] if touched else None
-
-        def publish_snapshot():
-            if not conversation_key:
-                return
-            record_operations()
-            snapshot = {
-                **row,
-                "tools": [dict(tool) for tool in live_tools],
-                "operation_ids": list(row.get("operation_ids", ())),
-                "proposal_ids": list(dict.fromkeys(editor.proposal_ids))[-2:],
-                "questions": [dict(batch) for batch in live_questions],
-            }
-            if getattr(editor, "created_run_id", None):
-                snapshot["created_run_id"] = editor.created_run_id
-            runtime.harness_sessions.publish_exchange(session_key, snapshot, lease=lease)
-
-        result: dict = HarnessError("internal_error").event()
+        result: dict[str, Any] = HarnessError("internal_error").event()
         try:
-            editor.model = display_model
-            metrics = TurnTelemetry(runtime, exchange_id, editor.scope, display_model, secrets=secrets_tuple)
+            with editor.lock:
+                editor.model = display_model
+                scope_for_metrics = editor.scope
+            metrics = TurnTelemetry(runtime, exchange_id, scope_for_metrics, display_model, secrets=secrets_tuple)
 
             if conversation_key:
                 if images:
                     with runtime.harness_sessions.finalization_gate(conversation_key):
                         if runtime.harness_sessions.can_persist(lease):
                             save_images(runtime.root, conversation_key, images)
-                    row["attachments"] = [ref.model_dump() for ref, _ in images]
-                publish_snapshot()
+                    recorder.row["attachments"] = [ref.model_dump() for ref, _ in images]
+                recorder.publish_snapshot(sse_phase="started")
             emit({"type": "started", "model": display_model})
 
             def publish(event):
-                event_type = event["type"]
-                if event_type == "text_delta":
-                    row["answer"] += event["text"]
-                if event_type == "session" and event.get("model"):
-                    editor.model = event["model"]
-                if event_type in ("tool", "_usage"):
-                    metrics.observe(event)
-                    if event_type == "_usage":
-                        return
-                    entry = {k: event[k] for k in ("name", "op", "ok", "call_id", "code") if k in event}
-                    call_id = entry.get("call_id")
-                    index = next((i for i, item in enumerate(live_tools) if call_id and item.get("call_id") == call_id), -1)
-                    if index < 0:
-                        live_tools.append(entry)
-                    else:
-                        live_tools[index] = entry
-                    if event["ok"] is not None:
-                        tools_used.append({k: event[k] for k in ("name", "op", "ok") if k in event})
-                if event_type == "question":
-                    req_id = event.get("request_id")
-                    batch = {k: event[k] for k in ("request_id", "questions") if k in event}
-                    live_questions[:] = [q for q in live_questions if q.get("request_id") != req_id] + [batch]
-                if event_type == "question_resolved":
-                    req_id = event.get("request_id")
-                    live_questions[:] = [
-                        {**q, "outcome": event.get("outcome"), "answers": event.get("answers")}
-                        if q.get("request_id") == req_id else q
-                        for q in live_questions
-                    ]
-                operations_changed = bool(event.get("operations"))
-                if operations_changed:
-                    record_operations()
-                if conversation_key and (
-                    event_type in ("text_delta", "tool", "question", "question_resolved") or operations_changed
-                ):
-                    publish_snapshot()
-                emit({key: value for key, value in event.items() if key != "_proposal_id"})
+                wire = recorder.handle_event(event, metrics)
+                if wire is not None:
+                    emit(wire)
 
             rows = recent_exchanges(runtime.root, conversation_key) if conversation_key else []
             prior = list(history) or _history(rows)
+            has_dyn_prompt = bool(getattr(runtime.dsh, "has_capability", lambda _: False)("dynamic_system_prompt"))
+            note = _context_note(
+                editor,
+                prior_workspace=_prior_workspace(rows),
+                dynamic_system_prompt=has_dyn_prompt,
+            )
 
             answer = runtime.dsh.run_turn(
                 editor,
@@ -1001,7 +1518,7 @@ async def turn_events(
                 prior,
                 publish,
                 cancel,
-                context_note=_context_note(editor),
+                context_note=note,
                 interactive_questions=bool(conversation_key),
                 local_history=_direct_history(rows),
                 command=command,
@@ -1011,41 +1528,51 @@ async def turn_events(
             )
             if cancel.is_set():
                 raise HarnessError("turn_stopped")
-            # Older hosts can acknowledge a blocked turn with an empty success.
             if not answer.strip():
-                if not tools_used:
+                if not recorder.tools_used:
                     raise HarnessError("model_error")
-                # A model can exhaust its output after seeing the writing materials.
-                if not editor.proposal_ids and any(t["ok"] and t["name"] == "studio_rewrite_prompt" for t in tools_used):
+                with editor.lock:
+                    has_proposals = bool(editor.proposal_ids)
+                if not has_proposals and any(t["ok"] and t["name"] == "studio_rewrite_prompt" for t in recorder.tools_used):
                     answer = "已读取改写素材，候选稿还没生成。请发一条消息继续改写。"
-            proposal_ids = list(dict.fromkeys(editor.proposal_ids))[-2:]
+            recorder.reconcile_final_answer(answer)
+
+            ed_snap = _snapshot_editor_state(editor)
             store = getattr(runtime, "harness_store", None)
-            proposals = [store.public_proposal(p) for pid in proposal_ids if store and (p := store.get_proposal(pid))]
-            record_operations()
-            operations = [runtime.operations.get(oid) for oid in row["operation_ids"]]
-            created_run_id = getattr(editor, "created_run_id", None)
+            proposals = [
+                store.public_proposal(p)
+                for pid in ed_snap["proposal_ids"]
+                if store and (p := store.get_proposal(pid))
+            ]
+            op_ids = recorder.record_operations()
+            operations = [runtime.operations.get(oid) for oid in op_ids]
+            created_run_id = ed_snap["created_run_id"]
             open_run_id = created_run_id if created_run_id and created_run_id != initial_run_id else None
 
-            # Persist workflow edits and record explicit save outcomes (never silently swallowed).
-            saved_run, outcome, dirty_snap, cur_base_rev, _ = flush_workflow_edits()
+            edits_flushed = True
+            saved_run, outcome, dirty_snap, cur_base_rev, _ = _flush_editor_edits_for_turn(
+                runtime, editor, lease, conversation_key, base_revision,
+            )
             editor_saved = outcome.get("editor_saved") if outcome else None
             editor_conflict = outcome.get("editor_conflict") if outcome else None
             saved_editor_revision = outcome.get("editor_revision") if outcome else None
             editor_error_code = outcome.get("editor_error_code") if outcome else None
             edits_persisted = saved_run is not None or editor_saved is True
 
-            composer_patch_revision = stage_composer_if_needed(from_worker=True)
+            comp_patch, comp_rev = stager.stage_if_needed(from_worker=True)
+            ed_after = _snapshot_editor_state(editor)
             result = {
                 "type": "done",
                 "message": answer,
+                "blocks": copy.deepcopy(recorder.blocks),
                 "proposals": proposals,
                 "operations": operations,
-                "composer_patch": editor.composer_patch,
-                **({"composer_patch_revision": composer_patch_revision} if composer_patch_revision else {}),
-                "mask_editor": editor.mask_editor,
-                "run_updated": editor.run_updates,
-                "refresh_run": editor.refresh_run or edits_persisted,
-                "refresh_library": editor.refresh_library or edits_persisted,
+                "composer_patch": comp_patch,
+                **({"composer_patch_revision": comp_rev} if comp_rev else {}),
+                "mask_editor": ed_after["mask_editor"],
+                "run_updated": ed_after["run_updates"],
+                "refresh_run": ed_after["refresh_run"] or edits_persisted,
+                "refresh_library": ed_after["refresh_library"] or edits_persisted,
                 "created_run_id": created_run_id,
                 "open_run_id": open_run_id,
                 "editor": None if edits_persisted else dirty_snap,
@@ -1064,97 +1591,32 @@ async def turn_events(
         finally:
             try:
                 if result.get("type") == "error":
-                    if not edits_flushed:
-                        err_saved_run, err_out, err_dirty, err_base_rev, err_run_id = flush_workflow_edits()
-                        err_saved = err_out.get("editor_saved") if err_out else None
-                        err_rev = err_out.get("editor_revision") if err_out else None
-                        if err_saved is not None:
-                            result.update(editor_saved=err_saved, editor_conflict=err_out.get("editor_conflict"), editor_error_code=err_out.get("editor_error_code"))
-                            if err_rev is not None:
-                                result["editor_revision"] = err_rev
-                        if err_saved_run is not None or err_saved is True:
-                            editor.refresh_run = editor.refresh_library = True
-                            if err_rev or err_base_rev:
-                                result["base_revision"] = err_rev or err_base_rev
-                        elif (err_saved is False or (not err_run_id and editor.workspace == "workflow")) and err_dirty is not None:
-                            result["editor"] = err_dirty
-                            if err_base_rev is not None:
-                                result["base_revision"] = err_base_rev
-                    if editor.run_updates:
-                        result["run_updated"] = editor.run_updates
-                    if editor.refresh_run:
-                        result["refresh_run"] = True
-                    if editor.refresh_library:
-                        result["refresh_library"] = True
-                    if getattr(editor, "created_run_id", None):
-                        result["created_run_id"] = editor.created_run_id
-                        if editor.created_run_id != initial_run_id:
-                            result["open_run_id"] = editor.created_run_id
-
+                    _finalize_error_result(
+                        result,
+                        runtime=runtime,
+                        editor=editor,
+                        lease=lease,
+                        stager=stager,
+                        edits_flushed=edits_flushed,
+                        conversation_key=conversation_key,
+                        base_revision=base_revision,
+                        initial_run_id=initial_run_id,
+                    )
+                    if recorder.blocks:
+                        result["blocks"] = copy.deepcopy(recorder.blocks)
                 if conversation_key:
-                    if result["type"] == "done":
-                        row.update(state="done", answer=result["message"])
-                        if result.get("run_request") is not None:
-                            row["run_request"] = result["run_request"]
-                    else:
-                        row.update(state="stopped" if result["code"] == "turn_stopped" else "error", error_code=result["code"])
-                        reason = result.get("reason")
-                        if isinstance(reason, str) and reason in _PERSISTED_ERROR_REASONS:
-                            row["error_reason"] = reason
-                    if result.get("editor") is not None and (not editor.run_id and editor.workspace == "workflow" or result.get("editor_saved") is False):
-                        row["editor"] = result["editor"]
-                    for key_name in ("editor_saved", "editor_conflict", "editor_revision", "editor_error_code"):
-                        if key_name in result:
-                            row[key_name] = result[key_name]
-                    if result.get("base_revision") is not None:
-                        row["base_revision"] = result["base_revision"]
-                    record_operations()
-                    row["proposal_ids"] = list(dict.fromkeys(editor.proposal_ids))[-2:]
-                    if live_questions:
-                        row["questions"] = [
-                            dict(batch) if batch.get("outcome") else {**batch, "outcome": "cancelled"}
-                            for batch in live_questions
-                        ]
-                    if getattr(editor, "created_run_id", None):
-                        row["created_run_id"] = editor.created_run_id
-                    persisted_source = False
-                    persisted_scope = eff_scope
-                    try:
-                        with runtime.harness_sessions.finalization_gate(conversation_key):
-                            if runtime.harness_sessions.can_persist(lease):
-                                _remember(runtime.root, conversation_key, row)
-                                persisted_source = True
-                                if row.get("attachments"):
-                                    result["attachments"] = row["attachments"]
-                                store = getattr(runtime, "harness_store", None)
-                                if store is not None:
-                                    with runtime.harness_sessions.lock:
-                                        target_scope = lease.scope
-                                    persisted_scope = target_scope
-                                    target_run_id = editor.run_id or getattr(editor, "promoted_run_id", None)
-                                    preview_arg = row["answer"] if (result["type"] == "done" or row["answer"]) else None
-                                    touched = store.touch_session(
-                                        conversation_key, scope=target_scope,
-                                        workspace=editor.workspace, run_id=target_run_id, title=prompt.strip()[:48],
-                                        preview=preview_arg, increment_count=True, activate=True,
-                                    )
-                                    emit({"type": "session", "key": conversation_key, "title": touched["title"]})
-                    except Exception as exc:
-                        runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
-                    created_run_for_handoff = getattr(editor, "created_run_id", None)
-                    if (
-                        persisted_source
-                        and created_run_for_handoff
-                        and created_run_for_handoff != persisted_scope
-                    ):
-                        _fork_session_to_created_run(
-                            runtime,
-                            source_key=conversation_key,
-                            source_dsh_session_id=dsh_session_id,
-                            created_run_id=created_run_for_handoff,
-                            prompt_title=prompt.strip()[:48],
-                            preview_text=row["answer"],
-                        )
+                    _persist_turn_exchange(
+                        runtime=runtime,
+                        editor=editor,
+                        lease=lease,
+                        recorder=recorder,
+                        result=result,
+                        conversation_key=conversation_key,
+                        dsh_session_id=dsh_session_id,
+                        eff_scope=eff_scope,
+                        prompt=prompt,
+                        emit=emit,
+                    )
                 if metrics is not None:
                     try:
                         metrics.finish(result.get("code"))
@@ -1196,7 +1658,8 @@ async def turn_events(
                 break
     finally:
         disconnected.set()
-        if not done_sent and conversation_key and editor.composer_patch:
-            await asyncio.to_thread(stage_composer_if_needed, from_worker=False)
-        if not conversation_key:
-            cancel.set()
+        if not done_sent and conversation_key:
+            with editor.lock:
+                has_patch = bool(editor.composer_patch)
+            if has_patch:
+                await asyncio.to_thread(stager.stage_if_needed, from_worker=False)

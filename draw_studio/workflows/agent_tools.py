@@ -44,17 +44,20 @@ from .harness_errors import HarnessError, invalid_argument, validation_error
 from .shot_service import read_shots, undo_change
 from .tool_schema import (
     BOOL, BOUNDS, CATALOG, CONFIG_OPTIONS, DRAFT_SIZE_MAX, EDIT_OPS_MAX, GPU_IDS,
-    OP_SCHEMA, OPERATIONS, STEP_TYPES, TEXT, TOOL_LABELS, TOOLS,
-    _public_step_type, array, enum, integer, obj,
+    OP_SCHEMA, OPERATIONS, STEP_TYPES, TEXT, TOOL_LABELS, TOOL_META, TOOLS, ToolMeta,
+    _public_step_type, array, enum, integer, obj, tool_flushes_workflow_edits, tool_meta,
+    tool_needs_mutation_lock, tool_produces_operation, tool_stages_composer,
 )
 from .watch import is_canceled
 
 __all__ = [
     "BOOL", "BOUNDS", "CATALOG", "CONFIG_OPTIONS", "DRAFT_SIZE_MAX", "EDIT_OPS_MAX",
     "EditorTools", "GPU_IDS", "INFRA_CONFIG_FIELDS", "OP_SCHEMA", "OPERATIONS",
-    "STEP_TYPES", "TEXT", "TOOL_LABELS", "TOOLS", "_apply", "_config_value",
+    "STEP_TYPES", "TEXT", "TOOL_LABELS", "TOOL_META", "TOOLS", "ToolMeta", "_apply", "_config_value",
     "_new_definition", "_number", "_parse_timestamp", "_public_step_type", "_text",
     "array", "editor_revision", "editor_value", "enum", "integer", "obj",
+    "tool_flushes_workflow_edits", "tool_meta", "tool_needs_mutation_lock",
+    "tool_produces_operation", "tool_stages_composer",
 ]
 
 
@@ -306,13 +309,22 @@ class EditorTools:
         try:
             return self._call(name, args, cancel)
         except ValidationError as exc:
-            prefix = ("spec",) if name == "studio_generation" else ("preset",) if name == "studio_presets" else ()
-            raise validation_error(exc.errors(include_input=False), prefix=prefix) from exc
+            meta = tool_meta(name)
+            prefix = meta.validation_prefix if meta else ()
+            raise validation_error(
+                exc.errors(include_input=False),
+                prefix=prefix,
+                next_step="修正工具参数后重新调用，可先查 studio_get_catalog 或 studio_list_nodes 确认枚举与边界",
+            ) from exc
         except StateConflict as exc:
             is_running_this = bool(self.run_id and getattr(self.runtime.workflows, "_active_run_id", None) == self.run_id)
-            raise HarnessError("running_locked" if is_running_this else "busy", message=str(exc) or None) from exc
+            code = exc.code if exc.code in ("running_locked", "busy", "revision_conflict", "session_busy") else (
+                "running_locked" if is_running_this else "busy"
+            )
+            raise HarnessError(code, message=str(exc) or None, details=exc.details or None) from exc
         except LlmError as exc:
-            raise HarnessError("model_error", message=str(exc) or None) from exc
+            code = exc.code if exc.code in ("host_disconnected", "model_unconfigured", "model_error", "invalid_argument") else "model_error"
+            raise HarnessError(code, status=exc.status, message=str(exc) or None, details=exc.details or None) from exc
         except ValueError as exc:
             raise HarnessError("invalid_argument", details={"reason": str(exc)}) from exc
 
@@ -335,12 +347,17 @@ class EditorTools:
             self.calls.append(name)
             spec = TOOLS[name][1]
             if not isinstance(args, dict):
-                raise invalid_argument("工具参数需要 JSON 对象", "args")
+                raise invalid_argument("工具参数需要 JSON 对象", "args", next_step="传入合法 JSON 对象参数")
             unexpected = args.keys() - spec["properties"].keys()
             missing = set(spec["required"]) - args.keys()
             if unexpected or missing:
                 hint = "创作参数请放在 spec 对象内" if name == "studio_generation" and unexpected else ""
-                raise invalid_argument("有未识别或缺少的工具字段", *sorted(unexpected | missing), hint=hint)
+                next_step = (
+                    "把创作字段移入 spec 对象并保留 op 顶层字段"
+                    if name == "studio_generation" and unexpected
+                    else "按该工具 schema 补全必填字段并移除未声明字段"
+                )
+                raise invalid_argument("有未识别或缺少的工具字段", *sorted(unexpected | missing), hint=hint, next_step=next_step)
 
         # Execute all engine/storage/service operations outside leaf `self.lock`.
         if name == "studio_jobs" and args.get("op") == "watch":
@@ -372,13 +389,7 @@ class EditorTools:
                 return [fmt(STEP_TYPES[k]) for k in dict.fromkeys(kinds)]
             return [fmt(s) for s in STEP_CATALOG]
 
-        needs_mutation_lock = (
-            name in ("studio_edit_workflow", "studio_create_draft", "studio_request_run")
-            or (name == "studio_manage_run_assets" and args.get("op") != "list")
-            or (name == "studio_run_status" and args.get("op") == "cancel")
-            or (name == "studio_generation" and args.get("op") == "edit_composer")
-            or (name == "studio_references" and args.get("op") != "read")
-        )
+        needs_mutation_lock = tool_needs_mutation_lock(name, args)
         with (self._mutation_lock if needs_mutation_lock else nullcontext()):
             run = self._run()
             self._rebase_managed_lifecycle(run)
@@ -426,6 +437,7 @@ class EditorTools:
                 f"此工具需要 workflow 工作区，当前为 {workspace}",
                 "workspace",
                 hint="用 studio_read_context 读取当前创作台的完整 prompt 和 negative",
+                next_step="调用 studio_read_context({}) 或使用 studio_generation / studio_references 操作当前创作台",
             )
 
     def _creative(self, name: str, args: dict, run: dict | None):

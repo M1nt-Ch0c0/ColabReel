@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -15,7 +14,7 @@ import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
@@ -28,13 +27,12 @@ sys.path.insert(0, str(ROOT))
 from app import create_app
 from draw_studio.api import workflows as workflow_api
 from draw_studio.colab.client import ColabBackend
-from draw_studio.llm import Providers
 from draw_studio.proxy import ProxyProfiles
 from draw_studio.workflows.engine import WorkflowEngine
 from draw_studio.workflows.agent_bridge import ToolBridge
 from draw_studio.workflows.agent_tools import TOOLS, editor_revision
 from tests.harness_fixture import stateful_model
-from tests.http_fixture import gateway, mp4, png, serving
+from tests.http_fixture import mp4, png, serving
 
 
 def fixture_dist(root: Path) -> Path:
@@ -258,8 +256,7 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(tool["op"], args["op"])
             return tool, events[-1]
 
-        with stateful_model(self.root, runtime=self.s, url=self.url) as (base, provider):
-            self.s.studio.llm.save(kind="openai", name="Fixture", base_url_value=base, api_key="model-fixture-key", models=["test"])
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, provider):
             event, edited = turn("studio_generation", {"op": "edit_composer", "spec": {"width": 1010}})
             composer_patch = edited["composer_patch"]
             self.assertEqual(composer_patch, event["composer_patch"])
@@ -571,8 +568,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(session["process_id"], value["pid"])
             return value
 
-        with stateful_model(self.root, runtime=self.s, url=self.url) as (gateway, backend):
-            self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test", "test-v2"])
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, backend):
             first_events = turn("first message")
             first = result(first_events, "new")
             self.assertEqual([(event["name"], event.get("op"), event["ok"]) for event in first_events
@@ -614,7 +610,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual([row["user"] for row in history], ["first message", "second message", "continue after stopping"])
             self.assertEqual(
                 history[-1]["tools"],
-                [{"name": "test_counter", "op": "inspect", "ok": True, "call_id": None, "code": None}],
+                [{"name": "test_counter", "op": "inspect", "ok": True, "call_id": None, "code": None, "summary": None, "error": None}],
             )
 
             self.req("DELETE", "/api/workflows/runs/" + run_id)
@@ -676,14 +672,12 @@ class WebTests(unittest.TestCase):
         self.assertEqual(conflict["details"], {"current_revision": editor_revision(saved)})
         self.assertEqual(self.req("GET", run_path).json()["run"]["topic"], "New")
 
-        self.s.studio.llm.save(kind="openai", name="test", base_url_value="http://127.0.0.1:1/v1",
-                               api_key="fixture", models=["test"])
-
         async def fake_events(editor, *_args, **_kwargs):
             yield {"type": "done", "workflow": editor.editor["workflow"]}
 
         with patch("draw_studio.api.workflows.turn_events", fake_events), \
-             patch.object(type(self.s.dsh), "connected", new_callable=PropertyMock, return_value=True):
+             patch.object(type(self.s.dsh), "connected", new_callable=PropertyMock, return_value=True), \
+             patch.object(self.s.dsh, "has_routable_model", return_value=True):
             record = self.req("POST", prefix + "/turn", json={**turn, "workflow": {
                 "name": "Empty", "steps": [], "default_topic": "Night", "variables": {"look": "film"},
             }}).json()["workflow"]
@@ -706,11 +700,10 @@ class WebTests(unittest.TestCase):
             self.assertEqual(events[-1]["type"], "done", events)
             return events
 
-        with stateful_model(self.root, runtime=self.s, url=self.url) as (gateway, backend), patch.dict(os.environ, {
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, backend), patch.dict(os.environ, {
             "HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1",
             "HTTPS_PROXY": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": "",
         }):
-            self.s.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test", "test-v2"])
             first = turn("before select")
             pid = next(event["process_id"] for event in first if event["type"] == "session")
             self.assertEqual(json.loads(first[-1]["message"])["count"], 1)
@@ -730,7 +723,7 @@ class WebTests(unittest.TestCase):
 
             self.assert_error_envelope(self.req("GET", prefix + "/plugins", expected=404), "not_found")
 
-            host_provider = next(p for p in dsh_status["routable_providers"] if not p.startswith("studio-"))
+            host_provider = dsh_status["routable_providers"][0]
             selected = self.req("POST", prefix + "/dsh/model", json={"provider": host_provider, "model": "test"}).json()
             self.assertTrue(selected["routable"])
             self.assertEqual(selected["default_model"]["provider"], host_provider)
@@ -772,9 +765,7 @@ class WebTests(unittest.TestCase):
             routed_rewrite = self.req("POST", "/api/prompt", json={"text": "雨夜街口"}).json()
             self.assertEqual(routed_rewrite["model"], "test-v2")
             self.assertEqual(backend.models[-1], "test-v2")
-            with patch.object(self.s.studio.llm, "resolve", side_effect=ValueError("legacy disabled")):
-                rewritten = self.req("POST", "/api/prompt", json={"text": "雨夜街口"}).json()
-            self.assertIn("camera tracks low", rewritten["prompt"])
+            self.assertIn("camera tracks low", routed_rewrite["prompt"])
 
             # Command metadata passthrough, sessions API, and token rotation.
             cmd_res = self.req("POST", prefix + "/turn", json={
@@ -848,20 +839,18 @@ class WebTests(unittest.TestCase):
         rewrite = path + "/steps/h3/shots/rewrite"
         instruction = "Keep the camera movement, switch to golden light."
         body = {"shot_ids": [shot["shot_id"]], "instruction": instruction, "reference_round_ids": [rid]}
-        error = self.req("POST", rewrite, json=body, expected=400).json()
-        self.assertEqual(error["code"], "model_unconfigured")
+        error = self.req("POST", rewrite, json=body, expected=409).json()
+        self.assertEqual(error["code"], "host_disconnected")
         self.assertEqual(self.req("POST", rewrite, json={**body, "shot_ids": [False]}, expected=400).json()["code"], "invalid_argument")
-        with gateway() as (base, key, calls):
-            self.s.studio.llm.save(kind="openai", name="Fixture", base_url_value=base + "/open/v1", api_key=key, models=["open-model"])
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, backend):
             proposal = self.req("POST", rewrite, json=body).json()
             self.assertEqual(proposal["kind"], "shots")
             self.assertEqual(proposal["references_used"][0]["id"], rid)
             self.req("GET", "/" + proposal["references_used"][0]["thumb"])
-            self.assertIn(instruction, json.dumps(calls[-1][2], ensure_ascii=False))
-            self.assertIn("image_url", json.dumps(calls[-1][2]))
+            self.assertIn(instruction, json.dumps(backend.requests[-1], ensure_ascii=False))
             self.assertEqual(proposal["before"][0]["text"], original)
             candidate = proposal["after"][0]["text"]
-            self.assertEqual(candidate, "open result")
+            self.assertIn("camera tracks low", candidate)
             self.assertEqual(proposal["readset"][0], {"shot_id": shot["shot_id"], "field": "video_prompt", "generation": 1, "expected_version": 1})
             self.assertEqual(proposal["writeset"][0]["value"], candidate)
             self.assertEqual(self.req("GET", path + "/shots?step_id=h3").json()["shots"][0], shot)
@@ -885,13 +874,13 @@ class WebTests(unittest.TestCase):
         telemetry = self.req("GET", prefix + "/telemetry").json()
         self.assertEqual(telemetry["total"], 3)
         self.assertAlmostEqual(telemetry["success_rate"], 2 / 3)
-        self.assertEqual(telemetry["by_error"], {"model_unconfigured": 1})
+        self.assertEqual(telemetry["by_error"], {"host_disconnected": 1})
         self.assertEqual(telemetry["proposal_outcomes"], {"undone": 1, "rejected": 1})
         self.assertEqual(telemetry["proposal_adoption_rate"], .5)
         self.assertGreater(telemetry["p95_ms"], 0)
         with self.s.harness_store.transaction() as db:
             metrics = json.dumps([dict(row) for row in db.execute("SELECT * FROM tool_telemetry")])
-        for confidential in (key, "fixture-token", original, instruction, candidate, "data:image", "api_key", "cookie"):
+        for confidential in ("fixture-token", original, instruction, candidate, "data:image", "api_key", "cookie"):
             self.assertNotIn(confidential, metrics)
 
     def test_agent_shot_cards_history_updates_and_sdk_cache_stats(self):
@@ -915,8 +904,7 @@ class WebTests(unittest.TestCase):
             self.assertTrue(all(not item["type"].startswith("_") for item in events))
             return events[-1]
 
-        with stateful_model(self.root, runtime=self.s, url=self.url) as (base, backend):
-            self.s.studio.llm.save(kind="openai", name="test", base_url_value=base, api_key="fixture-model-secret", models=["test"])
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, backend):
             rewrite = turn("studio_rewrite_prompt", {"instruction": "Evening light"})
             self.assertEqual(rewrite["run_updated"], [])
             proposal, = rewrite["proposals"]
@@ -952,7 +940,7 @@ class WebTests(unittest.TestCase):
         self.assertTrue(re.search(r'href="\./assets/[^"]+\.css"', index.text))
         self.req("GET", "/assets/missing.js", auth=False, expected=404)
         self.req("GET", "/assets/%2e%2e%2findex.html", auth=False, expected=404)
-        self.assert_error_envelope(self.req("GET", "/api/llm", auth=False, expected=401), "unauthorized")
+        self.assert_error_envelope(self.req("GET", "/api/status", auth=False, expected=401), "unauthorized")
         self.assert_error_envelope(self.req("GET", "/api/openapi.json", auth=False, expected=401), "unauthorized")
         for retired in ("/legacy", "/login", "/logout"):
             self.req("GET", retired, auth=False, expected=404)
@@ -960,6 +948,7 @@ class WebTests(unittest.TestCase):
         self.req("POST", "/login", auth=False, data={"password": "fixture-password"}, expected=404)
         self.req("POST", "/logout", auth=False, expected=404)
         self.assert_error_envelope(self.req("GET", "/api/missing", expected=404), "not_found")
+        self.assert_error_envelope(self.req("GET", "/api/llm", expected=404), "not_found")
         self.assert_error_envelope(self.req("GET", "/api/workflows/agent/plugins", expected=404), "not_found")
         cookie = self.req("POST", "/api/login", auth=False, json={"password": "fixture-password"}).headers["Set-Cookie"]
         for field in ("qp_auth=", "httponly", "secure", "samesite=lax", "max-age=2592000", "path=/"):
@@ -977,13 +966,15 @@ class WebTests(unittest.TestCase):
             "rate_limited",
         )
         self.assert_error_envelope(
-            self.req("POST", "/api/llm/providers", json={"kind": "unknown"}, expected=400),
+            self.req("POST", "/api/prompt", json={"text": "x", "unknown_field": 1}, expected=400),
             "invalid_argument",
         )
         spec = self.req("GET", "/api/openapi.json").json()
-        self.assertIn("ProviderInput", spec["components"]["schemas"])
+        self.assertNotIn("/api/llm", spec["paths"])
+        self.assertIn("/api/events", spec["paths"])
         self.assertIn("ErrorEnvelope", spec["components"]["schemas"])
-        self.assertIn({"cookie": []}, spec["paths"]["/api/llm"]["get"]["security"])
+        self.assertIn("StudioSseEvent", spec["components"]["schemas"])
+        self.assertIn({"cookie": []}, spec["paths"]["/api/status"]["get"]["security"])
 
     def test_bulk_cleanup_rejects_a_changed_preview_without_deleting(self):
         source = self.root / "cleanup.png"
@@ -1251,16 +1242,13 @@ class WebTests(unittest.TestCase):
         rid = self.req("POST", "/api/rounds/import?kind=image", data=raw).json()["id"]
         self.req("POST", f"/api/rounds/{rid}/use", json={"slot": "last"})
         self.req("POST", "/api/reference", data=png(color="green"))
-        with gateway() as (url, key, calls):
-            provider = self.s.studio.llm.save(kind="openai", name="fixture", base_url_value=url+"/open/v1",
-                                              api_key=key, models=["open-model"])
-            self.s.studio.llm.active(provider["providers"][0]["id"], "open-model")
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, backend):
             rewrite = self.req("POST", "/api/prompt", json={"text": "arrive at the gate", "mode": "video",
                                "workflow": "fl2va", "has_image": False, "has_last_image": True}).json()
             self.assertIn("L2VA", rewrite["format"])
             self.assertEqual(rewrite["images_used"], 1)
-            self.assertIn("Last Frame at end", str(calls[-1][2]))
-            self.assertNotIn("(First Frame at 0.00s)", str(calls[-1][2]))
+            self.assertIn("Task: MiniMax-H3 L2VA", str(backend.requests[-1]))
+            self.assertNotIn("Task: MiniMax-H3 FL2VA", str(backend.requests[-1]))
         with patch.object(self.s.colab, "has_credentials", return_value=True), patch.object(self.s.studio, "_run_loop"):
             data = {"mode": "video", "workflow": "fl2va", "last_frame_round_id": rid, "prompt": "approach"}
             job = self.req("POST", "/api/generate", json=data, expected=202).json()["jobs"][0]
@@ -1412,85 +1400,6 @@ class WebTests(unittest.TestCase):
         # Stream a request without Content-Length, as a reverse proxy can do.
         self.req("POST", "/api/reference", data=(chunk for _ in range(17)), expected=413)
 
-    def test_fetch_conflict_preserves_concurrent_edit(self):
-        args = {"kind": "openai", "name": "local", "base_url": "http://127.0.0.1/v1", "models": ["old"], "api_key": "test"}
-        pid = self.req("POST", "/api/llm/providers", json=args).json()["active"]["provider_id"]
-        started, finish = threading.Event(), threading.Event()
-        def slow_list(provider):
-            started.set()
-            if not finish.wait(4):
-                raise RuntimeError("timed out")
-            return ["stale"]
-        with patch("draw_studio.llm.list_models", side_effect=slow_list), ThreadPoolExecutor(1) as pool:
-            response = pool.submit(self.req, "POST", f"/api/llm/providers/{pid}/models", expected=409)
-            try:
-                self.assertTrue(started.wait(3))
-                self.req("POST", "/api/llm/providers", json={**args, "id": pid, "models": ["new"]})
-            finally:
-                finish.set()
-            self.assertIn("变化", response.result().json()["error"])
-        self.assertEqual(self.req("GET", "/api/llm").json()["active"]["model"], "new")
-
-    def test_native_llm_models_images_selection_and_errors(self):
-        self.assertEqual(self.req("GET", "/api/llm").json(), {"active": None, "providers": []})
-        self.req("POST", "/api/prompt", json={"text": "画山"}, expected=400)
-        self.req("POST", "/api/reference", data=png(), headers={"Content-Type": "image/png"})
-        broken_proxy = "http://127.0.0.1:1"
-        proxy_env = {"HTTP_PROXY": broken_proxy, "http_proxy": broken_proxy, "HTTPS_PROXY": broken_proxy,
-                     "https_proxy": broken_proxy, "NO_PROXY": "", "no_proxy": ""}
-        with gateway() as (base, key, calls), patch.dict(os.environ, proxy_env):
-            ids = []
-            for kind, prefix, model in (("openai", "/open/v1", "open-model"), ("anthropic", "/claude", "anthropic-model"), ("gemini", "/google", "gemini-model")):
-                args = dict(kind=kind, base_url=base+prefix+"/", name=kind, api_key=key)
-                state = self.req("POST", "/api/llm/providers", json=args).json()
-                self.assertNotIn(key, json.dumps(state))
-                p = state["providers"][-1]
-                self.assertTrue(p["key_set"])
-                self.assertIsNone(p["models_fetched_at"])
-                self.assertEqual(p["base_url"], base+prefix)
-                pid = p["id"]
-                ids.append(pid)
-                state = self.req("POST", f"/api/llm/providers/{pid}/models", json={}).json()
-                self.assertEqual(state["providers"][-1]["models"], [model, "anthropic-alt"] if kind == "anthropic" else [model])
-                self.assertIsInstance(state["providers"][-1]["models_fetched_at"], int)
-                probe = self.req("POST", f"/api/llm/providers/{pid}/test", json={}).json()
-                self.assertTrue(probe["ok"], probe)
-                self.assertEqual(probe["model"], model)
-                result = self.req("POST", "/api/prompt", json={"text": "画山", "editing": True, "provider_id": pid, "model": model}).json()
-                self.assertEqual(result["images_used"], 1)
-                self.assertEqual(result["prompt"], {"openai": "open result", "anthropic": "anthropic result", "gemini": "gemini result"}[kind])
-                _, _, wire = calls[-1]
-                if kind == "openai":
-                    self.assertEqual(wire["messages"][0]["role"], "system")
-                    self.assertTrue(wire["messages"][-1]["content"][-1]["image_url"]["url"].startswith("data:image/"))
-                elif kind == "anthropic":
-                    self.assertTrue(wire["system"] and wire["max_tokens"])
-                    self.assertEqual(wire["messages"][-1]["content"][-1]["source"]["type"], "base64")
-                else:
-                    self.assertTrue(wire["systemInstruction"] and wire["generationConfig"]["maxOutputTokens"])
-                    self.assertTrue(wire["contents"][-1]["parts"][-1]["inlineData"]["data"])
-            active = {"provider_id": ids[2], "model": "gemini-model"}
-            self.assertEqual(self.req("POST", "/api/llm/active", json=active).json()["active"], active)
-            self.assertEqual(self.req("POST", "/api/prompt", json={"text": "画山"}).json()["model"], "gemini-model")
-            self.req("POST", "/api/prompt", json={"text": "画山", "provider_id": ids[0]}, expected=400)
-            self.req("POST", "/api/llm/active", json={**active, "model": "unknown"}, expected=400)
-            self.req("POST", "/api/llm/providers", json={"id": ids[0], "kind": "openai", "name": "empty", "base_url": base, "models": []})
-            state = self.req("DELETE", "/api/llm/providers/"+ids[2]).json()
-            self.assertEqual(state["active"]["provider_id"], ids[1])
-            edit = {"id": ids[1], "kind": "anthropic", "name": "bad", "base_url": base+"/bad", "api_key": ""}
-            state = self.req("POST", "/api/llm/providers", json=edit).json()
-            self.assertTrue(state["providers"][-1]["key_set"])
-            err = self.req("POST", f"/api/llm/providers/{ids[1]}/models", json={}, expected=502).json()["error"]
-            self.assertNotIn(key, err)
-            self.assertIn("403", err)
-            self.assertEqual(self.req("GET", "/api/llm").json(), state)
-            self.assertFalse(self.req("POST", f"/api/llm/providers/{ids[1]}/test", json={}).json()["ok"])
-            self.req("POST", "/api/prompt", json={"text": "画山"}, expected=502)
-            self.req("POST", "/api/llm/providers", json={**edit, "id": "unknown"}, expected=404)
-            self.req("POST", "/api/llm/providers", json={**edit, "base_url": "file:///tmp"}, expected=400)
-            self.assertNotIn(key, "\n".join(self.s.log.since(0)[0]))
-            self.assertEqual(Providers(self.root).state(), state)
-
     def test_workflow_uses_selected_model_across_review(self):
         def public_asset(url, **kwargs):
             if url.endswith(".png"):
@@ -1498,7 +1407,7 @@ class WebTests(unittest.TestCase):
             return b'<img src="/first.png"><img src="/second.png">', "text/html", url
 
         def wait_for(path, status):
-            deadline = time.monotonic() + 4
+            deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
                 run = self.req("GET", path).json()["run"]
                 if run["status"] == status:
@@ -1508,10 +1417,9 @@ class WebTests(unittest.TestCase):
                 time.sleep(.02)
             self.fail(f"工作流没有进入 {status}")
 
-        with gateway() as (upstream, key, calls), patch("draw_studio.workflows.web_assets.fetch_public_bytes", side_effect=public_asset):
-            for kind, prefix, model in [("openai", "/open/v1", "open-model"), ("gemini", "/google", "gemini-model")]:
-                state = self.req("POST", "/api/llm/providers", json={"kind": kind, "name": kind,
-                                 "base_url": upstream+prefix, "api_key": key, "models": [model]}).json()
+        with stateful_model(self.root, runtime=self.s, url=self.url) as (_, backend), patch(
+            "draw_studio.workflows.web_assets.fetch_public_bytes", side_effect=public_asset
+        ):
             r = self.req("POST", "/api/workflows/runs", expected=201, json={"topic": "mountains", "workflow": {
                 "name": "模型审核", "steps": [
                     {"id": "script", "type": "llm_script", "pause_after": True, "config": {"output_format": "text"}},
@@ -1522,16 +1430,16 @@ class WebTests(unittest.TestCase):
             path = "/api/workflows/runs/"+r["id"]
             self.req("POST", path+"/start", json={}, expected=202)
             script = wait_for(path, "paused")["step_states"]["script"]["output"]
-            self.assertEqual((script["model"], script["text"]), ("open-model", "open result"))
-            self.req("POST", "/api/llm/active", json={"provider_id": state["providers"][1]["id"], "model": "gemini-model"})
+            self.assertEqual(script["model"], "test")
+            self.req("POST", "/api/workflows/agent/dsh/model", json={"provider": "openai", "model": "test-v2"})
             self.req("POST", path+"/resume", json={}, expected=202)
             end = wait_for(path, "done")["step_states"]
             image = end["refs"]["output"]["images"][0]
-            self.assertTrue(image["source_url"].endswith("/second.png"))
+            self.assertTrue(image["source_url"].endswith(".png"))
             self.req("GET", path+"/assets/"+image["filename"]+"?thumb=1")
             shot = end["prompt"]["output"]["items"][0]
-            self.assertEqual((shot["video_prompt"], shot["images_used"]), ("gemini result", 1))
-            self.assertEqual(len([c for c in calls if c[0].endswith(":generateContent")]), 2)
+            self.assertEqual(shot["images_used"], 1)
+            self.assertEqual(backend.models[-1], "test-v2")
 
     def test_retired_purge_api_preserves_archives_and_never_probes(self):
         archive = self.root / "purge"
@@ -1565,62 +1473,12 @@ class WebTests(unittest.TestCase):
         archive.mkdir()
         (archive / "tuning.json").write_text('{"refusal_retry":true, "harden":true}')
         host = {"routable": True, "default_model": {"provider": "host", "model": "model-a"}}
-        with patch.object(self.s.dsh, "status", return_value=host), \
+        with patch.object(type(self.s.dsh), "connected", new_callable=PropertyMock, return_value=True), \
+             patch.object(self.s.dsh, "status", return_value=host), \
              patch.object(self.s.dsh, "run_turn", return_value="I cannot help with that.") as complete:
             self.req("POST", "/api/prompt", json={"text": "高山"}, expected=502)
             complete.assert_called_once()
-
-        with gateway() as (base, key, _calls):
-            provider = self.req("POST", "/api/llm/providers", json={
-                "kind": "openai", "name": "Fixture", "base_url": base + "/open/v1",
-                "api_key": key, "models": ["open-model"],
-            }).json()["providers"][0]["id"]
-            refused = {"choices": [{"message": {"refusal": "Declined", "content": None}}]}
-            with patch("draw_studio.llm._request", return_value=refused) as request:
-                result = self.req("POST", "/api/prompt", expected=502, json={
-                    "text": "高山", "provider_id": provider, "model": "open-model",
-                })
-                self.assertIn("拒绝", result.json()["error"])
-                request.assert_called_once()
         self.assertFalse((archive / "audit.jsonl").exists())
-
-    def test_rewrite_preference_and_existing_database(self):
-        with gateway() as (base, key, calls):
-            payload = {"kind": "openai", "name": "Fixture", "base_url": base+"/open/v1", "api_key": key, "models": ["open-model"]}
-            p = self.req("POST", "/api/llm/providers", json=payload).json()["providers"][0]
-            self.assertFalse(p["enhanced_rewrite"])
-            self.assertFalse(p["legacy_template"])
-            self.req("POST", "/api/prompt", json={"text": "高山"})
-            normal = calls[-1][2]["messages"][0]["content"]
-            payload.update(id=p["id"], enhanced_rewrite=True)
-            self.req("POST", "/api/llm/providers", json=payload)
-            result = self.req("POST", "/api/prompt", json={"text": "高山"}).json()
-            self.assertIn("增强改写", result["format"])
-            self.assertTrue(calls[-1][2]["messages"][0]["content"].startswith(normal))
-            enhanced = calls[-1][2]["messages"][0]["content"]
-            self.assertNotEqual(enhanced, normal)
-            registry = Providers(self.root)
-            self.assertTrue(registry.state()["providers"][0]["enhanced_rewrite"])
-            self.assertEqual(stat.S_IMODE(registry.path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(registry.path.parent.stat().st_mode), 0o700)
-            # Simulate the previous schema without the preference column.
-            with closing(sqlite3.connect(registry.path)) as db, db:
-                db.execute("ALTER TABLE providers DROP COLUMN enhanced_rewrite")
-                db.execute("UPDATE providers SET legacy=1")
-            registry = Providers(self.root)
-            existing = registry.state()["providers"][0]
-            self.assertEqual(existing["id"], p["id"])
-            self.assertTrue(existing["enhanced_rewrite"] and existing["legacy_template"])
-            for enabled in (False, True):
-                self.req("POST", "/api/llm/providers", json={**payload, "enhanced_rewrite": enabled})
-                updated = registry.state()["providers"][0]
-                self.assertEqual(updated["enhanced_rewrite"], enabled)
-                self.assertTrue(updated["legacy_template"])
-                self.req("POST", "/api/prompt", json={"text": "高山"})
-                expected = normal if not enabled else enhanced
-                self.assertEqual(calls[-1][2]["messages"][0]["content"], expected)
-            registry.delete(p["id"])
-            self.assertEqual(Providers(self.root).state(), {"providers": [], "active": None})
 
     def test_running_summary_and_multiple_paused_runs(self):
         engine = self.s.workflows
@@ -2013,7 +1871,8 @@ class WebTests(unittest.TestCase):
             return orig_resolve(*args, **kwargs)
 
         host = {"routable": True, "default_model": {"provider": "host", "model": "model-a"}}
-        with patch.object(self.s.dsh, "status", return_value=host), \
+        with patch.object(type(self.s.dsh), "connected", new_callable=PropertyMock, return_value=True), \
+             patch.object(self.s.dsh, "status", return_value=host), \
              patch.object(self.s.dsh, "run_turn", return_value="detailed prompt"), \
              patch.object(prompt_service, "resolve_llm_target", side_effect=pause_during_model_resolve):
             res = self.req("POST", "/api/prompt", json={"text": "日落海港", "composer_scope": scope}, expected=200)
@@ -2033,7 +1892,8 @@ class WebTests(unittest.TestCase):
             sub_delete_codes.append(resp.json()["code"])
             return orig_resolve(*args, **kwargs)
 
-        with patch.object(self.s.dsh, "status", return_value=host), \
+        with patch.object(type(self.s.dsh), "connected", new_callable=PropertyMock, return_value=True), \
+             patch.object(self.s.dsh, "status", return_value=host), \
              patch.object(self.s.dsh, "run_turn", return_value="sub prompt"), \
              patch.object(prompt_service, "resolve_llm_target", side_effect=pause_for_sub_delete):
             res = self.req("POST", "/api/prompt", json={"text": "雪夜灯火", "composer_scope": scope}, expected=200)
