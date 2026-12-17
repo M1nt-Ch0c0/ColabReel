@@ -63,7 +63,9 @@ def is_plugin_outdated(plugin_version: str | None, *, min_version: str = MIN_PLU
 
 
 def _disconnect_error(mid_turn: bool = False, msg: str | None = None) -> HarnessError:
-    reason = "mid_turn_disconnect" if mid_turn else "host_offline"
+    if not mid_turn and not msg:
+        return host_disconnected_error()
+    reason = "mid_turn_disconnect" if mid_turn else "host_disconnected"
     default = "本轮连接中断，请重试" if mid_turn else "助手端还没连上"
     return HarnessError("host_disconnected", message=msg or default, details={"reason": reason})
 

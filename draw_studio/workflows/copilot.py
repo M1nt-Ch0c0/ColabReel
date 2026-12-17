@@ -22,7 +22,7 @@ from . import harness_paths
 from .agent_tools import EditorTools, editor_revision
 from .chat_images import prune_images, save_images
 from .composer_sessions import stage_composer
-from .harness_errors import HarnessError
+from .harness_errors import HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
 
 DRAFT_KEY = re.compile(r"wr_[a-f0-9]{32}")
@@ -31,7 +31,7 @@ AGENT_SESSION_KEY = re.compile(r"as_[a-f0-9]{32}")
 DRAFT_TTL_SECONDS = 7 * 86400
 _PERSISTED_ERROR_REASONS = frozenset({
     "session_archived", "session_blocked", "turn_blocked",
-    "question_expired", "host_offline", "mid_turn_disconnect",
+    "question_expired", "host_disconnected", "host_offline", "mid_turn_disconnect",
 })
 log = logging.getLogger(__name__)
 
@@ -498,7 +498,7 @@ def _resolve_model_for_turn(runtime) -> tuple[str | None, str | None, str, tuple
     """Prefer connected host active model; fall back to legacy Studio provider if configured."""
     dsh = getattr(runtime, "dsh", None)
     if dsh is None or not dsh.connected:
-        raise HarnessError("host_disconnected", message="助手端还没连上", details={"reason": "host_offline"})
+        raise host_disconnected_error()
     st = dsh.status(wait=False)
     dm = st.get("default_model") or {}
     if st.get("routable") and dm.get("provider") and dm.get("model"):

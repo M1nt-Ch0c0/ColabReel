@@ -398,10 +398,10 @@ def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplo
     assert err_conn.details["reason"] == "mid_turn_disconnect" and "没连上" not in err_conn.message
 
     with local_runtime(tmp_path) as rt:
-        # Offline host reports host_offline.
+        # Offline host reports host_disconnected.
         ed_off = EditorTools(rt, {"topic": "", "workflow": _wf()}, scope="wr_" + "1" * 32)
         ev_off = asyncio.run(_collect_turn(ed_off, "hi", None, None, "6" * 32))
-        assert ev_off[-1]["code"] == "host_disconnected" and ev_off[-1]["reason"] == "host_offline"
+        assert ev_off[-1]["code"] == "host_disconnected" and ev_off[-1]["reason"] == "host_disconnected"
 
         # Plugin < 1.3.1 emits compat warning and flags DshStatus.plugin_outdated.
         with caplog.at_level("WARNING"), stateful_model(tmp_path, runtime=rt) as _:
