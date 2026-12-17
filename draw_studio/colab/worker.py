@@ -342,8 +342,10 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
 
     torch.cuda.reset_peak_memory_stats()
     planner = _worker_module("image_offload")
-    text = 64 + max(len(prompt.encode()), len(negative.encode()) if cfg > 1 else 0)
-    shape = planner.ImageShape(width, height, tuple(im.size for im in refs), text, steps, cfg > 1)
+    # Conservative character-level upper bound on prompt tokens (avoids 3x-5x UTF-8 byte inflation on CJK).
+    text = 64 + len(prompt)
+    neg_text = 64 + len(negative) if cfg > 1 else 0
+    shape = planner.ImageShape(width, height, tuple(im.size for im in refs), text, steps, cfg > 1, neg_text=neg_text)
     image = planner.run(sys.modules[__name__], model_key, job, hf_token, shape, call_once)
 
     out_path = Path("/content/generated.png")

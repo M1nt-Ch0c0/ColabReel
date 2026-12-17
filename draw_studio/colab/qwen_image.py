@@ -40,18 +40,22 @@ def stages(shape, profile, variant):
         ref_pixels.append(max(32, round(w * scale / 32) * 32) * max(32, round(h * scale / 32) * 32))
     pixels = shape.width * shape.height
     vision = sum(ref_pixels) // 1024
-    prefix = shape.text + vision + sum(ref_pixels) // 256
+    ref_latents = sum(ref_pixels) // 256
+    # `repeat_interleave` expands each vision slot in place into 4 latent tokens rather than concatenating.
+    prefix = shape.text + ref_latents
+    neg_text = shape.text if shape.neg_text is None else shape.neg_text
+    neg_prefix = neg_text + ref_latents
     denoiser = components["transformer"]
     hidden, layers = denoiser.hidden or _QWEN21_WIDTH, denoiser.layers or 32
-    kv = (1 + shape.guidance) * layers * 2 * prefix * hidden * 2 / GIB if variant != "kv-0" else 0.
+    kv_tokens = prefix + (neg_prefix if shape.guidance else 0)
+    kv = layers * 2 * kv_tokens * hidden * 2 / GIB if variant != "kv-0" else 0.
     encoder = components["text_encoder"]
     enc_temp = 2. + (shape.text + vision) * (encoder.hidden or _QWEN21_WIDTH) * 2 * ((encoder.layers or 36) + 13) / GIB
     stages = [Stage("encode", "text_encoder", enc_temp)]
     if shape.refs:
-        stages.append(Stage("vae_encode", "vae", 1.5 + max(ref_pixels) * 4096 / GIB, ("text_encoder",)))
+        stages.append(Stage("vae_encode", "vae", 1.5 + max(ref_pixels) * 4096 / GIB))
     rows = prefix + math.ceil(pixels / 256)
-    stages.append(Stage("denoise", "transformer", 2. + rows * hidden * 2 * 16 / GIB + kv,
-                        ("vae",) if shape.refs else ()))
+    stages.append(Stage("denoise", "transformer", 2. + rows * hidden * 2 * 16 / GIB + kv))
     # The upstream pipeline retains both CFG caches through the final VAE decode.
     stages.append(Stage("decode", "vae", 1.5 + pixels * 4096 / GIB + kv))
     return stages
