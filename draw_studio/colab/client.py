@@ -46,7 +46,12 @@ from colab_cli.state import SessionState, StateStore
 from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..network.routes import ProxyTransport, RouteSnapshot
-from ..network.transport import RoutedSessionMixin, default_ca_bundle, ensure_route_allowed
+from ..network.transport import (
+    RoutedSessionMixin,
+    default_ca_bundle,
+    ensure_route_allowed,
+    is_socks_ruleset_error,
+)
 from .jupyter_transport import (
     KernelConnectionLostError,
     REMOTE_JOB_STATUS_PATH,
@@ -203,11 +208,7 @@ class _RoutedAuthorizedSession(RoutedSessionMixin, AuthorizedSession):
 
 
 def _is_socks_ruleset_error(exc: BaseException) -> bool:
-    for err in _iter_exceptions(exc):
-        msg = str(err).lower()
-        if "0x02" in msg or "connection not allowed by ruleset" in msg:
-            return True
-    return False
+    return is_socks_ruleset_error(exc)
 
 
 def _is_transient_network_error(exc: BaseException) -> bool:

@@ -215,8 +215,8 @@ class Studio:
     def remove_ref(self, ref_id: str) -> bool:
         return references.remove_ref(self, ref_id)
 
-    def set_ref(self, slot: str, data: bytes, source: str) -> None:
-        references.set_ref(self, slot, data, source)
+    def set_ref(self, slot: str, data: bytes, source: str) -> str:
+        return references.set_ref(self, slot, data, source)
 
     def clear_ref(self, slot: str) -> None:
         references.clear_ref(self, slot)

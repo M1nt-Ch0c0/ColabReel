@@ -203,38 +203,41 @@ def _resolve_item_blob_locked(studio, rid: str, blob_name: object = None) -> Pat
 
 
 def ref_file(studio, slot: str) -> Path:
-    if slot == "last":
-        meta = refs_meta(studio)
-        last_info = meta.get("last") if isinstance(meta.get("last"), dict) else {}
-        bname = _valid_blob_name(last_info.get("blob"))
-        if bname:
-            bp = studio.refs_dir / bname
-            if bp.exists():
-                return bp
-        return _legacy_ref_file(studio, "last")
-    items = _ref_items_with_blobs_locked(studio)
-    if items:
-        p = _resolve_item_blob_locked(studio, items[0]["id"], items[0].get("blob"))
-        if p is not None and p.exists():
-            return p
-    return _legacy_ref_file(studio, "first")
+    with studio._lock:
+        if slot == "last":
+            meta = refs_meta(studio)
+            last_info = meta.get("last") if isinstance(meta.get("last"), dict) else {}
+            bname = _valid_blob_name(last_info.get("blob"))
+            if bname:
+                bp = studio.refs_dir / bname
+                if bp.exists():
+                    return bp
+            return _legacy_ref_file(studio, "last")
+        items = _ref_items_with_blobs_locked(studio)
+        if items:
+            p = _resolve_item_blob_locked(studio, items[0]["id"], items[0].get("blob"))
+            if p is not None and p.exists():
+                return p
+        return _legacy_ref_file(studio, "first")
 
 
 def ref_item_file(studio, ref_id: str) -> Path | None:
     rid = str(ref_id or "").strip()
     if rid == "legacy":
-        f = _legacy_ref_file(studio, "first")
-        return f if f.exists() else None
+        with studio._lock:
+            f = _legacy_ref_file(studio, "first")
+            return f if f.exists() else None
     if not _REF_ID_RE.fullmatch(rid):
         return None
-    meta = refs_meta(studio)
-    raw_items = meta.get("items")
-    if isinstance(raw_items, list):
-        for it in raw_items:
-            if isinstance(it, dict) and str(it.get("id") or "").strip() == rid:
-                return _resolve_item_blob_locked(studio, rid, it.get("blob"))
-    p = ref_item_path(studio, rid)
-    return p if p.exists() else None
+    with studio._lock:
+        meta = refs_meta(studio)
+        raw_items = meta.get("items")
+        if isinstance(raw_items, list):
+            for it in raw_items:
+                if isinstance(it, dict) and str(it.get("id") or "").strip() == rid:
+                    return _resolve_item_blob_locked(studio, rid, it.get("blob"))
+        p = ref_item_path(studio, rid)
+        return p if p.exists() else None
 
 
 def read_last_ref_bytes(studio) -> bytes | None:
@@ -605,7 +608,7 @@ def remove_ref(studio, ref_id: str) -> bool:
     return True
 
 
-def set_ref(studio, slot: str, data: bytes, source: str) -> None:
+def set_ref(studio, slot: str, data: bytes, source: str) -> str:
     now = time.time()
     # Stage payload bytes (write + fsync) into refs_dir outside studio._lock.
     staged: Path | None = stage_bytes(
@@ -614,6 +617,7 @@ def set_ref(studio, slot: str, data: bytes, source: str) -> None:
         prefix=".last_frame-" if slot == "last" else ".ref-set-",
     )
     old_blob_to_remove: Path | None = None
+    committed_id = ""
     try:
         with studio._lock:
             if slot == "last":
@@ -662,6 +666,7 @@ def set_ref(studio, slot: str, data: bytes, source: str) -> None:
                     if promoted_path is not None:
                         promoted_path.unlink(missing_ok=True)
                     raise
+                committed_id = rid
                 if old_bname and old_bname != new_bname:
                     old_blob_to_remove = studio.refs_dir / old_bname
     finally:
@@ -670,6 +675,7 @@ def set_ref(studio, slot: str, data: bytes, source: str) -> None:
     if old_blob_to_remove is not None:
         old_blob_to_remove.unlink(missing_ok=True)
     studio.log(f"已设置{'尾帧' if slot == 'last' else '参考图 / 首帧'}（{source}，{len(data) // 1024} KB）")
+    return committed_id
 
 
 def clear_ref(studio, slot: str) -> None:
@@ -756,7 +762,7 @@ def use_round(studio, rid: str, slot: str = "first", append: bool = False, prepe
             raise ValueError("视频作品已移除，请重新选择") from exc
         return
     if not found or found[0] != "image":
-        raise RuntimeError("只能把图片作品设为参考图或首尾帧")
+        raise ValueError("只能把图片作品设为参考图或首尾帧")
     try:
         data = found[1].read_bytes()
     except FileNotFoundError as exc:

@@ -121,7 +121,7 @@ class Runtime:
         self.studio.recover()
         self.dsh.start_async()
 
-    def shutdown(self, *, drain_timeout: float = 8.0) -> None:
+    def shutdown(self, *, drain_timeout: float = 8.0, external_writers_alive: tuple[str, ...] = ()) -> None:
         # Strict teardown order:
         # 0. Stop admission & broadcast cancel to active runs/turns/jobs immediately.
         # 1. Shut down harness sessions -> drain DSH -> finish draining unblocked session workers
@@ -287,6 +287,9 @@ class Runtime:
                             still_alive.append("workflow_engine")
                         if studio_err is not None:
                             still_alive.append(f"studio({type(studio_err).__name__})")
+                        for writer in external_writers_alive:
+                            if writer and writer not in still_alive:
+                                still_alive.append(writer)
                         if not still_alive:
                             detached = self.workflows.detach_harness()
                             if detached is False:
@@ -353,7 +356,6 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
                 except (sqlite3.Error, OSError) as exc:
                     s.log(f"助手草稿对话未能清理 ({type(exc).__name__})")
                 try:
-                    s.harness_store.prune_telemetry()
                     s.harness_store.prune_expired(
                         active_keys=s.harness_sessions.active_keys(),
                         is_saved_run=_is_saved_run,
@@ -372,13 +374,21 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
             await asyncio.to_thread(cleaner.join, 30.0)
             cleaner_alive = cleaner.is_alive()
             try:
-                await asyncio.to_thread(s.shutdown)
+                if cleaner_alive:
+                    try:
+                        shutdown_params = inspect.signature(s.shutdown).parameters
+                    except (TypeError, ValueError):
+                        shutdown_params = {}
+                    if "external_writers_alive" in shutdown_params:
+                        await asyncio.to_thread(s.shutdown, external_writers_alive=("housekeeping",))
+                    else:
+                        release_lock = False
+                        raise ShutdownDrainError("关闭超时，后台清理线程仍未退出")
+                else:
+                    await asyncio.to_thread(s.shutdown)
             except ShutdownDrainError:
                 release_lock = False
                 raise
-            if cleaner_alive:
-                release_lock = False
-                raise ShutdownDrainError("关闭超时，后台清理线程仍未退出")
     finally:
         if release_lock:
             owner.close()

@@ -49,6 +49,10 @@ _extract_json_object = extract_json_object
 _pending_step = pending_step
 
 
+class RunNotFound(ValueError):
+    """Raised when a workflow run ID does not exist."""
+
+
 class WorkflowEngine:
     """Thin façade coordinating workflow definitions, persistent runs, and DAG execution."""
 
@@ -263,7 +267,7 @@ class WorkflowEngine:
             if "if_revision" in body:
                 self._check_revision_locked(run_id, run, body["if_revision"])
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             removed = apply_run_config_patch(run, body)
             self._write_run_locked(run)
             if removed and self.harness_store:
@@ -312,7 +316,7 @@ class WorkflowEngine:
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             if self._active_run_id == run_id:
                 raise StateConflict("请等待工作流暂停后再上传素材")
             if step_id and not any(
@@ -326,12 +330,12 @@ class WorkflowEngine:
             try:
                 staged_tmp = stage_uploaded_asset(self._repo, run_id, data, fname)
             except FileNotFoundError as exc:
-                raise ValueError("运行记录不存在") from exc
+                raise RunNotFound("运行记录不存在") from exc
             # Phase 3: reacquire _lock, revalidate, atomically replace staged file, and commit run.json if attached.
             with self._lock:
                 run = self._read_run_locked(run_id)
                 if not run:
-                    raise ValueError("运行记录不存在")
+                    raise RunNotFound("运行记录不存在")
                 if self._active_run_id == run_id:
                     raise StateConflict("请等待工作流暂停后再上传素材")
                 entry, dirty = publish_uploaded_asset(
@@ -371,7 +375,7 @@ class WorkflowEngine:
                 raise StateConflict("工作流正在运行，请先暂停再修改步骤输出")
             run = self._read_run_locked(run_id)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             stamped = apply_step_output_patch(
                 run, step_id, output_patch, has_harness_store=self.harness_store is not None
             )
@@ -403,7 +407,7 @@ class WorkflowEngine:
             if if_revision is not None:
                 self._check_revision_locked(run_id, run, if_revision)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             previous_run = copy.deepcopy(run)
             graph, scope, action = plan_run_start(
                 run,
@@ -450,7 +454,7 @@ class WorkflowEngine:
         with self._lock:
             run = self._read_run_locked(run_id)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             if self._active_run_id == run_id:
                 self._cancel_event.set()
                 self._append_log_locked(run, "已收到终止信号，正在停止当前步骤…")

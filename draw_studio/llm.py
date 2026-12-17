@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -461,6 +462,20 @@ def _parts(content: Any, kind: str) -> list[dict]:
     return parts
 
 
+_OPENAI_COMPLETION_TOKENS_MODEL_RE = re.compile(
+    r"^(?:o[134](?:$|[-._\d])|gpt-5(?:$|[-._\d]))",
+    re.IGNORECASE,
+)
+
+
+def _uses_max_completion_tokens(base_url: str, model: str) -> bool:
+    host = (urlsplit(base_url).hostname or "").lower()
+    if host == "api.openai.com" or host.endswith(".openai.azure.com"):
+        return True
+    leaf = str(model or "").strip().rsplit("/", 1)[-1]
+    return bool(_OPENAI_COMPLETION_TOKENS_MODEL_RE.match(leaf))
+
+
 def chat(
     p: Provider,
     model: str,
@@ -477,7 +492,7 @@ def chat(
     if p.kind == "openai":
         path = "/chat/completions"
         payload: dict[str, Any] = {"model": model, "messages": messages}
-        if urlsplit(p.base).hostname == "api.openai.com":
+        if _uses_max_completion_tokens(p.base, model):
             payload["max_completion_tokens"] = max_tokens
         else:
             payload["max_tokens"] = max_tokens

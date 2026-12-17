@@ -4,6 +4,7 @@ from typing import Literal
 from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from ..errors import StateConflict
 from ..generation.catalog import DEFAULTS
 from ..generation.masked_edit import source_image
 from ..workflows.harness_errors import HarnessError
@@ -160,5 +161,7 @@ def rewrite(body: Rewrite, s: State):
             if body.edit_source_id and body.mode == "image":
                 options.update(editing=True, override_images=[("局部改图原图", source_image(s.store, body.edit_source_id))])
             return s.studio.write_prompt_rich(text, **options)
+    except StateConflict:
+        raise
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc

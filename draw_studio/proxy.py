@@ -22,10 +22,12 @@ from .network.transport import (
     RouteTransport,
     build_session,
     is_local_or_private_host,
+    is_socks_ruleset_error,
     parse_bypass_list,
     proxies_for_url,
     should_bypass_url,
     system_route_snapshot,
+    validate_proxy_url,
 )
 
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
@@ -64,18 +66,19 @@ class Route:
         if not isinstance(self.url, str):
             raise ValueError("请输入有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址")
         try:
+            validate_proxy_url(self.url)
             u = urlsplit(self.url)
             port = u.port
             valid = (
                 u.scheme in {"http", "https", "socks5", "socks5h"}
-                and u.hostname
+                and bool(u.hostname)
                 and (port is None or 1 <= port <= 65535)
                 and u.path in ("", "/")
                 and not u.query
                 and not u.fragment
                 and not any(ch.isspace() or ord(ch) < 32 for ch in self.url)
             )
-        except ValueError:
+        except (ValueError, requests.exceptions.InvalidProxyURL):
             valid = False
         if not valid:
             raise ValueError("请输入有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址")
@@ -470,12 +473,14 @@ class ProxyProfiles:
                         if not (re.fullmatch(r"[A-Z]{2}", loc) and re.fullmatch(r"[A-Z0-9]{3,6}", colo)):
                             loc, colo, error = "", "", "代理测试响应格式无效"
         except requests.RequestException as exc:
-            msg = str(exc)
-            if "0x02" in msg or "Connection not allowed by ruleset" in msg:
+            if is_socks_ruleset_error(exc):
                 error = "代理拒绝连接（0x02: ruleset，可能是并发连接数达到上限或规则限制）"
             elif _in_docker() and _is_loopback_url(route.url):
                 error = "代理连接失败：Docker 容器内不能用 127.0.0.1/localhost 访问宿主机代理，请改用宿主机网关地址（如 host.docker.internal 或网桥 IP）"
-            elif urlsplit(route.url).scheme.lower() == "socks5":
+            elif (
+                urlsplit(route.url).scheme.lower() == "socks5"
+                and not isinstance(exc, requests.exceptions.SSLError)
+            ):
                 error = "代理连接失败或超时：socks5:// 会在本机解析 DNS（在 Clash Fake-IP 或 DNS 污染环境下易超时），建议改用 socks5h:// 由代理端解析，并核对地址、端口与凭据"
             else:
                 error = "代理连接失败或超时，请检查地址与凭据"
