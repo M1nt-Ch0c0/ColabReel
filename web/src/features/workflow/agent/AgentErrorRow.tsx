@@ -30,7 +30,8 @@ export function resolveDisconnectReason(
   { code, rawReason, hasToolsOrAnswer, recovered }: { code: unknown; rawReason?: string; hasToolsOrAnswer: boolean; recovered: boolean },
 ): string | undefined {
   if (code !== 'host_disconnected') return rawReason
-  const isMidTurn = rawReason === 'mid_turn_disconnect' || (rawReason !== 'host_offline' && hasToolsOrAnswer)
+  const isMidTurn = rawReason === 'mid_turn_disconnect'
+    || (rawReason !== 'host_offline' && rawReason !== 'host_disconnected' && hasToolsOrAnswer)
   return isMidTurn ? (recovered ? 'mid_turn_reconnected' : 'mid_turn_disconnect') : (recovered ? 'host_reconnected' : rawReason)
 }
 

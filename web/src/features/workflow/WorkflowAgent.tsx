@@ -106,19 +106,25 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     preview: session.preview, activeKey: session.activeKey, scopeKey,
     carriedChat: binding.carriedChat, exchanges: state.exchanges,
   }), [binding.carriedChat, scopeKey, session.activeKey, session.preview, state.exchanges])
+  const baseExchanges = useMemo(
+    () => (session.preview ? session.preview.exchanges : [...carriedRows, ...state.exchanges]),
+    [carriedRows, session.preview, state.exchanges],
+  )
   const activeToken = editorTokenKey(captureEditorToken(binding))
   const activePendingAction = binding.pendingAction ?? binding.carriedChat?.pendingAction ?? null
+  const pendingActionVisible = !session.preview && !!activePendingAction
+    && snapshotFingerprint(binding.editor) === activePendingAction.fingerprint
+  const pendingToken = pendingActionVisible ? activeToken : ''
   const displayExchanges = useMemo(() => {
-    const baseList = session.preview ? session.preview.exchanges : [...carriedRows, ...state.exchanges]
-    if (session.preview || !activePendingAction) return baseList
-    const liveFp = snapshotFingerprint(binding.editor)
-    if (liveFp !== activePendingAction.fingerprint) return baseList
-    return baseList.map(row => (
-      row.id === activePendingAction.exchangeId && !row.action
-        ? { ...row, action: activePendingAction.action, editorToken: activeToken }
-        : row
-    ))
-  }, [activePendingAction, activeToken, binding.editor, carriedRows, session.preview, state.exchanges])
+    if (!pendingActionVisible || !activePendingAction) return baseExchanges
+    let changed = false
+    const next = baseExchanges.map(row => {
+      if (row.id !== activePendingAction.exchangeId || row.action) return row
+      changed = true
+      return { ...row, action: activePendingAction.action, editorToken: pendingToken }
+    })
+    return changed ? next : baseExchanges
+  }, [activePendingAction, baseExchanges, pendingActionVisible, pendingToken])
   const carriedIdSet = useMemo(() => new Set(carriedRows.map(row => row.id)), [carriedRows])
 
   const ops = useAgentOperations({
