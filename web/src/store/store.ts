@@ -983,6 +983,7 @@ export function assistantComposerContext(): ComposerContext {
     ...common, mode: 'image', engine: d.engine, model: d.model.trim().slice(0, 160), chain: d.chain,
     has_image: d.useRef || !!d.editMask,
     mask_id: d.maskId && MASK_ID_RE.test(d.maskId) ? d.maskId : null,
+    ...(d.editMask && !d.maskId ? { has_local_mask: true } : {}),
     comfy,
     custom_transformer_repo: isRepositoryId(ggufRepo) ? ggufRepo : '',
     custom_transformer_file: d.ggufFile.trim().slice(0, 200),
@@ -998,7 +999,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
   if (!applies()) return false
   const mask = changes.mask_id ? await api.wf.mask(changes.mask_id) : undefined
   if (!applies()) return false
-  const { draft, patchDraft } = useStore.getState()
+  const { draft, cfg, patchDraft } = useStore.getState()
   const patch: Partial<Draft> = {}
   for (const field of ['prompt', 'idea', 'negative'] as const) {
     if (typeof changes[field] === 'string') patch[field] = changes[field]
@@ -1009,11 +1010,34 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
   if (changes.seed != null) patch.seed = String(changes.seed)
   if (changes.loras) patch.loras = changes.loras.map(row => ({ ...row, revision: row.revision ?? undefined, scale: row.scale ?? 1 }))
   if (workspace === 'image') {
+    const hasDiffusersField = typeof changes.model === 'string'
+      || changes.custom_transformer_repo != null
+      || changes.custom_transformer_file != null
     if (typeof changes.model === 'string') patch.model = changes.model
     if (changes.engine) patch.engine = changes.engine
-    if (changes.comfy) Object.assign(patch, comfyDraftFields({ ...comfyPayload(draft), ...Object.fromEntries(
-      Object.entries(changes.comfy).filter(([, value]) => value != null),
-    ) }))
+    else if (hasDiffusersField && !changes.comfy) patch.engine = 'diffusers'
+    else if (changes.comfy && !hasDiffusersField) patch.engine = 'comfyui'
+    if (changes.comfy || (patch.engine === 'comfyui' && draft.engine !== 'comfyui')) {
+      const baseComfy = draft.engine === 'comfyui'
+        ? comfyPayload(draft)
+        : (() => {
+            const tplId = changes.comfy?.template || EMPTY_DRAFT.comfyTemplate
+            const tpl = cfg?.comfy.templates.find(t => t.id === tplId) ?? cfg?.comfy.templates[0]
+            return {
+              template: tpl?.id || tplId,
+              diffusion: '',
+              text_encoder: tpl?.defaults.text_encoder || '',
+              vae: tpl?.defaults.vae || '',
+              sampler: tpl?.defaults.sampler || EMPTY_DRAFT.comfySampler,
+              scheduler: tpl?.defaults.scheduler || EMPTY_DRAFT.comfyScheduler,
+              clip_type: tpl?.clip_type,
+              denoise: undefined,
+            }
+          })()
+      Object.assign(patch, comfyDraftFields({ ...baseComfy, ...Object.fromEntries(
+        Object.entries(changes.comfy ?? {}).filter(([, value]) => value != null),
+      ) }))
+    }
     if (changes.custom_transformer_repo != null) patch.ggufRepo = changes.custom_transformer_repo
     if (changes.custom_transformer_file != null) patch.ggufFile = changes.custom_transformer_file
     if (changes.chain != null) patch.chain = changes.chain

@@ -1011,6 +1011,409 @@ class ToolUpgradeTests(unittest.TestCase):
             self.assertIn("Active mode: I2VA", materials["tasks"][0]["guide"])
             self.assertIn("<Picture 1> (from [Shot 1]) is fully referenced", materials["tasks"][0]["guide"])
 
+    # ── #143: studio_edit_workflow batch error diagnostics ──────────────
+
+    def test_edit_workflow_batch_error_reports_index_op_fields_and_hint(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            wf_tools = EditorTools(
+                runtime,
+                {"workflow": {"name": "Batch", "steps": [{"id": "s1", "type": "asset_input", "name": "输入", "config": {}}]}, "topic": ""},
+                workspace="workflow",
+            )
+            # 1. Wrong field on rename_workflow at index 1 reports index, op, field, and allowed keys.
+            err_field = self.assert_code("invalid_argument", wf_tools.call, "studio_edit_workflow", {
+                "operations": [
+                    {"op": "set_topic", "text": "雨夜拉面"},
+                    {"op": "rename_workflow", "text": "错误字段名"},
+                ],
+            })
+            self.assertEqual(err_field.details.get("operation_index"), 1)
+            self.assertEqual(err_field.details.get("op"), "rename_workflow")
+            self.assertEqual(err_field.details.get("fields"), ["text"])
+            self.assertIn("operations[1]", err_field.details.get("reason", ""))
+            self.assertIn("name", err_field.details.get("hint", ""))
+
+            # 2. Unknown op at index 1 lists allowed operations in hint.
+            err_op = self.assert_code("invalid_argument", wf_tools.call, "studio_edit_workflow", {
+                "operations": [{"op": "set_topic", "text": "ok"}, {"op": "bogus_op"}],
+            })
+            self.assertEqual(err_op.details.get("operation_index"), 1)
+            self.assertEqual(err_op.details.get("op"), "bogus_op")
+            self.assertEqual(err_op.details.get("fields"), ["op"])
+            self.assertIn("rename_workflow", err_op.details.get("hint", ""))
+
+            # 3. Non-dict item at index 0 and bare ValueError at index 1 both carry index context.
+            err_non_dict = self.assert_code("invalid_argument", wf_tools.call, "studio_edit_workflow", {
+                "operations": ["not-an-object"],
+            })
+            self.assertEqual(err_non_dict.details.get("operation_index"), 0)
+            self.assertIn("operations[0]", err_non_dict.details.get("reason", ""))
+
+            err_val = self.assert_code("invalid_argument", wf_tools.call, "studio_edit_workflow", {
+                "operations": [{"op": "set_topic", "text": "ok"}, {"op": "move_step", "step_id": "s1"}],
+            })
+            self.assertEqual(err_val.details.get("operation_index"), 1)
+            self.assertEqual(err_val.details.get("op"), "move_step")
+            self.assertEqual(err_val.details.get("step_id"), "s1")
+            self.assertEqual(err_val.details.get("fields"), ["operations[1]"])
+            self.assertIn("operations[1]", err_val.details.get("reason", ""))
+
+            # 4. not_found preserves machine-readable step_not_found reason while adding operation_index & op.
+            err_missing = self.assert_code("not_found", wf_tools.call, "studio_edit_workflow", {
+                "operations": [{"op": "set_topic", "text": "ok"}, {"op": "update_step", "step_id": "missing", "name": "X"}],
+            })
+            self.assertEqual(err_missing.details.get("reason"), "step_not_found")
+            self.assertEqual(err_missing.details.get("operation_index"), 1)
+            self.assertEqual(err_missing.details.get("op"), "update_step")
+            self.assertEqual(err_missing.details.get("step_id"), "missing")
+
+    # ── #144: llm_script independent timeout + periodic progress ──────
+
+    def test_llm_script_independent_timeout_and_periodic_progress(self):
+        from draw_studio.workflows import copilot as copilot_mod
+        from draw_studio.workflows.dsh_daemon import TURN_IDLE_SECONDS
+        from draw_studio.workflows.prompt_rules import PromptConversation
+        from draw_studio.workflows.steps import script as script_mod
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            wf = normalize_workflow_def({
+                "name": "Long Script",
+                "steps": [{"id": "script", "type": "llm_script", "name": "分镜", "config": {"scene_count": 4}}],
+            })
+            run = runtime.workflows.create_run({"workflow": wf, "topic": "深夜拉面馆"})
+            rid = run["id"]
+            seen: dict = {"timeouts": [], "progress": []}
+            orig_set_progress = runtime.workflows._set_step_progress
+
+            def record_progress(run_id, step_id, text):
+                seen["progress"].append(text)
+                orig_set_progress(run_id, step_id, text)
+
+            def slow_call_llm(messages, **kwargs):
+                seen["timeouts"].append(kwargs.get("timeout"))
+                conv = kwargs.get("conversation")
+                if conv and conv.on_progress:
+                    conv.on_progress("kimi-k3.1-pro", 1280)
+                time.sleep(0.14)
+                return json.dumps({
+                    "title": "拉面馆", "style_bible": "暖光胶片",
+                    "scenes": [{"index": 1, "title": "开场", "duration_s": 5, "keyframe_prompt": "猫"}],
+                }), "kimi-k3.1-pro"
+
+            with patch.object(script_mod, "LLM_SCRIPT_PROGRESS_INTERVAL_SECONDS", 0.04), \
+                 patch.object(runtime.workflows, "_set_step_progress", side_effect=record_progress), \
+                 patch.object(runtime.studio, "call_llm", side_effect=slow_call_llm):
+                out = script_mod.exec_llm_script(runtime.workflows, run, wf["steps"][0])
+
+            self.assertEqual(out["model"], "kimi-k3.1-pro")
+            self.assertEqual(seen["timeouts"], [script_mod.LLM_SCRIPT_TIMEOUT_SECONDS])
+            self.assertGreater(script_mod.LLM_SCRIPT_TIMEOUT_SECONDS, 180)
+            self.assertTrue(
+                any("kimi-k3.1-pro" in msg and "1,280" in msg and "已耗时" in msg for msg in seen["progress"]),
+                seen["progress"],
+            )
+            # Heartbeat must be fully stopped before returning so later status writes are never clobbered.
+            count_after = len(seen["progress"])
+            time.sleep(0.08)
+            self.assertEqual(len(seen["progress"]), count_after)
+
+            # run_prompt_turn splits idle timeout vs total ceiling only for parallel_step workflow calls.
+            dsh_calls: list[dict] = []
+
+            def fake_run_turn(editor, key, turn_id, message, prior, on_event, cancel, **kwargs):
+                dsh_calls.append(kwargs)
+                on_event({"type": "session", "model": "kimi-k3.1-pro"})
+                on_event({"type": "text_delta", "text": "hello "})
+                on_event({"type": "text_delta", "text": "world"})
+                return "hello world"
+
+            events: list[tuple[str, int]] = []
+            with patch.object(runtime.dsh, "run_turn", side_effect=fake_run_turn):
+                conv_parallel = PromptConversation(
+                    rid, "workflow", "分镜", rid, "script", parallel_step=True,
+                    on_progress=lambda m, c: events.append((m, c)),
+                )
+                copilot_mod.run_prompt_turn(runtime, conv_parallel, "guide", "user", [], "init", timeout=600)
+                conv_nested = PromptConversation("cr_" + "1" * 32, "image", "改写", parallel_step=False)
+                copilot_mod.run_prompt_turn(runtime, conv_nested, "guide", "user", [], "init", timeout=180)
+
+            self.assertEqual(dsh_calls[0]["timeout_seconds"], TURN_IDLE_SECONDS)
+            self.assertEqual(dsh_calls[0]["max_seconds"], 600)
+            self.assertEqual(dsh_calls[1]["timeout_seconds"], 180)
+            self.assertEqual(dsh_calls[1]["max_seconds"], 180)
+            self.assertIn(("kimi-k3.1-pro", 11), events)
+
+    # ── #152: image assistant engine sync from model_registry SSOT ────
+
+    def test_image_assistant_derives_engine_from_model_registry_and_rejects_conflicts(self):
+        from draw_studio.colab.model_registry import model_engine
+
+        self.assertEqual(model_engine("qwen-2.1-bf16", mode="image"), "diffusers")
+        self.assertEqual(model_engine("Qwen/Qwen-Image-2.1", mode="image"), "diffusers")
+        self.assertEqual(model_engine("flux2-dev", mode="image"), "diffusers")
+        self.assertEqual(model_engine("comfyui:qwen-image-2.1/foo.gguf", mode="image"), "comfyui")
+        self.assertIsNone(model_engine("unknown/repo", mode="image"))
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            comfy_cfg = {
+                "template": "qwen-image-2.1",
+                "diffusion": "https://huggingface.co/owner/repo/resolve/main/diff.gguf",
+                "text_encoder": "https://huggingface.co/owner/repo/resolve/main/te.safetensors",
+                "vae": "https://huggingface.co/owner/repo/resolve/main/vae.safetensors",
+            }
+            comfy_composer = {
+                "mode": "image", "engine": "comfyui", "model": "qwen-2.1-bf16",
+                "prompt": "Neon alley", "comfy": comfy_cfg, "revision": "a" * 32,
+            }
+            tools = EditorTools(runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}},
+                                scope="cr_" + "a" * 32, workspace="image", composer=comfy_composer)
+
+            # 1. Invalid model must be rejected instead of silently ignored under comfyui.
+            self.assert_code("invalid_argument", tools.call, "studio_generation", {
+                "op": "edit_composer", "spec": {"model": "completely-invalid-model!!!"},
+            })
+
+            # 2. Setting a Diffusers model switches engine back to diffusers across patch, context, prepare & submit.
+            edited = tools.call("studio_generation", {"op": "edit_composer", "spec": {"model": "qwen-2.1-bf16"}})
+            self.assertEqual(edited["composer_patch"]["changes"]["engine"], "diffusers")
+            self.assertEqual(edited["composer_patch"]["changes"]["model"], "qwen-2.1-bf16")
+            ctx = tools.call("studio_read_context", {})
+            self.assertEqual((ctx["composer"]["engine"], ctx["composer"]["model"]), ("diffusers", "qwen-2.1-bf16"))
+            prep = tools.call("studio_generation", {"op": "prepare", "spec": {}})
+            self.assertEqual((prep["parameters"]["engine"], prep["parameters"]["model"]), ("diffusers", "qwen-2.1-bf16"))
+            submitted = tools.call("studio_generation", {"op": "submit_image", "idempotency_key": "switch-diff", "spec": {}})
+            self.assertEqual(submitted["operation"]["model"], "Qwen-Image-2.1 · BF16")
+
+            # 3. Direct prepare with model (no prior edit_composer) also switches engine to diffusers.
+            direct_tools = EditorTools(runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}},
+                                       scope="cr_" + "b" * 32, workspace="image", composer=comfy_composer)
+            direct_prep = direct_tools.call("studio_generation", {"op": "prepare", "spec": {"model": "flux2-dev"}})
+            self.assertEqual((direct_prep["parameters"]["engine"], direct_prep["parameters"]["model"]), ("diffusers", "flux2-dev"))
+
+            # 4. Reverse: setting comfy on a diffusers draft switches engine to comfyui.
+            diff_tools = EditorTools(runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}},
+                                     scope="cr_" + "c" * 32, workspace="image",
+                                     composer={"mode": "image", "engine": "diffusers", "model": "qwen-2.1-bf16",
+                                               "prompt": "Neon alley", "revision": "c" * 32})
+            rev = diff_tools.call("studio_generation", {"op": "edit_composer", "spec": {"comfy": comfy_cfg}})
+            self.assertEqual(rev["composer_patch"]["changes"]["engine"], "comfyui")
+            rev_prep = diff_tools.call("studio_generation", {"op": "prepare", "spec": {}})
+            self.assertEqual(rev_prep["parameters"]["engine"], "comfyui")
+
+            # 5. Explicit conflicts & unsupported GGUF custom_transformer_* rejected with hint.
+            for bad_spec in (
+                {"engine": "comfyui", "model": "qwen-2.1-bf16"},
+                {"engine": "diffusers", "comfy": {"sampler": "euler"}},
+                {"model": "qwen-2.1-bf16", "comfy": {"sampler": "euler"}},
+                {"model": "comfyui:qwen-image-2.1/diff.gguf"},
+                {"custom_transformer_repo": "unsloth/Qwen-Image-2.1-GGUF", "custom_transformer_file": "q.gguf"},
+                {"model": "flux2-dev", "custom_transformer_repo": "unsloth/Qwen-Image-2.1-GGUF"},
+            ):
+                err = self.assert_code("invalid_argument", diff_tools.call, "studio_generation", {
+                    "op": "edit_composer", "spec": bad_spec,
+                })
+                self.assertTrue(err.details.get("hint"))
+
+            # Specifying a GGUF-capable model from model_registry with custom_transformer_* succeeds,
+            # while explicitly passing empty model="" with custom_transformer_* resolves to default BF16 and is rejected.
+            gguf_ok = diff_tools.call("studio_generation", {
+                "op": "edit_composer",
+                "spec": {
+                    "model": "qwen-2.1-q5",
+                    "custom_transformer_repo": "unsloth/Qwen-Image-2.1-GGUF",
+                    "custom_transformer_file": "qwen-image-2.1-Q5_K_M.gguf",
+                },
+            })
+            self.assertEqual(gguf_ok["composer_patch"]["changes"]["engine"], "diffusers")
+            self.assertEqual(gguf_ok["composer_patch"]["changes"]["model"], "qwen-2.1-q5")
+            self.assert_code("invalid_argument", diff_tools.call, "studio_generation", {
+                "op": "edit_composer",
+                "spec": {"model": "", "custom_transformer_file": "qwen-image-2.1-Q5_K_M.gguf"},
+            })
+
+            # Switching comfyui -> diffusers -> fresh comfyui resets stale comfy sampler/denoise cleanly.
+            roundtrip = EditorTools(
+                runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}},
+                scope="cr_" + "7" * 32, workspace="image",
+                composer={"mode": "image", "engine": "comfyui", "model": "qwen-2.1-bf16", "prompt": "Neon",
+                          "comfy": {**comfy_cfg, "sampler": "heun", "scheduler": "karras", "denoise": 0.7}, "revision": "7" * 32},
+            )
+            roundtrip.call("studio_generation", {"op": "edit_composer", "spec": {"model": "qwen-2.1-bf16"}})
+            back = roundtrip.call("studio_generation", {
+                "op": "edit_composer",
+                "spec": {"comfy": {"diffusion": "https://huggingface.co/owner/repo/resolve/main/new.gguf"}},
+            })
+            self.assertEqual(back["composer_patch"]["changes"]["comfy"]["sampler"], "euler")
+            self.assertEqual(back["composer_patch"]["changes"]["comfy"]["denoise"], 1.0)
+
+    # ── #153: studio_references syncs composer.has_image ──────────────
+
+    def test_studio_references_syncs_composer_has_image_and_ephemeral_bridge(self):
+        from draw_studio.workflows.agent_bridge import ToolBridge
+        from draw_studio.workflows.composer_sessions import sync_composer
+        from draw_studio.workflows.operation_service import MaskInput
+
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            img_path = Path(tmp) / "cat.png"
+            img_path.write_bytes(make_png((32, 24), (240, 140, 60)))
+            r1 = runtime.store.save(img_path, "image", {"prompt": "orange cat"})
+            mask = runtime.operations.create_mask(MaskInput(source_id=r1, strokes=[{"size": 0.1, "points": [[0.2, 0.2], [0.5, 0.5]]}]))
+
+            # 1. Image workspace: use_round(first) turns on has_image, disables chain & clears active mask_id.
+            tools = EditorTools(
+                runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}},
+                scope="cr_" + "d" * 32, workspace="image",
+                composer={"mode": "image", "prompt": "cat at ramen bar", "has_image": False,
+                          "chain": True, "mask_id": mask["mask_id"], "revision": "d" * 32},
+            )
+            res = tools.call("studio_references", {"op": "use_round", "slot": "first", "round_id": r1})
+            self.assertEqual(res["composer_patch"]["changes"], {"has_image": True, "chain": False, "mask_id": None})
+            ctx = tools.call("studio_read_context", {})
+            self.assertTrue(ctx["composer"]["has_image"])
+            self.assertFalse(ctx["composer"]["chain"])
+            self.assertIsNone(ctx["composer"]["mask_id"])
+            prep = tools.call("studio_generation", {"op": "prepare", "spec": {}})
+            self.assertTrue(prep["parameters"]["has_image"])
+            self.assertEqual(prep["references"]["images"], 1)
+
+            # 2. Explicit edit_composer override still wins after studio_references.
+            tools.call("studio_generation", {"op": "edit_composer", "spec": {"has_image": False}})
+            self.assertFalse(tools.call("studio_read_context", {})["composer"]["has_image"])
+
+            # 3. Re-add then clear first slot resets has_image to False so prepare stays valid t2i.
+            tools.call("studio_references", {"op": "use_round", "slot": "first", "round_id": r1})
+            cleared = tools.call("studio_references", {"op": "clear", "slot": "first"})
+            self.assertFalse(cleared["composer_patch"]["changes"]["has_image"])
+            prep_t2i = tools.call("studio_generation", {"op": "prepare", "spec": {}})
+            self.assertFalse(prep_t2i["parameters"]["has_image"])
+            self.assertEqual(prep_t2i["references"]["images"], 0)
+
+            # 4. Video workspace (fl2va): use_round(first) enables has_image, clear disables it.
+            vtools = EditorTools(
+                runtime, {"topic": "", "workflow": {"name": "视频", "steps": []}},
+                scope="cr_" + "e" * 32, workspace="video",
+                composer={"mode": "video", "workflow": "fl2va", "prompt": "cat eats ramen",
+                          "has_image": False, "revision": "e" * 32},
+            )
+            vres = vtools.call("studio_references", {"op": "use_round", "slot": "first", "round_id": r1})
+            self.assertTrue(vres["composer_patch"]["changes"]["has_image"])
+            vclr = vtools.call("studio_references", {"op": "clear", "slot": "first"})
+            self.assertFalse(vclr["composer_patch"]["changes"]["has_image"])
+
+            # 5. Reused historical local mask (has_local_mask=True, mask_id=None, has_image=True):
+            #    clear(first) must NOT wipe the local mask; use_round(first) MUST clear it and enable useRef.
+            local_mask_tools = EditorTools(
+                runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}},
+                scope="cr_" + "1" * 32, workspace="image",
+                composer={"mode": "image", "prompt": "masked edit", "has_image": True, "chain": False,
+                          "mask_id": None, "has_local_mask": True, "revision": "1" * 32},
+            )
+            self.assertNotIn("composer_patch", local_mask_tools.call("studio_references", {"op": "clear", "slot": "first"}))
+            lm_use = local_mask_tools.call("studio_references", {"op": "use_round", "slot": "first", "round_id": r1})
+            self.assertEqual(lm_use["composer_patch"]["changes"], {"has_image": True, "chain": False, "mask_id": None})
+            self.assertNotIn("has_local_mask", local_mask_tools.call("studio_read_context", {})["composer"])
+
+            # Direct edit_composer(has_image=True) on local mask also clears local mask so later clear(first) turns off has_image.
+            lm_direct = EditorTools(
+                runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}},
+                scope="cr_" + "8" * 32, workspace="image",
+                composer={"mode": "image", "prompt": "masked edit", "has_image": True, "chain": False,
+                          "mask_id": None, "has_local_mask": True, "revision": "8" * 32},
+            )
+            lm_direct.call("studio_generation", {"op": "edit_composer", "spec": {"has_image": True}})
+            lm_cleared = lm_direct.call("studio_references", {"op": "clear", "slot": "first"})
+            self.assertFalse(lm_cleared["composer_patch"]["changes"]["has_image"])
+
+            # 6. Ephemeral ToolBridge stages studio_references patch, normalizes ack without false conflict,
+            #    and surfaces structured revision_conflict (with references_updated=True) when draft changed mid-call.
+            sid = "cr_" + "f" * 32
+            snap = {"mode": "image", "prompt": "cat", "engine": "comfyui", "comfy": {"sampler": "euler"},
+                    "has_image": False, "chain": False, "mask_id": mask["mask_id"], "revision": "f" * 32}
+            sync_composer(runtime.harness_store, sid, "cli-1", "f" * 32, "image", snap, claim=True)
+            bridge = ToolBridge(runtime=runtime)
+            ephemeral_res = bridge.handle("/tool", {
+                "session_id": sid, "name": "studio_references",
+                "args": {"op": "use_round", "slot": "first", "round_id": r1},
+            })
+            self.assertEqual(ephemeral_res.get("delivery"), "pending_browser")
+            self.assertTrue(ephemeral_res["composer_patch"]["changes"]["has_image"])
+            polled = sync_composer(runtime.harness_store, sid, "cli-1", "f" * 32, "image", None)
+            new_rev = polled["patch"]["revision"]
+            # Browser acks new_rev with normalized snapshot (mask_id omitted) -> zero false conflict!
+            ack_snap = {"mode": "image", "prompt": "cat", "engine": "comfyui", "comfy": {"sampler": "euler"},
+                        "has_image": True, "chain": False, "revision": new_rev}
+            self.assertEqual(sync_composer(runtime.harness_store, sid, "cli-1", new_rev, "image", ack_snap), {})
+
+            # Concurrent browser edit during ephemeral studio_references surfaces structured conflict instead of silent drop.
+            sid2 = "cr_" + "2" * 32
+            snap2 = {"mode": "image", "prompt": "v1", "has_image": False, "chain": False, "revision": "2" * 32}
+            sync_composer(runtime.harness_store, sid2, "cli-1", "2" * 32, "image", snap2, claim=True)
+            from draw_studio.workflows import agent_bridge as bridge_mod
+            orig_stage = bridge_mod.stage_composer
+
+            def race_stage(store, key, patch):
+                sync_composer(store, key, "cli-1", "3" * 32, "image", {**snap2, "prompt": "v2", "revision": "3" * 32})
+                return orig_stage(store, key, patch)
+
+            with patch.object(bridge_mod, "stage_composer", side_effect=race_stage):
+                err_race = self.assert_code("revision_conflict", bridge.handle, "/tool", {
+                    "session_id": sid2, "name": "studio_references",
+                    "args": {"op": "use_round", "slot": "first", "round_id": r1},
+                })
+            self.assertTrue(err_race.details.get("references_updated"))
+            self.assertTrue(err_race.details.get("hint"))
+
+            # Video fl2va last-slot conflict points to has_last_image (not has_image).
+            sid3 = "cr_" + "4" * 32
+            vsnap = {"mode": "video", "workflow": "fl2va", "prompt": "v1", "has_image": False, "has_last_image": False, "revision": "4" * 32}
+            sync_composer(runtime.harness_store, sid3, "cli-1", "4" * 32, "video", vsnap, claim=True)
+
+            def race_last(store, key, patch):
+                sync_composer(store, key, "cli-1", "5" * 32, "video", {**vsnap, "prompt": "v2", "revision": "5" * 32})
+                return orig_stage(store, key, patch)
+
+            with patch.object(bridge_mod, "stage_composer", side_effect=race_last):
+                err_last = self.assert_code("revision_conflict", bridge.handle, "/tool", {
+                    "session_id": sid3, "name": "studio_references",
+                    "args": {"op": "use_round", "slot": "last", "round_id": r1},
+                })
+            self.assertIn("has_last_image", err_last.details.get("reason", ""))
+            self.assertIn("has_last_image", err_last.details.get("hint", ""))
+            self.assertNotIn("edit_composer", err_last.details.get("hint", ""))
+
+    # ── #154: multi-keyword AND search across Store.list & studio_find_assets ──
+
+    def test_find_assets_and_gallery_multi_keyword_idea_and_hash_id(self):
+        with tempfile.TemporaryDirectory() as tmp, local_runtime(Path(tmp)) as runtime:
+            img_path = Path(tmp) / "sample.png"
+            img_path.write_bytes(make_png((24, 24), (200, 120, 40)))
+            r1 = runtime.store.save(img_path, "image", {
+                "prompt": "一只可爱的橘猫坐在深夜温暖的拉面馆吧台前",
+                "model": "qwen-2.1-bf16",
+            })
+            r2 = runtime.store.save(img_path, "image", {
+                "prompt": "A cinematic orange tabby cat eating noodles inside a glowing ramen shop",
+                "idea": "深夜拉面馆里的橘猫",
+                "model": "flux2-dev",
+            })
+            for _ in range(8):
+                runtime.store.save(img_path, "image", {"prompt": "unrelated landscape", "model": "flux2-dev"})
+            # Now 010 also exists; searching #001 or 1 must match only 001, not 010.
+
+            tools = EditorTools(runtime, {"topic": "", "workflow": {"name": "生图", "steps": []}}, workspace="image")
+            find_ids = lambda q: [row["id"] for row in tools.call("studio_find_assets", {"query": q})]
+            self.assertEqual(set(find_ids("橘猫 拉面馆")), {r1, r2})
+            self.assertEqual(set(find_ids("橘猫\u3000拉面馆")), {r1, r2})
+            self.assertEqual(find_ids("ORANGE   ramen"), [r2])
+            self.assertEqual(find_ids("橘猫 ramen"), [r2])
+            self.assertEqual(find_ids("qwen 橘猫"), [r1])
+            self.assertEqual(find_ids("#001"), [r1])
+            self.assertEqual(find_ids("#１"), [])
+            self.assertEqual(find_ids("#1"), [r1])
+            self.assertEqual(find_ids("1"), [r1])
+            self.assertEqual(find_ids("#002 拉面馆"), [r2])
+            self.assertEqual(find_ids("橘猫 不存在词"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
