@@ -292,6 +292,14 @@ describe('#103 boot hydration, rounds dedup, and ModelPicker dshLoaded guard', (
       await flush()
       assert.equal(storeMod.useStore.getState().roundsRev, 5)
 
+      // R1-09: server restart resets gallery_rev downward even when log_seq >= prevLogSeq
+      clientMod.api.status = async () => makeStatus({ gallery_rev: 1, log_seq: 25 })
+      clientMod.api.rounds = async () => { roundsCalls++; return { rev: 1, rounds: [{ id: '002', kind: 'image', prompt: 'r' }] } }
+      await storeMod.useStore.getState().refresh()
+      await flush()
+      assert.equal(roundsCalls, 3)
+      assert.equal(storeMod.useStore.getState().roundsRev, 1)
+
       resetStore()
       clientMod.api.status = async () => makeStatus({ gallery_rev: 2 })
       clientMod.api.rounds = () => new Promise(r => { resolveSlowRounds = r })
@@ -309,11 +317,8 @@ describe('#103 boot hydration, rounds dedup, and ModelPicker dshLoaded guard', (
       assert.equal(composerMod.resolveModelPickerValue({ dsh: dshPayload, dshLoaded: true, llm: llmPayload, modelSource: null }).value, 'dsh::ollma::kimi-k3')
       assert.equal(composerMod.resolveModelPickerValue({ dsh: null, dshLoaded: true, llm: llmPayload, modelSource: null }).value, 'legacy::p1::m1')
     } finally {
-      clientMod.api.config = orig.config
-      clientMod.api.status = orig.status
-      clientMod.api.rounds = orig.rounds
-      clientMod.api.llm.get = orig.llm
-      clientMod.api.wf.dsh = orig.dsh
+      Object.assign(clientMod.api, { config: orig.config, status: orig.status, rounds: orig.rounds })
+      clientMod.api.llm.get = orig.llm; clientMod.api.wf.dsh = orig.dsh
     }
   })
 })
@@ -328,17 +333,9 @@ describe('#105 / #114 / #117 assistant drawer, h3_precision hydration, and 1280x
     assert.equal(s.getState().assistantOpen, true)
     assert.equal(globalThis.localStorage.length, 0)
 
-    const hydrated = storeMod.applyConfigDefaultsToDraft(
-      { draft: s.getState().draft, draftMode: 'image', modeDrafts: { image: null, video: null } },
-      SAMPLE_CONFIG,
-      new Set(),
-    )
-    assert.equal(hydrated.draft?.precision, 'auto_int8')
-    const kept = storeMod.applyConfigDefaultsToDraft(
-      { draft: { ...s.getState().draft, precision: 'int8_both' }, draftMode: 'image', modeDrafts: { image: null, video: null } },
-      SAMPLE_CONFIG,
-      new Set(['precision']),
-    )
+    const base = { draftMode: 'image', modeDrafts: { image: null, video: null } }
+    assert.equal(storeMod.applyConfigDefaultsToDraft({ draft: s.getState().draft, ...base }, SAMPLE_CONFIG, new Set()).draft?.precision, 'auto_int8')
+    const kept = storeMod.applyConfigDefaultsToDraft({ draft: { ...s.getState().draft, precision: 'int8_both' }, ...base }, SAMPLE_CONFIG, new Set(['precision']))
     assert.equal(kept.draft?.precision ?? 'int8_both', 'int8_both')
 
     const { IMAGE_SIZES, VIDEO_SIZES, resolveActiveSizePresetIndex } = fieldsMod

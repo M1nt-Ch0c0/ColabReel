@@ -16,11 +16,6 @@ import type { Workspace } from '../store/store'
 const PHASE_TEXT: Record<Phase, string> = { idle: '空闲', starting: '正在拉起', ready: '就绪', generating: '生成中', stopping: '释放中', error: '出错' }
 const PHASE_DOT: Record<Phase, string> = { idle: '', starting: 'busy', ready: 'ok', generating: 'busy', stopping: 'warn', error: 'bad' }
 
-type AgentTopbarCopy = Record<'connected' | 'connect' | 'connectTitle' | 'open' | 'close', string>
-const FALLBACK_TOPBAR_COPY: AgentTopbarCopy = {
-  connected: '助手端已连', connect: '连接助手端', connectTitle: '在设置中连接本机助手端', open: '打开创作助手', close: '收起创作助手',
-}
-
 export function colabAccountPill(colab: Status['colab'] | undefined): {
   dot: 'ok' | 'busy' | 'warn' | 'bad'
   label: string
@@ -90,7 +85,7 @@ export function Topbar() {
   useTick(1000, needsCountdownTick)
   const countdown = needsCountdownTick && st?.idle_deadline ? st.idle_deadline - now() : null
   const colabPill = colabAccountPill(colab)
-  const assistantCopy = (AGENT_COPY.agent as { readonly topbar?: AgentTopbarCopy }).topbar ?? FALLBACK_TOPBAR_COPY
+  const assistantCopy = AGENT_COPY.agent.topbar
 
   const logout = async () => {
     if (loggingOut) return

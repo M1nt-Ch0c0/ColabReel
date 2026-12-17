@@ -93,7 +93,7 @@ function isValidRevision(rev: unknown): rev is string {
 }
 
 function defaultVideoPrecision(cfg: Config | null): H3Precision | undefined {
-  const raw = (cfg?.defaults.video as { h3_precision?: H3Precision } | undefined)?.h3_precision
+  const raw = cfg?.defaults.video?.h3_precision
   return raw && VALID_H3_PRECISIONS.has(raw) ? raw : undefined
 }
 
@@ -391,21 +391,17 @@ export const useStore = create<Store>((set, get) => {
   const runRefresh = async (syncRounds: boolean): Promise<void> => {
     const request = ++statusRequest
     try {
-      const prevStatus = get().status
-      const prevLogSeq = get().logSeq
-      const st = await api.status(prevLogSeq)
+      const st = await api.status(get().logSeq)
       if (request !== statusRequest) return
-      const notifyError = shouldNotifyError(st, prevStatus)
-      const logSeqReset = prevStatus !== null && st.log_seq < prevLogSeq
+      const notifyError = shouldNotifyError(st, get().status)
       setClockSkew(st.server_time)
       const logs = st.logs.length ? [...get().logs, ...st.logs].slice(-600) : get().logs
       const patch: Partial<Store> = { status: st, logs, logSeq: st.log_seq }
       set({ ...patch, bootError: '', statusError: '' })
       const reconciled = reconcileRuntimeEndpoint(get().draft, st, get().cfg)
       if (reconciled) get().patchDraft(reconciled)
-      if (syncRounds && get().cfg) {
-        if (logSeqReset && st.gallery_rev !== get().roundsRev) void fetchRounds({ force: true })
-        else if (st.gallery_rev > get().roundsRev) void fetchRounds({ targetRev: st.gallery_rev })
+      if (syncRounds && st.gallery_rev !== get().roundsRev && get().cfg) {
+        void fetchRounds({ targetRev: st.gallery_rev })
       }
       if (notifyError) get().toast(st.error, 'err')
     } catch (e) {
@@ -504,13 +500,13 @@ export const useStore = create<Store>((set, get) => {
         }
         await waitBounded(Promise.allSettled([roundsPromise, auxPromise]))
         const st = get().status
-        if (st && get().roundsRev >= 0 && st.gallery_rev > get().roundsRev) {
+        if (st && get().roundsRev >= 0 && st.gallery_rev !== get().roundsRev) {
           await waitBounded(fetchRounds({ targetRev: st.gallery_rev }))
         }
         set({ booted: true, bootError: '' })
         void roundsPromise.then(ok => {
           const cur = get().status
-          if (ok && cur && cur.gallery_rev > get().roundsRev) void fetchRounds({ targetRev: cur.gallery_rev })
+          if (ok && cur && cur.gallery_rev !== get().roundsRev) void fetchRounds({ targetRev: cur.gallery_rev })
         })
       } catch (e) {
         set({ bootError: e instanceof Error ? e.message : '无法连接服务' })
