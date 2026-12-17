@@ -1,5 +1,6 @@
 import { ChevronRight, Workflow, X } from 'lucide-react'
 import type { WfStep } from '../../../api/types'
+import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import type { PreviewState } from './agentTypes'
 
@@ -18,15 +19,28 @@ export function AgentContextBar({
   onClearSelection, onOpenSettings,
 }: AgentContextBarProps) {
   const chat = C.agent
+  const wfRuns = useStore(s => s.wfData?.runs)
+  const previewWorkspace = preview?.session.workspace ?? 'workflow'
+  const previewWorkflowName = preview && previewWorkspace === 'workflow'
+    ? (preview.session.workflow_name?.trim()
+      || (preview.session.run_id ? wfRuns?.find(r => r.id === preview.session.run_id)?.workflow_name?.trim() : undefined)
+      || null)
+    : null
   return (
     <div className="agent-context" aria-label={chat.context.aria}>
       <Workflow size={14} />
       {preview ? (
-        <span>
-          {chat.session.workspace[preview.session.workspace ?? 'workflow']}
-          {' · '}
-          {preview.session.title ? <span data-user-content="">{preview.session.title}</span> : chat.session.untitled}
-        </span>
+        previewWorkspace === 'workflow' ? (
+          <span>
+            {chat.session.workspace.workflow}
+            {' · '}
+            {previewWorkflowName
+              ? <span data-user-content="">{previewWorkflowName}</span>
+              : chat.session.untitledWorkflow}
+          </span>
+        ) : (
+          <span>{chat.session.workspace[previewWorkspace]}</span>
+        )
       ) : (
         <>
           <span data-user-content="">{workflowName}</span>

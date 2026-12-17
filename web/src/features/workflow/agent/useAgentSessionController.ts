@@ -139,7 +139,9 @@ export function useAgentSessionController({
     }
     void api.wf.sessions({ scope: scopeKey, limit: 30 }).then(res => {
       if (!alive) return
-      const activeSession = res.sessions.find(s => s.scope === scopeKey && s.active && !s.background)
+      const carriedKey = binding.carriedChat?.fromKey
+      const carriedMatch = carriedKey ? res.sessions.find(s => s.scope === scopeKey && s.key === carriedKey && !s.background) : undefined
+      const activeSession = carriedMatch ?? res.sessions.find(s => s.scope === scopeKey && s.active && !s.background)
       const resolvedKey = activeSession?.key || scopeKey
       if (resolvedKey !== activeKeyRef.current && !hasActiveTurn() && !sessionTransitioningRef.current) {
         switchActiveSession(resolvedKey, false, true)
@@ -374,6 +376,12 @@ export function useAgentSessionController({
     binding.openRun(s.run_id)
   }, [binding])
 
+  const notePromotedRun = useCallback((runId: string) => {
+    if (runId && activeKeyRef.current) {
+      openAfterScope.current = { scope: runId, key: activeKeyRef.current }
+    }
+  }, [])
+
   return {
     sessionsHook,
     activeKey,
@@ -400,5 +408,6 @@ export function useAgentSessionController({
     handleCancelPending,
     handleOpenAndContinue,
     executeClearSession,
+    notePromotedRun,
   }
 }

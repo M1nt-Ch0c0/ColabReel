@@ -42,7 +42,8 @@ export function selectCarriedRows(params: {
   exchanges: readonly Exchange[]
 }): Exchange[] {
   const { preview, activeKey, scopeKey, carriedChat, exchanges } = params
-  if (preview || activeKey !== scopeKey || !carriedChat?.exchanges.length) return []
+  if (preview || !carriedChat?.exchanges.length) return []
+  if (activeKey !== scopeKey && activeKey !== carriedChat.fromKey) return []
   return carriedChat.exchanges
     .filter(c => !c.background && !exchanges.some(row => row.id === c.id))
     .map(c => ({ ...c, fresh: false }))

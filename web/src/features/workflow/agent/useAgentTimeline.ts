@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from 'react'
 import { api, promptChatEvent } from '../../../api/client'
-import type { Operation, SavedAgentExchange } from '../../../api/types'
+import type { ErrorCode, Operation, SavedAgentExchange } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import { exchangeOperationIds } from './agentHistory'
@@ -23,62 +23,68 @@ export async function reconcileDetachedOutcome({
   handledRemoteEditors: RefObject<Set<string>>
   preRefreshed?: EditorSnapshot
 }): Promise<void> {
-  if (row.state !== 'done' || activeKeyRef.current !== handoff.key) return
+  if (row.state === 'working' || activeKeyRef.current !== handoff.key) return
   if (handledRemoteEditors.current.has(row.id)) return
 
+  const isTerminalAbort = row.state !== 'done'
   const outcome = resolveEditorOutcome({
-    runId: handoff.runId,
-    workspace: handoff.workspace,
-    attached: false,
-    outcome: row,
-    editor: row.editor,
-    baseRevision: null,
+    runId: handoff.runId, workspace: handoff.workspace, attached: false,
+    outcome: row, editor: row.editor, baseRevision: row.base_revision ?? null,
   })
+  const conflictPatch = isTerminalAbort ? { editor_conflict: true } : { state: 'stale' as const, editor_conflict: true }
+  const errorPatch = (code: ErrorCode) => isTerminalAbort
+    ? { editor: row.editor ?? undefined, base_revision: row.base_revision ?? undefined, editor_saved: false, editor_error_code: code }
+    : { state: 'error' as const, error: { code }, editor_error_code: code, editor: row.editor ?? undefined, base_revision: row.base_revision ?? undefined }
 
   // Unsaved workflow draft path
   if (!handoff.runId && !handoff.workspace) {
-    if (outcome.kind === 'none' && !row.run_request) return
+    if (!isTerminalAbort && row.created_run_id) {
+      handledRemoteEditors.current.add(row.id)
+      const canAutoOpen = () => {
+        const live = latestBinding.current
+        if (activeKeyRef.current !== handoff.key || live.runId || live.workspace || useStore.getState().workspace !== 'workflow') return false
+        if (live.isLifecycleCurrent && !live.isLifecycleCurrent()) return false
+        if (handoff.navIntentSeq !== undefined && live.getNavIntentSeq?.() !== handoff.navIntentSeq) return false
+        if (live.hasDirtyInlineEdit?.()) return false
+        const liveTok = live.getEditorToken?.() ?? captureEditorToken(live)
+        return handoff.baseToken.localEditSequence === undefined || liveTok.localEditSequence === handoff.baseToken.localEditSequence
+      }
+      if (canAutoOpen()) {
+        await useStore.getState().loadWf()
+        if (canAutoOpen()) {
+          const pendingAction = row.run_request
+            ? { exchangeId: row.id, action: row.run_request, fingerprint: snapshotFingerprint(row.editor ?? latestBinding.current.editor) }
+            : null
+          latestBinding.current.openRun(row.created_run_id, { fromKey: handoff.key, exchanges: [row], pendingAction }, { auto: true, guard: canAutoOpen })
+        }
+      }
+      return
+    }
+    if (outcome.kind === 'none' && (isTerminalAbort || !row.run_request)) return
     handledRemoteEditors.current.add(row.id)
     const current = latestBinding.current
     if (current.runId || current.workspace || activeKeyRef.current !== handoff.key) return
-    if (outcome.kind === 'conflict') {
-      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale', editor_conflict: true } })
-      return
-    }
-    if (outcome.kind === 'error') {
-      dispatch({
-        type: 'AMEND_EXCHANGE',
-        id: row.id,
-        patch: { state: 'error', error: { code: outcome.code }, editor_error_code: outcome.code },
-      })
-      return
-    }
+    if (outcome.kind === 'conflict') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: conflictPatch }); return }
+    if (outcome.kind === 'error') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: errorPatch(outcome.code) }); return }
     const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
-    if (current.locked || !isEditorUnchanged(handoff.baseToken, currentToken) || current.status !== handoff.status) {
-      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
+    if (current.locked || current.hasDirtyInlineEdit?.() || !isEditorUnchanged(handoff.baseToken, currentToken) || current.status !== handoff.status) {
+      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: isTerminalAbort ? { editor_conflict: true } : { state: 'stale' } })
       return
     }
     const appliedResult = outcome.kind === 'apply_draft'
-      ? unwrapAppliedEditor(await current.apply(outcome.editor, null))
+      ? unwrapAppliedEditor(await current.apply(outcome.editor, outcome.baseRevision, isTerminalAbort ? undefined : { exchangeId: row.id, runRequest: row.run_request }))
       : { editor: current.editor, token: currentToken }
     const next = appliedResult.editor
-    const committedToken = appliedResult.token
-      ?? latestBinding.current.getEditorToken?.()
-      ?? captureEditorToken(latestBinding.current)
+    const committedToken = appliedResult.token ?? latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current)
     if (activeKeyRef.current === handoff.key) {
       dispatch({
         type: 'AMEND_EXCHANGE',
         id: row.id,
         patch: {
-          applied: outcome.kind === 'apply_draft'
-            ? (sceneCountLabel(handoff.baseEditor, next) ?? C.agent.applied.workflow)
-            : undefined,
-          action: row.run_request ?? undefined,
-          editorToken: editorTokenKey({
-            editorRevision: committedToken.editorRevision,
-            localEditSequence: committedToken.localEditSequence,
-            fingerprint: snapshotFingerprint(next),
-          }),
+          applied: outcome.kind === 'apply_draft' ? (sceneCountLabel(handoff.baseEditor, next) ?? C.agent.applied.workflow) : undefined,
+          ...(outcome.kind === 'apply_draft' ? { editor_saved: true, editor: null } : {}),
+          ...(isTerminalAbort ? {} : { action: row.run_request ?? undefined }),
+          editorToken: editorTokenKey({ editorRevision: committedToken.editorRevision, localEditSequence: committedToken.localEditSequence, fingerprint: snapshotFingerprint(next) }),
         },
       })
     }
@@ -86,30 +92,21 @@ export async function reconcileDetachedOutcome({
   }
 
   // Saved run path
-  if (!handoff.runId) return
+  if (!handoff.runId || (isTerminalAbort && outcome.kind === 'none')) return
   handledRemoteEditors.current.add(row.id)
   const refreshed = preRefreshed ?? (await latestBinding.current.refresh?.().catch(() => undefined))
   if (activeKeyRef.current !== handoff.key) return
 
-  if (outcome.kind === 'conflict') {
-    dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale', editor_conflict: true } })
-    return
-  }
-  if (outcome.kind === 'error') {
-    dispatch({
-      type: 'AMEND_EXCHANGE',
-      id: row.id,
-      patch: { state: 'error', error: { code: outcome.code }, editor_error_code: outcome.code },
-    })
-    return
-  }
+  if (outcome.kind === 'conflict') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: conflictPatch }); return }
+  if (outcome.kind === 'error') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: errorPatch(outcome.code) }); return }
   const current = latestBinding.current
   const liveToken = current.getEditorToken?.() ?? captureEditorToken(current)
   if (outcome.kind === 'saved') {
     const applied = refreshed
       ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? C.agent.applied.workflow)
       : C.agent.applied.workflow
-    const canExposeRunAction = !!row.run_request
+    const canExposeRunAction = !isTerminalAbort
+      && !!row.run_request
       && !current.locked
       && current.status === handoff.status
       && (!outcome.revision || !liveToken.editorRevision || liveToken.editorRevision === outcome.revision)
@@ -128,7 +125,7 @@ export async function reconcileDetachedOutcome({
     })
     return
   }
-  if (row.run_request) {
+  if (!isTerminalAbort && row.run_request) {
     // Historical/no-edit exchange: verify handoff token and run status before exposing run_request.
     if (current.locked || !isEditorUnchanged(handoff.baseToken, liveToken) || current.status !== handoff.status) {
       dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
@@ -344,6 +341,7 @@ export function useAgentTimeline({
           : []
         for (const id of completedIds) seenDone.add(id)
 
+        const hasResolvedRunDetached = resolvedDetached.some(({ handoff }) => !!handoff.runId)
         const remoteFinished = (hadDetachedWorking && !pending)
           || resolvedDetached.some(({ row }) => row.state === 'done')
           || (initialized && ((wasWriting && !pending) || newlyCompleted.length > 0))
@@ -354,13 +352,15 @@ export function useAgentTimeline({
           triggerOpsSync()
         }
 
-        if (remoteFinished && !hasActiveLocalRequest()) {
-          void useStore.getState().loadWf()
-          void useStore.getState().loadRounds()
-          void useStore.getState().refresh()
-          if (!shownRef.current.open || shownRef.current.tab !== 'chat') setUnread(true)
-          if (shownRef.current.preview) setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
-          if (shownRef.current.drawerOpen) void reloadSessions()
+        if ((remoteFinished || hasResolvedRunDetached) && !hasActiveLocalRequest()) {
+          if (remoteFinished) {
+            void useStore.getState().loadWf()
+            void useStore.getState().loadRounds()
+            void useStore.getState().refresh()
+            if (!shownRef.current.open || shownRef.current.tab !== 'chat') setUnread(true)
+            if (shownRef.current.preview) setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
+            if (shownRef.current.drawerOpen) void reloadSessions()
+          }
 
           const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
           for (const { row, handoff } of resolvedDetached) {

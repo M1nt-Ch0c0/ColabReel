@@ -1,6 +1,6 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../../../api/client'
-import { toWorkflowDraftWire, type StepCatalogItem, type WfDef, type WfRun, type WfStep } from '../../../api/types'
+import { normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire, type StepCatalogItem, type WfDef, type WfRun, type WfStep } from '../../../api/types'
 import { requestId as newRequestId } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
@@ -10,7 +10,7 @@ import type { AgentBinding } from '../WorkflowAgent'
 import type { DraftFiles } from '../WorkflowAssets'
 import { newNode, removeNode } from '../workflowGraph'
 import { getRunCoordinator, notifyCoordinator } from './useRunSaveQueue'
-import type { CarriedChat, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
+import type { CarriedChat, OpenRunOptions, PendingRunAction, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -147,20 +147,35 @@ function matchesExpectedPostAssetRun(
 export function useDraftWorkflow(
   tpl: WfDef,
   draftGen: number,
-  openRun: (id: string, handoff?: CarriedChat) => void,
+  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void,
   commitDraftRun: (gen: number, run: WfRun) => boolean,
   selection: Selection,
+  opts?: {
+    initialDraftId?: string
+    pendingAction?: PendingRunAction | null
+    consumePendingAction?: () => void
+    isNavGenCurrent?: (gen: number) => boolean
+    getExplicitNavSeq?: () => number
+  },
 ) {
   const data = useStore(s => s.wfData)!
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
 
-  const [wf, setWf] = useState(tpl)
+  const [wf, setWf] = useState(() => normalizeWorkflowDef(tpl))
   const [files, setFiles] = useState<Record<string, File[]>>({})
-  const [requestId] = useState(newRequestId)
+  const [requestId] = useState(() => opts?.initialDraftId || newRequestId())
   const [topic, setTopicState] = useState(tpl.default_topic || '')
   const [pending, setPending] = useState<'save' | 'run' | null>(null)
   const [localEditSequence, setLocalEditSequence] = useState(0)
+
+  const mountedRef = useRef(true)
+  const dirtyInlineRef = useRef(false)
+  const setInlineDirty = useCallback((dirty: boolean) => { dirtyInlineRef.current = dirty }, [])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const attempted = useRef(false)
   const acknowledgedRevisionRef = useRef<string | undefined>(undefined)
@@ -272,7 +287,8 @@ export function useDraftWorkflow(
         uploadedFileMapRef.current,
       )
       const wireWf = toWorkflowDraftWire(currentDraftWithUploaded.workflow)
-      const { run } = await api.wf.createRun({ workflow: wireWf, topic: currentTopic, request_id: requestId })
+      const { run: createdRun } = await api.wf.createRun({ workflow: wireWf, topic: currentTopic, request_id: requestId })
+      const run = normalizeWorkflowRun(createdRun)
 
       const handoffConflict = async (remoteRun: WfRun): Promise<never> => {
         const entry = getRunCoordinator(remoteRun.id)
@@ -495,28 +511,35 @@ export function useDraftWorkflow(
     draftId: requestId,
     locked: starting,
     openRun,
+    pendingAction: opts?.pendingAction ?? null,
+    consumePendingAction: opts?.consumePendingAction,
+    isLifecycleCurrent: () => mountedRef.current && (opts?.isNavGenCurrent ? opts.isNavGenCurrent(draftGen) : true),
+    getNavIntentSeq: opts?.getExplicitNavSeq,
+    hasDirtyInlineEdit: () => dirtyInlineRef.current,
     getEditorToken: () => ({
       localEditSequence: localEditSeqRef.current,
       fingerprint: snapshotFingerprint({ workflow: wfRef.current, topic: topicRef.current }),
     }),
     apply: async next => {
+      const normalizedWf = normalizeWorkflowDef(next.workflow)
+      const normalizedEditor = { topic: next.topic, workflow: normalizedWf }
       setFiles(all => {
         const filtered = Object.fromEntries(
-          Object.entries(all).filter(([id]) => next.workflow.steps.some(s => s.id === id && s.type === 'asset_input')),
+          Object.entries(all).filter(([id]) => normalizedWf.steps.some(s => s.id === id && s.type === 'asset_input')),
         )
         filesRef.current = filtered
         return filtered
       })
-      wfRef.current = next.workflow
+      wfRef.current = normalizedWf
       topicRef.current = next.topic
-      setWf(next.workflow)
+      setWf(normalizedWf)
       setTopicState(next.topic)
       const nextSeq = bumpLocalEditSeq()
       return {
-        editor: next,
+        editor: normalizedEditor,
         token: {
           localEditSequence: nextSeq,
-          fingerprint: snapshotFingerprint(next),
+          fingerprint: snapshotFingerprint(normalizedEditor),
         },
       }
     },
@@ -531,6 +554,7 @@ export function useDraftWorkflow(
     pending,
     starting,
     local,
+    setInlineDirty,
     updateWorkflow,
     updateStep,
     remove,

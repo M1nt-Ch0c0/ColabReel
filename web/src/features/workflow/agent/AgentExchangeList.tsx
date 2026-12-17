@@ -22,6 +22,8 @@ interface AgentExchangeListProps {
   preview: PreviewState | null
   dsh: DshStatus | null
   connected: boolean
+  hostHealthySeq: number
+  hostDisconnectWatermark: number
   retryingConnect: boolean
   emptyHeading: string
   choices: readonly Suggestion[]
@@ -47,6 +49,7 @@ interface AgentExchangeListProps {
   onAmend: (id: string, patch: Partial<Exchange>) => void
   onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
   onErrorAction: (action: ErrorAction, item: Exchange) => void
+  onApplyRecoveredEditor: (item: Exchange, forceOverwrite?: boolean) => Promise<void>
   onRunAction: (action: AgentRunRequest) => void
   onOpenRun: (runId: string) => void
 }
@@ -55,12 +58,12 @@ export function AgentExchangeList({
   conversationReady, displayExchanges, displayOperations,
   leadingUnownedOperations, trailingUnownedOperations,
   operationsById, operationOwners, carriedIdSet,
-  preview, dsh, connected, retryingConnect, emptyHeading, choices,
+  preview, dsh, connected, hostHealthySeq, hostDisconnectWatermark, retryingConnect, emptyHeading, choices,
   helpNote, commands, activeKey, activeToken, binding, locked, busy, stopping, syncStalled,
   onOpenHostSettings, onRetryConnect, onFillSuggestion, onCloseHelpNote,
   onBeforeWrite, onShotUpdate, onUpdateProposal, onDismissProposal,
   onUpdateOperation, onRefreshOperations, onAmend, onResend, onErrorAction,
-  onRunAction, onOpenRun,
+  onApplyRecoveredEditor, onRunAction, onOpenRun,
 }: AgentExchangeListProps) {
   const chat = C.agent
   const isPreview = !!preview
@@ -128,6 +131,8 @@ export function AgentExchangeList({
             preview={isPreview}
             locked={locked}
             connected={connected}
+            hostHealthySeq={hostHealthySeq}
+            hostDisconnectWatermark={hostDisconnectWatermark}
             busy={busy}
             stopping={stopping}
             syncStalled={syncStalled}
@@ -140,6 +145,7 @@ export function AgentExchangeList({
             onAmend={onAmend}
             onResend={onResend}
             onErrorAction={onErrorAction}
+            onApplyRecoveredEditor={onApplyRecoveredEditor}
             onRunAction={onRunAction}
             onOpenRun={onOpenRun}
           />

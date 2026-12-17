@@ -159,6 +159,9 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.fresh === b.fresh
     && a.staleDismissed === b.staleDismissed
     && a.error_code === b.error_code
+    && a.error_reason === b.error_reason
+    && a.base_revision === b.base_revision
+    && !!a.editor === !!b.editor
     && a.applied === b.applied
     && a.editorToken === b.editorToken
     && a.created_run_id === b.created_run_id
@@ -173,6 +176,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.error?.reason === b.error?.reason
     && a.error?.runId === b.error?.runId
     && a.error?.unsaved === b.error?.unsaved
+    && a.error?.disconnectedAtSeq === b.error?.disconnectedAtSeq
     && sameCommand(a.command, b.command)
     && sameStringList(a.operation_ids, b.operation_ids)
     && sameStringList(a.dismissedProposalIds, b.dismissedProposalIds)
@@ -301,6 +305,9 @@ export function mergeHistory(
     ) {
       merged = {
         ...own,
+        error_reason: own.error_reason ?? row.error_reason,
+        editor: row.editor ?? own.editor,
+        base_revision: row.base_revision ?? own.base_revision,
         attachments: row.attachments?.length ? row.attachments : own.attachments,
         proposals,
         operation_ids,
@@ -323,6 +330,9 @@ export function mergeHistory(
         applied: own?.applied,
         action: own?.action,
         editorToken: own?.editorToken,
+        error: own?.error?.disconnectedAtSeq !== undefined && row.state === 'error'
+          ? { ...own.error, code: own.error.code ?? row.error_code ?? undefined, reason: own.error.reason ?? row.error_reason ?? undefined }
+          : undefined,
         proposals,
         created_run_id: own?.created_run_id ?? row.created_run_id,
         dismissedProposalIds: own?.dismissedProposalIds,

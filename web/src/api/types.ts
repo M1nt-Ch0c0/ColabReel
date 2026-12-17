@@ -61,7 +61,7 @@ export type Config = Omit<S['StudioConfig'], 'gpus' | 'image_models' | 'video_mo
   limits: Limits
   defaults: Omit<StripIndex<S['StudioDefaults']>, 'image' | 'video'> & {
     image: StripIndex<S['ImageDefaults']>
-    video: StripIndex<S['VideoDefaults']>
+    video: StripIndex<S['VideoDefaults']> & { h3_precision?: H3Precision }
   }
 }
 
@@ -140,10 +140,15 @@ export type ChatImageRef = S['ChatImageRef']
 export type ChatImage = ChatImageRef | (S['ChatImageUpload'] & { size: number })
 export type AgentSettings = S['AgentSettings']
 export type AgentSettingsPatch = S['AgentSettingsPatch']
-export type DshStatus = S['DshStatus']
+export type DshStatus = S['DshStatus'] & {
+  min_plugin_version?: string
+  plugin_outdated?: boolean
+}
 export type DshCommandItem = S['DshCommandItem']
 export type AgentCommandCall = S['AgentCommandCall']
-export type AgentSession = S['AgentSession']
+export type AgentSession = S['AgentSession'] & {
+  workflow_name?: string | null
+}
 export type CreateSessionBody = S['AgentSessionCreate']
 export type Shot = S['Shot']
 export type ShotEdit = S['ShotEdit']
@@ -359,17 +364,30 @@ export function toWorkflowStepWire(step: WfStep): WorkflowStepWire {
   }
 }
 
+export function normalizeWorkflowDef(wf: WfDef): WfDef {
+  const id = typeof wf.id === 'string' ? wf.id : ''
+  const description = typeof wf.description === 'string' ? wf.description : ''
+  if (wf.id === id && wf.description === description) return wf
+  return { ...wf, id, description }
+}
+
+export function normalizeWorkflowRun(run: WfRun): WfRun {
+  const workflow = normalizeWorkflowDef(run.workflow)
+  return workflow === run.workflow ? run : { ...run, workflow }
+}
+
 export function toWorkflowDraftWire(wf: WfDef): WorkflowDraftWire {
+  const normalized = normalizeWorkflowDef(wf)
   return {
-    ...(wf.id !== undefined ? { id: wf.id } : {}),
-    ...(wf.graph_version !== undefined ? { graph_version: wf.graph_version } : {}),
-    ...(wf.builtin !== undefined ? { builtin: wf.builtin } : {}),
-    name: wf.name,
-    description: wf.description,
-    ...(wf.default_topic !== undefined ? { default_topic: wf.default_topic } : {}),
-    steps: wf.steps.map(toWorkflowStepWire),
-    ...(wf.variables !== undefined ? { variables: wf.variables } : {}),
-    ...(wf.updated_at !== undefined ? { updated_at: wf.updated_at } : {}),
+    ...(normalized.id !== undefined ? { id: normalized.id } : {}),
+    ...(normalized.graph_version !== undefined ? { graph_version: normalized.graph_version } : {}),
+    ...(normalized.builtin !== undefined ? { builtin: normalized.builtin } : {}),
+    name: normalized.name,
+    description: normalized.description,
+    ...(normalized.default_topic !== undefined ? { default_topic: normalized.default_topic } : {}),
+    steps: normalized.steps.map(toWorkflowStepWire),
+    ...(normalized.variables !== undefined ? { variables: normalized.variables } : {}),
+    ...(normalized.updated_at !== undefined ? { updated_at: normalized.updated_at } : {}),
   }
 }
 
@@ -430,6 +448,27 @@ export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'editor' 
   tools: AgentTool[]
   editor?: EditorSnapshot | null
   run_request?: AgentRunRequest | null
+  base_revision?: string | null
+  error_reason?: string | null
+}
+
+export type AgentErrorEvent = {
+  type: 'error'
+  code: ErrorCode
+  message: string
+  reason?: 'session_archived' | 'session_blocked' | string | null
+  editor?: EditorSnapshot | null
+  base_revision?: string | null
+  editor_saved?: boolean | null
+  editor_conflict?: boolean | null
+  editor_revision?: string | null
+  editor_error_code?: ErrorCode | null
+  attachments?: ChatImageRef[] | null
+  run_updated?: RunShotUpdate[] | null
+  refresh_run?: boolean | null
+  refresh_library?: boolean | null
+  created_run_id?: string | null
+  open_run_id?: string | null
 }
 
 export type AgentEvent =
@@ -443,24 +482,14 @@ export type AgentEvent =
       refresh_run?: boolean
       refresh_library?: boolean
       created_run_id?: string | null
+      promoted_run_id?: string | null
       open_run_id?: string | null
     } & AgentTool)
   | S['AgentEventHeartbeat']
   | ({ type: 'question' } & AgentQuestionBatch)
   | S['AgentEventQuestionResolved']
   | S['AgentEventTextDelta']
-  | {
-      type: 'error'
-      code: ErrorCode
-      message: string
-      reason?: 'session_archived' | 'session_blocked' | string
-      attachments?: ChatImageRef[]
-      run_updated?: RunShotUpdate[]
-      refresh_run?: boolean
-      refresh_library?: boolean
-      created_run_id?: string | null
-      open_run_id?: string | null
-    }
+  | AgentErrorEvent
   | {
       type: 'done'
       message: string
