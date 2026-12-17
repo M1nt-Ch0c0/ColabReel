@@ -2720,6 +2720,8 @@ export interface components {
             mask_id?: string | null;
             /** Revision */
             revision?: string | null;
+            /** Has Local Mask */
+            has_local_mask?: boolean | null;
         };
         /** ComposerPrompt */
         ComposerPrompt: {

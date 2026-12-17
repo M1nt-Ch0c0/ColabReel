@@ -269,8 +269,27 @@ class ToolBridge:
                             value["hint"] = "在图片或视频创作台打开此会话以同步提示词"
                             if not session:
                                 value["workspace"] = None
-                        if ephemeral and name == "studio_generation" and "composer_patch" in value:
-                            staged_rev = stage_composer(self.runtime.harness_store, session_id, value["composer_patch"])
+                        if ephemeral and name in ("studio_generation", "studio_references") and "composer_patch" in value:
+                            try:
+                                staged_rev = stage_composer(self.runtime.harness_store, session_id, value["composer_patch"])
+                            except HarnessError as exc:
+                                if name == "studio_references" and exc.code == "revision_conflict":
+                                    sync_keys = sorted((value["composer_patch"].get("changes") or {}).keys())
+                                    field_label = ", ".join(sync_keys) or "has_image"
+                                    if set(sync_keys) == {"has_last_image"}:
+                                        hint = "无需重复修改参考槽；请重新读取 studio_read_context，若草稿未刷新可在 prepare/submit_video 的 spec 中显式传 has_last_image"
+                                    else:
+                                        hint = f"无需重复修改参考槽；请重新读取 studio_read_context，必要时用 studio_generation(op='edit_composer') 同步 {field_label}"
+                                    raise HarnessError(
+                                        "revision_conflict",
+                                        details={
+                                            **exc.details,
+                                            "references_updated": True,
+                                            "reason": f"参考槽已更新，但创作台草稿已变化，未能自动同步 {field_label}",
+                                            "hint": hint,
+                                        },
+                                    ) from exc
+                                raise
                             value["delivery"] = "pending_browser"
                             value["composer_patch_revision"] = staged_rev
                         flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = (False, False, None, None, [])
@@ -312,7 +331,7 @@ class ToolBridge:
                         if name in ("studio_generation", "studio_jobs") and isinstance(args, dict) and args.get("op") in ("submit_image", "submit_video", "retry"):
                             if "operation" in value:
                                 updates["operations"] = [value["operation"]]
-                        if name == "studio_generation" and "composer_patch" in value:
+                        if name in ("studio_generation", "studio_references") and "composer_patch" in value:
                             updates["composer_patch"] = value["composer_patch"]
                         if new_run_updates:
                             updates["run_updated"] = new_run_updates

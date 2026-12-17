@@ -54,6 +54,24 @@ META_KEEP = (
 )
 
 
+_QUERY_NUM_RE = re.compile(r"^#?([0-9]+)$")
+
+
+def _query_matches_item(item: dict, parsed_terms: list[tuple[str, int | None]]) -> bool:
+    prompt = str(item.get("prompt") or "").lower()
+    idea = str(item.get("idea") or "").lower()
+    model = str(item.get("model") or "").lower()
+    rid = str(item.get("id") or "")
+    rid_num = int(rid) if (rid.isascii() and rid.isdigit()) else None
+    return all(
+        term in prompt
+        or term in idea
+        or term in model
+        or (term_num is not None and rid_num is not None and term_num == rid_num)
+        for term, term_num in parsed_terms
+    )
+
+
 def _size(n: int) -> str:
     return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, n // 1024)} KB"
 
@@ -334,15 +352,13 @@ class Store:
         if created_before is not None:
             items = [i for i in items if i["created_at"] <= created_before]
         if q:
-            ql = q.lower()
-            ql_num = ql.lstrip("0")
-            items = [
-                i for i in items
-                if ql in i["prompt"].lower()
-                or ql in str(i.get("model") or "").lower()
-                or ql in i["id"]
-                or (ql_num and ql_num == i["id"].lstrip("0"))
-            ]
+            terms = q.lower().split()
+            if terms:
+                parsed_terms = [
+                    (t, int(m.group(1)) if (m := _QUERY_NUM_RE.fullmatch(t)) else None)
+                    for t in terms
+                ]
+                items = [i for i in items if _query_matches_item(i, parsed_terms)]
         items.sort(key=lambda i: int(i["id"]), reverse=(order != "asc"))
         total = len(items)
         if offset:

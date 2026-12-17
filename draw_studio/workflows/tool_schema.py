@@ -106,8 +106,8 @@ OP_SCHEMA = obj(
             "type": "string",
             "description": "Display position only. Empty means first, omit on add to append. Wire inputs through config.",
         },
-        "name": {**TEXT, "description": "节点显示名或变量名（放在操作顶层，不要放在 config 里）。"},
-        "text": TEXT,
+        "name": {**TEXT, "description": "工作流名（rename_workflow）、节点显示名（add_step/update_step）或变量名（set_variable/remove_variable），放在操作顶层，不要放在 config 里。"},
+        "text": {**TEXT, "description": "工作流主题（set_topic）或工作流简介（set_description）；rename_workflow 请改用 name。"},
         "description": {**TEXT, "description": "工作流副标题/流程简介（最多 400 字，传空串清空），可用于 set_description 或 rename_workflow。"},
         "enabled": {**BOOL, "description": "步骤启用开关（放在操作顶层，不要放在 config 里）。"},
         "pause_after": {**BOOL, "description": "执行完后暂停开关（放在操作顶层，不要放在 config 里）。"},
@@ -239,10 +239,10 @@ TOOLS = {
         ),
     ),
     "studio_find_assets": (
-        "按关键词、精确作品编号列表、时间范围、媒体类型或收藏筛选作品库。",
+        "按关键词（空格分隔多关键词按 AND 匹配提示词、想法、模型或作品编号）、精确作品编号列表、时间范围、媒体类型或收藏筛选作品库。",
         obj(
             {
-                "query": TEXT,
+                "query": {**TEXT, "description": "空格分隔多关键词（忽略大小写，全部命中），可匹配 prompt、idea、model 或作品编号（如 #001）"},
                 "kind": enum("image", "video"),
                 "starred": BOOL,
                 "round_ids": array(TEXT, 50, minimum=1),
@@ -294,7 +294,7 @@ TOOLS = {
         ),
     ),
     "studio_references": (
-        "读取或调整首帧、尾帧、视频和有序参考图。append 在末尾添加，reference_id 可原位替换。",
+        "读取或调整首帧、尾帧、视频和有序参考图。append 在末尾添加，reference_id 可原位替换；在图片或视频创作台修改首槽参考图时自动同步启用/关闭「用参考图改图」（composer.has_image）。",
         obj(
             {
                 "op": enum("read", "use_round", "remove", "clear"),
@@ -346,7 +346,7 @@ TOOLS = {
                 "retry_once": BOOL,
                 "spec": {
                     "type": "object",
-                    "description": "创作参数：prompt、idea、negative、mode、model（图片和视频均支持）、engine、comfy、loras、custom_transformer_repo、custom_transformer_file、width、height、steps、cfg、seed、count、workflow、video_task（edit/continue/motion/images）、num_frames（24fps 且对齐 17*n+5：124/175/243/345）、offload_mode、h3_precision（bf16/auto_int8/int8_encoder/int8_denoiser/int8_both，auto_int8 对应界面「允许量化」开启）、reference_round_ids、last_frame_round_id、video_round_id、video_reference_id、mask_id、has_image、has_last_image、chain。",
+                    "description": "创作参数：prompt、idea、negative、mode、model（图片和视频均支持；生图设 model 或 custom_transformer_* 自动切至 diffusers）、engine（diffusers/comfyui，不可与另一引擎专属字段混传）、comfy（生图设 comfy 自动切至 comfyui）、loras、custom_transformer_repo、custom_transformer_file、width、height、steps、cfg、seed、count、workflow、video_task（edit/continue/motion/images）、num_frames（24fps 且对齐 17*n+5：124/175/243/345）、offload_mode、h3_precision（bf16/auto_int8/int8_encoder/int8_denoiser/int8_both，auto_int8 对应界面「允许量化」开启）、reference_round_ids、last_frame_round_id、video_round_id、video_reference_id、mask_id、has_image、has_last_image、chain。",
                 },
             },
             ["op"],

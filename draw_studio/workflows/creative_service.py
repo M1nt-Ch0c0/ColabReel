@@ -10,11 +10,12 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
 
 from .. import media
+from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, IMAGE_MODEL_SPECS, model_engine, resolve_model_spec
 from ..errors import StateConflict
 from ..generation.catalog import (
     COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_FPS, is_h3_frames_aligned, nearest_h3_frames,
 )
-from ..generation.parameters import normalize_job, normalize_loras, parse_model_link
+from ..generation.parameters import comfy_template_by_id, normalize_job, normalize_loras, parse_model_link
 from .harness_errors import HarnessError, invalid_argument
 from .operation_service import MaskId, MaskInput, _read_fd_bounded, round_media
 from .shot_service import RoundId
@@ -83,6 +84,7 @@ class GenerationSpec(StrictInput):
 
 
 IMAGE_FIELDS = {"engine", "comfy", "custom_transformer_repo", "custom_transformer_file", "chain", "mask_id"}
+DIFFUSERS_FIELDS = {"model", "custom_transformer_repo", "custom_transformer_file"}
 VIDEO_FIELDS = {"workflow", "video_task", "num_frames", "offload_mode", "h3_precision", "has_last_image",
                 "last_frame_round_id", "video_round_id", "video_reference_id"}
 REFERENCE_FIELDS = {"reference_round_ids", "last_frame_round_id", "video_round_id", "video_reference_id", "has_last_image"}
@@ -93,6 +95,7 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 class ComposerContext(GenerationSpec):
     revision: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")] | None = None
+    has_local_mask: StrictBool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -367,6 +370,117 @@ def _editor_lock(editor):
     return getattr(editor, "lock", None) or nullcontext()
 
 
+def _resolve_image_engine_changes(changes: dict[str, Any], *, inherited_model: str | None = None) -> None:
+    diffusers_keys = sorted(changes.keys() & DIFFUSERS_FIELDS)
+    has_comfy = "comfy" in changes
+    explicit_engine = changes.get("engine")
+    if "model" in changes and model_engine(changes["model"], mode="image") == "comfyui":
+        raise invalid_argument(
+            "ComfyUI 权重请通过 engine='comfyui' 与 comfy 配置，不要写入 model",
+            "spec.model",
+            hint='例如 {"engine":"comfyui","comfy":{"template":"qwen-image-2.1","diffusion":"..."}}',
+        )
+    if explicit_engine == "comfyui" and diffusers_keys:
+        raise invalid_argument(
+            "ComfyUI 引擎不能同时设置 Diffusers 模型字段",
+            "spec.engine",
+            *(f"spec.{k}" for k in diffusers_keys),
+            hint="切回 Diffusers 请设 engine='diffusers'（或省略 engine）；使用 ComfyUI 请仅传 comfy",
+        )
+    if explicit_engine == "diffusers" and has_comfy:
+        raise invalid_argument(
+            "Diffusers 引擎不能同时设置 comfy 配置",
+            "spec.engine",
+            "spec.comfy",
+            hint="使用 ComfyUI 请设 engine='comfyui'（或省略 engine）并仅传 comfy",
+        )
+    if not explicit_engine and diffusers_keys and has_comfy:
+        raise invalid_argument(
+            "不能同时设置 Diffusers 模型字段与 comfy 配置",
+            *(f"spec.{k}" for k in diffusers_keys),
+            "spec.comfy",
+            hint="请只保留一组：Diffusers 传 model（可选 custom_transformer_*），ComfyUI 传 comfy",
+        )
+    if not explicit_engine:
+        if diffusers_keys:
+            derived = model_engine(changes.get("model"), mode="image") if "model" in changes else None
+            changes["engine"] = derived or "diffusers"
+        elif has_comfy:
+            changes["engine"] = "comfyui"
+    if any(str(changes.get(k) or "").strip() for k in ("custom_transformer_repo", "custom_transformer_file")):
+        raw_model = changes["model"] if "model" in changes else inherited_model
+        target_model = str(raw_model or "").strip() or DEFAULT_IMAGE_MODEL_ID
+        spec = resolve_model_spec(target_model, mode="image")
+        if spec is None or "gguf" not in spec.loader_capabilities:
+            gguf_models = ", ".join(s.id for s in IMAGE_MODEL_SPECS if "gguf" in s.loader_capabilities)
+            raise invalid_argument(
+                f"模型 {target_model} 不支持 custom_transformer_* 自定义 GGUF 权重",
+                *(f"spec.{k}" for k in sorted(changes.keys() & DIFFUSERS_FIELDS)),
+                hint=f"支持自定义 GGUF 权重的内置模型：{gguf_models}；请在 spec 中显式指定 model",
+            )
+
+
+def _fresh_comfy_spec(comfy: dict[str, Any]) -> dict[str, Any]:
+    """Fill clean template defaults when switching into ComfyUI from a non-ComfyUI draft."""
+    tpl = comfy_template_by_id(str(comfy.get("template") or "qwen-image-2.1").strip())
+    tpl_def = tpl["defaults"]
+    defaults = {
+        "template": tpl["id"],
+        "diffusion": "",
+        "text_encoder": tpl_def.get("text_encoder") or "",
+        "vae": tpl_def.get("vae") or "",
+        "sampler": tpl_def.get("sampler") or "euler",
+        "scheduler": tpl_def.get("scheduler") or "simple",
+        "clip_type": tpl["clip_type"],
+        "denoise": 1.0,
+    }
+    return {**defaults, **{k: v for k, v in comfy.items() if v is not None}}
+
+
+def sync_references_composer(editor, data: ReferencesAction, result: dict) -> dict | None:
+    if data.op == "read":
+        return None
+    with _editor_lock(editor):
+        workspace = getattr(editor, "workspace", None)
+        context = copy.deepcopy(getattr(editor, "composer", None))
+        prior_patch = copy.deepcopy(getattr(editor, "composer_patch", None))
+        if workspace not in ("image", "video") or not isinstance(context, dict) or not context.get("revision"):
+            return None
+        prev = (prior_patch or {}).get("changes") or {}
+        effective = merge_spec(context, prev)
+        has_mask = bool(prev.get("mask_id")) if "mask_id" in prev else bool(context.get("mask_id") or context.get("has_local_mask"))
+        sync: dict[str, Any] = {}
+        if workspace == "image" and data.slot == "first":
+            if data.op == "use_round":
+                if effective.get("has_image") is not True or effective.get("chain") is not False or has_mask:
+                    sync["has_image"] = True
+                    sync["chain"] = False
+                    if has_mask:
+                        sync["mask_id"] = None
+            elif data.op in ("clear", "remove") and not result.get("items"):
+                if effective.get("has_image") is True and not effective.get("chain") and not has_mask:
+                    sync["has_image"] = False
+        elif workspace == "video":
+            wf = effective.get("workflow")
+            if data.slot == "first" and wf in ("fl2va", "ref2va"):
+                if data.op == "use_round" and effective.get("has_image") is not True:
+                    sync["has_image"] = True
+                elif data.op in ("clear", "remove") and not result.get("items") and effective.get("has_image") is True:
+                    sync["has_image"] = False
+            elif data.slot == "last" and wf == "fl2va":
+                if data.op == "use_round" and effective.get("has_last_image") is not True:
+                    sync["has_last_image"] = True
+                elif data.op in ("clear", "remove") and not (result.get("last") or {}).get("set") and effective.get("has_last_image") is True:
+                    sync["has_last_image"] = False
+        if not sync:
+            return None
+        patch = {"workspace": workspace, "base_revision": context["revision"], "changes": sync}
+        if editor.composer_patch:
+            patch["changes"] = merge_spec(editor.composer_patch["changes"], sync)
+        editor.composer_patch = patch
+        return copy.deepcopy(patch)
+
+
 def generation(editor, args):
     op = args["op"]
     if op not in ("edit_composer", "prepare", "submit_image", "submit_video"):
@@ -377,7 +491,7 @@ def generation(editor, args):
     with _editor_lock(editor):
         context, workspace = copy.deepcopy(editor.composer or {}), editor.workspace
         prior_patch, scope = copy.deepcopy(editor.composer_patch), editor.scope
-    base = {k: v for k, v in context.items() if k != "revision"}
+    base = {k: v for k, v in context.items() if k not in ("revision", "has_local_mask")}
     mode = changes.get("mode") or (workspace if workspace in ("image", "video") else "image")
     if op in ("submit_image", "submit_video"):
         mode = op.removeprefix("submit_")
@@ -387,6 +501,10 @@ def generation(editor, args):
     incompatible = checked_fields & (VIDEO_FIELDS if mode == "image" else IMAGE_FIELDS)
     if incompatible:
         raise invalid_argument(f"{mode} 模式不支持这些字段", *(f"spec.{key}" for key in sorted(incompatible)))
+    prev_changes = (prior_patch or {}).get("changes") or {}
+    if mode == "image":
+        inherited_model = (prev_changes.get("model") or base.get("model")) if workspace == "image" else None
+        _resolve_image_engine_changes(changes, inherited_model=inherited_model)
     if mode == "video" and "num_frames" in changes:
         changes["num_frames"] = validate_h3_num_frames(changes["num_frames"], "spec.num_frames")
     service = editor.runtime.operations
@@ -404,16 +522,22 @@ def generation(editor, args):
             raise invalid_argument("请用 studio_references 调整参考素材", *(f"spec.{key}" for key in sorted(refs)))
         if mask_id := changes.get("mask_id"):
             service.get_mask(mask_id)
-        prev_changes = (prior_patch or {}).get("changes") or {}
-        if mode == "image" and "mask_id" not in changes and (changes.get("chain") is True or changes.get("has_image") is False):
-            if prev_changes.get("mask_id") or ("mask_id" not in prev_changes and base.get("mask_id")):
+        if mode == "image" and "mask_id" not in changes and (
+            changes.get("chain") is True or changes.get("has_image") in (True, False)
+        ):
+            if prev_changes.get("mask_id") or ("mask_id" not in prev_changes and (base.get("mask_id") or context.get("has_local_mask"))):
                 clear_mask = True
         clear_chain = (
             mode == "image" and bool(changes.get("mask_id")) and "chain" not in changes
             and (prev_changes.get("chain") is True or ("chain" not in prev_changes and base.get("chain") is True))
         )
+        prev_engine = prev_changes.get("engine") or base.get("engine") or "diffusers"
+        if mode == "image" and changes.get("engine") == "comfyui" and prev_engine != "comfyui":
+            changes["comfy"] = _fresh_comfy_spec(changes.get("comfy") or {})
         # Reuse the generation validator for supported enums/models. Preserve empty draft prompts.
         view = merge_spec(base, prev_changes, changes)
+        if mode == "image" and view.get("engine") == "comfyui" and prev_engine != "comfyui":
+            view["comfy"] = changes["comfy"]
         if clear_mask:
             view.pop("mask_id", None)
         if clear_chain:
@@ -422,6 +546,8 @@ def generation(editor, args):
         for key in ("width", "height", "steps", "cfg", "num_frames"):
             if key in changes and key in normalized:
                 changes[key] = normalized[key]
+        if "model" in changes and (mode == "video" or normalized.get("engine") == "diffusers"):
+            changes["model"] = normalized["model"]
         emitted = {
             **changes,
             **({"mask_id": None} if clear_mask else {}),
@@ -430,7 +556,12 @@ def generation(editor, args):
         with _editor_lock(editor):
             patch = {"workspace": mode, "base_revision": context.get("revision"), "changes": emitted}
             if editor.composer_patch:
-                patch["changes"] = merge_spec(editor.composer_patch["changes"], emitted)
+                merged_changes = merge_spec(editor.composer_patch["changes"], emitted)
+                if mode == "image" and emitted.get("engine") == "diffusers":
+                    merged_changes.pop("comfy", None)
+                elif mode == "image" and emitted.get("engine") == "comfyui" and prev_engine != "comfyui" and "comfy" in emitted:
+                    merged_changes["comfy"] = emitted["comfy"]
+                patch["changes"] = merged_changes
             editor.composer_patch = patch
             return {"composer_patch": copy.deepcopy(patch)}
 

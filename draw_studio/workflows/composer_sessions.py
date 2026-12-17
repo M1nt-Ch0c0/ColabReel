@@ -75,7 +75,6 @@ def sync_composer(store, key, client, revision, workspace, snapshot=None, *, bin
             elif touch_seen:
                 db.execute("UPDATE agent_composers SET last_seen = ? WHERE key = ?", (now, key))
 
-        had_pending = bool(pending)
         if workspace == context.get("mode"):
             if pending and revision == pending[0]["revision"]:
                 pending.pop(0)
@@ -93,12 +92,13 @@ def sync_composer(store, key, client, revision, workspace, snapshot=None, *, bin
                 _commit_lease()
                 return {}
 
-        # A manual edit or a workspace switch wins over changes based on the old draft.
+        # A manual edit or a workspace switch wins over unacknowledged changes based on an older draft.
+        has_unacked = bool(pending)
         if snapshot is None:
             return {"needs_snapshot": True}
         _commit_lease()
         db.execute("UPDATE agent_composers SET context = ?, pending = '[]' WHERE key = ?", (dump(snapshot), key))
-        return {"conflict": True} if had_pending else {}
+        return {"conflict": True} if has_unacked else {}
 
 
 def stage_composer(store, key, patch):
@@ -112,10 +112,23 @@ def stage_composer(store, key, patch):
         changes = patch["changes"]
         # At most one patch is in flight and one accumulates subsequent tool calls.
         if pending and not pending[-1].get("delivered"):
-            pending[-1].update(revision=revision, changes=merge_spec(pending[-1]["changes"], changes))
+            prev_engine = pending[-1]["changes"].get("engine") or context.get("engine")
+            merged_pending = merge_spec(pending[-1]["changes"], changes)
+            if changes.get("engine") == "diffusers":
+                merged_pending.pop("comfy", None)
+            elif changes.get("engine") == "comfyui" and prev_engine != "comfyui" and "comfy" in changes:
+                merged_pending["comfy"] = changes["comfy"]
+            pending[-1].update(revision=revision, changes=merged_pending)
         else:
             pending.append({**patch, "revision": revision})
+        prev_ctx_engine = context.get("engine")
         context = merge_spec(context, changes, {"revision": revision})
+        if changes.get("engine") == "diffusers":
+            context.pop("comfy", None)
+        elif changes.get("engine") == "comfyui" and prev_ctx_engine != "comfyui" and "comfy" in changes:
+            context["comfy"] = changes["comfy"]
+        if "mask_id" in changes and changes["mask_id"] is None:
+            context.pop("has_local_mask", None)
         db.execute(
             "UPDATE agent_composers SET context = ?, pending = ? WHERE key = ?",
             (dump(context), dump(pending), key),
