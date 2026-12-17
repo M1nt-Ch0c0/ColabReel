@@ -55,7 +55,8 @@ function PopoverPanel({ className, contentRef, children }: {
 }
 
 function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video'; scope: string }) {
-  const [open, setOpen] = useState(() => new URLSearchParams(location.search).get('assistant') === 'open')
+  const open = useStore(s => s.assistantOpen)
+  const setOpen = useStore(s => s.setAssistantOpen)
   const locked = useStore(s => !!s.sheet)
   const label = C.agent.workspace[workspace]
   return <WorkflowAgent binding={{
@@ -342,18 +343,45 @@ export function Composer() {
 const KIND_LABEL: Record<LlmKind, string> = { openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Gemini' }
 
 /** 改写与助手用的模型。优先展示已连接助手端的可用模型，兼容备用直连服务商。 */
+export function resolveModelPickerValue(params: {
+  dsh: ReturnType<typeof useStore.getState>['dsh']
+  dshLoaded: boolean
+  llm: ReturnType<typeof useStore.getState>['llm']
+  modelSource: ReturnType<typeof useStore.getState>['modelSource']
+}) {
+  const { dsh, dshLoaded, llm, modelSource } = params
+  if (!dshLoaded || (!dsh && !llm)) {
+    return { ready: false as const, dshGroups: [], usable: [], routableSet: new Set<string>(), value: '' }
+  }
+  const routableSet = new Set(dsh?.routable_providers ?? [])
+  const dshGroups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
+  const usable = (llm?.providers ?? []).filter(p => p.key_set && p.models.length)
+  const dshDefaultProvider = dsh?.routable ? (dsh.default_model?.provider ?? '') : ''
+  const dshDefaultModel = dsh?.routable ? (dsh.default_model?.model ?? '') : ''
+  const dshReady = !!(dshDefaultProvider && dshDefaultModel)
+  const dshLegacyId = dshDefaultProvider.startsWith('studio-') ? dshDefaultProvider.slice('studio-'.length) : ''
+  const dshDefault = !dshReady
+    ? ''
+    : dshLegacyId && usable.some(p => p.id === dshLegacyId && p.models.includes(dshDefaultModel))
+      ? `legacy::${dshLegacyId}::${dshDefaultModel}`
+      : `dsh::${dshDefaultProvider}::${dshDefaultModel}`
+  const useLegacy = (modelSource === 'legacy' || !dshReady) && !!llm?.active
+  const value = useLegacy ? `legacy::${llm!.active!.provider_id}::${llm!.active!.model}` : dshDefault
+  return { ready: true as const, dshGroups, usable, routableSet, value }
+}
+
 function ModelPicker() {
   const dsh = useStore(s => s.dsh)
+  const dshLoaded = useStore(s => s.dshLoaded)
   const llm = useStore(s => s.llm)
   const modelSource = useStore(s => s.modelSource)
   const open = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
   const [busy, setBusy] = useState(false)
 
-  const routableSet = new Set(dsh?.routable_providers ?? [])
-  const dshGroups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
-  const usable = (llm?.providers ?? []).filter(p => p.key_set && p.models.length)
-  if (!dsh && !llm) return null
+  const resolved = resolveModelPickerValue({ dsh, dshLoaded, llm, modelSource })
+  if (!resolved.ready) return null
+  const { routableSet, dshGroups, usable, value } = resolved
   if (!dsh?.connected && !usable.length) {
     return (
       <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'host' })}>
@@ -366,17 +394,6 @@ function ModelPicker() {
       ? <a className="btn sm ghost model-pick empty" href={dsh.web_url} target="_blank" rel="noopener noreferrer">在助手网页端配模型 ↗</a>
       : <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'host' })}>选择改写模型</button>
   }
-  const dshDefaultProvider = dsh?.routable ? (dsh.default_model?.provider ?? '') : ''
-  const dshDefaultModel = dsh?.routable ? (dsh.default_model?.model ?? '') : ''
-  const dshReady = !!(dshDefaultProvider && dshDefaultModel)
-  const dshLegacyId = dshDefaultProvider.startsWith('studio-') ? dshDefaultProvider.slice('studio-'.length) : ''
-  const dshDefault = !dshReady
-    ? ''
-    : dshLegacyId && usable.some(p => p.id === dshLegacyId && p.models.includes(dshDefaultModel))
-      ? `legacy::${dshLegacyId}::${dshDefaultModel}`
-      : `dsh::${dshDefaultProvider}::${dshDefaultModel}`
-  const useLegacy = (modelSource === 'legacy' || !dshReady) && !!llm?.active
-  const value = useLegacy ? `legacy::${llm!.active!.provider_id}::${llm!.active!.model}` : dshDefault
   const choose = async (v: string) => {
     if (busy) return
     if (v === '__dsh' && dsh?.web_url) { window.open(dsh.web_url, '_blank', 'noopener,noreferrer'); return }
