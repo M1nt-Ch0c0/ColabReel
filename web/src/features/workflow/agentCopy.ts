@@ -348,6 +348,17 @@ export const AGENT_COPY = {
     runNode: '运行节点',
     runSingleStep: '只跑这一步',
     nodeOff: '已停用',
+    gpuUnavailable: '算力不可用',
+    sourceOrderHint: {
+      refs: '按选中顺序传入',
+      clips: '按选中顺序拼接',
+    },
+    sourceOrder: (n: number) => `顺序 ${n}`,
+    sourceCount: (n: number, unit: 'image' | 'video') => (unit === 'video' ? `${n} 段` : `${n} 张`),
+    sourceSelectedAria: (name: string, order: number, count?: string) =>
+      `${name}，已选为第 ${order} 顺位${count ? `，${count}` : ''}，点击取消`,
+    sourceUnselectedAria: (name: string, nextOrder: number, count?: string) =>
+      `${name}${count ? `，${count}` : ''}，点击添加为第 ${nextOrder} 顺位`,
     nodeDetail: {
       scenes: (n: number) => `${n} 个镜头`,
       size: sizeLabel,
@@ -819,6 +830,8 @@ export const STEP_OUTPUT_COPY = {
   styleBible: (text: string) => `风格基调：${text}`,
   stitched: (count: number, seconds: number, id: string) => `已合成 ${count} 段，约 ${seconds} 秒，成片 ${id}。`,
   assets: '已登记素材，供后续步骤引用。',
+  previewRound: (kind: 'image' | 'video', id: string) => (kind === 'video' ? `放大查看视频 ${id}` : `放大查看图片 ${id}`),
+  previewAsset: (n: number) => `放大查看第 ${n} 张参考图`,
 } as const
 
 export interface BuiltinCommandDef {

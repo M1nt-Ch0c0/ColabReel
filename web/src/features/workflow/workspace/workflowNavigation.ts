@@ -1,5 +1,5 @@
 export function workflowLink(runId = '', selected = '') {
-  if (location.protocol === 'file:') return
+  if (typeof location === 'undefined' || location.protocol === 'file:' || typeof history === 'undefined') return
   const url = new URL(location.href)
   if (runId) url.searchParams.set('workflow', runId)
   else url.searchParams.delete('workflow')

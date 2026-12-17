@@ -212,12 +212,14 @@ export function Scrim({
   align = 'center',
   priority = 0,
   dialogRef,
+  className,
 }: {
   onClose: () => void
   children: ReactNode
   align?: 'center' | 'end'
   priority?: number
   dialogRef?: RefObject<HTMLElement | null>
+  className?: string
 }) {
   const reduce = useReducedMotion()
   const present = useIsPresent()
@@ -293,7 +295,7 @@ export function Scrim({
     <motion.div
       ref={scrimRef}
       tabIndex={-1}
-      className={cx('scrim', align)}
+      className={cx('scrim', align, className)}
       inert={!present}
       style={{ pointerEvents: present ? undefined : 'none' }}
       onMouseDown={e => {
