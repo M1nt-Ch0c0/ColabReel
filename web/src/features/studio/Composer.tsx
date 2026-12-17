@@ -8,7 +8,7 @@ import {
 import { api, media } from '../../api/client'
 import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
-import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER } from '../../lib/modelHint'
+import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER, supportsGgufModel } from '../../lib/modelHint'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { instant, quick } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
@@ -541,7 +541,7 @@ function ImageEngine() {
               <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" disabled={busy} onClick={() => void removeModel(m)} aria-label="移除"><X size={11} /></button></span>
             ))}</div>
           )}
-          {draft.model === 'qwen-2.1-q5' && (
+          {supportsGgufModel(draft.model, cfg.image_models) && (
             <details className="fold" open><summary>自定义 GGUF 权重（默认 Q5_K_M）</summary>
               <div className="gguf-links">
                 <input type="text" aria-label="GGUF 仓库" value={draft.ggufRepo} placeholder="仓库，默认 unsloth/Qwen-Image-2.1-GGUF" onChange={e => patch({ ggufRepo: e.target.value })} />
@@ -681,6 +681,7 @@ function VideoRefBoard() {
 function RefBoard({ video }: { video: boolean }) {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
+  const cfg = useStore(s => s.cfg)
   const refs = useStore(s => s.status?.references ?? null)
   const toast = useStore(s => s.toast)
   const open = useStore(s => s.openSheet)
@@ -700,13 +701,14 @@ function RefBoard({ video }: { video: boolean }) {
   const keyframes = video && draft.workflow === 'fl2va'
   const character = video && draft.workflow === 'ref2va' && draft.videoTask === 'motion'
   const needs = video ? draft.videoTask === 'images' || draft.videoTask === 'motion' : draft.useRef && !draft.chain
+  const uploadMaxMb = cfg?.limits.upload_max_mb ?? 12
   const upload = async (files: FileList | File[], target: 'first' | 'last', append: boolean) => {
     if (busy) return
     setBusy(true)
     try {
       for (const f of keyframes ? [...files].slice(0, 1) : [...files]) {
         if (!/^image\/(png|jpeg|webp)$/.test(f.type)) { toast('只支持 PNG / JPEG / WebP', 'err'); return }
-        if (f.size > 12 * 1048576) { toast('图片超过 12MB', 'err'); return }
+        if (f.size > uploadMaxMb * 1048576) { toast(`图片超过 ${uploadMaxMb}MB`, 'err'); return }
         const r = await api.uploadRef(f, target, append)
         const st = useStore.getState().status
         if (st) useStore.setState({ status: { ...st, references: r.references } })

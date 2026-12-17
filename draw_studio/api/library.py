@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..generation.catalog import LIMITS
 from ..media import image_crop, import_media, video_clip, video_frame
 from . import responses
-from .core import IMAGE_BODY, IMMUTABLE, Raw, State, image_type, media_file, media_route, readable
+from .core import IMAGE_BODY, IMMUTABLE, Raw, State, media_file, media_route, readable
 from .requests.library import (
     BulkDeleteInput,
     BulkStarInput,
@@ -89,12 +89,14 @@ class CropRequest(BaseModel):
 def import_round(raw: Raw, s: State, kind: Literal["image", "video"], name: str = "") -> responses.ItemId:
     limit_mb = LIMITS["video_upload_max_mb" if kind == "video" else "upload_max_mb"]
     limit_bytes = limit_mb * 1048576
-    if not raw or len(raw) > limit_bytes:
+    if not raw:
+        raise ValueError("素材内容不能为空")
+    if len(raw) > limit_bytes:
         raise HTTPException(
             413,
             detail={
                 "code": "payload_too_large",
-                "error": f"素材为空或超过 {limit_mb} MB",
+                "error": f"素材超过 {limit_mb} MB",
                 "details": {"limit_bytes": limit_bytes},
             },
         )
@@ -134,7 +136,7 @@ def delete_rounds(body: BulkDeleteInput, s: State) -> responses.DeletedMedia:
 def star_rounds(body: BulkStarInput, s: State) -> responses.StarredItems:
     return {
         "ok": True,
-        "updated": [i for i in body.ids if s.store.set_star(i, body.starred)],
+        "updated": [i for i in dict.fromkeys(body.ids) if s.store.set_star(i, body.starred)],
         "starred": body.starred,
     }
 
@@ -229,10 +231,7 @@ def use_round(
     target = body.slot or slot
     if target not in ("first", "last", "video"):
         raise ValueError("未知的参考素材位置")
-    try:
-        s.studio.use_round(rid, target, append=body.append, prepend=body.prepend)
-    except RuntimeError as exc:
-        raise ValueError(str(exc)) from exc
+    s.studio.use_round(rid, target, append=body.append, prepend=body.prepend)
     return {"ok": True, "slot": target, "references": s.studio.refs_report()}
 
 
@@ -297,9 +296,7 @@ def clear_video_reference(id: str, s: State) -> responses.UpdatedReferences:
 def reference(request: Request, s: State, slot: str = "first", id: str = ""):
     target = target_slot(request, slot)
     path = s.studio.ref_item_file(id) if id and target == "first" else s.studio.ref_file(target)
-    if not path or not path.exists():
-        raise HTTPException(404, "还没有设置")
-    return media_file(request, path, image_type(path))
+    return media_file(request, path, None, not_found="还没有设置")
 
 
 @router.delete("/reference")
@@ -365,8 +362,7 @@ def set_reference(
     elif id:
         item_id = s.studio.replace_ref(id, raw, "upload")["id"]
     else:
-        s.studio.set_ref(target, raw, "upload")
-        item_id = s.studio.refs_report()["items"][0]["id"]
+        item_id = s.studio.set_ref(target, raw, "upload")
     return {"ok": True, "slot": target, "id": item_id, "bytes": len(raw), "references": s.studio.refs_report()}
 
 

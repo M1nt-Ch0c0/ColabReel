@@ -393,20 +393,36 @@ class _ManagedFileResponse(StreamingResponse):
             self._file_obj.close()
 
 
+def _image_type_from_header(head: bytes) -> str:
+    if head.startswith(b"\x89PNG"):
+        return "image/png"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _raise_not_found(not_found: str | Exception) -> None:
+    if isinstance(not_found, Exception):
+        raise not_found
+    raise HTTPException(404, not_found)
+
+
 def media_file(
     request: Request,
     path: Path | None,
-    ctype: str,
+    ctype: str | None,
     cache: str = "no-store",
     download: str | None = None,
+    *,
+    not_found: str | Exception = "文件不存在",
 ) -> Response:
     if not path:
-        raise HTTPException(404, "文件不存在")
+        _raise_not_found(not_found)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(os.fspath(path), flags)
     except OSError:
-        raise HTTPException(404, "文件不存在") from None
+        _raise_not_found(not_found)
 
     try:
         file_obj = os.fdopen(fd, "rb")
@@ -418,7 +434,12 @@ def media_file(
         st = os.fstat(file_obj.fileno())
         if not stat_mod.S_ISREG(st.st_mode):
             file_obj.close()
-            raise HTTPException(404, "文件不存在")
+            _raise_not_found(not_found)
+        resolved_ctype = ctype
+        if resolved_ctype is None:
+            head = file_obj.read(12)
+            file_obj.seek(0)
+            resolved_ctype = _image_type_from_header(head)
         file_size = st.st_size
         etag = f'"{file_size}-{st.st_mtime_ns}"'
         headers = {
@@ -455,16 +476,16 @@ def media_file(
                 headers["Content-Length"] = str(length)
                 if is_head:
                     file_obj.close()
-                    return Response(status_code=206, media_type=ctype, headers=headers)
+                    return Response(status_code=206, media_type=resolved_ctype, headers=headers)
                 return _ManagedFileResponse(
                     file_obj,
                     _stream_file_range(file_obj, start, length),
                     status_code=206,
-                    media_type=ctype,
+                    media_type=resolved_ctype,
                     headers=headers,
                 )
             boundary = f"colabreel-{st.st_mtime_ns:x}"
-            parts, trailer, total_len = _multipart_parts(ranges, file_size, ctype, boundary)
+            parts, trailer, total_len = _multipart_parts(ranges, file_size, resolved_ctype, boundary)
             headers["Content-Length"] = str(total_len)
             mp_type = f"multipart/byteranges; boundary={boundary}"
             if is_head:
@@ -485,12 +506,12 @@ def media_file(
         headers["Content-Length"] = str(file_size)
         if is_head:
             file_obj.close()
-            return Response(status_code=200, media_type=ctype, headers=headers)
+            return Response(status_code=200, media_type=resolved_ctype, headers=headers)
         return _ManagedFileResponse(
             file_obj,
             _stream_file_range(file_obj, 0, file_size),
             status_code=200,
-            media_type=ctype,
+            media_type=resolved_ctype,
             headers=headers,
         )
     except Exception:
@@ -501,11 +522,7 @@ def media_file(
 def image_type(path: Path) -> str:
     with path.open("rb") as f:
         head = f.read(12)
-    if head.startswith(b"\x89PNG"):
-        return "image/png"
-    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
-        return "image/webp"
-    return "image/jpeg"
+    return _image_type_from_header(head)
 
 
 def flag(v) -> bool:

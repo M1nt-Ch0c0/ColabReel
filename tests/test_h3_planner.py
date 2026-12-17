@@ -678,3 +678,57 @@ def test_h3_vram_staging_substage_tqdm_bridge_and_calibration(tmp_path, capsys):
     assert seen_tqdm[1]["pct"] == 100 and "2.0/2.0 GiB" in seen_tqdm[1]["detail"]
     assert seen_tqdm[4]["substage"] == "Loading checkpoint shards" and seen_tqdm[4]["detail"] == "3/3"
     assert seen_tqdm[-1]["substage"] == "Enabled shards" and seen_tqdm[-1]["detail"] == "3/3" and seen_tqdm[-1]["pct"] == 100
+
+
+def test_h3_disk_origin_install_group_and_layout_forward_custom_repo(monkeypatch, tmp_path):
+    import torch
+    from draw_studio.colab import h3_execution
+
+    custom_repo = "org/custom-minimax-h3"
+    seen_repos = []
+    bound_dirs = []
+
+    def fake_try_cache(repo, filename):
+        seen_repos.append((repo, filename))
+        return str(tmp_path / "modular_model_index.json")
+
+    def fake_bind(module, comp_dir):
+        bound_dirs.append(comp_dir)
+        return True
+
+    monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", fake_try_cache)
+    monkeypatch.setattr(h3_execution, "bind_checkpoint_pages", fake_bind)
+    mod = torch.nn.Linear(2, 2)
+    assert h3_execution.disk_origin(mod, "transformer", repo=custom_repo) is True
+    assert seen_repos == [(custom_repo, "modular_model_index.json")]
+    assert bound_dirs == [tmp_path / "transformer"]
+
+    # Layout stores custom repo and forwards it to install_group for disk-placed components.
+    captured_install = []
+
+    def fake_install_group(module, role, placement, spool, repo=h3_execution.DEFAULT_H3_REPO):
+        captured_install.append((role, placement, repo))
+        return None
+
+    monkeypatch.setattr(h3_execution, "install_group", fake_install_group)
+    text_enc = torch.nn.Module()
+    text_enc.model = torch.nn.Linear(2, 2)
+    pipe = SimpleNamespace(
+        components={
+            "text_encoder": text_enc,
+            "transformer": torch.nn.Linear(2, 2),
+            "vae": torch.nn.Linear(2, 2),
+            "audio_vae": torch.nn.Linear(2, 2),
+        }
+    )
+    plan = {
+        "placement": {"encoder": "disk", "denoiser": "cpu", "vae": "cpu"},
+        "precision": "bf16",
+        "stream_ratio": 0,
+        "streams": 1,
+    }
+    layout = h3_execution.Layout(pipe, "transformer", plan, tmp_path / "spool", (), repo=custom_repo)
+    assert layout.repo == custom_repo
+    assert ("text_encoder", "disk", custom_repo) in captured_install
+    assert ("transformer", "cpu", custom_repo) in captured_install
+    layout.close(discard=True)

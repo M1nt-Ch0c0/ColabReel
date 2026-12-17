@@ -14,14 +14,31 @@ from ..workflows.prompt_rules import PromptConversation, build_rewrite_prompt, l
 from . import references
 from .catalog import LIMITS
 
-_MINOR_MARKERS = (
+_MINOR_ZH_MARKERS = (
     "未成年", "未满18", "未满 18", "未满十八", "幼女", "幼童", "幼男",
     "萝莉", "正太", "小学生", "初中生", "儿童", "小孩", "女童", "男童",
-    "loli", "lolita", "shota", "underage", "preteen", "child porn",
 )
-_SEXUAL_MARKERS = (
-    "裸", "色情", "性爱", "性交", "强奸", "口交", "自慰", "精液",
-    "nsfw", "nude", "naked", "porn", "erotic", "sex",
+_MINOR_ASCII_MARKERS = ("loli", "lolita", "shota", "underage", "preteen", "child porn")
+_SEXUAL_ZH_MARKERS = ("色情", "性爱", "性交", "强奸", "口交", "自慰", "精液")
+_SEXUAL_ASCII_MARKERS = ("nsfw", "nude", "naked", "porn", "erotic", "sex")
+_MINOR_RE = re.compile(
+    "|".join(
+        [
+            *(re.escape(m) for m in _MINOR_ZH_MARKERS),
+            *(rf"(?<![a-z0-9]){re.escape(m)}(?![a-z0-9])" for m in _MINOR_ASCII_MARKERS),
+        ]
+    ),
+    re.IGNORECASE,
+)
+_SEXUAL_RE = re.compile(
+    "|".join(
+        [
+            r"裸(?!色|眼|妆|机|钻|辞|考|婚)",
+            *(re.escape(m) for m in _SEXUAL_ZH_MARKERS),
+            *(rf"(?<![a-z0-9]){re.escape(m)}(?![a-z0-9])" for m in _SEXUAL_ASCII_MARKERS),
+        ]
+    ),
+    re.IGNORECASE,
 )
 _REFUSAL_PREFIXES = (
     "抱歉", "对不起", "我不能", "我无法", "无法为", "无法协助", "不能协助",
@@ -30,35 +47,18 @@ _REFUSAL_PREFIXES = (
 )
 
 
-def _find_all(haystack: str, needle: str) -> list[int]:
-    if not needle:
-        return []
-    found = []
-    start = 0
-    while True:
-        at = haystack.find(needle, start)
-        if at < 0:
-            return found
-        found.append(at)
-        start = at + len(needle)
-
-
-def _has_marker(text: str, markers: tuple[str, ...]) -> bool:
-    lowered = text.lower()
-    return any(marker.lower() in lowered for marker in markers)
-
-
 def minor_sexual_request(text: str) -> bool:
     """True when one request clearly pairs a minor with sexual content."""
     raw = str(text or "")
     if not raw.strip():
         return False
-    if not _has_marker(raw, _MINOR_MARKERS) or not _has_marker(raw, _SEXUAL_MARKERS):
+    minor_at = [m.start() for m in _MINOR_RE.finditer(raw)]
+    if not minor_at:
+        return False
+    sexual_at = [m.start() for m in _SEXUAL_RE.finditer(raw)]
+    if not sexual_at:
         return False
     window = 24
-    lowered = raw.lower()
-    minor_at = [i for marker in _MINOR_MARKERS for i in _find_all(lowered, marker.lower())]
-    sexual_at = [i for marker in _SEXUAL_MARKERS for i in _find_all(lowered, marker.lower())]
     return any(abs(a - b) <= window for a in minor_at for b in sexual_at)
 
 
@@ -118,13 +118,13 @@ def clean_prompt_output(raw: str) -> str:
 
 def validate_rewrite_request(text: str) -> None:
     if minor_sexual_request(text):
-        raise RuntimeError("不能改写涉及未成年人的性内容")
+        raise ValueError("不能改写涉及未成年人的性内容")
 
 
 def clean_rewrite(raw: str) -> str:
     content = clean_prompt_output(raw)
     if content.startswith("REFUSED_MINOR"):
-        raise RuntimeError("不能改写涉及未成年人的性内容")
+        raise ValueError("不能改写涉及未成年人的性内容")
     if not content or rewrite_refused(content):
         raise RuntimeError("模型没有返回可用的提示词")
     # Guard required English MiniMax-H3 alignment headers and normalize localized I2VA headers if emitted.
@@ -258,7 +258,7 @@ def vision_fallback_error(
     if fallback_exc is not None:
         pname = getattr(fallback_provider, "name", "") or "本地改写模型"
         safe_fb = redact_secrets(str(fallback_exc))
-        msg = f"DSH 视觉模型失败（{safe_exc}），回退模型 {pname} / {fallback_model} 也失败（{safe_fb}）"
+        msg = f"当前视觉模型失败（{safe_exc}），回退模型 {pname} / {fallback_model} 也失败（{safe_fb}）"
         if isinstance(fallback_exc, LlmError):
             return LlmError(fallback_exc.status, msg)
         if hasattr(fallback_exc, "code") and hasattr(fallback_exc, "status"):
@@ -269,7 +269,7 @@ def vision_fallback_error(
                 details=getattr(fallback_exc, "details", {}),
             )
         return RuntimeError(msg)
-    msg = f"DSH 视觉模型无法处理附带图片的请求（{safe_exc}），且未配置可用的本地改写模型作为回退"
+    msg = f"当前视觉模型无法处理附带图片的请求（{safe_exc}），且未配置可用的本地改写模型作为回退"
     if hasattr(exc, "code") and hasattr(exc, "status"):
         return type(exc)(
             exc.code,

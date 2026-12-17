@@ -310,6 +310,7 @@ class ModelInfo(OpenRecord):
     label: str
     hint: str
     repo: NotRequired[str]
+    supports_gguf: NotRequired[bool]
 
 
 class VideoWorkflowInfo(OpenRecord):

@@ -461,7 +461,7 @@ def _read_h3_components(
                 _worker_module("h3_execution").trim_conditioner(pipe)
             _note_load(f"落盘 {name}", f"正在为 {name} 建立磁盘卸载布局…")
             with trace.cost("prepare_backing_" + name) if trace else nullcontext():
-                _worker_module("h3_execution").install_group(module, name, "disk", spool)
+                _worker_module("h3_execution").install_group(module, name, "disk", spool, repo=repo)
         if trim and "text_encoder" not in early_disk:
             if getattr(pipe, "text_encoder", None) is None:
                 _note_load("加载 text_encoder", "正在加载组件 text_encoder…")

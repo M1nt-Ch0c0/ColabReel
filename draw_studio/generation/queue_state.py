@@ -671,8 +671,8 @@ def recover(studio) -> dict:
                             attempt=attempts[-1]["attempt"],
                             seq=-1,
                             event="host_terminal",
-                            status="interrupted",
-                            kernel_restart=None,
+                            status="error",
+                            kernel_restart=False,
                         ),
                     )
             entry["retryable"] = (

@@ -36,7 +36,10 @@ export function AgentQuestionForm({ batch, disabled, onAnswer }: {
       setDraft(payload)
       setAccepted(true)
     } catch (err) {
-      setError(errorCopy(err instanceof ApiError ? err.details?.reason ?? err.code : undefined).text)
+      setError(errorCopy(
+        err instanceof ApiError ? err.code : undefined,
+        err instanceof ApiError ? (err.details?.reason ?? undefined) : undefined,
+      ).text)
     } finally {
       inFlight.current = false
       setSubmitting(false)

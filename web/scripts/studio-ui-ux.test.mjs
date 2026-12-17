@@ -41,13 +41,18 @@ globalThis.window = {
 globalThis.localStorage = createMemoryStorage()
 globalThis.sessionStorage = createMemoryStorage()
 globalThis.location = { search: '', hash: '', href: 'http://127.0.0.1/' }
+globalThis.HTMLInputElement ??= class HTMLInputElement {}
 
 let vite, storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod, monitorMod, galleryMod
+let hfLinksMod, loraCheckMod, modelHintMod, stageMod, agentCopyMod
 
 const SAMPLE_CONFIG = {
   version: 'test',
   gpus: [{ id: 'A100', label: 'A100', hint: '' }, { id: 'H100', label: 'H100', hint: '' }],
-  image_models: [{ id: 'qwen-2.1-bf16', label: 'Qwen 2.1' }],
+  image_models: [
+    { id: 'qwen-2.1-bf16', label: 'Qwen 2.1' },
+    { id: 'qwen-2.1-q5', label: 'Qwen 2.1 Q5', supports_gguf: true },
+  ],
   video_models: [{ id: 'minimax-h3', label: 'MiniMax-H3' }],
   video_workflows: [{ id: 't2va', label: '文生视频', needs: [] }],
   video_offload_modes: [{ id: 'auto', label: '自动', hint: '' }],
@@ -92,7 +97,10 @@ function resetStore() {
 
 before(async () => {
   vite = await createServer({ root: webRoot, logLevel: 'silent', server: { middlewareMode: true } })
-  ;[storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod, monitorMod, galleryMod] = await Promise.all([
+  ;[
+    storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod, monitorMod, galleryMod,
+    hfLinksMod, loraCheckMod, modelHintMod, stageMod, agentCopyMod,
+  ] = await Promise.all([
     vite.ssrLoadModule('/src/store/store.ts'),
     vite.ssrLoadModule('/src/features/workflow/useComposerBridge.ts'),
     vite.ssrLoadModule('/src/ui/Topbar.tsx'),
@@ -101,6 +109,11 @@ before(async () => {
     vite.ssrLoadModule('/src/api/client.ts'),
     vite.ssrLoadModule('/src/features/settings/CardMonitor.tsx'),
     vite.ssrLoadModule('/src/features/library/gallery.ts'),
+    vite.ssrLoadModule('/src/lib/hfLinks.ts'),
+    vite.ssrLoadModule('/src/lib/loraCheck.ts'),
+    vite.ssrLoadModule('/src/lib/modelHint.ts'),
+    vite.ssrLoadModule('/src/features/studio/Stage.tsx'),
+    vite.ssrLoadModule('/src/features/workflow/agentCopy.ts'),
   ])
 })
 after(async () => { await vite?.close() })
@@ -572,5 +585,96 @@ describe('#152 / #153 / #154 assistant engine sync, reference toggle sync, and m
     assert.deepEqual(search('1'), ['001'])
     assert.deepEqual(search('#002 拉面馆'), ['002'])
     assert.deepEqual(search('橘猫 不存在词'), [])
+  })
+})
+
+describe('audit non-assistant frontend hardening', () => {
+  test('detectWeightFormat prioritizes GGUF quant tags and filename over directory prefix', () => {
+    const d = hfLinksMod.detectWeightFormat
+    assert.equal(d('unsloth/Qwen-Image-2.1-GGUF/qwen-image-2.1-Q5_K_M.gguf'), 'Q5_K_M')
+    assert.equal(d('model-q8_0.gguf'), 'Q8_0')
+    assert.equal(d('model-q6_k.gguf'), 'Q6_K')
+    assert.equal(d('model-q4_k_m.gguf'), 'Q4_K_M')
+    assert.equal(d('model-q4_0.gguf'), 'Q4_0')
+    // Preserves .gguf precedence over bf16 when no GGUF quant tag is present.
+    assert.equal(d('qwen-image21-bf16.gguf'), 'GGUF')
+    // Matches basename before folder name so fp8-and-bf16/model_bf16.safetensors reports BF16.
+    assert.equal(d('fp8-and-bf16/model_bf16.safetensors'), 'BF16')
+    assert.equal(d('bf16-pack/weights_fp8_e4m3fn.safetensors'), 'FP8')
+  })
+
+  test('loraCheckKey preserves custom video model instead of dropping it', () => {
+    const rows = [{ repo_id: 'org/video-lora', weight_name: 'a.safetensors', scale: 1 }]
+    const keyCustom = loraCheckMod.loraCheckKey({ mode: 'video', model: 'org/custom-h3' }, rows)
+    const keyDefault = loraCheckMod.loraCheckKey({ mode: 'video', model: 'minimax-h3' }, rows)
+    const keyEmpty = loraCheckMod.loraCheckKey({ mode: 'video', model: '   ' }, rows)
+    assert.notEqual(keyCustom, keyDefault)
+    assert.equal(JSON.parse(keyCustom)[0].model, 'org/custom-h3')
+    assert.equal(JSON.parse(keyEmpty)[0].model, undefined)
+  })
+
+  test('switching away from GGUF model clears ggufRepo/ggufFile and omits custom_transformer_* from payload', async () => {
+    resetStore()
+    const s = storeMod.useStore
+    assert.equal(modelHintMod.supportsGgufModel('qwen-2.1-q5', SAMPLE_CONFIG.image_models), true)
+    assert.equal(modelHintMod.supportsGgufModel('qwen-2.1-bf16', SAMPLE_CONFIG.image_models), false)
+
+    s.getState().patchDraft({
+      model: 'qwen-2.1-q5',
+      ggufRepo: 'unsloth/Qwen-Image-2.1-GGUF',
+      ggufFile: 'qwen-image-2.1-Q5_K_M.gguf',
+    })
+    assert.equal(storeMod.assistantComposerContext().custom_transformer_repo, 'unsloth/Qwen-Image-2.1-GGUF')
+    assert.equal(storeMod.assistantComposerContext().custom_transformer_file, 'qwen-image-2.1-Q5_K_M.gguf')
+
+    // Switching to BF16 clears GGUF draft fields.
+    s.getState().patchDraft({ model: 'qwen-2.1-bf16' })
+    assert.equal(s.getState().draft.ggufRepo, '')
+    assert.equal(s.getState().draft.ggufFile, '')
+    assert.equal(storeMod.assistantComposerContext().custom_transformer_repo, '')
+    assert.equal(storeMod.assistantComposerContext().custom_transformer_file, '')
+
+    // Even if stale GGUF values somehow exist on a non-GGUF model, generate() does not submit them.
+    s.setState(st => ({
+      draft: { ...st.draft, model: 'qwen-2.1-bf16', prompt: 'test prompt', ggufRepo: 'org/stale', ggufFile: 'stale.gguf' },
+    }))
+    let submitted = null
+    const origGen = clientMod.api.generate
+    const origStatus = clientMod.api.status
+    clientMod.api.generate = async payload => {
+      submitted = payload
+      // Simulate concurrent promptHist update arriving while generate() is awaiting.
+      s.setState({ promptHist: ['concurrent prompt'] })
+      return { ok: true, id: 'job_1' }
+    }
+    clientMod.api.status = async () => makeStatus()
+    try {
+      await s.getState().generate()
+    } finally {
+      clientMod.api.generate = origGen
+      clientMod.api.status = origStatus
+    }
+    assert.ok(submitted)
+    assert.equal(submitted.custom_transformer_repo, undefined)
+    assert.equal(submitted.custom_transformer_file, undefined)
+    // Latest promptHist update was preserved rather than overwritten by a stale closure.
+    assert.deepEqual(s.getState().promptHist, ['test prompt', 'concurrent prompt'])
+  })
+
+  test('alignVideoFrames clamps before aligning onto 17*n+5 grid', () => {
+    // <5s clip (e.g. 96 frames) with frames_min=120 must align to 124 (17*7+5), not unaligned 120.
+    assert.equal(stageMod.alignVideoFrames(96, 120, 345), 124)
+    assert.equal(stageMod.alignVideoFrames(120, 120, 345), 124)
+    assert.equal(stageMod.alignVideoFrames(124, 120, 345), 124)
+    assert.equal(stageMod.alignVideoFrames(125, 120, 345), 141)
+    assert.equal(stageMod.alignVideoFrames(500, 120, 345), 345)
+  })
+
+  test('errorCopy resolves reason when code is passed first and reason second', () => {
+    const byReason = agentCopyMod.errorCopy('state_conflict', 'mid_turn_disconnect')
+    assert.equal(byReason.text, '回复中途连接中断')
+    const byCodeFallback = agentCopyMod.errorCopy('invalid_argument', 'unregistered freeform reason')
+    assert.equal(byCodeFallback.text, '参数有误')
+    assert.notEqual(byCodeFallback.text, agentCopyMod.errorCopy('internal_error').text)
   })
 })

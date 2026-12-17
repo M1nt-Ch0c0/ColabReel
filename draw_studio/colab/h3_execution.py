@@ -597,15 +597,19 @@ def bind_checkpoint_pages(module, folder):
         return False
 
 
-def disk_origin(module, role):
+DEFAULT_H3_REPO = "MiniMaxAI/MiniMax-H3"
+
+
+def disk_origin(module, role, repo=DEFAULT_H3_REPO):
     if not Path("/proc/self/maps").is_file():
         return False
     from huggingface_hub import try_to_load_from_cache
-    index = try_to_load_from_cache("MiniMaxAI/MiniMax-H3", "modular_model_index.json")
+    target_repo = str(repo or "").strip() or DEFAULT_H3_REPO
+    index = try_to_load_from_cache(target_repo, "modular_model_index.json")
     return isinstance(index, str) and bind_checkpoint_pages(module, Path(index).parent / role)
 
 
-def install_group(module, role, placement, spool):
+def install_group(module, role, placement, spool, repo=DEFAULT_H3_REPO):
     import torch
     from diffusers.hooks import apply_group_offloading
     target = module.model if role == "text_encoder" else module
@@ -614,7 +618,7 @@ def install_group(module, role, placement, spool):
     if role == "text_encoder":
         kwargs["block_modules"] = ["language_model", "visual"]
     if placement == "disk":
-        if disk_origin(module, role):
+        if disk_origin(module, role, repo=repo):
             target._h3_backing_kind = "checkpoint_mmap"
         else:
             kwargs["offload_to_disk_path"] = str(spool / role)
@@ -670,12 +674,13 @@ def remove_group(module, discard):
 
 class Layout:
     """Own full, native-group and partial placement, including H3's manual encoder pre_forward."""
-    def __init__(self, pipe, den_name, plan, spool=None, installed=()):
+    def __init__(self, pipe, den_name, plan, spool=None, installed=(), repo=DEFAULT_H3_REPO):
         import torch
         from accelerate.hooks import ModelHook, add_hook_to_module
         from accelerate.utils import send_to_device
         self.torch = torch
         self.spool = Path(spool or tempfile.mkdtemp(prefix="h3-groups-"))
+        self.repo = str(repo or "").strip() or DEFAULT_H3_REPO
         self.modules = {k: v for k, v in pipe.components.items() if isinstance(v, torch.nn.Module)}
         pl = plan["placement"]
         self.modes = {k: "full" for k in self.modules}
@@ -704,7 +709,7 @@ class Layout:
                 mode = self.modes[name]
                 if mode in ("cpu", "disk") and name not in self.grouped:
                     self.grouped.add(name)
-                    install_group(mod, name, mode, self.spool)
+                    install_group(mod, name, mode, self.spool, repo=self.repo)
                 if mode == "resident":
                     mod.to("cuda")
                     self.h2d += self.model_bytes[name]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -21,6 +22,32 @@ DEFAULT_BYPASS: tuple[str, ...] = (
     "host.docker.internal",
     "gateway.docker.internal",
 )
+
+_SOCKS5_RULESET_RE = re.compile(
+    r"(?:connection not allowed by ruleset|socks5?[^\n]{0,40}\b0x02\b|\b0x02\s*:\s*(?:connection not allowed|ruleset))",
+    re.IGNORECASE,
+)
+
+
+def is_socks_ruleset_error(exc: BaseException) -> bool:
+    """Return True when an exception chain indicates a SOCKS5 0x02 ruleset refusal."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if _SOCKS5_RULESET_RE.search(str(cur)):
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
 
 
 def _strip_zone(host: str) -> str:

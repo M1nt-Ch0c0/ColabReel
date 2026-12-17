@@ -2066,6 +2066,15 @@ export interface components {
             /** Custom */
             custom?: string | null;
         };
+        /** AgentQuestionAnswerInput */
+        AgentQuestionAnswerInput: {
+            /** Id */
+            id: string;
+            /** Selected */
+            selected: string[];
+            /** Custom */
+            custom?: string | null;
+        };
         /** AgentSession */
         AgentSession: {
             /** Key */
@@ -2224,7 +2233,7 @@ export interface components {
             /** Request Id */
             request_id: string;
             /** Answers */
-            answers: components["schemas"]["AgentQuestionAnswer"][];
+            answers: components["schemas"]["AgentQuestionAnswerInput"][];
         };
         /** AssetInfo */
         AssetInfo: {
@@ -3176,7 +3185,7 @@ export interface components {
              * Vision Fallback
              * @default null
              */
-            vision_fallback?: boolean | null;
+            vision_fallback?: string | null;
             /**
              * Retry After S
              * @default null
@@ -4091,6 +4100,8 @@ export interface components {
             hint: string;
             /** Repo */
             repo?: string;
+            /** Supports Gguf */
+            supports_gguf?: boolean;
         } & {
             [key: string]: unknown;
         };

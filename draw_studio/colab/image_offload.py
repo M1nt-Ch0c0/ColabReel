@@ -52,6 +52,21 @@ class ImageShape:
     neg_text: int | None = None
 
 
+def shape_bucket(shape: ImageShape) -> tuple:
+    """Coarse resource-equivalence bucket key for ImageShape history lookup."""
+    pixels = shape.width * shape.height
+    ref_pixels = sum(w * h for w, h in shape.refs)
+    return (
+        round(pixels / 262_144),
+        len(shape.refs),
+        round(ref_pixels / 262_144),
+        round(shape.text / 256),
+        round((shape.neg_text or 0) / 256),
+        round(shape.steps / 8),
+        bool(shape.guidance),
+    )
+
+
 @dataclass(frozen=True)
 class Component:
     name: str
@@ -1034,7 +1049,12 @@ def _attempt(worker, shape, model, job, token, generate, attempt, excluded, limi
         state = cache["plan"]
         profile = state["profile"]
         hw = _resources(state, cache["pipe"])
-        bucket = (key, tuple((x["repo_id"], x.get("revision"), x["weight_name"], x["scale"]) for x in loras), shape, round(hw.gpu))
+        bucket = (
+            key,
+            tuple((x["repo_id"], x.get("revision"), x["weight_name"], x["scale"]) for x in loras),
+            shape_bucket(shape),
+            round(hw.gpu),
+        )
         history = cache.setdefault("image_history", {})
         if bucket not in history and len(history) >= 32:
             del history[next(iter(history))]

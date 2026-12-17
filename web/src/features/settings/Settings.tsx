@@ -5,6 +5,7 @@ import { api } from '../../api/client'
 import type { DshStatus } from '../../api/types'
 import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
 import { grabOptions, isGrabbing, useStore } from '../../store/store'
+import { NumericInput } from '../../ui/NumericInput'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
 import { HeldSession } from '../../ui/HeldSession'
 import { ProxyBox } from './ProxyBox'
@@ -263,12 +264,21 @@ function GrabBox() {
       <div className="row between wrap">
         <div className="row">
           <span>轮询</span>
-          <input type="number" className="inl" aria-label="抢卡轮数" disabled={grabbing} min={lim.poll_rounds_min} max={lim.poll_rounds_max} value={rounds}
-            onChange={e => {
-              const v = Math.max(lim.poll_rounds_min, Math.min(lim.poll_rounds_max, Math.trunc(+e.target.value) || 1))
+          <NumericInput
+            className="inl"
+            integer
+            aria-label="抢卡轮数"
+            disabled={grabbing}
+            min={lim.poll_rounds_min}
+            max={lim.poll_rounds_max}
+            value={rounds}
+            preserveOnEmpty
+            onCommit={v => {
+              if (v === undefined) return
               lsSet(LS_KEYS.rounds, v)
               useStore.setState({ pollRounds: v })
-            }} />
+            }}
+          />
           <span>轮</span>
         </div>
         <Toggle on={allPx} disabled={grabbing} onChange={v => { lsSet(LS_KEYS.pollpx, v); useStore.setState({ pollAllProxies: v }) }}>每轮换遍所有出口</Toggle>

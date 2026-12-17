@@ -122,11 +122,16 @@ def stitch_videos(
     if not ffmpeg:
         raise RuntimeError("当前环境未安装 ffmpeg，无法合成长视频（Docker 镜像已内置 ffmpeg）")
 
-    w = max(256, int(target_width // 2 * 2))
-    h = max(256, int(target_height // 2 * 2))
+    w = max(256, min(4096, int(target_width // 2 * 2)))
+    h = max(256, min(4096, int(target_height // 2 * 2)))
     fps = max(12, min(60, int(fps or 24)))
     trans = normalize_transition(transition)
-    fade = max(0.1, min(1.5, float(fade_s or 0.35)))
+    raw_fade = 0.35 if fade_s is None else float(fade_s)
+    if trans == "fade" and raw_fade <= 0:
+        trans = "cut"
+        fade = 0.0
+    else:
+        fade = max(0.1, min(1.5, raw_fade))
 
     with tempfile.TemporaryDirectory(prefix="qp-stitch-") as tmp:
         tmp_dir = Path(tmp)

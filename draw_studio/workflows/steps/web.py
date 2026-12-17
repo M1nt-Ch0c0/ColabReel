@@ -8,6 +8,7 @@ from ...errors import StepCanceled
 from ...gallery import probe_image_dimensions
 from ...logs import redact_secrets
 from ..definitions import render_template
+from ..prompt_rules import PromptConversation
 from . import extract_json_object, get_scenes, safe_int, template_ctx
 
 
@@ -133,6 +134,15 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 + "\n".join(cand_lines)
                 + f"\n\n请选出最契合的 {max_images} 张图片（如有多个镜头请尽量每镜均匀覆盖），只输出 JSON：{{\"selected\": [0, 1], \"reason\": \"简短理由\"}}"
             )
+            conversation = PromptConversation(
+                run["id"],
+                "workflow",
+                step.get("name") or "搜索参考图",
+                run["id"],
+                step["id"],
+                engine._cancel_event,
+                parallel_step=True,
+            )
             raw_sel, _ = engine.studio.call_llm(
                 [
                     {"role": "system", "content": "你是精准的视觉参考图筛选 Agent，只输出合法 JSON。"},
@@ -141,13 +151,18 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 temperature=0.2,
                 max_tokens=1024,
                 timeout=90,
+                conversation=conversation,
             )
             obj = extract_json_object(raw_sel) or {}
             idxs = obj.get("selected") if isinstance(obj.get("selected"), list) else []
             for i in idxs:
                 if type(i) is int and 0 <= i < len(pool) and pool[i] not in chosen:
                     chosen.append(pool[i])
+        except StepCanceled:
+            raise
         except Exception as exc:
+            if engine._cancel_event.is_set() or getattr(exc, "code", None) == "turn_stopped":
+                raise StepCanceled() from exc
             engine._append_run_log(run, f"LLM 选图降级为顺序选取：{exc}")
 
     for c in candidates:
@@ -169,7 +184,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
     saved: list[dict[str, Any]] = []
     download_failures: list[str] = []
     adir = engine._assets_dir(run["id"])
-    for idx, cand in enumerate(chosen[: max(len(chosen), max_images * 2)]):
+    for idx, cand in enumerate(chosen[: min(len(chosen), max_images * 2)]):
         if len(saved) >= max_images:
             break
         if engine._cancel_event.is_set():

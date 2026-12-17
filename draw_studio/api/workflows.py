@@ -5,6 +5,7 @@ import math
 import re
 import sqlite3
 import uuid
+from contextlib import ExitStack
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Request, WebSocket
@@ -18,7 +19,7 @@ from ..workflows.composer_sessions import sync_composer
 from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
-from ..workflows.engine import RUN_ID_RE
+from ..workflows.engine import RUN_ID_RE, RunNotFound
 from ..workflows.harness_errors import HarnessError, host_disconnected_error
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import (
@@ -50,7 +51,7 @@ from ..workflows.shot_service import (
     undo_composer,
 )
 from . import responses
-from .core import IMAGE_BODY, Raw, State, image_type, media_file, media_route, readable
+from .core import IMAGE_BODY, Raw, State, media_file, media_route, readable
 from .error_models import ErrorCode
 from .requests.workflows import (
     CreateRunInput,
@@ -179,6 +180,10 @@ class AgentQuestionAnswer(BaseModel):
     custom: str | None = Field(default=None, max_length=10000)
 
 
+class AgentQuestionAnswerInput(AgentQuestionAnswer):
+    model_config = ConfigDict(extra="forbid")
+
+
 class TimelineQuestionOption(BaseModel):
     label: str
     description: str | None = None
@@ -241,7 +246,7 @@ class StopResult(BaseModel):
 
 class AnswerAgentQuestion(InterruptTurn):
     request_id: str = Field(min_length=1, max_length=200)
-    answers: list[AgentQuestionAnswer] = Field(min_length=1, max_length=100)
+    answers: list[AgentQuestionAnswerInput] = Field(min_length=1, max_length=100)
 
 
 class QuestionAnswerResult(BaseModel):
@@ -646,9 +651,7 @@ def conversation_image(key: str, image_id: ImageId, request: Request, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
     path = image_folder(s.root, key) / image_id
-    if not path.is_file():
-        raise HarnessError("not_found")
-    return media_file(request, path, image_type(path))
+    return media_file(request, path, None, not_found=HarnessError("not_found"))
 
 
 @router.delete("/agent/conversations/{key}", response_model=AgentConversationDeleteResult)
@@ -887,13 +890,22 @@ def rewrite_shots(run_id: str, step_id: str, body: InlineRewrite, s: State):
     metrics.observe({**call, "ok": None})
     code = "internal_error"
     try:
-        if not RUN_ID_RE.fullmatch(run_id) or not s.workflows.get_run(run_id):
+        if not RUN_ID_RE.fullmatch(run_id):
             raise HarnessError("not_found")
-        key = s.harness_store.prompt_session(run_id, "workflow", run_id, body.conversation_key)
-        with s.harness_sessions.track_shot_rewrite(key):
-            proposal = rewrite_prompt(
-                s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model
-            )
+        with ExitStack() as stack:
+            stack.enter_context(s.harness_sessions.reserve_scope(run_id, body.conversation_key))
+            if not s.workflows.get_run(run_id):
+                raise HarnessError("not_found")
+            key = s.harness_store.prompt_session(run_id, "workflow", run_id, body.conversation_key)
+            if key not in {run_id, body.conversation_key}:
+                stack.enter_context(s.harness_sessions.reserve_scope(key))
+                current = s.harness_store.get_session(key)
+                if current is None or current["scope"] != run_id:
+                    raise HarnessError("session_busy")
+            with s.harness_sessions.track_shot_rewrite(key, scope=run_id):
+                proposal = rewrite_prompt(
+                    s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model
+                )
         metrics.observe({**call, "ok": True, "_proposal_id": proposal["proposal_id"]})
         return proposal
     except HarnessError as exc:
@@ -1025,14 +1037,17 @@ def start(
     s: State,
     body: StartRunInput = Body(default_factory=StartRunInput),
 ) -> responses.UpdatedRun:
-    run = s.workflows.start_run(
-        run_id,
-        from_step_id=body.from_step_id or None,
-        single_step=body.single_step,
-        draft_only=body.draft_only,
-        if_revision=body.if_revision,
-        clear_checkpoint=body.clear_checkpoint,
-    )
+    try:
+        run = s.workflows.start_run(
+            run_id,
+            from_step_id=body.from_step_id or None,
+            single_step=body.single_step,
+            draft_only=body.draft_only,
+            if_revision=body.if_revision,
+            clear_checkpoint=body.clear_checkpoint,
+        )
+    except RunNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
     return {"ok": True, "run": _public_run(run)}
 
 
@@ -1051,13 +1066,16 @@ def retry(
     s: State,
     body: RetryStepInput = Body(default_factory=RetryStepInput),
 ) -> responses.UpdatedRun:
-    run = s.workflows.start_run(
-        run_id,
-        from_step_id=step_id,
-        single_step=body.single_step,
-        if_revision=body.if_revision,
-        clear_checkpoint=body.clear_checkpoint,
-    )
+    try:
+        run = s.workflows.start_run(
+            run_id,
+            from_step_id=step_id,
+            single_step=body.single_step,
+            if_revision=body.if_revision,
+            clear_checkpoint=body.clear_checkpoint,
+        )
+    except RunNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
     return {"ok": True, "run": _public_run(run)}
 
 
@@ -1072,7 +1090,10 @@ def save_output(
     if isinstance(body, ShotEditsInput):
         edits = [row.model_dump() for row in body.shot_edits]
         return apply_shot_edits(s, run_id=run_id, step_id=step_id, patches=edits, record_undo=False)
-    return {"ok": True, "run": _public_run(s.workflows.update_step_output(run_id, step_id, body.output))}
+    try:
+        return {"ok": True, "run": _public_run(s.workflows.update_step_output(run_id, step_id, body.output))}
+    except RunNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.post("/runs/{run_id}/assets", openapi_extra=IMAGE_BODY, response_model=AssetUpload)
@@ -1086,9 +1107,7 @@ def asset(run_id: str, filename: str, request: Request, s: State, thumb: bool = 
         path = s.workflows.asset_thumbnail(run_id, filename)
         return media_file(request, path, "image/jpeg", "private, max-age=86400")
     path = s.workflows.asset_path(run_id, filename)
-    if path is None:
-        raise HTTPException(404, "素材图片不存在")
-    return media_file(request, path, image_type(path), "private, max-age=86400")
+    return media_file(request, path, None, "private, max-age=86400", not_found="素材图片不存在")
 
 
 @router.delete("/runs/{run_id}/assets/{filename}")

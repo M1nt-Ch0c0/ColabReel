@@ -613,6 +613,16 @@ def append_event(path, event):
         f.flush()
 
 
+EXTERNAL_CONTENTION_GIB = 1.0
+
+
+def _is_external_contention(row):
+    if row.get("external_contention"):
+        return True
+    ext = row.get("external_used")
+    return isinstance(ext, (int, float)) and not isinstance(ext, bool) and ext >= EXTERNAL_CONTENTION_GIB
+
+
 def calibration(directory, limit=48):
     """Return a bounded, content-free history of matched successful and censored attempts."""
     directory = Path(directory)
@@ -626,7 +636,7 @@ def calibration(directory, limit=48):
                 for line in records:
                     try:
                         ev = json.loads(line)
-                        row = attempts.setdefault(ev["attempt"], {"stages": {}})
+                        row = attempts.setdefault(ev["attempt"], {"stages": {}, "last_watermark": {}})
                         kind = ev["event"]
                         if kind in ("admission", "plan"):
                             row.update(bucket=ev["bucket"], signature=ev["signature"], cache=ev.get("cache", "pending"),
@@ -635,6 +645,9 @@ def calibration(directory, limit=48):
                                 row["previous_signature"] = ev["previous_signature"]
                         elif kind == "device":
                             row["checkpoint"] = ev.get("checkpoint")
+                            ext = ev.get("external_used")
+                            if isinstance(ext, (int, float)) and not isinstance(ext, bool) and ext >= 0:
+                                row["external_used"] = float(ext)
                         elif kind == "stage_end" and ev.get("ok"):
                             row["stages"][ev["stage"]] = (ev["seconds"], ev.get("allocated", 0.))
                         elif kind == "copy":
@@ -644,8 +657,19 @@ def calibration(directory, limit=48):
                             row["step_total_s"] = sum(ev["device_ms"]) / 1000
                         elif kind == "oom":
                             row["oom"] = True
+                        elif kind == "host_pressure":
+                            row["host_pressure"] = True
+                        elif kind == "host_terminal":
+                            if ev.get("kernel_restart") is True:
+                                row["kernel_restart"] = True
                         elif kind == "finish":
                             row["status"] = ev["status"]
+                        if kind in ("heartbeat", "stage_start", "stage_end", "sample", "host_pressure"):
+                            wm = row["last_watermark"]
+                            for key in ("stage", "host_free", "gpu_free", "allocated", "reserved", "rss"):
+                                val = ev.get(key)
+                                if val is not None:
+                                    wm[key] = val
                     except (KeyError, ValueError, TypeError):
                         continue
         except OSError:
@@ -656,9 +680,17 @@ def calibration(directory, limit=48):
             base = {k: row[k] for k in ("bucket", "signature", "cache")}
             base["attempt"] = attempt_id
             base["step_bucket"] = row.get("step_bucket")
-            base.update({k: row[k] for k in ("previous_signature", "checkpoint") if k in row})
+            base.update({k: row[k] for k in ("previous_signature", "checkpoint", "external_used") if k in row})
+            if "external_used" in row:
+                base["external_contention"] = row["external_used"] >= EXTERNAL_CONTENTION_GIB
             if row.get("oom"):
                 summaries.append(dict(base, oom=True))
+            elif row.get("host_pressure"):
+                extra = {"last_watermark": row["last_watermark"]} if row.get("last_watermark") else {}
+                summaries.append(dict(base, host_pressure=True, censored=True, **extra))
+            elif row.get("kernel_restart"):
+                extra = {"last_watermark": row["last_watermark"]} if row.get("last_watermark") else {}
+                summaries.append(dict(base, kernel_restart=True, censored=True, **extra))
             elif row.get("status") == "ok":
                 residual = positive_residuals({k: v[1] for k, v in row["stages"].items()}, row["predicted"])
                 summaries.append(dict(base, seconds=round(sum(s for k, (s, _) in row["stages"].items() if k != "probe"), 3),
@@ -697,7 +729,14 @@ def step_calibration(records, bucket, old, checkpoint=None):
     grouped = {}
     seen = set()
     for row in records:
-        if row.get("step_bucket") != bucket or row.get("oom"):
+        if (
+            row.get("step_bucket") != bucket
+            or row.get("oom")
+            or row.get("host_pressure")
+            or row.get("kernel_restart")
+            or row.get("censored")
+            or _is_external_contention(row)
+        ):
             continue
         if row.get("attempt") in seen:
             continue
@@ -732,6 +771,7 @@ def step_calibration(records, bucket, old, checkpoint=None):
 
 def calibration_for(records, bucket, old, checkpoint=None):
     grouped = {}
+    contended = {}
     failed = set()
     seen = set()
     for row in records:
@@ -742,7 +782,11 @@ def calibration_for(records, bucket, old, checkpoint=None):
             continue
         seen.add(attempt)
         signature = row["signature"]
-        if row.get("oom"):
+        is_failure = bool(row.get("oom") or row.get("host_pressure") or row.get("kernel_restart"))
+        if _is_external_contention(row):
+            contended.setdefault(signature, []).append(row)
+            continue
+        if is_failure:
             failed.add(signature)
         elif row.get("cache") == ("weights" if _is_warm_cache(old, signature) else "checkpoint"):
             grouped.setdefault(signature, []).append(row)
@@ -763,6 +807,25 @@ def calibration_for(records, bucket, old, checkpoint=None):
                                 overlap=statistics.median(s.get("overlap", 0.) for s in samples),
                                 range_s=[min(times), max(times)] if len(times) >= 3 else None,
                                 count=len(times))
+    for signature, c_samples in contended.items():
+        ext_vals = [float(s.get("external_used") or 0.) for s in c_samples]
+        ext_summary = dict(
+            count=len(c_samples),
+            max_external_used=round(max(ext_vals, default=0.), 3),
+            failures=sum(1 for s in c_samples if s.get("oom") or s.get("host_pressure") or s.get("kernel_restart")),
+        )
+        if signature in stats:
+            stats[signature]["external_contention"] = ext_summary
+        else:
+            stats[signature] = dict(
+                seconds=0.,
+                excess=0.,
+                excess_by_stage={},
+                overlap=0.,
+                range_s=None,
+                count=0,
+                external_contention=ext_summary,
+            )
     return stats, failed
 
 

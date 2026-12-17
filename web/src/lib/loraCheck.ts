@@ -7,9 +7,11 @@ export function loraCheckKey(target: LoraTarget, rows: Lora[]): string {
     repo_id: row.repo_id.trim(), weight_name: row.weight_name.trim(), revision: row.revision, scale: 1,
   }))
   if (!loras.length) return ''
-  const model: LoraTarget = target.mode === 'video' ? { mode: 'video' }
-    : target.engine === 'comfyui' ? { mode: 'image', engine: 'comfyui', comfy: { template: target.comfy?.template, diffusion: target.comfy?.diffusion } }
-    : { mode: 'image', engine: 'diffusers', model: target.model?.trim() }
+  const model: LoraTarget = target.mode === 'video'
+    ? { mode: 'video', ...(target.model?.trim() ? { model: target.model.trim() } : {}) }
+    : target.engine === 'comfyui'
+      ? { mode: 'image', engine: 'comfyui', comfy: { template: target.comfy?.template, diffusion: target.comfy?.diffusion } }
+      : { mode: 'image', engine: 'diffusers', model: target.model?.trim() }
   return JSON.stringify([model, loras])
 }
 

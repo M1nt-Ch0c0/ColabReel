@@ -33,6 +33,13 @@ function prefetchImageUrl(url: string) {
   img.src = url
 }
 
+export function alignVideoFrames(n: number, framesMin: number, framesMax: number): number {
+  const minAligned = 5 + 17 * Math.ceil((framesMin - 5) / 17)
+  const maxAligned = 5 + 17 * Math.floor((framesMax - 5) / 17)
+  const clamped = Math.min(maxAligned, Math.max(minAligned, n))
+  return Math.min(maxAligned, Math.max(minAligned, 5 + 17 * Math.ceil((clamped - 5) / 17)))
+}
+
 export function Stage() {
   const status = useStore(s => s.status)
   const rounds = useStore(s => s.rounds)
@@ -258,7 +265,7 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
           {isWorkflow && <span className="tag run">工作流任务</span>}
           <b>{idx >= 0 ? stageName(STAGES[idx]) : job.stage}{pr?.label ? ` · ${pr.label}` : ''}{pr?.detail ? ` ${pr.detail}` : ''}</b>
           {job.runtime_endpoint && <span className="dim sess-endpoint">{job.gpu} · {job.runtime_endpoint}</span>}
-          <span className="dim">{job.mode === 'video' ? `MiniMax-H3 ${job.workflow || ''}` : job.model} · {job.width}×{job.height} · seed {job.seed}</span>
+          <span className="dim">{job.mode === 'video' ? `${job.model && job.model !== 'minimax-h3' ? job.model : 'MiniMax-H3'} ${job.workflow || ''}`.trim() : job.model} · {job.width}×{job.height} · seed {job.seed}</span>
           <span className="grow" />
           <span className="dim tabular">{elapsed && `已用 ${elapsed}`}{pr?.rate ? ` · ${pr.rate}` : ''}</span>
           {isWorkflow && (
@@ -513,14 +520,16 @@ function ActionBar({ round }: { round: Round }) {
     const w = round.width || 1280, h = round.height || 768
     const scale = Math.min(sizeMax / Math.max(w, h), Math.max(1, sizeMin / Math.min(w, h)))
     const fit = (n: number) => Math.max(sizeMin, Math.min(sizeMax, roundHalfToEven(n * scale / sizeStep) * sizeStep))
-    const rawFrames = round.num_frames || (round.media_duration_s ? 5 + 17 * Math.ceil((round.media_duration_s * 24 - 5) / 17) : 0)
+    const rawFrames = round.num_frames
+      ? alignVideoFrames(round.num_frames, framesMin, framesMax)
+      : (round.media_duration_s ? alignVideoFrames(round.media_duration_s * 24, framesMin, framesMax) : 0)
     patch({
       workflow: 'ref2va',
       videoTask,
       videoUseImages: false,
       width: fit(w),
       height: fit(h),
-      ...(videoTask === 'edit' && rawFrames ? { frames: Math.min(framesMax, Math.max(framesMin, rawFrames)) } : {}),
+      ...(videoTask === 'edit' && rawFrames ? { frames: rawFrames } : {}),
     })
     toast(`已选 ${rid(round.id)}，请填写${videoTask === 'edit' ? '要修改的内容' : '下一段的动作'}`, 'ok')
   }

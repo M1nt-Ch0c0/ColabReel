@@ -75,6 +75,7 @@ ruff check app.py draw_studio tests .github/scripts
 npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
+npm --prefix web run test:unit
 npm --prefix web run build
 .venv/bin/python .github/scripts/verify_contracts.py
 .venv/bin/python -m pytest -q tests/test_architecture_guards.py

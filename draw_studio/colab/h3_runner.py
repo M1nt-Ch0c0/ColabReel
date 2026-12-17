@@ -506,6 +506,7 @@ class Attempt:
         self.static_retry = False
         self.bucket = None
         self.checkpoint = self.previous_signature = None
+        self.external_used = 0.0
 
     def check_shape(self, stage, rows):
         import torch
@@ -618,7 +619,8 @@ class Attempt:
                         snapshot_root, shape.workflow, backend, last_encoder_layer)
                 headers = profiles[profile_key]
             self.trace.emit("device", **v, h2d_gib_s=round(hw.h2d, 2), checkpoint=checkpoint,
-                            disk_probe=cache["h3_disk"][1], bucket=self.bucket)
+                            disk_probe=cache["h3_disk"][1], bucket=self.bucket,
+                            external_used=round(self.external_used, 3))
             failures = cache.setdefault("h3_failed", {}).setdefault(self.bucket, set()) | past_failures
 
             def select(precision_policy=requested_precision):
@@ -788,7 +790,8 @@ class Attempt:
                     if hasattr(self.trace, "report_progress"):
                         self.trace.report_progress(substage="安装执行布局")
                     with self.trace.cost("install_layout"):
-                        layout = h3_execution.Layout(pipe, den, plan, spool_dir, early)
+                        layout_kwargs = {"repo": repo} if repo != model_registry.DEFAULT_VIDEO_REPO else {}
+                        layout = h3_execution.Layout(pipe, den, plan, spool_dir, early, **layout_kwargs)
                         owner.layout = layout
                     plan["resident_weights"] = sum(parts.values())
                     updates = dict(
@@ -900,6 +903,8 @@ def run(worker, job, token):
                                     excess_by_stage=bias, overlap=overlap,
                                     step_bucket=attempt.step_bucket, step_times=trace.step_times, step_total_s=trace.step_total_s,
                                     previous_signature=attempt.previous_signature, checkpoint=attempt.checkpoint,
+                                    external_used=round(attempt.external_used, 3),
+                                    external_contention=attempt.external_used >= h3_telemetry.EXTERNAL_CONTENTION_GIB,
                                     stage_seconds={k: v["seconds"] for k, v in trace.done.items()}))
                 del history[:-48]
                 return

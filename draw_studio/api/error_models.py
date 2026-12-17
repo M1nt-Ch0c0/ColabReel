@@ -94,7 +94,7 @@ class ErrorDetails(BaseModel):
     endpoint: str | None = None
     capability: str | None = None
     upstream_status: int | None = None
-    vision_fallback: bool | None = None
+    vision_fallback: str | None = None
     retry_after_s: int | None = None
 
 
