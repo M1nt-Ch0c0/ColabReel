@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { api } from '../../api/client'
 import type { ColabSession, ResourceReport } from '../../api/types'
+import { now as serverNow } from '../../lib/util'
+import { useStore } from '../../store/store'
 import './card-monitor.css'
 
 const POLL_MS = 5000
@@ -8,6 +10,19 @@ const WINDOW_SECONDS = 120
 const BUSY_TELEMETRY_GRACE_MS = 30_000
 type Reading = NonNullable<ResourceReport['reading']>
 type Sample = { at: number; gap: boolean; gpu: number | null; vram: number | null; ram: number | null }
+
+export function nextLastOnline(
+  prev: { reading: Reading; at: number } | null,
+  reading: Reading,
+  nowMs: number,
+  serverNowSec: number = serverNow(),
+): { reading: Reading; at: number } {
+  if (prev && prev.reading.sampled_at === reading.sampled_at) {
+    return { reading, at: prev.at }
+  }
+  const ageMs = reading.sampled_at != null ? Math.max(0, (serverNowSec - reading.sampled_at) * 1000) : 0
+  return { reading, at: nowMs - ageMs }
+}
 
 function useResources(endpoint: string) {
   const [report, setReport] = useState<ResourceReport>()
@@ -39,7 +54,7 @@ function useResources(endpoint: string) {
         setFailed(false)
         const reading = data.reading
         if (reading?.status === 'online' && reading.sampled_at != null) {
-          setLastOnline({ reading, at: nowMs })
+          setLastOnline(previous => nextLastOnline(previous, reading, nowMs))
           const current = {
             at: reading.sampled_at,
             gap,
@@ -165,23 +180,55 @@ function HistoryLine({ samples, metric }: { samples: Sample[]; metric: 'gpu' | '
   </svg>
 }
 
-export function CardMonitor({ session, sessions, select }: {
-  session: ColabSession; sessions: ColabSession[]; select: (endpoint: string) => void
-}) {
-  const { report, failed, samples, lastOnline, tickNow } = useResources(session.endpoint)
+export function deriveCardMonitorState(input: {
+  report: ResourceReport | undefined
+  failed: boolean
+  lastOnline: { reading: Reading; at: number } | null
+  tickNow: number
+  liveJobStage: string | null | undefined
+  statusError?: string
+}): { current: Reading | undefined; activity: string; effectiveJobStage: string | null } {
+  const { report, failed, lastOnline, tickNow, liveJobStage, statusError } = input
+  const useLiveStatus = liveJobStage !== undefined && !statusError
+  const effectiveJobStage = useLiveStatus ? liveJobStage : (report?.job_stage ?? null)
   const reading = failed ? undefined : report?.reading ?? undefined
-  const busyMiss = reading?.status === 'metrics_unavailable' && (reading.kernel === 'busy' || !!report?.job_stage)
+  const transientMiss = reading?.status === 'metrics_unavailable' || reading?.status === 'unreachable'
+  const busyHint = reading?.kernel === 'busy' || !!effectiveJobStage
+    || (reading?.status === 'unreachable' && lastOnline?.reading.kernel === 'busy')
+  const busyMiss = report?.state === 'held' && transientMiss && busyHint
   const heldFresh = lastOnline != null && tickNow - lastOnline.at <= BUSY_TELEMETRY_GRACE_MS
     && (busyMiss || (failed && report?.state === 'held'))
   const current = reading?.status === 'online' ? reading : heldFresh ? lastOnline.reading : undefined
-  const utilization = current ? gpuUsage(current) : null
-  const activity = heldFresh ? (report?.job_stage && stageLabels[report.job_stage] || kernelLabels[reading?.kernel ?? 'busy'])
+  const fallbackKernel: Reading['kernel'] = reading?.kernel && reading.kernel !== 'unknown'
+    ? reading.kernel
+    : (lastOnline?.reading.kernel && lastOnline.reading.kernel !== 'unknown' ? lastOnline.reading.kernel : 'busy')
+  const activity = heldFresh
+    ? ((effectiveJobStage && stageLabels[effectiveJobStage]) || kernelLabels[fallbackKernel])
     : failed ? '采样连接中断'
     : report?.state === 'released' ? '实例已释放'
     : report?.state === 'inventory_unavailable' ? '暂无法确认实例'
     : report?.state === 'not_connected' ? 'Colab 未连接'
     : reading && reading.status !== 'online' ? readingErrors[reading.status]
-    : report?.job_stage && stageLabels[report.job_stage] || (reading ? kernelLabels[reading.kernel] : '正在读取')
+    : (effectiveJobStage && stageLabels[effectiveJobStage]) || (reading ? kernelLabels[reading.kernel] : '正在读取')
+  return { current, activity, effectiveJobStage }
+}
+
+export function CardMonitor({ session, sessions, select }: {
+  session: ColabSession; sessions: ColabSession[]; select: (endpoint: string) => void
+}) {
+  const { report, failed, samples, lastOnline, tickNow } = useResources(session.endpoint)
+  const liveJobStage = useStore(s => {
+    const st = s.status
+    if (!st) return undefined
+    const match = st.running?.find(j => j.runtime_endpoint === session.endpoint && j.status === 'running')
+      ?? (st.current?.runtime_endpoint === session.endpoint && st.current.status === 'running' ? st.current : undefined)
+    return match?.stage ?? null
+  })
+  const statusError = useStore(s => s.statusError)
+  const { current, activity } = deriveCardMonitorState({
+    report, failed, lastOnline, tickNow, liveJobStage, statusError,
+  })
+  const utilization = current ? gpuUsage(current) : null
   const updated = current?.sampled_at == null ? undefined : time.format(current.sampled_at * 1000)
   const metrics = [
     { id: 'gpu', label: 'GPU', name: 'GPU 利用率（多设备取平均）', value: utilization != null ? `${number.format(utilization)}%` : '—' },

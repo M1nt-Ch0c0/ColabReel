@@ -26,7 +26,7 @@ def test_partial_budget_is_local_to_precision_and_request():
     mapped = replace(SMALL, disk=0., mapped_origins=("encoder",))
     plan = planner.choose_plan(SHAPE, mapped, precision="auto_int8", cached=cold)
     assert plan["disk"] == 0. and plan["disk_read_gib"] == cold["disk_read_gib"]
-    with pytest.raises(ValueError, match="主存或落盘空间不足"):
+    with pytest.raises(ValueError, match="落盘空间不足"):
         planner.choose_plan(SHAPE, replace(mapped, mapped_origins=()), precision="auto_int8", cached=plan)
 
 

@@ -15,6 +15,7 @@ import importlib
 import inspect
 import json
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -244,6 +245,19 @@ def _read_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
     raise RuntimeError(f"未知生图模型：{model_key}")
 
 
+def _estimate_step_seconds(dts: list[float], *, window: int = 6) -> float | None:
+    """Estimate steady-state per-step seconds, excluding step 0 encoding/prefill warmup."""
+    if len(dts) < 2:
+        return None
+    return statistics.median(dts[1:][-window:])
+
+
+def _format_step_rate(step_s: float | None) -> str:
+    if step_s is None or step_s <= 0:
+        return ""
+    return f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}step/s"
+
+
 def _run_image_job(job: dict, hf_token: str | None) -> None:
     import torch
     from PIL import Image
@@ -288,6 +302,8 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             else:
                 step_idx = cb_kwargs.get("step", cb_kwargs.get("step_index", 0))
                 ret = cb_kwargs.get("callback_kwargs", {})
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.synchronize()
             now = time.monotonic()
             dt = max(0.001, now - step_state["last_t"])
             step_state["last_t"] = now
@@ -297,10 +313,7 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             except (TypeError, ValueError):
                 done = len(step_state["dts"])
             pct = max(0, min(100, round(100 * done / max(1, steps))))
-            dts = step_state["dts"]
-            sample_dts = dts[1:] if len(dts) > 1 else dts
-            avg_s = sum(sample_dts) / len(sample_dts)
-            rate_str = f"{avg_s:.1f}s/step" if avg_s >= 1.0 else f"{1.0 / max(0.001, avg_s):.2f}step/s"
+            rate_str = _format_step_rate(_estimate_step_seconds(step_state["dts"]))
             payload = {
                 "stage": "image_denoise",
                 "label": "图像去噪",
@@ -407,66 +420,80 @@ def _read_h3_components(
     manager = ComponentsManager()
     repo = _resolve_video_repo(repo)
     common = dict(token=hf_token or None, components_manager=manager)
-    try:
-        pipe = ModularPipeline.from_pretrained(repo, workflow=workflow, **common)
-        load_args = {}
-    except TypeError as exc:
-        if "workflow" not in str(exc):
-            raise
-        pipe = ModularPipeline.from_pretrained(repo, **common)
-        load_args = {"workflow": workflow}
-    if precision != "bf16":
-        with trace.cost("load_and_quantize") if trace else nullcontext():
-            _worker_module("h3_execution").quantized_components(
-                pipe, workflow, precision, repo, torch.bfloat16, hf_token or None, quant_backend
+
+    def _note_load(substage: str, msg: str) -> None:
+        print(msg, flush=True)
+        if trace is not None and hasattr(trace, "report_progress"):
+            trace.report_progress(substage=substage)
+
+    tqdm_ctx = _worker_module("h3_telemetry").bridge_tqdm(trace) if trace is not None else nullcontext()
+    with tqdm_ctx:
+        _note_load("解析模型配置", f"正在加载 MiniMax-H3（{repo} · workflow={workflow} · precision={precision}）…")
+        try:
+            pipe = ModularPipeline.from_pretrained(repo, workflow=workflow, **common)
+            load_args = {}
+        except TypeError as exc:
+            if "workflow" not in str(exc):
+                raise
+            pipe = ModularPipeline.from_pretrained(repo, **common)
+            load_args = {"workflow": workflow}
+        if precision != "bf16":
+            _note_load(f"量化 {precision}", f"正在加载并量化 MiniMax-H3（{precision} · {quant_backend}）…")
+            with trace.cost("load_and_quantize") if trace else nullcontext():
+                _worker_module("h3_execution").quantized_components(
+                    pipe, workflow, precision, repo, torch.bfloat16, hf_token or None, quant_backend
+                )
+        for name in early_disk:
+            _note_load(f"加载 {name}", f"正在加载组件 {name}（准备落盘卸载）…")
+            pipe.load_components(names=[name], dtype=torch.bfloat16)
+            module = getattr(pipe, name, None)
+            if module is None:
+                raise RuntimeError(f"H3 未能加载需落盘的组件 {name}")
+            if name == "text_encoder" and trim:
+                _worker_module("h3_execution").trim_conditioner(pipe)
+            _note_load(f"落盘 {name}", f"正在为 {name} 建立磁盘卸载布局…")
+            with trace.cost("prepare_backing_" + name) if trace else nullcontext():
+                _worker_module("h3_execution").install_group(module, name, "disk", spool)
+        if trim and "text_encoder" not in early_disk:
+            if getattr(pipe, "text_encoder", None) is None:
+                _note_load("加载 text_encoder", "正在加载组件 text_encoder…")
+                pipe.load_components(names=["text_encoder"], dtype=torch.bfloat16)
+            if getattr(pipe, "text_encoder", None) is not None:
+                _worker_module("h3_execution").trim_conditioner(pipe)
+        _note_load("加载剩余权重", "正在加载 MiniMax-H3 剩余权重组件…")
+        with trace.cost("remaining_checkpoint") if trace else nullcontext():
+            pipe.load_components(dtype=torch.bfloat16, **load_args)
+
+        missing = _missing_minimax_components(pipe, workflow)
+        if missing:
+            _disable_hf_xet()
+            load_sig = inspect.signature(pipe.load_components).parameters
+            for attempt_idx, delay in enumerate((6, 15, 30), start=1):
+                _note_load(
+                    f"补拉组件 {attempt_idx}/3",
+                    f"MiniMax-H3 组件下载不完整（缺失：{', '.join(missing)}），已关闭 Xet 加速，{delay}s 后第 {attempt_idx}/3 次重试补拉…",
+                )
+                time.sleep(delay)
+                retry_kwargs: dict[str, Any] = {"dtype": torch.bfloat16}
+                if "names" in load_sig:
+                    retry_kwargs["names"] = missing
+                elif "workflow" in load_sig:
+                    retry_kwargs["workflow"] = workflow
+                pipe.load_components(**retry_kwargs)
+                missing = _missing_minimax_components(pipe, workflow)
+                if not missing:
+                    print("MiniMax-H3 缺失组件补拉成功", flush=True)
+                    break
+
+        if missing:
+            _clear_cache()
+            raise RuntimeError(
+                f"MiniMax-H3 组件加载失败（缺失：{', '.join(missing)}），"
+                "通常是 Hugging Face 对 Colab 共享 IP 限流 (429) 导致，请稍等 1 分钟后重试"
             )
-    for name in early_disk:
-        pipe.load_components(names=[name], dtype=torch.bfloat16)
-        module = getattr(pipe, name, None)
-        if module is None:
-            raise RuntimeError(f"H3 未能加载需落盘的组件 {name}")
-        if name == "text_encoder" and trim:
+
+        if trim and "text_encoder" not in early_disk:
             _worker_module("h3_execution").trim_conditioner(pipe)
-        with trace.cost("prepare_backing_" + name) if trace else nullcontext():
-            _worker_module("h3_execution").install_group(module, name, "disk", spool)
-    if trim and "text_encoder" not in early_disk:
-        if getattr(pipe, "text_encoder", None) is None:
-            pipe.load_components(names=["text_encoder"], dtype=torch.bfloat16)
-        if getattr(pipe, "text_encoder", None) is not None:
-            _worker_module("h3_execution").trim_conditioner(pipe)
-    with trace.cost("remaining_checkpoint") if trace else nullcontext():
-        pipe.load_components(dtype=torch.bfloat16, **load_args)
-
-    missing = _missing_minimax_components(pipe, workflow)
-    if missing:
-        _disable_hf_xet()
-        load_sig = inspect.signature(pipe.load_components).parameters
-        for attempt_idx, delay in enumerate((6, 15, 30), start=1):
-            print(
-                f"MiniMax-H3 组件下载不完整（缺失：{', '.join(missing)}），已关闭 Xet 加速，{delay}s 后第 {attempt_idx}/3 次重试补拉…",
-                flush=True,
-            )
-            time.sleep(delay)
-            retry_kwargs: dict[str, Any] = {"dtype": torch.bfloat16}
-            if "names" in load_sig:
-                retry_kwargs["names"] = missing
-            elif "workflow" in load_sig:
-                retry_kwargs["workflow"] = workflow
-            pipe.load_components(**retry_kwargs)
-            missing = _missing_minimax_components(pipe, workflow)
-            if not missing:
-                print("MiniMax-H3 缺失组件补拉成功", flush=True)
-                break
-
-    if missing:
-        _clear_cache()
-        raise RuntimeError(
-            f"MiniMax-H3 组件加载失败（缺失：{', '.join(missing)}），"
-            "通常是 Hugging Face 对 Colab 共享 IP 限流 (429) 导致，请稍等 1 分钟后重试"
-        )
-
-    if trim and "text_encoder" not in early_disk:
-        _worker_module("h3_execution").trim_conditioner(pipe)
     return pipe, manager
 
 

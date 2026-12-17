@@ -90,6 +90,7 @@ class Runtime:
         colab = ColabBackend(root, log)
         store = Store(root / "out", log)
         studio = Studio(root, secret, colab, store, log, _parse_idle_seconds(os.environ.get("QP_IDLE_SECONDS")))
+        colab.set_busy_probe(lambda ep: bool(studio.job_stage_on(ep)))
         return cls(root, secret, log, colab, store, studio, WorkflowEngine(root, studio, store, log))
 
     def agent_settings(self) -> dict:

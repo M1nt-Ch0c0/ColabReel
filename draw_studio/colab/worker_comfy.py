@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import time
@@ -931,6 +932,9 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
 
         step_t0 = 0.0
         last_node = ""
+        prog_last_val = 0
+        prog_last_t = 0.0
+        prog_dts: list[float] = []
         while True:
             try:
                 raw_msg = ws.recv()
@@ -952,19 +956,31 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
                     break
                 if node != last_node:
                     last_node = str(node)
-                    step_t0 = time.time()
+                    step_t0 = time.monotonic()
+                    prog_last_val = 0
+                    prog_last_t = 0.0
+                    prog_dts.clear()
                     print(f"ComfyUI：{labels.get(last_node, '执行节点 ' + last_node)}…", flush=True)
             elif mtype == "progress":
                 val = int(mdata.get("value") or 0)
                 mx = max(1, int(mdata.get("max") or 1))
                 pct = int(round(val * 100 / mx))
-                dt = max(0.05, time.time() - (step_t0 or time.time()))
-                rate = val / dt if val > 0 else 0.0
-                rem = int((mx - val) / rate) if rate > 0 else 0
-                elap = int(dt)
+                now = time.monotonic()
+                if prog_last_val > 0 and val > prog_last_val:
+                    prog_dts.append(max(0.001, (now - prog_last_t) / (val - prog_last_val)))
+                elif val < prog_last_val:
+                    prog_dts.clear()
+                prog_last_val, prog_last_t = val, now
+                if prog_dts:
+                    step_s = statistics.median(prog_dts[-6:])
+                    rem = int(max(0, mx - val) * step_s)
+                    elap = int(max(0.0, now - (step_t0 or now)))
+                    rate_txt = f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}it/s"
+                    tail = f" [{elap // 60:02d}:{elap % 60:02d}<{rem // 60:02d}:{rem % 60:02d}, {rate_txt}]"
+                else:
+                    tail = ""
                 print(
-                    f"ComfyUI 采样: {pct:3d}%|{'█' * (pct // 10)}{' ' * (10 - pct // 10)}| "
-                    f"{val}/{mx} [{elap // 60:02d}:{elap % 60:02d}<{rem // 60:02d}:{rem % 60:02d}, {rate:.2f}it/s]",
+                    f"ComfyUI 采样: {pct:3d}%|{'█' * (pct // 10)}{' ' * (10 - pct // 10)}| {val}/{mx}{tail}",
                     flush=True,
                 )
             elif mtype == "execution_error":

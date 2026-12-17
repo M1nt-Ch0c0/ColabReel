@@ -16,6 +16,33 @@ import type { Workspace } from '../store/store'
 const PHASE_TEXT: Record<Phase, string> = { idle: '空闲', starting: '正在拉起', ready: '就绪', generating: '生成中', stopping: '释放中', error: '出错' }
 const PHASE_DOT: Record<Phase, string> = { idle: '', starting: 'busy', ready: 'ok', generating: 'busy', stopping: 'warn', error: 'bad' }
 
+export function topbarComputeState(st: Status | null | undefined, held: Status['colab']['sessions']): {
+  grabbing: boolean
+  grabFailed: boolean
+  waiting: boolean
+  phase: Phase
+  label: string
+} {
+  const colab = st?.colab
+  const grabbing = isGrabbing(st ?? null)
+  const grabFailed = st?.phase === 'error' && !!st.grab
+  const waiting = !held.length && !!st?.queue.some(j => j.stage === 'waiting_for_gpu')
+  const initialUnconfirmed = !!colab?.authed && colab.checked_at === 0
+  const phase: Phase = st?.phase === 'ready' && !held.length && !initialUnconfirmed ? 'idle' : st?.phase || 'idle'
+  const uncertain = !!colab?.authed && (!colab.ok || colab.checked_at === 0)
+  const cur = st?.current
+  const warmStarting = phase === 'starting' && !grabbing
+    && (held.length > 0 || !!cur?.runtime_endpoint || !!cur?.held_only)
+  const activeStage = cur?.stage ?? st?.running?.find(j => j.status === 'running')?.stage
+  const label = grabbing ? '正在抢卡'
+    : grabFailed ? '抢卡失败'
+    : waiting ? '等待算力'
+    : phase === 'idle' && uncertain ? '算力待确认'
+    : warmStarting ? (activeStage === 'uploading' ? '上传任务' : '准备任务')
+    : PHASE_TEXT[phase]
+  return { grabbing, grabFailed, waiting, phase, label }
+}
+
 export function colabAccountPill(colab: Status['colab'] | undefined): {
   dot: 'ok' | 'busy' | 'warn' | 'bad'
   label: string
@@ -70,12 +97,7 @@ export function Topbar() {
   const colab = st?.colab
   const held = colab?.ok ? colab.sessions.filter(s => s.endpoint) : []
   const session = held.find(s => s.endpoint === monitorEndpoint) || held.find(s => s.endpoint === st?.current?.runtime_endpoint) || held[0]
-  const grabbing = isGrabbing(st)
-  const grabFailed = st?.phase === 'error' && !!st.grab
-  const waiting = !held.length && st?.queue.some(j => j.stage === 'waiting_for_gpu')
-  const phase = st?.phase === 'ready' && !held.length ? 'idle' : st?.phase || 'idle'
-  const uncertain = colab?.authed && (!colab.ok || colab.checked_at === 0)
-  const label = grabbing ? '正在抢卡' : grabFailed ? '抢卡失败' : waiting ? '等待算力' : phase === 'idle' && uncertain ? '算力待确认' : PHASE_TEXT[phase]
+  const { grabbing, grabFailed, phase, label } = topbarComputeState(st, held)
   const card = grabbing ? (st?.grab?.gpu || colab?.grab_gpu || null) : grabFailed ? st?.grab?.gpu : null
   const grabRound = grabbing ? (st?.grab?.round || colab?.grab_round || 0) : 0
   const grabRounds = grabbing ? (st?.grab?.rounds || colab?.grab_rounds || 0) : 0

@@ -42,7 +42,7 @@ globalThis.localStorage = createMemoryStorage()
 globalThis.sessionStorage = createMemoryStorage()
 globalThis.location = { search: '', hash: '', href: 'http://127.0.0.1/' }
 
-let vite, storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod
+let vite, storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod, monitorMod
 
 const SAMPLE_CONFIG = {
   version: 'test',
@@ -92,13 +92,14 @@ function resetStore() {
 
 before(async () => {
   vite = await createServer({ root: webRoot, logLevel: 'silent', server: { middlewareMode: true } })
-  ;[storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod] = await Promise.all([
+  ;[storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod, monitorMod] = await Promise.all([
     vite.ssrLoadModule('/src/store/store.ts'),
     vite.ssrLoadModule('/src/features/workflow/useComposerBridge.ts'),
     vite.ssrLoadModule('/src/ui/Topbar.tsx'),
     vite.ssrLoadModule('/src/ui/GenerationFields.tsx'),
     vite.ssrLoadModule('/src/features/studio/Composer.tsx'),
     vite.ssrLoadModule('/src/api/client.ts'),
+    vite.ssrLoadModule('/src/features/settings/CardMonitor.tsx'),
   ])
 })
 after(async () => { await vite?.close() })
@@ -343,5 +344,110 @@ describe('#105 / #114 / #117 assistant drawer, h3_precision hydration, and 1280x
     assert.equal(IMAGE_SIZES[resolveActiveSizePresetIndex(IMAGE_SIZES, 768, 1280)].label, '9:16')
     assert.equal(VIDEO_SIZES[0].width, 1280)
     assert.equal(IMAGE_SIZES[resolveActiveSizePresetIndex(IMAGE_SIZES, 1536, 1024)].label, '3:2 高清')
+  })
+})
+
+describe('#121 / #122 / #130 telemetry grace, grab-ready flash, and warm kernel transition labels', () => {
+  test('CardMonitor retains readings on unreachable without stacking grace and uses liveJobStage as SSOT', () => {
+    const { deriveCardMonitorState, nextLastOnline } = monitorMod
+    const onlineReading = {
+      status: 'online', kernel: 'busy', sampled_at: 1000,
+      gpus: [{ name: 'L4', utilization_percent: 60, used_bytes: 10e9, total_bytes: 24e9 }],
+      ram_used_bytes: 10e9, ram_total_bytes: 53e9,
+    }
+    // #121: repeated backend-graced sample with identical sampled_at must NOT extend frontend grace (prevents 55s stack)
+    const firstOnline = nextLastOnline(null, onlineReading, 100_000, 1000)
+    const repeatedGrace = nextLastOnline(firstOnline, onlineReading, 124_000, 1024)
+    assert.equal(repeatedGrace.at, 100_000)
+    // First mount receiving an already-20s-old backend-graced sample accounts for its actual age
+    const agedMount = nextLastOnline(null, onlineReading, 120_000, 1020)
+    assert.equal(agedMount.at, 100_000)
+
+    // #121: dual-endpoint timeout (unreachable + unknown kernel) stays online during grace window
+    const graced = deriveCardMonitorState({
+      report: { state: 'held', instances: [], endpoint: 'ep-1', job_stage: 'generating', reading: { status: 'unreachable', kernel: 'unknown', sampled_at: 1000, gpus: [], ram_used_bytes: null, ram_total_bytes: null } },
+      failed: false, lastOnline: firstOnline, tickNow: 115_000, liveJobStage: 'generating',
+    })
+    assert.equal(graced.current, onlineReading)
+    assert.equal(graced.activity, '正在生成')
+
+    // Without job_stage, unreachable during grace falls back to lastOnline busy kernel (not '内核状态未知')
+    const gracedNoStage = deriveCardMonitorState({
+      report: { state: 'held', instances: [], endpoint: 'ep-1', job_stage: null, reading: { status: 'unreachable', kernel: 'unknown', sampled_at: 1000, gpus: [], ram_used_bytes: null, ram_total_bytes: null } },
+      failed: false, lastOnline: firstOnline, tickNow: 115_000, liveJobStage: null,
+    })
+    assert.equal(gracedNoStage.current, onlineReading)
+    assert.equal(gracedNoStage.activity, '内核运行中')
+
+    // After 30s total age expires (even if backend only returned unreachable at +30s), drops cleanly to 实例失联
+    const expired = deriveCardMonitorState({
+      report: { state: 'held', instances: [], endpoint: 'ep-1', job_stage: 'generating', reading: { status: 'unreachable', kernel: 'unknown', sampled_at: 1000, gpus: [], ram_used_bytes: null, ram_total_bytes: null } },
+      failed: false, lastOnline: repeatedGrace, tickNow: 131_000, liveJobStage: 'generating',
+    })
+    assert.equal(expired.current, undefined)
+    assert.equal(expired.activity, '实例失联')
+
+    // #130: normal status polling is SSOT for job_stage (even if a slower stale report.job_stage='downloading' arrives later)
+    const switched = deriveCardMonitorState({
+      report: { state: 'held', instances: [], endpoint: 'ep-1', job_stage: 'downloading', reading: onlineReading },
+      failed: false, lastOnline: firstOnline, tickNow: 101_300, liveJobStage: 'uploading',
+    })
+    assert.equal(switched.activity, '正在上传任务')
+
+    const finished = deriveCardMonitorState({
+      report: { state: 'held', instances: [], endpoint: 'ep-1', job_stage: 'downloading', reading: { ...onlineReading, kernel: 'idle' } },
+      failed: false, lastOnline: firstOnline, tickNow: 101_300, liveJobStage: null,
+    })
+    assert.equal(finished.activity, '内核空闲')
+
+    // Falls back to report.job_stage only when status has not loaded or statusError is active
+    const fallbackErr = deriveCardMonitorState({
+      report: { state: 'held', instances: [], endpoint: 'ep-1', job_stage: 'generating', reading: onlineReading },
+      failed: false, lastOnline: firstOnline, tickNow: 101_300, liveJobStage: null, statusError: '连接中断',
+    })
+    assert.equal(fallbackErr.activity, '正在生成')
+  })
+
+  test('Topbar avoids cold-boot idle flash (#122), does not regress confirmed empty on TTL refresh, and avoids cold-start label (#130)', () => {
+    const { topbarComputeState } = topbarMod
+    // Cold boot before first inventory check (checked_at === 0) keeps ready
+    const initialReady = makeStatus({
+      phase: 'ready', active_gpu: 'A100 (HIGH_RAM)',
+      colab: { authed: true, ok: true, grabbing: false, any_running: false, sessions: [], balance: null, rate_per_hour: null, checked_at: 0, refreshing: true },
+    })
+    assert.equal(topbarComputeState(initialReady, []).phase, 'ready')
+    assert.equal(topbarComputeState(initialReady, []).label, '就绪')
+
+    // Confirmed empty inventory (checked_at > 0, sessions: []) during periodic TTL refresh MUST stay 空闲 & needsGpuGrab=true
+    const periodicRefreshEmpty = makeStatus({
+      phase: 'ready', active_gpu: 'A100 (HIGH_RAM)',
+      colab: { authed: true, ok: true, grabbing: false, any_running: false, sessions: [], balance: 100, rate_per_hour: 0, checked_at: 999, refreshing: true },
+    })
+    assert.equal(topbarComputeState(periodicRefreshEmpty, []).phase, 'idle')
+    assert.equal(topbarComputeState(periodicRefreshEmpty, []).label, '空闲')
+    assert.equal(storeMod.needsGpuGrab({ status: periodicRefreshEmpty, cfg: SAMPLE_CONFIG }), true)
+
+    const held = [{ name: 'playground', gpu: 'A100', shape: 'High-RAM', endpoint: 'ep-1' }]
+    const warmUploading = makeStatus({
+      phase: 'starting',
+      current: { id: 'j1', status: 'running', stage: 'uploading', held_only: true, runtime_endpoint: 'ep-1' },
+      running: [{ id: 'j1', status: 'running', stage: 'uploading', held_only: true, runtime_endpoint: 'ep-1' }],
+      colab: { authed: true, ok: true, grabbing: false, any_running: true, sessions: held, balance: 100, rate_per_hour: 5, checked_at: 1000, refreshing: false },
+    })
+    assert.equal(topbarComputeState(warmUploading, held).label, '上传任务')
+
+    const warmProvisioning = makeStatus({
+      ...warmUploading,
+      current: { id: 'j1', status: 'running', stage: 'provisioning', held_only: true, runtime_endpoint: 'ep-1' },
+      running: [{ id: 'j1', status: 'running', stage: 'provisioning', held_only: true, runtime_endpoint: 'ep-1' }],
+    })
+    assert.equal(topbarComputeState(warmProvisioning, held).label, '准备任务')
+
+    const coldStarting = makeStatus({
+      phase: 'starting',
+      current: { id: 'j2', status: 'running', stage: 'provisioning', held_only: false },
+      running: [{ id: 'j2', status: 'running', stage: 'provisioning', held_only: false }],
+    })
+    assert.equal(topbarComputeState(coldStarting, []).label, '正在拉起')
   })
 })

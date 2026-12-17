@@ -54,7 +54,7 @@ export function OffloadField(props: Props) {
             on={quantOn}
             disabled={props.disabled}
             onChange={allow => props.onChange(allow ? 'auto_int8' : 'bf16')}
-            title="默认保留 BF16 原精度；开启后显存吃紧时按需启用 INT8 量化，画面细节和动作可能变化"
+            title="默认保留 BF16 原精度；开启后显存吃紧且主存充足时按需启用 INT8 量化，画面细节和动作可能变化"
           >
             允许量化
           </Toggle>
