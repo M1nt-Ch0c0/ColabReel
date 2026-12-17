@@ -103,9 +103,9 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     || state.conversationLoadedKey === session.activeKey || state.exchanges.length > 0
 
   const carriedRows = useMemo(() => selectCarriedRows({
-    preview: session.preview, activeKey: session.activeKey, scopeKey,
+    preview: session.preview, activeKey: session.activeKey, scopeKey, resolvedScope: session.resolvedScope,
     carriedChat: binding.carriedChat, exchanges: state.exchanges,
-  }), [binding.carriedChat, scopeKey, session.activeKey, session.preview, state.exchanges])
+  }), [binding.carriedChat, scopeKey, session.activeKey, session.preview, session.resolvedScope, state.exchanges])
   const baseExchanges = useMemo(
     () => (session.preview ? session.preview.exchanges : [...carriedRows, ...state.exchanges]),
     [carriedRows, session.preview, state.exchanges],

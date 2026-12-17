@@ -843,6 +843,7 @@ export function useRunEditor(
   const refreshSeqRef = useRef(0)
   const dirtyInlineRef = useRef(false)
   const setInlineDirty = useCallback((dirty: boolean) => { dirtyInlineRef.current = dirty }, [])
+  useEffect(() => () => { refreshSeqRef.current++ }, [])
 
   const queue = useRunSaveQueue(run.id)
   const shots = useShotEdits(run.id, queue)
@@ -1281,7 +1282,8 @@ export function useRunEditor(
     const startEditGen = entry.editGeneration
     const startAckRev = entry.acknowledgedRevision
     const saved = normalizeWorkflowRun((await api.wf.run(run.id)).run)
-    if (reqSeq !== refreshSeqRef.current || useStore.getState().wfRun?.id !== run.id) return
+    const liveEntry = getRunCoordinator(run.id)
+    if (reqSeq !== refreshSeqRef.current || liveEntry !== entry || useStore.getState().wfRun?.id !== run.id) return
     if (entry.conflict) {
       const r = entry.conflict.remote
       if (!entry.resolvingConflict && (saved.editor_revision !== r.editor_revision || saved.status !== r.status || saved.updated_at !== r.updated_at)) {

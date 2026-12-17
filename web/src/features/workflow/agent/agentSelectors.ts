@@ -38,15 +38,14 @@ export function selectCarriedRows(params: {
   preview: PreviewState | null
   activeKey: string
   scopeKey: string
+  resolvedScope?: string
   carriedChat: AgentBinding['carriedChat']
   exchanges: readonly Exchange[]
 }): Exchange[] {
-  const { preview, activeKey, scopeKey, carriedChat, exchanges } = params
+  const { preview, activeKey, scopeKey, resolvedScope, carriedChat, exchanges } = params
   if (preview || !carriedChat?.exchanges.length) return []
-  const matchesPromoted = activeKey === carriedChat.fromKey
-  const matchesLegacyDraft = activeKey === scopeKey
-    && (carriedChat.fromKey === scopeKey || carriedChat.fromKey.startsWith('wr_'))
-  if (!matchesPromoted && !matchesLegacyDraft) return []
+  const provisional = resolvedScope !== undefined && resolvedScope !== scopeKey && activeKey === scopeKey
+  if (activeKey !== carriedChat.fromKey && !provisional) return []
   return carriedChat.exchanges
     .filter(c => !c.background && !exchanges.some(row => row.id === c.id))
     .map(c => ({ ...c, fresh: false }))

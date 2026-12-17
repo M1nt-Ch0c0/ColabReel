@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../../../api/client'
 import { normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire, type StepCatalogItem, type WfDef, type WfRun, type WfStep } from '../../../api/types'
+import { normalizeVideoModel } from '../../../lib/hfLinks'
 import { requestId as newRequestId } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
@@ -52,7 +53,12 @@ function draftMatchesRun(
     for (const key of keys) {
       const dVal = Object.hasOwn(dCfg, key) && dCfg[key] !== undefined ? dCfg[key] : defaultCfg[key]
       const rVal = Object.hasOwn(rCfg, key) && rCfg[key] !== undefined ? rCfg[key] : defaultCfg[key]
-      if (!configValueEq(dVal, rVal)) return false
+      const normVal = (v: unknown) => {
+        if (dStep.type !== 'video_gen' || key !== 'model' || typeof v !== 'string') return v
+        const res = normalizeVideoModel(v)
+        return res.ok ? res.value : v
+      }
+      if (!configValueEq(normVal(dVal), normVal(rVal))) return false
     }
   }
   return true
