@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ..logs import redact_secrets
 from . import harness_paths
-from .agent_tools import EditorTools, editor_revision
+from .agent_tools import EditorTools
 from .chat_images import prune_images, save_images
 from .composer_sessions import stage_composer
 from .harness_errors import HarnessError, host_disconnected_error
@@ -758,71 +758,20 @@ async def turn_events(
         live_questions = []
         metrics = None
         row = {"id": exchange_id, "user": prompt, "answer": "", "tools": tools_used, "state": "working"}
-        scope_migration_lock = threading.Lock()
-        current_scope = eff_scope
-        migrated_run_id: str | None = None
         edits_flushed = False
-
-        def migrate_created_draft_if_needed(target_rid: str | None) -> None:
-            nonlocal current_scope, migrated_run_id
-            if not (conversation_key and initial_run_id is None and editor.workspace == "workflow" and isinstance(target_rid, str) and target_rid):
-                return
-            with scope_migration_lock:
-                if migrated_run_id is not None:
-                    return
-                old_scope = current_scope
-            store = getattr(runtime, "harness_store", None)
-            if store is None:
-                return
-            with runtime.harness_sessions.finalization_gate(conversation_key):
-                if not runtime.harness_sessions.rebind_lease_scope(lease, target_rid):
-                    return
-                store.migrate_scope_run_id(
-                    old_scope, target_rid, active_key=conversation_key,
-                    workspace=editor.workspace, title=prompt.strip()[:48],
-                )
-                with scope_migration_lock:
-                    current_scope = migrated_run_id = target_rid
 
         def flush_workflow_edits():
             nonlocal edits_flushed
             edits_flushed = True
-            saved_run, outcome = None, None
-            flush_fn = getattr(editor, "flush_saved_edits", None)
-            if conversation_key and callable(flush_fn):
-                saved_run, outcome = flush_fn(
+            saved_run, outcome = (
+                editor.flush_saved_edits(
                     runtime=runtime,
                     snapshot_revision=base_revision,
                     can_persist=lambda: runtime.harness_sessions.can_persist(lease),
                 )
-            else:
-                with editor.lock:
-                    target_rid = editor.run_id
-                    has_diff = bool(conversation_key and target_rid and editor.editor != editor.original)
-                    snap_copy = copy.deepcopy(editor.editor) if has_diff else None
-                    rev = editor.revision or base_revision
-                    prior = getattr(editor, "edit_save_outcome", None)
-                    outcome = dict(prior) if isinstance(prior, dict) else None
-                if has_diff and snap_copy is not None and target_rid and runtime.harness_sessions.can_persist(lease):
-                    cfg = {"topic": snap_copy["topic"], "workflow": snap_copy["workflow"]}
-                    if rev is not None:
-                        cfg["if_revision"] = rev
-                    try:
-                        saved_run = runtime.workflows.update_run_config(target_rid, cfg)
-                        saved_rev = editor_revision(saved_run)
-                        with editor.lock:
-                            if editor.editor == snap_copy:
-                                editor.original = copy.deepcopy(snap_copy)
-                            editor.revision = saved_rev
-                            editor.refresh_run = editor.refresh_library = True
-                        outcome = {"editor_saved": True, "editor_conflict": False, "editor_revision": saved_rev, "editor_error_code": None}
-                    except HarnessError as exc:
-                        outcome = {"editor_saved": False, "editor_conflict": exc.code == "revision_conflict", "editor_revision": None, "editor_error_code": exc.code}
-                        if exc.code != "revision_conflict":
-                            runtime.log(f"保存工作流修改跳过 ({exc.code})")
-                    except Exception as exc:
-                        outcome = {"editor_saved": False, "editor_conflict": False, "editor_revision": None, "editor_error_code": "internal_error"}
-                        runtime.log(f"保存工作流修改跳过 ({type(exc).__name__})")
+                if conversation_key
+                else (None, None)
+            )
             with editor.lock:
                 dirty_snap = copy.deepcopy(editor.editor) if editor.editor != editor.original else None
                 cur_base_rev = editor.revision or base_revision
@@ -897,13 +846,6 @@ async def turn_events(
                 operations_changed = bool(event.get("operations"))
                 if operations_changed:
                     record_operations()
-                if event_type == "tool":
-                    promo_rid = event.get("promoted_run_id") or (event.get("created_run_id") if initial_run_id is None else None)
-                    if promo_rid:
-                        try:
-                            migrate_created_draft_if_needed(promo_rid)
-                        except Exception as exc:
-                            runtime.log(f"草稿会话绑定跳过 ({type(exc).__name__})")
                 if conversation_key and (
                     event_type in ("text_delta", "tool", "question", "question_resolved") or operations_changed
                 ):
@@ -1012,10 +954,6 @@ async def turn_events(
                             result["open_run_id"] = editor.created_run_id
 
                 if conversation_key:
-                    try:
-                        migrate_created_draft_if_needed(getattr(editor, "promoted_run_id", None) or getattr(editor, "created_run_id", None))
-                    except Exception as exc:
-                        runtime.log(f"草稿会话迁移失败 ({type(exc).__name__})")
                     if result["type"] == "done":
                         row.update(state="done", answer=result["message"])
                         if result.get("run_request") is not None:
@@ -1049,8 +987,9 @@ async def turn_events(
                                     result["attachments"] = row["attachments"]
                                 store = getattr(runtime, "harness_store", None)
                                 if store is not None:
-                                    with scope_migration_lock:
-                                        target_scope, target_run_id = current_scope, editor.run_id or migrated_run_id
+                                    with runtime.harness_sessions.lock:
+                                        target_scope = lease.scope
+                                    target_run_id = editor.run_id or getattr(editor, "promoted_run_id", None)
                                     preview_arg = row["answer"] if (result["type"] == "done" or row["answer"]) else None
                                     touched = store.touch_session(
                                         conversation_key, scope=target_scope,

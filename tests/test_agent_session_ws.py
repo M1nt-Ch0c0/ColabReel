@@ -27,9 +27,7 @@ def _wf(name: str = "多镜故事短片") -> dict:
     return {"name": name, "steps": [{"id": "s1", "type": "llm_script"}]}
 
 
-# ---------------------------------------------------------------------------
 # #99-be — O(1) idempotent plain_preview & HarnessStore sanitization
-# ---------------------------------------------------------------------------
 
 
 def test_plain_preview_strips_markdown_idempotent_and_bounded():
@@ -76,9 +74,7 @@ def test_harness_store_sanitizes_preview_on_write_and_legacy_read(tmp_path):
         assert store.get_session(k3)["preview"] == "旧 未闭合 代码"
 
 
-# ---------------------------------------------------------------------------
-# #107-be & #108-be — Draft promotion, single-active invariant, >40 runs title
-# ---------------------------------------------------------------------------
+# #107-be & #108-be — Draft promotion, single-active invariant, R1-02/R1-03, >40 runs title
 
 
 def test_migrate_scope_single_active_and_key_isolation(tmp_path):
@@ -108,6 +104,35 @@ def test_migrate_scope_single_active_and_key_isolation(tmp_path):
         assert bad_pref.value.code == "invalid_argument"
         store.migrate_scope_run_id(draft, run_id, active_key=other["key"])
         assert store.get_session(other["key"])["scope"] == other_run
+
+        # R1-03: Direct-host arbitrary key is never inserted as a Studio session or allowed to deactivate active Studio rows.
+        assert store.migrate_scope_run_id("dsh-web-draft-1", run_id, active_key="dsh-web-draft-1") is None
+        assert store.get_session("dsh-web-draft-1") is None
+        assert sum(1 for item in store.list_sessions(limit=20, scope=run_id) if item["active"]) == 1
+
+
+def test_delete_run_preserves_migrated_conversation_owned_by_other_run(tmp_path):
+    with local_runtime(tmp_path) as rt:
+        run_a = rt.workflows.create_run({"topic": "A", "workflow": _wf("工作流A"), "request_id": "a" * 32})
+        run_b = rt.workflows.create_run({"topic": "B", "workflow": _wf("工作流B"), "request_id": "b" * 32})
+        rid_a, rid_b = run_a["id"], run_b["id"]
+        rt.harness_store.touch_session(rid_a, scope=rid_a, workspace="workflow", title="草稿A", preview="首轮")
+        copilot._remember(tmp_path, rid_a, {"id": "e1", "user": "hi", "answer": "ok", "state": "done", "tools": []})
+        rt.harness_store.migrate_scope_run_id(rid_a, rid_b, active_key=rid_a, title="草稿A")
+        own_a = rt.harness_store.create_session(scope=rid_a, workspace="workflow", run_id=rid_a, title="A专属")["key"]
+        copilot._remember(tmp_path, own_a, {"id": "e2", "user": "a", "answer": "a", "state": "done", "tools": []})
+        forgotten: list[str] = []
+        with patch.object(rt.dsh, "forget", side_effect=forgotten.append), serving(create_app(services=rt)) as base:
+            hdr = {"Authorization": "Bearer fixture-token"}
+            assert requests.delete(f"{base}/api/workflows/runs/{rid_a}", headers=hdr, timeout=10).status_code == 200
+            assert rid_a not in forgotten and own_a in forgotten
+            assert rt.harness_store.get_session(own_a) is None and copilot.recent_exchanges(tmp_path, own_a) == []
+            assert rt.harness_store.get_session(rid_a)["scope"] == rid_b
+            assert len(copilot.recent_exchanges(tmp_path, rid_a)) == 1
+            # Deleting run_b later cleans up the migrated rid_a conversation cleanly.
+            assert requests.delete(f"{base}/api/workflows/runs/{rid_b}", headers=hdr, timeout=10).status_code == 200
+            assert rid_a in forgotten and rt.harness_store.get_session(rid_a) is None
+            assert copilot.recent_exchanges(tmp_path, rid_a) == []
 
 
 def test_rebind_lease_scope_protects_both_scopes_and_draft_turn_promotion(tmp_path):
@@ -181,10 +206,7 @@ def test_sessions_api_resolves_workflow_name_beyond_newest_40_runs(tmp_path):
             assert by_key[oldest["id"]]["workflow_name"] == "第1号远古工作流"
 
 
-# ---------------------------------------------------------------------------
-# #109, #110-be, #113-compat — WS reconnect grace, questions, rotate_token,
-# socket replacement, pending stop, bounded semver, and disconnect reasons
-# ---------------------------------------------------------------------------
+# #109, #110-be, #113-compat — WS reconnect grace, questions, rotate_token, socket replacement, semver, reasons
 
 
 def _ws_url(base: str) -> str:
@@ -385,38 +407,24 @@ def test_ws_already_succeeded_turn_survives_socket_replacement(tmp_path):
 
 
 def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplog):
-    assert dsh_daemon.is_plugin_outdated("") is True
-    assert dsh_daemon.is_plugin_outdated("1.3.0") is True
-    assert dsh_daemon.is_plugin_outdated("1.3.1-rc.1") is True
-    assert dsh_daemon.is_plugin_outdated("1.3.1") is False
-    assert dsh_daemon.is_plugin_outdated("2.0.0") is False
-    # Oversized semver strings never raise ValueError or stall.
-    assert dsh_daemon.is_plugin_outdated("9" * 10000 + ".0.0") is False
-
-    # Connected host error never reports "助手端还没连上".
+    assert dsh_daemon.is_plugin_outdated("") and dsh_daemon.is_plugin_outdated("1.3.0") and dsh_daemon.is_plugin_outdated("1.3.1-rc.1")
+    assert not dsh_daemon.is_plugin_outdated("1.3.1") and not dsh_daemon.is_plugin_outdated("2.0.0")
+    assert not dsh_daemon.is_plugin_outdated("9" * 10000 + ".0.0")
     err_conn = dsh_daemon._turn_error("host_disconnected")
     assert err_conn.details["reason"] == "mid_turn_disconnect" and "没连上" not in err_conn.message
-
     with local_runtime(tmp_path) as rt:
-        # Offline host reports host_disconnected.
         ed_off = EditorTools(rt, {"topic": "", "workflow": _wf()}, scope="wr_" + "1" * 32)
         ev_off = asyncio.run(_collect_turn(ed_off, "hi", None, None, "6" * 32))
         assert ev_off[-1]["code"] == "host_disconnected" and ev_off[-1]["reason"] == "host_disconnected"
-
-        # Plugin < 1.3.1 emits compat warning and flags DshStatus.plugin_outdated.
         with caplog.at_level("WARNING"), stateful_model(tmp_path, runtime=rt) as _:
             st = rt.dsh.status(wait=False)
             assert st["plugin_outdated"] is True and st["min_plugin_version"] == "1.3.1"
             assert any("1.3.1" in rec.message for rec in caplog.records)
-
         # #111-be: Aborted turn preserves recoverable staged workflow edits + base_revision on AgentEventError & timeline.
         run = rt.workflows.create_run({"topic": "原题", "workflow": _wf("原名")})
         stale_rev = editor_revision(run)
         rt.workflows.update_run_config(run["id"], {"topic": "人工修改"})
-        ed_rec = EditorTools(
-            rt, {"topic": run["topic"], "workflow": copy.deepcopy(run["workflow"])},
-            run_id=run["id"], scope=run["id"], revision=stale_rev, workspace="workflow",
-        )
+        ed_rec = EditorTools(rt, {"topic": run["topic"], "workflow": copy.deepcopy(run["workflow"])}, run_id=run["id"], scope=run["id"], revision=stale_rev, workspace="workflow")
 
         def fail_after_edit(editor, *_args, **_kwargs):
             editor.editor["topic"] = "助手草稿修改"
@@ -426,17 +434,12 @@ def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplo
             events = asyncio.run(_collect_turn(ed_rec, "改一下", stale_rev, run["id"], "7" * 32, session_scope=run["id"]))
         err_ev = events[-1]
         assert err_ev["type"] == "error" and err_ev["reason"] == "mid_turn_disconnect"
-        assert err_ev["editor_saved"] is False and err_ev["editor_conflict"] is True
-        assert err_ev["editor_error_code"] == "revision_conflict"
+        assert err_ev["editor_saved"] is False and err_ev["editor_conflict"] is True and err_ev["editor_error_code"] == "revision_conflict"
         assert err_ev["editor"]["topic"] == "助手草稿修改" and err_ev["base_revision"] == stale_rev
-        # Validate against strict API response models + gallery rev snapshot.
         parsed_err = responses.AgentEventError.model_validate(err_ev)
         assert parsed_err.editor_conflict is True and parsed_err.base_revision == stale_rev
-        parsed_tool = responses.AgentEventTool.model_validate({"type": "tool", "name": "studio_create_draft", "promoted_run_id": run["id"]})
-        assert parsed_tool.promoted_run_id == run["id"]
-        assert "h3_precision" in responses.VideoDefaults.__annotations__
-        listed = rt.store.list()
-        assert listed["rev"] == rt.store.rev
+        assert responses.AgentEventTool.model_validate({"type": "tool", "name": "studio_create_draft", "promoted_run_id": run["id"]}).promoted_run_id == run["id"]
+        assert "h3_precision" in responses.VideoDefaults.__annotations__ and rt.store.list()["rev"] == rt.store.rev
         ex = copilot.recent_exchanges(tmp_path, run["id"])[-1]
         assert ex["error_reason"] == "mid_turn_disconnect" and ex["base_revision"] == stale_rev
 
