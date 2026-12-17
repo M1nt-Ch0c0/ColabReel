@@ -858,3 +858,12 @@ class HarnessToolTests(unittest.TestCase):
             self.assertEqual(promo_ev["promoted_run_id"], "wr_" + promo_hex)
             self.assertEqual(promo_ev["open_run_id"], "wr_" + promo_hex)
             self.assertEqual(existing["id"], draft_scope)
+
+            # R1-03: direct host promotion keeps arbitrary host session_id ephemeral (never inserts invalid Studio key)
+            host_sid = "dsh-web-draft-1"
+            bridge.handle("/tool", {"session_id": host_sid, "name": "studio_edit_workflow", "args": {"operations": [operation("add_step", step_id="script", step_type="llm_script")]}})
+            host_res = bridge.handle("/tool", {"session_id": host_sid, "name": "studio_create_draft", "args": {}})
+            self.assertIsNone(runtime.harness_store.get_session(host_sid))
+            self.assertEqual(runtime.harness_store.list_sessions(scope=host_res["run_id"]), [])
+            follow = bridge.handle("/tool", {"session_id": host_sid, "name": "studio_read_workflow", "args": {}})
+            self.assertEqual(follow["steps"][0]["id"], "script")

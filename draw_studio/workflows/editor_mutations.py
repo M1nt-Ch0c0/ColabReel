@@ -32,6 +32,17 @@ from .graph import INFRA_CONFIG_FIELDS, SOURCE_TYPES, TEMPLATE_FIELDS, WorkflowG
 from .harness_errors import HarnessError, invalid_argument
 from .tool_schema import BOUNDS, CONFIG_OPTIONS, GPU_IDS, OPERATIONS, STEP_TYPES
 
+_STUDIO_SESSION_KEY_RE = re.compile(r"(?:wr_[A-Za-z0-9_-]{4,48}|(?:cr|as)_[a-f0-9]{32})")
+
+
+def _is_studio_session_key(key: str | None, store: Any) -> bool:
+    if not isinstance(key, str) or not key or key.startswith("once-"):
+        return False
+    if _STUDIO_SESSION_KEY_RE.fullmatch(key):
+        return True
+    get_session = getattr(store, "get_session", None)
+    return callable(get_session) and get_session(key) is not None
+
 
 def editor_value(record: dict) -> dict:
     wf = record["workflow"]
@@ -678,16 +689,17 @@ def _promote_draft_run(
     saved = engine.create_run(create_body)
     _validate_existing_run_match(saved, expected_payload, explicit_request_id=explicit_request_id)
     rid = saved["id"]
-    active_key = scope if isinstance(scope, str) and not scope.startswith("once-") else None
+    raw_key = scope if isinstance(scope, str) and not scope.startswith("once-") else None
+    store = getattr(editor_tools.runtime, "harness_store", None)
+    active_key = raw_key if _is_studio_session_key(raw_key, store) else None
     gate_fn = getattr(sessions, "finalization_gate", None) if active_key else None
     rebind_fn = getattr(sessions, "rebind_lease_scope", None)
-    store = getattr(editor_tools.runtime, "harness_store", None)
     with (gate_fn(active_key) if callable(gate_fn) else nullcontext()):
         if lease is not None and callable(can_persist) and not can_persist(lease):
             raise HarnessError("session_busy")
         if lease is not None and callable(rebind_fn) and not rebind_fn(lease, rid):
             raise HarnessError("session_busy")
-        if store is not None:
+        if store is not None and (active_key or session_scope or old_draft_id):
             old_scope = session_scope or (f"wr_{old_draft_id}" if old_draft_id else rid)
             if callable(migrate := getattr(store, "migrate_scope_run_id", None)):
                 migrate(old_scope, rid, active_key=active_key, workspace=workspace)
