@@ -19,7 +19,7 @@ from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, rece
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE
-from ..workflows.harness_errors import HarnessError, host_disconnected_error
+from ..workflows.harness_errors import HarnessError
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import (
     OPERATION_ID,
@@ -158,6 +158,7 @@ class ExchangeContent(BaseModel):
     operation_ids: list[str] = Field(default_factory=list)
     attachments: list[ChatImageRef] = Field(default_factory=list)
     created_run_id: str | None = None
+    base_revision: str | None = None
     editor_saved: bool | None = None
     editor_conflict: bool | None = None
     editor_revision: str | None = None
@@ -214,6 +215,7 @@ class TimelineExchange(ExchangeContent):
     instructions: str | None = None
     images: list[str] = Field(default_factory=list)
     error_code: ErrorCode | None = None
+    error_reason: str | None = None
     step_id: str | None = None
     background: bool = False
     questions: list[TimelineQuestionBatch] = Field(default_factory=list)
@@ -312,6 +314,8 @@ class DshStatus(BaseModel):
     host_profile: str | None = None
     host_version: str = ""
     plugin_version: str = ""
+    min_plugin_version: str = ""
+    plugin_outdated: bool = False
     bridge_token: str = ""
     connected_at: str | None = None
     web_url: str | None = None
@@ -340,6 +344,7 @@ class AgentSession(BaseModel):
     background: bool = False
     running: bool = False
     run_id: str | None = None
+    workflow_name: str | None = None
     active_operations: int = 0
 
 
@@ -373,7 +378,26 @@ def _valid_conversation_key(key: str) -> bool:
     )
 
 
-def _hydrate_session(s: State, row: dict) -> dict:
+def _resolve_workflow_name(s: State, row: dict, run_names: dict[str, str | None] | None = None) -> str | None:
+    if row.get("workspace") != "workflow":
+        return None
+    lookup_id = row.get("run_id") or (row["scope"] if RUN_ID_RE.fullmatch(str(row.get("scope") or "")) else None)
+    if not lookup_id:
+        return None
+    if run_names is not None and lookup_id in run_names:
+        return run_names[lookup_id]
+    try:
+        run = s.workflows.get_run(lookup_id)
+    except Exception:
+        run = None
+    wf = run.get("workflow") if isinstance(run, dict) else None
+    name = str(wf.get("name") or "").strip() or None if isinstance(wf, dict) else None
+    if run_names is not None:
+        run_names[lookup_id] = name
+    return name
+
+
+def _hydrate_session(s: State, row: dict, *, run_names: dict[str, str | None] | None = None) -> dict:
     key = row["key"]
     active_ops = 0
     try:
@@ -383,6 +407,7 @@ def _hydrate_session(s: State, row: dict) -> dict:
         _log.debug("Failed to count active operations for session %s", key, exc_info=True)
     return {
         **row,
+        "workflow_name": _resolve_workflow_name(s, row, run_names=run_names),
         "running": s.harness_sessions.is_turn_active(key),
         "active_operations": active_ops,
     }
@@ -491,7 +516,17 @@ def agent_sessions(
             raise HarnessError("invalid_argument")
         _seed_scope_session_if_needed(s, scope)
     rows = s.harness_store.list_sessions(limit=limit, scope=scope)
-    return {"sessions": [_hydrate_session(s, row) for row in rows]}
+    run_names: dict[str, str | None] | None = None
+    if any(row.get("workspace") == "workflow" for row in rows):
+        try:
+            run_names = {
+                item["id"]: str(item.get("workflow_name") or "").strip() or None
+                for item in s.workflows.list_runs()
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+        except Exception:
+            run_names = {}
+    return {"sessions": [_hydrate_session(s, row, run_names=run_names) for row in rows]}
 
 
 @router.post("/agent/sessions", response_model=AgentSession)
@@ -499,16 +534,15 @@ def create_agent_session(body: AgentSessionCreate, s: State):
     if not _valid_conversation_key(body.scope):
         raise HarnessError("invalid_argument")
     _seed_scope_session_if_needed(s, body.scope)
-    existing = s.harness_store.list_sessions(limit=50, scope=body.scope)
-    if any(s.harness_sessions.is_turn_active(row["key"]) for row in existing):
-        raise HarnessError("session_busy")
-    row = s.harness_store.create_session(
-        scope=body.scope,
-        workspace=body.workspace,
-        run_id=body.run_id,
-        title=body.title,
-        activate=True,
-    )
+    with s.harness_sessions.reserve_scope(body.scope, body.run_id):
+        existing = s.harness_store.list_sessions(limit=50, scope=body.scope)
+        if s.harness_sessions.is_turn_active(body.scope) or any(
+            s.harness_sessions.is_turn_active(row["key"]) for row in existing
+        ):
+            raise HarnessError("session_busy")
+        row = s.harness_store.create_session(
+            scope=body.scope, workspace=body.workspace, run_id=body.run_id, title=body.title, activate=True,
+        )
     return _hydrate_session(s, row)
 
 
@@ -522,10 +556,18 @@ def activate_agent_session(key: str, s: State):
         row = s.harness_store.get_session(key)
     if row is None:
         raise HarnessError("not_found")
-    peers = s.harness_store.list_sessions(limit=50, scope=row["scope"])
-    if s.harness_sessions.is_turn_active(key) or any(s.harness_sessions.is_turn_active(r["key"]) for r in peers):
-        raise HarnessError("session_busy")
-    activated = s.harness_store.activate_session(key)
+    with s.harness_sessions.reserve_scope(key, row["scope"]):
+        row = s.harness_store.get_session(key)
+        if row is None:
+            raise HarnessError("not_found")
+        peers = s.harness_store.list_sessions(limit=50, scope=row["scope"])
+        if (
+            s.harness_sessions.is_turn_active(key)
+            or s.harness_sessions.is_turn_active(row["scope"])
+            or any(s.harness_sessions.is_turn_active(r["key"]) for r in peers)
+        ):
+            raise HarnessError("session_busy")
+        activated = s.harness_store.activate_session(key)
     if activated is None:
         raise HarnessError("not_found")
     return _hydrate_session(s, activated)
@@ -703,12 +745,14 @@ def agent_turn(body: AgentTurn, s: State):
             raise HarnessError("revision_conflict", details={"current_revision": revision})
         normalized.update(id=stored["id"], builtin=bool(stored.get("builtin")))
         snapshot = {"workflow": normalized, "topic": saved["topic"]}
-    elif key and body.workspace == "workflow" and s.workflows.get_run(key):
-        raise HarnessError("draft_already_saved", details={"run_id": key})
+    elif body.workspace == "workflow":
+        draft_check_key = scope_key if (scope_key and DRAFT_KEY.fullmatch(scope_key)) else key
+        if draft_check_key and s.workflows.get_run(draft_check_key):
+            raise HarnessError("draft_already_saved", details={"run_id": draft_check_key})
 
     dsh = getattr(s, "dsh", None)
     if dsh is None or not dsh.connected:
-        raise host_disconnected_error()
+        raise HarnessError("host_disconnected", message="助手端还没连上", details={"reason": "host_offline"})
     has_model = bool(dsh.has_routable_model())
     if not has_model:
         try:
@@ -753,7 +797,7 @@ def agent_turn(body: AgentTurn, s: State):
     return StreamingResponse(
         stream(),
         media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache, no-store, no-transform", "X-Accel-Buffering": "no"},
     )
 
 
@@ -939,13 +983,22 @@ def delete_run(run_id: str, s: State) -> responses.Ok:
     if not RUN_ID_RE.fullmatch(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
     scope_keys = {run_id, *s.harness_store.session_keys_for_run(run_id)}
-    with s.harness_sessions.deletion_guard(scope_keys):
-        if not s.workflows.delete_run(run_id):
-            raise HTTPException(404, "工作流运行记录不存在")
-        extra_keys = s.harness_store.delete_scope_sessions(run_id)
-        for extra_key in extra_keys:
-            s.harness_sessions.forget(s.root, extra_key)
-        s.harness_sessions.forget(s.root, run_id)
+    extra_keys: list[str] = []
+    for _ in range(3):
+        with s.harness_sessions.deletion_guard(scope_keys):
+            latest_keys = {run_id, *s.harness_store.session_keys_for_run(run_id)}
+            if not latest_keys.issubset(scope_keys):
+                scope_keys |= latest_keys
+                continue
+            if not s.workflows.delete_run(run_id):
+                raise HTTPException(404, "工作流运行记录不存在")
+            extra_keys = s.harness_store.delete_scope_sessions(run_id)
+            for extra_key in extra_keys:
+                s.harness_sessions.forget(s.root, extra_key)
+            s.harness_sessions.forget(s.root, run_id)
+            break
+    else:
+        raise HarnessError("session_busy")
     dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
     if dsh_forget is not None:
         for key in {run_id, *extra_keys}:
