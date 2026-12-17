@@ -290,7 +290,7 @@ export function SessionHistoryDrawer({
                         data-highlighted={isHighlighted ? '' : undefined}
                         initial={reduce ? false : { opacity: 0 }}
                         animate={{ opacity: 1 }}
-                        exit={reduce ? { opacity: 0 } : { opacity: 0, height: 0, paddingTop: 0, paddingBottom: 0, transition: expand }}
+                        exit={reduce ? { opacity: 0 } : { opacity: 0, height: 0, transition: expand }}
                         transition={reduce ? instant : { ...fade, delay: Math.min(idx, 5) * 0.02 }}
                         onMouseEnter={() => setHighlightIndex(idx)}
                       >
@@ -353,8 +353,7 @@ export function SessionHistoryDrawer({
                                 type="button"
                                 className="iconbtn sm agent-session-del"
                                 disabled={!!s.running}
-                                title={s.running ? C.agent.session.removeBusy : undefined}
-                                aria-label={C.agent.session.removeAria(title)}
+                                aria-label={s.running ? C.agent.session.removeBusy : C.agent.session.removeAria(title)}
                                 onClick={e => {
                                   e.stopPropagation()
                                   setConfirmDeleteKey(s.key)

@@ -135,8 +135,11 @@ export function ProposalCard({
   const applied = state === 'applied' || state === 'undoing'
   const collapsed = applied || state === 'undone' || state === 'rejected'
   const [closed, setClosed] = useState(collapsed)
-  const footer = conflict ? null : pending ? 'pending' : applied ? 'applied' : state === 'expired' ? 'expired'
-    : state === 'undone' && variant === 'inline' ? 'undone' : null
+  const hasAppliedControls = undoable || (variant === 'inline' && !!onDismiss)
+  const footer = conflict ? null : pending ? 'pending'
+    : (applied && hasAppliedControls) ? 'applied'
+    : state === 'expired' ? 'expired'
+    : state === 'undone' && variant === 'inline' && onDismiss ? 'undone' : null
   const heightTransition = reduce ? instant : expand
 
   return (
@@ -447,7 +450,20 @@ export function WorkflowProposal({
               || latestRevision !== baseRevision
               || !applyAssistantComposerPrompt(current, after)
             ) {
-              publishProposalStatus(result.proposal)
+              // Local draft changed while applyComposer was in flight — revert remote proposal so server and local never diverge.
+              if (result.proposal.undo_id) {
+                try {
+                  const reverted = await api.wf.undoComposer(result.proposal.undo_id, {
+                    workspace: current.workspace,
+                    prompt: after,
+                  })
+                  publishProposalStatus(reverted.proposal)
+                } catch {
+                  publishProposalStatus(result.proposal)
+                }
+              } else {
+                publishProposalStatus(result.proposal)
+              }
               setStatus({ kind: 'changed' })
               return
             }

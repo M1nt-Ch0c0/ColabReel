@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { ApiError } from '../../api/client'
 import type { AgentQuestionAnswer, AgentQuestionBatch } from '../../api/types'
 import { AGENT_COPY, errorCopy } from './agentCopy'
+import { ChatMarkdown } from './ChatMarkdown'
 
 const copy = AGENT_COPY.agent.question
 
@@ -50,8 +51,9 @@ export function AgentQuestionForm({ batch, disabled, onAnswer }: {
     {batch.questions.map((question, index) => {
       const answer = answers.find(a => a.id === question.id) ?? draft[index]
       return <fieldset key={question.id} disabled={locked}>
+        {question.header && <span className="tag agent-question-header" data-user-content="">{question.header}</span>}
         <legend data-user-content="">{question.question}</legend>
-        {question.detail && <p className="agent-question-detail" data-user-content="">{question.detail}</p>}
+        {question.detail && <div className="agent-question-detail" data-user-content=""><ChatMarkdown text={question.detail} /></div>}
         {settled || disabled ? <p className="agent-question-answer" data-user-content="">
           {batch.outcome === 'cancelled' ? copy.closed : [...answer.selected, answer.custom].filter(Boolean).join('、') || copy.skipped}
         </p> : <>
@@ -63,7 +65,10 @@ export function AgentQuestionForm({ batch, disabled, onAnswer }: {
                   ? answer.selected.includes(option.label) ? answer.selected.filter(value => value !== option.label) : [...answer.selected, option.label]
                   : [option.label],
               })} />
-            <span data-user-content=""><b>{option.label}</b>{option.description && <span>{option.description}</span>}</span>
+            <span data-user-content="">
+              <b>{option.label}</b>
+              {option.description && <span className="agent-question-opt-desc"><ChatMarkdown text={option.description} /></span>}
+            </span>
           </label>)}
           <label className="agent-question-custom">
             <span>{copy.custom}</span>
