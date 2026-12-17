@@ -17,11 +17,11 @@ import { AgentConversation } from './agent/AgentConversation'
 import { AgentHeader } from './agent/AgentHeader'
 import { agentReducer, INITIAL_AGENT_STATE } from './agent/agentReducer'
 import {
-  selectBusy, selectCarriedRows, selectEmptyHeading, selectOperationLayout,
+  isPendingRunActionVisible, selectBusy, selectCarriedRows, selectEmptyHeading, selectOperationLayout,
   selectStopping, selectSuggestions, selectTrackingDetached, selectWritingExchange,
 } from './agent/agentSelectors'
 import {
-  captureEditorToken, editorTokenKey, sceneCountLabel, snapshotFingerprint, unwrapAppliedEditor,
+  captureEditorToken, editorTokenKey, sceneCountLabel, unwrapAppliedEditor,
   type AgentBinding, type AgentTab, type Exchange,
 } from './agent/agentTypes'
 import { useAgentCommands } from './agent/useAgentCommands'
@@ -112,8 +112,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   )
   const activeToken = editorTokenKey(captureEditorToken(binding))
   const activePendingAction = binding.pendingAction ?? binding.carriedChat?.pendingAction ?? null
-  const pendingActionVisible = !session.preview && !!activePendingAction
-    && snapshotFingerprint(binding.editor) === activePendingAction.fingerprint
+  const pendingActionVisible = isPendingRunActionVisible({
+    preview: session.preview,
+    pendingAction: activePendingAction,
+    binding,
+  })
   const pendingToken = pendingActionVisible ? activeToken : ''
   const displayExchanges = useMemo(() => {
     if (!pendingActionVisible || !activePendingAction) return baseExchanges
@@ -200,12 +203,17 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }, [dismissPopovers, session.setDrawerOpen, tab])
 
   const openRunWithChat = useCallback((runId: string) => {
+    const cur = latestBinding.current
+    if (cur.runId || cur.workspace) {
+      cur.openRun(runId)
+      return
+    }
     const handoffRows: SavedAgentExchange[] = displayExchanges.map(row => ({
       ...row,
       state: row.state === 'stale' ? 'done' as const : row.state,
       attachments: row.attachments?.filter((img): img is ChatImageRef => 'id' in img),
     }))
-    latestBinding.current.openRun(runId, { fromKey: session.activeKeyRef.current, exchanges: handoffRows })
+    cur.openRun(runId, { fromKey: session.activeKeyRef.current, exchanges: handoffRows })
   }, [displayExchanges, session.activeKeyRef])
 
   const handleApplyRecoveredEditor = useCallback(async (item: Exchange, forceOverwrite = false) => {

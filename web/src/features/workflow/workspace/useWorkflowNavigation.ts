@@ -36,6 +36,7 @@ export function useWorkflowNavigation() {
 
   const isNavGenCurrent = useCallback((gen: number) => committedGen.current === gen, [])
   const getExplicitNavSeq = useCallback(() => explicitNavSeq.current, [])
+  const clearCarriedChat = useCallback(() => { setCarriedChat(null) }, [])
   const consumePendingAction = useCallback(() => {
     setDraftState(prev => (prev?.pendingAction ? { ...prev, pendingAction: null } : prev))
     setCarriedChat(prev => (prev?.pendingAction ? { ...prev, pendingAction: null } : prev))
@@ -198,6 +199,7 @@ export function useWorkflowNavigation() {
     library,
     setLibrary,
     carriedChat,
+    clearCarriedChat,
     selection,
     openTpl,
     openRun,

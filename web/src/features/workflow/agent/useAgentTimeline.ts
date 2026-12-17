@@ -45,7 +45,7 @@ export async function reconcileDetachedOutcome({
         if (activeKeyRef.current !== handoff.key || live.runId || live.workspace || useStore.getState().workspace !== 'workflow') return false
         if (live.isLifecycleCurrent && !live.isLifecycleCurrent()) return false
         if (handoff.navIntentSeq !== undefined && live.getNavIntentSeq?.() !== handoff.navIntentSeq) return false
-        if (live.hasDirtyInlineEdit?.()) return false
+        if (live.hasDirtyInlineEdit?.() || live.hasPendingFiles?.()) return false
         const liveTok = live.getEditorToken?.() ?? captureEditorToken(live)
         return handoff.baseToken.localEditSequence === undefined || liveTok.localEditSequence === handoff.baseToken.localEditSequence
       }
@@ -53,7 +53,12 @@ export async function reconcileDetachedOutcome({
         await useStore.getState().loadWf()
         if (canAutoOpen()) {
           const pendingAction = row.run_request
-            ? { exchangeId: row.id, action: row.run_request, fingerprint: snapshotFingerprint(row.editor ?? latestBinding.current.editor) }
+            ? {
+                exchangeId: row.id,
+                action: row.run_request,
+                fingerprint: snapshotFingerprint(row.editor ?? latestBinding.current.editor),
+                editorRevision: row.editor_revision ?? row.base_revision ?? null,
+              }
             : null
           latestBinding.current.openRun(row.created_run_id, { fromKey: handoff.key, exchanges: [row], pendingAction }, { auto: true, guard: canAutoOpen })
         }

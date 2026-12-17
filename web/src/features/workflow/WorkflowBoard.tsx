@@ -13,28 +13,14 @@ import { WorkflowAgent, type AgentBinding } from './WorkflowAgent'
 import type { DraftFiles, RunAction } from './WorkflowAssets'
 import type { StepUpdate, WorkflowUpdate } from './workspace/workflowTypes'
 
-type AssistantDrawerStore = {
-  assistantOpen?: boolean
-  setAssistantOpen?: (open: boolean) => void
-}
-
 export function useWorkflowSelection() {
   const [selected, setSelected] = useState(() => {
     const params = new URLSearchParams(location.search)
     return params.has('workflow') ? params.get('node') || '' : ''
   })
   const [shot, setShot] = useState<{ stepId: string; id: string; n: number }>()
-  const storeOpen = useStore(s => (s as unknown as AssistantDrawerStore).assistantOpen)
-  const storeSetOpen = useStore(s => (s as unknown as AssistantDrawerStore).setAssistantOpen)
-  const [fallbackOpen, setFallbackOpen] = useState(() => {
-    const params = new URLSearchParams(location.search)
-    return params.has('workflow') && params.get('assistant') === 'open'
-  })
-  const agentOpen = storeOpen ?? fallbackOpen
-  const setAgentOpen = useCallback((open: boolean) => {
-    if (storeSetOpen) storeSetOpen(open)
-    else setFallbackOpen(open)
-  }, [storeSetOpen])
+  const agentOpen = useStore(s => s.assistantOpen)
+  const setAgentOpen = useStore(s => s.setAssistantOpen)
   const select = useCallback((id: string) => { setSelected(id); setShot(undefined) }, [])
   const selectShot = useCallback((stepId: string, id: string, n: number) => { setSelected(stepId); setShot({ stepId, id, n }) }, [])
   const ask = useCallback((id: string) => {

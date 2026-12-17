@@ -803,12 +803,27 @@ function createConfigWriter(
   return writeConfig
 }
 
+export function canCommitAgentRefresh(params: {
+  startEditGen: number
+  liveEditGen: number
+  startAckRev?: string
+  liveAckRev?: string
+  hasPending: boolean
+  hasRetainedDraft: boolean
+}): boolean {
+  return params.liveEditGen === params.startEditGen
+    && params.liveAckRev === params.startAckRev
+    && !params.hasPending
+    && !params.hasRetainedDraft
+}
+
 export function useRunEditor(
   run: WfRun,
   openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void,
   selection: Selection,
   carriedChat?: CarriedChat | null,
   consumePendingAction?: () => void,
+  clearCarriedChat?: () => void,
 ) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
@@ -1261,8 +1276,10 @@ export function useRunEditor(
 
   const refreshAgent = useCallback(async () => {
     const entry = getRunCoordinator(run.id)
+    if (!entry.conflict && (queue.hasPending() || entry.retainedDraft)) return
     const reqSeq = ++refreshSeqRef.current
     const startEditGen = entry.editGeneration
+    const startAckRev = entry.acknowledgedRevision
     const saved = normalizeWorkflowRun((await api.wf.run(run.id)).run)
     if (reqSeq !== refreshSeqRef.current || useStore.getState().wfRun?.id !== run.id) return
     if (entry.conflict) {
@@ -1274,7 +1291,14 @@ export function useRunEditor(
       }
       return
     }
-    if (entry.editGeneration === startEditGen && !queue.hasPending() && !entry.retainedDraft) {
+    if (canCommitAgentRefresh({
+      startEditGen,
+      liveEditGen: entry.editGeneration,
+      startAckRev,
+      liveAckRev: entry.acknowledgedRevision,
+      hasPending: queue.hasPending(),
+      hasRetainedDraft: !!entry.retainedDraft,
+    })) {
       if (saved.editor_revision) entry.acknowledgedRevision = saved.editor_revision
       entry.baseSnapshot = { topic: saved.topic, workflow: saved.workflow }
       setTopic(saved.topic)
@@ -1321,9 +1345,11 @@ export function useRunEditor(
     beforeSend: queue.flush,
     apply: applyAgent,
     refresh: refreshAgent,
+    getRevision,
     getEditorToken,
     openRun,
     carriedChat,
+    clearCarriedChat,
     consumePendingAction,
     hasDirtyInlineEdit: () => dirtyInlineRef.current,
     run: runAgent,

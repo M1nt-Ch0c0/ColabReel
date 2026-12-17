@@ -2,7 +2,7 @@ import type { Operation, WfStep } from '../../../api/types'
 import { AGENT_COPY as C, type Suggestion } from '../agentCopy'
 import { operationNeedsAttention } from '../OperationCard'
 import { exchangeOperationIds } from './agentHistory'
-import type { AgentBinding, Exchange, PreviewState } from './agentTypes'
+import { snapshotFingerprint, type AgentBinding, type Exchange, type PendingRunAction, type PreviewState } from './agentTypes'
 import type { AgentConversationState } from './agentReducer'
 
 export function selectActiveSending(state: AgentConversationState): boolean {
@@ -43,10 +43,27 @@ export function selectCarriedRows(params: {
 }): Exchange[] {
   const { preview, activeKey, scopeKey, carriedChat, exchanges } = params
   if (preview || !carriedChat?.exchanges.length) return []
-  if (activeKey !== scopeKey && activeKey !== carriedChat.fromKey) return []
+  const matchesPromoted = activeKey === carriedChat.fromKey
+  const matchesLegacyDraft = activeKey === scopeKey
+    && (carriedChat.fromKey === scopeKey || carriedChat.fromKey.startsWith('wr_'))
+  if (!matchesPromoted && !matchesLegacyDraft) return []
   return carriedChat.exchanges
     .filter(c => !c.background && !exchanges.some(row => row.id === c.id))
     .map(c => ({ ...c, fresh: false }))
+}
+
+export function isPendingRunActionVisible(params: {
+  preview: PreviewState | null
+  pendingAction: PendingRunAction | null
+  binding: Pick<AgentBinding, 'runId' | 'editor' | 'editorRevision' | 'getRevision' | 'localEditSequence'>
+}): boolean {
+  const { preview, pendingAction, binding } = params
+  if (preview || !pendingAction) return false
+  if (binding.runId && pendingAction.editorRevision) {
+    const liveRev = binding.getRevision?.() ?? binding.editorRevision
+    return liveRev === pendingAction.editorRevision && !binding.localEditSequence
+  }
+  return snapshotFingerprint(binding.editor) === pendingAction.fingerprint
 }
 
 export function selectOperationLayout(params: {
