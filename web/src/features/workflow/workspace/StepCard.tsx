@@ -129,7 +129,7 @@ export function StepCard({
                     完成后暂停
                   </Toggle>
                 </div>
-                <SourceFields step={step} steps={steps} disabled={running} onUpdateStep={onUpdateStep} />
+                <SourceFields step={step} steps={steps} run={run} disabled={running} onUpdateStep={onUpdateStep} />
                 <NodeFields
                   run={run}
                   step={step}

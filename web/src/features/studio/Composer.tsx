@@ -8,7 +8,7 @@ import {
 import { api, media } from '../../api/client'
 import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
-import { describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER } from '../../lib/modelHint'
+import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER } from '../../lib/modelHint'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { instant, quick } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
@@ -533,7 +533,7 @@ function ImageEngine() {
               <button className="btn sm" disabled={busy} onClick={() => void saveModel()} title="添加到最近使用的生图模型">保存模型</button>
             </div>
           </Field>
-          <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
+          <datalist id="model-suggest">{dedupeImageModelOptions(cfg.image_models, status?.recent_models).map(m => <option key={m.id} value={m.id}>{m.label}</option>)}</datalist>
           <p className="help">{DIFFUSERS_MODEL_GUIDE}</p>
           <p className={cx('help', feedback.warn && 'warn-text')}>{feedback.text}</p>
           {(status?.recent_models || []).length > 0 && (

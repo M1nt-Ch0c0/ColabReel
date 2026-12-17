@@ -1,7 +1,7 @@
 import { useCallback, useId, useState } from 'react'
 import type { ComfyPreset, Lora, WfRun, WfStep } from '../../api/types'
 import { videoOffloadMode } from '../../api/types'
-import { describeDiffusersModel, DIFFUSERS_MODEL_PLACEHOLDER, DIFFUSERS_NODE_GUIDE } from '../../lib/modelHint'
+import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_PLACEHOLDER, DIFFUSERS_NODE_GUIDE } from '../../lib/modelHint'
 import { cx, rid } from '../../lib/util'
 import { comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { ComfyFields } from '../../ui/ComfyFields'
@@ -10,6 +10,7 @@ import { LoraField } from '../../ui/LoraField'
 import { NumericInput } from '../../ui/NumericInput'
 import { OffloadField } from '../../ui/OffloadField'
 import { Field, Slider, Toggle } from '../../ui/Overlay'
+import { AGENT_COPY as C } from './agentCopy'
 import { AssetInputs, GalleryItems, type DraftFiles, type RunAction } from './WorkflowAssets'
 import { accepts, activeFields, autoChainEnabled, normalizeMultiSource, PORT_LABELS, setSource } from './workflowGraph'
 import type { StepUpdate } from './workspace/workflowTypes'
@@ -118,8 +119,9 @@ function ImageModel({ config, patch }: FieldProps) {
               onChange={e => patch({ model: e.target.value })}
             />
             <datalist id={listId}>
-              {cfg?.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-              {recent?.map(m => <option key={m} value={m} />)}
+              {dedupeImageModelOptions(cfg?.image_models, recent).map(m => (
+                <option key={m.id} value={m.id}>{m.label}</option>
+              ))}
             </datalist>
           </Field>
           <p className={cx('help', feedback.warn && 'warn-text')}>
@@ -495,10 +497,34 @@ export function NodeFields({ step, disabled, onUpdateStep, run, local, onAct }: 
   )
 }
 
+export function sourceAssetCount(source: WfStep, run?: WfRun): number | null {
+  if (!run) return null
+  const out = run.step_states[source.id]?.output
+  if (source.type === 'asset_input') {
+    const outFiles = Array.isArray(out?.asset_files) && out.asset_files.length ? out.asset_files : null
+    const cfgFiles = Array.isArray(source.config.asset_files) ? source.config.asset_files : []
+    const outRids = Array.isArray(out?.round_ids) && out.round_ids.length ? out.round_ids : null
+    const cfgRids = Array.isArray(source.config.round_ids) ? source.config.round_ids : []
+    return (outFiles ?? cfgFiles).length + (outRids ?? cfgRids).length
+  }
+  if (source.type === 'web_asset_fetch') {
+    if (Array.isArray(out?.images)) return out.images.length
+    return typeof out?.count === 'number' ? out.count : null
+  }
+  if (source.type === 'image_gen' || source.type === 'video_gen') {
+    if (Array.isArray(out?.round_ids)) return out.round_ids.length
+    if (Array.isArray(out?.items)) return out.items.length
+    return null
+  }
+  if (source.type === 'video_stitch') return out?.final_round_id ? 1 : null
+  return null
+}
+
 // The step rail provides the same connections as direct manipulation on the canvas.
-export function SourceFields({ steps, step, disabled, onUpdateStep }: {
+export function SourceFields({ steps, step, run, disabled, onUpdateStep }: {
   steps: WfStep[]
   step: WfStep
+  run?: WfRun
   disabled: boolean
   onUpdateStep: (updater: StepUpdate) => void
 }) {
@@ -513,22 +539,32 @@ export function SourceFields({ steps, step, disabled, onUpdateStep }: {
           onUpdateStep(prev => setSource(prev, { step: prev.id, field, source: previous }, id, catalog))
         if (spec.multiple) {
           const selected = normalizeMultiSource(value)
+          const unit = field === 'clips_from' ? 'video' : 'image'
+          const hint = field === 'clips_from' ? C.board.sourceOrderHint.clips : C.board.sourceOrderHint.refs
           return (
             <div className="field" key={field}>
-              <span className="fl">{label}</span>
+              <span className="fl">{label}<span className="dim">{hint}</span></span>
               <div className="chips">
                 {sources.map(s => {
                   const index = selected.indexOf(s.id)
+                  const count = sourceAssetCount(s, run)
+                  const countLabel = count !== null ? C.board.sourceCount(count, unit) : undefined
+                  const aria = index >= 0
+                    ? C.board.sourceSelectedAria(s.name, index + 1, countLabel)
+                    : C.board.sourceUnselectedAria(s.name, selected.length + 1, countLabel)
                   return (
                     <button
                       key={s.id}
                       type="button"
                       className={cx('chip', index >= 0 && 'on')}
                       aria-pressed={index >= 0}
+                      aria-label={aria}
+                      title={aria}
                       onClick={() => (index >= 0 ? change('', s.id) : change(s.id))}
                     >
-                      {s.name}
-                      {index >= 0 && ` · ${index + 1}`}
+                      {index >= 0 && <span className="chip-order">{C.board.sourceOrder(index + 1)}</span>}
+                      <span>{s.name}</span>
+                      {countLabel && <span className="chip-count">({countLabel})</span>}
                     </button>
                   )
                 })}

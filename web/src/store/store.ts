@@ -1,4 +1,5 @@
 import type { GalleryFilter } from '../features/library/gallery'
+import { workflowLink } from '../features/workflow/workspace/workflowNavigation'
 // 全局状态。服务端数据以轮询为准，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError, TransportError } from '../api/client'
@@ -7,7 +8,7 @@ import { checkLoras, loraCheckKey } from '../lib/loraCheck'
 import { videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
-  GrabOptions, H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
+  GrabOptions, H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowActive, WorkflowsResponse,
 } from '../api/types'
 import { LS_KEYS, lsGet, lsSet, migrateLocalStorage, now, requestId, setClockSkew } from '../lib/util'
 import { flushActiveNumericInput } from '../ui/NumericInput'
@@ -243,6 +244,82 @@ export function applyConfigDefaultsToDraft(
   return changed ? { cfg, bootError: '', draft: nextDraft } : { cfg, bootError: '' }
 }
 
+export function toRunSummary(run: WfRun): WorkflowActive {
+  const steps = run.workflow.steps
+  const doneSteps = steps.filter(s => ['done', 'skipped'].includes(run.step_states[s.id]?.status)).length
+  let finalRid: string | null = null
+  let bestFinished = -1
+  let bestNum = -1
+  for (const st of Object.values(run.step_states)) {
+    const id = st?.status === 'done' && typeof st.output?.final_round_id === 'string' ? st.output.final_round_id : ''
+    if (!/^\d+$/.test(id)) continue
+    const fin = st.finished_at || 0
+    const num = Number(id)
+    if (fin > bestFinished || (fin === bestFinished && num > bestNum)) {
+      bestFinished = fin
+      bestNum = num
+      finalRid = id
+    }
+  }
+  return {
+    id: run.id,
+    workflow_id: run.workflow.id || '',
+    workflow_name: run.workflow.name,
+    topic: (run.topic || '').slice(0, 120),
+    status: run.status,
+    current_step_id: run.current_step_id ?? null,
+    done_steps: doneSteps,
+    total_steps: steps.length,
+    final_round_id: finalRid,
+    created_at: run.created_at,
+    updated_at: run.updated_at,
+    pause_reason: run.pause_reason,
+    error: run.error,
+  }
+}
+
+export function mergeRunSummary(
+  wfData: WorkflowsResponse | null,
+  summary: WorkflowActive | null | undefined,
+  opts?: { requireNewer?: boolean },
+): WorkflowsResponse | null {
+  if (!wfData || !summary) return wfData
+  const idx = wfData.runs.findIndex(item => item.id === summary.id)
+  if (idx < 0) return wfData
+  const prev = wfData.runs[idx]
+  if (
+    opts?.requireNewer
+    && (
+      summary.updated_at < prev.updated_at
+      || (
+        summary.updated_at === prev.updated_at
+        && summary.status === 'running'
+        && (prev.status !== 'running' || summary.done_steps < prev.done_steps)
+      )
+    )
+  ) {
+    return wfData
+  }
+  const next: WorkflowActive = { ...prev, ...summary }
+  if (
+    prev.status === next.status
+    && prev.done_steps === next.done_steps
+    && prev.total_steps === next.total_steps
+    && prev.workflow_name === next.workflow_name
+    && prev.topic === next.topic
+    && prev.final_round_id === next.final_round_id
+    && prev.current_step_id === next.current_step_id
+    && prev.updated_at === next.updated_at
+    && prev.pause_reason === next.pause_reason
+    && prev.error === next.error
+  ) {
+    return wfData
+  }
+  const runs = wfData.runs.slice()
+  runs[idx] = next
+  return { ...wfData, runs }
+}
+
 interface Store {
   booted: boolean; bootError: string; statusError: string
   cfg: Config | null; status: Status | null; storage: Storage | null
@@ -268,11 +345,14 @@ interface Store {
   dshStatusError: string
   modelSource: 'dsh' | 'legacy' | null
   libraryOpen: boolean
+  logsOpen: boolean
   assistantOpen: boolean
   loadLlm: () => Promise<void>
   loadDsh: () => Promise<void>
   setDshStatus: (next: DshStatus, modelSource?: 'dsh' | 'legacy') => void
   setLibraryOpen: (v: boolean) => void
+  setLogsOpen: (v: boolean) => void
+  toggleLogs: () => void
   setAssistantOpen: (open: boolean) => void
   toggleAssistant: () => void
   grabPool: string[]; pollRounds: number; pollAllProxies: boolean
@@ -284,6 +364,7 @@ interface Store {
   refresh: () => Promise<void>
   loadRounds: () => Promise<void>
   setWorkspace: (w: Workspace) => void
+  openWorkflowRun: (runId: string, stepId?: string) => void
   patchDraft: (p: Partial<Draft>, revision?: string) => void
   openSheet: (s: SheetName, args?: Record<string, unknown>) => void
   closeSheet: () => void
@@ -393,11 +474,29 @@ export const useStore = create<Store>((set, get) => {
     try {
       const st = await api.status(get().logSeq)
       if (request !== statusRequest) return
+      const prevActive = get().status?.workflow_active
       const notifyError = shouldNotifyError(st, get().status)
       setClockSkew(st.server_time)
       const logs = st.logs.length ? [...get().logs, ...st.logs].slice(-600) : get().logs
-      const patch: Partial<Store> = { status: st, logs, logSeq: st.log_seq }
-      set({ ...patch, bootError: '', statusError: '' })
+      set(s => {
+        const wfData = mergeRunSummary(s.wfData, st.workflow_active, { requireNewer: true })
+        return {
+          status: st,
+          logs,
+          logSeq: st.log_seq,
+          bootError: '',
+          statusError: '',
+          ...(wfData !== s.wfData ? { wfData } : {}),
+        }
+      })
+      if (
+        prevActive?.status === 'running'
+        && st.workflow_active?.id !== prevActive.id
+        && get().wfData
+        && get().wfRun?.id !== prevActive.id
+      ) {
+        void get().loadWf()
+      }
       const reconciled = reconcileRuntimeEndpoint(get().draft, st, get().cfg)
       if (reconciled) get().patchDraft(reconciled)
       if (syncRounds && st.gallery_rev !== get().roundsRev && get().cfg) {
@@ -439,6 +538,7 @@ export const useStore = create<Store>((set, get) => {
   modelSource: null,
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),
+  logsOpen: false,
   // 助手抽屉开关跨生图/视频/工作流工作台保持，不落盘 localStorage，刷新默认收起（除非带 ?assistant=open）
   assistantOpen: initialSearch.get('assistant') === 'open',
   loadLlm: async () => { try { set({ llm: await api.llm.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载改写模型失败', 'err') } },
@@ -464,8 +564,10 @@ export const useStore = create<Store>((set, get) => {
     set({ dsh: next, dshLoaded: true, dshStatusError: '', modelSource: modelSource ?? get().modelSource })
   },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
-  setAssistantOpen: open => set({ assistantOpen: open }),
-  toggleAssistant: () => set(s => ({ assistantOpen: !s.assistantOpen })),
+  setLogsOpen: v => set(v ? { logsOpen: true, assistantOpen: false } : { logsOpen: false }),
+  toggleLogs: () => set(s => (s.logsOpen ? { logsOpen: false } : { logsOpen: true, assistantOpen: false })),
+  setAssistantOpen: open => set(open ? { assistantOpen: true, logsOpen: false } : { assistantOpen: false }),
+  toggleAssistant: () => set(s => (s.assistantOpen ? { assistantOpen: false } : { assistantOpen: true, logsOpen: false })),
   grabPool: lsGet<string[]>(LS_KEYS.grab, ['A100', 'H100']),
   setGrabPool: pool => { lsSet(LS_KEYS.grab, pool); set({ grabPool: pool }) },
   pollRounds: lsGet<number>(LS_KEYS.rounds, 2),
@@ -534,6 +636,11 @@ export const useStore = create<Store>((set, get) => {
     }
     set({ workspace: w, draftMode: w, draft: nextDraft, draftRevision: s.modeRevisions[w] })
   },
+  openWorkflowRun: (runId, stepId = '') => {
+    workflowLink(runId, stepId)
+    set({ wfRun: null })
+    get().setWorkspace('workflow')
+  },
   patchDraft: (p, revision) => {
     const prev = get()
     const draft = { ...prev.draft, ...p }
@@ -559,7 +666,11 @@ export const useStore = create<Store>((set, get) => {
     if (revision) save()
     else saveTimer = window.setTimeout(save, 300)
   },
-  openSheet: (s, args = {}) => set({ sheet: s, sheetArgs: args }),
+  openSheet: (s, args = {}) => (
+    s === 'logs'
+      ? set({ sheet: null, sheetArgs: {}, logsOpen: true, assistantOpen: false })
+      : set({ sheet: s, sheetArgs: args })
+  ),
   closeSheet: () => set({ sheet: null, sheetArgs: {} }),
   toast: (text, kind = '', undo) => {
     const toasts = get().toasts
@@ -755,10 +866,13 @@ export const useStore = create<Store>((set, get) => {
   loadWf: async () => {
     try {
       const wfData = await api.wf.list()
-      set({ wfData })
+      set(s => ({ wfData: mergeRunSummary(wfData, s.status?.workflow_active, { requireNewer: true }) }))
     } catch (e) { get().toast(e instanceof Error ? e.message : '加载工作流失败', 'err') }
   },
-  setWfRun: r => set({ wfRun: r }),
+  setWfRun: r => set(s => {
+    const wfData = r ? mergeRunSummary(s.wfData, toRunSummary(r)) : s.wfData
+    return wfData !== s.wfData ? { wfRun: r, wfData } : { wfRun: r }
+  }),
   }
 })
 
