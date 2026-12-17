@@ -1,6 +1,6 @@
 import { Clapperboard, Film, GripHorizontal, ImageIcon, Images, PanelsTopLeft, ScanSearch, Scissors, Unplug, WandSparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react'
-import type { Progress, Status, StepCatalogItem, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
+import type { GpuInfo, Job, Progress, Status, StepCatalogItem, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
 import { clamp, cx } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
@@ -21,6 +21,28 @@ export function activeStepJob(step: WfStep, status?: Status | null, runId?: stri
   const matches = (j: typeof jobs[number]) =>
     j.mode === mode && j.workflow_run_id === runId && j.workflow_step_id === step.id
   return jobs.find(j => matches(j) && j.progress) || jobs.find(matches) || null
+}
+
+export function resolveNodeGpuLabel(
+  step: WfStep,
+  activeJob: Job | null,
+  status?: Status | null,
+  gpus?: readonly GpuInfo[],
+): string {
+  if (step.type !== 'image_gen' && step.type !== 'video_gen') return ''
+  if (activeJob?.gpu) return activeJob.gpu
+  const colab = status?.colab
+  const sessions = colab?.sessions || []
+  const endpoint = typeof step.config.runtime_endpoint === 'string' ? step.config.runtime_endpoint.trim() : ''
+  if (endpoint) {
+    const matched = sessions.find(s => s.endpoint === endpoint)
+    if (matched?.gpu) return matched.gpu
+    const confirmed = !!colab && (!colab.authed || (colab.ok && !colab.refreshing && (colab.checked_at ?? 0) > 0))
+    return confirmed ? C.board.gpuUnavailable : ''
+  }
+  const held = sessions.filter(s => s.endpoint && s.gpu && (!gpus?.length || gpus.some(g => g.id === s.gpu.toUpperCase())))
+  const uniqueGpus = [...new Set(held.map(s => s.gpu))]
+  return uniqueGpus.length === 1 ? uniqueGpus[0] : ''
 }
 
 export const NODE_ICONS = {
@@ -99,6 +121,7 @@ export function NodeCanvas({
   const catalog = useStore(s => s.wfData?.step_catalog)
   const toast = useStore(s => s.toast)
   const appStatus = useStore(s => s.status)
+  const gpus = useStore(s => s.cfg?.gpus)
 
   const view = useRef<HTMLDivElement>(null)
   const plane = useRef<HTMLDivElement>(null)
@@ -503,7 +526,9 @@ export function NodeCanvas({
       onPointerCancel={e => end(e, false)}
       onLostPointerCapture={e => end(e, false)}
       onKeyDown={e => {
-        if (e.key === 'Escape') {
+        if (e.key === 'Escape' && (armed || preview || gesture.current)) {
+          e.preventDefault()
+          e.stopPropagation()
           setArmed(undefined)
           setPreview(undefined)
           gesture.current = null
@@ -592,6 +617,9 @@ export function NodeCanvas({
               const input = inputs.get(step.id)!
               const Icon = NODE_ICONS[step.type]
               const state = run?.step_states[step.id]
+              const activeJob = state?.status === 'running' ? activeStepJob(step, appStatus, run?.id) : null
+              const gpuLabel = resolveNodeGpuLabel(step, activeJob, appStatus, gpus)
+              const progressText = (state?.status === 'running' ? formatJobProgress(activeJob?.progress) : '') || state?.progress
               return (
                 <article
                   key={step.id}
@@ -636,7 +664,7 @@ export function NodeCanvas({
                       <b title={step.name}>{nodeName(step)}</b>
                       <small>
                         {C.board.nodeTypes[step.type]} · {step.id}
-                        {(step.type === 'image_gen' || step.type === 'video_gen') && step.config.gpu && ` · ${step.config.gpu}`}
+                        {gpuLabel && ` · ${gpuLabel}`}
                       </small>
                     </span>
                     {!step.enabled && <small>{C.board.nodeOff}</small>}
@@ -663,13 +691,7 @@ export function NodeCanvas({
                       </div>
                     ))}
                   </div>
-                  {(() => {
-                    const jobProgress = state?.status === 'running'
-                      ? formatJobProgress(activeStepJob(step, appStatus, run?.id)?.progress)
-                      : ''
-                    const text = jobProgress || state?.progress
-                    return text ? <small className="graph-progress">{text}</small> : null
-                  })()}
+                  {progressText ? <small className="graph-progress">{progressText}</small> : null}
                   {fields.get(step.id)}
                 </article>
               )

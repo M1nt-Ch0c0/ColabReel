@@ -59,7 +59,7 @@ body:has(.workflow-agent[data-dock='right']) .workspace:not(.is-wf) {
   .workspace { grid-template-columns: var(--composer-w, 350px) minmax(0, 1fr); }
 }
 @media (max-width: 1180px) {
-  .lib-dock { position: absolute; inset: 0 0 0 auto; z-index: 32; width: min(var(--library-w, 380px), 100%); box-shadow: var(--shadow-lg); }
+  .lib-dock { position: absolute; inset: 0 0 0 auto; z-index: 29; width: min(var(--library-w, 380px), 100%); box-shadow: var(--shadow-lg); }
   .workspace { grid-template-columns: var(--composer-w, 336px) minmax(0, 1fr); }
   .workspace:not(.is-wf) { position: relative; }
   .connection-label { display: none; }
