@@ -5,6 +5,7 @@ import { create } from 'zustand'
 import { api, ApiError, TransportError } from '../api/client'
 import { canonicalVideoModelId, isRepositoryId, normalizeLoraLink, normalizeVideoModel } from '../lib/hfLinks'
 import { checkLoras, loraCheckKey } from '../lib/loraCheck'
+import { supportsGgufModel } from '../lib/modelHint'
 import { videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
@@ -647,6 +648,15 @@ export const useStore = create<Store>((set, get) => {
     if (p.loras) draft.loras = cloneLoras(p.loras)
     if (p.useRef || p.chain) { draft.editMask = null; draft.maskId = null }
     if (Object.hasOwn(p, 'editMask') && !Object.hasOwn(p, 'maskId')) draft.maskId = null
+    if (
+      (Object.hasOwn(p, 'model') || Object.hasOwn(p, 'engine'))
+      && !Object.hasOwn(p, 'ggufRepo')
+      && !Object.hasOwn(p, 'ggufFile')
+      && (draft.engine !== 'diffusers' || !supportsGgufModel(draft.model, prev.cfg?.image_models))
+    ) {
+      draft.ggufRepo = ''
+      draft.ggufFile = ''
+    }
     for (const key of Object.keys(p) as (keyof Draft)[]) explicitDraftFields.add(key)
     const draftRevision = revision ?? requestId()
     const mode = prev.draftMode
@@ -714,7 +724,7 @@ export const useStore = create<Store>((set, get) => {
   generate: async () => {
     flushActiveNumericInput()
     const store = get()
-    const { draft, draftRevision, workspace, status, cfg, toast, promptHist } = store
+    const { draft, draftRevision, workspace, status, cfg, toast } = store
     if (status?.phase === 'stopping') return
     const v = workspace === 'video'
     const refs = status?.references
@@ -778,7 +788,13 @@ export const useStore = create<Store>((set, get) => {
       p.engine = draft.engine; p.chain = draft.chain; p.has_image = draft.useRef && !draft.chain
       if (draft.editMask) { p.edit_mask = draft.editMask; p.has_image = true }
       if (draft.engine === 'comfyui') p.comfy = comfyPayload(draft)
-      else { p.model = draft.model.trim(); p.custom_transformer_repo = draft.ggufRepo.trim(); p.custom_transformer_file = draft.ggufFile.trim() }
+      else {
+        p.model = draft.model.trim()
+        if (supportsGgufModel(p.model, cfg?.image_models)) {
+          p.custom_transformer_repo = draft.ggufRepo.trim()
+          p.custom_transformer_file = draft.ggufFile.trim()
+        }
+      }
     }
     const submission = `${workspace}/${draftRevision}`
     if (pendingSubmissions.has(submission)) return
@@ -822,7 +838,8 @@ export const useStore = create<Store>((set, get) => {
         }
       }
       const r = await api.generate(p)
-      const hist = [p.prompt, ...promptHist.filter(h => h !== p.prompt)].slice(0, 15)
+      const latestHist = get().promptHist
+      const hist = [p.prompt, ...latestHist.filter(h => h !== p.prompt)].slice(0, 15)
       lsSet(LS_KEYS.phist, hist); set({ promptHist: hist, viewing: null })
       toast(r.jobs.some(j => j.stage === 'waiting_for_gpu') ? '已预提交，等待算力' : r.jobs.length > 1 ? `已加入队列，${r.jobs.length} 个任务` : '已提交', 'ok')
       await get().refresh()
@@ -966,7 +983,8 @@ export function assistantComposerContext(): ComposerContext {
       has_last_image: d.workflow === 'fl2va' && !!refs?.last.set,
     }
   }
-  const ggufRepo = d.ggufRepo.trim().replace(/^\/+|\/+$/g, '')
+  const useGguf = d.engine !== 'comfyui' && supportsGgufModel(d.model, cfg?.image_models)
+  const ggufRepo = useGguf ? d.ggufRepo.trim().replace(/^\/+|\/+$/g, '') : ''
   const comfyRaw = d.engine === 'comfyui' ? comfyPayload(d) : undefined
   const comfy = comfyRaw ? {
     template: comfyRaw.template.trim().slice(0, 80),
@@ -985,8 +1003,8 @@ export function assistantComposerContext(): ComposerContext {
     mask_id: d.maskId && MASK_ID_RE.test(d.maskId) ? d.maskId : null,
     ...(d.editMask && !d.maskId ? { has_local_mask: true } : {}),
     comfy,
-    custom_transformer_repo: isRepositoryId(ggufRepo) ? ggufRepo : '',
-    custom_transformer_file: d.ggufFile.trim().slice(0, 200),
+    custom_transformer_repo: useGguf && isRepositoryId(ggufRepo) ? ggufRepo : '',
+    custom_transformer_file: useGguf ? d.ggufFile.trim().slice(0, 200) : '',
   }
 }
 

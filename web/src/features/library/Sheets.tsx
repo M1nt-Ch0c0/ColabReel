@@ -8,6 +8,7 @@ import type { CleanupBody, CleanupResult, Round, TrashResponse } from '../../api
 import { ago, cx, fmtBytes, now, rid } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { fade, instant, springSmall } from '../../ui/motion'
+import { flushActiveNumericInput, NumericInput } from '../../ui/NumericInput'
 import { Drawer, Modal, Scrim, Toggle, useConfirm } from '../../ui/Overlay'
 import { ProgressiveImage } from '../../ui/ProgressiveImage'
 import { Library } from './Library'
@@ -49,6 +50,7 @@ export function CleanupSheet() {
     return () => { active = false; clearTimeout(t) }
   }, [key, serialized])
   const go = async () => {
+    flushActiveNumericInput()
     if (!plan?.count || inFlight.current) return
     inFlight.current = true
     setBusy(true)
@@ -86,9 +88,9 @@ export function CleanupSheet() {
   return (
     <Modal title="清理旧作品" icon={<Wind size={16} />} onClose={close}
       foot={<><button className="btn" onClick={close}>取消</button><button className="btn solid-danger" disabled={busy || !plan?.count} onClick={() => void go()}><Trash2 size={14} />{plan?.count ? `删除 ${plan.count} 个` : '删除'}</button></>}>
-      <label className="opt"><input type="checkbox" checked={daysOn} onChange={e => { setDaysOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />删除 <input className="inl" type="number" min={0} value={days} onChange={e => { setDays(+e.target.value); refresh(n => n + 1) }} /> 天前生成的作品</label>
-      <label className="opt"><input type="checkbox" checked={keepOn} onChange={e => { setKeepOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />只保留最近 <input className="inl" type="number" min={0} value={keep} onChange={e => { setKeep(+e.target.value); refresh(n => n + 1) }} /> 个</label>
-      <label className="opt"><input type="checkbox" checked={mbOn} onChange={e => { setMbOn(e.target.checked); if (e.target.checked) { setDaysOn(false); setKeepOn(false) } refresh(n => n + 1) }} />总占用压到 <input className="inl" type="number" min={0} value={mb} onChange={e => { setMb(+e.target.value); refresh(n => n + 1) }} /> MB 以内</label>
+      <label className="opt"><input type="checkbox" checked={daysOn} onChange={e => { setDaysOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />删除 <NumericInput className="inl" min={0} step={1} value={days} preserveOnEmpty onCommit={v => { if (v !== undefined) { setDays(v); refresh(n => n + 1) } }} /> 天前生成的作品</label>
+      <label className="opt"><input type="checkbox" checked={keepOn} onChange={e => { setKeepOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />只保留最近 <NumericInput className="inl" integer min={0} value={keep} preserveOnEmpty onCommit={v => { if (v !== undefined) { setKeep(v); refresh(n => n + 1) } }} /> 个</label>
+      <label className="opt"><input type="checkbox" checked={mbOn} onChange={e => { setMbOn(e.target.checked); if (e.target.checked) { setDaysOn(false); setKeepOn(false) } refresh(n => n + 1) }} />总占用压到 <NumericInput className="inl" min={0} step={10} value={mb} preserveOnEmpty onCommit={v => { if (v !== undefined) { setMb(v); refresh(n => n + 1) } }} /> MB 以内</label>
       <div className="row wrap">
         <select value={kind} onChange={e => { setKind(e.target.value as typeof kind); refresh(n => n + 1) }} style={{ width: 'auto' }}><option value="">图片和视频</option><option value="image">只清理图片</option><option value="video">只清理视频</option></select>
         <Toggle on={starred} onChange={v => { setStarred(v); refresh(n => n + 1) }}>包括收藏的</Toggle>

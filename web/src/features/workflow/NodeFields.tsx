@@ -391,6 +391,7 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
   onAct?: RunAction
 }) {
   const defaults = useStore(s => s.wfData?.step_catalog.find(c => c.type === step.type)?.default_config)
+  const limits = useStore(s => s.cfg?.limits)
   const config = { ...defaults, ...step.config }
 
   // Functional updates prevent same-tick sibling mutations or async picker callbacks from clobbering each other.
@@ -480,7 +481,7 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
             <input type="url" placeholder={C.nodeFields.webUrlPlaceholder} value={config.url || ''} onChange={e => patch({ url: e.target.value })} />
           </Field>
           <Field label="最多张数">
-            <Slider label="最多张数" min={1} max={6} value={config.max_images} onChange={max_images => patch({ max_images })} />
+            <Slider label="最多张数" min={1} max={limits?.refs_max ?? 6} value={config.max_images} onChange={max_images => patch({ max_images })} />
           </Field>
           {instruction('选图要求')}
         </>
@@ -508,11 +509,12 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
           {config.transition === 'fade' && (
             <Field label="转场秒数">
               <NumericInput
-                min={0}
+                min={0.1}
+                max={1.5}
                 step={0.05}
-                emptyValue={0}
+                emptyValue={0.35}
                 value={typeof config.fade_s === 'number' ? config.fade_s : 0.35}
-                onCommit={value => patch({ fade_s: value ?? 0 })}
+                onCommit={value => patch({ fade_s: value ?? 0.35 })}
               />
             </Field>
           )}
@@ -526,13 +528,18 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
             />
           </div>
           <div className="g2">
-            {(['target_width', 'target_height', 'fps'] as const).map((key, i) => {
+            {([
+              ['target_width', '成片宽', 256, 4096],
+              ['target_height', '成片高', 256, 4096],
+              ['fps', '帧率', 12, 60],
+            ] as const).map(([key, label, min, max]) => {
               const currentValue = typeof config[key] === 'number' ? config[key] : undefined
               return (
-                <Field key={key} label={['成片宽', '成片高', '帧率'][i]}>
+                <Field key={key} label={label}>
                   <NumericInput
                     integer
-                    min={1}
+                    min={min}
+                    max={max}
                     value={currentValue}
                     emptyValue={currentValue}
                     onCommit={value => { if (value !== undefined) patch({ [key]: value }) }}

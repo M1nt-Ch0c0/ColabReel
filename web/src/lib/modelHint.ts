@@ -17,6 +17,15 @@ export interface ModelSuggestionOption {
   readonly label?: string
 }
 
+export function supportsGgufModel(raw: string, builtins?: readonly ModelInfo[]): boolean {
+  const id = raw.trim()
+  if (!id) return false
+  if (builtins && builtins.length > 0 && builtins.some(m => m.supports_gguf !== undefined)) {
+    return Boolean(builtins.find(m => m.id === id)?.supports_gguf)
+  }
+  return id === 'qwen-2.1-q5'
+}
+
 export function dedupeImageModelOptions(
   builtins?: readonly Pick<ModelInfo, 'id' | 'label'>[],
   recent?: readonly string[],
