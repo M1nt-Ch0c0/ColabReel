@@ -1,6 +1,6 @@
 # ColabReel Engineering Rules (`AGENTS.md`)
 
-Authoritative invariants for contributors and automated agents working in `colab-playground`.
+Authoritative invariants for contributors and automated agents working in `ColabReel`.
 
 ## 1. Single Source of Truth (SSOT) Map
 
@@ -95,10 +95,11 @@ ruff check app.py draw_studio tests .github/scripts
 # ML / H3 / offload suite (requires requirements-ci.txt)
 .venv/bin/python .github/scripts/run_tests.py ml
 
-# Frontend contract checks, production build, and real API + asset contract probe
+# Frontend contract checks, unit tests, production build, and real API + asset contract probe
 npm --prefix web ci
 PYTHON=.venv/bin/python npm --prefix web run api:check
 PYTHON=.venv/bin/python npm --prefix web run catalog:check
+npm --prefix web run test:unit
 npm --prefix web run build
 .venv/bin/python .github/scripts/verify_contracts.py
 

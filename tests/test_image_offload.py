@@ -1002,3 +1002,49 @@ def test_component_scoped_unsupported_policy_preserves_other_hybrid_options():
     assert planned.placement.mode == "hybrid(text_encoder=group_cpu)"
     assert planned.placement.policy_map()["transformer"] == "full"
 
+
+def test_shape_bucket_shares_image_history_across_minor_prompt_edits(monkeypatch):
+    s1 = planner.ImageShape(1024, 1024, ((512, 512),), text=180, steps=28, guidance=True, neg_text=65)
+    s2 = planner.ImageShape(1024, 1024, ((512, 512),), text=181, steps=28, guidance=True, neg_text=65)
+    s3 = planner.ImageShape(1024, 1024, ((512, 512),), text=250, steps=31, guidance=True, neg_text=70)
+    assert planner.shape_bucket(s1) == planner.shape_bucket(s2) == planner.shape_bucket(s3)
+    # Distinct ref count or much larger prompt/resolution produces a distinct bucket.
+    s_more_refs = planner.ImageShape(1024, 1024, ((512, 512), (512, 512)), text=180, steps=28, guidance=True, neg_text=65)
+    s_huge_text = planner.ImageShape(1024, 1024, ((512, 512),), text=900, steps=28, guidance=True, neg_text=65)
+    assert planner.shape_bucket(s_more_refs) != planner.shape_bucket(s1)
+    assert planner.shape_bucket(s_huge_text) != planner.shape_bucket(s1)
+
+    # End-to-end via planner.run: minor prompt edits hit the SAME image_history bucket.
+    cache = dict(key=None, pipe=None, plan=None, manager=None, loras=[])
+
+    class FakePipe:
+        model_cpu_offload_seq = "text_encoder->transformer->vae"
+        enable_model_cpu_offload = lambda self, device=None: None
+
+        def __init__(self):
+            self.text_encoder = torch.nn.Identity()
+            self.transformer = torch.nn.Identity()
+            self.vae = torch.nn.Module()
+            self.vae.encoder, self.vae.decoder = torch.nn.Identity(), torch.nn.Identity()
+
+        def __call__(self, **_kw):
+            return None
+
+    fake_worker = SimpleNamespace(
+        _CACHE=cache,
+        _normalize_loras=lambda raw: list(raw or ()),
+        _clear_cache=lambda: cache.update(key=None, pipe=None, plan=None, manager=None, loras=[]),
+        _read_image_pipeline=lambda *a: FakePipe(),
+        _apply_loras=lambda *a: None,
+        _iter_pipeline_modules=worker._iter_pipeline_modules,
+    )
+    monkeypatch.setattr(planner, "_resources", lambda *a: Resources(39.1, 83.5, 100.0))
+    monkeypatch.setattr(planner, "describe_component", lambda name, _m: _q5_profile().components[name])
+    monkeypatch.setattr(planner, "_apply", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+
+    for text_len in (180, 181, 185, 240):
+        shape = planner.ImageShape(1024, 1024, (), text=text_len, steps=28, guidance=True, neg_text=65)
+        planner.run(fake_worker, "qwen-2.1-q5", {"model": "qwen-2.1-q5"}, None, shape, lambda *a: "ok")
+    assert len(cache["image_history"]) == 1

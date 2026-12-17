@@ -120,25 +120,36 @@ def _iter_body_params(dependant):
         yield from _iter_body_params(sub)
 
 
-def _iter_pydantic_models(ann: Any):
+def _iter_pydantic_models(ann: Any, _seen: set[type[BaseModel]] | None = None):
+    if _seen is None:
+        _seen = set()
     origin = get_origin(ann)
     if origin is Annotated:
         args = get_args(ann)
         if args:
-            yield from _iter_pydantic_models(args[0])
+            yield from _iter_pydantic_models(args[0], _seen)
         return
     if origin in (Union, types.UnionType):
         for arg in get_args(ann):
             if arg is not type(None):
-                yield from _iter_pydantic_models(arg)
+                yield from _iter_pydantic_models(arg, _seen)
         return
     if origin in (list, tuple, set, frozenset):
         for arg in get_args(ann):
             if arg is not Ellipsis:
-                yield from _iter_pydantic_models(arg)
+                yield from _iter_pydantic_models(arg, _seen)
+        return
+    if origin in (dict, Mapping, MutableMapping):
+        for arg in get_args(ann):
+            yield from _iter_pydantic_models(arg, _seen)
         return
     if isinstance(ann, type) and issubclass(ann, BaseModel):
+        if ann in _seen:
+            return
+        _seen.add(ann)
         yield ann
+        for field_info in ann.model_fields.values():
+            yield from _iter_pydantic_models(field_info.annotation, _seen)
 
 
 def _is_bare_dict_annotation(ann: Any) -> bool:
@@ -873,7 +884,10 @@ def test_a06_safe_rendering_and_copy(architecture):
     # (including pure-ASCII literals such as `'DSH'` or `'Harness'`).
     cleaned_copy = architecture["web_cleaned"][agent_copy_path]
     for mask_pat in (
-        r"export const BANNED_PHRASES\b.*?export function findBannedTerms\b",
+        r"export const BANNED_PHRASES\s*=\s*\[.*?\]\s*as const",
+        r"export const BANNED_PATTERNS\s*:\s*readonly RegExp\[\]\s*=\s*\[.*?\]",
+        r"export const BANNED_INTERNAL_TERMS\s*=\s*\[.*?\]\s*as const",
+        r"export const BANNED_IN_ANSWERS\s*=\s*\[.*?\]\s*as const",
         r"export const STATIC_TOOLS\s*=\s*\[.*?\]\s*as const",
         r"(?m)^export type\s+[A-Za-z0-9_]+\s*=[^\n]*$",
     ):
@@ -894,11 +908,18 @@ def test_a06_safe_rendering_and_copy(architecture):
 
     # Scan workflow feature modules (excluding agentCopy.ts) for banned internal terms in visible copy
     jsx_text_re = re.compile(r">([^<>{}\n]+)<")
+    jsx_attr_re = re.compile(
+        r"""\b(?:aria-label|title|placeholder|alt)\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|\{\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`)\s*\})""",
+        re.S,
+    )
     high_signal_ascii_terms = [
         (term, pat)
         for term, pat in term_patterns
         if term in {"DSH", "dsh", "Harness", "harness", "pnpm", "studio_", "NDJSON", "idempotency", "node_modules"}
     ]
+    # Lowercase 'dsh' is used as an internal wire/store origin literal (setDshStatus(..., 'dsh')),
+    # while visible JSX text/attributes still ban both 'dsh' and 'DSH'.
+    pure_ascii_literal_terms = [(term, pat) for term, pat in high_signal_ascii_terms if term != "dsh"]
     for path, cleaned in architecture["web_cleaned"].items():
         if path == agent_copy_path:
             continue
@@ -906,10 +927,9 @@ def test_a06_safe_rendering_and_copy(architecture):
         if not rel.startswith("web/src/features/workflow/"):
             continue
         for lineno, literal in _extract_ts_string_literals(cleaned):
-            if not cjk_re.search(literal):
-                continue
             visible = re.sub(r"\$\{[^}]*\}", "", literal)
-            for term, pat in term_patterns:
+            scan_patterns = term_patterns if cjk_re.search(literal) else pure_ascii_literal_terms
+            for term, pat in scan_patterns:
                 if pat.search(visible):
                     violations.append(
                         f"A06 {rel}:{lineno} leaks banned term {term!r} in {visible!r}"
@@ -923,6 +943,16 @@ def test_a06_safe_rendering_and_copy(architecture):
                     if pat.search(text_chunk):
                         violations.append(
                             f"A06 {rel}:{_line_no(cleaned, m.start(1))} JSX text leaks banned term {term!r} in {text_chunk!r}"
+                        )
+            for m in jsx_attr_re.finditer(cleaned):
+                attr_val = next((g for g in m.groups() if g is not None), "")
+                visible = re.sub(r"\$\{[^}]*\}", "", attr_val).strip()
+                if not visible:
+                    continue
+                for term, pat in high_signal_ascii_terms:
+                    if pat.search(visible):
+                        violations.append(
+                            f"A06 {rel}:{_line_no(cleaned, m.start())} JSX attribute leaks banned term {term!r} in {visible!r}"
                         )
 
     assert not violations, "\n".join(violations)
@@ -1346,12 +1376,7 @@ def test_a11_packaging_and_doc_redlines(architecture):
 # ---------------------------------------------------------------------------
 def _iter_module_imports(path: Path, tree: ast.AST) -> list[tuple[int, str, int]]:
     """Return (lineno, resolved_module, relative_level) for every import in a draw_studio module."""
-    rel_parts = path.relative_to(DRAW_STUDIO).parts
-    pkg_parts = list(rel_parts[:-1])
-    if rel_parts[-1] == "__init__.py":
-        cur_pkg = pkg_parts
-    else:
-        cur_pkg = pkg_parts
+    cur_pkg = list(path.relative_to(DRAW_STUDIO).parts[:-1])
     results: list[tuple[int, str, int]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1373,6 +1398,12 @@ def _iter_module_imports(path: Path, tree: ast.AST) -> list[tuple[int, str, int]
                             results.append((node.lineno, ".".join(base), node.level))
                         else:
                             results.append((node.lineno, ".".join([*base, alias.name]), node.level))
+            elif node.module == "draw_studio":
+                for alias in node.names:
+                    if alias.name == "*":
+                        results.append((node.lineno, "draw_studio", 0))
+                    else:
+                        results.append((node.lineno, f"draw_studio.{alias.name}", 0))
             elif node.module:
                 results.append((node.lineno, node.module, 0))
     return results
@@ -1386,6 +1417,7 @@ def test_a13_module_layer_boundaries(architecture):
         *(p.resolve() for p in worker_modules_for(None, "diffusers")),
         *(p.resolve() for p in worker_modules_for(None, "comfyui")),
     }
+    remote_mod_names = {p.stem for p in remote_files}
     host_only_external = frozenset({"fastapi", "starlette", "uvicorn", "pydantic", "sqlite3"})
     leaf_root_modules = frozenset({"errors.py", "logs.py", "media.py", "gallery.py", "llm.py", "proxy.py"})
     private_locks = frozenset({"_lock", "_work", "_release_lock"})
@@ -1405,10 +1437,16 @@ def test_a13_module_layer_boundaries(architecture):
                     violations.append(
                         f"A13 {rel}:{lineno} remote Colab worker module imports host-only package `{mod}`"
                     )
-                if rel_level >= 2 or (mod.startswith("draw_studio.") and not mod.startswith("draw_studio.colab.")):
+                if rel_level >= 2 or mod == "draw_studio" or (mod.startswith("draw_studio.") and not mod.startswith("draw_studio.colab.")):
                     violations.append(
                         f"A13 {rel}:{lineno} remote Colab worker module imports non-colab host module `{mod}`"
                     )
+                elif mod.startswith("draw_studio.colab."):
+                    submod = mod.split(".")[2]
+                    if submod not in remote_mod_names:
+                        violations.append(
+                            f"A13 {rel}:{lineno} remote Colab worker module imports host-only colab module `{mod}`"
+                        )
                 continue
 
             if not mod.startswith("draw_studio."):
