@@ -22,6 +22,7 @@ from . import harness_paths
 from .agent_tools import EditorTools
 from .chat_images import prune_images, save_images
 from .composer_sessions import stage_composer
+from .dsh_daemon import TURN_IDLE_SECONDS
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_telemetry import TurnTelemetry
 
@@ -588,15 +589,24 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
                                  scope=key, workspace=conversation.workspace)
             editor.writing_only = True
 
+            chars = 0
+
             def on_event(event):
-                nonlocal model
+                nonlocal model, chars
                 if event["type"] == "session" and event.get("model"):
                     model = event["model"]
+                    if conversation.on_progress:
+                        conversation.on_progress(model, chars)
+                elif event["type"] == "text_delta" and event.get("text"):
+                    chars += len(event["text"])
+                    if conversation.on_progress:
+                        conversation.on_progress(model, chars)
 
+            idle_seconds = min(float(timeout), TURN_IDLE_SECONDS) if conversation.parallel_step else float(timeout)
             answer = runtime.dsh.run_turn(editor, key, turn_id, text + "\n\n写作要求\n" + guide,
-                                          prior, on_event, cancel, images=images, timeout_seconds=timeout,
-                                          # Prompt rewrites are nested inside host tool RPCs with their own
-                                          # bounded timeout, so keep their total length fixed.
+                                          prior, on_event, cancel, images=images, timeout_seconds=idle_seconds,
+                                          # Nested prompt rewrites keep a fixed cap; parallel workflow steps
+                                          # retain the idle window while allowing their own total timeout ceiling.
                                           max_seconds=timeout,
                                           context_note="当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。",
                                           local_history=_direct_history(rows), provider=native_provider,

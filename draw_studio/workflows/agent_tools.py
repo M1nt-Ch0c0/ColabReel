@@ -377,6 +377,7 @@ class EditorTools:
             or (name == "studio_manage_run_assets" and args.get("op") != "list")
             or (name == "studio_run_status" and args.get("op") == "cancel")
             or (name == "studio_generation" and args.get("op") == "edit_composer")
+            or (name == "studio_references" and args.get("op") != "read")
         )
         with (self._mutation_lock if needs_mutation_lock else nullcontext()):
             run = self._run()
@@ -501,6 +502,8 @@ class EditorTools:
                         entry["round_id"] = rid
             if data.op != "read":
                 self.mark_refresh_library()
+                if patch := creative.sync_references_composer(self, data, result):
+                    result["composer_patch"] = patch
             return result
         if name == "studio_library_actions":
             result = creative.library_action(runtime.store, creative.LibraryAction.model_validate(args))
