@@ -235,13 +235,17 @@ describe('#111-fe recoverable editor snapshot & base_revision', () => {
 })
 
 describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
-  test('R1-08: selectCarriedRows matches promoted session without leaking across sessions', () => {
+  test('R1-08: selectCarriedRows blocks wr_* leak once resolved and never uses provisional fallback for history', () => {
     const asCarried = { fromKey: 'as_draft_1', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_draft_1', scopeKey: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 1)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_other', scopeKey: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
-    const legacyDraft = { fromKey: 'wr_draft_1', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', carriedChat: legacyDraft, exchanges: [] }).length, 1)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_draft_1', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 1)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_other', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
+    // Provisional display allowed ONLY before scope resolves, never for outgoing turnHistory (resolvedScope omitted)
+    const wrCarried = { fromKey: 'wr_draft_a', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', resolvedScope: '', carriedChat: wrCarried, exchanges: [] }).length, 1)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', resolvedScope: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 0)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 0)
+    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_draft_a', scopeKey: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 1)
   })
 
   test('R1-04/R1-05: detached promotion respects nav/files guards & validates pendingAction by editorRevision', async () => {
@@ -369,6 +373,14 @@ describe('#135 rebase & copy contracts (#98/#101/#108)', () => {
     assert.equal(shouldConflictInitialDraftCreate({ topic: promotedRemote.topic, workflow: makeWf() }, promotedRemote, [], new Set()), false)
     const withForeignAsset = makeRun({ topic: promotedRemote.topic, workflow: makeWf(), assets: [{ filename: 'a.png' }] })
     assert.equal(shouldConflictInitialDraftCreate({ topic: promotedRemote.topic, workflow: makeWf() }, withForeignAsset, [], new Set()), true)
+
+    // R2-1: canonicalizable video_gen model repo ID matches canonical short ID without false 409
+    const vStep = model => ({ id: 'v1', name: '视频', type: 'video_gen', enabled: true, pause_after: false, config: { model } })
+    const repoDraft = { topic: '雨夜拉面', workflow: makeWf({ steps: [vStep('MiniMaxAI/MiniMax-H3')] }) }
+    const canonRun = makeRun({ topic: '雨夜拉面', workflow: makeWf({ steps: [vStep('minimax-h3')] }) })
+    assert.equal(shouldConflictInitialDraftCreate(repoDraft, canonRun, [], new Set()), false)
+    const diffDraft = { topic: '雨夜拉面', workflow: makeWf({ steps: [vStep('wan-2.1')] }) }
+    assert.equal(shouldConflictInitialDraftCreate(diffDraft, canonRun, [], new Set()), true)
 
     assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev2', hasPending: false, hasRetainedDraft: false }), false)
     assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev1', hasPending: false, hasRetainedDraft: false }), true)
