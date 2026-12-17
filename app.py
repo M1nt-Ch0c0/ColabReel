@@ -25,10 +25,6 @@ class GracefulUvicornServer(uvicorn.Server):
                     return
                 cur = getattr(cur, "app", None)
 
-    def handle_exit(self, sig, frame) -> None:
-        self._close_runtime_events()
-        super().handle_exit(sig, frame)
-
     async def shutdown(self, sockets=None) -> None:
         self._close_runtime_events()
         await super().shutdown(sockets=sockets)
