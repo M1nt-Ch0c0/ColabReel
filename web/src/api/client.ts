@@ -371,6 +371,10 @@ export const media = {
     mediaUrl('/api/video-reference', { query: { id } }),
   slot: (slot: 'first' | 'last', t: number) =>
     mediaUrl('/api/reference', { query: { slot, t } }),
+  asset: (runId: string, f: string) =>
+    mediaUrl('/api/workflows/runs/{run_id}/assets/{filename}', {
+      path: { run_id: runId, filename: f },
+    }),
   assetThumb: (runId: string, f: string) =>
     mediaUrl('/api/workflows/runs/{run_id}/assets/{filename}', {
       path: { run_id: runId, filename: f },

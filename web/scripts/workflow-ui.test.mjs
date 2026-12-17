@@ -53,7 +53,10 @@ let reconcileDetachedOutcome
 let isDescriptionDirty, resolveDescriptionCommit
 let tryRebaseRunEdits, canCommitAgentRefresh
 let shouldConflictInitialDraftCreate
-let useStore
+let useStore, toRunSummary, mergeRunSummary
+let resolveNodeGpuLabel
+let dedupeImageModelOptions
+let sourceAssetCount
 
 const makeStep = (id, name = '分镜') => ({
   id, name, type: 'llm_script', enabled: true, pause_after: false,
@@ -76,7 +79,7 @@ before(async () => {
   })
   ;({ plainSnippet } = await vite.ssrLoadModule('/src/features/workflow/agent/plainSnippet.ts'))
   ;({ AGENT_COPY, STEP_OUTPUT_COPY, errorCopy, findBannedTerms } = await vite.ssrLoadModule('/src/features/workflow/agentCopy.ts'))
-  ;({ activeStepJob, formatStepLiveProgress } = await vite.ssrLoadModule('/src/features/workflow/NodeCanvas.tsx'))
+  ;({ activeStepJob, formatStepLiveProgress, resolveNodeGpuLabel } = await vite.ssrLoadModule('/src/features/workflow/NodeCanvas.tsx'))
   ;({ isStaleStepOutput, partialStepProgress, pausedReviewStepIds } = await vite.ssrLoadModule('/src/features/workflow/workspace/workflowTypes.ts'))
   ;({ normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire } = await vite.ssrLoadModule('/src/api/types.ts'))
   ;({ isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint } = await vite.ssrLoadModule('/src/features/workflow/agent/agentTypes.ts'))
@@ -88,7 +91,9 @@ before(async () => {
   ;({ isDescriptionDirty, resolveDescriptionCommit } = await vite.ssrLoadModule('/src/features/workflow/workspace/WorkflowDescription.tsx'))
   ;({ tryRebaseRunEdits, canCommitAgentRefresh } = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunEditor.ts'))
   ;({ shouldConflictInitialDraftCreate } = await vite.ssrLoadModule('/src/features/workflow/workspace/useDraftWorkflow.ts'))
-  ;({ useStore } = await vite.ssrLoadModule('/src/store/store.ts'))
+  ;({ useStore, toRunSummary, mergeRunSummary } = await vite.ssrLoadModule('/src/store/store.ts'))
+  ;({ dedupeImageModelOptions } = await vite.ssrLoadModule('/src/lib/modelHint.ts'))
+  ;({ sourceAssetCount } = await vite.ssrLoadModule('/src/features/workflow/NodeFields.tsx'))
 })
 
 after(async () => { await vite?.close() })
@@ -466,5 +471,103 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
     for (const text of samples) {
       assert.deepEqual(findBannedTerms(text, 'chrome'), [], `banned term in: ${text}`)
     }
+  })
+})
+
+describe('#118 / #119 / #125 / #156 workflow UI pure helpers & copy hygiene', () => {
+  test('#118 resolveNodeGpuLabel ignores legacy step.config.gpu and tracks runtime GPU', () => {
+    const gpus = [{ id: 'A100' }, { id: 'L4' }, { id: 'G4' }]
+    const imgStep = { id: 'kf', name: '关键帧', type: 'image_gen', enabled: true, pause_after: false, config: { gpu: 'A100', runtime_endpoint: '' } }
+    const l4Status = { colab: { authed: true, ok: true, refreshing: false, checked_at: 100, sessions: [{ endpoint: 'ep-l4', gpu: 'L4', name: 'L4' }] } }
+
+    assert.equal(resolveNodeGpuLabel(imgStep, { gpu: 'L4' }, l4Status, gpus), 'L4')
+    assert.equal(resolveNodeGpuLabel(imgStep, null, l4Status, gpus), 'L4')
+    assert.equal(resolveNodeGpuLabel(imgStep, null, { colab: { authed: true, ok: true, refreshing: false, checked_at: 100, sessions: [] } }, gpus), '')
+
+    const boundStep = { ...imgStep, config: { gpu: 'A100', runtime_endpoint: 'ep-l4' } }
+    assert.equal(resolveNodeGpuLabel(boundStep, null, l4Status, gpus), 'L4')
+    const staleBound = { ...imgStep, config: { gpu: 'A100', runtime_endpoint: 'ep-gone' } }
+    assert.equal(resolveNodeGpuLabel(staleBound, null, l4Status, gpus), AGENT_COPY.board.gpuUnavailable)
+
+    const multiStatus = { colab: { authed: true, ok: true, refreshing: false, checked_at: 100, sessions: [{ endpoint: 'e1', gpu: 'L4' }, { endpoint: 'e2', gpu: 'G4' }] } }
+    assert.equal(resolveNodeGpuLabel(imgStep, null, multiStatus, gpus), '')
+    assert.equal(resolveNodeGpuLabel(makeStep('s1'), null, l4Status, gpus), '')
+  })
+
+  test('#119 setWfRun and mergeRunSummary keep wfData.runs synced without regressing', () => {
+    const run = makeRun({
+      id: 'wr_sync', status: 'running', topic: '雨夜猫', updated_at: 200,
+      workflow: makeWf({ name: '拉面馆', steps: [makeStep('s1'), makeStep('s2'), makeStep('s3')] }),
+      step_states: { s1: { status: 'done', output: {} }, s2: { status: 'running', output: {} } },
+    })
+    useStore.setState({
+      wfData: {
+        builtin: [], custom: [], step_catalog: [], ffmpeg_available: true,
+        runs: [{ ...toRunSummary(run), done_steps: 0, updated_at: 100 }],
+      },
+      wfRun: null,
+    })
+    useStore.getState().setWfRun(run)
+    assert.equal(useStore.getState().wfData.runs[0].done_steps, 1)
+    assert.equal(useStore.getState().wfData.runs[0].total_steps, 3)
+
+    // Stale workflow_active must not roll back fresher progress or overwrite terminal status on timestamp tie
+    const stale = { ...toRunSummary(run), done_steps: 0, updated_at: 200 }
+    assert.equal(mergeRunSummary(useStore.getState().wfData, stale, { requireNewer: true }), useStore.getState().wfData)
+    const terminalRun = { ...run, status: 'done', updated_at: 200, step_states: { s1: { status: 'done', output: {} }, s2: { status: 'done', output: {} }, s3: { status: 'done', output: {} } } }
+    useStore.getState().setWfRun(terminalRun)
+    assert.equal(useStore.getState().wfData.runs[0].status, 'done')
+    const staleRunningTie = { ...toRunSummary(run), status: 'running', updated_at: 200 }
+    assert.equal(mergeRunSummary(useStore.getState().wfData, staleRunningTie, { requireNewer: true }), useStore.getState().wfData)
+    // Newer workflow_active updates background progress
+    const newer = { ...toRunSummary(run), done_steps: 2, updated_at: 205 }
+    const merged = mergeRunSummary(useStore.getState().wfData, newer, { requireNewer: true })
+    assert.equal(merged.runs[0].done_steps, 2)
+    assert.equal(merged.runs[0].updated_at, 205)
+  })
+
+  test('#125 dedupeImageModelOptions removes builtin duplicates while preserving labels and custom repos', () => {
+    const builtins = [
+      { id: 'qwen-2.1-bf16', label: 'Qwen-Image-2.1 · BF16' },
+      { id: 'qwen-2.1-q5', label: 'Qwen-Image-2.1 · Q5 GGUF' },
+    ]
+    const recent = ['qwen-2.1-q5', 'org/custom-model', 'qwen-2.1-bf16', 'org/custom-model', '  ']
+    assert.deepEqual(dedupeImageModelOptions(builtins, recent), [
+      { id: 'qwen-2.1-bf16', label: 'Qwen-Image-2.1 · BF16' },
+      { id: 'qwen-2.1-q5', label: 'Qwen-Image-2.1 · Q5 GGUF' },
+      { id: 'org/custom-model' },
+    ])
+  })
+
+  test('#156 sourceAssetCount and new board/output copy stay accurate with zero banned terms', () => {
+    const assetStep = { id: 'a1', name: '角色图', type: 'asset_input', enabled: true, pause_after: false, config: { asset_files: [], round_ids: [] } }
+    const webStep = { id: 'w1', name: '找图', type: 'web_asset_fetch', enabled: true, pause_after: false, config: {} }
+    const vidStep = { id: 'v1', name: '视频', type: 'video_gen', enabled: true, pause_after: false, config: {} }
+    const run = makeRun({
+      step_states: {
+        a1: { status: 'done', output: { asset_files: [], round_ids: [], count: 0 } },
+        w1: { status: 'done', output: { images: [{ filename: '1.png' }, { filename: '2.png' }, { filename: '3.png' }], count: 3 } },
+        v1: { status: 'done', output: { round_ids: ['001', '002'] } },
+      },
+    })
+    assert.equal(sourceAssetCount(assetStep, undefined), null)
+    assert.equal(sourceAssetCount(assetStep, run), 0)
+    assert.equal(sourceAssetCount(webStep, run), 3)
+    assert.equal(sourceAssetCount(vidStep, run), 2)
+
+    const samples = [
+      AGENT_COPY.board.gpuUnavailable,
+      AGENT_COPY.board.sourceOrderHint.refs,
+      AGENT_COPY.board.sourceOrderHint.clips,
+      AGENT_COPY.board.sourceOrder(1),
+      AGENT_COPY.board.sourceCount(3, 'image'),
+      AGENT_COPY.board.sourceCount(2, 'video'),
+      AGENT_COPY.board.sourceSelectedAria('角色图', 1, '3 张'),
+      AGENT_COPY.board.sourceUnselectedAria('角色图', 2, '0 张'),
+      STEP_OUTPUT_COPY.previewRound('image', '#127'),
+      STEP_OUTPUT_COPY.previewRound('video', '#128'),
+      STEP_OUTPUT_COPY.previewAsset(1),
+    ]
+    for (const s of samples) assert.deepEqual(findBannedTerms(s, 'chrome'), [])
   })
 })

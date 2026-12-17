@@ -11,7 +11,7 @@
 .lib-filters .chip:not(.on,:hover) { background: transparent; }
 .lib-import-row > .btn { height: 36px; }
 .lib-grid .tile:is(.on,.sel), .trash-tile.sel { outline: 2px solid var(--accent); outline-offset: 2px; }
-.lib-scroll { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -6px; padding: 0 6px 62px; }
+.lib-scroll { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -6px; padding: 0 6px 14px; }
 .lib-group { margin-bottom: 12px; }
 .lib-date { position: sticky; top: 0; z-index: 2; font-size: 11.5px; font-weight: 620; color: var(--muted); padding: 4px 2px 6px; background: var(--surface); }
 .lib-grid { columns: 112px; column-gap: 10px; padding-block: 4px; }
@@ -33,9 +33,11 @@
 
 /* ── 灯箱 / 对比 ── */
 .lightbox { position: relative; width: min(1100px, 100%); height: min(86vh, 900px); display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); place-items: center; gap: 12px; }
-.lb-media { width: 100%; height: 100%; min-width: 0; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; }
-.lb-media img, .lb-media video { max-width: 100%; max-height: 100%; width: auto; height: auto; min-width: 0; min-height: 0; object-fit: contain; border-radius: 2px; box-shadow: var(--shadow-lg); }
+.lb-media { position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; }
+.lb-media img, .lb-media video { grid-area: 1 / 1; max-width: 100%; max-height: 100%; width: auto; height: auto; min-width: 0; min-height: 0; object-fit: contain; border-radius: 2px; box-shadow: var(--shadow-lg); }
+.lb-media img.media-placeholder { z-index: 1; width: 100%; height: 100%; box-shadow: none; pointer-events: none; }
 .lb-bar { max-width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 16px; border-radius: var(--r); min-width: 280px; }
+.lb-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 42vw; }
 .lightbox .vnav { position: fixed; }
 .lightbox .vnav.l { left: 18px; } .lightbox .vnav.r { right: 18px; }
 .compare { position: relative; width: 100%; max-height: 62vh; border-radius: var(--r); overflow: hidden; background: var(--shade-2); cursor: ew-resize; user-select: none; touch-action: none; }

@@ -51,45 +51,48 @@ export function RunHeader({
 
   return (
     <div className="run-head glass">
-      <div className="row between">
+      <div className="run-head-bar">
         <div className="run-title">
-          <h2>{run.workflow.name}</h2>
-          <span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span>
-          <span className="dim tabular">{done}/{run.workflow.steps.length} 步</span>
+          <div className="run-title-main">
+            <h2>{run.workflow.name}</h2>
+            <span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span>
+            <span className="dim tabular">{done}/{run.workflow.steps.length} 步</span>
+          </div>
           {activeProgressText && (
-            <span className="tag run tabular run-live-progress" title={activeProgressText}>
+            <span className="tag run tabular run-live-tag" role="status" title={activeProgressText}>
               {activeProgressText}
             </span>
           )}
         </div>
-        <span className="grow" />
-        {configSave !== 'saved' && configSave !== 'conflict' && !running && (
-          <button className="btn sm ghost" disabled={configSave === 'saving'} onClick={onFlush}>
+        <div className="run-actions">
+          {configSave !== 'saved' && configSave !== 'conflict' && !running && (
+            <button className="btn sm ghost" disabled={configSave === 'saving'} onClick={onFlush}>
+              <Save size={13} />
+              {configSave === 'saving' ? '正在保存' : configSave === 'error' ? '重新保存' : '保存修改'}
+            </button>
+          )}
+          <button className="btn sm ghost" onClick={onToggleLog}>日志 {run.logs.length}</button>
+          <button className="btn sm ghost" onClick={onOpenSaveTpl} disabled={running}>
             <Save size={13} />
-            {configSave === 'saving' ? '正在保存' : configSave === 'error' ? '重新保存' : '保存修改'}
+            存为模板
           </button>
-        )}
-        <button className="btn sm ghost" onClick={onToggleLog}>日志 {run.logs.length}</button>
-        <button className="btn sm ghost" onClick={onOpenSaveTpl} disabled={running}>
-          <Save size={13} />
-          存为模板
-        </button>
-        {running ? (
-          <button className="btn sm danger" onClick={() => onAct(() => api.wf.cancel(run.id), '已终止')}>
-            <Square size={13} />
-            终止
-          </button>
-        ) : run.status === 'paused' ? (
-          <button className="btn sm primary" onClick={() => onAct(() => api.wf.resume(run.id, getRevision()))}>
-            <Play size={13} />
-            继续
-          </button>
-        ) : (
-          <button className="btn sm primary" onClick={() => onAct(() => api.wf.start(run.id, undefined, false, getRevision()), '开始执行')}>
-            <Play size={13} />
-            {run.status === 'done' ? '重新运行' : hasPartialResume ? C.board.resumeRun : '运行'}
-          </button>
-        )}
+          {running ? (
+            <button className="btn sm danger" onClick={() => onAct(() => api.wf.cancel(run.id), '已终止')}>
+              <Square size={13} />
+              终止
+            </button>
+          ) : run.status === 'paused' ? (
+            <button className="btn sm primary" onClick={() => onAct(() => api.wf.resume(run.id, getRevision()))}>
+              <Play size={13} />
+              继续
+            </button>
+          ) : (
+            <button className="btn sm primary" onClick={() => onAct(() => api.wf.start(run.id, undefined, false, getRevision()), '开始执行')}>
+              <Play size={13} />
+              {run.status === 'done' ? '重新运行' : hasPartialResume ? C.board.resumeRun : '运行'}
+            </button>
+          )}
+        </div>
       </div>
       <WorkflowDescription
         value={run.workflow.description}

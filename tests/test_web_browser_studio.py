@@ -413,3 +413,166 @@ def test_wash1_mask_undo_mid_stroke_and_escape_layer_ordering():
 
         severe = [entry for entry in driver.get_log("browser") if entry.get("level") == "SEVERE"]
         assert not severe, severe
+
+
+def test_studio_ui_wave2_polish():
+    """Verifies #125 (composer datalist dedup), #137 (persistent viewer without black-flash unmount),
+    #140 (non-modal logs toggle button & L/Esc shortcuts), #145 (assistant launcher clears library dock
+    across >1180px and 761-1180px), #146 (dark opaque lightbox scrim & elevated bar), and
+    #150 (ActionBar before background jobs, workflow job isolation & cancel confirmation)."""
+    with signed_in_browser() as (rt, driver, url):
+        src = rt.root / "studio_sample.png"
+        src.write_bytes(png(size=(640, 480), color="teal"))
+        rt.store.save(src, "image", {"prompt": "first preview", "width": 640, "height": 480})
+        src.write_bytes(png(size=(640, 480), color="coral"))
+        rt.store.save(src, "image", {"prompt": "second preview", "width": 640, "height": 480})
+        rt.studio.add_recent_model("qwen-2.1-q5")
+        rt.studio.add_recent_model("org/studio-custom")
+
+        wf_run = rt.workflows.create_run({
+            "topic": "后台工作流",
+            "workflow": {"name": "后台视频流水线", "steps": [{"id": "clips", "name": "视频片段", "type": "video_gen"}]},
+        })
+
+        driver.set_window_size(1440, 900)
+        driver.get(url)
+        wait = WebDriverWait(driver, 10)
+
+        def css(selector):
+            return wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, selector)))
+
+        # #125: composer #model-suggest datalist has unique values and retains builtin label
+        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#model-suggest option")))
+        dl = driver.execute_script(
+            "return [...document.querySelectorAll('#model-suggest option')].map(o => ({v: o.value, t: o.textContent.trim()}));"
+        )
+        vals = [x["v"] for x in dl]
+        assert len(vals) == len(set(vals)), dl
+        assert "qwen-2.1-q5" in vals and "org/studio-custom" in vals
+        assert next(x["t"] for x in dl if x["v"] == "qwen-2.1-q5")
+
+        # #140: topbar 实时日志 button & L shortcut toggle non-modal logs panel without covering/inerting topbar
+        logs_btn = css('button[aria-label="实时日志"]')
+        logs_btn.click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".logs-panel")))
+        assert logs_btn.get_attribute("aria-pressed") == "true"
+        assert "on" in (logs_btn.get_attribute("class") or "").split()
+        assert driver.execute_script("""
+            const btn = arguments[0], bar = document.querySelector('.topbar');
+            const r = btn.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return !bar.inert && btn.contains(hit);
+        """, logs_btn)
+        logs_btn.click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".logs-panel")))
+        assert logs_btn.get_attribute("aria-pressed") == "false"
+
+        body = driver.find_element(By.TAG_NAME, "body")
+        body.send_keys("l")
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".logs-panel")))
+        body.send_keys("l")
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".logs-panel")))
+        body.send_keys("l")
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".logs-panel")))
+        body.send_keys(Keys.ESCAPE)
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".logs-panel")))
+
+        # #145: opening .lib-dock shifts .agent-launch[data-composer] left of dock at 1440px AND keeps it clickable at 1024px
+        css(".lib-toggle").click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".lib-dock")))
+        for vw in (1440, 1024):
+            driver.set_window_size(vw, 850)
+            wait.until(lambda d: d.execute_script("""
+                const dock = document.querySelector('.lib-dock');
+                const launch = document.querySelector('.agent-launch[data-composer]');
+                if (!dock || !launch) return false;
+                const dr = dock.getBoundingClientRect(), lr = launch.getBoundingClientRect();
+                const hit = document.elementFromPoint(lr.left + lr.width / 2, lr.top + lr.height / 2);
+                return lr.right <= dr.left + 1 && launch.contains(hit);
+            """))
+        driver.set_window_size(1440, 900)
+        css(".lib-toggle").click()
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lib-dock")))
+
+        # #137 + #146: switching filmstrip items reuses .viewer DOM without blank unmount; lightbox scrim is dark & elevated
+        css('.reel-frames button[title="first preview"]').click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.viewer img.media-full[alt="first preview"]')))
+        driver.execute_script("window.__viewerEl = document.querySelector('.viewer');")
+        css('.reel-frames button[title="second preview"]').click()
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.viewer img.media-full[alt="second preview"]')))
+        assert driver.execute_script("return document.querySelector('.viewer') === window.__viewerEl;")
+
+        driver.execute_script("document.querySelector('.viewer .vnav.expand').click();")
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".scrim.lightbox-scrim .lightbox")))
+        scrim_metrics = driver.execute_script("""
+            const scrim = document.querySelector('.scrim.lightbox-scrim');
+            const bar = document.querySelector('.lb-bar');
+            const bg = getComputedStyle(scrim).backgroundColor;
+            const m = bg.match(/rgba?\\([^,]+,[^,]+,[^,]+(?:,\\s*([0-9.]+))?\\)/);
+            const alpha = m ? (m[1] === undefined ? 1 : Number(m[1])) : 0;
+            return { bg, alpha, shadow: getComputedStyle(bar).boxShadow };
+        """)
+        assert scrim_metrics["alpha"] >= 0.85, scrim_metrics
+        assert scrim_metrics["shadow"] != "none", scrim_metrics
+        driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".lightbox")))
+
+        # #150: background workflow job sits BELOW ActionBar, labeled & isolated with 前往工作流 (no inline 取消)
+        now_ts = int(time.time())
+        wf_job = {
+            "id": "j_bg_wf", "status": "running", "mode": "video", "engine": "diffusers", "comfy": None,
+            "model": "MiniMax-H3", "workflow": "fl2va", "gpu": "G4", "held_only": True, "runtime_endpoint": "ep-g4",
+            "width": 1280, "height": 768, "steps": 30, "seed": 42, "prompt": "background workflow clip 2/6",
+            "created_at": now_ts, "started_at": now_ts, "finished_at": None,
+            "stage": "generating", "progress": {"label": "H3 去噪", "pct": 33, "detail": "10/30", "rate": "4.0s/step"},
+            "round_id": None, "boot_s": None, "infer_s": None, "error": "", "retryable": False, "retried_as": None,
+            "workflow_run_id": wf_run["id"], "workflow_step_id": "clips",
+        }
+        studio_job = {
+            **wf_job, "id": "j_bg_studio", "prompt": "standalone studio video",
+            "workflow_run_id": None, "workflow_step_id": None,
+        }
+        active_job = {"job": wf_job}
+
+        def bg_snapshot():
+            j = active_job["job"]
+            return {
+                "phase": "generating", "error": "", "error_id": None, "active_gpu": "G4",
+                "idle_minutes": 10, "idle_deadline": None, "current": j, "running": [j],
+                "queue": [], "history": [], "releasing_endpoints": [],
+            }
+
+        canceled_ids = []
+        with patch.object(rt.studio, "snapshot", side_effect=bg_snapshot), \
+             patch.object(rt.studio, "cancel_job", side_effect=lambda jid: canceled_ids.append(jid) or True):
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".stage-bg-jobs")))
+            bg = driver.find_element(By.CSS_SELECTOR, ".stage-bg-jobs")
+            assert "后台运行中的任务" in bg.text
+            assert "工作流任务" in bg.text
+            assert "background workflow clip 2/6" in bg.text
+            assert not bg.find_elements(By.CSS_SELECTOR, ".btn.danger")
+            assert driver.execute_script("""
+                const ab = document.querySelector('.actionbar').getBoundingClientRect();
+                const bg = document.querySelector('.stage-bg-jobs').getBoundingClientRect();
+                return ab.bottom <= bg.top + 2;
+            """)
+
+            # Standalone studio job in background strip requires confirmation before canceling
+            active_job["job"] = studio_job
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".stage-bg-jobs .btn.danger")))
+            driver.find_element(By.CSS_SELECTOR, ".stage-bg-jobs .btn.danger").click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".confirm-body")))
+            assert canceled_ids == []
+            driver.find_element(By.CSS_SELECTOR, ".modal .mf button:first-child").click()
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".confirm-body")))
+            assert canceled_ids == []
+            driver.find_element(By.CSS_SELECTOR, ".stage-bg-jobs .btn.danger").click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".modal .solid-danger"))).click()
+            wait.until(lambda _: canceled_ids == ["j_bg_studio"])
+
+            # Clicking 前往工作流 on a workflow job jumps to the workflow workspace
+            active_job["job"] = wf_job
+            go_wf = wait.until(EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'stage-bg-jobs')]//button[contains(., '前往工作流')]")))
+            go_wf.click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".wf-main .run-head")))
+            assert "后台视频流水线" in driver.find_element(By.CSS_SELECTOR, ".run-head").text

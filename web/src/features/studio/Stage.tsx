@@ -3,9 +3,9 @@ import { adjacentRound, galleryResults } from '../library/gallery'
 import { ImportMedia } from '../library/ImportMedia'
 import './stage.css'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { Brush, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, Download, Expand, Film, Frame, Images, PenLine, GitCompare, ImageIcon, RefreshCw, Scissors, Star, Trash2, X } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, media } from '../../api/client'
+import { Brush, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, Download, Expand, Film, Frame, Images, PenLine, GitCompare, ImageIcon, RefreshCw, Scissors, Star, Trash2, Workflow, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api, ApiError, media } from '../../api/client'
 import { videoOffloadMode } from '../../api/types'
 import type { EditMask, Job, Round, VideoWorkflow } from '../../api/types'
 import { normalizeVideoModel } from '../../lib/hfLinks'
@@ -14,11 +14,24 @@ import { comfyDraftFields, useStore } from '../../store/store'
 import { fade, instant } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
 import { useConfirm, useTick } from '../../ui/Overlay'
+import { ProgressiveImage } from '../../ui/ProgressiveImage'
 
 const STAGES: [Job['stage'], string][] = [['provisioning', '申请实例'], ['uploading', '上传参数'], ['generating', '采样'], ['downloading', '回传']]
 const EMPTY_QUEUE: Job[] = []
 const VALID_VIDEO_WORKFLOWS = new Set<VideoWorkflow>(['t2va', 'fl2va', 'ref2va'])
+const prefetchedUrls = new Set<string>()
 let reuseRequestSeq = 0
+
+function prefetchImageUrl(url: string) {
+  if (typeof Image === 'undefined' || prefetchedUrls.has(url)) return
+  if (prefetchedUrls.size >= 64) {
+    const first = prefetchedUrls.values().next().value
+    if (first) prefetchedUrls.delete(first)
+  }
+  prefetchedUrls.add(url)
+  const img = new Image()
+  img.src = url
+}
 
 export function Stage() {
   const status = useStore(s => s.status)
@@ -27,11 +40,13 @@ export function Stage() {
   const setViewing = useStore(s => s.setViewing)
   const filter = useStore(s => s.galleryFilter)
   const job = status?.current
-  const hasActiveClock = !!(job?.started_at || status?.running?.some(j => j.started_at))
+  const runningJobs = status?.running?.length ? status.running : (job ? [job] : [])
+  const hasActiveClock = runningJobs.some(j => j.started_at)
   useTick(1000, hasActiveClock)
 
   const visible = useMemo(() => galleryResults(rounds, filter), [rounds, filter])
   const current = rounds.find(r => r.id === viewing)
+  const bgJobs = current ? runningJobs : runningJobs.slice(1)
   const step = (d: number) => {
     const next = adjacentRound(visible, viewing, d)
     if (next) setViewing(next.id)
@@ -51,13 +66,28 @@ export function Stage() {
       </header>
       <div className="stage-frame">
         <AnimatePresence mode="wait">
-          {job && !current ? <Progress key="progress" job={job} /> : current ? <Viewer key={current.id} round={current} onStep={step} hasNav={visible.some(r => r.id !== viewing)} /> : <EmptyStage key="empty" hasHistory={visible.length > 0} />}
+          {job && !current ? (
+            <Progress key="progress" job={job} />
+          ) : current ? (
+            <Viewer key="viewer" round={current} visible={visible} onStep={step} hasNav={visible.some(r => r.id !== viewing)} />
+          ) : (
+            <EmptyStage key="empty" hasHistory={visible.length > 0} />
+          )}
         </AnimatePresence>
       </div>
-      {job && current && <div className="stage-progress"><Progress job={job} compact /></div>}
-      {status?.running.slice(1).map(other => <div className="stage-progress" key={other.id}><Progress job={other} compact /></div>)}
-      <Queue />
       {current && <ActionBar key={current.id} round={current} />}
+      {bgJobs.length > 0 && (
+        <section className="stage-bg-jobs" aria-label={current ? '后台运行中的任务' : '其他运行中的任务'}>
+          {current && (
+            <div className="stage-bg-head">
+              <i className="dot busy" />
+              <span>后台运行中的任务（非当前预览作品）</span>
+            </div>
+          )}
+          {bgJobs.map(other => <div className="stage-progress" key={other.id}><Progress job={other} compact /></div>)}
+        </section>
+      )}
+      <Queue />
       <FailedJobs />
       {!!rounds.length && <Filmstrip results={visible} filtered={!!(filter.q || filter.kind || filter.starred)} />}
     </section>
@@ -143,24 +173,41 @@ function Filmstrip({ results, filtered }: { results: Round[]; filtered: boolean 
   )
 }
 
-function Viewer({ round, onStep, hasNav }: { round: Round; onStep: (d: number) => void; hasNav: boolean }) {
+function Viewer({ round, visible, onStep, hasNav }: { round: Round; visible: Round[]; onStep: (d: number) => void; hasNav: boolean }) {
   const reduce = useReducedMotion()
   const open = useStore(s => s.openSheet)
   const sheet = useStore(s => s.sheet)
   const player = useRef<HTMLVideoElement>(null)
-  useEffect(() => { if (sheet === 'clip' || sheet === 'lightbox') player.current?.pause() }, [sheet])
+  const videoSuppressed = sheet === 'clip' || sheet === 'lightbox'
+  useEffect(() => { if (videoSuppressed) player.current?.pause() }, [videoSuppressed, round.id])
   const src = media.round(round.id, round.mtime)
+  const prefetchNeighbors = useCallback(() => {
+    for (const dir of [-1, 1] as const) {
+      const adj = adjacentRound(visible, round.id, dir)
+      if (adj && adj.kind === 'image') prefetchImageUrl(media.round(adj.id, adj.mtime))
+    }
+  }, [visible, round.id])
+
   return (
     <motion.div
       className="viewer"
       initial={reduce ? false : { opacity: 0, scale: 0.985 }}
       animate={{ opacity: 1, scale: 1 }}
       exit={{ opacity: 0 }}
-      transition={reduce ? instant : { duration: 0.25 }}
+      transition={reduce ? instant : fade}
     >
-      {round.kind === 'video'
-        ? <video ref={player} src={src} controls autoPlay loop playsInline poster={round.has_thumb ? media.thumb(round) : undefined} />
-        : <img src={src} alt={round.prompt.slice(0, 80)} />}
+      {round.kind === 'video' ? (
+        <video key={round.id} ref={player} src={src} controls autoPlay={!videoSuppressed} loop playsInline poster={round.has_thumb ? media.thumb(round) : undefined} />
+      ) : (
+        <ProgressiveImage
+          src={src}
+          thumbSrc={round.has_thumb ? media.thumb(round) : undefined}
+          alt={round.prompt.slice(0, 80)}
+          width={round.width}
+          height={round.height}
+          onLoad={prefetchNeighbors}
+        />
+      )}
       {hasNav && <>
         <button className="vnav l" onClick={() => onStep(-1)} aria-label="上一张"><ChevronLeft size={20} /></button>
         <button className="vnav r" onClick={() => onStep(1)} aria-label="下一张"><ChevronRight size={20} /></button>
@@ -173,10 +220,13 @@ function Viewer({ round, onStep, hasNav }: { round: Round; onStep: (d: number) =
 function Progress({ job, compact }: { job: Job; compact?: boolean }) {
   const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
+  const openWorkflowRun = useStore(s => s.openWorkflowRun)
+  const ask = useConfirm(s => s.ask)
   const [canceling, setCanceling] = useState(false)
   const pr = job.progress
   const pct = pr?.pct
   const idx = STAGES.findIndex(s => s[0] === job.stage)
+  const isWorkflow = !!job.workflow_run_id
   const stageName = ([stage, label]: typeof STAGES[number]) => {
     if (job.held_only && stage === 'provisioning') return '连接实例'
     if (job.mode === 'video' && stage === 'generating') return '推理'
@@ -184,6 +234,10 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
   }
   const cancel = async () => {
     if (canceling) return
+    const ok = await ask(isWorkflow
+      ? { title: '取消工作流任务？', body: '取消后会中断当前推理并同时终止所属工作流运行，已耗时进度无法恢复。', ok: '确认取消', danger: true }
+      : { title: '取消当前生成任务？', body: '取消后会中断远端生成，当前进度无法恢复。', ok: '确认取消', danger: true })
+    if (!ok) return
     setCanceling(true)
     try { await api.cancelJob(job.id); toast('已请求取消', 'ok') }
     catch (e) { toast(e instanceof Error ? e.message : '取消失败', 'err') }
@@ -201,13 +255,27 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
       {!compact && <div className="progress-art"><span className="spinner lg" /></div>}
       <div className="progress-body">
         <div className="row between">
+          {isWorkflow && <span className="tag run">工作流任务</span>}
           <b>{idx >= 0 ? stageName(STAGES[idx]) : job.stage}{pr?.label ? ` · ${pr.label}` : ''}{pr?.detail ? ` ${pr.detail}` : ''}</b>
           {job.runtime_endpoint && <span className="dim sess-endpoint">{job.gpu} · {job.runtime_endpoint}</span>}
           <span className="dim">{job.mode === 'video' ? `MiniMax-H3 ${job.workflow || ''}` : job.model} · {job.width}×{job.height} · seed {job.seed}</span>
           <span className="grow" />
           <span className="dim tabular">{elapsed && `已用 ${elapsed}`}{pr?.rate ? ` · ${pr.rate}` : ''}</span>
-          <button className="btn sm danger" disabled={canceling} onClick={() => void cancel()}><X size={13} />取消</button>
+          {isWorkflow && (
+            <button
+              type="button"
+              className="btn sm ghost"
+              onClick={() => openWorkflowRun(job.workflow_run_id!, job.workflow_step_id || '')}
+            >
+              <Workflow size={13} />
+              前往工作流
+            </button>
+          )}
+          {!(compact && isWorkflow) && (
+            <button className="btn sm danger" disabled={canceling} onClick={() => void cancel()}><X size={13} />取消</button>
+          )}
         </div>
+        {job.prompt && <p className="progress-prompt" title={job.prompt}>{job.prompt}</p>}
         <div className={cx('bar', pct == null && 'indet')}><i style={{ width: pct == null ? undefined : `${pct}%` }} /></div>
         <div className="steps-line">{STAGES.map((s, i) => <span key={s[0]} className={cx(i < idx && 'done', i === idx && 'cur')}>{stageName(s)}</span>)}</div>
       </div>
@@ -219,19 +287,41 @@ function Queue() {
   const q = useStore(s => s.status?.queue) || EMPTY_QUEUE
   const toast = useStore(s => s.toast)
   const refresh = useStore(s => s.refresh)
+  const ask = useConfirm(s => s.ask)
   const [busy, setBusy] = useState(false)
   if (!q.length) return null
   const clearAll = async () => {
     if (busy) return
+    const snapshotIds = q.map(j => j.id)
+    if (q.some(j => j.workflow_run_id)) {
+      const ok = await ask({ title: '清空排队队列？', body: '队列中包含工作流任务，清空后会同时终止对应工作流运行。', ok: '确认清空', danger: true })
+      if (!ok) return
+    }
     setBusy(true)
-    try { await api.clearQueue(); toast('队列已清空', 'ok'); await refresh() }
-    catch (e) { toast(e instanceof Error ? e.message : '清空失败', 'err') }
-    finally { setBusy(false) }
+    try {
+      for (const id of snapshotIds) {
+        try {
+          await api.unqueue(id)
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 404)) throw err
+        }
+      }
+      toast('队列已清空', 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '清空失败', 'err')
+    } finally {
+      await refresh()
+      setBusy(false)
+    }
   }
-  const removeJob = async (id: string) => {
+  const removeJob = async (job: Job) => {
     if (busy) return
+    if (job.workflow_run_id) {
+      const ok = await ask({ title: '移出工作流排队任务？', body: '移出后会同时终止所属工作流运行。', ok: '确认移出', danger: true })
+      if (!ok) return
+    }
     setBusy(true)
-    try { await api.unqueue(id); await refresh() }
+    try { await api.unqueue(job.id); await refresh() }
     catch (e) { toast(e instanceof Error ? e.message : '移除失败', 'err') }
     finally { setBusy(false) }
   }
@@ -241,9 +331,10 @@ function Queue() {
       {q.map((j, i) => (
         <div className="qrow" key={j.id}>
           <span className="n">{i + 1}</span>{j.mode === 'video' ? <Film size={13} /> : <ImageIcon size={13} />}
+          {j.workflow_run_id && <span className="tag run">工作流</span>}
           <span className="q-prompt">{j.prompt}</span>
           <span className="dim">{j.stage === 'waiting_for_gpu' ? '等待算力' : `${j.width}×${j.height} · seed ${j.seed}`}</span>
-          <button className="iconbtn sm" title="移出队列" disabled={busy} onClick={() => void removeJob(j.id)}><X size={13} /></button>
+          <button className="iconbtn sm" title="移出队列" disabled={busy} onClick={() => void removeJob(j)}><X size={13} /></button>
         </div>
       ))}
     </div>
