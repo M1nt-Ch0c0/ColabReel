@@ -8,10 +8,12 @@ explicitly through ``requests.Session(trust_env=False)``, ``ContentsClient``,
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import socket
 import ssl
+import threading
 import time
 import typing as t
 from collections.abc import Callable
@@ -36,6 +38,7 @@ from jupyter_kernel_client.wsclient import JupyterSubprotocol, KernelWebSocketCl
 from requests.exceptions import HTTPError
 from traitlets import Type, default
 
+from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..network.routes import ProxyTransport, RouteSnapshot
 from ..network.transport import (
@@ -48,6 +51,40 @@ from ..network.transport import (
     system_route_snapshot,
     validate_proxies_mapping,
 )
+
+WS_CONNECT_TIMEOUT = 30.0
+WS_PING_INTERVAL = 20.0
+WS_PING_TIMEOUT = 10.0
+REMOTE_JOB_STATUS_PATH = "content/.job_status.json"
+
+
+class KernelConnectionLostError(RuntimeError):
+    """Raised when the Jupyter kernel WebSocket fails to establish or drops mid-stream."""
+
+
+class RuntimeGoneError(RuntimeError):
+    """Raised when a previously assigned Colab runtime no longer exists in live assignments."""
+
+
+def is_ws_connection_lost(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its cause chain represents a lost kernel WebSocket."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(
+            cur,
+            (
+                KernelConnectionLostError,
+                ws_exc.WebSocketConnectionClosedException,
+                ws_exc.WebSocketTimeoutException,
+            ),
+        ):
+            return True
+        if isinstance(cur, RuntimeError) and str(cur).strip() == "Connection was lost.":
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _strip_url_query(url: str) -> str:
@@ -511,12 +548,57 @@ class RoutedKernelWebSocketClient(KernelWebSocketClient):
         *args: t.Any,
         route: RouteSnapshot | None = None,
         transport: ProxyTransport | None = None,
+        ping_timeout: float | None = None,
+        on_log: Callable[[str], None] | None = None,
         **kwargs: t.Any,
     ) -> None:
         self._route = route
         self._transport = transport
+        self._ping_timeout = ping_timeout
+        self._on_log = on_log
         self._extra_params = dict(kwargs.pop("extra_params", None) or {})
+        self._handshake_done = threading.Event()
+        self._last_ws_error = ""
+        self._last_close_detail = ""
         super().__init__(endpoint, *args, **kwargs)
+
+    def _emit_ws_log(self, message: str) -> None:
+        if self._on_log is None:
+            return
+        try:
+            self._on_log(message)
+        except Exception:
+            pass
+
+    def _on_open(self, ws: websocket.WebSocket) -> None:
+        super()._on_open(ws)
+        self._handshake_done.set()
+
+    def _on_error(self, _ws: websocket.WebSocket, err: t.Any) -> None:
+        detail = redact_secrets(f"{type(err).__name__}: {err}")[:220]
+        self._last_ws_error = detail
+        self.log.warning("Kernel WebSocket error: %s", detail)
+        if not self.shutting_down:
+            self._emit_ws_log(f"Colab WebSocket 异常：{detail}")
+
+    def _on_close(
+        self,
+        ws: websocket.WebSocket,
+        close_status_code: t.Any,
+        close_msg: t.Any,
+    ) -> None:
+        super()._on_close(ws, close_status_code, close_msg)
+        self._handshake_done.set()
+        if self.shutting_down:
+            return
+        parts: list[str] = []
+        if close_status_code is not None:
+            parts.append(f"code={close_status_code}")
+        if close_msg:
+            parts.append(redact_secrets(str(close_msg))[:160])
+        detail = " · ".join(parts) if parts else "连接意外关闭"
+        self._last_close_detail = detail
+        self._emit_ws_log(f"Colab WebSocket 连接断开（{detail}）")
 
     def start_channels(
         self,
@@ -530,6 +612,10 @@ class RoutedKernelWebSocketClient(KernelWebSocketClient):
         from urllib.parse import urlencode
 
         self.log.debug("Connecting kernel client to %s", _strip_url_query(self.kernel_ws_endpoint))
+        self._handshake_done.clear()
+        self.connection_ready.clear()
+        self._last_ws_error = ""
+        self._last_close_detail = ""
         url = self.kernel_ws_endpoint
         params = {"session_id": self.session.session}
         if self.token is not None:
@@ -550,13 +636,27 @@ class RoutedKernelWebSocketClient(KernelWebSocketClient):
             header=self._headers,
             subprotocols=subprotocols,
             on_close=self._on_close,
+            on_error=self._on_error,
             on_open=self._on_open,
             on_message=self._on_message,
         )
-        self.connection_thread = Thread(target=self._run_websocket)
+        self.connection_thread = Thread(target=self._run_websocket, daemon=True)
         self.connection_thread.start()
 
-        self.connection_ready.wait(timeout=self.timeout)
+        self._handshake_done.wait(timeout=self.timeout)
+        if not self.connection_ready.is_set():
+            detail = self._last_ws_error or self._last_close_detail or f"握手超时（{self.timeout:g}s）"
+            self.shutting_down = True
+            if self.kernel_socket:
+                try:
+                    self.kernel_socket.close()
+                except Exception:
+                    pass
+                self.kernel_socket = None
+            if self.connection_thread is not None and self.connection_thread.is_alive():
+                self.connection_thread.join(timeout=min(2.0, float(self.timeout or 2.0)))
+                self.connection_thread = None
+            raise KernelConnectionLostError(f"Colab WebSocket 连接未就绪：{detail}")
         if iopub:
             self.iopub_channel.start()
         if shell:
@@ -574,23 +674,34 @@ class RoutedKernelWebSocketClient(KernelWebSocketClient):
     def _run_websocket(self) -> None:
         if self.kernel_socket is None:
             self.log.error("No websocket defined.")
+            self._handshake_done.set()
             return
         safe_url = _strip_url_query(self.kernel_socket.url)
+        eff_ping_timeout = (
+            self._ping_timeout
+            if (self.ping_interval and self._ping_timeout and self.ping_interval > self._ping_timeout)
+            else None
+        )
         try:
             self.log.debug("kernel socket: %s", safe_url)
             self.kernel_socket.run_forever(
                 ping_interval=self.ping_interval,
+                ping_timeout=eff_ping_timeout,
                 reconnect=self.reconnect_interval,
                 http_no_proxy=["*"],
             )
         except ValueError as exc:
+            self._last_ws_error = redact_secrets(str(exc))[:220]
             self.log.error(
                 "Unable to open websocket connection with %s: %s",
                 safe_url,
-                redact_secrets(str(exc)),
+                self._last_ws_error,
             )
         except BaseException as exc:
-            self.log.error("Websocket listener thread stopped: %s", redact_secrets(str(exc)))
+            self._last_ws_error = redact_secrets(str(exc))[:220]
+            self.log.error("Websocket listener thread stopped: %s", self._last_ws_error)
+        finally:
+            self._handshake_done.set()
 
 
 class RoutedKernelHttpManager(KernelHttpManager):
@@ -818,6 +929,26 @@ class RoutedContentsClient(ContentsClient):
     def list_dir(self, path: str, *, timeout: t.Any = None) -> t.Any:
         return self._request("GET", path, timeout=timeout)
 
+    def read_json(self, path: str, *, timeout: t.Any = None) -> dict[str, t.Any] | None:
+        try:
+            data = self._request("GET", path, params={"content": "1"}, timeout=timeout)
+        except FileNotFoundError:
+            return None
+        if not isinstance(data, dict) or data.get("type") == "directory":
+            return None
+        content = data.get("content")
+        fmt = data.get("format")
+        try:
+            if fmt == "base64":
+                parsed = json.loads(base64.b64decode(str(content or "")).decode("utf-8"))
+            elif fmt == "json":
+                parsed = content if isinstance(content, dict) else json.loads(str(content))
+            else:
+                parsed = json.loads(str(content or ""))
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
 
 def _resolve_jupyter_client_base() -> tuple[type, str]:
     if hasattr(jupyter_kernel_client, "ColabKernelClient"):
@@ -843,6 +974,7 @@ class RoutedColabRuntime(ColabRuntime):
         *,
         route: RouteSnapshot | None = None,
         transport: ProxyTransport | None = None,
+        on_log: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(
             url,
@@ -856,6 +988,7 @@ class RoutedColabRuntime(ColabRuntime):
         )
         self._route = route
         self._transport = transport
+        self._on_log = on_log
 
     @property
     def kernel_client(self) -> t.Any:
@@ -872,15 +1005,21 @@ class RoutedColabRuntime(ColabRuntime):
                 )
 
             for attempt in range(retries):
+                kc: t.Any = None
                 try:
                     client_kwargs: dict[str, t.Any] = {
                         "subprotocol": JupyterSubprotocol.DEFAULT,
                         "extra_params": {"colab-runtime-proxy-token": self.token},
+                        "timeout": WS_CONNECT_TIMEOUT,
+                        "ping_interval": WS_PING_INTERVAL,
+                        "ping_timeout": WS_PING_TIMEOUT,
+                        "reconnect_interval": 0,
+                        "on_log": self._on_log,
                     }
                     if self.session_id:
                         client_kwargs["session"] = self.session_id
 
-                    self._kernel_client = _RoutedKernelClient(
+                    kc = _RoutedKernelClient(
                         server_url=self.url,
                         **{token_kw: self.token},
                         kernel_id=self.kernel_id,
@@ -893,8 +1032,9 @@ class RoutedColabRuntime(ColabRuntime):
                         transport=self._transport,
                     )
                     # Preserve ColabRuntime's lifecycle contract: never delete the kernel on close.
-                    self._kernel_client._own_kernel = False
-                    self._kernel_client.start()
+                    kc._own_kernel = False
+                    kc.start(timeout=WS_CONNECT_TIMEOUT)
+                    self._kernel_client = kc
                     self._apply_ws_hook()
 
                     if not self.kernel_id and self._kernel_client.id:
@@ -914,6 +1054,7 @@ class RoutedColabRuntime(ColabRuntime):
                     requests.exceptions.ReadTimeout,
                     requests.exceptions.ConnectTimeout,
                 ) as exc:
+                    self._kernel_client = None
                     last_err = exc
                     if attempt < retries - 1:
                         sleep_time = backoff ** (attempt + 1)
@@ -926,21 +1067,136 @@ class RoutedColabRuntime(ColabRuntime):
                         time.sleep(sleep_time)
                     else:
                         raise last_err
+                except BaseException:
+                    self._kernel_client = None
+                    raise
         return self._kernel_client
+
+
+def reconcile_lost_execution(
+    *,
+    job_id: str,
+    refresh_session: Callable[[bool], t.Any],
+    kernel_state: Callable[[], str],
+    read_status: Callable[[], dict[str, t.Any] | None],
+    interrupt_kernel: Callable[[], t.Any],
+    sleep: Callable[[float], None],
+    cancel_check: Callable[[], bool],
+    log: Callable[[str], None],
+    poll_interval: float = 3.0,
+    start_grace: float = 10.0,
+    max_probe_errors: int = 5,
+) -> t.Literal["done", "retry"]:
+    """Reconcile a dropped kernel WebSocket against remote REST state without fake WS resume.
+
+    Returns ``"done"`` when the remote marker confirms ``job_id`` finished, or ``"retry"``
+    when the remote kernel is confirmed idle/absent and never started ``job_id``.
+    Raises on remote job error, cancellation, VM reclamation, kernel crash, or persistent outage.
+    """
+    start_deadline = time.monotonic() + max(0.0, start_grace)
+    logged_waiting = False
+    probe_errors = 0
+    force_refresh = True
+
+    def _wait(seconds: float) -> None:
+        try:
+            sleep(seconds)
+        except JobCanceled:
+            interrupt_kernel()
+            raise
+
+    while True:
+        if cancel_check():
+            interrupt_kernel()
+            raise JobCanceled("任务已取消")
+        try:
+            refresh_session(force_refresh)
+            force_refresh = False
+            status = read_status()
+            kstate = kernel_state()
+            probe_errors = 0
+        except (JobCanceled, RuntimeGoneError):
+            raise
+        except Exception as exc:
+            probe_errors += 1
+            force_refresh = True
+            if probe_errors >= max_probe_errors:
+                raise KernelConnectionLostError(
+                    f"Colab WebSocket 断开且连续 {probe_errors} 次探测远端状态失败："
+                    f"{redact_secrets(str(exc))[:180]}"
+                ) from exc
+            _wait(poll_interval)
+            continue
+
+        matched = isinstance(status, dict) and str(status.get("job_id") or "") == job_id
+        state = str(status.get("state") or "") if matched else ""
+
+        if matched and state == "done":
+            log("远端任务已在 Colab 完成，跳过重算并直接拉回结果")
+            return "done"
+        if matched and state == "error":
+            err_msg = redact_secrets(str(status.get("error") or "远端执行失败"))
+            raise RuntimeError(f"Colab 执行报错：{err_msg}")
+        if matched and state == "canceled":
+            raise JobCanceled("任务已取消")
+
+        if matched and state == "running":
+            if kstate in {"busy", "starting"}:
+                if not logged_waiting:
+                    log("与 Colab 的日志连接暂时断开，远端任务仍在 GPU 上运行，正在等待完成并回收结果…")
+                    logged_waiting = True
+                _wait(poll_interval)
+                continue
+            # Guard the tiny race where worker wrote done right after read_status() and before kstate went idle.
+            try:
+                recheck = read_status()
+            except Exception:
+                recheck = None
+            if isinstance(recheck, dict) and str(recheck.get("job_id") or "") == job_id:
+                rstate = str(recheck.get("state") or "")
+                if rstate == "done":
+                    log("远端任务已在 Colab 完成，跳过重算并直接拉回结果")
+                    return "done"
+                if rstate == "error":
+                    err_msg = redact_secrets(str(recheck.get("error") or "远端执行失败"))
+                    raise RuntimeError(f"Colab 执行报错：{err_msg}")
+                if rstate == "canceled":
+                    raise JobCanceled("任务已取消")
+            raise RuntimeError(
+                f"Colab Kernel 在断连期间异常中止（状态：{kstate or 'unknown'}），未生成完整结果"
+            )
+
+        # Remote marker does not match this job_id yet.
+        if kstate in {"busy", "starting"}:
+            if time.monotonic() < start_deadline:
+                _wait(min(poll_interval, 2.0))
+                continue
+            raise KernelConnectionLostError(
+                "Colab WebSocket 断开且远端 Kernel 持续忙碌但未检测到当前任务状态，为避免重复执行已中止"
+            )
+        return "retry"
 
 
 __all__ = [
     "HTTP_PROTOCOL_REGEXP",
+    "KernelConnectionLostError",
+    "REMOTE_JOB_STATUS_PATH",
     "RoutedColabRuntime",
     "RoutedContentsClient",
     "RoutedKernelHttpManager",
     "RoutedKernelWebSocketClient",
+    "RuntimeGoneError",
+    "WS_CONNECT_TIMEOUT",
+    "WS_PING_INTERVAL",
+    "WS_PING_TIMEOUT",
     "apply_default_timeout",
     "configure_session",
     "create_session",
     "dial_websocket_socket",
+    "is_ws_connection_lost",
     "proxies_for_route",
     "proxy_url_for",
+    "reconcile_lost_execution",
     "resolve_route",
     "should_bypass_route",
 ]

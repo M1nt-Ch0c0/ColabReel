@@ -24,13 +24,15 @@ def acquire_session(
     cancel_check: Callable[[], bool] | None = None,
     *,
     prefer_held: bool = False,
+    allocate_new: bool = False,
     on_allocated: Callable[[], None] | None = None,
 ):
     """Allocate a Colab session using immutable RouteSnapshots without mutating os.environ."""
     # Older adapters omit polling keywords. Negotiate before calling: an exception
     # inside the allocator must never cause another assignment request.
     ensure = studio.colab.ensure_session
-    params = inspect.signature(ensure).parameters
+    sig_target = getattr(ensure, "side_effect", None)
+    params = inspect.signature(sig_target if callable(sig_target) else ensure).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     with studio.proxies.allocation_routes(all_routes=poll_all_proxies) as routes:
@@ -47,6 +49,8 @@ def acquire_session(
             options["on_attempt"] = studio._record_grab_attempt
         if prefer_held:
             options["prefer_held"] = True
+        if allocate_new:
+            options["allocate_new"] = True
         if on_allocated and "on_allocated" in params:
             options["on_allocated"] = on_allocated
         if not has_var_kw:
@@ -91,7 +95,7 @@ def grab_card(studio, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: b
         prev_plan = studio._grab_plan
         studio._grab_plan = None
         try:
-            start_grab_locked(studio, gpu_pool, poll_rounds, poll_all_proxies)
+            start_grab_locked(studio, gpu_pool, poll_rounds, poll_all_proxies, allocate_new=True)
         except Exception:
             studio._grab_plan = prev_plan
             studio._wake_runner_locked()
@@ -100,7 +104,14 @@ def grab_card(studio, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: b
             studio._save_state_locked()
 
 
-def start_grab_locked(studio, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
+def start_grab_locked(
+    studio,
+    gpu_pool: list[str],
+    poll_rounds: int,
+    poll_all_proxies: bool,
+    *,
+    allocate_new: bool = False,
+) -> None:
     prev_phase = studio.phase
     prev_error = studio.error
     prev_error_id = studio._error_id
@@ -118,7 +129,7 @@ def start_grab_locked(studio, gpu_pool: list[str], poll_rounds: int, poll_all_pr
     prefer_held = studio._grab_plan is not None
     thread = threading.Thread(
         target=_run_grab_thread,
-        args=(studio, list(gpu_pool), int(poll_rounds), bool(poll_all_proxies), prefer_held),
+        args=(studio, list(gpu_pool), int(poll_rounds), bool(poll_all_proxies), prefer_held, bool(allocate_new)),
         daemon=True,
         name="colab-grab",
     )
@@ -144,9 +155,16 @@ def start_grab_locked(studio, gpu_pool: list[str], poll_rounds: int, poll_all_pr
         raise
 
 
-def _run_grab_thread(studio, pool: list[str], rounds: int, all_proxies: bool, prefer_held: bool) -> None:
+def _run_grab_thread(
+    studio,
+    pool: list[str],
+    rounds: int,
+    all_proxies: bool,
+    prefer_held: bool,
+    allocate_new: bool = False,
+) -> None:
     try:
-        grab_worker(studio, pool, rounds, all_proxies, prefer_held)
+        grab_worker(studio, pool, rounds, all_proxies, prefer_held, allocate_new=allocate_new)
     finally:
         with studio._work:
             studio._grab_threads.discard(threading.current_thread())
@@ -183,7 +201,15 @@ def release_late_session(studio, session: SessionState) -> None:
         studio.set_phase("error", str(exc))
 
 
-def grab_worker(studio, pool: list[str], rounds: int, all_proxies: bool, prefer_held: bool) -> None:
+def grab_worker(
+    studio,
+    pool: list[str],
+    rounds: int,
+    all_proxies: bool,
+    prefer_held: bool,
+    *,
+    allocate_new: bool = False,
+) -> None:
     allocated = False
 
     def mark_allocated() -> None:
@@ -192,9 +218,10 @@ def grab_worker(studio, pool: list[str], rounds: int, all_proxies: bool, prefer_
 
     try:
         studio.log(f"开始抢卡：{'/'.join(pool)}，{rounds} 轮" + ("，全部代理" if all_proxies else ""))
-        session = studio._acquire_session(
-            pool, rounds, all_proxies, prefer_held=prefer_held, on_allocated=mark_allocated
-        )
+        acquire_kw: dict = {"prefer_held": prefer_held, "on_allocated": mark_allocated}
+        if allocate_new:
+            acquire_kw["allocate_new"] = True
+        session = studio._acquire_session(pool, rounds, all_proxies, **acquire_kw)
         with studio._work:
             aborted = studio._grab_canceled or studio.phase in {"stopping", "idle"}
             if not aborted:

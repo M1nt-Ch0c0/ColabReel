@@ -713,6 +713,7 @@ class Studio:
         cancel_check=None,
         *,
         prefer_held: bool = False,
+        allocate_new: bool = False,
         on_allocated=None,
     ):
         return allocation.acquire_session(
@@ -722,6 +723,7 @@ class Studio:
             poll_all_proxies,
             cancel_check=cancel_check,
             prefer_held=prefer_held,
+            allocate_new=allocate_new,
             on_allocated=on_allocated,
         )
 
@@ -731,8 +733,21 @@ class Studio:
     def grab_card(self, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
         allocation.grab_card(self, gpu_pool, poll_rounds, poll_all_proxies)
 
-    def _start_grab_locked(self, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
-        allocation.start_grab_locked(self, gpu_pool, poll_rounds, poll_all_proxies)
+    def _start_grab_locked(
+        self,
+        gpu_pool: list[str],
+        poll_rounds: int,
+        poll_all_proxies: bool,
+        *,
+        allocate_new: bool = False,
+    ) -> None:
+        allocation.start_grab_locked(
+            self,
+            gpu_pool,
+            poll_rounds,
+            poll_all_proxies,
+            allocate_new=allocate_new,
+        )
 
     def release_endpoint(self, endpoint: str) -> bool:
         return allocation.release_endpoint(self, endpoint)
