@@ -6,6 +6,7 @@ a flat top-level ``model_registry`` module on remote Colab GPU kernels.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 
 QWEN21_FAMILY = "Qwen-Image 2.1"
@@ -39,10 +40,12 @@ class ModelSpec:
     expose_repo: bool = False
     loader_capabilities: tuple[str, ...] = ()
 
-    def to_catalog_entry(self) -> dict[str, str]:
-        entry = {"id": self.id, "label": self.label, "hint": self.hint}
+    def to_catalog_entry(self) -> dict[str, Any]:
+        entry: dict[str, Any] = {"id": self.id, "label": self.label, "hint": self.hint}
         if self.expose_repo:
             entry["repo"] = self.repo
+        if "gguf" in self.loader_capabilities:
+            entry["supports_gguf"] = True
         return entry
 
 
@@ -188,6 +191,6 @@ def resolve_video_repo(raw: str | None) -> str:
     return spec.repo if spec is not None else clean
 
 
-def catalog_entries(mode: str) -> list[dict[str, str]]:
+def catalog_entries(mode: str) -> list[dict[str, Any]]:
     specs = IMAGE_MODEL_SPECS if mode == "image" else VIDEO_MODEL_SPECS
     return [spec.to_catalog_entry() for spec in specs]

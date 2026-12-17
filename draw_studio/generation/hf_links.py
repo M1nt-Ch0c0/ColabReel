@@ -22,14 +22,7 @@ ALLOWED_MODEL_EXTS = frozenset({".safetensors", ".gguf", ".ckpt", ".pt", ".pth",
 _BUILTIN_IMAGE_IDS = frozenset(spec.id for spec in IMAGE_MODEL_SPECS)
 _BUILTIN_VIDEO_IDS = frozenset(spec.id for spec in VIDEO_MODEL_SPECS)
 
-_FORMAT_TAGS: tuple[tuple[str, str], ...] = (
-    ("nvfp4", "NVFP4"),
-    ("fp8", "FP8"),
-    ("int8", "INT8"),
-    ("nf4", "NF4"),
-    ("bf16", "BF16"),
-    ("fp16", "FP16"),
-    ("fp32", "FP32"),
+_GGUF_QUANT_TAGS: tuple[tuple[str, str], ...] = (
     ("q8_0", "Q8_0"),
     ("q6_k", "Q6_K"),
     ("q5_k_m", "Q5_K_M"),
@@ -37,15 +30,35 @@ _FORMAT_TAGS: tuple[tuple[str, str], ...] = (
     ("q4_0", "Q4_0"),
 )
 
+_PRECISION_TAGS: tuple[tuple[str, str], ...] = (
+    ("nvfp4", "NVFP4"),
+    ("fp8", "FP8"),
+    ("int8", "INT8"),
+    ("nf4", "NF4"),
+    ("bf16", "BF16"),
+    ("fp16", "FP16"),
+    ("fp32", "FP32"),
+)
+
+_FORMAT_TAGS: tuple[tuple[str, str], ...] = (*_PRECISION_TAGS, *_GGUF_QUANT_TAGS)
+
+
+def _match_format_tags(text: str, tags: tuple[tuple[str, str], ...]) -> str | None:
+    for tag, label in tags:
+        if tag in text:
+            return label
+    return None
+
 
 def detect_weight_format(path_text: str) -> str:
-    low = str(path_text or "").lower()
-    if low.endswith(".gguf"):
-        return "GGUF"
-    for tag, label in _FORMAT_TAGS:
-        if tag in low:
-            return label
-    if low.endswith(".safetensors"):
+    low = str(path_text or "").replace("\\", "/").lower()
+    base = low.rsplit("/", 1)[-1]
+    if base.endswith(".gguf"):
+        return _match_format_tags(base, _GGUF_QUANT_TAGS) or _match_format_tags(low, _GGUF_QUANT_TAGS) or "GGUF"
+    matched = _match_format_tags(base, _FORMAT_TAGS) or _match_format_tags(low, _FORMAT_TAGS)
+    if matched:
+        return matched
+    if base.endswith(".safetensors"):
         return "SAFETENSORS"
     return "WEIGHT"
 

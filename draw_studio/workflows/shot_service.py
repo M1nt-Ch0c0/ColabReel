@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import secrets
 import time
 from typing import Annotated, Literal
@@ -214,6 +215,9 @@ def _matching_asset_keyframe(run, step, seq):
 def _matching_round(run, step, kind, seq):
     config = step["config"]
     source = config.get("scenes_from") if step["type"] == "h3_prompt" else step["id"]
+    if kind == "image_gen" and step["type"] == "h3_prompt":
+        if not str(config.get("keyframe_from") or "").strip():
+            return None
     fallback_rid = None
     for candidate in reversed(run["workflow"]["steps"]):
         options = candidate["config"]
@@ -314,15 +318,25 @@ def _asset_reference(runtime, run_id: str, filename: str):
     )
 
 
-def _slot_reference(runtime, path, *, ref_id, source="", updated_at=0, slot=None):
+def _open_slot_handle(path):
     if not path:
         return None
     try:
-        if not 0 < path.stat().st_size <= LIMITS["upload_max_mb"] * 1048576:
-            return None
-        data = path.read_bytes()
+        return path.open("rb")
     except OSError:
         return None
+
+
+def _slot_reference_from_handle(runtime, fh, *, ref_id, source="", updated_at=0, slot=None):
+    try:
+        st = os.fstat(fh.fileno())
+        if not 0 < st.st_size <= LIMITS["upload_max_mb"] * 1048576:
+            return None
+        data = fh.read()
+    except OSError:
+        return None
+    finally:
+        fh.close()
     if isinstance(source, str) and source.startswith("round:"):
         rid = source.removeprefix("round:")
         if Store.valid_id(rid) and (asset := runtime.store.get(rid)):
@@ -333,20 +347,39 @@ def _slot_reference(runtime, path, *, ref_id, source="", updated_at=0, slot=None
     return ({"id": slot or ref_id, "thumb": thumb, "label": ""}, data)
 
 
+def _slot_reference(runtime, path, *, ref_id, source="", updated_at=0, slot=None):
+    fh = _open_slot_handle(path)
+    if fh is None:
+        return None
+    return _slot_reference_from_handle(
+        runtime, fh, ref_id=ref_id, source=source, updated_at=updated_at, slot=slot
+    )
+
+
 def _composer_images(runtime, options, mode, explicit):
     attached, used_refs = [], {}
     limit = LIMITS["refs_max"]
 
     def read_active_items(max_items):
-        rows = []
+        opened = []
         with runtime.studio._lock:
             report = runtime.studio.refs_report()
             for entry in (report.get("items") or ())[:max_items]:
-                resolved = _slot_reference(runtime, runtime.studio.ref_item_file(entry["id"]),
-                                           ref_id=entry["id"], source=entry.get("source", ""),
-                                           updated_at=entry.get("updated_at", 0))
+                fh = _open_slot_handle(runtime.studio.ref_item_file(entry["id"]))
+                if fh is not None:
+                    opened.append((fh, entry["id"], entry.get("source", ""), entry.get("updated_at", 0)))
+        rows = []
+        try:
+            while opened:
+                fh, ref_id, source, updated_at = opened.pop(0)
+                resolved = _slot_reference_from_handle(
+                    runtime, fh, ref_id=ref_id, source=source, updated_at=updated_at
+                )
                 if resolved:
                     rows.append(resolved)
+        finally:
+            for fh, *_ in opened:
+                fh.close()
         return rows
 
     def read_last_slot():
@@ -354,8 +387,14 @@ def _composer_images(runtime, options, mode, explicit):
             info = runtime.studio.refs_report().get("last") or {}
             if not info.get("set"):
                 return None
-            return _slot_reference(runtime, runtime.studio.ref_file("last"), ref_id="last",
-                                   source=info.get("source", ""), updated_at=info.get("updated_at", 0), slot="last")
+            fh = _open_slot_handle(runtime.studio.ref_file("last"))
+            if fh is None:
+                return None
+            source = info.get("source", "")
+            updated_at = info.get("updated_at", 0)
+        return _slot_reference_from_handle(
+            runtime, fh, ref_id="last", source=source, updated_at=updated_at, slot="last"
+        )
 
     def read_option_refs():
         raw_ids = options.get("reference_round_ids")
@@ -528,11 +567,14 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
                 reference_ids.append(tail)
             references = []
             used = set()
+            has_first_ref = False
+            has_last_ref = False
             if keyframe_asset:
                 asset_ref = _asset_reference(runtime, run_id, keyframe_asset)
                 if asset_ref:
                     item, data = asset_ref
                     refs.setdefault(item["id"], item)
+                    has_first_ref = True
                     if mode == "video" and options.get("workflow") == "fl2va":
                         references.append(("<Picture 1> (First Frame at 0.00s)", data))
                     else:
@@ -545,17 +587,28 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
                     refs.setdefault(rid, item)
                     used.add(rid)
                     if mode == "video" and options.get("workflow") == "fl2va":
-                        label = (f"<Picture {len(references) + 1}> (Last Frame at end)" if rid == tail
+                        is_last = rid == tail and (rid != keyframe or has_first_ref)
+                        if is_last:
+                            has_last_ref = True
+                        else:
+                            has_first_ref = True
+                        label = (f"<Picture {len(references) + 1}> (Last Frame at end)" if is_last
                                  else "<Picture 1> (First Frame at 0.00s)" if not references
                                  else f"<Picture {len(references) + 1}>")
                         references.append((label, data))
                     else:
                         references.append(data)
-            writer_options = {**options, "has_last_image": tail in used}
+            if mode == "video" and options.get("workflow") == "fl2va":
+                writer_options = {**options, "has_image": has_first_ref, "has_last_image": has_last_ref}
+            else:
+                writer_options = {**options, "has_last_image": tail in used}
         brief = f"修改要求：{instruction}\n现有提示词：\n{original}"
         if title := shot.get("title"):
             brief = f"镜头：{title}\n{brief}"
-        runtime.studio.validate_rewrite_request(brief)
+        try:
+            runtime.studio.validate_rewrite_request(brief)
+        except ValueError as exc:
+            raise HarnessError("invalid_argument", message=str(exc)) from exc
         jobs.append((brief, _writer_options(mode, writer_options, references)))
         before.append({"shot_id": sid, "n": n, "text": original})
         if sid:
@@ -619,6 +672,8 @@ def finish_rewrite(runtime, proposal, texts, model):
                     has_last_image=False,
                 )
             values.append(cleaned)
+    except ValueError as exc:
+        raise HarnessError("invalid_argument", message=str(exc)) from exc
     except RuntimeError as exc:
         raise HarnessError("model_error", message=str(exc)) from exc
     clean_target = {k: v for k, v in target.items() if k != "_h3_norm"}
