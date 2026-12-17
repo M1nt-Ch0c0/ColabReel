@@ -184,6 +184,7 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
 .confirm-body, .modal .mh h3, .progress .sess-endpoint { overflow-wrap: anywhere; }
 .btn.solid-danger { background: #b53144; color: white; border-color: transparent; }
 .btn.solid-danger:hover { background: #972636; }
+.status-pill.assistant-toggle.on { background: var(--accent-soft); color: var(--accent); }
 
 /* ── 可调宽侧边栏拖柄 ── */
 :root[data-resizing='true'], :root[data-resizing='true'] * { cursor: col-resize !important; user-select: none !important; }

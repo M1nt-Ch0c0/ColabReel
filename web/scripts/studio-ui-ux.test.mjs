@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict'
+import { after, before, describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { dirname, resolve } from 'node:path'
+import { createServer } from 'vite'
+
+const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+function createMemoryStorage() {
+  const m = new Map()
+  return {
+    getItem: k => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(String(k), String(v)) },
+    removeItem: k => { m.delete(k) }, clear: () => { m.clear() }, key: i => [...m.keys()][i] ?? null, get length() { return m.size },
+  }
+}
+
+const makeTarget = () => {
+  const m = new Map()
+  return {
+    addEventListener: (t, fn) => { (m.get(t) ?? m.set(t, new Set()).get(t)).add(fn) },
+    removeEventListener: (t, fn) => { m.get(t)?.delete(fn) },
+    dispatchEvent: t => { for (const fn of [...(m.get(t) ?? [])]) fn({ type: t }) },
+  }
+}
+
+const docTarget = makeTarget()
+const winTarget = makeTarget()
+const timers = new Map()
+let timerSeq = 1, mockHidden = false
+
+globalThis.document = {
+  documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } },
+  get hidden() { return mockHidden }, get visibilityState() { return mockHidden ? 'hidden' : 'visible' },
+  ...docTarget, querySelector: () => null,
+}
+globalThis.window = {
+  setTimeout: (fn, delay = 0) => { const id = timerSeq++; timers.set(id, { id, fn, delay }); return id },
+  clearTimeout: id => { timers.delete(id) }, ...winTarget,
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+}
+globalThis.localStorage = createMemoryStorage()
+globalThis.sessionStorage = createMemoryStorage()
+globalThis.location = { search: '', hash: '', href: 'http://127.0.0.1/' }
+
+let vite, storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod
+
+const SAMPLE_CONFIG = {
+  version: 'test',
+  gpus: [{ id: 'A100', label: 'A100', hint: '' }, { id: 'H100', label: 'H100', hint: '' }],
+  image_models: [{ id: 'qwen-2.1-bf16', label: 'Qwen 2.1' }],
+  video_models: [{ id: 'minimax-h3', label: 'MiniMax-H3' }],
+  video_workflows: [{ id: 't2va', label: '文生视频', needs: [] }],
+  video_offload_modes: [{ id: 'auto', label: '自动', hint: '' }],
+  studio_presets: { builtin: [], custom: [] },
+  comfy: { templates: [], samplers: [], schedulers: [], clip_types: [], builtin_presets: [], presets: [] },
+  workflow_step_catalog: [],
+  limits: {
+    size_min: 512, size_max: 1536, size_step: 64, steps_min: 2, steps_max: 60, cfg_min: 1, cfg_max: 12,
+    count_max: 4, frames_min: 22, frames_max: 345, loras_max: 4, lora_scale_max: 2.5,
+    prompt_max: 12000, negative_max: 1200, poll_rounds_min: 1, poll_rounds_max: 5, video_upload_max_mb: 64,
+  },
+  defaults: {
+    image: { width: 768, height: 1152, steps: 35, cfg: 5, model: 'qwen-2.1-bf16' },
+    video: { width: 1280, height: 768, steps: 30, cfg: 5, num_frames: 124, workflow: 't2va', offload_mode: 'auto', h3_precision: 'auto_int8', model: 'minimax-h3' },
+    gpu: 'A100', gpu_pool: ['A100'], poll_rounds: 2, poll_all_proxies: false, idle_minutes: 10,
+  },
+}
+
+const makeStatus = (overrides = {}) => ({
+  phase: 'idle', error: '', error_id: null, active_gpu: null, idle_minutes: 10, idle_deadline: null,
+  current: null, running: [], queue: [], history: [], releasing_endpoints: [],
+  colab: { authed: true, ok: true, grabbing: false, any_running: false, sessions: [], balance: 2544.6, rate_per_hour: 0, checked_at: 1000, refreshing: false },
+  latest: null, references: { first: { set: false, updated_at: 0 }, last: { set: false, updated_at: 0 }, items: [], video: null },
+  logs: [], log_seq: 1, gallery_rev: 0, server_time: 1000, recent_models: [], comfy_presets: [], studio_presets: [], workflow_active: null,
+  ...overrides,
+})
+
+const flush = async (n = 8) => { for (let i = 0; i < n; i++) await Promise.resolve() }
+const fireAllTimers = async () => { const batch = [...timers.values()]; timers.clear(); for (const t of batch) t.fn(); await flush() }
+const nextDelay = () => [...timers.values()][0]?.delay
+
+function resetStore() {
+  timers.clear(); mockHidden = false; globalThis.localStorage.clear()
+  const h = storeMod.hydrateInitialDraftState({})
+  storeMod.useStore.setState({
+    booted: false, bootError: '', statusError: '', cfg: SAMPLE_CONFIG, status: null, rounds: [], roundsRev: -1,
+    logSeq: 0, logs: [], workspace: 'image', draftMode: h.draftMode, draft: h.draft, modeDrafts: h.modeDrafts,
+    modeRevisions: h.modeRevisions, draftRevision: h.draftRevision, dsh: null, dshLoaded: false, llm: null,
+    modelSource: null, assistantOpen: false, toasts: [],
+  })
+}
+
+before(async () => {
+  vite = await createServer({ root: webRoot, logLevel: 'silent', server: { middlewareMode: true } })
+  ;[storeMod, bridgeMod, topbarMod, fieldsMod, composerMod, clientMod] = await Promise.all([
+    vite.ssrLoadModule('/src/store/store.ts'),
+    vite.ssrLoadModule('/src/features/workflow/useComposerBridge.ts'),
+    vite.ssrLoadModule('/src/ui/Topbar.tsx'),
+    vite.ssrLoadModule('/src/ui/GenerationFields.tsx'),
+    vite.ssrLoadModule('/src/features/studio/Composer.tsx'),
+    vite.ssrLoadModule('/src/api/client.ts'),
+  ])
+})
+after(async () => { await vite?.close() })
+
+describe('#100 per-mode draft isolation, flat migration, and shared-prompt revision guard', () => {
+  test('isolates width/height/steps/cfg/loras across image, video, workflow and applyPreset', () => {
+    resetStore()
+    const s = storeMod.useStore
+    const imgLora = { repo_id: 'org/img', weight_name: 'a.safetensors', scale: 1 }
+    s.getState().patchDraft({ width: 1024, height: 1536, steps: 8, cfg: 1, loras: [imgLora] })
+    const imgRev = s.getState().draftRevision
+
+    s.getState().setWorkspace('video')
+    assert.deepEqual([s.getState().draft.width, s.getState().draft.height, s.getState().draft.steps], [1280, 768, 30])
+    assert.deepEqual(s.getState().draft.loras, [])
+    assert.notEqual(s.getState().draftRevision, imgRev)
+
+    s.getState().setWorkspace('workflow')
+    s.getState().setWorkspace('image')
+    assert.equal(s.getState().draft.width, 1024)
+    assert.deepEqual(s.getState().draft.loras, [imgLora])
+
+    s.getState().applyPreset({
+      id: 'p1', name: 'H3 7s', mode: 'video', width: 768, height: 1280, steps: 24, cfg: 4,
+      workflow: 't2va', num_frames: 175, loras: [],
+    })
+    assert.equal(s.getState().workspace, 'video')
+    assert.equal(s.getState().draft.width, 768)
+    assert.equal(s.getState().draft.precision, 'auto_int8')
+    s.getState().setWorkspace('image')
+    assert.equal(s.getState().draft.width, 1024)
+    assert.deepEqual(s.getState().draft.loras, [imgLora])
+  })
+
+  test('migrates legacy flat localStorage to image only and guards stale shared-prompt patches', async () => {
+    const legacy = storeMod.hydrateInitialDraftState({ width: 1024, height: 1024, steps: 20, cfg: 3.5, loras: [{ repo_id: 'a/b', scale: 0.7 }] })
+    assert.equal(legacy.modeDrafts.image?.width, 1024)
+    assert.equal(legacy.modeDrafts.video, null)
+    assert.equal(legacy.explicitFields.has('precision'), false)
+
+    resetStore()
+    const s = storeMod.useStore
+    s.getState().setWorkspace('video')
+    const staleVideoRev = s.getState().draftRevision
+    s.getState().setWorkspace('image')
+    s.getState().patchDraft({ prompt: 'fresh user prompt' })
+    s.getState().setWorkspace('video')
+    assert.notEqual(s.getState().draftRevision, staleVideoRev)
+
+    const applied = await storeMod.applyAssistantComposerPatch({
+      workspace: 'video', base_revision: staleVideoRev, changes: { prompt: 'stale overwrite' },
+    })
+    assert.equal(applied, false)
+    assert.equal(s.getState().draft.prompt, 'fresh user prompt')
+  })
+})
+
+describe('#101 topbar Colab pill dedupes grabbing and preserves balance / burn rate', () => {
+  test('shows balance or burn rate even when grabbing is true', () => {
+    const { colabAccountPill } = topbarMod
+    assert.deepEqual(colabAccountPill(undefined), { dot: 'warn', label: '连接 Colab' })
+    assert.deepEqual(colabAccountPill({ authed: true, ok: false }), { dot: 'bad', label: 'Colab 异常' })
+    assert.deepEqual(
+      colabAccountPill({ authed: true, ok: true, grabbing: true, grab_gpu: 'A100', any_running: false, sessions: [], balance: 2544.6, rate_per_hour: 0 }),
+      { dot: 'ok', label: '余额 2544.6 CU' },
+    )
+    assert.deepEqual(
+      colabAccountPill({ authed: true, ok: true, grabbing: true, any_running: true, sessions: [{}], balance: 100, rate_per_hour: 11.4 }),
+      { dot: 'busy', label: '1 台 · 11.4 CU/h' },
+    )
+  })
+})
+
+describe('#102 useComposerBridge polling discipline and hidden-tab safety', () => {
+  test('suspends when hidden, slow-polls when closed, wakes on open/edit, respects retry_after_ms, skips hidden in-flight patches', async () => {
+    resetStore()
+    const origSync = clientMod.api.wf.syncComposer
+    const calls = []
+    let nextReply = () => ({ needs_snapshot: false, patch: null, conflict: false })
+    clientMod.api.wf.syncComposer = async (key, body) => { calls.push({ key, body }); return nextReply(body) }
+
+    try {
+      mockHidden = true
+      const stop = bridgeMod.startComposerBridge('scope-1', 'image')
+      await flush()
+      assert.equal(calls.length, 0)
+      assert.equal(timers.size, 0)
+
+      mockHidden = false
+      docTarget.dispatchEvent('visibilitychange')
+      assert.equal(nextDelay(), 0)
+      await fireAllTimers()
+      assert.equal(calls.length, 1)
+      assert.equal(nextDelay(), bridgeMod.COMPOSER_POLL_CLOSED_MS)
+
+      storeMod.useStore.getState().setAssistantOpen(true)
+      assert.equal(nextDelay(), 0)
+      await fireAllTimers()
+      assert.equal(calls.length, 2)
+      assert.equal(nextDelay(), bridgeMod.COMPOSER_POLL_OPEN_MS)
+
+      storeMod.useStore.getState().patchDraft({ prompt: 'sunset' })
+      assert.equal(nextDelay(), bridgeMod.COMPOSER_EDIT_DEBOUNCE_MS)
+      await fireAllTimers()
+      assert.equal(calls.length, 3)
+      assert.equal(calls[2].body.composer?.prompt, 'sunset')
+
+      const realNow = Date.now
+      let fakeNow = realNow()
+      Date.now = () => fakeNow
+      try {
+        nextReply = () => ({ retry_after_ms: 6000, needs_snapshot: false, patch: null, conflict: false })
+        await fireAllTimers()
+        assert.equal(calls.length, 4)
+        assert.equal(nextDelay(), 6000)
+        fakeNow += 1000
+        await fireAllTimers()
+        assert.equal(calls.length, 4)
+        assert.equal(nextDelay(), 5000)
+        fakeNow += 5000
+        nextReply = () => ({ needs_snapshot: false, patch: null, conflict: false })
+        await fireAllTimers()
+        assert.equal(calls.length, 5)
+        assert.ok(calls[4].body.composer, 'retry after retry_after_ms must resend full snapshot')
+      } finally { Date.now = realNow }
+
+      // Staying hidden while sync is in flight skips applying/persisting patch and leaves zero timers
+      const revBefore = storeMod.useStore.getState().draftRevision
+      let resolveInFlight
+      nextReply = () => new Promise(r => { resolveInFlight = r })
+      await fireAllTimers()
+      assert.equal(calls.length, 6)
+      mockHidden = true; docTarget.dispatchEvent('visibilitychange')
+      resolveInFlight({ needs_snapshot: false, conflict: false, patch: { workspace: 'image', base_revision: revBefore, revision: 'a'.repeat(32), changes: { prompt: 'hidden-drop' } } })
+      await flush()
+      assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset')
+      assert.equal(timers.size, 0)
+
+      // Hide + quick return before stale reply settles also discards stale reply and triggers fresh sync
+      mockHidden = false; docTarget.dispatchEvent('visibilitychange')
+      nextReply = () => new Promise(r => { resolveInFlight = r })
+      await fireAllTimers()
+      assert.equal(calls.length, 7)
+      mockHidden = true; docTarget.dispatchEvent('visibilitychange')
+      mockHidden = false; docTarget.dispatchEvent('visibilitychange')
+      nextReply = () => ({ needs_snapshot: false, patch: null, conflict: false })
+      resolveInFlight({ needs_snapshot: false, conflict: false, patch: { workspace: 'image', base_revision: revBefore, revision: 'b'.repeat(32), changes: { prompt: 'stale-return' } } })
+      await flush()
+      assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset')
+      assert.equal(nextDelay(), 0)
+      stop()
+    } finally {
+      clientMod.api.wf.syncComposer = origSync
+    }
+  })
+})
+
+describe('#103 boot hydration, rounds dedup, and ModelPicker dshLoaded guard', () => {
+  test('hydrates once without flash, deduplicates concurrent rounds, and does not block boot on slow gallery', async () => {
+    resetStore()
+    const orig = { config: clientMod.api.config, status: clientMod.api.status, rounds: clientMod.api.rounds, llm: clientMod.api.llm.get, dsh: clientMod.api.wf.dsh }
+    let roundsCalls = 0
+    let resolveSlowRounds
+    const dshPayload = {
+      connected: true, routable: true, routable_providers: ['ollma'],
+      default_model: { provider: 'ollma', model: 'kimi-k3' },
+      groups: [{ id: 'ollma', name: 'ollma', models: [{ id: 'kimi-k3', name: 'kimi-k3' }] }],
+    }
+    const llmPayload = { providers: [{ id: 'p1', name: 'DS', kind: 'openai', key_set: true, models: ['m1'] }], active: { provider_id: 'p1', model: 'm1' } }
+
+    try {
+      clientMod.api.config = async () => SAMPLE_CONFIG
+      clientMod.api.status = async () => makeStatus({ gallery_rev: 4, log_seq: 10 })
+      clientMod.api.rounds = async () => { roundsCalls++; return { rev: 4, rounds: [{ id: '001', kind: 'image', prompt: 'p' }] } }
+      clientMod.api.llm.get = async () => llmPayload
+      clientMod.api.wf.dsh = async () => dshPayload
+
+      await storeMod.useStore.getState().boot()
+      assert.equal(roundsCalls, 1)
+      assert.equal(storeMod.useStore.getState().booted, true)
+      assert.equal(storeMod.useStore.getState().roundsRev, 4)
+      assert.equal(storeMod.useStore.getState().dshLoaded, true)
+
+      let resolveNext
+      clientMod.api.status = async () => makeStatus({ gallery_rev: 5, log_seq: 11 })
+      clientMod.api.rounds = () => { roundsCalls++; return new Promise(r => { resolveNext = r }) }
+      await storeMod.useStore.getState().refresh()
+      await storeMod.useStore.getState().refresh()
+      assert.equal(roundsCalls, 2)
+      resolveNext({ rev: 5, rounds: [] })
+      await flush()
+      assert.equal(storeMod.useStore.getState().roundsRev, 5)
+
+      resetStore()
+      clientMod.api.status = async () => makeStatus({ gallery_rev: 2 })
+      clientMod.api.rounds = () => new Promise(r => { resolveSlowRounds = r })
+      const bootPromise = storeMod.useStore.getState().boot()
+      await flush()
+      assert.equal(storeMod.useStore.getState().booted, false)
+      await fireAllTimers()
+      await bootPromise
+      assert.equal(storeMod.useStore.getState().booted, true)
+      resolveSlowRounds({ rev: 2, rounds: [] })
+      await flush()
+      assert.equal(storeMod.useStore.getState().roundsRev, 2)
+
+      assert.equal(composerMod.resolveModelPickerValue({ dsh: null, dshLoaded: false, llm: llmPayload, modelSource: null }).ready, false)
+      assert.equal(composerMod.resolveModelPickerValue({ dsh: dshPayload, dshLoaded: true, llm: llmPayload, modelSource: null }).value, 'dsh::ollma::kimi-k3')
+      assert.equal(composerMod.resolveModelPickerValue({ dsh: null, dshLoaded: true, llm: llmPayload, modelSource: null }).value, 'legacy::p1::m1')
+    } finally {
+      clientMod.api.config = orig.config
+      clientMod.api.status = orig.status
+      clientMod.api.rounds = orig.rounds
+      clientMod.api.llm.get = orig.llm
+      clientMod.api.wf.dsh = orig.dsh
+    }
+  })
+})
+
+describe('#105 / #114 / #117 assistant drawer, h3_precision hydration, and 1280x768 presets', () => {
+  test('shares assistantOpen across workspaces, hydrates h3_precision when unset, and aligns 1280x768', () => {
+    resetStore()
+    const s = storeMod.useStore
+    s.getState().toggleAssistant()
+    s.getState().setWorkspace('video')
+    s.getState().setWorkspace('workflow')
+    assert.equal(s.getState().assistantOpen, true)
+    assert.equal(globalThis.localStorage.length, 0)
+
+    const hydrated = storeMod.applyConfigDefaultsToDraft(
+      { draft: s.getState().draft, draftMode: 'image', modeDrafts: { image: null, video: null } },
+      SAMPLE_CONFIG,
+      new Set(),
+    )
+    assert.equal(hydrated.draft?.precision, 'auto_int8')
+    const kept = storeMod.applyConfigDefaultsToDraft(
+      { draft: { ...s.getState().draft, precision: 'int8_both' }, draftMode: 'image', modeDrafts: { image: null, video: null } },
+      SAMPLE_CONFIG,
+      new Set(['precision']),
+    )
+    assert.equal(kept.draft?.precision ?? 'int8_both', 'int8_both')
+
+    const { IMAGE_SIZES, VIDEO_SIZES, resolveActiveSizePresetIndex } = fieldsMod
+    assert.equal(IMAGE_SIZES[resolveActiveSizePresetIndex(IMAGE_SIZES, 1280, 768)].label, '16:9')
+    assert.equal(IMAGE_SIZES[resolveActiveSizePresetIndex(IMAGE_SIZES, 768, 1280)].label, '9:16')
+    assert.equal(VIDEO_SIZES[0].width, 1280)
+    assert.equal(IMAGE_SIZES[resolveActiveSizePresetIndex(IMAGE_SIZES, 1536, 1024)].label, '3:2 高清')
+  })
+})
