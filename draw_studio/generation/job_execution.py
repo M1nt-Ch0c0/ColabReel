@@ -536,7 +536,7 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         for module_path in studio._worker_modules(p["mode"], engine):
             upload(module_path, "content/" + module_path.name)
 
-        remote = dict(p, gpu=session.accelerator, runtime_endpoint=session.endpoint)
+        remote = dict(p, job_id=job["id"], gpu=session.accelerator, runtime_endpoint=session.endpoint)
         if p["mode"] == "video":
             try:
                 remote["_h3_history"] = calibration(studio.root / "out" / "telemetry" / "h3")
@@ -690,11 +690,22 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                     job["progress"] = info
 
         has_ref_inputs = bool((remote.get("has_image") and refs_to_upload) or (remote.get("has_last_image") and last))
+        exec_fn = studio.colab.execute_code
+        sig_target = getattr(exec_fn, "side_effect", None)
+        sig_fn = sig_target if callable(sig_target) else exec_fn
+        try:
+            exec_params = inspect.signature(sig_fn).parameters
+            accepts_job_id = "job_id" in exec_params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in exec_params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_job_id = False
+        exec_kwargs: dict = {"cancel_check": canceled, "idle_timeout": 0.0, "progress_cb": on_progress}
+        if accepts_job_id:
+            exec_kwargs["job_id"] = job["id"]
         for ref_attempt in range(2):
             try:
-                studio.colab.execute_code(
-                    session, runner_code, cancel_check=canceled, idle_timeout=0.0, progress_cb=on_progress
-                )
+                exec_fn(session, runner_code, **exec_kwargs)
                 break
             except Exception as exc:
                 if (
