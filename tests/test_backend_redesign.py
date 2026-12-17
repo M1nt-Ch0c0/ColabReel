@@ -385,27 +385,196 @@ def test_pending_question_recovery_and_error_path_composer_patch_preservation(tm
                 t.join(timeout=5.0)
 
 
-def test_harness_store_inputs_pruned_migration_and_batch_list_operations(tmp_path: Path):
-    # Verify inputs_pruned column exists on operations table.
-    store = HarnessStore(tmp_path)
-    db_path = store.path
-    store.close()
-    with sqlite3.connect(db_path) as raw:
-        cols = [r[1] for r in raw.execute("PRAGMA table_info(operations)")]
-        assert "inputs_pruned" in cols
-
+def test_copilot_blocks_cancelled_question_and_terminal_sse_after_clear_turn(tmp_path: Path):
+    """Unanswered question blocks carry outcome='cancelled' on NDJSON/SSE result['blocks'],
+    and terminal SSE 'exchange' is published strictly AFTER clear_turn(lease)."""
     with local_runtime(tmp_path) as rt:
+        run = rt.workflows.create_run({
+            "topic": "收尾时序",
+            "workflow": {"name": "收尾时序", "steps": [{"id": "s1", "type": "llm_script"}]},
+        })
+        key = run["id"]
+        ed = EditorTools(rt, {"topic": run["topic"], "workflow": run["workflow"]}, run_id=key, scope=key, workspace="workflow")
+
+        def emit_question_then_fail(editor, session_id, turn_id, prompt, prior, emit, cancel, **kwargs):
+            emit({
+                "type": "question",
+                "request_id": "req-q-1",
+                "questions": [{"id": "q1", "question": "选哪种光线？", "options": [{"label": "黄昏"}]}],
+            })
+            raise RuntimeError("boom after question")
+
+        observed_active_on_terminal_sse: list[bool] = []
+        terminal_sse_result: list[dict] = []
+
+        async def scenario():
+            stream = rt.events.stream(since=rt.events.seq, topics=frozenset({"exchange"}))
+            # Consume initial ready frame so subscriber is registered before the turn starts.
+            await asyncio.wait_for(stream.__anext__(), timeout=2.0)
+
+            async def watch_sse():
+                async for frame in stream:
+                    data_line = next((ln[5:].strip() for ln in frame.splitlines() if ln.startswith("data:")), "")
+                    if not data_line:
+                        continue
+                    payload = json.loads(data_line)
+                    body = payload.get("data") or {}
+                    if body.get("phase") in ("done", "error", "stopped"):
+                        observed_active_on_terminal_sse.append(rt.harness_sessions.is_turn_active(key))
+                        terminal_sse_result.append(body.get("result") or {})
+                        break
+
+            watcher = asyncio.create_task(watch_sse())
+            events: list[dict] = []
+            with patch.object(type(rt.dsh), "connected", new=property(lambda self: True)), \
+                 patch.object(rt.dsh, "status", return_value={"routable": True, "default_model": {"provider": "openai", "model": "test"}}), \
+                 patch.object(rt.dsh, "run_turn", side_effect=emit_question_then_fail):
+                async for ev in copilot.turn_events(ed, "测试提问中断", None, conversation_key=key, turn_id="f" * 32):
+                    events.append(ev)
+            await asyncio.wait_for(watcher, timeout=3.0)
+            await stream.aclose()
+            return events
+
+        events = asyncio.run(scenario())
+        err = events[-1]
+        assert err["type"] == "error"
+        q_blocks_ndjson = [b for b in (err.get("blocks") or []) if b.get("type") == "question"]
+        assert len(q_blocks_ndjson) == 1 and q_blocks_ndjson[0]["outcome"] == "cancelled"
+
+        # Terminal SSE was published ONLY after clear_turn(lease), and carries the same cancelled outcome.
+        assert observed_active_on_terminal_sse == [False]
+        q_blocks_sse = [b for b in (terminal_sse_result[0].get("blocks") or []) if b.get("type") == "question"]
+        assert len(q_blocks_sse) == 1 and q_blocks_sse[0]["outcome"] == "cancelled"
+        assert rt.harness_sessions.pending_question(key) is None
+
+
+def test_harness_store_inputs_pruned_migration_and_batch_list_operations(tmp_path: Path):
+    # 1. Genuine legacy DB migration: create pre-upgrade operations table WITHOUT inputs_pruned column.
+    legacy_root = tmp_path / "legacy"
+    priv = legacy_root / "private" / "workflow-harness"
+    priv.mkdir(parents=True, exist_ok=True)
+    legacy_db = priv / "state.sqlite3"
+    with sqlite3.connect(legacy_db) as raw:
+        raw.execute(
+            """CREATE TABLE operations (
+                operation_id TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                spec_hash TEXT NOT NULL,
+                state TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                frozen_refs_json TEXT NOT NULL,
+                executor_ids_json TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )"""
+        )
+        raw.execute(
+            """INSERT INTO operations VALUES (
+                'op_000000000000000000000001', 'cr_11111111111111111111111111111111',
+                'studio_generation', 'k0', 'h0', 'done', '{}', '{}', '[]', '{}', 100, 100
+            )"""
+        )
+    migrated = HarnessStore(legacy_root)
+    try:
+        with migrated.transaction() as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(operations)")}
+            assert {"cancel_reason", "retry_once", "inputs_pruned"}.issubset(cols)
+            idxs = {r[1] for r in db.execute("PRAGMA index_list(operations)")}
+            assert "operations_inputs_pruned" in idxs
+            plan_rows = db.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT o.operation_id, o.frozen_refs_json FROM operations o
+                   WHERE o.inputs_pruned = 0
+                     AND (o.state = 'done' OR (o.state IN ('failed', 'canceled', 'partial') AND o.updated_at < 500))
+                   ORDER BY o.updated_at ASC LIMIT 500"""
+            ).fetchall()
+            plan_text = " ".join(str(r[-1]) for r in plan_rows)
+            assert "operations_inputs_pruned" in plan_text, plan_text
+
+        # 2. >500 already-pruned done operations MUST NOT starve cleaning an older (>7d) failed op's binary.
+        now = 1_800_000_000
+        old_8d = now - 8 * 86400
+        digest_frozen = json.dumps({
+            "count": 1, "last": False, "video": False, "references": [],
+            "digests": {"images": [{"id": "001", "sha256": "abc"}], "last": None, "video": None},
+        })
+        with migrated.transaction() as db:
+            for i in range(505):
+                oid = f"op_done_{i:018d}"
+                db.execute(
+                    """INSERT INTO operations (operation_id, scope_key, tool, idempotency_key, spec_hash, state,
+                       spec_json, frozen_refs_json, executor_ids_json, result_json, created_at, updated_at, inputs_pruned)
+                       VALUES (?, 'cr_1', 'studio_generation', ?, 'h', 'done', '{}', ?, '[]', '{}', ?, ?, 1)""",
+                    (oid, oid, digest_frozen, old_8d - i, old_8d - i),
+                )
+            failed_oid = "op_" + "e" * 24
+            db.execute(
+                """INSERT INTO operations (operation_id, scope_key, tool, idempotency_key, spec_hash, state,
+                   spec_json, frozen_refs_json, executor_ids_json, result_json, created_at, updated_at, inputs_pruned)
+                   VALUES (?, 'cr_1', 'studio_generation', ?, 'h', 'failed', '{}', ?, '[]', '{}', ?, ?, 0)""",
+                (failed_oid, failed_oid, digest_frozen, old_8d, old_8d),
+            )
+            db.execute(
+                """INSERT INTO operation_items (operation_id, item_key, seq, frozen_input_json, state, updated_at)
+                   VALUES (?, ?, 1, '{}', 'failed', ?)""",
+                (failed_oid, f"{failed_oid}:0", old_8d),
+            )
+        fdir = migrated.inputs_dir / failed_oid
+        fdir.mkdir(parents=True, exist_ok=True)
+        (fdir / "image0.bin").write_bytes(b"heavy")
+        stats = migrated.prune_expired(prune_history=False, now=now)
+        assert stats["cleaned_binary_ops"] == 1
+        assert not (fdir / "image0.bin").exists()
+    finally:
+        migrated.close()
+
+    # 3. Batch Operations.list avoids N+1 on terminal ops AND reconciles mixed awaiting_approval + running ops.
+    rt_dir = tmp_path / "rt"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    with local_runtime(rt_dir) as rt:
         scope = "cr_" + "f" * 32
         op1 = rt.operations.create(scope, "k1", normalize_job({"mode": "image", "prompt": "a", "count": 1, "seed": 1}))
         op2 = rt.operations.create(scope, "k2", normalize_job({"mode": "image", "prompt": "b", "count": 2, "seed": 2}))
 
-        # Batch Operations.list fetches terminal/awaiting ops cleanly without N+1 reconcile calls.
         with patch.object(rt.operations, "_reconcile_operation", side_effect=AssertionError("should not reconcile terminal ops")):
             listed = rt.operations.list(scope)
         assert len(listed) == 2
         by_id = {r["operation_id"]: r for r in listed}
         assert len(by_id[op1["operation_id"]]["items"]) == 1
         assert len(by_id[op2["operation_id"]]["items"]) == 2
+
+        # Mixed operation: op2 aggregate state is 'awaiting_approval', but item 2 is 'running' -> MUST reconcile!
+        with rt.harness_store.transaction() as db:
+            db.execute(
+                "UPDATE operation_items SET state='running', job_id='job_ghost' WHERE operation_id=? AND seq=2",
+                (op2["operation_id"],),
+            )
+        reconciled_ids: list[str] = []
+        orig_reconcile = rt.operations._reconcile_operation
+
+        def spy_reconcile(oid, **kwargs):
+            reconciled_ids.append(oid)
+            return orig_reconcile(oid, **kwargs)
+
+        with patch.object(rt.operations, "_reconcile_operation", side_effect=spy_reconcile):
+            rt.operations.list(scope)
+        assert op2["operation_id"] in reconciled_ids
+        assert op1["operation_id"] not in reconciled_ids
+
+        # Also verify filtered list(status='awaiting_approval') pre-reconciles mixed op.
+        with rt.harness_store.transaction() as db:
+            db.execute("UPDATE operations SET state='awaiting_approval' WHERE operation_id=?", (op2["operation_id"],))
+            db.execute(
+                "UPDATE operation_items SET state='running', job_id='job_ghost2' WHERE operation_id=? AND seq=2",
+                (op2["operation_id"],),
+            )
+        reconciled_ids.clear()
+        with patch.object(rt.operations, "_reconcile_operation", side_effect=spy_reconcile):
+            rt.operations.list(scope, status="awaiting_approval")
+        assert op2["operation_id"] in reconciled_ids
 
         # Mark done + cleanup binaries flips inputs_pruned from 0 -> 1.
         with rt.harness_store.transaction() as db:
@@ -416,3 +585,4 @@ def test_harness_store_inputs_pruned_migration_and_batch_list_operations(tmp_pat
         with rt.harness_store.transaction() as db:
             after = db.execute("SELECT inputs_pruned FROM operations WHERE operation_id=?", (op1["operation_id"],)).fetchone()[0]
         assert after == 1
+

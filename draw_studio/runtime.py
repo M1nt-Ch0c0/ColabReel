@@ -414,6 +414,7 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
             yield s
         finally:
             stop.set()
+            s.events.close()
             await asyncio.to_thread(cleaner.join, 30.0)
             cleaner_alive = cleaner.is_alive()
             try:

@@ -315,6 +315,10 @@ class HarnessStore:
                 "retry_once": "INTEGER NOT NULL DEFAULT 0",
                 "inputs_pruned": "INTEGER NOT NULL DEFAULT 0",
             })
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS operations_inputs_pruned "
+                "ON operations (inputs_pruned, state, updated_at)"
+            )
             self._ensure_columns("operation_items", {
                 "error_detail": "TEXT",
                 "retry_count": "INTEGER NOT NULL DEFAULT 0",

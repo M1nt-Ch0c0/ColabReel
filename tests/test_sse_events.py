@@ -241,3 +241,70 @@ def test_sse_endpoint_auth_and_domain_delivery(tmp_path: Path):
         finally:
             rt.events.close()
             t.join(timeout=3.0)
+
+
+def test_graceful_uvicorn_shutdown_with_active_sse_subscriber(tmp_path: Path):
+    import socket
+    import uvicorn
+    from app import GracefulUvicornServer
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=sse-pass\ntoken=sse-token\n", encoding="utf-8")
+    app = create_app(root=tmp_path)
+    headers = {"Authorization": "Bearer sse-token"}
+
+    with patch.dict("os.environ", {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            config = uvicorn.Config(
+                app,
+                log_level="error",
+                access_log=False,
+                timeout_graceful_shutdown=5,
+            )
+            server = GracefulUvicornServer(config)
+            server_thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+            server_thread.start()
+            deadline = time.monotonic() + 10.0
+            while not server.started:
+                assert server_thread.is_alive() and time.monotonic() < deadline
+                time.sleep(0.01)
+
+            ready_ev = threading.Event()
+            reader_done = threading.Event()
+
+            def _reader():
+                try:
+                    with requests.get(
+                        f"http://127.0.0.1:{port}/api/events",
+                        headers=headers,
+                        stream=True,
+                        timeout=(5, 10),
+                    ) as resp:
+                        assert resp.status_code == 200
+                        for line in resp.iter_lines(decode_unicode=True):
+                            if line and line.startswith("event: ready"):
+                                ready_ev.set()
+                except requests.RequestException:
+                    pass
+                finally:
+                    reader_done.set()
+
+            client_thread = threading.Thread(target=_reader, daemon=True)
+            client_thread.start()
+            try:
+                assert ready_ev.wait(5.0), "SSE subscriber did not receive ready event"
+                # Trigger server shutdown WITHOUT manually calling rt.events.close().
+                t0 = time.monotonic()
+                server.should_exit = True
+                server_thread.join(timeout=3.0)
+                elapsed = time.monotonic() - t0
+                assert not server_thread.is_alive(), "GracefulUvicornServer stalled on active SSE subscriber"
+                assert elapsed < 2.0, f"Shutdown took too long with active SSE client: {elapsed:.2f}s"
+                assert reader_done.wait(2.0), "SSE client stream was not woken/closed on server shutdown"
+            finally:
+                server.should_exit = True
+                server_thread.join(timeout=3.0)
+                client_thread.join(timeout=2.0)
+

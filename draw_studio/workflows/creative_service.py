@@ -769,8 +769,7 @@ def jobs(editor, args: JobAction, *, cancel=None):
             policy = _agent_settings(runtime)
             if policy.get("auto_confirm"):
                 held_only = bool(policy.get("auto_confirm_held_only", True))
-                spec_endpoint = (operation.get("summary") or {}).get("runtime_endpoint") if isinstance(operation.get("summary"), dict) else None
-                if held_only and _creative_held_gpu_missing(editor, spec_endpoint):
+                if held_only and _creative_held_gpu_missing(editor, None):
                     denied_reason = "held_gpu_required"
                 else:
                     operation = operations.retry(operation["operation_id"], item_keys, held_only=held_only)

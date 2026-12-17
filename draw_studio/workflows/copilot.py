@@ -1346,7 +1346,10 @@ def _persist_turn_exchange(
     cancelled_questions = recorder.cancel_open_questions()
     if cancelled_questions:
         row["questions"] = cancelled_questions
-    row["blocks"] = copy.deepcopy(recorder.blocks)
+    final_blocks = copy.deepcopy(recorder.blocks)
+    row["blocks"] = final_blocks
+    if result.get("type") == "done" or final_blocks:
+        result["blocks"] = copy.deepcopy(final_blocks)
     if ed_snap["created_run_id"]:
         row["created_run_id"] = ed_snap["created_run_id"]
 
@@ -1391,18 +1394,13 @@ def _persist_turn_exchange(
             preview_text=row["answer"],
         )
 
-    _publish_sse(
-        runtime,
-        "exchange",
-        {
-            "session_key": conversation_key,
-            "turn_id": recorder.exchange_id,
-            "phase": row["state"],
-            "exchange": copy.deepcopy(row),
-            "result": copy.deepcopy(result),
-        },
-        key=conversation_key,
-    )
+    return {
+        "session_key": conversation_key,
+        "turn_id": recorder.exchange_id,
+        "phase": row["state"],
+        "exchange": copy.deepcopy(row),
+        "result": copy.deepcopy(result),
+    }
 
 
 async def turn_events(
@@ -1589,6 +1587,7 @@ async def turn_events(
             runtime.log(f"助手未完成 ({type(exc).__name__})")
             result = _error_event(HarnessError("internal_error"))
         finally:
+            terminal_sse_payload: dict | None = None
             try:
                 if result.get("type") == "error":
                     _finalize_error_result(
@@ -1602,10 +1601,8 @@ async def turn_events(
                         base_revision=base_revision,
                         initial_run_id=initial_run_id,
                     )
-                    if recorder.blocks:
-                        result["blocks"] = copy.deepcopy(recorder.blocks)
                 if conversation_key:
-                    _persist_turn_exchange(
+                    terminal_sse_payload = _persist_turn_exchange(
                         runtime=runtime,
                         editor=editor,
                         lease=lease,
@@ -1617,6 +1614,10 @@ async def turn_events(
                         prompt=prompt,
                         emit=emit,
                     )
+                else:
+                    recorder.cancel_open_questions()
+                    if result.get("type") == "done" or recorder.blocks:
+                        result["blocks"] = copy.deepcopy(recorder.blocks)
                 if metrics is not None:
                     try:
                         metrics.finish(result.get("code"))
@@ -1635,6 +1636,8 @@ async def turn_events(
                 finally:
                     runtime.harness_sessions.clear_turn(lease)
                     emit(result)
+                    if terminal_sse_payload is not None and conversation_key:
+                        _publish_sse(runtime, "exchange", terminal_sse_payload, key=conversation_key)
 
     thread = threading.Thread(target=worker, name="studio-dsh", daemon=True)
     lease.thread = thread

@@ -1212,7 +1212,15 @@ class Operations:
                     row["operation_id"]
                     for row in db.execute(
                         """SELECT operation_id FROM operations
-                           WHERE (? IS NULL OR scope_key=?) AND state IN ('queued','running','unknown','partial')""",
+                           WHERE (? IS NULL OR scope_key=?)
+                             AND (
+                                 state IN ('queued','running','unknown','partial')
+                                 OR EXISTS (
+                                     SELECT 1 FROM operation_items i
+                                     WHERE i.operation_id = operations.operation_id
+                                       AND i.state IN ('queued','running','unknown')
+                                 )
+                             )""",
                         (scope, scope),
                     ).fetchall()
                 ]
@@ -1245,13 +1253,12 @@ class Operations:
         result = []
         for op in ops:
             oid = op["operation_id"]
-            if op.get("state") in active_states:
+            items = items_by_op.get(oid) or []
+            if op.get("state") in active_states or any(it.get("state") in ACTIVE for it in items):
                 try:
                     op, items = self._reconcile_operation(oid, retry_queue=pending_retries)
                 except HarnessError:
                     continue
-            else:
-                items = items_by_op.get(oid) or []
             if items:
                 result.append(self._public(op, items))
         self._schedule_auto_retries(pending_retries)
