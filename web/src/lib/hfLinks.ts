@@ -80,16 +80,21 @@ export interface ModelCatalogHint {
   defaultModel?: string
 }
 
+import { GENERATED_IMAGE_MODELS, GENERATED_VIDEO_MODELS } from '../api/generatedCatalog'
+
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/
 const REVISION_RE = /^[A-Za-z0-9._/-]{1,80}$/
-const DEFAULT_IMAGE_MODEL = 'qwen-2.1-bf16'
-const DEFAULT_VIDEO_MODEL = 'minimax-h3'
-const DEFAULT_BUILTIN_IMAGE_IDS = new Set(['qwen-2.1-bf16', 'qwen-2.1-q5', 'flux2-dev'])
-const DEFAULT_BUILTIN_VIDEO_IDS = new Set(['minimax-h3'])
-const VIDEO_ALIASES = new Map<string, string>([
-  ['minimax-h3', 'minimax-h3'],
-  ['minimaxai/minimax-h3', 'minimax-h3'],
-])
+const DEFAULT_IMAGE_MODEL = GENERATED_IMAGE_MODELS[0]?.id ?? 'qwen-2.1-bf16'
+const DEFAULT_VIDEO_MODEL = GENERATED_VIDEO_MODELS[0]?.id ?? 'minimax-h3'
+const DEFAULT_BUILTIN_IMAGE_IDS = new Set(GENERATED_IMAGE_MODELS.map(m => m.id))
+const DEFAULT_BUILTIN_VIDEO_IDS = new Set(GENERATED_VIDEO_MODELS.map(m => m.id))
+const VIDEO_ALIASES = new Map<string, string>(
+  GENERATED_VIDEO_MODELS.flatMap(m => {
+    const entries: [string, string][] = [[m.id.toLowerCase(), m.id]]
+    if (m.repo) entries.push([m.repo.toLowerCase(), m.id])
+    return entries
+  }),
+)
 
 const GGUF_QUANT_TAGS: readonly [string, WeightFormat][] = [
   ['q8_0', 'Q8_0'],

@@ -43,8 +43,8 @@ export function DraftCanvas({
           <div className="run-title">
             <div className="run-title-main">
               <h2>{wf.name}</h2>
-              <span className="tag">未保存</span>
-              <span className="dim tabular">{wf.steps.length} 步</span>
+              <span className="tag">{C.workspace.unsavedTag}</span>
+              <span className="dim tabular">{C.workspace.stepCount(wf.steps.length)}</span>
             </div>
           </div>
           <div className="run-actions">
@@ -56,7 +56,7 @@ export function DraftCanvas({
               {pending === 'save' ? (
                 <>
                   <span className="spinner" />
-                  正在保存
+                  {C.workspace.saving}
                 </>
               ) : (
                 <>
@@ -73,7 +73,7 @@ export function DraftCanvas({
               {pending === 'run' ? (
                 <>
                   <span className="spinner" />
-                  正在启动
+                  {C.workspace.starting}
                 </>
               ) : (
                 <>
@@ -129,7 +129,7 @@ export function DraftCanvas({
       </ul>
 
       <div className="add-step glass">
-        <span className="lbl">添加步骤</span>
+        <span className="lbl">{C.workspace.addStep}</span>
         <div className="chips">
           {data.step_catalog.map(c => (
             <button

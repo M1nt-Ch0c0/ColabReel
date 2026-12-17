@@ -81,14 +81,7 @@ export function StepIcon({ type, size = 14 }: { type: WfStep['type']; size?: num
   return <Icon size={size} />
 }
 
-export const STEP_STATUS: Record<StepStatus, string> = {
-  pending: '等待',
-  running: '执行中',
-  done: '完成',
-  error: '失败',
-  skipped: '跳过',
-  canceled: '终止',
-}
+export const STEP_STATUS: Record<StepStatus, string> = C.graph.stepStatus
 
 const HEADER = 48
 const ROW = 32
@@ -366,7 +359,7 @@ export function NodeCanvas({
   function connect(a: Socket, b: Socket) {
     const match = pair(a, b)
     if (!match) {
-      toast('请选择匹配的输入和输出端口', 'err')
+      toast(C.graph.canvas.portMismatch, 'err')
       return
     }
     const { input, source } = match
@@ -499,8 +492,7 @@ export function NodeCanvas({
         data-connected={connected}
         data-candidate={activeSocket && !!pair(activeSocket, s)}
         aria-pressed={!!activeSocket && same(activeSocket, s)}
-        aria-label={`${nodeName(nodes.get(s.step)!)} · ${label}${output ? '输出' : '输入'}`}
-        title={readOnly ? `模板引用 · ${s.source}` : s.source ? `${connected ? '来源 · ' : '来源不可用 · '}${(source && source.name) || s.source}` : label}
+        aria-label={C.graph.canvas.portAria(nodeName(nodes.get(s.step)!), label, output)}
         onKeyDown={e => {
           if (s.source && (e.key === 'Delete' || e.key === 'Backspace')) {
             e.preventDefault()
@@ -567,8 +559,7 @@ export function NodeCanvas({
               key={item.type}
               data-tool={item.type}
               disabled={disabled || wf.steps.length >= 32}
-              title={`${item.hint} · 拖入画布或点击添加`}
-              aria-label={`添加${item.label}`}
+              aria-label={C.graph.canvas.addStepAria(item.label)}
               onPointerDown={e => start(e, { kind: 'tool', item })}
               onClick={e => {
                 if (!e.detail || !suppressClick.current) add(item)
@@ -659,7 +650,6 @@ export function NodeCanvas({
                     className="graph-handle"
                     type="button"
                     aria-pressed={step.id === selected}
-                    title="拖动或按 Shift + 方向键移动。按 Enter 查看步骤详情。"
                     aria-label={C.board.selectNode(nodeName(step))}
                     onPointerDown={e => {
                       start(e, { kind: 'node', id: step.id, origin: point })
@@ -704,8 +694,7 @@ export function NodeCanvas({
                             type="button"
                             className="graph-unplug"
                             disabled={disabled}
-                            title={`断开 ${s.source}`}
-                            aria-label={`断开 ${s.source} → ${step.name} · ${s.label}`}
+                            aria-label={C.graph.canvas.unplugAria(s.source, step.name, s.label)}
                             onClick={() => unplug(s)}
                           >
                             <Unplug size={12} />
@@ -764,7 +753,7 @@ export function NodeCanvas({
       )}
       {activeSocket && (
         <div className="graph-link-status" role="status">
-          {activeSocket.field === 'output' ? '点选输入端口，或用方向键切换后按 Enter' : '点选输出端口，或用方向键切换后按 Enter'}
+          {activeSocket.field === 'output' ? C.graph.canvas.connectPickInput : C.graph.canvas.connectPickOutput}
           <button
             type="button"
             className="btn sm ghost"
@@ -774,7 +763,7 @@ export function NodeCanvas({
             }}
           >
             <X size={12} />
-            取消连线
+            {C.graph.canvas.cancelConnect}
           </button>
         </div>
       )}

@@ -506,7 +506,7 @@ export function useDraftWorkflow(
         toast(C.toast.saved, 'ok')
         return
       }
-      toast(`「${currentWf.name}」已开始运行`, 'ok')
+      toast(C.workspace.draftStartedToast(currentWf.name), 'ok')
     } catch (e) {
       await loadWf()
       toast(
@@ -516,7 +516,7 @@ export function useDraftWorkflow(
             ? errorCopy(e.code).text
             : e instanceof Error
               ? e.message
-              : (execute ? '启动工作流失败' : '保存草稿失败'),
+              : (execute ? C.workspace.draftStartFailed : C.workspace.draftSaveFailed),
         'err',
       )
     } finally {

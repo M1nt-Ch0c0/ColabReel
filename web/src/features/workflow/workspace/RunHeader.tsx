@@ -1,4 +1,4 @@
-import { ChevronRight, CircleAlert, Pause, Play, Save, Square } from 'lucide-react'
+import { ChevronRight, Pause, Play, Save, Square } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { api } from '../../../api/client'
 import type { WfRun } from '../../../api/types'
@@ -6,6 +6,7 @@ import { copyText, cx } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { expand, instant } from '../../../ui/motion'
 import { AGENT_COPY as C } from '../agentCopy'
+import { ConflictNotice } from '../ConflictBar'
 import type { RunAction } from '../WorkflowAssets'
 import { FinalCut } from './FinalCut'
 import { WorkflowDescription, type DescriptionEditMeta } from './WorkflowDescription'
@@ -56,7 +57,7 @@ export function RunHeader({
           <div className="run-title-main">
             <h2>{run.workflow.name}</h2>
             <span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span>
-            <span className="dim tabular">{done}/{run.workflow.steps.length} 步</span>
+            <span className="dim tabular">{C.workspace.stepProgress(done, run.workflow.steps.length)}</span>
           </div>
           {activeProgressText && (
             <span className="tag run tabular run-live-tag" role="status" title={activeProgressText}>
@@ -68,28 +69,28 @@ export function RunHeader({
           {configSave !== 'saved' && configSave !== 'conflict' && !running && (
             <button className="btn sm ghost" disabled={configSave === 'saving'} onClick={onFlush}>
               <Save size={13} />
-              {configSave === 'saving' ? '正在保存' : configSave === 'error' ? '重新保存' : '保存修改'}
+              {configSave === 'saving' ? C.workspace.saving : configSave === 'error' ? C.workspace.resave : C.workspace.saveChanges}
             </button>
           )}
-          <button className="btn sm ghost" onClick={onToggleLog}>日志 {run.logs.length}</button>
+          <button className="btn sm ghost" onClick={onToggleLog}>{C.workspace.logsCount(run.logs.length)}</button>
           <button className="btn sm ghost" onClick={onOpenSaveTpl} disabled={running}>
             <Save size={13} />
-            存为模板
+            {C.workspace.saveAsTemplate}
           </button>
           {running ? (
-            <button className="btn sm danger" onClick={() => onAct(() => api.wf.cancel(run.id), '已终止')}>
+            <button className="btn sm danger" onClick={() => onAct(() => api.wf.cancel(run.id), C.workspace.canceledToast)}>
               <Square size={13} />
-              终止
+              {C.workspace.cancelRun}
             </button>
           ) : run.status === 'paused' ? (
             <button className="btn sm primary" onClick={() => onAct(() => api.wf.resume(run.id, getRevision()))}>
               <Play size={13} />
-              继续
+              {C.workspace.resumeRun}
             </button>
           ) : (
-            <button className="btn sm primary" onClick={() => onAct(() => api.wf.start(run.id, undefined, false, getRevision()), '开始执行')}>
+            <button className="btn sm primary" onClick={() => onAct(() => api.wf.start(run.id, undefined, false, getRevision()), C.workspace.startToast)}>
               <Play size={13} />
-              {run.status === 'done' ? '重新运行' : hasPartialResume ? C.board.resumeRun : '运行'}
+              {run.status === 'done' ? C.workspace.rerun : hasPartialResume ? C.board.resumeRun : C.workspace.run}
             </button>
           )}
         </div>
@@ -112,11 +113,10 @@ export function RunHeader({
         <i style={{ width: `${(done / Math.max(1, run.workflow.steps.length)) * 100}%` }} />
       </div>
       {conflict && !running && (
-        <div className="conflict-bar" role="status">
-          <div className="warnbox">
-            <CircleAlert size={14} />
-            <span className="grow">{conflict.base ? C.conflict.runTitle : C.conflict.runTitleNoBase}</span>
-            <div className="conflict-actions">
+        <ConflictNotice
+          message={conflict.base ? C.conflict.runTitle : C.conflict.runTitleNoBase}
+          actions={
+            <>
               {conflict.base && (
                 <button type="button" className="btn sm primary" onClick={() => onResolveConflict('rebase')}>
                   {C.conflict.rebase}
@@ -128,16 +128,15 @@ export function RunHeader({
               <button type="button" className="btn sm ghost" onClick={() => onResolveConflict('discard')}>
                 {C.conflict.discard}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       )}
       {orphanedShotConflicts.length > 0 && !running && (
-        <div className="conflict-bar" role="status">
-          <div className="warnbox">
-            <CircleAlert size={14} />
-            <span className="grow">{C.conflict.orphanedRunTitle(orphanedShotConflicts.length)}</span>
-            <div className="conflict-actions">
+        <ConflictNotice
+          message={C.conflict.orphanedRunTitle(orphanedShotConflicts.length)}
+          actions={
+            <>
               <button
                 type="button"
                 className="btn sm"
@@ -152,9 +151,9 @@ export function RunHeader({
               <button type="button" className="btn sm ghost" onClick={onDismissOrphanedShots}>
                 {C.conflict.discardOrphaned}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       )}
       {run.status === 'paused' && run.pause_reason && (
         <div className="warnbox wf-review">

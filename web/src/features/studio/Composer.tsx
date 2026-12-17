@@ -16,7 +16,7 @@ import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { ResizeHandle } from '../../ui/ResizeHandle'
 import { HeldSession } from '../../ui/HeldSession'
 import { ComfyFields } from '../../ui/ComfyFields'
-import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
+import { FramePresets, SamplingFields, SizePresets, VideoModes, videoWindowSeconds } from '../../ui/GenerationFields'
 import { NamePrompt } from '../../ui/NamePrompt'
 import { AutoOffloadBadge, OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
@@ -610,7 +610,7 @@ function VideoRefBoard() {
   const task = useStore(s => s.draft.videoTask)
   const frames = useStore(s => s.draft.frames)
   const maxFrames = useStore(s => s.cfg?.limits.frames_max ?? 345)
-  const windowSeconds = (5 + 17 * Math.ceil((Math.min(frames, maxFrames) - 5) / 17)) / 24
+  const windowSeconds = videoWindowSeconds(frames, maxFrames)
   const maxMB = useStore(s => s.cfg?.limits.video_upload_max_mb ?? 64)
   const open = useStore(s => s.openSheet)
   const busy = useStore(s => s.videoRefBusy)

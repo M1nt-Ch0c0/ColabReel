@@ -1,5 +1,6 @@
 import { ArrowUpRight } from 'lucide-react'
-import { h3PrecisionOptions, type Engine, type H3Precision, type OffloadMode, type WfStep } from '../api/types'
+import { GENERATED_VIDEO_H3_PRECISIONS, GENERATED_VIDEO_OFFLOAD_MODES } from '../api/generatedCatalog'
+import type { Engine, H3Precision, OffloadMode, WfStep } from '../api/types'
 import autoOffloadMark from '../assets/autooffload.svg'
 import { cx } from '../lib/util'
 import { useStore } from '../store/store'
@@ -42,8 +43,10 @@ export function AutoOffloadBadge({ className }: { className?: string }) {
 
 export function OffloadField(props: Props) {
   const video = props.kind === 'video'
-  const modeLabel = useStore(s => video ? s.cfg?.video_offload_modes.find(o => o.id === props.mode)?.label : undefined)
+  const cfg = useStore(s => s.cfg)
   if (!video) return null
+  const modeLabel = (cfg?.video_offload_modes ?? GENERATED_VIDEO_OFFLOAD_MODES).find(o => o.id === props.mode)?.label
+  const precisionLabel = (cfg?.video_h3_precisions ?? GENERATED_VIDEO_H3_PRECISIONS).find(o => o.id === props.precision)?.label
   const automatic = props.mode === 'auto' && (props.precision === 'bf16' || props.precision === 'auto_int8')
   const quantOn = props.precision === 'auto_int8'
   return (
@@ -65,7 +68,7 @@ export function OffloadField(props: Props) {
       ) : (
         <>
           <p className="help">
-            沿用已保存的设置 · {modeLabel ?? props.mode}卸载 · {h3PrecisionOptions.find(([id]) => id === props.precision)?.[1] ?? props.precision}
+            沿用已保存的设置 · {modeLabel ?? props.mode}卸载 · {precisionLabel ?? props.precision}
           </p>
           <button type="button" className="btn sm" disabled={props.disabled} onClick={() => props.onChange('bf16')}>
             改用自动规划（原精度）
@@ -74,8 +77,4 @@ export function OffloadField(props: Props) {
       )}
     </div>
   )
-}
-
-export function VideoOffloadField(props: VideoProps) {
-  return <OffloadField kind="video" {...props} />
 }

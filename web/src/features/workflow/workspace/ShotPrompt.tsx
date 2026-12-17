@@ -1,7 +1,7 @@
-import { CircleAlert } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { AGENT_COPY as C, PROPOSAL_FIELD_LABELS } from '../agentCopy'
+import { ConflictNotice } from '../ConflictBar'
 import { outputKey, type EditablePrompt, type OutputEditor, type OutputShot } from './workflowTypes'
 
 export function ShotPrompt({ stepId, shot, n, field, disabled, editor }: {
@@ -55,11 +55,10 @@ export function ShotPrompt({ stepId, shot, n, field, disabled, editor }: {
         }}
       />
       {conflict && (
-        <div className="conflict-bar" role="status">
-          <div className="warnbox">
-            <CircleAlert size={14} />
-            <span className="grow">{C.conflict.shotTitle}</span>
-            <div className="conflict-actions">
+        <ConflictNotice
+          message={C.conflict.shotTitle}
+          actions={
+            <>
               <button
                 type="button"
                 className="btn sm primary"
@@ -76,9 +75,9 @@ export function ShotPrompt({ stepId, shot, n, field, disabled, editor }: {
               >
                 {C.conflict.useRemote}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       )}
     </>
   )

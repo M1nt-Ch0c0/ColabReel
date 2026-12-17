@@ -1074,35 +1074,14 @@ def test_a07_workbench_motion_spec(architecture):
                         )
 
     # Workflow components: directory-default across web/src/features/workflow/**/*.{ts,tsx}
-    # (excluding agentCopy.ts and frozen legacy exemptions). Every new file is enforced automatically.
-    legacy_workflow_copy_exemptions = frozenset({
-        "web/src/features/workflow/NodeCanvas.tsx",
-        "web/src/features/workflow/NodeFields.tsx",
-        "web/src/features/workflow/WorkflowAssets.tsx",
-        "web/src/features/workflow/workflowGraph.ts",
-        "web/src/features/workflow/workspace/DraftCanvas.tsx",
-        "web/src/features/workflow/workspace/FinalCut.tsx",
-        "web/src/features/workflow/workspace/RunCanvas.tsx",
-        "web/src/features/workflow/workspace/RunHeader.tsx",
-        "web/src/features/workflow/workspace/StepCard.tsx",
-        "web/src/features/workflow/workspace/WorkflowSidebar.tsx",
-        "web/src/features/workflow/workspace/useDraftWorkflow.ts",
-        "web/src/features/workflow/workspace/useRunEditor.ts",
-        "web/src/features/workflow/workspace/useWorkflowNavigation.ts",
-        "web/src/features/workflow/workspace/useWorkflowRunPolling.ts",
-        "web/src/features/workflow/workspace/workflowTypes.ts",
-    })
-    for rel in sorted(legacy_workflow_copy_exemptions):
-        if not (ROOT / rel).is_file():
-            violations.append(f"A07 stale workflow copy exemption (file removed): {rel}")
-
+    # (excluding agentCopy.ts). Zero legacy exemptions remain; every file is enforced automatically.
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
     literal_title_re = re.compile(r"""\btitle=\s*(?:\{\s*)?['"`]""")
     for p, cleaned in architecture["web_cleaned"].items():
         rel = p.relative_to(ROOT).as_posix()
         if not rel.startswith("web/src/features/workflow/"):
             continue
-        if rel == "web/src/features/workflow/agentCopy.ts" or rel in legacy_workflow_copy_exemptions:
+        if rel == "web/src/features/workflow/agentCopy.ts":
             continue
         for m in cjk_re.finditer(cleaned):
             lineno = _line_no(cleaned, m.start())

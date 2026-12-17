@@ -5,20 +5,24 @@ import './stage.css'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { Brush, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, Download, Expand, Film, Frame, Images, PenLine, GitCompare, ImageIcon, RefreshCw, Scissors, Star, Trash2, Workflow, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { GENERATED_VIDEO_WORKFLOWS } from '../../api/generatedCatalog'
 import { api, ApiError, media } from '../../api/client'
 import { videoOffloadMode } from '../../api/types'
 import type { EditMask, Job, Round, VideoWorkflow } from '../../api/types'
 import { normalizeVideoModel } from '../../lib/hfLinks'
 import { ago, clock, cx, now, ratio, rid } from '../../lib/util'
 import { comfyDraftFields, useStore } from '../../store/store'
+import { alignVideoFrames, VIDEO_FPS } from '../../ui/GenerationFields'
 import { fade, instant } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
 import { useConfirm, useTick } from '../../ui/Overlay'
 import { ProgressiveImage } from '../../ui/ProgressiveImage'
 
+export { alignVideoFrames }
+
 const STAGES: [Job['stage'], string][] = [['provisioning', '申请实例'], ['uploading', '上传参数'], ['generating', '采样'], ['downloading', '回传']]
 const EMPTY_QUEUE: Job[] = []
-const VALID_VIDEO_WORKFLOWS = new Set<VideoWorkflow>(['t2va', 'fl2va', 'ref2va'])
+const VALID_VIDEO_WORKFLOWS = new Set<VideoWorkflow>(GENERATED_VIDEO_WORKFLOWS.map(w => w.id))
 const prefetchedUrls = new Set<string>()
 let reuseRequestSeq = 0
 
@@ -31,13 +35,6 @@ function prefetchImageUrl(url: string) {
   prefetchedUrls.add(url)
   const img = new Image()
   img.src = url
-}
-
-export function alignVideoFrames(n: number, framesMin: number, framesMax: number): number {
-  const minAligned = 5 + 17 * Math.ceil((framesMin - 5) / 17)
-  const maxAligned = 5 + 17 * Math.floor((framesMax - 5) / 17)
-  const clamped = Math.min(maxAligned, Math.max(minAligned, n))
-  return Math.min(maxAligned, Math.max(minAligned, 5 + 17 * Math.ceil((clamped - 5) / 17)))
 }
 
 export function Stage() {
@@ -522,7 +519,7 @@ function ActionBar({ round }: { round: Round }) {
     const fit = (n: number) => Math.max(sizeMin, Math.min(sizeMax, roundHalfToEven(n * scale / sizeStep) * sizeStep))
     const rawFrames = round.num_frames
       ? alignVideoFrames(round.num_frames, framesMin, framesMax)
-      : (round.media_duration_s ? alignVideoFrames(round.media_duration_s * 24, framesMin, framesMax) : 0)
+      : (round.media_duration_s ? alignVideoFrames(round.media_duration_s * VIDEO_FPS, framesMin, framesMax) : 0)
     patch({
       workflow: 'ref2va',
       videoTask,
