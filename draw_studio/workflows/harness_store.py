@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     preview TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 0,
     background INTEGER NOT NULL DEFAULT 0,
+    dsh_session_id TEXT,
     updated_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -304,7 +305,10 @@ class HarnessStore:
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
-            self._ensure_columns("agent_sessions", {"background": "INTEGER NOT NULL DEFAULT 0"})
+            self._ensure_columns("agent_sessions", {
+                "background": "INTEGER NOT NULL DEFAULT 0",
+                "dsh_session_id": "TEXT",
+            })
             self._ensure_columns("operations", {
                 "cancel_reason": "TEXT",
                 "retry_once": "INTEGER NOT NULL DEFAULT 0",
@@ -871,6 +875,25 @@ class HarnessStore:
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row) if row else None
 
+    def resolve_dsh_session_id(self, key: str) -> str:
+        """Return the host DSH session ID bound to `key` (defaults to `key` for non-forked sessions)."""
+        with self.transaction() as db:
+            row = db.execute("SELECT dsh_session_id FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        dsh_id = row["dsh_session_id"] if row is not None else None
+        return dsh_id if isinstance(dsh_id, str) and dsh_id else key
+
+    def dsh_session_ids_for_scope(self, scope: str) -> list[str]:
+        """Return every host DSH session ID bound to `scope` via `scope` or `run_id`."""
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT key, dsh_session_id FROM agent_sessions WHERE scope = ? OR run_id = ?",
+                (scope, scope),
+            ).fetchall()
+        return list(dict.fromkeys(
+            (row["dsh_session_id"] if isinstance(row["dsh_session_id"], str) and row["dsh_session_id"] else row["key"])
+            for row in rows
+        ))
+
     def session_keys_for_run(self, run_id: str) -> list[str]:
         """Return every session key bound to `run_id` via `scope` or `run_id`, with no row cap."""
         with self.transaction() as db:
@@ -947,9 +970,14 @@ class HarnessStore:
         preferred_key: str | None = None,
         activate: bool = True,
         background: bool = False,
+        message_count: int = 0,
+        preview: str = "",
+        dsh_session_id: str | None = None,
     ) -> dict:
         ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
+        clean_dsh_id = dsh_session_id.strip() if isinstance(dsh_session_id, str) and dsh_session_id.strip() else None
+        clean_preview = plain_preview(preview)
         with self.transaction() as db:
             existing_for_scope = db.execute(
                 "SELECT COUNT(*) FROM agent_sessions WHERE scope = ?",
@@ -971,10 +999,11 @@ class HarnessStore:
             if activate:
                 db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (scope,))
             db.execute(
-                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?)
-                   ON CONFLICT(key) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at""",
-                (key, scope, (title or "")[:80], ws, run_id, 1 if activate else 0, 1 if background else 0, now, now),
+                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, dsh_session_id, updated_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at,
+                       dsh_session_id = COALESCE(agent_sessions.dsh_session_id, excluded.dsh_session_id)""",
+                (key, scope, (title or "")[:80], ws, run_id, max(0, int(message_count)), clean_preview, 1 if activate else 0, 1 if background else 0, clean_dsh_id, now, now),
             )
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)
@@ -1024,9 +1053,11 @@ class HarnessStore:
         activate: bool = True,
         background: bool = False,
         create_if_missing: bool = True,
+        dsh_session_id: str | None = None,
     ) -> dict | None:
         ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
+        clean_dsh_id = dsh_session_id.strip() if isinstance(dsh_session_id, str) and dsh_session_id.strip() else None
         with self.transaction() as db:
             existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
             if existing is None and not create_if_missing:
@@ -1038,9 +1069,9 @@ class HarnessStore:
                 clean_title = (title or "").strip()[:48]
                 clean_preview = plain_preview(preview)
                 db.execute(
-                    """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (key, scope, clean_title, ws, run_id, 1 if increment_count else 0, clean_preview, 1 if activate else 0, 1 if background else 0, now, now),
+                    """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, dsh_session_id, updated_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, scope, clean_title, ws, run_id, 1 if increment_count else 0, clean_preview, 1 if activate else 0, 1 if background else 0, clean_dsh_id, now, now),
                 )
             else:
                 new_title = existing["title"] or ((title or "").strip()[:48])
@@ -1049,10 +1080,11 @@ class HarnessStore:
                 db.execute(
                     """UPDATE agent_sessions
                        SET title = ?, preview = ?, message_count = ?, run_id = COALESCE(run_id, ?),
+                           dsh_session_id = COALESCE(dsh_session_id, ?),
                            active = CASE WHEN ? THEN 1 ELSE active END,
                            updated_at = ?
                        WHERE key = ?""",
-                    (new_title, new_preview, new_count, run_id, 1 if activate else 0, now, key),
+                    (new_title, new_preview, new_count, run_id, clean_dsh_id, 1 if activate else 0, now, key),
                 )
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)

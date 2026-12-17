@@ -20,7 +20,7 @@ from pathlib import Path
 from ..logs import redact_secrets
 from . import harness_paths
 from .agent_tools import EditorTools
-from .chat_images import prune_images, save_images
+from .chat_images import image_folder, prune_images, save_images
 from .composer_sessions import stage_composer
 from .dsh_daemon import TURN_IDLE_SECONDS
 from .harness_errors import HarnessError, host_disconnected_error
@@ -116,6 +116,127 @@ def _remember(root, key, exchange):
         json.dumps(rows, ensure_ascii=False),
     )
     prune_images(root, key, rows, history_loaded=True)
+
+
+_FORKED_EXCHANGE_KEEP_FIELDS = (
+    "id",
+    "user",
+    "answer",
+    "tools",
+    "state",
+    "attachments",
+    "command",
+    "questions",
+    "created_run_id",
+    "error_code",
+    "error_reason",
+    "direct",
+    "instructions",
+)
+
+
+def _sanitize_forked_exchange(row: dict) -> dict:
+    clean = {k: row[k] for k in _FORKED_EXCHANGE_KEEP_FIELDS if k in row}
+    clean["tools"] = [dict(tool) for tool in row.get("tools", ()) if isinstance(tool, dict)]
+    if isinstance(row.get("attachments"), list):
+        clean["attachments"] = [dict(att) for att in row["attachments"] if isinstance(att, dict)]
+    if isinstance(row.get("questions"), list):
+        clean["questions"] = [dict(q) for q in row["questions"] if isinstance(q, dict)]
+    return clean
+
+
+def _write_copied_conversation(root, source_key: str, target_key: str, rows: list[dict]) -> None:
+    copied = rows[-24:]
+    directory = harness_paths.private_dir(harness_paths.profile_home(root) / "conversations") / target_key
+    harness_paths.private_dir(directory)
+    src_images = image_folder(root, source_key)
+    dst_images: Path | None = None
+    for row in copied:
+        for att in row.get("attachments", ()):
+            if not isinstance(att, dict) or not isinstance(att.get("id"), str):
+                continue
+            src_file = src_images / att["id"]
+            if not src_file.is_file():
+                continue
+            if dst_images is None:
+                dst_images = harness_paths.private_dir(image_folder(root, target_key))
+            dst_file = dst_images / att["id"]
+            if not dst_file.exists():
+                harness_paths.write_private_bytes(dst_file, src_file.read_bytes())
+    harness_paths.write_private(
+        directory / "recent.json",
+        json.dumps(copied, ensure_ascii=False),
+    )
+    prune_images(root, target_key, copied, history_loaded=True)
+
+
+def _fork_session_to_created_run(
+    runtime,
+    *,
+    source_key: str,
+    source_dsh_session_id: str,
+    created_run_id: str,
+    prompt_title: str,
+    preview_text: str,
+) -> str | None:
+    """Fork the host DSH session (unlocked, post-turn) and persist a continuable session for `created_run_id`."""
+    store = getattr(runtime, "harness_store", None)
+    workflows = getattr(runtime, "workflows", None)
+    if store is None or workflows is None:
+        return None
+    created_run = workflows.get_run(created_run_id)
+    if not created_run:
+        return None
+    fallback_title = prompt_title or str((created_run.get("workflow") or {}).get("name") or "")[:48]
+
+    with runtime.harness_sessions.finalization_gate(source_key):
+        source_rows = [
+            _sanitize_forked_exchange(r)
+            for r in recent_exchanges(runtime.root, source_key)
+            if not r.get("background")
+        ]
+    if not source_rows:
+        return None
+
+    dsh = getattr(runtime, "dsh", None)
+    fork_fn = getattr(dsh, "fork_session", None)
+    forked_dsh_id: str | None = None
+    if callable(fork_fn):
+        try:
+            forked_dsh_id = fork_fn(source_dsh_session_id)
+        except Exception as exc:
+            log.warning("Host session fork failed for %s (%s)", source_dsh_session_id, type(exc).__name__)
+            forked_dsh_id = None
+
+    committed = False
+    target_key: str | None = None
+    try:
+        with runtime.harness_sessions.reserve_scope(created_run_id):
+            if not workflows.get_run(created_run_id):
+                return None
+            forked_session = store.create_session(
+                scope=created_run_id,
+                workspace="workflow",
+                run_id=created_run_id,
+                title=fallback_title,
+                activate=True,
+                message_count=len(source_rows),
+                preview=preview_text,
+                dsh_session_id=forked_dsh_id,
+            )
+            target_key = forked_session["key"]
+            with runtime.harness_sessions.finalization_gate(target_key):
+                _write_copied_conversation(runtime.root, source_key, target_key, source_rows)
+            committed = True
+    except Exception as exc:
+        log.warning("Could not persist forked session for run %s (%s)", created_run_id, type(exc).__name__)
+    finally:
+        if not committed and forked_dsh_id and dsh is not None:
+            try:
+                dsh.forget(forked_dsh_id)
+            except Exception:
+                log.debug("Cleanup forget skipped for uncommitted fork %s", forked_dsh_id)
+    return target_key if committed else None
 
 
 def _history(rows):
@@ -603,7 +724,8 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
                         conversation.on_progress(model, chars)
 
             idle_seconds = min(float(timeout), TURN_IDLE_SECONDS) if conversation.parallel_step else float(timeout)
-            answer = runtime.dsh.run_turn(editor, key, turn_id, text + "\n\n写作要求\n" + guide,
+            dsh_session_id = store.resolve_dsh_session_id(key)
+            answer = runtime.dsh.run_turn(editor, dsh_session_id, turn_id, text + "\n\n写作要求\n" + guide,
                                           prior, on_event, cancel, images=images, timeout_seconds=idle_seconds,
                                           # Nested prompt rewrites keep a fixed cap; parallel workflow steps
                                           # retain the idle window while allowing their own total timeout ceiling.
@@ -750,10 +872,16 @@ async def turn_events(
                 raise HarnessError("draft_already_saved", details={"run_id": draft_check_key})
         if not runtime.harness_sessions.can_persist(lease):
             raise HarnessError("session_busy")
-        return resolved
+        store = getattr(runtime, "harness_store", None)
+        resolved_dsh_sid = (
+            store.resolve_dsh_session_id(conversation_key)
+            if conversation_key and store is not None
+            else session_key
+        )
+        return (*resolved, resolved_dsh_sid)
 
     try:
-        dsh_provider, dsh_model, display_model, secrets_tuple = await asyncio.to_thread(_validate_and_resolve_turn)
+        dsh_provider, dsh_model, display_model, secrets_tuple, dsh_session_id = await asyncio.to_thread(_validate_and_resolve_turn)
     except HarnessError as exc:
         runtime.harness_sessions.clear_turn(lease)
         yield _error_event(exc)
@@ -867,7 +995,7 @@ async def turn_events(
 
             answer = runtime.dsh.run_turn(
                 editor,
-                session_key,
+                dsh_session_id,
                 exchange_id,
                 prompt,
                 prior,
@@ -989,16 +1117,20 @@ async def turn_events(
                         ]
                     if getattr(editor, "created_run_id", None):
                         row["created_run_id"] = editor.created_run_id
+                    persisted_source = False
+                    persisted_scope = eff_scope
                     try:
                         with runtime.harness_sessions.finalization_gate(conversation_key):
                             if runtime.harness_sessions.can_persist(lease):
                                 _remember(runtime.root, conversation_key, row)
+                                persisted_source = True
                                 if row.get("attachments"):
                                     result["attachments"] = row["attachments"]
                                 store = getattr(runtime, "harness_store", None)
                                 if store is not None:
                                     with runtime.harness_sessions.lock:
                                         target_scope = lease.scope
+                                    persisted_scope = target_scope
                                     target_run_id = editor.run_id or getattr(editor, "promoted_run_id", None)
                                     preview_arg = row["answer"] if (result["type"] == "done" or row["answer"]) else None
                                     touched = store.touch_session(
@@ -1009,6 +1141,20 @@ async def turn_events(
                                     emit({"type": "session", "key": conversation_key, "title": touched["title"]})
                     except Exception as exc:
                         runtime.log(f"助手对话记录保存失败 ({type(exc).__name__})")
+                    created_run_for_handoff = getattr(editor, "created_run_id", None)
+                    if (
+                        persisted_source
+                        and created_run_for_handoff
+                        and created_run_for_handoff != persisted_scope
+                    ):
+                        _fork_session_to_created_run(
+                            runtime,
+                            source_key=conversation_key,
+                            source_dsh_session_id=dsh_session_id,
+                            created_run_id=created_run_for_handoff,
+                            prompt_title=prompt.strip()[:48],
+                            preview_text=row["answer"],
+                        )
                 if metrics is not None:
                     try:
                         metrics.finish(result.get("code"))

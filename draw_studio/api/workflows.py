@@ -656,10 +656,11 @@ def delete_agent_conversation(key: str, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
     with s.harness_sessions.deletion_guard((key,)):
+        dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
         s.harness_sessions.forget(s.root, key)
         active = s.harness_store.delete_session(key)
     if getattr(s, "dsh", None) is not None:
-        s.dsh.forget(key)
+        s.dsh.forget(dsh_session_id)
     return {"deleted": True, "next_active": _hydrate_session(s, active) if active else None}
 
 
@@ -669,7 +670,8 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
         raise HarnessError("invalid_argument")
     stopped = s.harness_sessions.interrupt(key, body.turn_id)
     if stopped and getattr(s, "dsh", None) is not None:
-        s.dsh.stop_turn(key)
+        dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
+        s.dsh.stop_turn(dsh_session_id)
     return {"stopped": stopped}
 
 
@@ -677,8 +679,9 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
 def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
+    dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
     return s.dsh.answer_question(
-        key,
+        dsh_session_id,
         body.turn_id,
         body.request_id,
         [answer.model_dump(exclude_none=True) for answer in body.answers],
@@ -992,6 +995,7 @@ def delete_run(run_id: str, s: State) -> responses.Ok:
 
     scope_keys = _owned_guard_keys()
     forget_keys: list[str] = []
+    dsh_forget_ids: list[str] = []
     for _ in range(3):
         with s.harness_sessions.deletion_guard(scope_keys):
             latest_keys = _owned_guard_keys()
@@ -1000,6 +1004,7 @@ def delete_run(run_id: str, s: State) -> responses.Ok:
                 continue
             if not s.workflows.delete_run(run_id):
                 raise HTTPException(404, "工作流运行记录不存在")
+            dsh_forget_ids = s.harness_store.dsh_session_ids_for_scope(run_id)
             forget_keys = s.harness_store.delete_scope_sessions(run_id)
             for key in forget_keys:
                 s.harness_sessions.forget(s.root, key)
@@ -1008,7 +1013,7 @@ def delete_run(run_id: str, s: State) -> responses.Ok:
         raise HarnessError("session_busy")
     dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
     if dsh_forget is not None:
-        for key in forget_keys:
+        for key in list(dict.fromkeys([*forget_keys, *dsh_forget_ids])):
             dsh_forget(key)
     return {"ok": True}
 

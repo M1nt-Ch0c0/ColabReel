@@ -1209,6 +1209,27 @@ class DshBridge:
                         self._pending_stops.add(session_id)
             return False
 
+    def fork_session(self, session_id: str, *, at_seq: int | None = None) -> str | None:
+        _ensure_not_in_event_loop("DshBridge.fork_session")
+        if not self.connected:
+            return None
+        payload: dict[str, Any] = {"session_id": session_id}
+        if at_seq is not None:
+            payload["at_seq"] = at_seq
+        try:
+            res = self._call_ws("fork", payload, timeout=15.0)
+        except HarnessError as exc:
+            log.debug("Host fork skipped for %s (%s)", session_id, exc.code)
+            return None
+        if not res.get("ok"):
+            log.debug("Host fork rejected for %s (%s)", session_id, res.get("code") or res.get("error"))
+            return None
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        child_id = data.get("session_id")
+        if isinstance(child_id, str) and child_id.strip():
+            return child_id.strip()
+        return None
+
     def forget(self, session_id: str) -> None:
         self._bridge.forget_ephemeral(session_id)
         if not self.connected:
