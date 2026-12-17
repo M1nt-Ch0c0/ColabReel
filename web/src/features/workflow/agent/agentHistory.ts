@@ -159,6 +159,9 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.fresh === b.fresh
     && a.staleDismissed === b.staleDismissed
     && a.error_code === b.error_code
+    && a.error_reason === b.error_reason
+    && a.base_revision === b.base_revision
+    && !!a.editor === !!b.editor
     && a.applied === b.applied
     && a.editorToken === b.editorToken
     && a.created_run_id === b.created_run_id
@@ -173,6 +176,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.error?.reason === b.error?.reason
     && a.error?.runId === b.error?.runId
     && a.error?.unsaved === b.error?.unsaved
+    && a.error?.disconnectedAtSeq === b.error?.disconnectedAtSeq
     && sameCommand(a.command, b.command)
     && sameStringList(a.operation_ids, b.operation_ids)
     && sameStringList(a.dismissedProposalIds, b.dismissedProposalIds)
@@ -290,6 +294,7 @@ export function mergeHistory(
     const preserveActiveWorking = (isActivelyStreaming && own?.state === 'working')
       || (!!own?.fresh && row.state === 'working')
 
+    const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
     let merged: Exchange
     if (
       own && !reconcileTurnIds?.has(row.id) && (
@@ -301,14 +306,17 @@ export function mergeHistory(
     ) {
       merged = {
         ...own,
+        error_reason: own.error_reason ?? row.error_reason,
+        editor: locallyRecovered ? null : (row.editor ?? own.editor),
+        base_revision: row.base_revision ?? own.base_revision,
         attachments: row.attachments?.length ? row.attachments : own.attachments,
         proposals,
         operation_ids,
         created_run_id: own.created_run_id ?? row.created_run_id,
-        editor_saved: row.editor_saved ?? own.editor_saved,
-        editor_conflict: row.editor_conflict ?? own.editor_conflict,
+        editor_saved: locallyRecovered ? true : (row.editor_saved ?? own.editor_saved),
+        editor_conflict: locallyRecovered ? false : (row.editor_conflict ?? own.editor_conflict),
         editor_revision: row.editor_revision ?? own.editor_revision,
-        editor_error_code: row.editor_error_code ?? own.editor_error_code,
+        editor_error_code: locallyRecovered ? null : (row.editor_error_code ?? own.editor_error_code),
         questions: ((own.fresh || isActivelyStreaming) && own.state === 'working' && !serverIsTerminal)
           ? own.questions
           : (questions ?? own.questions),
@@ -316,6 +324,7 @@ export function mergeHistory(
     } else {
       merged = normalizeExchangeEditorOutcome({
         ...row,
+        ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
         fresh: serverIsTerminal ? false : own?.fresh,
         command: own?.command,
@@ -323,6 +332,9 @@ export function mergeHistory(
         applied: own?.applied,
         action: own?.action,
         editorToken: own?.editorToken,
+        error: own?.error?.disconnectedAtSeq !== undefined && row.state === 'error'
+          ? { ...own.error, code: own.error.code ?? row.error_code ?? undefined, reason: own.error.reason ?? row.error_reason ?? undefined }
+          : undefined,
         proposals,
         created_run_id: own?.created_run_id ?? row.created_run_id,
         dismissedProposalIds: own?.dismissedProposalIds,

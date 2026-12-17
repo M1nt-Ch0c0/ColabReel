@@ -2031,6 +2031,8 @@ export interface components {
             attachments?: components["schemas"]["ChatImageRef"][];
             /** Created Run Id */
             created_run_id?: string | null;
+            /** Base Revision */
+            base_revision?: string | null;
             /** Editor Saved */
             editor_saved?: boolean | null;
             /** Editor Conflict */
@@ -2110,6 +2112,8 @@ export interface components {
             running?: boolean;
             /** Run Id */
             run_id?: string | null;
+            /** Workflow Name */
+            workflow_name?: string | null;
             /**
              * Active Operations
              * @default 0
@@ -3030,6 +3034,16 @@ export interface components {
              * @default
              */
             plugin_version?: string;
+            /**
+             * Min Plugin Version
+             * @default
+             */
+            min_plugin_version?: string;
+            /**
+             * Plugin Outdated
+             * @default false
+             */
+            plugin_outdated?: boolean;
             /**
              * Bridge Token
              * @default
@@ -5690,6 +5704,8 @@ export interface components {
             attachments?: components["schemas"]["ChatImageRef"][];
             /** Created Run Id */
             created_run_id?: string | null;
+            /** Base Revision */
+            base_revision?: string | null;
             /** Editor Saved */
             editor_saved?: boolean | null;
             /** Editor Conflict */
@@ -5709,6 +5725,8 @@ export interface components {
             images?: string[];
             /** Error Code */
             error_code?: ("invalid_argument" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "state_conflict" | "gone" | "payload_too_large" | "range_not_satisfiable" | "rate_limited" | "internal_error" | "upstream_error" | "service_unavailable" | "media_invalid" | "model_unconfigured" | "colab_unauthed" | "tool_limit_reached" | "revision_conflict" | "shot_conflict" | "busy" | "session_busy" | "running_locked" | "draft_already_saved" | "host_disconnected" | "plugin_unavailable" | "approval_required" | "queue_full" | "model_error" | "turn_timeout" | "turn_stopped") | null;
+            /** Error Reason */
+            error_reason?: string | null;
             /** Step Id */
             step_id?: string | null;
             /**
@@ -5910,6 +5928,11 @@ export interface components {
              * @enum {string}
              */
             offload_mode: "auto" | "component" | "group" | "none";
+            /**
+             * H3 Precision
+             * @enum {string}
+             */
+            h3_precision: "bf16" | "int8_encoder" | "int8_denoiser" | "int8_both" | "auto_int8";
             /** Model */
             model: string;
         } & {
@@ -6422,6 +6445,38 @@ export interface components {
              */
             reason?: string | null;
             /**
+             * Editor
+             * @default null
+             */
+            editor?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Base Revision
+             * @default null
+             */
+            base_revision?: string | null;
+            /**
+             * Editor Saved
+             * @default null
+             */
+            editor_saved?: boolean | null;
+            /**
+             * Editor Conflict
+             * @default null
+             */
+            editor_conflict?: boolean | null;
+            /**
+             * Editor Revision
+             * @default null
+             */
+            editor_revision?: string | null;
+            /**
+             * Editor Error Code
+             * @default null
+             */
+            editor_error_code?: ("invalid_argument" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "state_conflict" | "gone" | "payload_too_large" | "range_not_satisfiable" | "rate_limited" | "internal_error" | "upstream_error" | "service_unavailable" | "media_invalid" | "model_unconfigured" | "colab_unauthed" | "tool_limit_reached" | "revision_conflict" | "shot_conflict" | "busy" | "session_busy" | "running_locked" | "draft_already_saved" | "host_disconnected" | "plugin_unavailable" | "approval_required" | "queue_full" | "model_error" | "turn_timeout" | "turn_stopped") | null;
+            /**
              * Attachments
              * @default null
              */
@@ -6633,6 +6688,11 @@ export interface components {
              * @default null
              */
             created_run_id?: string | null;
+            /**
+             * Promoted Run Id
+             * @default null
+             */
+            promoted_run_id?: string | null;
             /**
              * Open Run Id
              * @default null

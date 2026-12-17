@@ -1,6 +1,7 @@
 """Workflow editor revisions, mutation operations, validation, and run-asset helpers."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 from datetime import datetime
 import hashlib
@@ -11,7 +12,7 @@ from typing import Any
 import uuid
 
 from ..gallery import Store
-from ..generation.catalog import LIMITS
+from ..generation.catalog import LIMITS, VIDEO_FPS, align_h3_frames, is_h3_frames_aligned
 from ..generation.parameters import normalize_loras, validate_video_model
 from ..logs import redact_secrets
 from . import creative_service as creative
@@ -30,6 +31,17 @@ from .definitions import (
 from .graph import INFRA_CONFIG_FIELDS, SOURCE_TYPES, TEMPLATE_FIELDS, WorkflowGraph, disconnect_source
 from .harness_errors import HarnessError, invalid_argument
 from .tool_schema import BOUNDS, CONFIG_OPTIONS, GPU_IDS, OPERATIONS, STEP_TYPES
+
+_STUDIO_SESSION_KEY_RE = re.compile(r"(?:wr_[A-Za-z0-9_-]{4,48}|(?:cr|as)_[a-f0-9]{32})")
+
+
+def _is_studio_session_key(key: str | None, store: Any) -> bool:
+    if not isinstance(key, str) or not key or key.startswith("once-"):
+        return False
+    if _STUDIO_SESSION_KEY_RE.fullmatch(key):
+        return True
+    get_session = getattr(store, "get_session", None)
+    return callable(get_session) and get_session(key) is not None
 
 
 def editor_value(record: dict) -> dict:
@@ -97,12 +109,20 @@ def _config_value(key: str, value: Any, default: Any, *, step_type: str = "", cu
         if not isinstance(value, str):
             raise ValueError("model 需要文本")
         return validate_video_model(value)
+    if key == "num_frames":
+        return creative.validate_h3_num_frames(_number(value, key, integer=True, bounds=BOUNDS.get(key)), "config.num_frames")
     if type(default) in (int, float):
         return _number(value, key, integer=type(default) is int, bounds=BOUNDS.get(key))
     if default is not None and type(value) is not type(default):
         raise ValueError(f"{key} 类型错误")
     if key in CONFIG_OPTIONS and value not in CONFIG_OPTIONS[key]:
-        raise ValueError(f"{key} 取值无效")
+        choices = ", ".join(sorted(CONFIG_OPTIONS[key]))
+        extra = "（界面「允许量化」开启对应 auto_int8，关闭对应 bf16）" if key == "h3_precision" else ""
+        raise invalid_argument(
+            f"{key} 取值无效，可选：{choices}{extra}",
+            f"config.{key}",
+            hint=f"请从合法取值中选择：{choices}{extra}",
+        )
     if key in ("video_round_id", "last_frame_round_id") and value and not Store.valid_id(value):
         raise ValueError(f"{key} 需要作品编号")
     if key in ("round_ids", "clip_round_ids") and not all(Store.valid_id(item) for item in value):
@@ -146,8 +166,15 @@ def apply_operation(editor: dict, op: dict) -> None:
     if kind == "set_topic":
         editor["topic"] = _text(op.get("text"), "主题", 2000, empty=True)
         return
+    if kind == "set_description":
+        if ("description" in op) == ("text" in op):
+            raise invalid_argument("set_description 需要提供 description 或 text 字段（二选一）", "description")
+        wf["description"] = _text(op["description"] if "description" in op else op["text"], "工作流简介", 400, empty=True)
+        return
     if kind == "rename_workflow":
         wf["name"] = _text(op.get("name"), "模板名称", 80)
+        if "description" in op:
+            wf["description"] = _text(op["description"], "工作流简介", 400, empty=True)
         return
     if not op.get("step_id"):
         raise invalid_argument(
@@ -217,7 +244,7 @@ def apply_operation(editor: dict, op: dict) -> None:
                 f"{', '.join(top_level)} 属于步骤顶层字段，请直接放在 operation 顶层（与 op/step_id 同级），例如 "
                 f'{{"op":"update_step","step_id":"{sid}","name":"新名称"}}，不要放在 config 内。'
                 if top_level
-                else f'请先调用 studio_list_nodes(step_type="{step["type"]}") 查看该节点允许的 config 参数。'
+                else f'请调用 studio_list_nodes({{"step_type": "{step["type"]}"}}) 或 studio_list_nodes({{}}) 查看允许的 config 参数。'
             )
             raise invalid_argument(
                 f"{sid} 的 config 含不支持的参数：{', '.join(unknown)}",
@@ -265,9 +292,11 @@ _new_definition = new_definition
 
 def validate_workflow(runtime: Any, run_id: str | None, workflow: dict) -> dict:
     steps = workflow["steps"]
+    step_by_id = {step["id"]: step for step in steps}
     variables = workflow.get("variables", {})
     graph = WorkflowGraph(steps)
     issues = [{k: v for k, v in issue.items() if k != "message"} for issue in graph.issues]
+    warnings: list[dict[str, Any]] = []
     disabled = {step["id"] for step in steps if not step["enabled"]}
     for step in steps:
         if not step["enabled"]:
@@ -308,12 +337,31 @@ def validate_workflow(runtime: Any, run_id: str | None, workflow: dict) -> dict:
         for filename in config.get("asset_files") or ():
             if not isinstance(filename, str) or not run_id or not runtime.workflows.asset_path(run_id, filename):
                 issues.append({"code": "media_invalid", "step_id": step["id"], "field": "asset_files"})
+        if step["type"] in ("h3_prompt", "video_gen") and "num_frames" in config:
+            nf = config.get("num_frames")
+            if not is_h3_frames_aligned(nf):
+                aligned = align_h3_frames(nf) if isinstance(nf, int) and not isinstance(nf, bool) else 124
+                issues.append({
+                    "code": "num_frames_unaligned", "step_id": step["id"], "field": "num_frames",
+                    "num_frames": nf, "aligned_frames": aligned, "aligned_duration_s": round(aligned / VIDEO_FPS, 2),
+                })
+        if step["type"] == "video_gen":
+            prompts_src = str(config.get("prompts_from") or "").strip()
+            upstream = step_by_id.get(prompts_src)
+            if upstream and upstream.get("enabled", True) and upstream.get("type") == "h3_prompt":
+                p_nf, v_nf = upstream["config"].get("num_frames"), config.get("num_frames")
+                if p_nf is not None and v_nf is not None and p_nf != v_nf:
+                    warnings.append({
+                        "code": "num_frames_mismatch", "step_id": step["id"], "source": prompts_src,
+                        "video_num_frames": v_nf, "prompt_num_frames": p_nf,
+                    })
     if not any(step["enabled"] for step in steps):
         issues.append({"code": "no_enabled_steps"})
     affected = graph.descendants({issue["step_id"] for issue in issues if "step_id" in issue})
     return {
         "valid": not issues,
         "issues": issues,
+        **({"warnings": warnings} if warnings else {}),
         "affected_steps": [step["id"] for step in steps if step["id"] in affected],
     }
 
@@ -401,9 +449,11 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
             raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
         step_id = editor_tools._target_step(args) if "step_id" in args else None
         states = current.get("step_states") or {}
+        with editor_tools.lock:
+            is_current_run = rid == editor_tools.run_id
         view_steps = (
             editor_tools._view(current)["workflow"]["steps"]
-            if rid == editor_tools.run_id
+            if is_current_run
             else current["workflow"]["steps"]
         )
         bindings = []
@@ -473,15 +523,16 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
         return {**cfg, "round_ids": merge_ids(list(cfg.get("round_ids") or []))}
 
     staged = None
-    if rid == editor_tools.run_id:
-        staged = next((item for item in editor_tools.editor["workflow"]["steps"] if item["id"] == sid), None)
+    with editor_tools.lock:
+        is_current_run = rid == editor_tools.run_id
+        if is_current_run:
+            staged = copy.deepcopy(next((item for item in editor_tools.editor["workflow"]["steps"] if item["id"] == sid), None))
+    if is_current_run:
         if not staged:
             raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": sid})
         if staged["type"] not in ("asset_input", "image_gen"):
             raise HarnessError("not_found", details={
-                "reason": "wrong_step_type",
-                "step_id": sid,
-                "step_type": staged["type"],
+                "reason": "wrong_step_type", "step_id": sid, "step_type": staged["type"],
                 "expected_types": ["asset_input", "image_gen"],
             })
         if staged["type"] == "asset_input":
@@ -489,31 +540,26 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
 
     with engine.shot_run(rid, write=True) as record:
         step = next((item for item in record["workflow"]["steps"] if item["id"] == sid), None)
-        if not step and staged is not None and rid == editor_tools.run_id:
+        if not step and staged is not None and is_current_run:
             if staged["type"] == "asset_input":
-                staged["config"] = change_rounds(staged["config"])
-                return {
-                    "step_id": sid,
-                    "step_type": "asset_input",
-                    "round_ids": staged["config"]["round_ids"],
-                    "staged": True,
-                }
-            patch = {"topic": editor_tools.editor["topic"], "workflow": editor_tools.editor["workflow"]}
-            if editor_tools.revision is not None:
-                patch["if_revision"] = editor_tools.revision
-            flushed = engine.update_run_config(rid, patch)
-            editor_tools.original = copy.deepcopy(editor_tools.editor)
-            editor_tools.revision = editor_revision(flushed)
-            editor_tools.refresh_run = True
-            record = flushed
+                with editor_tools.lock:
+                    live = next((item for item in editor_tools.editor["workflow"]["steps"] if item["id"] == sid), None)
+                    if live is None or live["type"] != "asset_input":
+                        raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": sid})
+                    live["config"] = change_rounds(live["config"])
+                    editor_tools._editor_gen += 1
+                    new_staged = list(live["config"]["round_ids"])
+                return {"step_id": sid, "step_type": "asset_input", "round_ids": new_staged, "staged": True}
+            flushed, _ = editor_tools.flush_saved_edits(raise_on_error=True)
+            record = flushed or engine.get_run(rid)
+            if not record:
+                raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
             step = next((item for item in record["workflow"]["steps"] if item["id"] == sid), None)
         if not step:
             raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": sid})
         if step["type"] not in ("asset_input", "image_gen"):
             raise HarnessError("not_found", details={
-                "reason": "wrong_step_type",
-                "step_id": sid,
-                "step_type": step["type"],
+                "reason": "wrong_step_type", "step_id": sid, "step_type": step["type"],
                 "expected_types": ["asset_input", "image_gen"],
             })
         if step["type"] == "asset_input":
@@ -522,38 +568,49 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
             editor_tools._asset_snapshot(record, saved, change_rounds, sid)
             return {"step_id": sid, "step_type": "asset_input", "round_ids": new_ids}
         out = (record.get("step_states") or {}).get(sid, {}).get("output") or {}
-        prior_ids = list(out.get("round_ids") or [])
-        new_ids = merge_ids(prior_ids)
+        new_ids = merge_ids(list(out.get("round_ids") or []))
         engine.bind_step_rounds(rid, sid, new_ids)
-        editor_tools.refresh_run = True
+        with editor_tools.lock:
+            editor_tools.mark_refresh_run()
         return {"step_id": sid, "step_type": "image_gen", "round_ids": new_ids}
 
 
 def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
     runtime = editor_tools.runtime
+    with editor_tools.lock:
+        workspace, run_id = editor_tools.workspace, editor_tools.run_id
+        selected_id, selected_shot = editor_tools.selected, editor_tools.selected_shot
+        composer = copy.deepcopy(editor_tools.composer)
+        composer_patch = copy.deepcopy(editor_tools.composer_patch)
+        editor_snap = copy.deepcopy(editor_tools.editor)
     refs = runtime.studio.refs_report()
-    compute = {"held_gpus": editor_tools._held_gpu_sessions()} if editor_tools.workspace == "workflow" else {}
+    compute = {"held_gpus": editor_tools._held_gpu_sessions()} if workspace == "workflow" else {}
     view = editor_tools._view(run)
-    selected = next((step for step in view["workflow"]["steps"] if step["id"] == editor_tools.selected), None)
+    steps = view["workflow"]["steps"]
+    selected = next((step for step in steps if step["id"] == selected_id), None)
     return {
         **compute,
-        "workspace": editor_tools.workspace,
-        "run_id": editor_tools.run_id,
+        "workspace": workspace,
+        "run_id": run_id,
         "draft_id": editor_tools._resolve_draft_id(),
-        "selected_step": editor_tools.selected or None,
-        "selected_shot": editor_tools.selected_shot,
+        "selected_step": selected_id or None,
+        "selected_shot": selected_shot,
         "selected_node": {k: selected.get(k) for k in ("id", "name", "type")} if selected else None,
-        "revision": editor_revision(run or editor_tools.editor),
+        "revision": editor_revision(run or editor_snap),
         "agent_settings": creative._agent_settings(runtime),
         "workflow": {
             "name": view["workflow"]["name"],
+            "description": view["workflow"].get("description", ""),
             "topic": view["topic"],
             "status": run["status"] if run else "draft",
             "pause_reason": (run or {}).get("pause_reason") or "",
+            "step_count": len(steps),
+            "steps": [{"id": s["id"], "type": s["type"], "name": s.get("name", ""), "enabled": bool(s.get("enabled", True))} for s in steps],
+            "variable_names": sorted((view["workflow"].get("variables") or {}).keys()),
         },
         "composer": (
-            creative.merge_spec(editor_tools.composer, (editor_tools.composer_patch or {}).get("changes"))
-            if editor_tools.composer or editor_tools.composer_patch
+            creative.merge_spec(composer, (composer_patch or {}).get("changes"))
+            if composer or composer_patch
             else None
         ),
         "references": {
@@ -573,26 +630,110 @@ def manage_template(editor_tools: Any, args: dict) -> dict:
         raise ValueError("仅可修改自定义模板")
     if identifier and not engine.get_workflow(identifier):
         raise HarnessError("not_found", details={"reason": "template_not_found", "template_id": identifier})
-    if op == "delete" and identifier and "name" not in args:
+    if op == "delete" and identifier and "name" not in args and "description" not in args:
         if not engine.delete_workflow(identifier)[0]:
             raise HarnessError("not_found", details={"reason": "template_not_found", "template_id": identifier})
-        editor_tools.refresh_library = True
+        with editor_tools.lock:
+            editor_tools.mark_refresh_library()
         return {"deleted": identifier}
     if op != "save":
         raise ValueError("模板操作无效")
-    wf = {**editor_tools.editor["workflow"]}
+    with editor_tools.lock:
+        wf = copy.deepcopy(editor_tools.editor["workflow"])
     if "name" in args:
         wf["name"] = _text(args["name"], "模板名", 80)
+    if "description" in args:
+        wf["description"] = _text(args["description"], "模板简介", 400, empty=True)
     saved, _ = engine.save_workflow({**wf, "id": identifier or ""})
-    editor_tools.refresh_library = True
-    return {"template_id": saved["id"], "name": saved["name"], "step_count": len(saved["steps"])}
+    with editor_tools.lock:
+        editor_tools.mark_refresh_library()
+    return {
+        "template_id": saved["id"],
+        "name": saved["name"],
+        "description": saved.get("description", ""),
+        "step_count": len(saved["steps"]),
+    }
+
+
+def _canonical_run_payload(workflow: dict, topic: str) -> dict:
+    raw_wf = copy.deepcopy(without_run_assets(workflow))
+    raw_wf.setdefault("name", "自定义工作流")
+    norm_wf = normalize_workflow_def({**raw_wf, "id": ""}, validate_graph=False)
+    return editor_value({"topic": str(topic or "").strip(), "workflow": norm_wf})
+
+
+def _validate_existing_run_match(saved: dict, expected_payload: dict, *, explicit_request_id: bool) -> None:
+    existing_payload = _canonical_run_payload(saved["workflow"], saved.get("topic", ""))
+    if explicit_request_id:
+        if existing_payload != expected_payload:
+            raise HarnessError(
+                "revision_conflict",
+                details={"reason": "request_id_conflict", "run_id": saved["id"], "current_revision": editor_revision(saved)},
+            )
+        return
+    if existing_payload != expected_payload or saved.get("status") != "draft":
+        raise HarnessError("draft_already_saved", details={"run_id": saved["id"]})
+
+
+def _promote_draft_run(
+    editor_tools: Any, engine: Any, create_body: dict[str, Any],
+    *, expected_payload: dict[str, Any], old_draft_id: str | None, explicit_request_id: bool,
+) -> dict[str, Any]:
+    with editor_tools.lock:
+        lease, scope = getattr(editor_tools, "lease", None), editor_tools.scope
+        session_scope, workspace = getattr(editor_tools, "session_scope", None), editor_tools.workspace
+    sessions = getattr(editor_tools.runtime, "harness_sessions", None)
+    can_persist = getattr(sessions, "can_persist", None)
+    if lease is not None and callable(can_persist) and not can_persist(lease):
+        raise HarnessError("session_busy")
+    saved = engine.create_run(create_body)
+    _validate_existing_run_match(saved, expected_payload, explicit_request_id=explicit_request_id)
+    rid = saved["id"]
+    raw_key = scope if isinstance(scope, str) and not scope.startswith("once-") else None
+    store = getattr(editor_tools.runtime, "harness_store", None)
+    active_key = raw_key if _is_studio_session_key(raw_key, store) else None
+    gate_fn = getattr(sessions, "finalization_gate", None) if active_key else None
+    rebind_fn = getattr(sessions, "rebind_lease_scope", None)
+    with (gate_fn(active_key) if callable(gate_fn) else nullcontext()):
+        if lease is not None and callable(can_persist) and not can_persist(lease):
+            raise HarnessError("session_busy")
+        if lease is not None and callable(rebind_fn) and not rebind_fn(lease, rid):
+            raise HarnessError("session_busy")
+        if store is not None and (active_key or session_scope or old_draft_id):
+            old_scope = session_scope or (f"wr_{old_draft_id}" if old_draft_id else rid)
+            if callable(migrate := getattr(store, "migrate_scope_run_id", None)):
+                migrate(old_scope, rid, active_key=active_key, workspace=workspace)
+            elif callable(bind := getattr(store, "bind_scope_run_id", None)):
+                bind(rid)
+    new_rev = editor_revision(saved)
+    snap = {"topic": saved["topic"], "workflow": copy.deepcopy(saved["workflow"])}
+    with editor_tools.lock:
+        editor_tools.created_run_id = rid
+        editor_tools.mark_refresh_library()
+        if editor_tools.run_id is None and editor_tools.promoted_run_id is None:
+            editor_tools.run_id = editor_tools.promoted_run_id = rid
+            editor_tools.editor, editor_tools.original, editor_tools.revision = snap, copy.deepcopy(snap), new_rev
+            editor_tools._editor_gen += 1
+            editor_tools._persisted_gen = editor_tools._editor_gen
+            editor_tools.mark_refresh_run()
+    return saved
 
 
 def create_draft_run(editor_tools: Any, args: dict) -> dict:
     engine = editor_tools.runtime.workflows
     if "template_id" in args and "definition" in args:
         raise ValueError("请选择一个草稿来源")
-    request_id = args.get("request_id", uuid.uuid4().hex)
+    with editor_tools.lock:
+        promoting_draft = editor_tools.run_id is None and editor_tools.promoted_run_id is None and editor_tools.workspace == "workflow"
+        editor_snap = copy.deepcopy(editor_tools.editor)
+    draft_id = editor_tools._resolve_draft_id() if promoting_draft else None
+    explicit_request_id = "request_id" in args
+    if explicit_request_id:
+        request_id = args["request_id"]
+    elif draft_id and engine.get_run("wr_" + draft_id) is None:
+        request_id = draft_id
+    else:
+        request_id = uuid.uuid4().hex
     if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id):
         raise ValueError("草稿请求编号无效")
     if "template_id" in args:
@@ -604,24 +745,28 @@ def create_draft_run(editor_tools: Any, args: dict) -> dict:
         definition = new_definition(args["definition"])
         editor_tools._align_held_gpus(definition["steps"])
     else:
-        definition = editor_tools.editor["workflow"]
+        definition = editor_snap["workflow"]
     if not definition.get("steps"):
         raise ValueError("草稿至少需要一个步骤")
-    default_topic = (
-        editor_tools.editor["topic"]
-        if set(args).isdisjoint({"template_id", "definition"})
-        else definition.get("default_topic", "")
-    )
+    default_topic = editor_snap["topic"] if set(args).isdisjoint({"template_id", "definition"}) else definition.get("default_topic", "")
     topic = _text(args.get("topic", default_topic), "主题", 2000, empty=True)
-    saved = engine.create_run({"workflow": without_run_assets(definition), "topic": topic, "request_id": request_id})
-    editor_tools.refresh_library = True
-    editor_tools.created_run_id = saved["id"]
+    clean_wf = without_run_assets(definition)
+    expected_payload = _canonical_run_payload(clean_wf, topic)
+    create_body = {"workflow": clean_wf, "topic": topic, "request_id": request_id}
+    if promoting_draft:
+        saved = _promote_draft_run(
+            editor_tools, engine, create_body,
+            expected_payload=expected_payload, old_draft_id=draft_id, explicit_request_id=explicit_request_id,
+        )
+    else:
+        saved = engine.create_run(create_body)
+        _validate_existing_run_match(saved, expected_payload, explicit_request_id=True)
+        with editor_tools.lock:
+            editor_tools.mark_refresh_library()
+            editor_tools.created_run_id = saved["id"]
     return {
-        "run_id": saved["id"],
-        "created_run_id": saved["id"],
-        "open_run_id": saved["id"],
-        "name": saved["workflow"]["name"],
-        "status": saved["status"],
+        "run_id": saved["id"], "created_run_id": saved["id"], "open_run_id": saved["id"],
+        "name": saved["workflow"]["name"], "status": saved["status"],
     }
 
 
@@ -673,92 +818,100 @@ def handle_run_status(editor_tools: Any, args: dict) -> dict:
     offset = _number(args.get("log_offset", 0), "日志偏移", integer=True, bounds=(0, 2**31 - 1))
     if not (current := engine.get_run(rid)):
         raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
-    if rid == editor_tools.run_id:
+    with editor_tools.lock:
+        is_current = rid == editor_tools.run_id
+    if is_current:
         editor_tools._rebase_managed_lifecycle(current)
     if op == "cancel":
-        revision_matches = rid == editor_tools.run_id and (
-            editor_tools.revision is None or editor_revision(current) == editor_tools.revision
-        )
-        current = engine.cancel_run(rid)
-        if revision_matches and isinstance(current, dict) and "workflow" in current:
-            editor_tools.revision = editor_revision(current)
-            editor_tools._managed_lifecycle = (
-                (rid, editor_value(current)) if current.get("status") == "running" else None
+        with editor_tools.lock:
+            revision_matches = rid == editor_tools.run_id and (
+                editor_tools.revision is None or editor_revision(current) == editor_tools.revision
             )
-        editor_tools.refresh_run |= rid == editor_tools.run_id
-        editor_tools.refresh_library = True
+        current = engine.cancel_run(rid)
+        with editor_tools.lock:
+            if revision_matches and isinstance(current, dict) and "workflow" in current:
+                editor_tools.revision = editor_revision(current)
+                if isinstance(editor_tools.edit_save_outcome, dict) and editor_tools.edit_save_outcome.get("editor_saved") is True:
+                    editor_tools.edit_save_outcome = {**editor_tools.edit_save_outcome, "editor_revision": editor_tools.revision}
+                editor_tools._managed_lifecycle = (rid, editor_value(current)) if current.get("status") == "running" else None
+            if rid == editor_tools.run_id:
+                editor_tools.mark_refresh_run()
+            editor_tools.mark_refresh_library()
     return editor_tools._format_run_status(rid, current, offset)
+
+
+def _held_gpu_check_failed(editor_tools: Any, run: dict | None, sid: str, single_step: bool, *, steps: list[dict]) -> bool:
+    gpu_steps = editor_tools._auto_confirm_needs_gpu(run, sid, single_step, steps=steps)
+    if not gpu_steps:
+        return False
+    held_endpoints = {item["endpoint"] for item in editor_tools._held_gpu_sessions()}
+    return not held_endpoints or any(
+        (ep := str((st.get("config") or {}).get("runtime_endpoint") or "").strip()) and ep not in held_endpoints
+        for st in gpu_steps
+    )
 
 
 def request_run_tool(editor_tools: Any, args: dict, run: dict | None) -> dict:
     sid = _text(args.get("step_id", ""), "步骤", 48, empty=True)
-    if sid and not editor_tools.run_id:
+    with editor_tools.lock:
+        target_rid, editor_snap = editor_tools.run_id, copy.deepcopy(editor_tools.editor)
+    if sid and not target_rid:
         raise ValueError("指定步骤需要已保存的运行")
     if "single_step" in args and (not sid or type(args["single_step"]) is not bool):
         raise ValueError("single_step 需要指定步骤")
     if "auto_confirm" in args and type(args["auto_confirm"]) is not bool:
         raise ValueError("auto_confirm 需要布尔值")
     request = {"step_id": sid, "single_step": args.get("single_step", False)}
-    if not editor_tools._valid_run_request(request):
+    if not editor_tools._valid_run_request(request, steps=editor_snap["workflow"]["steps"]):
         raise ValueError("没有可运行的目标步骤")
+
+    def deny(reason: str | None = None) -> dict:
+        with editor_tools.lock:
+            editor_tools.run_request = request
+        if reason is None:
+            return {"requested": True, "state": "awaiting_editor"}
+        return {"requested": True, "state": "awaiting_editor", "auto_confirmed": False, "auto_confirm_denied": True, "auto_confirm_reason": reason}
+
     if not args.get("auto_confirm"):
-        editor_tools.run_request = request
-        return {"requested": True, "state": "awaiting_editor"}
+        return deny()
     policy = creative._agent_settings(editor_tools.runtime)
     if not policy.get("auto_confirm"):
-        editor_tools.run_request = request
-        return {
-            "requested": True, "state": "awaiting_editor", "auto_confirmed": False,
-            "auto_confirm_denied": True, "auto_confirm_reason": "disabled_in_assistant",
-        }
-    if policy.get("auto_confirm_held_only", True):
-        gpu_steps = editor_tools._auto_confirm_needs_gpu(run, sid, request["single_step"])
-        if gpu_steps:
-            held = editor_tools._held_gpu_sessions()
-            held_endpoints = {item["endpoint"] for item in held}
-            if not held or any(
-                (ep := str((st.get("config") or {}).get("runtime_endpoint") or "").strip()) and ep not in held_endpoints
-                for st in gpu_steps
-            ):
-                editor_tools.run_request = request
-                return {
-                    "requested": True, "state": "awaiting_editor", "auto_confirmed": False,
-                    "auto_confirm_denied": True, "auto_confirm_reason": "held_gpu_required",
-                }
-    engine = editor_tools.runtime.workflows
-    target_rid = editor_tools.run_id
+        return deny("disabled_in_assistant")
+    held_only = bool(policy.get("auto_confirm_held_only", True))
+    if held_only and _held_gpu_check_failed(editor_tools, run, sid, request["single_step"], steps=editor_snap["workflow"]["steps"]):
+        return deny("held_gpu_required")
+    engine, saved_for_check = editor_tools.runtime.workflows, run
     if target_rid:
-        if editor_tools.editor != editor_tools.original:
-            patch = {"topic": editor_tools.editor["topic"], "workflow": editor_tools.editor["workflow"]}
-            if editor_tools.revision is not None:
-                patch["if_revision"] = editor_tools.revision
-            saved = engine.update_run_config(target_rid, patch)
-            editor_tools.original = copy.deepcopy(editor_tools.editor)
-            editor_tools.revision = editor_revision(saved)
-            editor_tools.refresh_run = editor_tools.refresh_library = True
+        flushed, _ = editor_tools.flush_saved_edits(raise_on_error=True)
+        saved_for_check = flushed or saved_for_check
     else:
-        saved = engine.create_run({
-            "workflow": without_run_assets(editor_tools.editor["workflow"]),
-            "topic": editor_tools.editor["topic"],
-        })
-        target_rid = saved["id"]
-        editor_tools.run_id = editor_tools.created_run_id = target_rid
-        editor_tools.editor = {"topic": saved["topic"], "workflow": copy.deepcopy(saved["workflow"])}
-        editor_tools.original = copy.deepcopy(editor_tools.editor)
-        editor_tools.revision = editor_revision(saved)
-        editor_tools.refresh_run = editor_tools.refresh_library = True
-    start_kwargs = {"from_step_id": sid or None, "single_step": request["single_step"]}
-    if editor_tools.revision is not None:
-        start_kwargs["if_revision"] = editor_tools.revision
+        draft_id = editor_tools._resolve_draft_id()
+        clean_wf, topic = without_run_assets(editor_snap["workflow"]), editor_snap["topic"]
+        request_id = draft_id if (draft_id and engine.get_run("wr_" + draft_id) is None) else uuid.uuid4().hex
+        saved = _promote_draft_run(
+            editor_tools, engine, {"workflow": clean_wf, "topic": topic, "request_id": request_id},
+            expected_payload=_canonical_run_payload(clean_wf, topic), old_draft_id=draft_id, explicit_request_id=False,
+        )
+        target_rid, saved_for_check = saved["id"], saved
+    actual_steps = saved_for_check["workflow"]["steps"] if isinstance(saved_for_check, dict) and isinstance(saved_for_check.get("workflow"), dict) else editor_snap["workflow"]["steps"]
+    if not editor_tools._valid_run_request(request, steps=actual_steps):
+        raise ValueError("没有可运行的目标步骤")
+    if held_only and _held_gpu_check_failed(editor_tools, saved_for_check, sid, request["single_step"], steps=actual_steps):
+        return deny("held_gpu_required")
+    with editor_tools.lock:
+        start_rev = editor_tools.revision
+    start_kwargs = {"from_step_id": sid or None, "single_step": request["single_step"], **({"if_revision": start_rev} if start_rev is not None else {})}
     started = engine.start_run(target_rid, **start_kwargs)
     started_rec = started if isinstance(started, dict) and "workflow" in started else engine.get_run(target_rid)
-    if isinstance(started_rec, dict) and "workflow" in started_rec:
-        editor_tools.revision = editor_revision(started_rec)
-        editor_tools._managed_lifecycle = (
-            (target_rid, editor_value(started_rec)) if started_rec.get("status") == "running" else None
-        )
-    editor_tools.run_request = None
-    editor_tools.refresh_run = editor_tools.refresh_library = True
+    with editor_tools.lock:
+        if isinstance(started_rec, dict) and "workflow" in started_rec:
+            editor_tools.revision = editor_revision(started_rec)
+            if isinstance(editor_tools.edit_save_outcome, dict) and editor_tools.edit_save_outcome.get("editor_saved") is True:
+                editor_tools.edit_save_outcome = {**editor_tools.edit_save_outcome, "editor_revision": editor_tools.revision}
+            editor_tools._managed_lifecycle = (target_rid, editor_value(started_rec)) if started_rec.get("status") == "running" else None
+        editor_tools.run_request = None
+        editor_tools.mark_refresh_run()
+        editor_tools.mark_refresh_library()
     return {"requested": True, "started": True, "auto_confirmed": True, "state": "running", "run_id": target_rid}
 
 
@@ -768,7 +921,10 @@ def edit_workflow_tool(editor_tools: Any, args: dict) -> dict:
     ops = args.get("operations")
     if not isinstance(ops, list) or not 1 <= len(ops) <= EDIT_OPS_MAX:
         raise ValueError(f"请提供 1–{EDIT_OPS_MAX} 个编辑操作")
-    candidate = copy.deepcopy(editor_tools.editor)
+    with editor_tools.lock:
+        candidate = copy.deepcopy(editor_tools.editor)
+        old_steps = copy.deepcopy(editor_tools.editor["workflow"]["steps"])
+        has_run_id = bool(editor_tools.run_id)
     for op in ops:
         apply_operation(candidate, op)
     wf = candidate["workflow"]
@@ -780,22 +936,21 @@ def edit_workflow_tool(editor_tools: Any, args: dict) -> dict:
             op["step_id"].strip()
             for op in ops
             if isinstance(op.get("step_id"), str)
-            and (
-                op.get("op") == "add_step"
-                or (op.get("op") == "update_step" and isinstance(op.get("config"), dict) and "runtime_endpoint" in op["config"])
-            )
+            and (op.get("op") == "add_step" or (op.get("op") == "update_step" and isinstance(op.get("config"), dict) and "runtime_endpoint" in op["config"]))
         }
         if touched_gpu_steps:
             editor_tools._align_held_gpus(wf["steps"], touched_ids=touched_gpu_steps)
-        old_issues = WorkflowGraph(editor_tools.editor["workflow"]["steps"]).issues
+        old_issues = WorkflowGraph(old_steps).issues
         explicit = {(op["step_id"].strip(), field) for op in ops if "config" in op for field in op["config"]}
         for issue in WorkflowGraph(wf["steps"]).issues:
             if issue not in old_issues or (issue["step_id"], issue["field"]) in explicit:
                 raise ValueError(issue["message"])
-    elif editor_tools.run_id:
+    elif has_run_id:
         raise ValueError("已保存的运行需要至少一个步骤")
-    editor_tools.editor = candidate
-    invalidated = editor_tools.run_request is not None and editor_tools.final_run_request() is None
+    with editor_tools.lock:
+        editor_tools.editor = candidate
+        editor_tools._editor_gen += 1
+        invalidated = editor_tools.run_request is not None and editor_tools.final_run_request() is None
     return {
         "staged": len(ops),
         "step_ids": [s["id"] for s in wf["steps"]],
@@ -807,6 +962,10 @@ def edit_workflow_tool(editor_tools: Any, args: dict) -> dict:
 def rewrite_prompt_tool(editor_tools: Any, args: dict) -> dict:
     from .shot_service import RewriteInput, finish_rewrite, prepare_rewrite, rewrite_materials
 
+    with editor_tools.lock:
+        scope, model, workspace = editor_tools.scope, editor_tools.model, editor_tools.workspace
+        composer, composer_patch = copy.deepcopy(editor_tools.composer), copy.deepcopy(editor_tools.composer_patch)
+        selected_shot, selected, run_id, cancel = editor_tools.selected_shot, editor_tools.selected, editor_tools.run_id, editor_tools.cancel
     if "plan_id" in args or "texts" in args:
         extra = args.keys() - {"plan_id", "texts", "target"}
         if extra:
@@ -814,24 +973,21 @@ def rewrite_prompt_tool(editor_tools: Any, args: dict) -> dict:
         if not isinstance(args.get("plan_id"), str) or "texts" not in args:
             raise invalid_argument("提交候选稿需要 plan_id 和 texts", "plan_id", "texts")
         plan = editor_tools.runtime.harness_store.get_proposal(args["plan_id"])
-        if not plan or plan["scope_key"] != editor_tools.scope or plan["status"] != "writing":
+        if not plan or plan["scope_key"] != scope or plan["status"] != "writing":
             raise HarnessError("not_found", details={"reason": "proposal_not_found", "plan_id": args["plan_id"]})
         if args.get("target", plan["kind"]) != plan["kind"]:
             raise invalid_argument("目标与原改写计划不符", "target", hint="沿用本次 plan_id 和 texts，省略 target")
-        result = finish_rewrite(editor_tools.runtime, plan, args["texts"], editor_tools.model or plan["model"])
-        editor_tools.proposal_ids.append(result["proposal_id"])
+        result = finish_rewrite(editor_tools.runtime, plan, args["texts"], model or plan["model"])
+        with editor_tools.lock:
+            editor_tools.proposal_ids.append(result["proposal_id"])
         return result
-    target = args.get("target", "shots" if editor_tools.workspace == "workflow" else "composer")
+    target = args.get("target", "shots" if workspace == "workflow" else "composer")
     data = {key: value for key, value in args.items() if key not in ("target", "run_id", "step_id")}
     if target == "composer":
-        if editor_tools.workspace not in ("image", "video") or editor_tools.composer is None or {"run_id", "step_id"} & args.keys():
+        if workspace not in ("image", "video") or composer is None or {"run_id", "step_id"} & args.keys():
             raise invalid_argument("改写创作台提示词需要图片或视频草稿，并省略工作流编号", "target", hint="用 studio_read_context 查看当前草稿")
-        staged = (
-            editor_tools.composer_patch["changes"]
-            if editor_tools.composer_patch and editor_tools.composer_patch.get("workspace") == editor_tools.workspace
-            else {}
-        )
-        merged = creative.merge_spec(editor_tools.composer, staged, {"mode": editor_tools.workspace})
+        staged = composer_patch["changes"] if composer_patch and composer_patch.get("workspace") == workspace else {}
+        merged = creative.merge_spec(composer, staged, {"mode": workspace})
         if "mask_id" in staged and staged["mask_id"] is None:
             merged.pop("mask_id", None)
         kwargs = {"composer": merged}
@@ -840,20 +996,15 @@ def rewrite_prompt_tool(editor_tools: Any, args: dict) -> dict:
             "run_id": editor_tools._target_run(args),
             "step_id": editor_tools._target_step(args, required=True),
         }
-        if (
-            editor_tools.selected_shot
-            and "shot_ids" not in data
-            and kwargs["step_id"] == editor_tools.selected
-            and kwargs["run_id"] == editor_tools.run_id
-        ):
-            data["shot_ids"] = [editor_tools.selected_shot]
+        if selected_shot and "shot_ids" not in data and kwargs["step_id"] == selected and kwargs["run_id"] == run_id:
+            data["shot_ids"] = [selected_shot]
     else:
         raise invalid_argument("改写目标应为 shots 或 composer", "target")
     plan, jobs = prepare_rewrite(
-        editor_tools.runtime, RewriteInput.model_validate(data), scope=editor_tools.scope, cancel=editor_tools.cancel, **kwargs
+        editor_tools.runtime, RewriteInput.model_validate(data), scope=scope, cancel=cancel, **kwargs
     )
     materials = rewrite_materials(jobs)
-    plan.update(status="writing", after=[], writeset=[], model=editor_tools.model)
+    plan.update(status="writing", after=[], writeset=[], model=model)
     editor_tools.runtime.harness_store.save_proposal(plan)
     return {
         "plan_id": plan["proposal_id"],
@@ -866,6 +1017,8 @@ def rewrite_prompt_tool(editor_tools: Any, args: dict) -> dict:
 def apply_shots_tool(editor_tools: Any, args: dict) -> dict:
     from .shot_service import ShotEdit, apply_shot_edits
 
+    with editor_tools.lock:
+        scope = editor_tools.scope
     atomicity = args.get("atomicity", "all")
     if "proposal_id" in args:
         proposal_id = args["proposal_id"]
@@ -885,7 +1038,7 @@ def apply_shots_tool(editor_tools: Any, args: dict) -> dict:
             "step_id": editor_tools._target_step(args, required=True),
             "patches": [ShotEdit.model_validate(value).model_dump() for value in values],
         }
-    return editor_tools._track_write(apply_shot_edits(editor_tools.runtime, scope=editor_tools.scope, atomicity=atomicity, **kwargs))
+    return editor_tools._track_write(apply_shot_edits(editor_tools.runtime, scope=scope, atomicity=atomicity, **kwargs))
 
 
 def watch_run_tool(editor_tools: Any, rid: str, offset: int, wait_until: str, timeout_ms: int, *, cancel=None) -> dict:

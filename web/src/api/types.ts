@@ -359,17 +359,30 @@ export function toWorkflowStepWire(step: WfStep): WorkflowStepWire {
   }
 }
 
+export function normalizeWorkflowDef(wf: WfDef): WfDef {
+  const id = typeof wf.id === 'string' ? wf.id : ''
+  const description = typeof wf.description === 'string' ? wf.description : ''
+  if (wf.id === id && wf.description === description) return wf
+  return { ...wf, id, description }
+}
+
+export function normalizeWorkflowRun(run: WfRun): WfRun {
+  const workflow = normalizeWorkflowDef(run.workflow)
+  return workflow === run.workflow ? run : { ...run, workflow }
+}
+
 export function toWorkflowDraftWire(wf: WfDef): WorkflowDraftWire {
+  const normalized = normalizeWorkflowDef(wf)
   return {
-    ...(wf.id !== undefined ? { id: wf.id } : {}),
-    ...(wf.graph_version !== undefined ? { graph_version: wf.graph_version } : {}),
-    ...(wf.builtin !== undefined ? { builtin: wf.builtin } : {}),
-    name: wf.name,
-    description: wf.description,
-    ...(wf.default_topic !== undefined ? { default_topic: wf.default_topic } : {}),
-    steps: wf.steps.map(toWorkflowStepWire),
-    ...(wf.variables !== undefined ? { variables: wf.variables } : {}),
-    ...(wf.updated_at !== undefined ? { updated_at: wf.updated_at } : {}),
+    ...(normalized.id !== undefined ? { id: normalized.id } : {}),
+    ...(normalized.graph_version !== undefined ? { graph_version: normalized.graph_version } : {}),
+    ...(normalized.builtin !== undefined ? { builtin: normalized.builtin } : {}),
+    name: normalized.name,
+    description: normalized.description,
+    ...(normalized.default_topic !== undefined ? { default_topic: normalized.default_topic } : {}),
+    steps: normalized.steps.map(toWorkflowStepWire),
+    ...(normalized.variables !== undefined ? { variables: normalized.variables } : {}),
+    ...(normalized.updated_at !== undefined ? { updated_at: normalized.updated_at } : {}),
   }
 }
 
@@ -432,6 +445,12 @@ export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'editor' 
   run_request?: AgentRunRequest | null
 }
 
+export type AgentErrorEvent = Omit<S['AgentEventError'], 'editor' | 'attachments' | 'run_updated'> & {
+  editor?: EditorSnapshot | null
+  attachments?: ChatImageRef[] | null
+  run_updated?: RunShotUpdate[] | null
+}
+
 export type AgentEvent =
   | S['AgentEventStarted']
   | S['AgentEventSession']
@@ -443,24 +462,14 @@ export type AgentEvent =
       refresh_run?: boolean
       refresh_library?: boolean
       created_run_id?: string | null
+      promoted_run_id?: string | null
       open_run_id?: string | null
     } & AgentTool)
   | S['AgentEventHeartbeat']
   | ({ type: 'question' } & AgentQuestionBatch)
   | S['AgentEventQuestionResolved']
   | S['AgentEventTextDelta']
-  | {
-      type: 'error'
-      code: ErrorCode
-      message: string
-      reason?: 'session_archived' | 'session_blocked' | string
-      attachments?: ChatImageRef[]
-      run_updated?: RunShotUpdate[]
-      refresh_run?: boolean
-      refresh_library?: boolean
-      created_run_id?: string | null
-      open_run_id?: string | null
-    }
+  | AgentErrorEvent
   | {
       type: 'done'
       message: string

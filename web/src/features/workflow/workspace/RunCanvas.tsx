@@ -11,13 +11,15 @@ import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
 import { useRunEditor } from './useRunEditor'
-import { jumpToSection, pausedReviewStepId, type CarriedChat, type Selection } from './workflowTypes'
+import { jumpToSection, pausedReviewStepId, type CarriedChat, type OpenRunOptions, type Selection } from './workflowTypes'
 
-export function RunCanvas({ run, openRun, selection, carriedChat }: {
+export function RunCanvas({ run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat }: {
   run: WfRun
-  openRun: (id: string, handoff?: CarriedChat) => void
+  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void
   selection: Selection
   carriedChat?: CarriedChat | null
+  consumePendingAction?: () => void
+  clearCarriedChat?: () => void
 }) {
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
@@ -28,11 +30,11 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
   const [reviewExpandSeq, setReviewExpandSeq] = useState(0)
 
   const {
-    data, topic, updateTopic, acting, running, queue, conflict, orphanedShotConflicts,
+    data, topic, updateTopic, updateDescription, setInlineDirty, acting, running, queue, conflict, orphanedShotConflicts,
     dismissOrphanedShotConflicts, resolveConflict, act,
     updateWorkflow, updateStep, remove, addStep, moveStep,
     agentBinding, outputEditor, getRevision,
-  } = useRunEditor(run, openRun, selection, carriedChat)
+  } = useRunEditor(run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat)
 
   const saveTpl = async (name: string) => {
     try {
@@ -80,6 +82,8 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
         reviewStepId={reviewStepId}
         finalRid={finalRid}
         onTopicChange={updateTopic}
+        onDescriptionChange={updateDescription}
+        onDescriptionDirtyChange={setInlineDirty}
         onFlush={() => void queue.flush({ flushActiveInput: true })}
         onResolveConflict={mode => void resolveConflict(mode)}
         onDismissOrphanedShots={() => dismissOrphanedShotConflicts()}

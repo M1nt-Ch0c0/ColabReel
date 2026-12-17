@@ -1,11 +1,12 @@
-import { Check, Play, Workflow } from 'lucide-react'
+import { Check, CircleAlert, Play, Workflow } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { useState } from 'react'
 import { api } from '../../../api/client'
 import type {
   AgentCommandCall, AgentRunRequest, ChatImage, Operation, Proposal, RunShotUpdate,
 } from '../../../api/types'
 import { fade, instant, spring, springSmall } from '../../../ui/motion'
-import { AGENT_COPY as C, ERROR_ACTION_LABELS, type ErrorAction } from '../agentCopy'
+import { AGENT_COPY as C, ERROR_ACTION_LABELS, errorCopy, type ErrorAction } from '../agentCopy'
 import { AgentQuestionForm } from '../AgentQuestionForm'
 import { ChatImages } from '../ChatImages'
 import { ChatMarkdown } from '../ChatMarkdown'
@@ -13,7 +14,7 @@ import { ConflictBar } from '../ConflictBar'
 import { OperationCard } from '../OperationCard'
 import { WorkflowProposal } from '../ProposalCard'
 import { ToolBadges } from '../ToolBadges'
-import { AgentErrorRow } from './AgentErrorRow'
+import { AgentErrorRow, getSecondaryEditorSaveError } from './AgentErrorRow'
 import { splitCommandBubble } from './agentHistory'
 import type { AgentBinding, Exchange } from './agentTypes'
 
@@ -27,6 +28,8 @@ interface AgentExchangeRowProps {
   preview: boolean
   locked: boolean
   connected: boolean
+  hostHealthySeq: number
+  hostDisconnectWatermark: number
   busy: boolean
   stopping: boolean
   syncStalled: boolean
@@ -39,24 +42,31 @@ interface AgentExchangeRowProps {
   onAmend: (id: string, patch: Partial<Exchange>) => void
   onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
   onErrorAction: (action: ErrorAction, item: Exchange) => void
+  onApplyRecoveredEditor: (item: Exchange, forceOverwrite?: boolean) => Promise<void>
   onRunAction: (action: AgentRunRequest) => void
   onOpenRun: (runId: string) => void
 }
 
 export function AgentExchangeRow({
   item, imageSessionKey, activeKey, activeToken, binding, ownedOperations,
-  preview, locked, connected, busy, stopping, syncStalled,
+  preview, locked, connected, hostHealthySeq, hostDisconnectWatermark, busy, stopping, syncStalled,
   onBeforeWrite, onShotUpdate, onUpdateProposal, onDismissProposal,
   onUpdateOperation, onRefreshOperations, onAmend, onResend, onErrorAction,
-  onRunAction, onOpenRun,
+  onApplyRecoveredEditor, onRunAction, onOpenRun,
 }: AgentExchangeRowProps) {
   const reduce = useReducedMotion()
+  const [applyingRecovered, setApplyingRecovered] = useState(false)
+  const [confirmLegacyOverwrite, setConfirmLegacyOverwrite] = useState(false)
   const chat = C.agent
   const fresh = item.fresh && !reduce && !preview
   const bubbleTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
   const action = preview ? null : item.action
   const target = action?.step_id && binding.editor.workflow.steps.find(node => node.id === action.step_id && node.enabled)
   const cmdParts = splitCommandBubble(item.user)
+  const secondarySaveError = getSecondaryEditorSaveError(item)
+  const showStaleConflict = item.state === 'stale'
+    || ((item.state === 'stopped' || item.state === 'error') && item.editor_conflict === true && !item.staleDismissed)
+  const needsLegacyConfirm = !!binding.runId && !item.base_revision
 
   return (
     <div className="agent-exchange">
@@ -167,16 +177,16 @@ export function AgentExchangeRow({
 
       {!preview && (
         <AnimatePresence initial={false}>
-          {item.state === 'stale' && (
+          {showStaleConflict && (
             <ConflictBar
               key="stale"
               conflict={{ kind: 'stale' }}
               disabled={locked || busy || !connected}
               onRegenerate={() => {
-                onAmend(item.id, { state: 'done', staleDismissed: true })
+                onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })
                 onResend(item.user, item.attachments, item.command)
               }}
-              onKeep={() => onAmend(item.id, { state: 'done', staleDismissed: true })}
+              onKeep={() => onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })}
             />
           )}
         </AnimatePresence>
@@ -186,11 +196,46 @@ export function AgentExchangeRow({
         <AgentErrorRow
           item={item}
           connected={connected}
+          hostHealthySeq={hostHealthySeq}
+          hostDisconnectWatermark={hostDisconnectWatermark}
           preview={preview}
           locked={locked}
           busy={busy}
           onAction={onErrorAction}
         />
+      )}
+
+      {secondarySaveError && !item.instructions && (
+        <div className="agent-error" role="alert">
+          <CircleAlert size={14} />
+          <span>
+            {confirmLegacyOverwrite
+              ? chat.legacyRecoverWarn
+              : secondarySaveError.duplicatePrimaryText
+                ? chat.editorSaveFailedShort
+                : chat.editorSaveFailed(errorCopy(secondarySaveError.code).text)}
+          </span>
+          {!preview && secondarySaveError.hasSnapshot && !binding.workspace && (
+            <div className="agent-links">
+              <button
+                type="button" className="mini-link"
+                disabled={locked || busy || applyingRecovered || binding.status === 'running'}
+                onClick={async () => {
+                  if (needsLegacyConfirm && !confirmLegacyOverwrite) { setConfirmLegacyOverwrite(true); return }
+                  setApplyingRecovered(true)
+                  try { await onApplyRecoveredEditor(item, needsLegacyConfirm); setConfirmLegacyOverwrite(false) } finally { setApplyingRecovered(false) }
+                }}
+              >
+                {applyingRecovered ? chat.applyingRecoveredEditor : confirmLegacyOverwrite ? chat.confirmOverwriteApply : chat.applyRecoveredEditor}
+              </button>
+              {confirmLegacyOverwrite && (
+                <button type="button" className="mini-link" disabled={applyingRecovered} onClick={() => setConfirmLegacyOverwrite(false)}>
+                  {C.vars.cancel}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       {item.state === 'working' && (

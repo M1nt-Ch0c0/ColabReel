@@ -2,26 +2,26 @@ import type { Limits, VideoWorkflow, VideoWorkflowInfo } from '../api/types'
 import { cx } from '../lib/util'
 import { Field, Seg, Slider } from './Overlay'
 
-interface SizePreset {
+export interface SizePreset {
   readonly label: string
   readonly width: number
   readonly height: number
   readonly matchRatio: boolean
 }
 
-const IMAGE_SIZES: readonly SizePreset[] = [
+export const IMAGE_SIZES: readonly SizePreset[] = [
   { label: '1:1', width: 1024, height: 1024, matchRatio: true },
   { label: '2:3', width: 768, height: 1152, matchRatio: true },
   { label: '3:2', width: 1152, height: 768, matchRatio: true },
   { label: '3:4', width: 896, height: 1152, matchRatio: true },
   { label: '4:3', width: 1152, height: 896, matchRatio: true },
-  { label: '9:16', width: 768, height: 1344, matchRatio: true },
-  { label: '16:9', width: 1344, height: 768, matchRatio: true },
+  { label: '9:16', width: 768, height: 1280, matchRatio: true },
+  { label: '16:9', width: 1280, height: 768, matchRatio: true },
   { label: '2:3 高清', width: 1024, height: 1536, matchRatio: false },
   { label: '3:2 高清', width: 1536, height: 1024, matchRatio: false },
 ]
 
-const VIDEO_SIZES: readonly SizePreset[] = [
+export const VIDEO_SIZES: readonly SizePreset[] = [
   { label: '16:9 横', width: 1280, height: 768, matchRatio: true },
   { label: '9:16 竖', width: 768, height: 1280, matchRatio: true },
   { label: '1:1', width: 768, height: 768, matchRatio: true },
@@ -30,15 +30,20 @@ const VIDEO_SIZES: readonly SizePreset[] = [
 
 const FRAMES: readonly [number, string][] = [[124, '5 秒'], [175, '7 秒'], [243, '10 秒'], [345, '14 秒']]
 
+export function resolveActiveSizePresetIndex(presets: readonly SizePreset[], width: number, height: number): number {
+  const exactIndex = presets.findIndex(p => width === p.width && height === p.height)
+  if (exactIndex >= 0) return exactIndex
+  if (width > 0 && height > 0) {
+    return presets.findIndex(p => p.matchRatio && width * p.height === height * p.width)
+  }
+  return -1
+}
+
 export function SizePresets({ video, width, height, change }: {
   video: boolean; width: number; height: number; change: (width: number, height: number) => void
 }) {
   const presets = video ? VIDEO_SIZES : IMAGE_SIZES
-  const exactIndex = presets.findIndex(p => width === p.width && height === p.height)
-  const ratioIndex = exactIndex < 0 && width > 0 && height > 0
-    ? presets.findIndex(p => p.matchRatio && width * p.height === height * p.width)
-    : -1
-  const activeIndex = exactIndex >= 0 ? exactIndex : ratioIndex
+  const activeIndex = resolveActiveSizePresetIndex(presets, width, height)
   return <div className="chips" role="group" aria-label="画幅">
     {presets.map((p, idx) => {
       const on = idx === activeIndex

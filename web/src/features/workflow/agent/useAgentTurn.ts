@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import { api, ApiError, TransportError } from '../../../api/client'
 import type {
-  AgentCommandCall, ChatImage, ChatImageRef, ErrorCode, Operation, SavedAgentExchange,
+  AgentCommandCall, AgentErrorEvent, ChatImage, ChatImageRef, ErrorCode, Operation, SavedAgentExchange,
 } from '../../../api/types'
 import { requestId } from '../../../lib/util'
 import { assistantComposerContext, useStore } from '../../../store/store'
@@ -12,10 +12,11 @@ import { applySerializedComposerPatch, composerClient } from '../useComposerBrid
 import type { useChatImages } from '../useChatImages'
 import { exchangeOperationIds, savedProposals, turnHistory } from './agentHistory'
 import type { AgentAction, AgentConversationState } from './agentReducer'
+import { selectCarriedRows } from './agentSelectors'
 import {
   captureEditorToken, editorTokenKey, isEditorUnchanged, resolveEditorOutcome, sceneCountLabel,
   snapshotFingerprint, unwrapAppliedEditor, type AgentBinding, type DetachedTurn, type EditorToken,
-  type PreviewState,
+  type Exchange, type PreviewState,
 } from './agentTypes'
 import { reconcileDetachedOutcome } from './useAgentTimeline'
 
@@ -60,6 +61,8 @@ interface UseAgentTurnArgs {
   upsertSession: (patch: { key: string; title?: string }) => void
   reloadSessions: () => Promise<void>
   handledRemoteEditors: RefObject<Set<string>>
+  onHostDisconnected?: () => number
+  onPromotedRun?: (runId: string) => void
 }
 
 function waitCancellable(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -81,7 +84,7 @@ export function useAgentTurn({
   scopeKey, activeKeyRef, scopeReadyRef, sessionTransitioningRef, latestBinding, selected, selectedShot,
   stateRef, dispatch, busy, preview, setPreview, setInput, setUnread, shownRef,
   chatImages, rememberOperations, prunePinnedBottom, triggerOpsSync, triggerTimelineSync,
-  upsertSession, reloadSessions, handledRemoteEditors,
+  upsertSession, reloadSessions, handledRemoteEditors, onHostDisconnected, onPromotedRun,
 }: UseAgentTurnArgs) {
   const toast = useStore(s => s.toast)
   const requestRef = useRef<ActiveStreamState | null>(null)
@@ -168,6 +171,9 @@ export function useAgentTurn({
 
     let baseToken: ReturnType<typeof captureEditorToken> | undefined
     let baseSnapshot: Pick<DetachedTurn, 'baseEditor' | 'status' | 'runId' | 'workspace'> | undefined
+    let startNavSeq: number | undefined
+    let promotedRunId: string | undefined
+    const streamError: { current: AgentErrorEvent | null } = { current: null }
     let needsRunRefresh = false
     let needsLibraryRefresh = false
     let detached = false
@@ -192,17 +198,20 @@ export function useAgentTurn({
       if (base.locked) throw new ApiError(409, '', 'busy')
       baseToken = base.getEditorToken?.() ?? captureEditorToken(base)
       baseSnapshot = { baseEditor: base.editor, status: base.status, runId: base.runId, workspace: base.workspace }
-      active.handoff = { id, key: targetKey, baseToken, ...baseSnapshot }
+      startNavSeq = base.getNavIntentSeq?.()
+      active.handoff = { id, key: targetKey, baseToken, ...baseSnapshot, navIntentSeq: startNavSeq }
       active.dispatched = true
       dispatch({ type: 'TURN_STREAMING', turnId: id })
 
       const currentExchanges = stateRef.current.exchanges
       const historyRows = [
-        ...(targetKey === scopeKey && base.carriedChat?.exchanges.length
-          ? base.carriedChat.exchanges
-              .filter(c => !currentExchanges.some(r => r.id === c.id))
-              .map(c => ({ ...c, fresh: false }))
-          : []),
+        ...selectCarriedRows({
+          preview: null,
+          activeKey: targetKey,
+          scopeKey,
+          carriedChat: base.carriedChat,
+          exchanges: currentExchanges,
+        }),
         ...currentExchanges,
       ]
 
@@ -241,6 +250,7 @@ export function useAgentTurn({
           dispatch({ type: 'APPEND_DELTA', id, text: event.text })
         }
         if (event.type === 'error') {
+          streamError.current = event
           if (event.attachments?.length) dispatch({ type: 'AMEND_EXCHANGE', id, patch: { attachments: event.attachments } })
           if (event.run_updated?.length) {
             for (const update of event.run_updated) latestBinding.current.onShotUpdate?.(update)
@@ -266,11 +276,18 @@ export function useAgentTurn({
           if (event.run_updated?.length) {
             for (const update of event.run_updated) latestBinding.current.onShotUpdate?.(update)
           }
-          if (event.refresh_run) needsRunRefresh = true
+          if (event.promoted_run_id) {
+            promotedRunId = event.promoted_run_id
+            onPromotedRun?.(event.promoted_run_id)
+          }
+          if (event.refresh_run) {
+            needsRunRefresh = true
+            void latestBinding.current.refresh?.().catch(() => {})
+          }
           const {
             type: _type, operations: _ops, composer_patch: _patch,
             run_updated: _runUpdated, refresh_run: _refreshRun, refresh_library: _refreshLibrary,
-            created_run_id: createdRunId, open_run_id: _openRunId,
+            created_run_id: createdRunId, promoted_run_id: _promotedRunId, open_run_id: _openRunId,
             ...tool
           } = event
           const touched = event.operations?.map(operation => operation.operation_id) ?? []
@@ -283,7 +300,7 @@ export function useAgentTurn({
       clearStopResources()
       active.controller.signal.throwIfAborted()
 
-      const createdRunId = done.created_run_id ?? undefined
+      const createdRunId = done.created_run_id ?? promotedRunId ?? undefined
       const openRunId = done.open_run_id || (!base.runId && !base.workspace ? createdRunId : undefined)
       const proposals = done.proposals ?? []
       const updates = done.run_updated ?? []
@@ -409,7 +426,9 @@ export function useAgentTurn({
           }
           return
         }
-        const appliedResult = unwrapAppliedEditor(await current.apply(outcome.editor, outcome.baseRevision))
+        const appliedResult = unwrapAppliedEditor(
+          await current.apply(outcome.editor, outcome.baseRevision, { exchangeId: id, runRequest: done.run_request }),
+        )
         active.controller.signal.throwIfAborted()
         if (!isCurrentSession()) return
         nextEditor = appliedResult.editor
@@ -478,22 +497,47 @@ export function useAgentTurn({
 
       if (openRunId && !base.runId && !base.workspace && isCurrentSession()) {
         active.controller.signal.throwIfAborted()
-        const refAttachments = (items?: ChatImage[]): ChatImageRef[] | undefined =>
-          items?.filter((item): item is ChatImageRef => 'id' in item)
-        const handoffRows: SavedAgentExchange[] = stateRef.current.exchanges.map(row => (row.id === id ? {
-          ...row,
-          state: 'done' as const,
-          answer: done.message,
-          attachments: refAttachments(done.attachments ?? row.attachments),
-          proposals: savedProposals(proposals, row.proposals),
-          operation_ids: [...new Set([...touched, ...exchangeOperationIds(row)])],
-          created_run_id: createdRunId ?? row.created_run_id,
-        } : {
-          ...row,
-          state: row.state === 'stale' ? 'done' as const : row.state,
-          attachments: refAttachments(row.attachments),
-        }))
-        latestBinding.current.openRun(openRunId, { fromKey: targetKey, exchanges: handoffRows })
+        const expectedLocalEditSeq = committedToken?.localEditSequence ?? baseToken.localEditSequence
+        const canAutoOpen = () => {
+          const cur = latestBinding.current
+          if (!isCurrentSession() || cur.runId || cur.workspace) return false
+          if (useStore.getState().workspace !== 'workflow') return false
+          if (cur.isLifecycleCurrent && !cur.isLifecycleCurrent()) return false
+          if (startNavSeq !== undefined && cur.getNavIntentSeq?.() !== startNavSeq) return false
+          if (cur.hasDirtyInlineEdit?.() || cur.hasPendingFiles?.()) return false
+          const curTok = cur.getEditorToken?.() ?? captureEditorToken(cur)
+          return expectedLocalEditSeq === undefined || curTok.localEditSequence === expectedLocalEditSeq
+        }
+        if (canAutoOpen()) {
+          const refAttachments = (items?: ChatImage[]): ChatImageRef[] | undefined =>
+            items?.filter((item): item is ChatImageRef => 'id' in item)
+          const handoffRows: SavedAgentExchange[] = stateRef.current.exchanges.map(row => (row.id === id ? {
+            ...row,
+            state: 'done' as const,
+            answer: done.message,
+            attachments: refAttachments(done.attachments ?? row.attachments),
+            proposals: savedProposals(proposals, row.proposals),
+            operation_ids: [...new Set([...touched, ...exchangeOperationIds(row)])],
+            created_run_id: createdRunId ?? row.created_run_id,
+          } : {
+            ...row,
+            state: row.state === 'stale' ? 'done' as const : row.state,
+            attachments: refAttachments(row.attachments),
+          }))
+          const pendingAction = done.run_request
+            ? {
+                exchangeId: id,
+                action: done.run_request,
+                fingerprint: snapshotFingerprint(nextEditor),
+                editorRevision: done.editor_revision ?? done.base_revision ?? null,
+              }
+            : null
+          latestBinding.current.openRun(
+            openRunId,
+            { fromKey: targetKey, exchanges: handoffRows, pendingAction },
+            { auto: true, guard: canAutoOpen },
+          )
+        }
       }
     } catch (failure) {
       if (active.retired) return
@@ -533,21 +577,19 @@ export function useAgentTurn({
               void useStore.getState().loadRounds()
               void useStore.getState().refresh()
               triggerOpsSync()
-              const handoff = active.handoff ?? (baseToken && baseSnapshot
-                ? { id, key: targetKey, baseToken, ...baseSnapshot }
-                : undefined)
-              if (handoff) {
-                await reconcileDetachedOutcome({
-                  row: serverRow,
-                  handoff,
-                  activeKeyRef,
-                  latestBinding,
-                  dispatch,
-                  handledRemoteEditors,
-                })
-              } else {
-                await latestBinding.current.refresh?.().catch(() => undefined)
-              }
+            }
+            const handoff = active.handoff
+            if (handoff) {
+              await reconcileDetachedOutcome({
+                row: serverRow,
+                handoff,
+                activeKeyRef,
+                latestBinding,
+                dispatch,
+                handledRemoteEditors,
+              })
+            } else if (serverRow.state === 'done') {
+              await latestBinding.current.refresh?.().catch(() => undefined)
             }
             settledPhase = serverRow.state === 'done' ? 'completed' : serverRow.state === 'stopped' ? 'stopped' : 'failed'
             return
@@ -571,11 +613,8 @@ export function useAgentTurn({
         }
         detached = true
         if (isCurrentSession()) {
-          const handoff: DetachedTurn | undefined = baseToken && baseSnapshot
-            ? { id, key: targetKey, baseToken, ...baseSnapshot }
-            : undefined
           dispatch({ type: 'AMEND_EXCHANGE', id, patch: { fresh: false } })
-          dispatch({ type: 'TURN_DETACHED', turnId: id, handoff })
+          dispatch({ type: 'TURN_DETACHED', turnId: id, handoff: active.handoff })
           dispatch({ type: 'TURN_RECONCILING', turnId: id })
           triggerTimelineSync()
           triggerOpsSync()
@@ -583,11 +622,52 @@ export function useAgentTurn({
         return
       }
 
+      const reconcileErrorEditor = async (): Promise<Partial<Exchange>> => {
+        const errEv = streamError.current
+        if (!errEv || !isCurrentSession() || !baseToken || !baseSnapshot) return {}
+        const patch: Partial<Exchange> = {
+          editor: errEv.editor ?? undefined, base_revision: errEv.base_revision ?? undefined,
+          editor_saved: errEv.editor_saved ?? undefined, editor_conflict: errEv.editor_conflict ?? undefined,
+          editor_revision: errEv.editor_revision ?? undefined, editor_error_code: errEv.editor_error_code ?? undefined,
+        }
+        const outcome = resolveEditorOutcome({
+          runId: baseSnapshot.runId, workspace: baseSnapshot.workspace, attached: true,
+          outcome: errEv, editor: errEv.editor, baseRevision: errEv.base_revision,
+        })
+        if (outcome.kind === 'none') return patch
+        handledRemoteEditors.current.add(id)
+        if (outcome.kind === 'saved') {
+          const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
+          return { ...patch, applied: sceneCountLabel(baseSnapshot.baseEditor, refreshed ?? baseSnapshot.baseEditor) ?? chat.applied.workflow }
+        }
+        if (outcome.kind === 'conflict') {
+          await latestBinding.current.refresh?.().catch(() => undefined)
+          return { ...patch, editor_conflict: true }
+        }
+        if (outcome.kind === 'apply_draft') {
+          const cur = latestBinding.current
+          const curTok = cur.getEditorToken?.() ?? captureEditorToken(cur)
+          const revOk = !outcome.baseRevision || !curTok.editorRevision || curTok.editorRevision === outcome.baseRevision
+          if (!cur.locked && !cur.hasDirtyInlineEdit?.() && isEditorUnchanged(baseToken, curTok) && cur.status === baseSnapshot.status && revOk) {
+            try {
+              const { editor } = unwrapAppliedEditor(await cur.apply(outcome.editor, outcome.baseRevision))
+              return { ...patch, applied: sceneCountLabel(baseSnapshot.baseEditor, editor) ?? chat.applied.workflow, editor_saved: true, editor: null }
+            } catch (err) {
+              const code = err instanceof ApiError ? err.code : 'internal_error'
+              return { ...patch, editor_saved: false, editor_error_code: code, ...(code === 'revision_conflict' ? { editor_conflict: true } : {}) }
+            }
+          }
+          return { ...patch, editor_conflict: true }
+        }
+        return patch
+      }
+
       // 3. Server explicitly confirmed turn_stopped via NDJSON error event.
       if (error?.code === 'turn_stopped') {
         settledPhase = 'stopped'
+        const editorPatch = await reconcileErrorEditor()
         if (isCurrentSession()) {
-          dispatch({ type: 'AMEND_EXCHANGE', id, patch: { state: 'stopped', fresh: false } })
+          dispatch({ type: 'AMEND_EXCHANGE', id, patch: { state: 'stopped', fresh: false, ...editorPatch } })
         }
         return
       }
@@ -616,11 +696,8 @@ export function useAgentTurn({
         if (shouldDetach) {
           detached = true
           if (isCurrentSession()) {
-            const handoff: DetachedTurn | undefined = baseToken && baseSnapshot
-              ? { id, key: targetKey, baseToken, ...baseSnapshot }
-              : undefined
             dispatch({ type: 'AMEND_EXCHANGE', id, patch: { fresh: false } })
-            dispatch({ type: 'TURN_DETACHED', turnId: id, handoff })
+            dispatch({ type: 'TURN_DETACHED', turnId: id, handoff: active.handoff })
             if (fetchedTimeline) {
               dispatch({
                 type: 'MERGE_TIMELINE',
@@ -655,7 +732,14 @@ export function useAgentTurn({
         }
         settledPhase = 'stale'
         if (isCurrentSession()) {
-          dispatch({ type: 'AMEND_EXCHANGE', id, patch: { state: 'stale', fresh: false } })
+          dispatch({
+            type: 'AMEND_EXCHANGE',
+            id,
+            patch: {
+              state: 'stale', fresh: false, editor_conflict: true,
+              ...(streamError.current?.editor ? { editor: streamError.current.editor, base_revision: streamError.current.base_revision ?? undefined } : {}),
+            },
+          })
         }
       } else if (isAbort && active.stopAccepted) {
         settledPhase = 'stopped'
@@ -666,16 +750,22 @@ export function useAgentTurn({
           ?? (error?.code === 'plugin_unavailable' && images.length ? 'chat_images_unsupported' : undefined)
         const effectiveCode: ErrorCode | undefined = error?.code
         const runId = typeof error?.details?.run_id === 'string' ? error.details.run_id : undefined
+        const disconnectedAtSeq = effectiveCode === 'host_disconnected' ? onHostDisconnected?.() : undefined
+        const editorPatch = await reconcileErrorEditor()
         settledPhase = 'failed'
-        dispatch({
-          type: 'AMEND_EXCHANGE',
-          id,
-          patch: {
-            state: 'error',
-            fresh: false,
-            error: { code: effectiveCode, reason: effectiveReason, runId },
-          },
-        })
+        if (isCurrentSession()) {
+          dispatch({
+            type: 'AMEND_EXCHANGE',
+            id,
+            patch: {
+              state: 'error',
+              fresh: false,
+              error_reason: effectiveReason ?? null,
+              error: { code: effectiveCode, reason: effectiveReason, runId, disconnectedAtSeq },
+              ...editorPatch,
+            },
+          })
+        }
       }
     } finally {
       if (requestRef.current === active) requestRef.current = null
@@ -695,7 +785,7 @@ export function useAgentTurn({
     }
   }, [
     activeKeyRef, busy, chatImages, clearStopResources, dispatch, handledRemoteEditors,
-    latestBinding, preview, prunePinnedBottom, reloadSessions, rememberOperations, scopeKey,
+    latestBinding, onHostDisconnected, onPromotedRun, preview, prunePinnedBottom, reloadSessions, rememberOperations, scopeKey,
     scopeReadyRef, selected, selectedShot, sessionTransitioningRef, setInput, setPreview, setUnread,
     shownRef, stateRef, toast, triggerOpsSync, triggerTimelineSync, upsertSession,
   ])
@@ -812,19 +902,19 @@ export function useAgentTurn({
               void useStore.getState().loadRounds()
               void useStore.getState().refresh()
               triggerOpsSync()
-              const handoff = matchingActive?.handoff ?? stateRef.current.detachedTurns[targetId]
-              if (handoff) {
-                await reconcileDetachedOutcome({
-                  row,
-                  handoff,
-                  activeKeyRef,
-                  latestBinding,
-                  dispatch,
-                  handledRemoteEditors,
-                })
-              } else {
-                await latestBinding.current.refresh?.().catch(() => undefined)
-              }
+            }
+            const handoff = matchingActive?.handoff ?? stateRef.current.detachedTurns[targetId]
+            if (handoff) {
+              await reconcileDetachedOutcome({
+                row,
+                handoff,
+                activeKeyRef,
+                latestBinding,
+                dispatch,
+                handledRemoteEditors,
+              })
+            } else if (row.state === 'done') {
+              await latestBinding.current.refresh?.().catch(() => undefined)
             }
             timelineSettled = true
           } else if (!timeline.writing && !row) {

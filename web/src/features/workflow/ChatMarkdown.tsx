@@ -1,4 +1,4 @@
-import { Fragment, memo, useMemo } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 
 const components: Components = {
@@ -261,6 +261,36 @@ function CellMarkdown({ cell }: { cell: string }) {
   )
 }
 
+function TableWrap({ children }: { children: ReactNode }) {
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const [overflow, setOverflow] = useState({ left: false, right: false })
+  const syncOverflow = useCallback(() => {
+    const el = wrapRef.current
+    if (!el) return
+    const maxScroll = el.scrollWidth - el.clientWidth
+    const left = el.scrollLeft > 1
+    const right = maxScroll > 1 && el.scrollLeft < maxScroll - 1
+    setOverflow(prev => (prev.left === left && prev.right === right ? prev : { left, right }))
+  }, [])
+
+  useLayoutEffect(syncOverflow, [syncOverflow, children])
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el) return
+    window.addEventListener('resize', syncOverflow)
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncOverflow) : undefined
+    ro?.observe(el)
+    if (el.firstElementChild) ro?.observe(el.firstElementChild)
+    return () => { window.removeEventListener('resize', syncOverflow); ro?.disconnect() }
+  }, [syncOverflow])
+
+  return (
+    <div className="agent-table-box" data-overflow-left={overflow.left ? '' : undefined} data-overflow-right={overflow.right ? '' : undefined}>
+      <div ref={wrapRef} className="agent-table-wrap" onScroll={syncOverflow}>{children}</div>
+    </div>
+  )
+}
+
 export const ChatMarkdown = memo(function ChatMarkdown({ text }: { text: string }) {
   const blocks = useMemo(() => parseMarkdownBlocks(text ?? ''), [text])
   return (
@@ -270,7 +300,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ text }: { text: string 
           return <Markdown key={index} skipHtml urlTransform={externalLink} components={components}>{block.text}</Markdown>
         }
         const table = (
-          <div className="agent-table-wrap">
+          <TableWrap>
             <table data-cols={block.headers.length}>
               <thead>
                 <tr>
@@ -295,7 +325,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ text }: { text: string 
                 </tbody>
               )}
             </table>
-          </div>
+          </TableWrap>
         )
         return block.quoted ? <blockquote key={index}>{table}</blockquote> : <Fragment key={index}>{table}</Fragment>
       })}

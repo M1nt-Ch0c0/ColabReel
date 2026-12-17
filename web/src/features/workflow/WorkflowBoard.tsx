@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, CircleAlert, Copy, GitBranch, Maximize2, MessageSquare, Minus, Pencil, Play, Plus, Trash2 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useEffect, useId, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { api, media } from '../../api/client'
 import type { WfDef, WfRun } from '../../api/types'
 import { clamp, copyText } from '../../lib/util'
@@ -14,18 +14,23 @@ import type { DraftFiles, RunAction } from './WorkflowAssets'
 import type { StepUpdate, WorkflowUpdate } from './workspace/workflowTypes'
 
 export function useWorkflowSelection() {
-  const params = new URLSearchParams(location.search)
-  const linked = params.has('workflow')
-  const [selected, setSelected] = useState(linked ? params.get('node') || '' : '')
+  const [selected, setSelected] = useState(() => {
+    const params = new URLSearchParams(location.search)
+    return params.has('workflow') ? params.get('node') || '' : ''
+  })
   const [shot, setShot] = useState<{ stepId: string; id: string; n: number }>()
-  const [agentOpen, setAgentOpen] = useState(linked && params.get('assistant') === 'open')
-  function select(id: string) { setSelected(id); setShot(undefined) }
-  function selectShot(stepId: string, id: string, n: number) { setSelected(stepId); setShot({ stepId, id, n }) }
-  function ask(id: string) {
+  const agentOpen = useStore(s => s.assistantOpen)
+  const setAgentOpen = useStore(s => s.setAssistantOpen)
+  const select = useCallback((id: string) => { setSelected(id); setShot(undefined) }, [])
+  const selectShot = useCallback((stepId: string, id: string, n: number) => { setSelected(stepId); setShot({ stepId, id, n }) }, [])
+  const ask = useCallback((id: string) => {
     select(id)
     setAgentOpen(true)
-  }
-  return { selected, select, shot, selectShot, agentOpen, setAgentOpen, ask }
+  }, [select, setAgentOpen])
+  return useMemo(
+    () => ({ selected, select, shot, selectShot, agentOpen, setAgentOpen, ask }),
+    [selected, select, shot, selectShot, agentOpen, setAgentOpen, ask],
+  )
 }
 
 type VariableKind = keyof typeof C.vars.types
