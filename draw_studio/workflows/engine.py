@@ -66,6 +66,7 @@ class WorkflowEngine:
         self._active_run_id: str | None = None
         self._active_thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
+        self._pending_checkpoints: list[str] = []
         self._closing = False
         self._paused: dict[str, tuple[int, dict[str, Any]]] = {}
         self.harness_store: HarnessStore | None = None
@@ -410,6 +411,7 @@ class WorkflowEngine:
             self._write_run_locked(run)
             self._active_run_id = run_id
             self._cancel_event.clear()
+            self._pending_checkpoints = []
             t = threading.Thread(target=self._execute_run_loop, args=(run_id, graph, scope), daemon=True)
             self._active_thread = t
             try:
@@ -521,17 +523,17 @@ class WorkflowEngine:
         if self.harness_store and step["type"] in SHOT_LISTS:
             stamp_shots(state, step["type"], replace=True)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
-        if step.get("pause_after"):
-            checkpoint_ids = run["paused_step_ids"]
-            if not checkpoint_ids:
-                # Preserve the first checkpoint as the legacy review target
-                # and use the reason to stop admitting new DAG steps.
-                run["pause_reason"] = f"已在「{step['name']}」后暂停，请检查或编辑结果后继续"
-                run["paused_step_id"] = step["id"]
-            checkpoint_ids.append(step["id"])
+        if step.get("pause_after") and step["id"] not in self._pending_checkpoints:
+            self._pending_checkpoints.append(step["id"])
 
     def _finish_execution(self, run: dict[str, Any], scope: set[str], graph: WorkflowGraph) -> None:
-        message = finish_execution_state(run, scope, graph, canceled=self._cancel_event.is_set())
+        message = finish_execution_state(
+            run,
+            scope,
+            graph,
+            canceled=self._cancel_event.is_set(),
+            paused_step_ids=self._pending_checkpoints,
+        )
         self._append_log_locked(run, message)
 
     def _execute_run_loop(self, run_id: str, graph: WorkflowGraph, scope: set[str]) -> None:
@@ -558,7 +560,7 @@ class WorkflowEngine:
                             waiting = graph.parents[sid] - done
                             if waiting:
                                 states[sid]["progress"] = "等待上游：" + "、".join(sorted(waiting))
-                            elif not run["pause_reason"] and not self._cancel_event.is_set():
+                            elif not self._pending_checkpoints and not self._cancel_event.is_set():
                                 ready.append(step)
                                 states[sid].update(status="running", started_at=int(time.time()), progress="准备中…")
                                 self._append_log_locked(run, f"执行步骤：{step['name']} ({step['type']})")
@@ -572,6 +574,7 @@ class WorkflowEngine:
                             return
                         if not ready and not in_flight:
                             self._active_run_id = self._active_thread = None
+                            self._pending_checkpoints = []
                             return
                         for step in ready:
                             in_flight[pool.submit(self._run_step, copy.deepcopy(run), step)] = step
@@ -594,6 +597,7 @@ class WorkflowEngine:
             with self._lock:
                 if self._active_thread is threading.current_thread():
                     self._active_run_id = self._active_thread = None
+                    self._pending_checkpoints = []
 
     # ── step dispatch delegates ───────────────────────────────────────
 

@@ -151,18 +151,20 @@ export function RunHeader({
         <div className="warnbox wf-review">
           <Pause size={14} />
           <span>{run.pause_reason}</span>
-          {(reviewStepIds.length ? reviewStepIds : [null]).map(stepId => (
-            <button
-              key={stepId ?? 'details'}
-              className="btn sm"
-              onClick={() => stepId ? onReviewStep(stepId) : jumpToSection('workflow-details')}
-            >
-              {reviewStepIds.length > 1
-                ? C.board.reviewStep(run.workflow.steps.find(step => step.id === stepId)?.name ?? '')
-                : C.board.review}
-              <ChevronRight size={13} />
-            </button>
-          ))}
+          {(reviewStepIds.length ? reviewStepIds : [null]).map(stepId => {
+            const label = run.workflow.steps.find(step => step.id === stepId)?.name?.trim() || stepId || ''
+            return (
+              <button
+                key={stepId ?? 'details'}
+                type="button"
+                className="btn sm"
+                onClick={() => stepId ? onReviewStep(stepId) : jumpToSection('workflow-details')}
+              >
+                {reviewStepIds.length > 1 ? C.board.reviewStep(label) : C.board.review}
+                <ChevronRight size={13} />
+              </button>
+            )
+          })}
         </div>
       )}
       {run.status === 'error' && run.error && <div className="warnbox bad">{run.error}</div>}

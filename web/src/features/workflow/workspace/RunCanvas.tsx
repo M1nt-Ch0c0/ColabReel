@@ -27,7 +27,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
 
   const [savingTpl, setSavingTpl] = useState(false)
   const [logOpen, setLogOpen] = useState(false)
-  const [reviewExpandSeq, setReviewExpandSeq] = useState(0)
+  const [reviewExpand, setReviewExpand] = useState<{ stepId: string; seq: number } | null>(null)
 
   const {
     data, topic, updateTopic, updateDescription, setInlineDirty, acting, running, queue, conflict, orphanedShotConflicts,
@@ -93,7 +93,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
         getRevision={getRevision}
         onReviewStep={stepId => {
           selection.select(stepId)
-          setReviewExpandSeq(v => v + 1)
+          setReviewExpand(prev => ({ stepId, seq: (prev?.seq ?? 0) + 1 }))
           const el = document.getElementById(`workflow-step-${stepId}`)
           if (el) {
             el.focus({ preventScroll: true })
@@ -132,7 +132,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
             idx={i}
             state={run.step_states[s.id]}
             pausedTarget={reviewStepIds.includes(s.id)}
-            expandSignal={reviewExpandSeq}
+            expandSignal={reviewExpand?.stepId === s.id ? reviewExpand.seq : 0}
             select={selection.select}
             onUpdateStep={updater => updateStep(s.id, updater)}
             onMove={d => moveStep(i, d)}
