@@ -60,6 +60,7 @@ _ORDERED_CONFIG_OPTIONS = {
 _STEP_CONFIG_NOTES = {
     "h3_precision": "bf16=默认原精度（界面「允许量化」关）；auto_int8=显存紧张时按需 INT8（界面「允许量化」开，推荐）；int8_encoder/int8_denoiser/int8_both=手动量化（退出自动规划开关）。",
     "num_frames": "固定 24 fps，须对齐 MiniMax-H3 的 17*n + 5（124–345 帧）；常用预设：124(5.2s)、175(7.3s)、243(10.1s)、345(14.4s)。",
+    "max_scenes": "批量生图镜头数上限（1–8，默认 8）；连接 llm_script 且未指定 scene_index 时应 >= 上游 scene_count，避免静默截断后续镜头。",
 }
 
 

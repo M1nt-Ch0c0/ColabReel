@@ -390,6 +390,7 @@ class WorkflowEngine:
         single_step: bool = False,
         draft_only: bool = False,
         if_revision: str | None = None,
+        clear_checkpoint: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._closing:
@@ -405,7 +406,11 @@ class WorkflowEngine:
                 raise ValueError("运行记录不存在")
             previous_run = copy.deepcopy(run)
             graph, scope, action = plan_run_start(
-                run, from_step_id=from_step_id, single_step=single_step, draft_only=draft_only
+                run,
+                from_step_id=from_step_id,
+                single_step=single_step,
+                draft_only=draft_only,
+                clear_checkpoint=clear_checkpoint,
             )
             self._append_log_locked(run, action)
             self._write_run_locked(run)
@@ -477,6 +482,17 @@ class WorkflowEngine:
             except FileNotFoundError:
                 pass
 
+    def _set_step_partial_output(self, run_id: str, step_id: str, output: dict[str, Any]) -> None:
+        with self._lock:
+            run = self._read_run_locked(run_id, sync_shots=False)
+            if not run:
+                return
+            run["step_states"].setdefault(step_id, {})["output"] = copy.deepcopy(output)
+            try:
+                self._write_run_locked(run)
+            except FileNotFoundError:
+                pass
+
     def _get_step_scene_jobs(self, run_id: str, step_id: str) -> dict[str, dict[str, Any]]:
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
@@ -520,6 +536,7 @@ class WorkflowEngine:
             return
         state.update(status="done", output=output, progress="已完成", error="")
         state.pop("scene_jobs", None)
+        state.pop("stale", None)
         if self.harness_store and step["type"] in SHOT_LISTS:
             stamp_shots(state, step["type"], replace=True)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
@@ -534,6 +551,11 @@ class WorkflowEngine:
             canceled=self._cancel_event.is_set(),
             paused_step_ids=self._pending_checkpoints,
         )
+        # Step failures inside `scope` were already logged per step in `_record_step_result`.
+        if run["status"] == "error" and any(
+            (run["step_states"].get(sid) or {}).get("status") == "error" for sid in scope
+        ):
+            return
         self._append_log_locked(run, message)
 
     def _execute_run_loop(self, run_id: str, graph: WorkflowGraph, scope: set[str]) -> None:

@@ -4916,6 +4916,11 @@ export interface components {
             single_step?: boolean;
             /** If Revision */
             if_revision?: string | null;
+            /**
+             * Clear Checkpoint
+             * @default false
+             */
+            clear_checkpoint?: boolean;
         };
         /** Rewrite */
         Rewrite: {
@@ -5270,6 +5275,11 @@ export interface components {
             draft_only?: boolean;
             /** If Revision */
             if_revision?: string | null;
+            /**
+             * Clear Checkpoint
+             * @default false
+             */
+            clear_checkpoint?: boolean;
         };
         /** StepCatalogItem */
         StepCatalogItem: {
@@ -5325,6 +5335,8 @@ export interface components {
             };
             /** Error */
             error: string;
+            /** Stale */
+            stale?: boolean;
         } & {
             [key: string]: unknown;
         };

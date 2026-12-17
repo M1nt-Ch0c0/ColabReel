@@ -763,6 +763,7 @@ class StepState(OpenRecord):
     progress: str
     output: dict[str, Any]
     error: str
+    stale: NotRequired[bool]
 
 
 class WorkflowAsset(OpenRecord):

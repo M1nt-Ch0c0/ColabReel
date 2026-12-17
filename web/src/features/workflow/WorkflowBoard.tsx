@@ -11,7 +11,7 @@ import { NodeCanvas, nodeName } from './NodeCanvas'
 import { NodeFields } from './NodeFields'
 import { WorkflowAgent, type AgentBinding } from './WorkflowAgent'
 import type { DraftFiles, RunAction } from './WorkflowAssets'
-import type { StepUpdate, WorkflowUpdate } from './workspace/workflowTypes'
+import { isStaleStepOutput, partialStepProgress, type StepUpdate, type WorkflowUpdate } from './workspace/workflowTypes'
 
 export function useWorkflowSelection() {
   const [selected, setSelected] = useState(() => {
@@ -227,7 +227,10 @@ export function WorkflowBoard({
   }
 
   const nodeFields = new Map(wf.steps.map(step => {
-    const result = run?.step_states[step.id]?.output
+    const stepState = run?.step_states[step.id]
+    const result = stepState?.output
+    const stale = isStaleStepOutput(stepState)
+    const partial = partialStepProgress(stepState)
     const id = result?.final_round_id || result?.round_ids?.[0]
     const round = id && rounds.find(r => r.id === id)
     const image = result?.images?.[0]?.filename
@@ -240,6 +243,7 @@ export function WorkflowBoard({
       <div key={step.id}>
         <NodeFields
           step={step}
+          steps={wf.steps}
           run={run}
           disabled={disabled}
           local={local?.(step.id)}
@@ -249,8 +253,8 @@ export function WorkflowBoard({
         {result && step.type !== 'asset_input' && Object.keys(result).length > 0 && (
           <button type="button" className="graph-result" onClick={() => inspect(step.id)}>
             {thumb && <img src={thumb} alt="" />}
-            {C.board.inspectResult}
-            {result.scenes?.length ? ` · ${C.board.shotCount(result.scenes.length)}` : ''}
+            {stale ? C.board.inspectStaleResult : C.board.inspectResult}
+            {partial ? ` · ${partial.completed}/${partial.total}` : result.scenes?.length ? ` · ${C.board.shotCount(result.scenes.length)}` : ''}
             <ChevronRight size={12} />
           </button>
         )}

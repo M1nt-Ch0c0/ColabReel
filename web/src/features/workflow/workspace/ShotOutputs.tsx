@@ -11,12 +11,13 @@ import { WorkflowProposal } from '../ProposalCard'
 import { ShotPrompt } from './ShotPrompt'
 import type { EditablePrompt, OutputEditor, OutputShot } from './workflowTypes'
 
-export function ShotOutputs({ runId, stepId, shots, field, styleBible, disabled, editor }: {
+export function ShotOutputs({ runId, stepId, shots, field, styleBible, stale, disabled, editor }: {
   runId: string
   stepId: string
   shots: OutputShot[]
   field: EditablePrompt
   styleBible?: string
+  stale?: boolean
   disabled: boolean
   editor: OutputEditor
 }) {
@@ -177,6 +178,7 @@ export function ShotOutputs({ runId, stepId, shots, field, styleBible, disabled,
         <span className="lbl">{STEP_OUTPUT_COPY.label}</span>
         {shots.length >= 2 && rewriteButton(batch)}
       </div>
+      {stale && <div className="warnbox">{STEP_OUTPUT_COPY.staleWarning}</div>}
       {orphanedConflicts.length > 0 && !disabled && (
         <div className="conflict-bar" role="status">
           <div className="warnbox">

@@ -157,11 +157,22 @@ def collect_ref_blobs_from_sources(
                     blobs.append(p.read_bytes())
         elif st["type"] == "image_gen":
             items = out.get("items") or []
+            valid_items = [it for it in items if isinstance(it, dict) and it.get("round_id")]
             if scene_index is not None:
-                matched = [it for it in items if it.get("scene_index") == scene_index]
-                pick_rids = [it.get("round_id") for it in matched if it.get("round_id")]
+                matched = [it for it in valid_items if it.get("scene_index") == scene_index]
+                if matched:
+                    pick_rids = [it["round_id"] for it in matched]
+                elif len(valid_items) == 1 and not out.get("partial"):
+                    pick_rids = [valid_items[0]["round_id"]]
+                else:
+                    pick_rids = []
+                    if valid_items and hasattr(engine, "_append_run_log"):
+                        engine._append_run_log(
+                            run,
+                            f"第 {scene_index} 镜未在上游「{st.get('name') or src_id}」中找到对应参考图（共 {len(valid_items)} 张）",
+                        )
             else:
-                pick_rids = [it.get("round_id") for it in items if it.get("round_id")]
+                pick_rids = [it["round_id"] for it in valid_items]
             for rid in pick_rids:
                 found = engine.store.media_path(str(rid))
                 if found and found[0] == "image":
@@ -326,7 +337,10 @@ def scene_job_fingerprint(
     canonical = {
         k: v
         for k, v in payload.items()
-        if k not in {"gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea"}
+        if k not in {
+            "gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea",
+            "auto_offload", "offload_mode", "h3_precision",
+        }
     }
     hasher = hashlib.sha256()
     hasher.update(json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))

@@ -62,13 +62,18 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
     scenes_from = str(cfg.get("scenes_from") or "").strip()
     scenes = get_scenes(run, scenes_from)
     target_scene = normalize_scene_index(cfg.get("scene_index"))
-    max_scenes = safe_int(cfg.get("max_scenes"), 6, low=1, high=8)
+    max_scenes = safe_int(cfg.get("max_scenes"), 8, low=1, high=8)
     if target_scene is not None:
         if scenes:
             scenes = select_scenes(scenes, target_scene)
         else:
             scenes = [{"index": target_scene, "title": f"镜头 {target_scene}", "keyframe_prompt": run.get("topic") or ""}]
     elif scenes:
+        if len(scenes) > max_scenes:
+            engine._append_run_log(
+                run,
+                f"步骤「{step['name']}」的 max_scenes={max_scenes} 小于上游分镜数（{len(scenes)}），仅处理前 {max_scenes} 镜",
+            )
         scenes = scenes[:max_scenes]
     else:
         scenes = [{"index": 1, "title": "单张关键帧", "keyframe_prompt": run.get("topic") or ""}]
@@ -85,7 +90,6 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             raise StepCanceled()
         sc_idx = target_scene if target_scene is not None else safe_int(sc.get("index"), pos, low=1)
         scene_key = f"{pos}:{sc_idx}"
-        engine._set_step_progress(run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}")
         ctx = template_ctx(run, {"scene": sc})
         prompt = render_template(prompt_tpl, ctx).strip()
         if prefix:
@@ -129,7 +133,10 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
         rid, seed_val, attach_job_id = reconcile_scene_job(
             engine, prev_entry, expected_kind="image", fingerprint=fp,
         )
-        if rid is None:
+        if rid is not None:
+            engine._append_run_log(run, f"复用已完成关键帧 {pos}/{len(scenes)}（#{rid}），跳过重算")
+        else:
+            engine._set_step_progress(run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}")
             if attach_job_id is not None:
                 job_id = attach_job_id
             else:
@@ -179,5 +186,18 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             "ref_count": len(ref_blobs),
             "seed": seed_val,
         })
+        if len(scenes) > 1 and pos < len(scenes) and hasattr(engine, "_set_step_partial_output"):
+            engine._set_step_partial_output(
+                run["id"],
+                step["id"],
+                {
+                    "items": items,
+                    "round_ids": round_ids,
+                    "count": len(items),
+                    "partial": True,
+                    "completed": len(items),
+                    "total": len(scenes),
+                },
+            )
 
     return {"items": items, "round_ids": round_ids, "count": len(items)}

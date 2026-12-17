@@ -40,7 +40,9 @@ globalThis.document ??= {
 
 let vite
 let plainSnippet
-let AGENT_COPY, errorCopy, findBannedTerms
+let AGENT_COPY, STEP_OUTPUT_COPY, errorCopy, findBannedTerms
+let formatStepLiveProgress
+let isStaleStepOutput, partialStepProgress, pausedReviewStepIds
 let normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire
 let isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint
 let getSecondaryEditorSaveError, resolveDisconnectReason
@@ -73,7 +75,9 @@ before(async () => {
     server: { middlewareMode: true, hmr: false, watch: null, ws: false },
   })
   ;({ plainSnippet } = await vite.ssrLoadModule('/src/features/workflow/agent/plainSnippet.ts'))
-  ;({ AGENT_COPY, errorCopy, findBannedTerms } = await vite.ssrLoadModule('/src/features/workflow/agentCopy.ts'))
+  ;({ AGENT_COPY, STEP_OUTPUT_COPY, errorCopy, findBannedTerms } = await vite.ssrLoadModule('/src/features/workflow/agentCopy.ts'))
+  ;({ formatStepLiveProgress } = await vite.ssrLoadModule('/src/features/workflow/NodeCanvas.tsx'))
+  ;({ isStaleStepOutput, partialStepProgress, pausedReviewStepIds } = await vite.ssrLoadModule('/src/features/workflow/workspace/workflowTypes.ts'))
   ;({ normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire } = await vite.ssrLoadModule('/src/api/types.ts'))
   ;({ isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint } = await vite.ssrLoadModule('/src/features/workflow/agent/agentTypes.ts'))
   ;({ getSecondaryEditorSaveError, resolveDisconnectReason } = await vite.ssrLoadModule('/src/features/workflow/agent/AgentErrorRow.tsx'))
@@ -385,5 +389,69 @@ describe('#135 rebase & copy contracts (#98/#101/#108)', () => {
     assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev2', hasPending: false, hasRetainedDraft: false }), false)
     assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev1', hasPending: false, hasRetainedDraft: false }), true)
     assert.equal(canCommitAgentRefresh({ startEditGen: 1, liveEditGen: 1, startAckRev: 'rev1', liveAckRev: 'rev1', hasPending: true, hasRetainedDraft: false }), false)
+  })
+})
+
+describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints, and copy', () => {
+  test('#126 formatStepLiveProgress preserves batch context and strips preparing placeholder', () => {
+    const denoise = { label: '图像去噪', pct: 3, detail: '1/35', rate: '82.1s/step' }
+    assert.equal(
+      formatStepLiveProgress('正在生成关键帧 1/6：雨夜进店', denoise),
+      '正在生成关键帧 1/6：雨夜进店 · 图像去噪 3% · 1/35 · 82.1s/step',
+    )
+    assert.equal(formatStepLiveProgress('准备中…', denoise), '图像去噪 3% · 1/35 · 82.1s/step')
+    assert.equal(formatStepLiveProgress('正在生成关键帧 1/6：雨夜进店', null), '正在生成关键帧 1/6：雨夜进店')
+    assert.equal(formatStepLiveProgress('', denoise), '图像去噪 3% · 1/35 · 82.1s/step')
+    assert.equal(formatStepLiveProgress('图像去噪 3%', '图像去噪 3%'), '图像去噪 3%')
+  })
+
+  test('#132 & #151 partialStepProgress, isStaleStepOutput, and pausedReviewStepIds guard', () => {
+    const partialErr = { status: 'error', progress: '执行失败', error: 'lost', output: { partial: true, completed: 2, total: 6, round_ids: ['001', '002'] } }
+    assert.deepEqual(partialStepProgress(partialErr), { completed: 2, total: 6 })
+    assert.equal(isStaleStepOutput(partialErr), false)
+
+    const stalePending = { status: 'pending', progress: '', error: '', stale: true, output: { scenes: [{ index: 1 }] } }
+    assert.equal(isStaleStepOutput(stalePending), true)
+    assert.equal(partialStepProgress(stalePending), null)
+
+    // Legacy pending-with-output (without explicit stale flag) is still detected as stale, unless partial
+    assert.equal(isStaleStepOutput({ status: 'pending', progress: '', error: '', output: { images: [{ filename: 'a.png' }] } }), true)
+    assert.equal(isStaleStepOutput({ status: 'pending', progress: '', error: '', output: { partial: true, completed: 1, total: 3 } }), false)
+
+    const run = makeRun({
+      status: 'paused',
+      paused_step_id: '',
+      paused_step_ids: [],
+      pause_reason: '步骤配置已更新，继续将重新执行「分镜」（旧产出将被覆盖）',
+      workflow: makeWf({ steps: [makeStep('assets', '人设'), makeStep('script', '分镜')] }),
+      step_states: {
+        assets: { status: 'done', output: { count: 1 }, error: '', progress: '已完成' },
+        script: stalePending,
+      },
+    })
+    assert.deepEqual(pausedReviewStepIds(run), [])
+  })
+
+  test('all new nodeFields, board, and STEP_OUTPUT_COPY strings have zero banned chrome terms', () => {
+    const samples = [
+      ...Object.values(AGENT_COPY.nodeFields).map(v => (typeof v === 'function' ? v(6, 8) : v)),
+      AGENT_COPY.board.preparing,
+      AGENT_COPY.board.inspectStaleResult,
+      AGENT_COPY.board.resumeRun,
+      AGENT_COPY.board.resumeStep,
+      AGENT_COPY.board.resumeFromHere,
+      AGENT_COPY.board.restartStep,
+      STEP_OUTPUT_COPY.staleTag,
+      STEP_OUTPUT_COPY.staleWarning,
+      STEP_OUTPUT_COPY.partialRunning(2, 6),
+      STEP_OUTPUT_COPY.partialPaused(2, 6),
+      STEP_OUTPUT_COPY.webQueryDirect,
+      STEP_OUTPUT_COPY.webQueryScenes('harbor'),
+      STEP_OUTPUT_COPY.webQueryFallback('lighthouse'),
+      STEP_OUTPUT_COPY.webQueryCustom('cliff'),
+    ]
+    for (const text of samples) {
+      assert.deepEqual(findBannedTerms(text, 'chrome'), [], `banned term in: ${text}`)
+    }
   })
 })

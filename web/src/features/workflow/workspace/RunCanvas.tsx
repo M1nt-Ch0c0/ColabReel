@@ -6,7 +6,7 @@ import { useStore } from '../../../store/store'
 import { NamePrompt } from '../../../ui/NamePrompt'
 import { AutoOffloadBadge, workflowUsesAutoOffload } from '../../../ui/OffloadField'
 import { AGENT_COPY as C } from '../agentCopy'
-import { activeStepJob, formatJobProgress, StepIcon } from '../NodeCanvas'
+import { activeStepJob, formatStepLiveProgress, StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
@@ -64,7 +64,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
     : undefined
   const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id) : null
   const activeProgressText = running
-    ? (formatJobProgress(activeJob?.progress) || (activeStep ? run.step_states[activeStep.id]?.progress : '') || '')
+    ? formatStepLiveProgress(activeStep ? run.step_states[activeStep.id]?.progress : '', activeJob?.progress)
     : ''
 
   return (

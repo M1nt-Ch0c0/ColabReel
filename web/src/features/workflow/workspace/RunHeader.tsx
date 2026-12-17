@@ -11,7 +11,7 @@ import { FinalCut } from './FinalCut'
 import { WorkflowDescription, type DescriptionEditMeta } from './WorkflowDescription'
 import { WorkflowTopic } from './WorkflowTopic'
 import {
-  jumpToSection, RUN_TAG, RUN_ZH, type RunConflictState, type SaveStatus, type ShotEditConflict,
+  jumpToSection, partialStepProgress, RUN_TAG, RUN_ZH, type RunConflictState, type SaveStatus, type ShotEditConflict,
 } from './workflowTypes'
 
 interface RunHeaderProps {
@@ -46,6 +46,8 @@ export function RunHeader({
 }: RunHeaderProps) {
   const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
+  const hasPartialResume = (run.status === 'error' || run.status === 'canceled')
+    && run.workflow.steps.some(s => partialStepProgress(run.step_states[s.id]) !== null)
 
   return (
     <div className="run-head glass">
@@ -54,7 +56,11 @@ export function RunHeader({
           <h2>{run.workflow.name}</h2>
           <span className={cx('tag', RUN_TAG[run.status])}>{RUN_ZH[run.status]}</span>
           <span className="dim tabular">{done}/{run.workflow.steps.length} 步</span>
-          {activeProgressText && <span className="tag run tabular">{activeProgressText}</span>}
+          {activeProgressText && (
+            <span className="tag run tabular run-live-progress" title={activeProgressText}>
+              {activeProgressText}
+            </span>
+          )}
         </div>
         <span className="grow" />
         {configSave !== 'saved' && configSave !== 'conflict' && !running && (
@@ -81,7 +87,7 @@ export function RunHeader({
         ) : (
           <button className="btn sm primary" onClick={() => onAct(() => api.wf.start(run.id, undefined, false, getRevision()), '开始执行')}>
             <Play size={13} />
-            {run.status === 'done' ? '重新运行' : '运行'}
+            {run.status === 'done' ? '重新运行' : hasPartialResume ? C.board.resumeRun : '运行'}
           </button>
         )}
       </div>

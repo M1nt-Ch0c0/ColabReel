@@ -209,3 +209,70 @@ def test_a_stored_legacy_checkpoint_still_has_a_review_target(tmp_path):
         path.write_text(json.dumps(stored), encoding="utf-8")
         resumed_null = engine.get_run(run_id)
         assert resumed_null["paused_step_ids"] == ["old"]
+
+
+def test_issue_151_editing_script_instruction_marks_stale_and_updates_pause_banner(tmp_path):
+    """#151: Editing script.instruction on a paused run clears stale checkpoints, updates pause_reason,
+    marks invalidated completed outputs as stale, and clears stale after re-run."""
+    with local_runtime(tmp_path) as runtime:
+        engine = runtime.workflows
+        run = engine.create_run({
+            "topic": "海边灯塔",
+            "workflow": {
+                "name": "Paused Invalidation",
+                "steps": [
+                    {"id": "character_assets", "name": "1. 人设资产", "type": "asset_input"},
+                    {"id": "script", "name": "2. AI 导演分镜脚本", "type": "llm_script", "config": {"instruction": "初版指令"}},
+                    {"id": "web_refs", "name": "3. 轻量网页找图", "type": "web_asset_fetch", "pause_after": True, "config": {"scenes_from": "script"}},
+                    {"id": "keyframes", "name": "4. 生成关键帧", "type": "image_gen", "config": {"scenes_from": "script", "ref_sources": ["web_refs"]}},
+                ],
+            },
+        })
+        run_id = run["id"]
+
+        def run_step(_run, step):
+            if step["id"] == "script":
+                return {"scenes": [{"index": 1, "title": "S1", "keyframe_prompt": "p1"}], "count": 1}
+            if step["id"] == "web_refs":
+                return {"images": [{"filename": "a.png", "title": "ref"}], "count": 1}
+            return {"count": 0}
+
+        with patch.object(engine, "_run_step", side_effect=run_step):
+            engine.start_run(run_id)
+            paused = _finished(engine, run_id)
+        assert paused["status"] == "paused"
+        assert paused["paused_step_ids"] == ["web_refs"]
+        assert paused["paused_step_id"] == "web_refs"
+
+        edited_wf = {
+            **paused["workflow"],
+            "steps": [
+                {**st, "config": {**st["config"], "instruction": "修改后的指令"}} if st["id"] == "script" else st
+                for st in paused["workflow"]["steps"]
+            ],
+        }
+        updated = engine.update_run_config(run_id, {"workflow": edited_wf})
+        assert updated["status"] == "paused"
+        assert updated["paused_step_ids"] == []
+        assert updated["paused_step_id"] == ""
+        assert "2. AI 导演分镜脚本" in updated["pause_reason"]
+        assert "3. 轻量网页找图" in updated["pause_reason"]
+        assert "旧产出将被覆盖" in updated["pause_reason"]
+        assert "已在「3. 轻量网页找图」后暂停" not in updated["pause_reason"]
+        for sid in ("script", "web_refs"):
+            assert updated["step_states"][sid]["status"] == "pending"
+            assert updated["step_states"][sid].get("stale") is True
+            assert updated["step_states"][sid]["output"] == paused["step_states"][sid]["output"]
+        assert updated["step_states"]["character_assets"]["status"] == "done"
+        assert not updated["step_states"]["character_assets"].get("stale")
+        assert not updated["step_states"]["keyframes"].get("stale")
+
+        # Resuming re-runs script & web_refs and clears stale flag once done
+        with patch.object(engine, "_run_step", side_effect=run_step):
+            engine.start_run(run_id)
+            resumed = _finished(engine, run_id)
+        assert resumed["status"] == "paused"
+        assert resumed["paused_step_ids"] == ["web_refs"]
+        for sid in ("script", "web_refs"):
+            assert resumed["step_states"][sid]["status"] == "done"
+            assert not resumed["step_states"][sid].get("stale")

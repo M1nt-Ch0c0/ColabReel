@@ -91,7 +91,7 @@ export const GENERATED_STEP_CATALOG = [
       "height": 768,
       "steps": 35,
       "cfg": 5,
-      "max_scenes": 6,
+      "max_scenes": 8,
       "loras": []
     },
     "input_ports": {

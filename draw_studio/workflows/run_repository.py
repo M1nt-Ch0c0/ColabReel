@@ -161,28 +161,50 @@ def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str
             new_states[sid] = state
         removed.update(old_states.keys() - new_states.keys())
         affected = WorkflowGraph(norm["steps"]).descendants(changed)
+        reset_done_names = [
+            str(st.get("name") or st["id"])
+            for st in norm["steps"]
+            if st["id"] in affected
+            and st.get("enabled", True)
+            and (old_states.get(st["id"]) or {}).get("status") == "done"
+        ]
         for sid in affected:
             state = new_states[sid]
-            new_states[sid] = {**pending_step(state), "output": state.get("output", {})}
+            prev_output = state.get("output") or {}
+            next_state = {**pending_step(state), "output": prev_output}
+            if prev_output and (state.get("status") != "pending" or state.get("stale")):
+                next_state["stale"] = True
+            new_states[sid] = next_state
         run["step_states"] = new_states
         if affected or removed:
             run.pop("execution_scope", None)
+            def _reset_reason(names: list[str]) -> str:
+                if not names:
+                    return "工作流连接已更新，继续可执行受影响的步骤"
+                targets = "、".join(f"「{n}」" for n in names[:3]) + (" 等步骤" if len(names) > 3 else "")
+                return f"步骤配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
+
             if run["status"] != "draft" and all(st["status"] in {"done", "skipped"} for st in new_states.values()):
                 run.update(status="done", error="", pause_reason="", paused_step_id="", paused_step_ids=[])
             elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
-                run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤", paused_step_id="", paused_step_ids=[])
+                run.update(status="paused", error="", pause_reason=_reset_reason(reset_done_names), paused_step_id="", paused_step_ids=[])
             elif run["status"] == "paused":
                 prev_ids = run.get("paused_step_ids") or ([run["paused_step_id"]] if run.get("paused_step_id") else [])
                 valid_ids = normalize_paused_step_ids(norm["steps"], prev_ids, states=new_states)
                 prev_list = list(prev_ids) if isinstance(prev_ids, list) else []
-                if valid_ids != prev_list or str(run.get("paused_step_id") or "") != (valid_ids[0] if valid_ids else ""):
+                checkpoints_changed = valid_ids != prev_list or str(run.get("paused_step_id") or "") != (valid_ids[0] if valid_ids else "")
+                if checkpoints_changed or reset_done_names:
                     run["paused_step_ids"] = valid_ids
                     run["paused_step_id"] = valid_ids[0] if valid_ids else ""
-                    run["pause_reason"] = (
-                        format_pause_reason(norm["steps"], valid_ids)
-                        if valid_ids
-                        else "工作流连接已更新，继续可执行受影响的步骤"
-                    )
+                    if valid_ids:
+                        base_reason = format_pause_reason(norm["steps"], valid_ids)
+                        if reset_done_names:
+                            targets = "、".join(f"「{n}」" for n in reset_done_names[:3]) + (" 等步骤" if len(reset_done_names) > 3 else "")
+                            run["pause_reason"] = f"{base_reason}；配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
+                        else:
+                            run["pause_reason"] = base_reason
+                    else:
+                        run["pause_reason"] = _reset_reason(reset_done_names)
     return removed
 
 
@@ -254,6 +276,7 @@ def apply_step_output_patch(
     if ss.get("status") in {"pending", "error"}:
         ss["status"] = "done"
         ss["error"] = ""
+    ss.pop("stale", None)
     return stamped
 
 
@@ -263,6 +286,7 @@ def plan_run_start(
     from_step_id: str | None = None,
     single_step: bool = False,
     draft_only: bool = False,
+    clear_checkpoint: bool = False,
 ) -> tuple[WorkflowGraph, set[str], str]:
     """Validate and mutate `run` into `running` state; return `(graph, scope, action_log)`."""
     if draft_only and run["status"] != "draft":
@@ -309,9 +333,16 @@ def plan_run_start(
     for sid in reset:
         prev = states[sid]
         next_state = pending_step(prev)
-        # Preserve persisted scene_jobs across crash/error recovery resume so submitted GPU jobs reconcile instead of duplicating.
-        if not from_step_id and prev.get("status") in {"pending", "error"} and isinstance(prev.get("scene_jobs"), dict) and prev["scene_jobs"]:
+        # Preserve persisted scene_jobs and partial output across error/cancel/crash resume unless clearing checkpoint.
+        if (
+            not clear_checkpoint
+            and prev.get("status") in {"pending", "error", "canceled"}
+            and isinstance(prev.get("scene_jobs"), dict)
+            and prev["scene_jobs"]
+        ):
             next_state["scene_jobs"] = copy.deepcopy(prev["scene_jobs"])
+            if isinstance(prev.get("output"), dict) and prev["output"].get("partial"):
+                next_state["output"] = copy.deepcopy(prev["output"])
         states[sid] = next_state
     if target:
         run["execution_scope"] = {"from_step_id": target, "single_step": single}
@@ -348,6 +379,7 @@ def attach_asset_to_step(run: dict[str, Any], step_id: str, fname: str, size: in
             out["count"] = len(imgs)
             ss["status"] = "done"
             ss["error"] = ""
+            ss.pop("stale", None)
 
 
 def detach_asset_from_run(run: dict[str, Any], filename: str) -> None:
@@ -741,6 +773,8 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
                     reset_state = pending_step(state)
                     if isinstance(preserved_jobs, dict) and preserved_jobs:
                         reset_state["scene_jobs"] = copy.deepcopy(preserved_jobs)
+                    if isinstance(state.get("output"), dict) and state["output"].get("partial"):
+                        reset_state["output"] = copy.deepcopy(state["output"])
                     run["step_states"][sid] = reset_state
             write_fn(run)
         elif run.get("status") == "paused":

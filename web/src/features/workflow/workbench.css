@@ -44,9 +44,10 @@
 .run .run-head { padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; border-width: 0 0 1px; }
 .run-head > .row { flex-wrap: wrap; }
 .run-head > .row > .btn { flex: none; }
-.run-title { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.run-title { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; }
 .run-title h2 { margin: 0; font-size: 18px; font-weight: 660; overflow-wrap: anywhere; }
 .run-title .dim { font-size: 12px; }
+.run-title .run-live-progress { max-width: min(100%, 420px); overflow: hidden; text-overflow: ellipsis; }
 .run-head > p { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .wf-desc { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
 .wf-desc > p { margin: 0; font-size: 13px; overflow-wrap: anywhere; flex: 1; min-width: 0; }
@@ -97,6 +98,9 @@
 .step-live-progress .bar { width: 100%; }
 .step-name { max-width: 280px; font-weight: 600; }
 .step-out { display: flex; flex-direction: column; gap: 10px; padding: 12px; background: var(--shade); }
+.node-field-warn { align-items: center; flex-wrap: wrap; gap: 8px; }
+.node-field-warn span { flex: 1 1 160px; overflow-wrap: anywhere; }
+.node-source-mode { margin: 0; font-size: 12px; line-height: 1.5; color: var(--fg-soft); }
 .scenes { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .scene { display: flex; flex-direction: column; padding: 12px; background: var(--surface); }
 .scene b { font-size: 13px; }

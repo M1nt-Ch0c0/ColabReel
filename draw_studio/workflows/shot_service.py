@@ -234,9 +234,16 @@ def _matching_round(run, step, kind, seq):
                 options.get("scenes_from") == step["id"] or
                 _steps(run).get(prompts, {}).get("config", {}).get("scenes_from") == step["id"])
         if matches:
-            for item in _output(run, candidate["id"]).get("items") or []:
-                if isinstance(item, dict) and item.get("scene_index") == seq and Store.valid_id(item.get("round_id")):
+            cand_out = _output(run, candidate["id"])
+            valid = [
+                item for item in (cand_out.get("items") or [])
+                if isinstance(item, dict) and Store.valid_id(item.get("round_id"))
+            ]
+            for item in valid:
+                if item.get("scene_index") == seq:
                     return item["round_id"]
+            if kind == "image_gen" and len(valid) == 1 and not cand_out.get("partial"):
+                return valid[0]["round_id"]
     return None
 
 

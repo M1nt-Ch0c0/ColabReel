@@ -1,4 +1,4 @@
-import type { RunShotUpdate, RunStatus, SavedAgentExchange, ShotField, WfDef, WfRun, WfStep } from '../../../api/types'
+import type { RunShotUpdate, RunStatus, SavedAgentExchange, ShotField, StepState, WfDef, WfRun, WfStep } from '../../../api/types'
 import type { OpenRunOptions, PendingRunAction } from '../agent/agentTypes'
 import type { useWorkflowSelection } from '../WorkflowBoard'
 
@@ -97,6 +97,27 @@ export function blankWorkflow(): WfDef {
   return { id: '', builtin: false, name: '未命名工作流', description: '', steps: [] }
 }
 
+export function isStaleStepOutput(state?: StepState): boolean {
+  if (!state) return false
+  const out = state.output || {}
+  if (Object.keys(out).length === 0) return false
+  if (state.stale) return true
+  return state.status === 'pending' && !out.partial
+}
+
+export function partialStepProgress(state?: StepState): { completed: number; total: number } | null {
+  const out = state?.output
+  if (!out || !out.partial) return null
+  const completed = typeof out.completed === 'number'
+    ? out.completed
+    : Array.isArray(out.round_ids)
+      ? out.round_ids.length
+      : 0
+  const total = typeof out.total === 'number' ? out.total : 0
+  if (completed <= 0 || total <= 0) return null
+  return { completed, total }
+}
+
 export function pausedReviewStepIds(run?: WfRun): string[] {
   if (!run || run.status !== 'paused') return []
   const steps = run.workflow.steps
@@ -106,6 +127,9 @@ export function pausedReviewStepIds(run?: WfRun): string[] {
   if (checkpointIds.length) return checkpointIds
   if (run.paused_step_id && isDoneStep(run.paused_step_id)) {
     return [run.paused_step_id]
+  }
+  if (steps.some(s => isStaleStepOutput(run.step_states[s.id]))) {
+    return []
   }
   const byReason = steps
     .filter(s => run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`))

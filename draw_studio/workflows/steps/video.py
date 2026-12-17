@@ -120,7 +120,6 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
         prev_entry = existing_jobs.get(scene_key)
         kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
         title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
-        engine._set_step_progress(run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}")
 
         prompt = str(pr.get("video_prompt") or sc.get("video_prompt") or sc.get("keyframe_prompt") or run.get("topic") or "").strip()
         if not prompt:
@@ -203,7 +202,10 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
         rid, seed_val, attach_job_id = reconcile_scene_job(
             engine, prev_entry, expected_kind="video", fingerprint=fp,
         )
-        if rid is None:
+        if rid is not None:
+            engine._append_run_log(run, f"复用已完成视频片段 {idx + 1}/{total}（#{rid}），跳过重算")
+        else:
+            engine._set_step_progress(run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}")
             if attach_job_id is not None:
                 job_id = attach_job_id
             else:
@@ -261,5 +263,18 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
             "round_id": rid,
             "seed": seed_val,
         })
+        if total > 1 and idx + 1 < total and hasattr(engine, "_set_step_partial_output"):
+            engine._set_step_partial_output(
+                run["id"],
+                step["id"],
+                {
+                    "items": items,
+                    "round_ids": round_ids,
+                    "count": len(items),
+                    "partial": True,
+                    "completed": len(items),
+                    "total": total,
+                },
+            )
 
     return {"items": items, "round_ids": round_ids, "count": len(items)}
