@@ -1213,7 +1213,7 @@ class DshBridge:
         _ensure_not_in_event_loop("DshBridge.fork_session")
         if not self.connected:
             return None
-        payload: dict[str, Any] = {"session_id": session_id}
+        payload: dict[str, object] = {"session_id": session_id}
         if at_seq is not None:
             payload["at_seq"] = at_seq
         try:
