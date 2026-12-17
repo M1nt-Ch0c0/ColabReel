@@ -1,7 +1,11 @@
 import type {
-  AgentQuestionBatch, AgentTool, Proposal, SavedAgentExchange,
+  AgentPlanItem, AgentQuestionBatch, AgentTool, Proposal, SavedAgentExchange,
 } from '../../../api/types'
-import { exchangeOperationIds, mergeHistory, savedProposals } from './agentHistory'
+import {
+  appendOrUpdateTextBlock, cancelOpenQuestionBlocks, exchangeEqual, exchangeOperationIds,
+  mergeHistory, normalizeExchangeEditorOutcome, resolveQuestionBlock, savedProposals,
+  upsertHostApprovalBlock, upsertPlanBlock, upsertQuestionBlock, upsertToolBlock,
+} from './agentHistory'
 import {
   IDLE_TURN, type DetachedTurn, type Exchange, type TurnLifecycle, type TurnPhase,
 } from './agentTypes'
@@ -26,7 +30,11 @@ export type AgentAction =
   | { type: 'RESET_SESSION'; clearDetached?: boolean }
   | { type: 'APPEND_EXCHANGE'; exchange: Exchange }
   | { type: 'AMEND_EXCHANGE'; id: string; patch: Partial<Exchange> }
-  | { type: 'APPEND_DELTA'; id: string; text: string }
+  | { type: 'APPEND_DELTA'; id: string; text: string; blockId?: string | null }
+  | { type: 'UPSERT_TEXT_SEGMENT'; id: string; text: string; blockId?: string | null }
+  | { type: 'APPEND_THINKING'; id: string; text: string; blockId?: string | null; replace?: boolean }
+  | { type: 'UPSERT_PLAN'; id: string; items: AgentPlanItem[] }
+  | { type: 'UPSERT_HOST_APPROVAL'; id: string; state: 'waiting' | 'resolved'; kind?: string | null; summary?: string | null }
   | { type: 'UPSERT_TOOL'; id: string; tool: AgentTool; operationIds: string[]; createdRunId?: string | null }
   | { type: 'UPSERT_QUESTION'; id: string; batch: AgentQuestionBatch }
   | { type: 'RESOLVE_QUESTION'; id: string; requestId: string; outcome: AgentQuestionBatch['outcome']; answers: AgentQuestionBatch['answers'] }
@@ -34,7 +42,15 @@ export type AgentAction =
   | { type: 'UPDATE_PROPOSAL'; proposal: Proposal }
   | { type: 'DISMISS_PROPOSAL'; exchangeId: string; proposalId: string }
   | { type: 'CLEAR_FRESH' }
-  | { type: 'MERGE_TIMELINE'; key: string; saved: SavedAgentExchange[]; writing: boolean; revision?: string | null }
+  | { type: 'UPSERT_SSE_EXCHANGE'; key: string; exchange: SavedAgentExchange; terminal?: boolean }
+  | {
+      type: 'MERGE_TIMELINE'
+      key: string
+      saved: SavedAgentExchange[]
+      writing: boolean
+      revision?: string | null
+      pendingQuestion?: AgentQuestionBatch | null
+    }
   | {
       type: 'RECONCILE_TURN_TERMINAL'
       key: string
@@ -102,7 +118,66 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
       const exchanges = state.exchanges.map(row => {
         if (row.id !== action.id) return row
         changed = true
-        return { ...row, answer: row.answer + action.text }
+        return {
+          ...row,
+          answer: row.answer + action.text,
+          blocks: appendOrUpdateTextBlock(row.blocks, 'text', action.text, action.blockId, false),
+        }
+      })
+      return changed ? { ...state, exchanges } : state
+    }
+
+    case 'UPSERT_TEXT_SEGMENT': {
+      let changed = false
+      const exchanges = state.exchanges.map(row => {
+        if (row.id !== action.id) return row
+        changed = true
+        const blocks = appendOrUpdateTextBlock(row.blocks, 'text', action.text, action.blockId, true)
+        const combinedText = blocks
+          .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+          .map(b => b.text)
+          .join('\n\n')
+        return { ...row, answer: combinedText || row.answer, blocks }
+      })
+      return changed ? { ...state, exchanges } : state
+    }
+
+    case 'APPEND_THINKING': {
+      let changed = false
+      const exchanges = state.exchanges.map(row => {
+        if (row.id !== action.id) return row
+        changed = true
+        return {
+          ...row,
+          blocks: appendOrUpdateTextBlock(row.blocks, 'thinking', action.text, action.blockId, !!action.replace),
+        }
+      })
+      return changed ? { ...state, exchanges } : state
+    }
+
+    case 'UPSERT_PLAN': {
+      let changed = false
+      const exchanges = state.exchanges.map(row => {
+        if (row.id !== action.id) return row
+        changed = true
+        return { ...row, blocks: upsertPlanBlock(row.blocks, action.items) }
+      })
+      return changed ? { ...state, exchanges } : state
+    }
+
+    case 'UPSERT_HOST_APPROVAL': {
+      let changed = false
+      const exchanges = state.exchanges.map(row => {
+        if (row.id !== action.id) return row
+        changed = true
+        return {
+          ...row,
+          blocks: upsertHostApprovalBlock(row.blocks, {
+            state: action.state,
+            kind: action.kind,
+            summary: action.summary,
+          }),
+        }
       })
       return changed ? { ...state, exchanges } : state
     }
@@ -119,6 +194,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         return {
           ...row,
           tools,
+          blocks: upsertToolBlock(row.blocks, action.tool, action.operationIds),
           operation_ids: [...new Set([...exchangeOperationIds(row), ...action.operationIds])],
           ...(action.createdRunId ? { created_run_id: action.createdRunId } : {}),
         }
@@ -134,6 +210,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         return {
           ...row,
           questions: [...(row.questions ?? []).filter(q => q.request_id !== action.batch.request_id), action.batch],
+          blocks: upsertQuestionBlock(row.blocks, action.batch),
         }
       })
       return changed ? { ...state, exchanges } : state
@@ -149,6 +226,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
           questions: row.questions?.map(q =>
             q.request_id === action.requestId ? { ...q, outcome: action.outcome, answers: action.answers } : q,
           ),
+          blocks: resolveQuestionBlock(row.blocks, action.requestId, action.outcome, action.answers),
         }
       })
       return changed ? { ...state, exchanges } : state
@@ -157,11 +235,14 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     case 'CANCEL_OPEN_QUESTIONS': {
       let changed = false
       const exchanges = state.exchanges.map(row => {
-        if (row.id !== action.id || !row.questions?.some(q => !q.outcome)) return row
+        const hasOpenQ = row.questions?.some(q => !q.outcome)
+        const hasOpenBlockQ = row.blocks?.some(b => b.type === 'question' && !b.outcome)
+        if (row.id !== action.id || (!hasOpenQ && !hasOpenBlockQ)) return row
         changed = true
         return {
           ...row,
-          questions: row.questions.map(q => (q.outcome ? q : { ...q, outcome: 'cancelled' as const })),
+          questions: row.questions?.map(q => (q.outcome ? q : { ...q, outcome: 'cancelled' as const })),
+          blocks: cancelOpenQuestionBlocks(row.blocks),
         }
       })
       return changed ? { ...state, exchanges } : state
@@ -199,6 +280,60 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
       }
     }
 
+    case 'UPSERT_SSE_EXCHANGE': {
+      if (action.exchange.background) return state
+      const incoming = action.exchange
+      const existingIdx = state.exchanges.findIndex(row => row.id === incoming.id)
+      const own = existingIdx >= 0 ? state.exchanges[existingIdx] : undefined
+      const serverIsTerminal = incoming.state !== 'working'
+      const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
+      const nextRow = normalizeExchangeEditorOutcome({
+        ...incoming,
+        ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
+        tools: (incoming.tools ?? []).filter(t => typeof t.name === 'string'),
+        blocks: incoming.blocks?.length ? incoming.blocks : own?.blocks,
+        proposals: savedProposals(incoming.proposals, own?.proposals),
+        operation_ids: [...new Set([
+          ...(incoming.operation_ids ?? []),
+          ...(own ? exchangeOperationIds(own) : []),
+          ...exchangeOperationIds(incoming),
+        ])],
+        questions: incoming.questions?.length ? incoming.questions : own?.questions,
+        fresh: serverIsTerminal ? false : own?.fresh,
+        command: incoming.command ?? own?.command,
+        staleDismissed: own?.staleDismissed,
+        applied: own?.applied,
+        action: own?.action,
+        editorToken: own?.editorToken,
+        dismissedProposalIds: own?.dismissedProposalIds,
+      }, own?.staleDismissed)
+
+      if (own && exchangeEqual(own, nextRow)) {
+        if (action.terminal && state.turn.turnId === incoming.id) {
+          return { ...state, turn: IDLE_TURN, detachedTurns: removeDetached(state.detachedTurns, [incoming.id]) }
+        }
+        return state
+      }
+      const nextExchanges = existingIdx < 0
+        ? [...state.exchanges, nextRow]
+        : state.exchanges.map((row, idx) => (idx === existingIdx ? nextRow : row))
+      const stillWorking = nextExchanges.some(row => row.state === 'working')
+      const detachedTurns = serverIsTerminal ? removeDetached(state.detachedTurns, [incoming.id]) : state.detachedTurns
+      const nextTurn = serverIsTerminal && (
+        state.turn.turnId === incoming.id
+        || ((state.turn.phase === 'stopping' || state.turn.phase === 'reconciling' || state.turn.phase === 'detached') && !stillWorking)
+      )
+        ? IDLE_TURN
+        : state.turn
+      return {
+        ...state,
+        exchanges: nextExchanges,
+        conversationLoadedKey: state.conversationLoadedKey || action.key,
+        turn: nextTurn,
+        detachedTurns,
+      }
+    }
+
     case 'MERGE_TIMELINE': {
       const activeStreamingTurnId = (state.turn.phase === 'preparing' || state.turn.phase === 'streaming')
         ? state.turn.turnId
@@ -207,6 +342,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
       const nextExchanges = mergeHistory(action.saved, state.exchanges, action.writing, {
         activeStreamingTurnId,
         unresolvedDetachedIds,
+        pendingQuestion: action.pendingQuestion,
       })
       const nextRev = action.revision ?? state.timelineRevision
       const stillWorking = nextExchanges.some(row => row.state === 'working')
@@ -239,6 +375,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
           ...row,
           fresh: false,
           questions: row.questions?.map(q => (q.outcome ? q : { ...q, outcome: 'cancelled' as const })),
+          blocks: cancelOpenQuestionBlocks(row.blocks),
         }
       })
       const merged = mergeHistory(action.saved, prepared, action.writing, {
@@ -255,6 +392,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
                   state: action.fallbackState!,
                   fresh: false,
                   questions: row.questions?.map(q => (q.outcome ? q : { ...q, outcome: 'cancelled' as const })),
+                  blocks: cancelOpenQuestionBlocks(row.blocks),
                 }
               : row
           ))
@@ -320,7 +458,6 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
 
     case 'TURN_STOP_FAILED':
       if (state.turn.turnId !== action.turnId) return state
-      // Resume observing the server turn cleanly without falsely marking stopped.
       return {
         ...state,
         turn: {

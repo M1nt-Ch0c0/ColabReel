@@ -170,35 +170,23 @@ export type AgentQuestion = S['TimelineQuestion']
 export type AgentQuestionAnswer = S['AgentQuestionAnswer']
 export type AnswerAgentQuestion = S['AnswerAgentQuestion']
 export type AgentQuestionBatch = S['TimelineQuestionBatch']
-export type ConversationTimeline = S['ConversationTimeline']
+export type AgentPlanItem = S['AgentPlanItem']
+export type ConversationTimeline = Omit<S['ConversationTimeline'], 'exchanges'> & {
+  exchanges: SavedAgentExchange[]
+}
 export type WireAgentEvent = S['AgentEvent']
 
 // ── UI & Domain Helper Types ─────────────────────────────────────────────────
 export type JobStage = NonNullable<StripIndex<S['QueueJob']>['stage']>
 
-export interface BrushStroke {
-  size: number
-  points: [number, number][]
-}
-
-export interface EditMask {
-  source_id: string
-  strokes: BrushStroke[]
-}
-
-export const h3PrecisionOptions = [
-  ['bf16', 'BF16 · 原精度'],
-  ['int8_encoder', '仅编码器 INT8'],
-  ['int8_denoiser', '仅去噪器 INT8'],
-  ['int8_both', '编码器与去噪器 INT8'],
-  ['auto_int8', '自动 · 允许 INT8'],
-] as const
+export type BrushStroke = S['EditMaskStrokeInput']
+export type EditMask = S['EditMaskInput']
 
 export function videoOffloadMode(config: { offload_mode?: OffloadMode; auto_offload?: boolean }): OffloadMode {
   return config.offload_mode || (config.auto_offload === false ? 'none' : 'auto')
 }
 
-export type SavedModelLink = string | (Partial<LinkSpec> & { raw?: string }) | null
+export type SavedModelLink = string | S['ModelLinkObjectInput'] | null
 
 export interface ComfyConfig<Link = string> {
   template: string
@@ -213,23 +201,19 @@ export interface ComfyConfig<Link = string> {
 
 export interface LoraTarget {
   mode: Mode
-  engine?: Engine
-  model?: string
+  engine?: Engine | null
+  model?: string | null
   comfy?: { template?: string; diffusion?: SavedModelLink }
 }
 
-export interface GeneratePayload extends GenerationCompute {
+export type GeneratePayload = Omit<S['GenerateInput'], 'mode' | 'prompt' | 'negative' | 'gpu' | 'gpu_pool' | 'poll_rounds' | 'poll_all_proxies' | 'width' | 'height' | 'steps' | 'cfg' | 'seed' | 'count' | 'loras' | 'has_image' | 'comfy'> & {
   mode: Mode
   prompt: string
   negative: string
-  idea?: string
   gpu: string
   gpu_pool: string[]
   poll_rounds: number
   poll_all_proxies: boolean
-  runtime_endpoint?: string
-  workflow_run_id?: string
-  workflow_step_id?: string
   width: number
   height: number
   steps: number
@@ -238,24 +222,7 @@ export interface GeneratePayload extends GenerationCompute {
   count: number
   loras: Lora[]
   has_image: boolean
-  engine?: Engine
-  model?: string
-  chain?: boolean
   comfy?: ComfyConfig
-  custom_transformer_repo?: string
-  custom_transformer_file?: string
-  workflow?: VideoWorkflow
-  num_frames?: number
-  offload_mode?: OffloadMode
-  h3_precision?: H3Precision
-  auto_offload?: boolean
-  has_last_image?: boolean
-  video_reference_id?: string
-  video_task?: VideoTask
-  edit_mask?: EditMask
-  reference_round_ids?: string[]
-  last_frame_round_id?: string
-  video_round_id?: string
 }
 
 // Workflow UI projections derived from generated schema with ergonomic Record<string, any>
@@ -415,40 +382,78 @@ export interface AgentTool {
   name: string
   op?: unknown
   ok: boolean | null
-  call_id?: string
-  code?: ErrorCode
+  call_id?: string | null
+  code?: ErrorCode | null
   summary?: string | null
   error?: string | null
 }
 
-export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'editor' | 'run_request'> & {
+export type AgentBlock =
+  | { type: 'text'; text: string; block_id?: string | null }
+  | { type: 'thinking'; text: string; block_id?: string | null }
+  | ({ type: 'tool' } & AgentTool)
+  | { type: 'plan'; items: AgentPlanItem[] }
+  | { type: 'host_approval'; state: 'waiting' | 'resolved'; kind?: string | null; summary?: string | null }
+  | ({ type: 'question' } & AgentQuestionBatch)
+  | { type: 'proposal'; proposal_id: string }
+  | { type: 'operation'; operation_id: string }
+
+export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'blocks' | 'editor' | 'run_request'> & {
   tools: AgentTool[]
+  blocks?: AgentBlock[]
   editor?: EditorSnapshot | null
   run_request?: AgentRunRequest | null
 }
 
-export type AgentErrorEvent = Omit<S['AgentEventError'], 'editor' | 'attachments' | 'run_updated' | 'composer_patch'> & {
+export type AgentToolEvent = Omit<
+  S['AgentEventTool'],
+  'ok' | 'operations' | 'composer_patch' | 'run_updated'
+> & {
+  ok: boolean | null
+  operations?: Operation[] | null
+  composer_patch?: ComposerPatch | null
+  run_updated?: RunShotUpdate[] | null
+}
+
+export type AgentErrorEvent = Omit<
+  S['AgentEventError'],
+  'blocks' | 'editor' | 'attachments' | 'run_updated' | 'composer_patch'
+> & {
+  blocks?: AgentBlock[] | null
   editor?: EditorSnapshot | null
   attachments?: ChatImageRef[] | null
   run_updated?: RunShotUpdate[] | null
   composer_patch?: ComposerPatch | null
 }
 
+export type AgentDoneEvent = Omit<
+  S['AgentEventDone'],
+  | 'blocks'
+  | 'editor'
+  | 'run_request'
+  | 'proposals'
+  | 'run_updated'
+  | 'operations'
+  | 'composer_patch'
+  | 'mask_editor'
+  | 'attachments'
+> & {
+  blocks?: AgentBlock[] | null
+  editor?: EditorSnapshot | null
+  run_request?: AgentRunRequest | null
+  proposals?: Proposal[] | null
+  run_updated?: RunShotUpdate[] | null
+  operations?: Operation[] | null
+  composer_patch?: ComposerPatch | null
+  mask_editor?: MaskEditorHint | null
+  attachments?: ChatImageRef[] | null
+}
+
 export type AgentEvent =
   | S['AgentEventStarted']
   | S['AgentEventSession']
   | S['AgentEventSessionUpdated']
-  | ({
-      type: 'tool'
-      operations?: Operation[]
-      composer_patch?: ComposerPatch
-      run_updated?: RunShotUpdate[]
-      refresh_run?: boolean
-      refresh_library?: boolean
-      created_run_id?: string | null
-      promoted_run_id?: string | null
-      open_run_id?: string | null
-    } & AgentTool)
+  | AgentToolEvent
   | S['AgentEventHeartbeat']
   | ({ type: 'question' } & AgentQuestionBatch)
   | S['AgentEventQuestionResolved']
@@ -459,26 +464,4 @@ export type AgentEvent =
   | S['AgentEventPlan']
   | S['AgentEventHostApproval']
   | AgentErrorEvent
-  | {
-      type: 'done'
-      message: string
-      blocks?: Record<string, unknown>[] | null
-      editor: EditorSnapshot | null
-      run_request: AgentRunRequest | null
-      base_revision: string | null
-      editor_saved?: boolean | null
-      editor_conflict?: boolean | null
-      editor_revision?: string | null
-      editor_error_code?: ErrorCode | null
-      proposals?: Proposal[]
-      run_updated?: RunShotUpdate[]
-      refresh_run?: boolean
-      refresh_library?: boolean
-      created_run_id?: string | null
-      open_run_id?: string | null
-      operations?: Operation[]
-      composer_patch?: ComposerPatch | null
-      composer_patch_revision?: string | null
-      mask_editor?: MaskEditorHint | null
-      attachments?: ChatImageRef[]
-    }
+  | AgentDoneEvent

@@ -2,7 +2,8 @@ import { adjacentRound, galleryResults } from './features/library/gallery'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { selectPollInterval, useStore } from './store/store'
+import { useStudioEvent, useStudioReset } from './api/events'
+import { useStore } from './store/store'
 import { Topbar } from './ui/Topbar'
 import { ConfirmHost, useConfirm } from './ui/Overlay'
 import { hasActiveDismissibleLayer } from './ui/useDismissiblePopover'
@@ -32,7 +33,6 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   const booted = useStore(s => s.booted)
   const bootError = useStore(s => s.bootError)
   const boot = useStore(s => s.boot)
-  const pollInterval = useStore(selectPollInterval)
   const ws = useStore(s => s.workspace)
   const sheet = useStore(s => s.sheet)
   const logsOpen = useStore(s => s.logsOpen)
@@ -43,23 +43,6 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   useEffect(() => {
     if (monitorEndpoint) useStore.getState().setMonitorEndpoint(monitorEndpoint)
   }, [monitorEndpoint])
-  useEffect(() => {
-    if (!booted) return
-    let last = 0
-    const syncDsh = () => {
-      if (document.visibilityState === 'hidden') return
-      const nowMs = Date.now()
-      if (nowMs - last < 3000) return
-      last = nowMs
-      void useStore.getState().loadDsh()
-    }
-    addEventListener('focus', syncDsh)
-    document.addEventListener('visibilitychange', syncDsh)
-    return () => {
-      removeEventListener('focus', syncDsh)
-      document.removeEventListener('visibilitychange', syncDsh)
-    }
-  }, [booted])
   useEffect(() => {
     if (!roundsReady) return
     const url = new URL(location.href)
@@ -74,48 +57,27 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
     url.searchParams.delete('tool'); url.searchParams.delete('round')
     history.replaceState(history.state, '', url)
   }, [roundsReady])
-  useEffect(() => {
-    if (!booted) return
-    let active = true
-    let timer: number | undefined
-    let running = false
-    const clear = () => {
-      if (timer !== undefined) {
-        window.clearTimeout(timer)
-        timer = undefined
-      }
-    }
-    const schedule = () => {
-      if (!active) return
-      clear()
-      timer = window.setTimeout(() => { void poll() }, document.hidden ? 10000 : pollInterval)
-    }
-    const poll = async () => {
-      if (!active || running) return
-      running = true
-      clear()
-      try {
-        await useStore.getState().refresh()
-      } finally {
-        running = false
-        if (active) schedule()
-      }
-    }
-    const onResume = () => {
-      if (!document.hidden) void poll()
-    }
-    schedule()
-    document.addEventListener('visibilitychange', onResume)
-    window.addEventListener('pageshow', onResume)
-    window.addEventListener('online', onResume)
-    return () => {
-      active = false
-      clear()
-      document.removeEventListener('visibilitychange', onResume)
-      window.removeEventListener('pageshow', onResume)
-      window.removeEventListener('online', onResume)
-    }
-  }, [booted, pollInterval])
+
+  useStudioEvent('studio', frame => {
+    useStore.getState().applyStudioSnapshot(frame.data)
+  }, booted)
+  useStudioEvent('round', frame => {
+    useStore.getState().applyRoundEvent(frame.data)
+  }, booted)
+  useStudioEvent('host', frame => {
+    useStore.getState().setDshStatus(frame.data)
+  }, booted)
+  useStudioEvent('run', frame => {
+    useStore.getState().applyRunSseEvent(frame.data)
+  }, booted)
+  useStudioReset(() => {
+    const s = useStore.getState()
+    void s.refresh()
+    void s.loadRounds()
+    void s.loadDsh()
+    if (s.wfData) void s.loadWf()
+  }, booted)
+
   useResizablePanelsSync(ws, libOpen)
   useShortcuts()
   usePasteUpload()

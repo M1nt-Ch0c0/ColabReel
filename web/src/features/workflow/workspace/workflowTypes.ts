@@ -1,4 +1,5 @@
 import type { RunShotUpdate, RunStatus, SavedAgentExchange, ShotField, StepState, WfDef, WfRun, WfStep } from '../../../api/types'
+import { AGENT_COPY as C } from '../agentCopy'
 import type { OpenRunOptions, PendingRunAction } from '../agent/agentTypes'
 import type { useWorkflowSelection } from '../WorkflowBoard'
 
@@ -10,6 +11,43 @@ export interface OpenTplOptions {
   pendingAction?: PendingRunAction | null
 }
 export type EditablePrompt = 'keyframe_prompt' | 'video_prompt'
+export type ShotListKey = 'scenes' | 'items'
+
+export const SHOT_LIST_KEY_BY_FIELD: Readonly<Record<EditablePrompt, ShotListKey>> = {
+  keyframe_prompt: 'scenes',
+  video_prompt: 'items',
+}
+
+export function shotListKeyForField(field: EditablePrompt): ShotListKey {
+  return SHOT_LIST_KEY_BY_FIELD[field]
+}
+
+export function getStepShotRows(
+  output: Record<string, unknown> | undefined,
+  field: EditablePrompt,
+): OutputShot[] | undefined {
+  const rows = output?.[shotListKeyForField(field)]
+  return Array.isArray(rows) ? (rows as OutputShot[]) : undefined
+}
+
+export function findStepShot(
+  output: Record<string, unknown> | undefined,
+  field: EditablePrompt,
+  shotId: string,
+): OutputShot | undefined {
+  return getStepShotRows(output, field)?.find(item => item.shot_id === shotId)
+}
+
+export function inferShotListKey(
+  output: Record<string, unknown> | undefined,
+  changes?: readonly { field?: string }[],
+): ShotListKey {
+  const firstField = changes?.[0]?.field
+  if (firstField === 'keyframe_prompt' || firstField === 'video_prompt') {
+    return SHOT_LIST_KEY_BY_FIELD[firstField]
+  }
+  return Array.isArray(output?.scenes) ? 'scenes' : 'items'
+}
 
 export type WorkflowUpdate = (previous: WfDef) => WfDef
 export type StepUpdate = (previous: WfStep) => WfStep
@@ -73,14 +111,7 @@ export interface OutputEditor {
   dismissOrphanedConflicts: (stepId?: string) => void
 }
 
-export const RUN_ZH: Record<RunStatus, string> = {
-  draft: '草稿',
-  running: '运行中',
-  paused: '待审核',
-  done: '已完成',
-  error: '失败',
-  canceled: '已终止',
-}
+export const RUN_ZH: Record<RunStatus, string> = C.runStatus
 
 export const RUN_TAG: Record<RunStatus, string> = {
   draft: '',
@@ -94,7 +125,7 @@ export const RUN_TAG: Record<RunStatus, string> = {
 export const outputKey = (id: string, field: ShotField) => `${id}:${field}`
 
 export function blankWorkflow(): WfDef {
-  return { id: '', builtin: false, name: '未命名工作流', description: '', steps: [] }
+  return { id: '', builtin: false, name: C.agent.session.untitledWorkflow, description: '', steps: [] }
 }
 
 export function isStaleStepOutput(state?: StepState): boolean {
@@ -132,10 +163,6 @@ export function pausedReviewStepIds(run?: WfRun): string[] {
   if (steps.some(s => isStaleStepOutput(run.step_states[s.id]))) {
     return []
   }
-  const byReason = steps
-    .filter(s => run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`))
-    .map(s => s.id)
-  if (byReason.length) return byReason
   const pauseDone = steps.filter(s => s.pause_after && run.step_states[s.id]?.status === 'done')
   if (pauseDone.length) {
     return [pauseDone.reduce((best, s) => {

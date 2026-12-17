@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type RefObject } from 'react'
 import { api, ApiError } from '../../../api/client'
 import type { AgentSession, Operation } from '../../../api/types'
 import { assistantComposerScope, useStore } from '../../../store/store'
@@ -10,37 +10,43 @@ import { normalizeExchangeEditorOutcome } from './agentHistory'
 import type { AgentAction } from './agentReducer'
 import type { AgentBinding, AgentTab, PreviewState } from './agentTypes'
 
-interface UseAgentSessionControllerArgs {
-  scopeKey: string
-  binding: AgentBinding
-  open: boolean
-  connected: boolean
-  busy: boolean
-  hasActiveTurn: () => boolean
-  abortLocalTurn: () => void
-  stop: () => Promise<void>
-  dispatch: Dispatch<AgentAction>
-  input: string
-  setInput: (value: string) => void
-  clearImages: (sessionKey: string) => void
-  resetOperations: () => void
-  resetTimelineCursor: () => void
-  triggerTimelineSync: () => void
-  requestImmediateScroll: () => void
-  handledRemoteEditors: RefObject<Set<string>>
-  setTab: (tab: AgentTab) => void
-  onDismissPopovers: () => void
+export interface AgentSessionScopeState {
+  sessionsHook: ReturnType<typeof useAgentSessions>
+  activeKey: string
+  setActiveKey: Dispatch<React.SetStateAction<string>>
+  activeKeyRef: MutableRefObject<string>
+  resolvedScope: string
+  setResolvedScope: Dispatch<React.SetStateAction<string>>
+  scopeResolveError: boolean
+  setScopeResolveError: Dispatch<React.SetStateAction<boolean>>
+  scopeRetrySeq: number
+  retryResolveScope: () => void
+  sessionTransitioning: boolean
+  setSessionTransitioning: Dispatch<React.SetStateAction<boolean>>
+  sessionTransitioningRef: MutableRefObject<boolean>
+  preview: PreviewState | null
+  setPreview: Dispatch<React.SetStateAction<PreviewState | null>>
+  pending: PendingAction | null
+  setPending: Dispatch<React.SetStateAction<PendingAction | null>>
+  drawerOpen: boolean
+  setDrawerOpen: Dispatch<React.SetStateAction<boolean>>
+  clearConfirm: boolean
+  setClearConfirm: Dispatch<React.SetStateAction<boolean>>
+  helpNote: boolean
+  setHelpNote: Dispatch<React.SetStateAction<boolean>>
+  drafts: MutableRefObject<Map<string, string>>
+  pendingConfirmed: MutableRefObject<boolean>
+  openAfterScope: MutableRefObject<{ scope: string; key: string } | null>
+  prevScopeRef: MutableRefObject<string>
+  notePromotedRun: (runId: string) => void
 }
 
-export function useAgentSessionController({
-  scopeKey, binding, open, connected, busy, hasActiveTurn, abortLocalTurn, stop, dispatch,
-  input, setInput, clearImages, resetOperations, resetTimelineCursor,
-  triggerTimelineSync, requestImmediateScroll, handledRemoteEditors,
-  setTab, onDismissPopovers,
-}: UseAgentSessionControllerArgs) {
-  const toast = useStore(s => s.toast)
+/**
+ * Top-of-component session state holder. Keeps `activeKey` and `resolvedScope` available
+ * for downstream hooks (images, ops, scroll, timeline, turn) without circular mutable refs.
+ */
+export function useAgentSessionScope(scopeKey: string, connected: boolean, workspace?: 'image' | 'video'): AgentSessionScopeState {
   const sessionsHook = useAgentSessions(scopeKey)
-
   const [activeKey, setActiveKey] = useState(scopeKey)
   const [resolvedScope, setResolvedScope] = useState('')
   const [scopeResolveError, setScopeResolveError] = useState(false)
@@ -58,8 +64,6 @@ export function useAgentSessionController({
   const prevScopeRef = useRef(scopeKey)
   const activeKeyRef = useRef(activeKey)
   activeKeyRef.current = activeKey
-  const inputRef = useRef(input)
-  inputRef.current = input
   const sessionTransitioningRef = useRef(false)
 
   const retryResolveScope = useCallback(() => {
@@ -67,8 +71,84 @@ export function useAgentSessionController({
     setScopeRetrySeq(v => v + 1)
   }, [])
 
-  // Keep composer bridge mounted across active turns (removed `!sending` teardown so lease stays intact).
-  useComposerBridge(connected && resolvedScope === scopeKey ? activeKey : '', binding.workspace)
+  const notePromotedRun = useCallback((runId: string) => {
+    if (runId && activeKeyRef.current) {
+      openAfterScope.current = { scope: runId, key: activeKeyRef.current }
+    }
+  }, [])
+
+  useComposerBridge(connected && resolvedScope === scopeKey ? activeKey : '', workspace)
+
+  return {
+    sessionsHook,
+    activeKey,
+    setActiveKey,
+    activeKeyRef,
+    resolvedScope,
+    setResolvedScope,
+    scopeResolveError,
+    setScopeResolveError,
+    scopeRetrySeq,
+    retryResolveScope,
+    sessionTransitioning,
+    setSessionTransitioning,
+    sessionTransitioningRef,
+    preview,
+    setPreview,
+    pending,
+    setPending,
+    drawerOpen,
+    setDrawerOpen,
+    clearConfirm,
+    setClearConfirm,
+    helpNote,
+    setHelpNote,
+    drafts,
+    pendingConfirmed,
+    openAfterScope,
+    prevScopeRef,
+    notePromotedRun,
+  }
+}
+
+interface UseAgentSessionActionsArgs {
+  scope: AgentSessionScopeState
+  scopeKey: string
+  binding: AgentBinding
+  open: boolean
+  busy: boolean
+  hasActiveTurn: () => boolean
+  abortLocalTurn: () => void
+  stop: () => Promise<void>
+  dispatch: Dispatch<AgentAction>
+  input: string
+  setInput: (value: string) => void
+  clearImages: (sessionKey: string) => void
+  resetOperations: () => void
+  resetTimelineCursor: () => void
+  triggerTimelineSync: () => void
+  requestImmediateScroll: () => void
+  handledRemoteEditors: RefObject<Set<string>>
+  setTab: (tab: AgentTab) => void
+  onDismissPopovers: () => void
+}
+
+export function useAgentSessionActions({
+  scope, scopeKey, binding, open, busy, hasActiveTurn, abortLocalTurn, stop, dispatch,
+  input, setInput, clearImages, resetOperations, resetTimelineCursor,
+  triggerTimelineSync, requestImmediateScroll, handledRemoteEditors,
+  setTab, onDismissPopovers,
+}: UseAgentSessionActionsArgs) {
+  const toast = useStore(s => s.toast)
+  const {
+    sessionsHook, activeKeyRef, setActiveKey, setResolvedScope, setScopeResolveError, scopeRetrySeq,
+    setSessionTransitioning, sessionTransitioningRef, preview, setPreview, pending, setPending,
+    drawerOpen, setDrawerOpen, setClearConfirm, setHelpNote, drafts, pendingConfirmed, openAfterScope,
+    prevScopeRef,
+  } = scope
+
+  const inputRef = useRef(input)
+  inputRef.current = input
 
   const switchActiveSession = useCallback((nextKey: string, saveDraft = true, carryInput = false) => {
     const inProgressInput = inputRef.current
@@ -87,7 +167,10 @@ export function useAgentSessionController({
     setActiveKey(nextKey)
     const saved = drafts.current.get(nextKey)
     setInput(saved !== undefined && saved !== '' ? saved : (carryInput ? inProgressInput : (saved ?? '')))
-  }, [dispatch, onDismissPopovers, requestImmediateScroll, resetOperations, resetTimelineCursor, setInput])
+  }, [
+    activeKeyRef, dispatch, drafts, onDismissPopovers, requestImmediateScroll, resetOperations,
+    resetTimelineCursor, setActiveKey, setClearConfirm, setHelpNote, setInput, setPreview,
+  ])
 
   // Resolve the active session whenever scopeKey changes, on initial mount, or on explicit retry.
   useEffect(() => {
@@ -133,7 +216,6 @@ export function useAgentSessionController({
         setScopeResolveError(false)
       }).catch(() => {
         if (!alive) return
-        // Preserve unresolved/error state instead of silently falling back to the default scope key.
         setResolvedScope(prev => (prev === scopeKey ? '' : prev))
         setScopeResolveError(true)
       })
@@ -180,7 +262,7 @@ export function useAgentSessionController({
       sessionTransitioningRef.current = false
       setSessionTransitioning(false)
     }
-  }, [hasActiveTurn])
+  }, [hasActiveTurn, sessionTransitioningRef, setSessionTransitioning])
 
   const createSessionUnchecked = useCallback(async () => {
     const startScope = scopeKey
@@ -201,7 +283,11 @@ export function useAgentSessionController({
     binding.clearCarriedChat?.()
     setDrawerOpen(false)
     setTab('chat')
-  }, [binding.clearCarriedChat, binding.composerScope, binding.draftId, binding.runId, binding.workspace, clearImages, hasActiveTurn, scopeKey, sessionsHook, setTab, switchActiveSession])
+  }, [
+    activeKeyRef, binding.clearCarriedChat, binding.composerScope, binding.draftId, binding.runId,
+    binding.workspace, clearImages, drafts, hasActiveTurn, prevScopeRef, scopeKey, sessionsHook,
+    setDrawerOpen, setTab, switchActiveSession,
+  ])
 
   const executeNewSession = useCallback(async () => {
     await runSessionTransition(async () => {
@@ -227,7 +313,10 @@ export function useAgentSessionController({
         toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
       }
     })
-  }, [binding.clearCarriedChat, hasActiveTurn, runSessionTransition, scopeKey, sessionsHook, setTab, switchActiveSession, toast])
+  }, [
+    binding.clearCarriedChat, hasActiveTurn, prevScopeRef, runSessionTransition, scopeKey,
+    sessionsHook, setDrawerOpen, setTab, switchActiveSession, toast,
+  ])
 
   const removeSessionUnchecked = useCallback(async (targetKey: string) => {
     const startScope = scopeKey
@@ -246,7 +335,11 @@ export function useAgentSessionController({
       if (preview?.session.key === targetKey) setPreview(null)
     }
     return next_active
-  }, [binding.carriedChat?.fromKey, binding.clearCarriedChat, clearImages, hasActiveTurn, preview?.session.key, scopeKey, sessionsHook, switchActiveSession, triggerTimelineSync])
+  }, [
+    activeKeyRef, binding.carriedChat?.fromKey, binding.clearCarriedChat, clearImages, drafts,
+    hasActiveTurn, prevScopeRef, preview?.session.key, scopeKey, sessionsHook, setPreview,
+    switchActiveSession, triggerTimelineSync,
+  ])
 
   const executeClearSession = useCallback(async () => {
     await runSessionTransition(async () => {
@@ -261,7 +354,7 @@ export function useAgentSessionController({
         toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
       }
     })
-  }, [createSessionUnchecked, hasActiveTurn, removeSessionUnchecked, runSessionTransition, scopeKey, toast])
+  }, [activeKeyRef, createSessionUnchecked, hasActiveTurn, prevScopeRef, removeSessionUnchecked, runSessionTransition, scopeKey, toast])
 
   const executeDeleteSession = useCallback(async (targetKey: string) => {
     const work = async () => {
@@ -281,7 +374,7 @@ export function useAgentSessionController({
       return
     }
     await work()
-  }, [removeSessionUnchecked, runSessionTransition, toast])
+  }, [activeKeyRef, removeSessionUnchecked, runSessionTransition, toast])
 
   const handleNewSessionClick = useCallback(() => {
     if (sessionTransitioningRef.current) return
@@ -290,7 +383,7 @@ export function useAgentSessionController({
       return
     }
     void executeNewSession()
-  }, [busy, executeNewSession])
+  }, [busy, executeNewSession, sessionTransitioningRef, setPending])
 
   const executeOpenTargetSession = useCallback(async (s: AgentSession) => {
     if (s.run_id && s.run_id !== scopeKey) {
@@ -315,7 +408,7 @@ export function useAgentSessionController({
       useStore.getState().setAssistantOpen(true)
       useStore.getState().setWorkspace(s.workspace)
     }
-  }, [binding, scopeKey, setTab])
+  }, [binding, openAfterScope, scopeKey, setDrawerOpen, setPreview, setTab])
 
   const handleOpenSession = useCallback(async (s: AgentSession) => {
     if (sessionTransitioningRef.current) return
@@ -366,7 +459,10 @@ export function useAgentSessionController({
     } catch {
       toast(C.toast.historyFailed, 'err')
     }
-  }, [busy, executeOpenTargetSession, executeSwitchSession, scopeKey, setTab, toast])
+  }, [
+    activeKeyRef, busy, executeOpenTargetSession, executeSwitchSession, scopeKey,
+    sessionTransitioningRef, setDrawerOpen, setPending, setPreview, setTab, toast,
+  ])
 
   const handleDeleteSession = useCallback(async (s: AgentSession) => {
     if (s.running || sessionTransitioningRef.current) return
@@ -375,7 +471,7 @@ export function useAgentSessionController({
       return
     }
     await executeDeleteSession(s.key)
-  }, [busy, executeDeleteSession])
+  }, [activeKeyRef, busy, executeDeleteSession, sessionTransitioningRef, setPending])
 
   const runPendingAction = useCallback((action: PendingAction) => {
     if (action.kind === 'new') void executeNewSession()
@@ -398,12 +494,12 @@ export function useAgentSessionController({
     }
     pendingConfirmed.current = true
     void stop()
-  }, [hasActiveTurn, pending, runPendingAction, stop])
+  }, [hasActiveTurn, pending, pendingConfirmed, runPendingAction, setPending, stop])
 
   const handleCancelPending = useCallback(() => {
     pendingConfirmed.current = false
     setPending(null)
-  }, [])
+  }, [pendingConfirmed, setPending])
 
   useEffect(() => {
     if (busy || !pending) return
@@ -415,37 +511,13 @@ export function useAgentSessionController({
     } else {
       setPending(null)
     }
-  }, [busy, pending, runPendingAction])
+  }, [busy, pending, pendingConfirmed, runPendingAction, setPending])
 
   const handleOpenAndContinue = useCallback(async (s: AgentSession) => {
     await executeOpenTargetSession(s)
   }, [executeOpenTargetSession])
 
-  const notePromotedRun = useCallback((runId: string) => {
-    if (runId && activeKeyRef.current) {
-      openAfterScope.current = { scope: runId, key: activeKeyRef.current }
-    }
-  }, [])
-
   return {
-    sessionsHook,
-    activeKey,
-    activeKeyRef,
-    resolvedScope,
-    scopeResolveError,
-    retryResolveScope,
-    sessionTransitioning,
-    sessionTransitioningRef,
-    preview,
-    setPreview,
-    pending,
-    setPending,
-    drawerOpen,
-    setDrawerOpen,
-    clearConfirm,
-    setClearConfirm,
-    helpNote,
-    setHelpNote,
     handleNewSessionClick,
     handleOpenSession,
     handleDeleteSession,
@@ -453,6 +525,5 @@ export function useAgentSessionController({
     handleCancelPending,
     handleOpenAndContinue,
     executeClearSession,
-    notePromotedRun,
   }
 }

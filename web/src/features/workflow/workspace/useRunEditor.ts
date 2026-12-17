@@ -8,8 +8,9 @@ import type { AgentBinding } from '../WorkflowAgent'
 import type { RunAction } from '../WorkflowAssets'
 import { LEGACY_PORTS, LEGACY_TEMPLATE_FIELDS, newNode, removeNode, validateWorkflowGraph } from '../workflowGraph'
 import {
-  getRunCoordinator, notifyCoordinator, resumeCoordinatorQueue, scheduleCoordinator,
-  serializeCoordinatorWrite, subscribeRunCoordinator, useRunSaveQueue, type RunCoordinator,
+  applyRunCoordinatorOverlays, getRunCoordinator, notifyCoordinator, resumeCoordinatorQueue,
+  scheduleCoordinator, serializeCoordinatorWrite, subscribeRunCoordinator, useRunSaveQueue,
+  type RunCoordinator,
 } from './useRunSaveQueue'
 import { findOrphanedShotConflicts, overlayRetainedShotEdits, useShotEdits } from './useShotEdits'
 import type { DescriptionEditMeta } from './WorkflowDescription'
@@ -45,11 +46,7 @@ export type RebaseAttempt =
   | { ok: false; message: string; stepIds: string[] }
 
 export function applyCoordinatorOverlays(remoteRun: WfRun, entry: RunCoordinator): WfRun {
-  const retained = entry.conflict?.local ?? entry.retainedDraft
-  const withConfig = retained && (remoteRun.topic !== retained.topic || remoteRun.workflow !== retained.workflow)
-    ? { ...remoteRun, topic: retained.topic, workflow: retained.workflow }
-    : remoteRun
-  return overlayRetainedShotEdits(withConfig, entry)
+  return applyRunCoordinatorOverlays(remoteRun, entry)
 }
 
 const TEMPLATE_REF_RE = /\{\{(\s*)([A-Za-z0-9_-]+)((?:\.[A-Za-z0-9_.-]+)?\s*)\}\}/g
@@ -1208,7 +1205,7 @@ export function useRunEditor(
       await loadWf()
       if (msg) toast(msg, 'ok')
     } catch (e) {
-      toast(e instanceof Error ? e.message : '操作失败', 'err')
+      toast(e instanceof Error ? e.message : C.workspace.actionFailed, 'err')
     } finally {
       setActing(false)
     }
