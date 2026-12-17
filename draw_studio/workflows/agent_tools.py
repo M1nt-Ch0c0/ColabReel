@@ -260,7 +260,7 @@ class EditorTools:
                 return None, (dict(self.edit_save_outcome) if isinstance(self.edit_save_outcome, dict) else None)
         with self._mutation_lock:
             with self.lock:
-                run_id, gen = self.run_id, self._editor_gen
+                run_id = self.run_id
                 if not run_id:
                     return None, None
                 if self.editor == self.original:
@@ -270,6 +270,9 @@ class EditorTools:
                             if self._persisted_gen > 0 and self.revision is not None else None
                         )
                     return None, (dict(self.edit_save_outcome) if isinstance(self.edit_save_outcome, dict) else None)
+                if self._editor_gen <= self._persisted_gen:
+                    self._editor_gen = self._persisted_gen + 1
+                gen = self._editor_gen
                 expected_snapshot = copy.deepcopy(self.editor)
                 rev = self.revision if self.revision is not None else snapshot_revision
             if (ephemeral or require_revision) and rev is None:

@@ -820,8 +820,16 @@ class HarnessToolTests(unittest.TestCase):
                         "editor_saved": False, "editor_conflict": True, "editor_revision": None, "editor_error_code": "revision_conflict",
                     })
 
-            # Ephemeral flush rejects revision conflict rather than silently clobbering newer human edits
+            # Direct unbumped editor mutation flushes cleanly and records edit_save_outcome
             fresh = runtime.workflows.get_run(rid)
+            direct_ed = EditorTools(runtime, fresh, run_id=rid, revision=editor_revision(fresh))
+            direct_ed.editor["topic"] = "DirectMutation"
+            saved_direct, outcome_direct = direct_ed.flush_saved_edits()
+            self.assertIsNotNone(saved_direct)
+            self.assertEqual((direct_ed.original["topic"], outcome_direct["editor_saved"]), ("DirectMutation", True))
+            self.assertEqual(outcome_direct["editor_revision"], direct_ed.revision)
+
+            # Ephemeral flush rejects revision conflict rather than silently clobbering newer human edits
             stale_ed = EditorTools(runtime, fresh, run_id=rid, revision="stale-rev")
             self.edit(stale_ed, operation("set_topic", text="EphemeralClobber"))
             self.assert_code("revision_conflict", lambda: stale_ed.flush_saved_edits(ephemeral=True, require_revision=True))
