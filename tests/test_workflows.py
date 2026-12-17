@@ -1996,15 +1996,47 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual(seen_multi, [[s1_png], [s2_png], []])
         self.assertTrue(any("第 3 镜未在上游" in line for line in done_multi["logs"]), done_multi["logs"])
 
+        # C. Sibling single-scene image_gen nodes: exact scene_index match wins over single-image broadcast
+        sib_run = self.wf.create_run({
+            "topic": "Sibling shot lookup",
+            "workflow": {
+                "name": "Sibling Exact Match",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                    {"id": "kf1", "type": "image_gen", "config": {"scenes_from": "script", "scene_index": 1}},
+                    {"id": "kf2", "type": "image_gen", "config": {"scenes_from": "script", "scene_index": 2}},
+                ],
+            },
+        })
+        self.wf.update_step_output(sib_run["id"], "kf1", {"items": [{"scene_index": 1, "round_id": r_s1}], "round_ids": [r_s1], "count": 1})
+        self.wf.update_step_output(sib_run["id"], "kf2", {"items": [{"scene_index": 2, "round_id": r_s2}], "round_ids": [r_s2], "count": 1})
+        sib_live = self.wf.get_run(sib_run["id"])
+        script_step = sib_live["workflow"]["steps"][0]
+        self.assertEqual(shot_service._matching_round(sib_live, script_step, "image_gen", 1), r_s1)
+        self.assertEqual(shot_service._matching_round(sib_live, script_step, "image_gen", 2), r_s2)
+
     def test_issue_132_134_partial_output_checkpoint_retry_and_single_error_log(self) -> None:
         """#132 & #134: Incremental partial output survives failure, step retry/cancel preserves scene_jobs,
         clear_checkpoint forces restart, offload changes keep fingerprint, and failure is logged once."""
-        from draw_studio.workflows.steps import scene_job_fingerprint
+        from draw_studio.errors import StateConflict
+        from draw_studio.workflows.steps import reconcile_scene_job, scene_job_fingerprint
 
-        # Offload/precision tuning does not invalidate scene_job_fingerprint
+        # Offload/precision tuning does not invalidate scene_job_fingerprint, and legacy digests still reconcile
         base_payload = {"mode": "video", "prompt": "waves", "width": 1280, "height": 768, "offload_mode": "auto", "auto_offload": True, "h3_precision": "bf16"}
         tuned_payload = {**base_payload, "offload_mode": "group", "auto_offload": False, "h3_precision": "auto_int8"}
-        self.assertEqual(scene_job_fingerprint(base_payload), scene_job_fingerprint(tuned_payload))
+        new_fp = scene_job_fingerprint(base_payload)
+        legacy_fp = scene_job_fingerprint(base_payload, include_offload=True)
+        self.assertEqual(new_fp, scene_job_fingerprint(tuned_payload))
+        self.assertNotEqual(new_fp, legacy_fp)
+        v_legacy = self.store.save(self._make_tiny_mp4("legacy_fp.mp4"), "video", {"prompt": "waves"})
+        rec_rid, _, _ = reconcile_scene_job(
+            self.wf,
+            {"fingerprint": legacy_fp, "round_id": v_legacy, "seed": 9},
+            expected_kind="video",
+            fingerprint=new_fp,
+            legacy_fingerprint=legacy_fp,
+        )
+        self.assertEqual(rec_rid, v_legacy)
 
         run = self.wf.create_run({
             "topic": "Partial checkpoint",
@@ -2090,6 +2122,22 @@ class StudioV3Tests(unittest.TestCase):
             self.assertEqual(done2["status"], "done", done2["error"])
             self.assertEqual(len(submitted) - before_resume, 1)
 
+            # clear_checkpoint=True rejects while a checkpointed job is still queued/running in Studio
+            fail_third["active"] = True
+            self.wf.start_run(run["id"], from_step_id="keyframes", single_step=True)
+            self._wait_run_not_running(run["id"])
+            last_jid = next(iter(reversed(created_jobs)))
+            created_jobs[last_jid]["status"] = "running"
+            with self.assertRaises(StateConflict):
+                self.wf.start_run(run["id"], from_step_id="keyframes", single_step=True, clear_checkpoint=True)
+            created_jobs[last_jid]["status"] = "error"
+
+            # Manual output replacement clears partial metadata and scene_jobs cleanly
+            patched = self.wf.update_step_output(run["id"], "keyframes", {"items": [{"scene_index": 1, "round_id": "001"}], "round_ids": ["001"], "count": 1})
+            self.assertEqual(patched["step_states"]["keyframes"]["status"], "done")
+            self.assertNotIn("partial", patched["step_states"]["keyframes"]["output"])
+            self.assertNotIn("scene_jobs", patched["step_states"]["keyframes"])
+
             # clear_checkpoint=True on an error/partial step re-runs all 3 scenes
             fail_third["active"] = True
             self.wf.start_run(run["id"], from_step_id="keyframes", single_step=True)
@@ -2100,6 +2148,68 @@ class StudioV3Tests(unittest.TestCase):
             done3 = self._wait_run_not_running(run["id"])
             self.assertEqual(done3["status"], "done", done3["error"])
             self.assertEqual(len(submitted) - before_clear, 3)
+
+        # #134: Retrying independent branch A after sibling B failed must not duplicate B's failure log
+        sib_err = self.wf.create_run({
+            "topic": "Sibling error log dedup",
+            "workflow": {
+                "name": "Sibling Err Dedup",
+                "steps": [
+                    {"id": "a", "name": "分支A", "type": "asset_input"},
+                    {"id": "b", "name": "分支B", "type": "asset_input"},
+                ],
+            },
+        })
+        fail_a = {"v": True}
+
+        def run_sib(_run, step):
+            if step["id"] == "b" or (step["id"] == "a" and fail_a["v"]):
+                raise RuntimeError(f"{step['id']} boom")
+            return {"count": 0}
+
+        with mock.patch.object(self.wf, "_run_step", side_effect=run_sib):
+            self.wf.start_run(sib_err["id"])
+            r_err = self._wait_run_not_running(sib_err["id"])
+            self.assertEqual(sum("步骤「分支B」失败" in line for line in r_err["logs"]), 1)
+            fail_a["v"] = False
+            self.wf.start_run(sib_err["id"], from_step_id="a", single_step=True)
+            r_after = self._wait_run_not_running(sib_err["id"])
+            self.assertEqual(sum("步骤「分支B」失败" in line for line in r_after["logs"]), 1, r_after["logs"])
+
+        # #132: auto_chain re-extracts last frame when upstream video round changes
+        v_old = self.store.save(self._make_tiny_mp4("chain_old.mp4"), "video", {"prompt": "old"})
+        v_new = self.store.save(self._make_tiny_mp4("chain_new.mp4"), "video", {"prompt": "new"})
+        p_kf_old = self.tmp / "kf_old.png"
+        p_kf_old.write_bytes(make_png(128, 128, (200, 10, 10)))
+        r_kf_old = self.store.save(p_kf_old, "image", {"prompt": "old last frame"})
+        p_kf_new = self.tmp / "kf_new.png"
+        p_kf_new.write_bytes(make_png(128, 128, (10, 200, 10)))
+        r_kf_new = self.store.save(p_kf_new, "image", {"prompt": "new last frame"})
+        ac_run = self.wf.create_run({
+            "topic": "Auto chain refresh",
+            "workflow": {
+                "name": "Auto Chain",
+                "steps": [
+                    {"id": "v1", "type": "video_gen", "config": {"workflow": "t2va"}},
+                    {"id": "v2", "type": "video_gen", "config": {"workflow": "fl2va", "video_from": "v1", "auto_chain": {"enabled": True}}},
+                ],
+            },
+        })
+        self.wf.update_step_output(ac_run["id"], "v1", {"items": [{"scene_index": 1, "round_id": v_new}], "round_ids": [v_new], "count": 1})
+        with self.wf._lock:
+            ac_raw = self.wf._read_run_locked(ac_run["id"], sync_shots=False)
+            ac_raw["step_states"]["v2"]["status"] = "error"
+            ac_raw["step_states"]["v2"]["scene_jobs"] = {
+                "1:1": {"job_id": "j" + "a" * 24, "round_id": None, "keyframe_round_id": r_kf_old, "auto_chain_video_id": v_old, "fingerprint": "old"},
+            }
+            self.wf._write_run_locked(ac_raw)
+        extracted_from: list[str] = []
+        with mock.patch("draw_studio.media.video_frame", side_effect=lambda _s, vid, *_a: (extracted_from.append(vid), r_kf_new)[1]):
+            self.wf.start_run(ac_run["id"], from_step_id="v2", single_step=True)
+            ac_done = self._wait_run_not_running(ac_run["id"])
+        self.assertEqual(ac_done["status"], "done", ac_done["error"])
+        self.assertEqual(extracted_from, [v_new])
+        self.assertEqual(ac_done["step_states"]["v2"]["output"]["items"][0]["keyframe_round_id"], r_kf_new)
 
     def test_issue_147_and_155_eight_scenes_warning_and_web_query_modes(self) -> None:
         """#147 & #155: Default max_scenes=8, 8-scene web+image execution, truncation warning, and web query_mode/fallback."""
@@ -2124,6 +2234,26 @@ class StudioV3Tests(unittest.TestCase):
         val_res = validate_workflow(SimpleNamespace(store=self.store, workflows=self.wf), None, warn_wf)
         self.assertTrue(val_res["valid"])
         self.assertTrue(any(w["code"] == "max_scenes_truncates_script" and w["max_scenes"] == 6 and w["scene_count"] == 8 for w in val_res.get("warnings", [])))
+
+        # Text-only llm_script must NOT emit max_scenes truncation warning
+        text_wf = {
+            "steps": [
+                {"id": "script", "type": "llm_script", "enabled": True, "config": {"scene_count": 8, "output_format": "text"}},
+                {"id": "keyframes", "type": "image_gen", "enabled": True, "config": {"scenes_from": "script", "max_scenes": 6, "scene_index": None}},
+            ]
+        }
+        text_res = validate_workflow(SimpleNamespace(store=self.store, workflows=self.wf), None, text_wf)
+        self.assertFalse(any(w["code"] == "max_scenes_truncates_script" for w in text_res.get("warnings", [])))
+
+        # Direct URL on web_asset_fetch makes scenes_from inactive so a disabled script does not block validation
+        url_wf = {
+            "steps": [
+                {"id": "script", "type": "llm_script", "enabled": False, "config": {"scene_count": 3}},
+                {"id": "web_refs", "type": "web_asset_fetch", "enabled": True, "config": {"scenes_from": "script", "url": "https://example.com/gallery"}},
+            ]
+        }
+        url_res = validate_workflow(SimpleNamespace(store=self.store, workflows=self.wf), None, url_wf)
+        self.assertTrue(url_res["valid"], url_res)
 
         # 8-scene web_asset_fetch + truncation log on image_gen(max_scenes=6)
         run = self.wf.create_run({
@@ -2172,6 +2302,34 @@ class StudioV3Tests(unittest.TestCase):
         self.assertEqual(kf_done["status"], "done", kf_done["error"])
         self.assertEqual(kf_done["step_states"]["keyframes"]["output"]["count"], 6)
         self.assertTrue(any("max_scenes=6 小于上游分镜数（8）" in line for line in kf_done["logs"]), kf_done["logs"])
+
+        # Empty per-scene search_query values fall back once as global unindexed fallback_query (never duplicate scene-tagged results)
+        empty_q_run = self.wf.create_run({
+            "topic": "harbor",
+            "workflow": {
+                "name": "Empty Scene Queries Fallback",
+                "steps": [
+                    {"id": "script", "type": "llm_script", "config": {"scene_count": 2}},
+                    {"id": "web_refs", "type": "web_asset_fetch", "config": {"scenes_from": "script", "search_query": "lighthouse cliff", "max_images": 2}},
+                ],
+            },
+        })
+        self.wf.update_step_output(empty_q_run["id"], "script", {
+            "scenes": [{"index": 1, "title": "S1", "search_query": ""}, {"index": 2, "title": "S2", "search_query": ""}],
+        })
+        eq_calls: list[str] = []
+        with mock.patch.object(
+            web_assets,
+            "search_wikimedia_images",
+            side_effect=lambda q, limit=10, **kw: (eq_calls.append(q), [{"url": "https://commons.example/lh.png", "alt": "lh", "page_url": "https://commons.example/p"}])[1],
+        ), mock.patch.object(web_assets, "fetch_public_bytes", return_value=(img_png, "image/png", "https://commons.example/lh.png")):
+            self.wf.start_run(empty_q_run["id"], from_step_id="web_refs", single_step=True)
+            eq_done = self._wait_run_not_running(empty_q_run["id"])
+        self.assertEqual(eq_calls, ["lighthouse cliff"])
+        eq_out = eq_done["step_states"]["web_refs"]["output"]
+        self.assertEqual(eq_out["query_mode"], "fallback_query")
+        self.assertEqual(len(eq_out["images"]), 1)
+        self.assertIsNone(eq_out["images"][0].get("scene_index"))
 
 
 if __name__ == "__main__":

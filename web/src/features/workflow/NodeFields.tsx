@@ -255,7 +255,12 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
   const limits = useStore(s => s.cfg?.limits)
   const hasScenesSource = !video && Boolean(String(config.scenes_from || '').trim())
   const upstreamScript = hasScenesSource && config.scene_index == null
-    ? steps?.find(s => s.id === config.scenes_from && s.type === 'llm_script' && s.enabled)
+    ? steps?.find(
+      s => s.id === config.scenes_from
+        && s.type === 'llm_script'
+        && s.enabled
+        && (s.config.output_format || 'storyboard') !== 'text',
+    )
     : undefined
   const scriptScenes = typeof upstreamScript?.config.scene_count === 'number' ? upstreamScript.config.scene_count : undefined
   const maxScenesVal = typeof config.max_scenes === 'number' ? config.max_scenes : 8
@@ -272,8 +277,8 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
             <textarea rows={2} value={config.prompt_template} onChange={e => patch({ prompt_template: e.target.value })} />
           </Field>
           {hasScenesSource && config.scene_index == null && (
-            <Field label="最多镜头">
-              <Slider label="最多镜头" min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
+            <Field label={C.nodeFields.maxScenesLabel}>
+              <Slider label={C.nodeFields.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
             </Field>
           )}
           {truncatesScript && (
@@ -295,8 +300,11 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
       <RuntimeField value={config.runtime_endpoint || ''} change={runtime_endpoint => patch({ runtime_endpoint })} />
       <details className="fold node-sampling">
         <summary>
-          尺寸与采样 · {config.steps} 步 · CFG {config.cfg}
-          {!video && config.scene_index == null ? ` · 最多 ${maxScenesVal} 镜` : ''}
+          {C.nodeFields.samplingSummary(
+            config.steps,
+            config.cfg,
+            !video && config.scene_index == null ? maxScenesVal : undefined,
+          )}
         </summary>
         <div className="g2">
           {(['width', 'height'] as const).map((key, i) => {
@@ -336,8 +344,8 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
               <input type="text" value={config.prompt_prefix || ''} onChange={e => patch({ prompt_prefix: e.target.value })} />
             </Field>
             {(!hasScenesSource || config.scene_index != null) && (
-              <Field label="最多镜头">
-                <Slider label="最多镜头" min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
+              <Field label={C.nodeFields.maxScenesLabel}>
+                <Slider label={C.nodeFields.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
               </Field>
             )}
           </>

@@ -764,6 +764,8 @@ class StepState(OpenRecord):
     output: dict[str, Any]
     error: str
     stale: NotRequired[bool]
+    active_job_id: NotRequired[str]
+    progress_preparing: NotRequired[bool]
 
 
 class WorkflowAsset(OpenRecord):

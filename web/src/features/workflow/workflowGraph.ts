@@ -75,6 +75,7 @@ export function activeFields({ type, config }: Pick<WfStep, 'type' | 'config'>, 
     if (!condition) return true
     const value = config[condition.field]
     if ('equals' in condition) return value === condition.equals
+    if (typeof value === 'string') return !value.trim()
     return Array.isArray(value) ? value.length === 0 : !value
   })
 }

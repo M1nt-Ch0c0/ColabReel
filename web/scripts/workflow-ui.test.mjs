@@ -41,7 +41,7 @@ globalThis.document ??= {
 let vite
 let plainSnippet
 let AGENT_COPY, STEP_OUTPUT_COPY, errorCopy, findBannedTerms
-let formatStepLiveProgress
+let activeStepJob, formatStepLiveProgress
 let isStaleStepOutput, partialStepProgress, pausedReviewStepIds
 let normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire
 let isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint
@@ -76,7 +76,7 @@ before(async () => {
   })
   ;({ plainSnippet } = await vite.ssrLoadModule('/src/features/workflow/agent/plainSnippet.ts'))
   ;({ AGENT_COPY, STEP_OUTPUT_COPY, errorCopy, findBannedTerms } = await vite.ssrLoadModule('/src/features/workflow/agentCopy.ts'))
-  ;({ formatStepLiveProgress } = await vite.ssrLoadModule('/src/features/workflow/NodeCanvas.tsx'))
+  ;({ activeStepJob, formatStepLiveProgress } = await vite.ssrLoadModule('/src/features/workflow/NodeCanvas.tsx'))
   ;({ isStaleStepOutput, partialStepProgress, pausedReviewStepIds } = await vite.ssrLoadModule('/src/features/workflow/workspace/workflowTypes.ts'))
   ;({ normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire } = await vite.ssrLoadModule('/src/api/types.ts'))
   ;({ isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint } = await vite.ssrLoadModule('/src/features/workflow/agent/agentTypes.ts'))
@@ -393,22 +393,36 @@ describe('#135 rebase & copy contracts (#98/#101/#108)', () => {
 })
 
 describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints, and copy', () => {
-  test('#126 formatStepLiveProgress preserves batch context and strips preparing placeholder', () => {
+  test('#126 formatStepLiveProgress & activeStepJob bind scene progress structurally without localized checks', () => {
     const denoise = { label: '图像去噪', pct: 3, detail: '1/35', rate: '82.1s/step' }
     assert.equal(
       formatStepLiveProgress('正在生成关键帧 1/6：雨夜进店', denoise),
       '正在生成关键帧 1/6：雨夜进店 · 图像去噪 3% · 1/35 · 82.1s/step',
     )
-    assert.equal(formatStepLiveProgress('准备中…', denoise), '图像去噪 3% · 1/35 · 82.1s/step')
+    assert.equal(formatStepLiveProgress('准备中…', denoise, { preparing: true }), '图像去噪 3% · 1/35 · 82.1s/step')
     assert.equal(formatStepLiveProgress('正在生成关键帧 1/6：雨夜进店', null), '正在生成关键帧 1/6：雨夜进店')
     assert.equal(formatStepLiveProgress('', denoise), '图像去噪 3% · 1/35 · 82.1s/step')
     assert.equal(formatStepLiveProgress('图像去噪 3%', '图像去噪 3%'), '图像去噪 3%')
+
+    const imgStep = { id: 'keyframes', name: '关键帧', type: 'image_gen', enabled: true, pause_after: false, config: {} }
+    const status = {
+      running: [
+        { id: 'j_old', mode: 'image', workflow_run_id: 'wr_1', workflow_step_id: 'keyframes', progress: { label: '图像去噪', pct: 99 } },
+        { id: 'j_cur', mode: 'image', workflow_run_id: 'wr_1', workflow_step_id: 'keyframes', progress: { label: '图像去噪', pct: 5 } },
+      ],
+    }
+    assert.equal(activeStepJob(imgStep, status, 'wr_1', 'j_cur')?.id, 'j_cur')
+    assert.equal(activeStepJob(imgStep, status, 'wr_1', 'j_next'), null)
   })
 
   test('#132 & #151 partialStepProgress, isStaleStepOutput, and pausedReviewStepIds guard', () => {
     const partialErr = { status: 'error', progress: '执行失败', error: 'lost', output: { partial: true, completed: 2, total: 6, round_ids: ['001', '002'] } }
     assert.deepEqual(partialStepProgress(partialErr), { completed: 2, total: 6 })
     assert.equal(isStaleStepOutput(partialErr), false)
+
+    const stalePartial = { ...partialErr, status: 'pending', stale: true }
+    assert.equal(partialStepProgress(stalePartial), null)
+    assert.equal(isStaleStepOutput(stalePartial), true)
 
     const stalePending = { status: 'pending', progress: '', error: '', stale: true, output: { scenes: [{ index: 1 }] } }
     assert.equal(isStaleStepOutput(stalePending), true)
@@ -434,8 +448,7 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
 
   test('all new nodeFields, board, and STEP_OUTPUT_COPY strings have zero banned chrome terms', () => {
     const samples = [
-      ...Object.values(AGENT_COPY.nodeFields).map(v => (typeof v === 'function' ? v(6, 8) : v)),
-      AGENT_COPY.board.preparing,
+      ...Object.values(AGENT_COPY.nodeFields).map(v => (typeof v === 'function' ? v(35, 5, 8) : v)),
       AGENT_COPY.board.inspectStaleResult,
       AGENT_COPY.board.resumeRun,
       AGENT_COPY.board.resumeStep,

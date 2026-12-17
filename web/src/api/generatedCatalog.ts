@@ -53,7 +53,10 @@ export const GENERATED_STEP_CATALOG = [
           "llm_script"
         ],
         "multiple": false,
-        "active_when": null
+        "active_when": {
+          "field": "url",
+          "empty": true
+        }
       }
     },
     "template_fields": [

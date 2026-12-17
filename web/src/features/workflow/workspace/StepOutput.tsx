@@ -14,7 +14,7 @@ function webQuerySummary(out: Record<string, unknown>): string {
   const preview = queries.length > 3 ? `${queries.slice(0, 3).join(' / ')} …` : queries.join(' / ')
   if (mode === 'direct_url') return STEP_OUTPUT_COPY.webQueryDirect
   if (mode === 'scenes' && preview) return STEP_OUTPUT_COPY.webQueryScenes(preview)
-  if (mode === 'fallback_query' && preview) return STEP_OUTPUT_COPY.webQueryFallback(preview)
+  if (mode === 'fallback_query' && queries.length) return STEP_OUTPUT_COPY.webQueryFallback(queries[queries.length - 1])
   if (mode === 'search_query' && preview) return STEP_OUTPUT_COPY.webQueryCustom(preview)
   return ''
 }

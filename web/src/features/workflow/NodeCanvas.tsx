@@ -17,21 +17,30 @@ export function formatJobProgress(progress?: Progress | null): string {
 export function formatStepLiveProgress(
   stepProgress?: string | null,
   jobProgress?: Progress | string | null,
+  options?: { preparing?: boolean },
 ): string {
   const stepText = (stepProgress || '').trim()
   const jobText = typeof jobProgress === 'string' ? jobProgress.trim() : formatJobProgress(jobProgress)
   if (!jobText) return stepText
-  if (!stepText || stepText === C.board.preparing || stepText === jobText) return jobText
+  if (!stepText || options?.preparing || stepText === jobText) return jobText
   if (jobText.startsWith(stepText)) return jobText
   return `${stepText} · ${jobText}`
 }
 
-export function activeStepJob(step: WfStep, status?: Status | null, runId?: string | null) {
+export function activeStepJob(
+  step: WfStep,
+  status?: Status | null,
+  runId?: string | null,
+  activeJobId?: string | null,
+) {
   if (!status || !runId || (step.type !== 'image_gen' && step.type !== 'video_gen')) return null
   const mode = step.type === 'image_gen' ? 'image' : 'video'
   const jobs = status.running?.length ? status.running : (status.current ? [status.current] : [])
   const matches = (j: typeof jobs[number]) =>
-    j.mode === mode && j.workflow_run_id === runId && j.workflow_step_id === step.id
+    j.mode === mode
+    && j.workflow_run_id === runId
+    && j.workflow_step_id === step.id
+    && (!activeJobId || j.id === activeJobId)
   return jobs.find(j => matches(j) && j.progress) || jobs.find(matches) || null
 }
 
@@ -677,9 +686,11 @@ export function NodeCanvas({
                   </div>
                   {(() => {
                     const jobProgress = state?.status === 'running'
-                      ? activeStepJob(step, appStatus, run?.id)?.progress
+                      ? activeStepJob(step, appStatus, run?.id, state.active_job_id)?.progress
                       : null
-                    const text = formatStepLiveProgress(state?.progress, jobProgress)
+                    const text = formatStepLiveProgress(state?.progress, jobProgress, {
+                      preparing: state?.progress_preparing,
+                    })
                     return text ? <small className="graph-progress">{text}</small> : null
                   })()}
                   {fields.get(step.id)}

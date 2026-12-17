@@ -5337,6 +5337,10 @@ export interface components {
             error: string;
             /** Stale */
             stale?: boolean;
+            /** Active Job Id */
+            active_job_id?: string;
+            /** Progress Preparing */
+            progress_preparing?: boolean;
         } & {
             [key: string]: unknown;
         };

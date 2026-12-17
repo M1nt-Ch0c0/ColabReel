@@ -46,10 +46,10 @@ export function StepCard({
   const partialProgress = partialStepProgress(state)
   const hasPartialCheckpoint = (st === 'error' || st === 'canceled' || st === 'pending') && partialProgress !== null
   const steps = run?.workflow.steps || draft?.steps || []
-  const activeJob = st === 'running' ? activeStepJob(step, appStatus, run?.id) : null
+  const activeJob = st === 'running' ? activeStepJob(step, appStatus, run?.id, state?.active_job_id) : null
   const jobProgress = activeJob?.progress
   const liveProgressText = st === 'running'
-    ? formatStepLiveProgress(state?.progress, jobProgress)
+    ? formatStepLiveProgress(state?.progress, jobProgress, { preparing: state?.progress_preparing })
     : (state?.progress || '')
 
   useEffect(() => {

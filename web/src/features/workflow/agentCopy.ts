@@ -332,7 +332,6 @@ export const AGENT_COPY = {
     checkpoints: (count: number) => `${count} 处暂停`,
     inspectResult: '查看产出',
     inspectStaleResult: '查看旧产出（待重跑）',
-    preparing: '准备中…',
     resumeRun: '继续运行',
     resumeStep: '继续未完成镜头',
     resumeFromHere: '从这里续跑后续',
@@ -755,6 +754,9 @@ export const AGENT_COPY = {
   },
 
   nodeFields: {
+    maxScenesLabel: '最多镜头',
+    samplingSummary: (steps: number, cfg: number, maxScenes?: number) =>
+      `尺寸与采样 · ${steps} 步 · CFG ${cfg}${maxScenes != null ? ` · 最多 ${maxScenes} 镜` : ''}`,
     maxScenesTruncate: (max: number, total: number) => `当前上限 ${max} 镜，上游分镜有 ${total} 镜，后续镜头将被截断`,
     syncMaxScenes: (total: number) => `同步为 ${total} 镜`,
     webSourceModeUrl: '当前来源：目标网页（直接抓取该页，忽略分镜与搜索词）',

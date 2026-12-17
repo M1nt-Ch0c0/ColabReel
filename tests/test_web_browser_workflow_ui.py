@@ -230,9 +230,10 @@ def test_workflow_engine_ui_progress_partial_stale_truncation_and_web_priority()
             ],
         }
         rt.workflows.update_run_config(rid, {"workflow": edited})
-        # Re-seed partial failed keyframes so we can inspect #132 + #147 + #151 + #155 in one page load
+        # Re-seed non-stale partial failed keyframes so we can inspect #132 + #147 + #151 + #155 in one page load
         with rt.workflows._lock:
             raw2 = rt.workflows._read_run_locked(rid, sync_shots=False)
+            raw2["step_states"]["keyframes"].pop("stale", None)
             raw2["step_states"]["keyframes"].update(
                 status="error",
                 error="Connection was lost.",

@@ -106,7 +106,8 @@ export function isStaleStepOutput(state?: StepState): boolean {
 }
 
 export function partialStepProgress(state?: StepState): { completed: number; total: number } | null {
-  const out = state?.output
+  if (!state || state.stale) return null
+  const out = state.output
   if (!out || !out.partial) return null
   const completed = typeof out.completed === 'number'
     ? out.completed

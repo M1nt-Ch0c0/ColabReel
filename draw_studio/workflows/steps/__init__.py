@@ -328,20 +328,22 @@ def video_reference(
     return {**cfg, "video_round_id": shot["round_id"]}
 
 
+_SCENE_FP_RUNTIME_KEYS = frozenset({
+    "gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea",
+})
+_SCENE_FP_OFFLOAD_KEYS = frozenset({"auto_offload", "offload_mode", "h3_precision"})
+
+
 def scene_job_fingerprint(
     payload: dict[str, Any],
     ref_blobs: list[bytes] | tuple[bytes, ...] = (),
     last_ref: bytes | None = None,
+    *,
+    include_offload: bool = False,
 ) -> str:
     """Deterministic digest of a scene generation payload + ref bytes for restart reconciliation."""
-    canonical = {
-        k: v
-        for k, v in payload.items()
-        if k not in {
-            "gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea",
-            "auto_offload", "offload_mode", "h3_precision",
-        }
-    }
+    excluded = _SCENE_FP_RUNTIME_KEYS if include_offload else (_SCENE_FP_RUNTIME_KEYS | _SCENE_FP_OFFLOAD_KEYS)
+    canonical = {k: v for k, v in payload.items() if k not in excluded}
     hasher = hashlib.sha256()
     hasher.update(json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
     for blob in ref_blobs or ():
@@ -359,9 +361,11 @@ def reconcile_scene_job(
     *,
     expected_kind: str,
     fingerprint: str,
+    legacy_fingerprint: str | None = None,
 ) -> tuple[str | None, Any, str | None]:
     """Return `(completed_round_id, seed, existing_job_id_to_wait)` from persisted per-scene state."""
-    if not isinstance(prev_entry, dict) or prev_entry.get("fingerprint") != fingerprint:
+    accepted = {fingerprint} | ({legacy_fingerprint} if legacy_fingerprint else set())
+    if not isinstance(prev_entry, dict) or prev_entry.get("fingerprint") not in accepted:
         return None, None, None
 
     prev_rid = str(prev_entry.get("round_id") or "").strip()

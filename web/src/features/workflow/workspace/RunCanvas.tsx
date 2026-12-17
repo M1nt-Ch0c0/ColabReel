@@ -11,7 +11,7 @@ import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
 import { useRunEditor } from './useRunEditor'
-import { jumpToSection, pausedReviewStepIds, type CarriedChat, type OpenRunOptions, type Selection } from './workflowTypes'
+import { isStaleStepOutput, jumpToSection, pausedReviewStepIds, type CarriedChat, type OpenRunOptions, type Selection } from './workflowTypes'
 
 export function RunCanvas({ run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat }: {
   run: WfRun
@@ -56,15 +56,19 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
   const done = run.workflow.steps.filter(s => ['done', 'skipped'].includes(run.step_states[s.id]?.status)).length
   const finalRid = [...run.workflow.steps]
     .reverse()
-    .map(s => run.step_states[s.id]?.output?.final_round_id)
+    .map(s => {
+      const st = run.step_states[s.id]
+      return st?.status === 'done' && !isStaleStepOutput(st) ? st.output?.final_round_id : undefined
+    })
     .find(Boolean) as string | undefined
   const reviewStepIds = pausedReviewStepIds(run)
   const activeStep = running
     ? run.workflow.steps.find(s => run.step_states[s.id]?.status === 'running' || run.current_step_id === s.id)
     : undefined
-  const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id) : null
+  const activeState = activeStep ? run.step_states[activeStep.id] : undefined
+  const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id, activeState?.active_job_id) : null
   const activeProgressText = running
-    ? formatStepLiveProgress(activeStep ? run.step_states[activeStep.id]?.progress : '', activeJob?.progress)
+    ? formatStepLiveProgress(activeState?.progress, activeJob?.progress, { preparing: activeState?.progress_preparing })
     : ''
 
   return (

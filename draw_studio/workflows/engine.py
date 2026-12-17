@@ -412,6 +412,20 @@ class WorkflowEngine:
                 draft_only=draft_only,
                 clear_checkpoint=clear_checkpoint,
             )
+            if clear_checkpoint:
+                find_job = getattr(self.studio, "find_job", None)
+                if callable(find_job):
+                    for sid in scope:
+                        prev_jobs = (previous_run.get("step_states", {}).get(sid) or {}).get("scene_jobs")
+                        if not isinstance(prev_jobs, dict):
+                            continue
+                        for entry in prev_jobs.values():
+                            jid = str((entry or {}).get("job_id") or "").strip() if isinstance(entry, dict) else ""
+                            if not jid:
+                                continue
+                            job = find_job(jid)
+                            if isinstance(job, dict) and job.get("status") in {"queued", "running"}:
+                                raise StateConflict("该步骤仍有排队或运行中的 GPU 任务，请先等待或取消后再重新生成全部")
             self._append_log_locked(run, action)
             self._write_run_locked(run)
             self._active_run_id = run_id
@@ -471,23 +485,26 @@ class WorkflowEngine:
             else:
                 self._append_log_locked(run, msg)
 
-    def _set_step_progress(self, run_id: str, step_id: str, text: str) -> None:
+    def _set_step_progress(
+        self,
+        run_id: str,
+        step_id: str,
+        text: str,
+        *,
+        active_job_id: str | None = None,
+    ) -> None:
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
                 return
-            run["step_states"].setdefault(step_id, {})["progress"] = redact_secrets(str(text))
-            try:
-                self._write_run_locked(run)
-            except FileNotFoundError:
-                pass
-
-    def _set_step_partial_output(self, run_id: str, step_id: str, output: dict[str, Any]) -> None:
-        with self._lock:
-            run = self._read_run_locked(run_id, sync_shots=False)
-            if not run:
-                return
-            run["step_states"].setdefault(step_id, {})["output"] = copy.deepcopy(output)
+            state = run["step_states"].setdefault(step_id, {})
+            state["progress"] = redact_secrets(str(text))
+            state.pop("progress_preparing", None)
+            if active_job_id is not None:
+                if active_job_id:
+                    state["active_job_id"] = str(active_job_id)
+                else:
+                    state.pop("active_job_id", None)
             try:
                 self._write_run_locked(run)
             except FileNotFoundError:
@@ -501,7 +518,15 @@ class WorkflowEngine:
             jobs = (run.get("step_states", {}).get(step_id) or {}).get("scene_jobs")
             return copy.deepcopy(jobs) if isinstance(jobs, dict) else {}
 
-    def _record_step_scene_job(self, run_id: str, step_id: str, scene_key: str, entry: dict[str, Any]) -> bool:
+    def _record_step_scene_job(
+        self,
+        run_id: str,
+        step_id: str,
+        scene_key: str,
+        entry: dict[str, Any],
+        *,
+        partial_output: dict[str, Any] | None = None,
+    ) -> bool:
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
@@ -512,6 +537,8 @@ class WorkflowEngine:
                 scene_jobs = {}
                 state["scene_jobs"] = scene_jobs
             scene_jobs[scene_key] = dict(entry)
+            if partial_output is not None:
+                state["output"] = copy.deepcopy(partial_output)
             try:
                 self._write_run_locked(run)
             except FileNotFoundError:
@@ -521,6 +548,8 @@ class WorkflowEngine:
     def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future) -> None:
         state = run["step_states"][step["id"]]
         state["finished_at"] = int(time.time())
+        state.pop("active_job_id", None)
+        state.pop("progress_preparing", None)
         try:
             output = task.result()
         except Exception as exc:
@@ -551,9 +580,9 @@ class WorkflowEngine:
             canceled=self._cancel_event.is_set(),
             paused_step_ids=self._pending_checkpoints,
         )
-        # Step failures inside `scope` were already logged per step in `_record_step_result`.
+        # Step errors were already logged individually when they failed; keep scheduler-level errors (blocked/pending).
         if run["status"] == "error" and any(
-            (run["step_states"].get(sid) or {}).get("status") == "error" for sid in scope
+            st.get("status") == "error" for st in run["step_states"].values()
         ):
             return
         self._append_log_locked(run, message)
@@ -584,7 +613,13 @@ class WorkflowEngine:
                                 states[sid]["progress"] = "等待上游：" + "、".join(sorted(waiting))
                             elif not self._pending_checkpoints and not self._cancel_event.is_set():
                                 ready.append(step)
-                                states[sid].update(status="running", started_at=int(time.time()), progress="准备中…")
+                                states[sid].pop("active_job_id", None)
+                                states[sid].update(
+                                    status="running",
+                                    started_at=int(time.time()),
+                                    progress="准备中…",
+                                    progress_preparing=True,
+                                )
                                 self._append_log_locked(run, f"执行步骤：{step['name']} ({step['type']})")
                         run["current_step_id"] = next((sid for sid, s in states.items() if s["status"] == "running"), None)
                         if not ready and not in_flight:

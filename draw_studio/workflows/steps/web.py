@@ -55,7 +55,9 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 if engine._cancel_event.is_set():
                     raise StepCanceled()
                 sc_idx = safe_int(sc.get("index"), pos, low=1)
-                q = str(sc.get("search_query") or "").strip() or search_query or str(run.get("topic") or "architecture studio reference")
+                q = str(sc.get("search_query") or "").strip()
+                if not q:
+                    continue
                 if q not in query_cache:
                     used_queries.append(redact_secrets(q))
                     engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索第 {sc_idx} 镜图库：{q[:45]}…")
@@ -72,16 +74,17 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 summary_q = " / ".join(q[:40] for q in used_queries[:3]) + (" 等" if len(used_queries) > 3 else "")
                 fallback_note = "（节点搜索词作为兜底）" if search_query else ""
                 engine._append_run_log(run, f"按分镜逐镜检索图库（{len(used_queries)} 个词：{summary_q}）{fallback_note}")
-            if not candidates and search_query and search_query not in query_cache:
+            fallback_q = search_query or str(run.get("topic") or "architecture studio reference")
+            if not candidates and fallback_q and fallback_q not in query_cache:
                 query_mode = "fallback_query"
-                used_queries.append(redact_secrets(search_query))
-                engine._append_run_log(run, f"各镜检索词未命中候选图，降级使用兜底搜索词：「{redact_secrets(search_query)[:60]}」")
-                engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{search_query[:50]}…")
+                used_queries.append(redact_secrets(fallback_q))
+                engine._append_run_log(run, f"各镜检索词未命中候选图，降级使用兜底搜索词：「{redact_secrets(fallback_q)[:60]}」")
+                engine._set_step_progress(run["id"], step["id"], f"轻量 Agent 检索图库：{fallback_q[:50]}…")
                 try:
-                    for cand in web_assets.search_wikimedia_images(search_query, limit=10, transport=transport):
+                    for cand in web_assets.search_wikimedia_images(fallback_q, limit=10, transport=transport):
                         candidates.append(dict(cand))
                 except Exception as exc:
-                    detail = redact_secrets(f"兜底检索「{search_query[:40]}」失败：{exc}")
+                    detail = redact_secrets(f"兜底检索「{fallback_q[:40]}」失败：{exc}")
                     search_failures.append(detail)
                     engine._append_run_log(run, detail)
         else:

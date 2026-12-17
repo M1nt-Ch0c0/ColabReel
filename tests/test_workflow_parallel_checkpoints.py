@@ -267,12 +267,34 @@ def test_issue_151_editing_script_instruction_marks_stale_and_updates_pause_bann
         assert not updated["step_states"]["character_assets"].get("stale")
         assert not updated["step_states"]["keyframes"].get("stale")
 
-        # Resuming re-runs script & web_refs and clears stale flag once done
+        # Removing a previously stale step refreshes pause_reason so deleted steps disappear from the banner
+        wf_drop_web = {
+            **updated["workflow"],
+            "steps": [
+                {**st, "config": {**st["config"], "ref_sources": []}} if st["id"] == "keyframes" else st
+                for st in updated["workflow"]["steps"]
+                if st["id"] != "web_refs"
+            ],
+        }
+        pruned_banner = engine.update_run_config(run_id, {"workflow": wf_drop_web})
+        assert "3. 轻量网页找图" not in pruned_banner["pause_reason"]
+        assert "2. AI 导演分镜脚本" in pruned_banner["pause_reason"]
+
+        # Restore workflow for resume test & verify max_scenes sync invalidates completed image_gen
         with patch.object(engine, "_run_step", side_effect=run_step):
             engine.start_run(run_id)
-            resumed = _finished(engine, run_id)
-        assert resumed["status"] == "paused"
-        assert resumed["paused_step_ids"] == ["web_refs"]
-        for sid in ("script", "web_refs"):
-            assert resumed["step_states"][sid]["status"] == "done"
-            assert not resumed["step_states"][sid].get("stale")
+            done = _finished(engine, run_id)
+        assert done["status"] == "done"
+        assert not done["step_states"]["script"].get("stale")
+
+        wf_sync_max = {
+            **done["workflow"],
+            "steps": [
+                {**st, "config": {**st["config"], "max_scenes": 6}} if st["id"] == "keyframes" else st
+                for st in done["workflow"]["steps"]
+            ],
+        }
+        synced = engine.update_run_config(run_id, {"workflow": wf_sync_max})
+        assert synced["status"] == "paused"
+        assert synced["step_states"]["keyframes"]["status"] == "pending"
+        assert synced["step_states"]["keyframes"].get("stale") is True

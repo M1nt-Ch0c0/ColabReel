@@ -348,7 +348,12 @@ def validate_workflow(runtime: Any, run_id: str | None, workflow: dict) -> dict:
         if step["type"] == "image_gen" and config.get("scene_index") is None:
             scenes_src = str(config.get("scenes_from") or "").strip()
             upstream = step_by_id.get(scenes_src)
-            if upstream and upstream.get("enabled", True) and upstream.get("type") == "llm_script":
+            if (
+                upstream
+                and upstream.get("enabled", True)
+                and upstream.get("type") == "llm_script"
+                and (upstream["config"].get("output_format") or "storyboard") != "text"
+            ):
                 sc_count = upstream["config"].get("scene_count")
                 max_sc = config.get("max_scenes", 8)
                 if isinstance(sc_count, int) and not isinstance(sc_count, bool) and isinstance(max_sc, int) and not isinstance(max_sc, bool) and max_sc < sc_count:
