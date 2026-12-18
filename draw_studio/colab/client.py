@@ -312,6 +312,7 @@ class ColabBackend:
             "grab_rounds": 0,
             "grab_route": "",
         }
+        self.on_status_changed: Optional[Callable[[], None]] = None
 
     @property
     def transport(self) -> ProxyTransport | None:
@@ -890,6 +891,14 @@ class ColabBackend:
                 self._status_at = time.time() - (0.0 if report["ok"] else 10.0)
         return dict(report)
 
+    def _notify_status_changed(self) -> None:
+        cb = self.on_status_changed
+        if callable(cb) and not self._closed.is_set():
+            try:
+                cb()
+            except Exception:
+                pass
+
     def _trigger_bg_refresh(self) -> None:
         with self._status_lock:
             if self._closed.is_set() or self._refresh_in_flight:
@@ -904,6 +913,7 @@ class ColabBackend:
                         self._refresh_in_flight = False
                         if self._status_thread is threading.current_thread():
                             self._status_thread = None
+                self._notify_status_changed()
 
             thread = threading.Thread(target=worker, daemon=True, name="colab-status-refresh")
             self._status_thread = thread
@@ -1014,7 +1024,7 @@ class ColabBackend:
             "email": "",
             "balance": None,
             "rate_per_hour": None,
-            "checked_at": None,
+            "checked_at": 0,
             "assignments_count": 0,
             "sessions": [],
             "any_running": False,
@@ -1082,6 +1092,7 @@ class ColabBackend:
         rep = self._fetch_status_sync()
         rep["gpu_health"] = self.gpu_health_snapshot()
         rep.update(self._grab_snapshot())
+        self._notify_status_changed()
         return rep
 
     # ── Session Lifecycle ─────────────────────────────────────────────

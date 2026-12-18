@@ -349,6 +349,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.error?.disconnectedAtSeq === b.error?.disconnectedAtSeq
     && sameCommand(a.command ?? undefined, b.command ?? undefined)
     && sameStringList(a.operation_ids, b.operation_ids)
+    && sameStringList(a.proposal_ids, b.proposal_ids)
     && sameStringList(a.dismissedProposalIds, b.dismissedProposalIds)
     && sameStringList(a.images, b.images)
     && sameTools(a.tools, b.tools)
@@ -471,6 +472,11 @@ export function mergeHistory(
     if (prior) ordered.push(...prior)
     const own = local.get(row.id)
     const proposals = savedProposals(row.proposals, own?.proposals)
+    const proposal_ids = [...new Set([
+      ...(row.proposal_ids ?? []),
+      ...(own?.proposal_ids ?? []),
+      ...(proposals?.map(item => item.proposal_id) ?? []),
+    ])]
     const operation_ids = [...new Set([
       ...(row.operation_ids ?? []),
       ...(own ? exchangeOperationIds(own) : []),
@@ -488,11 +494,19 @@ export function mergeHistory(
       || (!!own?.fresh && row.state === 'working')
 
     const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
-    const blocks = row.blocks?.length
-      ? row.blocks
-      : own?.blocks?.length
-        ? (serverIsTerminal ? cancelOpenQuestionBlocks(own.blocks) : own.blocks)
-        : undefined
+    const ownAheadWhileWorking = !serverIsTerminal
+      && own?.state === 'working'
+      && (
+        (own.answer.length > row.answer.length && (!row.answer || own.answer.startsWith(row.answer)))
+        || ((own.blocks?.length ?? 0) > (row.blocks?.length ?? 0))
+      )
+    const blocks = ownAheadWhileWorking && own?.blocks?.length
+      ? own.blocks
+      : row.blocks?.length
+        ? row.blocks
+        : own?.blocks?.length
+          ? (serverIsTerminal ? cancelOpenQuestionBlocks(own.blocks) : own.blocks)
+          : undefined
     let merged: Exchange
     if (
       own && !reconcileTurnIds?.has(row.id) && (
@@ -509,6 +523,7 @@ export function mergeHistory(
         base_revision: row.base_revision ?? own.base_revision,
         attachments: row.attachments?.length ? row.attachments : own.attachments,
         proposals,
+        proposal_ids,
         operation_ids,
         created_run_id: own.created_run_id ?? row.created_run_id,
         editor_saved: locallyRecovered ? true : (row.editor_saved ?? own.editor_saved),
@@ -525,8 +540,11 @@ export function mergeHistory(
     } else {
       merged = normalizeExchangeEditorOutcome({
         ...row,
+        ...(ownAheadWhileWorking ? { answer: own.answer.length >= row.answer.length ? own.answer : row.answer } : {}),
         ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
-        tools: row.tools.filter(tool => typeof tool.name === 'string'),
+        tools: ownAheadWhileWorking && own.tools.length > row.tools.length
+          ? own.tools
+          : row.tools.filter(tool => typeof tool.name === 'string'),
         blocks,
         fresh: serverIsTerminal ? false : own?.fresh,
         command: row.command ?? own?.command,
@@ -538,6 +556,7 @@ export function mergeHistory(
           ? { ...own.error, code: own.error.code ?? row.error_code ?? undefined, reason: own.error.reason ?? row.error_reason ?? undefined }
           : undefined,
         proposals,
+        proposal_ids,
         created_run_id: own?.created_run_id ?? row.created_run_id,
         dismissedProposalIds: own?.dismissedProposalIds,
         questions,

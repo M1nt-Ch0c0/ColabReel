@@ -102,11 +102,13 @@ def config(s: State) -> responses.StudioConfig:
 
 @readable(router, "/status")
 def status(s: State, log_since: int = 0) -> responses.StudioStatus:
+    event_seq = s.events.seq
     logs, seq = s.log.since(log_since)
     return {
         **s.studio.snapshot(),
         "logs": logs,
         "log_seq": seq,
+        "event_seq": event_seq,
         "gallery_rev": s.store.rev,
         "latest": s.store.latest(),
         "references": s.studio.refs_report(),

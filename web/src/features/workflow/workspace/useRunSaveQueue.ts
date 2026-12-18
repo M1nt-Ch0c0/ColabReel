@@ -367,10 +367,61 @@ export function applyRunCoordinatorOverlays(remoteRun: WfRun, entryOrRunId?: Run
   return overlayShotCoordinatorState(withConfig, entry)
 }
 
+const RECENT_SSE_RUN_LIMIT = 8
+const recentSseRuns = new Map<string, WfRun>()
+
+export function isStaleWorkflowRun(incoming: WfRun, current: WfRun | null | undefined): boolean {
+  if (!current || current.id !== incoming.id) return false
+  const curLogs = current.log_count ?? current.logs?.length ?? 0
+  const incLogs = incoming.log_count ?? incoming.logs?.length ?? 0
+  // log_count is strictly monotonic across all execution/step/cancel transitions (even when status changes editor_revision).
+  if (curLogs > incLogs) return true
+  if (curLogs < incLogs) return false
+  if (incoming.editor_revision && current.editor_revision && incoming.editor_revision !== current.editor_revision) {
+    return false
+  }
+  if (current.updated_at > incoming.updated_at) return true
+  if (
+    current.updated_at === incoming.updated_at
+    && incoming.status === 'running'
+    && current.status === 'running'
+  ) {
+    const incHasRunning = Object.values(incoming.step_states).some(st => st?.status === 'running')
+    const curHasRunning = Object.values(current.step_states).some(st => st?.status === 'running')
+    if (curHasRunning && !incHasRunning) return true
+  }
+  return false
+}
+
+export function rememberSseWorkflowRun(run: WfRun): void {
+  const normalized = normalizeWorkflowRun(run)
+  const existing = recentSseRuns.get(normalized.id)
+  if (existing && isStaleWorkflowRun(normalized, existing)) return
+  recentSseRuns.delete(normalized.id)
+  recentSseRuns.set(normalized.id, normalized)
+  while (recentSseRuns.size > RECENT_SSE_RUN_LIMIT) {
+    const oldestKey = recentSseRuns.keys().next().value
+    if (oldestKey === undefined) break
+    recentSseRuns.delete(oldestKey)
+  }
+}
+
+export function forgetSseWorkflowRun(runId?: string): void {
+  if (runId) recentSseRuns.delete(runId)
+  else recentSseRuns.clear()
+}
+
+export function pickFresherWorkflowRun(candidate: WfRun): WfRun {
+  const normalized = normalizeWorkflowRun(candidate)
+  const cached = recentSseRuns.get(normalized.id)
+  return cached && isStaleWorkflowRun(normalized, cached) ? cached : normalized
+}
+
 export function commitRemoteWorkflowRun(remoteRun: WfRun, opts?: { force?: boolean }): WfRun | null {
   const normalized = normalizeWorkflowRun(remoteRun)
   const store = useStore.getState()
   if (!opts?.force && store.wfRun?.id !== normalized.id) return null
+  if (!opts?.force && isStaleWorkflowRun(normalized, store.wfRun)) return store.wfRun
   updateConflictRemoteRun(normalized.id, normalized)
   const overlaid = applyRunCoordinatorOverlays(normalized)
   store.setWfRun(overlaid)

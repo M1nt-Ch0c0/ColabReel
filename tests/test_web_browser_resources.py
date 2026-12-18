@@ -51,6 +51,7 @@ def test_topbar_monitor_updates_live_and_switches_cards_without_a_new_tab():
             return snap
 
         with patch.object(rt.studio, "snapshot", side_effect=snapshot_with_east):
+            rt.publish_studio()
             wait.until(EC.text_to_be_present_in_element(ACTIVITY, "正在生成"))
             panel = driver.find_element(*MONITOR)
             assert "100%" in panel.text and "57 / 95.6 GiB" in panel.text

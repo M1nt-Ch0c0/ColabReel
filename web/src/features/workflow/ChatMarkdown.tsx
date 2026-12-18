@@ -176,7 +176,208 @@ function renderStageChips(
   return node
 }
 
-const REMARK_PLUGINS = [remarkGfm]
+const BR_HTML_RE = /^<br\s*\/?>$/i
+const SEPARATOR_CELL_RE = /^:?\s*-{1,}\s*:?$/
+
+function countCharRun(text: string, from: number, ch: string): number {
+  let n = 0
+  while (from + n < text.length && text[from + n] === ch) n++
+  return n
+}
+
+function hasClosingTicks(text: string, from: number, tickLen: number): boolean {
+  for (let i = from; i < text.length; i++) {
+    if (text[i] === '`') {
+      const len = countCharRun(text, i, '`')
+      if (len === tickLen) return true
+      i += len - 1
+    }
+  }
+  return false
+}
+
+function splitQuotePrefix(line: string): { prefix: string; body: string } {
+  const match = /^(\s*(?:>\s?)+)/.exec(line)
+  return match ? { prefix: match[1], body: line.slice(match[1].length) } : { prefix: '', body: line }
+}
+
+function parseFenceOpen(body: string): { ch: '`' | '~'; len: number } | null {
+  const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(body)
+  if (!match) return null
+  const fence = match[1]
+  const ch = fence[0] as '`' | '~'
+  // CommonMark: backtick info strings cannot contain backticks (prevents inline ```foo``` false positives).
+  if (ch === '`' && match[2].includes('`')) return null
+  return { ch, len: fence.length }
+}
+
+function isFenceClose(body: string, fence: { ch: '`' | '~'; len: number }): boolean {
+  const trimmed = body.trim()
+  if (trimmed.length < fence.len) return false
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== fence.ch) return false
+  }
+  return true
+}
+
+function escapePipesInCodeSpans(row: string): string {
+  let out = ''
+  let codeTicks = 0
+  for (let i = 0; i < row.length; i++) {
+    const ch = row[i]
+    if (ch === '`') {
+      const len = countCharRun(row, i, '`')
+      out += row.slice(i, i + len)
+      if (codeTicks === 0) {
+        if (hasClosingTicks(row, i + len, len)) codeTicks = len
+      } else if (len === codeTicks) {
+        codeTicks = 0
+      }
+      i += len - 1
+    } else if (ch === '|' && codeTicks > 0) {
+      let slashes = 0
+      for (let k = i - 1; k >= 0 && row[k] === '\\'; k--) slashes++
+      out += slashes % 2 === 1 ? '|' : '\\|'
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+function countTableRowCells(row: string): number {
+  let core = row.trim()
+  if (!core.includes('|')) return 0
+  if (core.startsWith('|')) core = core.slice(1)
+  if (core.endsWith('|')) {
+    let slashes = 0
+    for (let i = core.length - 2; i >= 0 && core[i] === '\\'; i--) slashes++
+    if (slashes % 2 === 0) core = core.slice(0, -1)
+  }
+  let count = 1
+  let codeTicks = 0
+  for (let i = 0; i < core.length; i++) {
+    const ch = core[i]
+    if (ch === '\\' && (core[i + 1] === '|' || core[i + 1] === '\\')) {
+      i++
+    } else if (ch === '`') {
+      const len = countCharRun(core, i, '`')
+      if (codeTicks === 0) {
+        if (hasClosingTicks(core, i + len, len)) codeTicks = len
+      } else if (len === codeTicks) {
+        codeTicks = 0
+      }
+      i += len - 1
+    } else if (ch === '|' && codeTicks === 0) {
+      count++
+    }
+  }
+  return count
+}
+
+function normalizeSeparatorRow(row: string, expectedCols: number): string | null {
+  if (expectedCols <= 0 || !row.includes('-')) return null
+  if (!row.includes('|') && expectedCols > 1) return null
+  let core = row.trim()
+  const leadPipe = core.startsWith('|')
+  const trailPipe = core.endsWith('|')
+  if (leadPipe) core = core.slice(1)
+  if (trailPipe) core = core.slice(0, -1)
+  const rawCells = core.split('|').map(cell => cell.trim())
+  if (rawCells.length !== expectedCols) return null
+  const normalized: string[] = []
+  for (const cell of rawCells) {
+    if (!SEPARATOR_CELL_RE.test(cell)) return null
+    normalized.push(cell.replace(/\s+/g, ''))
+  }
+  return `${leadPipe ? '| ' : ''}${normalized.join(' | ')}${trailPipe ? ' |' : ''}`
+}
+
+/**
+ * Normalize common LLM GFM table quirks before remark-gfm parses:
+ * - Spaced alignment delimiters like `| : --- : |` -> `| :---: |`
+ * - Unescaped `|` inside backtick inline code spans in table cells (`mode | opt` -> `mode \| opt`)
+ * Preserves fenced code blocks and blockquoted tables untouched.
+ */
+export function preprocessMarkdownTables(source: string): string {
+  if (!source || !source.includes('|')) return source
+  const lines = source.split('\n')
+  const out = [...lines]
+  let fence: { ch: '`' | '~'; len: number; quoteDepth: number } | null = null
+
+  for (let i = 0; i < lines.length; i++) {
+    const { prefix, body } = splitQuotePrefix(lines[i])
+    const quoteDepth = (prefix.match(/>/g) ?? []).length
+    if (fence) {
+      if (quoteDepth === fence.quoteDepth && isFenceClose(body, fence)) {
+        fence = null
+      }
+      continue
+    }
+    const opened = parseFenceOpen(body)
+    if (opened) {
+      fence = { ...opened, quoteDepth }
+      continue
+    }
+    if (i + 1 >= lines.length || !body.includes('|')) continue
+    const next = splitQuotePrefix(lines[i + 1])
+    const nextQuoteDepth = (next.prefix.match(/>/g) ?? []).length
+    if (nextQuoteDepth !== quoteDepth) continue
+    const cols = countTableRowCells(body)
+    const normalizedSep = normalizeSeparatorRow(next.body, cols)
+    if (!normalizedSep) continue
+
+    out[i] = prefix + escapePipesInCodeSpans(body)
+    out[i + 1] = next.prefix + normalizedSep
+    let j = i + 2
+    while (j < lines.length) {
+      const row = splitQuotePrefix(lines[j])
+      const rowQuoteDepth = (row.prefix.match(/>/g) ?? []).length
+      if (rowQuoteDepth !== quoteDepth || !row.body.trim() || !row.body.includes('|') || parseFenceOpen(row.body)) {
+        break
+      }
+      out[j] = row.prefix + escapePipesInCodeSpans(row.body)
+      j++
+    }
+    i = j - 1
+  }
+  return out.join('\n')
+}
+
+interface MdastNode {
+  type: string
+  value?: string
+  children?: MdastNode[]
+  data?: { hName?: string; hProperties?: Record<string, unknown> }
+}
+
+function walkMdast(node: MdastNode): void {
+  if (!node.children) return
+  if (node.type === 'table') {
+    const firstRow = node.children.find(child => child.type === 'tableRow')
+    const cols = firstRow?.children?.length ?? 0
+    if (cols > 0) {
+      node.data ??= {}
+      node.data.hProperties = { ...(node.data.hProperties ?? {}), 'data-cols': String(cols) }
+    }
+  }
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i]
+    if (child.type === 'html' && typeof child.value === 'string' && BR_HTML_RE.test(child.value.trim())) {
+      node.children[i] = { type: 'safeBr', data: { hName: 'br' } }
+      continue
+    }
+    walkMdast(child)
+  }
+}
+
+function remarkSafeTableAndBr() {
+  return (tree: MdastNode) => {
+    walkMdast(tree)
+  }
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkSafeTableAndBr]
 
 export const ChatMarkdown = memo(function ChatMarkdown({
   text,
@@ -187,6 +388,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   onStageRef?: (target: StageRefTarget) => void
   knownRoundIds?: ReadonlySet<string>
 }) {
+  const preparedText = useMemo(() => preprocessMarkdownTables(text ?? ''), [text])
   const components = useMemo<Components>(() => {
     const wrapChips = (children: ReactNode) =>
       onStageRef ? renderStageChips(children, onStageRef, knownRoundIds) : children
@@ -201,7 +403,14 @@ export const ChatMarkdown = memo(function ChatMarkdown({
           : <>{alt}</>
       },
       pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-      table: ({ children }) => <TableWrap><table>{children}</table></TableWrap>,
+      table: ({ children, ...props }) => {
+        const dataCols = (props as Record<string, unknown>)['data-cols']
+        return (
+          <TableWrap>
+            <table data-cols={typeof dataCols === 'string' ? dataCols : undefined}>{children}</table>
+          </TableWrap>
+        )
+      },
       p: ({ children }) => <p>{wrapChips(children)}</p>,
       li: ({ children, ...rest }) => <li {...rest}>{wrapChips(children)}</li>,
       td: ({ children, style }) => <td style={style}><div className="agent-table-cell">{wrapChips(children)}</div></td>,
@@ -212,7 +421,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   return (
     <div className="agent-markdown">
       <Markdown skipHtml remarkPlugins={REMARK_PLUGINS} urlTransform={safeMarkdownUrl} components={components}>
-        {text ?? ''}
+        {preparedText}
       </Markdown>
     </div>
   )

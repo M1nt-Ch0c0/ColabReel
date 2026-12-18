@@ -1945,6 +1945,8 @@ export interface components {
             workspace?: ("workflow" | "image" | "video") | null;
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
+            /** Proposal Ids */
+            proposal_ids?: string[];
             /** Operation Id */
             operation_id?: string | null;
             /** Operation Ids */
@@ -5551,6 +5553,8 @@ export interface components {
             logs: string[];
             /** Log Seq */
             log_seq: number;
+            /** Event Seq */
+            event_seq?: number;
             /** Gallery Rev */
             gallery_rev: number;
             latest: components["schemas"]["MediaItem"] | null;
@@ -5637,6 +5641,8 @@ export interface components {
             workspace?: ("workflow" | "image" | "video") | null;
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
+            /** Proposal Ids */
+            proposal_ids?: string[];
             /** Operation Id */
             operation_id?: string | null;
             /** Operation Ids */

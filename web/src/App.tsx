@@ -17,6 +17,7 @@ import { CleanupSheet, CompareSheet, LibrarySheet, Lightbox, PickerSheet, TrashS
 import { SettingsSheet } from './features/settings/Settings'
 import { LogsSheet } from './features/console/Logs'
 import { WorkflowWorkspace } from './features/workflow/Workflow'
+import { forgetSseWorkflowRun, rememberSseWorkflowRun } from './features/workflow/workspace/useRunSaveQueue'
 import { Login } from './features/login/Login'
 import { api, redirectToLoginOn401, registerUnauthorizedHandler } from './api/client'
 import { cx } from './lib/util'
@@ -82,9 +83,16 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
     useStore.getState().setDshStatus(frame.data)
   }, booted)
   useStudioEvent('run', frame => {
-    useStore.getState().applyRunSseEvent(frame.data)
+    const payload = frame.data
+    if (payload.deleted) {
+      forgetSseWorkflowRun(payload.id ?? payload.run_id)
+    } else {
+      rememberSseWorkflowRun(payload)
+    }
+    useStore.getState().applyRunSseEvent(payload)
   }, booted)
   useStudioReset(() => {
+    forgetSseWorkflowRun()
     const s = useStore.getState()
     void s.refresh()
     void s.loadRounds()

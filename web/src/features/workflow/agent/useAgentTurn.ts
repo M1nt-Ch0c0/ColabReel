@@ -708,6 +708,7 @@ export function useAgentTurn({
         || failure.status === 0
       )
       if ((streamInterrupted || (isAbort && !active.stopAccepted)) && targetKey) {
+        localTurnIdsRef.current.delete(id)
         let shouldDetach = active.started || document.visibilityState === 'hidden'
         let fetchedTimeline: { exchanges: SavedAgentExchange[]; writing?: boolean; revision?: string | null } | null = null
         if (!shouldDetach) {
@@ -724,7 +725,6 @@ export function useAgentTurn({
         }
         if (shouldDetach) {
           detached = true
-          localTurnIdsRef.current.delete(id)
           if (isCurrentSession()) {
             dispatch({ type: 'AMEND_EXCHANGE', id, patch: { fresh: false } })
             dispatch({ type: 'TURN_DETACHED', turnId: id, handoff: active.handoff })

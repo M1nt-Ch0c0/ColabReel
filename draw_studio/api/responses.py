@@ -726,6 +726,7 @@ class StudioStatus(Queue):
     idle_deadline: int | None
     logs: list[str]
     log_seq: int
+    event_seq: NotRequired[int]
     gallery_rev: int
     latest: MediaItem | None
     references: References

@@ -3,7 +3,7 @@ import { workflowLink } from '../features/workflow/workspace/workflowNavigation'
 // 全局状态。服务端数据由统一 SSE 实时推送，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError, TransportError } from '../api/client'
-import type { RoundSsePayload, RunSsePayload, StudioSsePayload } from '../api/events'
+import { studioEvents, type RoundSsePayload, type RunSsePayload, type StudioSsePayload } from '../api/events'
 import { GENERATED_VIDEO_H3_PRECISIONS } from '../api/generatedCatalog'
 import { canonicalVideoModelId, isRepositoryId, normalizeLoraLink, normalizeVideoModel } from '../lib/hfLinks'
 import { checkLoras, loraCheckKey } from '../lib/loraCheck'
@@ -489,13 +489,15 @@ export const useStore = create<Store>((set, get) => {
     const prevActive = prevStatus?.workflow_active
     const notifyError = shouldNotifyError(st, prevStatus)
     setClockSkew(st.server_time)
+    if (typeof st.event_seq === 'number') studioEvents.seedSeq(st.event_seq)
     const incomingLogs = opts.applyLogs && Array.isArray(st.logs) ? st.logs : []
     const logs = incomingLogs.length ? [...get().logs, ...incomingLogs].slice(-600) : get().logs
     const nextLogSeq = opts.applyLogs ? st.log_seq : get().logSeq
     set(s => {
       const wfData = mergeRunSummary(s.wfData, st.workflow_active, { requireNewer: true })
+      const proxy = st.proxy ?? s.status?.proxy
       return {
-        status: { ...st, logs: incomingLogs },
+        status: { ...st, ...(proxy ? { proxy } : {}), logs: incomingLogs },
         logs,
         logSeq: nextLogSeq,
         bootError: '',
