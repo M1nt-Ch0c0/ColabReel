@@ -417,6 +417,7 @@ function hydratePendingQuestion(
     : rows.findLastIndex(row => row.state === 'working')
   if (targetIdx < 0) return rows
   const target = rows[targetIdx]
+  if (target.state !== 'working') return rows
   const alreadyHas = target.questions?.some(q => q.request_id === pendingQuestion.request_id)
   if (alreadyHas) return rows
   const nextQuestions = [...(target.questions ?? []), pendingQuestion]
@@ -472,6 +473,12 @@ export function mergeHistory(
     const prior = before.get(row.id)
     if (prior) ordered.push(...prior)
     const own = local.get(row.id)
+    // Monotonic terminal invariant: once an exchange settles locally (via SSE done/error/stopped or conflict),
+    // a stale in-flight GET /timeline snapshot still showing `working` must never regress it or its blocks.
+    if (own && own.state !== 'working' && row.state === 'working') {
+      ordered.push(own)
+      continue
+    }
     const proposals = savedProposals(row.proposals, own?.proposals)
     const proposal_ids = [...new Set([
       ...(row.proposal_ids ?? []),
