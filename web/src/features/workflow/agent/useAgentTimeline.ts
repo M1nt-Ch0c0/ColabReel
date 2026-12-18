@@ -94,6 +94,7 @@ export function useAgentTimeline({
   const lastSyncSeqRef = useRef(0)
   const seenOperationsRef = useRef(new Set<string>())
   const seenDoneRef = useRef(new Set<string>())
+  const settledTurnIdsRef = useRef(new Set<string>())
   const wasWritingRef = useRef(false)
   const failedRef = useRef(false)
   const inFlightRef = useRef(false)
@@ -124,6 +125,7 @@ export function useAgentTimeline({
     initializedForKeyRef.current = ''
     seenOperationsRef.current.clear()
     seenDoneRef.current.clear()
+    settledTurnIdsRef.current.clear()
     wasWritingRef.current = false
     failedRef.current = false
   }, [])
@@ -164,11 +166,18 @@ export function useAgentTimeline({
     const targetKey = activeKey
     const isStillActive = () => mountedKeyRef.current === targetKey
     try {
-      const currentExchanges = stateRef.current.exchanges
-      const hadWorking = currentExchanges.some(row => row.state === 'working')
-      const alreadyDoneLocal = new Set(currentExchanges.filter(row => row.state === 'done').map(row => row.id))
       const timeline = await api.wf.conversation(targetKey)
       if (!isStillActive()) return
+
+      // Read post-await live state so SSE events delivered while GET /timeline was in flight are never regressed.
+      const liveExchanges = stateRef.current.exchanges
+      const hadWorkingNow = liveExchanges.some(row => row.state === 'working')
+      const alreadyDoneLocal = new Set(liveExchanges.filter(row => row.state === 'done').map(row => row.id))
+      const isSettledLocally = (id: string) => {
+        if (settledTurnIdsRef.current.has(id)) return true
+        const localRow = liveExchanges.find(r => r.id === id)
+        return !!localRow && localRow.state !== 'working'
+      }
 
       const { exchanges: saved, writing, revision, pending_question: pendingQuestion } = timeline
       const initialized = initializedForKeyRef.current === targetKey
@@ -187,9 +196,11 @@ export function useAgentTimeline({
         failedRef.current = false
         return
       }
-      if (revision) lastRevisionRef.current = revision
 
       const visibleSaved = saved.filter(row => !row.background)
+      const hasStaleWorkingRow = visibleSaved.some(row => row.state === 'working' && isSettledLocally(row.id))
+      const hasStillWorkingSavedRow = visibleSaved.some(row => row.state === 'working' && !isSettledLocally(row.id))
+      if (revision && !hasStaleWorkingRow) lastRevisionRef.current = revision
       failedRef.current = false
 
       const resolvedDetached: Array<{ row: SavedAgentExchange; handoff: DetachedTurn }> = []
@@ -198,6 +209,7 @@ export function useAgentTimeline({
         const handoff = turnHandoffsRef.current.get(row.id) ?? detachedMap[row.id]
         if (handoff && handoff.key === targetKey && row.state !== 'working') {
           turnHandoffsRef.current.delete(row.id)
+          settledTurnIdsRef.current.add(row.id)
           onTurnSettled?.(row.id)
           resolvedIds.push(row.id)
           resolvedDetached.push({ row, handoff })
@@ -205,7 +217,11 @@ export function useAgentTimeline({
       }
       if (!writing && stateRef.current.turn.phase !== 'preparing') {
         for (const [turnId, handoff] of [...turnHandoffsRef.current.entries()]) {
-          if (handoff.key === targetKey && !visibleSaved.some(row => row.id === turnId)) {
+          if (handoff.key === targetKey && !handoff.serverStarted && !visibleSaved.some(row => row.id === turnId)) {
+            turnHandoffsRef.current.delete(turnId)
+            onTurnSettled?.(turnId)
+            resolvedIds.push(turnId)
+          } else if (fromReset && handoff.key === targetKey && !visibleSaved.some(row => row.id === turnId)) {
             turnHandoffsRef.current.delete(turnId)
             onTurnSettled?.(turnId)
             resolvedIds.push(turnId)
@@ -219,12 +235,16 @@ export function useAgentTimeline({
       }
 
       const resolvedIdSet = new Set(resolvedIds)
-      const hasUnresolvedDetached = Object.values(detachedMap).some(
-        item => item.key === targetKey && !resolvedIdSet.has(item.id),
-      ) || [...turnHandoffsRef.current.values()].some(
+      const hasActiveHandoff = [...turnHandoffsRef.current.values()].some(
         item => item.key === targetKey && !resolvedIdSet.has(item.id),
       )
-      const pending = !!writing || visibleSaved.some(row => row.state === 'working') || hasUnresolvedDetached
+      const hasUnresolvedDetached = Object.values(detachedMap).some(
+        item => item.key === targetKey && !resolvedIdSet.has(item.id),
+      ) || hasActiveHandoff
+      const effectiveWriting = hasStillWorkingSavedRow
+        || hasActiveHandoff
+        || (!!writing && !hasStaleWorkingRow)
+      const pending = effectiveWriting || hasUnresolvedDetached
 
       if (resolvedIds.length) {
         dispatch({ type: 'RESOLVE_DETACHED_TURNS', turnIds: resolvedIds })
@@ -234,9 +254,9 @@ export function useAgentTimeline({
         type: 'MERGE_TIMELINE',
         key: targetKey,
         saved: visibleSaved,
-        writing: !!writing,
+        writing: effectiveWriting,
         revision: revision ?? null,
-        pendingQuestion: pendingQuestion ?? null,
+        pendingQuestion: hasStaleWorkingRow ? null : (pendingQuestion ?? null),
         fromReset,
       })
 
@@ -250,7 +270,7 @@ export function useAgentTimeline({
       for (const id of completedIds) seenDoneRef.current.add(id)
 
       const hasResolvedRunDetached = resolvedDetached.some(({ handoff }) => !!handoff.runId)
-      const remoteFinished = (hadWorking && !pending)
+      const remoteFinished = (hadWorkingNow && !pending)
         || resolvedDetached.some(({ row }) => row.state === 'done')
         || (initialized && ((wasWritingRef.current && !pending) || newlyCompleted.length > 0))
       initializedForKeyRef.current = targetKey
@@ -467,6 +487,7 @@ export function useAgentTimeline({
     const rawRow = payload.exchange
     if (!rawRow || rawRow.background) return
     const turnId = payload.turn_id || rawRow.id
+    settledTurnIdsRef.current.add(turnId)
     onTurnSettled?.(turnId)
 
     const handoff = turnHandoffsRef.current.get(turnId) ?? stateRef.current.detachedTurns[turnId]

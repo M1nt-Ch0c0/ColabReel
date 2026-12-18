@@ -299,6 +299,15 @@ export function useAgentTurn({
         try {
           const timeline = await api.wf.conversation(targetKey)
           if (!isCurrentSession()) return
+          const afterRow = stateRef.current.exchanges.find(row => row.id === id)
+          const afterHandoff = turnHandoffsRef.current.get(id)
+          if ((afterRow && afterRow.state !== 'working') || !afterHandoff) {
+            return
+          }
+          if (afterHandoff.serverStarted) {
+            dispatch({ type: 'TURN_STREAMING', turnId: id })
+            return
+          }
           const visibleSaved = timeline.exchanges.filter(row => !row.background)
           const serverRow = visibleSaved.find(row => row.id === id)
           if (serverRow && serverRow.state !== 'working') {
@@ -311,7 +320,7 @@ export function useAgentTurn({
               visibleSaved,
               writing: !!timeline.writing,
               revision: timeline.revision,
-              handoff: liveHandoff,
+              handoff: afterHandoff,
               activeKeyRef,
               latestBinding,
               dispatch,
@@ -332,10 +341,13 @@ export function useAgentTurn({
             return
           }
         } catch {
-          if (document.visibilityState === 'hidden') {
+          const afterRow = stateRef.current.exchanges.find(row => row.id === id)
+          const afterHandoff = turnHandoffsRef.current.get(id)
+          if ((afterRow && afterRow.state !== 'working') || !afterHandoff) return
+          if (afterHandoff.serverStarted || document.visibilityState === 'hidden') {
             if (isCurrentSession()) {
               dispatch({ type: 'TURN_STREAMING', turnId: id })
-              triggerTimelineSync()
+              if (!afterHandoff.serverStarted) triggerTimelineSync()
             }
             return
           }
@@ -402,6 +414,11 @@ export function useAgentTurn({
     try {
       const timeline = await api.wf.conversation(targetKey)
       if (!mountedRef.current || activeKeyRef.current !== targetKey) return
+      const afterRow = stateRef.current.exchanges.find(row => row.id === targetId)
+      if ((afterRow && afterRow.state !== 'working') || (!turnHandoffsRef.current.has(targetId) && handledRemoteEditors.current.has(targetId))) {
+        dispatch({ type: 'TURN_SETTLED', turnId: targetId, phase: 'idle' })
+        return
+      }
       const visibleSaved = timeline.exchanges.filter(row => !row.background)
       const serverRow = visibleSaved.find(item => item.id === targetId)
       if (serverRow && serverRow.state !== 'working') {
@@ -438,6 +455,11 @@ export function useAgentTurn({
       }
     } catch {
       /* Fall back to timeline sync trigger below. */
+    }
+    const latestRow = stateRef.current.exchanges.find(row => row.id === targetId)
+    if (latestRow && latestRow.state !== 'working') {
+      dispatch({ type: 'TURN_SETTLED', turnId: targetId, phase: 'idle' })
+      return
     }
     dispatch({ type: 'TURN_RECONCILING', turnId: targetId })
     triggerTimelineSync()
@@ -530,6 +552,11 @@ export function useAgentTurn({
         try {
           const timeline = await api.wf.conversation(targetKey)
           if (!mountedRef.current || runController.signal.aborted || activeKeyRef.current !== targetKey) return
+          const afterRow = stateRef.current.exchanges.find(row => row.id === targetId)
+          if ((afterRow && afterRow.state !== 'working') || (!turnHandoffsRef.current.has(targetId) && handledRemoteEditors.current.has(targetId))) {
+            dispatch({ type: 'TURN_SETTLED', turnId: targetId, phase: 'idle' })
+            return
+          }
           const visibleSaved = timeline.exchanges.filter(row => !row.background)
           const serverRow = visibleSaved.find(item => item.id === targetId)
           if (serverRow && serverRow.state !== 'working') {

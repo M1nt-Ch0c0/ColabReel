@@ -912,5 +912,93 @@ describe('#118 / #119 / #125 / #156 workflow UI pure helpers & copy hygiene', ()
     assert.equal(donePatch?.state, 'done')
     assert.equal(donePatch?.applied, AGENT_COPY.agent.applied.sceneCount(3, 5))
     assert.deepEqual(donePatch?.action, { step_id: 's1', single_step: true })
+
+    // 5. Monotonic terminal guard: SSE done/stopped/error followed by late stale in-flight /timeline working snapshot
+    // (reproduces & prevents the 202 drop-hook -> GET /timeline working vs EventSource done interleaving)
+    let dropSt = reducerMod.agentReducer(reducerMod.INITIAL_AGENT_STATE, {
+      type: 'TURN_START_PREPARING', scopeKey: 'wr_draft', conversationKey: 'wr_draft', turnId: 'drop_1',
+    })
+    dropSt = reducerMod.agentReducer(dropSt, {
+      type: 'APPEND_EXCHANGE',
+      exchange: { id: 'drop_1', user: '先改草稿', answer: '', state: 'working', origin: 'studio', tools: [], blocks: [], fresh: true },
+    })
+    // EventSource delivers delta ("正在编辑未保存草稿") then terminal done ("草稿修改完成。") + applied badge
+    dropSt = reducerMod.agentReducer(dropSt, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'wr_draft',
+      exchange: {
+        id: 'drop_1', user: '先改草稿', answer: '正在编辑未保存草稿', state: 'working', origin: 'studio',
+        tools: [{ name: 'studio_edit_workflow', ok: true, call_id: 'c1' }],
+        blocks: [
+          { type: 'tool', name: 'studio_edit_workflow', ok: true, call_id: 'c1' },
+          { type: 'text', text: '正在编辑未保存草稿' },
+        ],
+      },
+    })
+    dropSt = reducerMod.agentReducer(dropSt, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'wr_draft',
+      terminal: true,
+      exchange: {
+        id: 'drop_1', user: '先改草稿', answer: '草稿修改完成。', state: 'done', origin: 'studio',
+        tools: [{ name: 'studio_edit_workflow', ok: true, call_id: 'c1' }],
+        blocks: [
+          { type: 'tool', name: 'studio_edit_workflow', ok: true, call_id: 'c1' },
+          { type: 'text', text: '草稿修改完成。' },
+        ],
+      },
+    })
+    dropSt = reducerMod.agentReducer(dropSt, {
+      type: 'AMEND_EXCHANGE',
+      id: 'drop_1',
+      patch: { state: 'done', applied: AGENT_COPY.agent.applied.workflow, editor_saved: true, editor: null },
+    })
+    const settledRef = dropSt.exchanges[0]
+    assert.equal(settledRef.state, 'done')
+    assert.equal(settledRef.blocks?.[1]?.text, '草稿修改完成。')
+
+    // Late in-flight GET /timeline response arrives AFTER SSE done, carrying the mid-turn working snapshot & stale pendingQuestion
+    const staleWorkingSnapshot = {
+      id: 'drop_1',
+      user: '先改草稿',
+      answer: '正在编辑未保存草稿',
+      state: 'working',
+      origin: 'studio',
+      tools: [{ name: 'studio_edit_workflow', ok: true, call_id: 'c1' }],
+      blocks: [
+        { type: 'tool', name: 'studio_edit_workflow', ok: true, call_id: 'c1' },
+        { type: 'text', text: '正在编辑未保存草稿' },
+      ],
+    }
+    const staleQuestion = {
+      request_id: 'q_stale',
+      turn_id: 'drop_1',
+      questions: [{ id: 'q1', question: 'Stale?', options: [] }],
+      outcome: null,
+      answers: null,
+    }
+    const afterLateMerge = reducerMod.agentReducer(dropSt, {
+      type: 'MERGE_TIMELINE',
+      key: 'wr_draft',
+      saved: [staleWorkingSnapshot],
+      writing: true,
+      pendingQuestion: staleQuestion,
+    })
+    assert.equal(afterLateMerge.exchanges[0], settledRef, 'late working /timeline must preserve settled done exchange & blocks identically')
+    assert.equal(afterLateMerge.exchanges[0].state, 'done')
+    assert.equal(afterLateMerge.exchanges[0].answer, '草稿修改完成。')
+    assert.equal(afterLateMerge.exchanges[0].blocks?.[1]?.text, '草稿修改完成。')
+    assert.equal(afterLateMerge.exchanges[0].applied, AGENT_COPY.agent.applied.workflow)
+    assert.equal(afterLateMerge.exchanges[0].questions, undefined, 'stale pendingQuestion must not attach onto settled exchange')
+
+    // Same non-regression holds for RECOΝCILE_TURN_TERMINAL and stopped/error terminal states
+    for (const termState of ['stopped', 'error']) {
+      const termRow = { ...settledRef, state: termState }
+      const mergedTerm = mergeHistory([staleWorkingSnapshot], [termRow], true, {
+        reconcileTurnIds: new Set(['drop_1']),
+        pendingQuestion: staleQuestion,
+      })
+      assert.equal(mergedTerm[0], termRow, `late working /timeline must never regress settled ${termState} exchange`)
+    }
   })
 })
