@@ -12,7 +12,6 @@ from fastapi import APIRouter, Body, HTTPException, Path, Query, Request, WebSoc
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..errors import LlmError
 from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
 from ..workflows.composer_sessions import sync_composer
@@ -129,7 +128,6 @@ class AgentTurn(BaseModel):
     conversation_key: str | None = Field(default=None, max_length=80)
     command: AgentCommandCall | None = None
     turn_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
-    reload_plugins: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -147,6 +145,8 @@ class TimelineTool(BaseModel):
     ok: bool | None = None
     call_id: str | None = None
     code: ErrorCode | None = None
+    summary: str | None = None
+    error: str | None = None
 
 
 class ExchangeContent(BaseModel):
@@ -154,6 +154,9 @@ class ExchangeContent(BaseModel):
     user: str
     answer: str
     tools: list[TimelineTool]
+    blocks: list[dict[str, Any]] = Field(default_factory=list)
+    command: AgentCommandCall | None = None
+    workspace: Literal["workflow", "image", "video"] | None = None
     proposals: list[Proposal] = Field(default_factory=list)
     operation_id: str | None = None
     operation_ids: list[str] = Field(default_factory=list)
@@ -200,6 +203,7 @@ class TimelineQuestion(BaseModel):
 
 class TimelineQuestionBatch(BaseModel):
     request_id: str
+    turn_id: str | None = None
     questions: list[TimelineQuestion]
     outcome: Literal["answered", "cancelled"] | None = None
     answers: list[AgentQuestionAnswer] | None = None
@@ -231,6 +235,7 @@ class TimelineExchange(ExchangeContent):
 class ConversationTimeline(BaseModel):
     exchanges: list[TimelineExchange]
     writing: bool = False
+    pending_question: TimelineQuestionBatch | None = None
     revision: str | None = None
 
 
@@ -309,6 +314,14 @@ class DshCommandItem(BaseModel):
     source: str = "command"
 
 
+class DshHostApproval(BaseModel):
+    state: Literal["waiting", "resolved"]
+    session_id: str | None = None
+    turn_id: str | None = None
+    kind: str | None = None
+    summary: str | None = None
+
+
 class DshStatus(BaseModel):
     enabled: bool
     connected: bool = False
@@ -321,6 +334,8 @@ class DshStatus(BaseModel):
     plugin_version: str = ""
     min_plugin_version: str = ""
     plugin_outdated: bool = False
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+    host_approval: DshHostApproval | None = None
     bridge_token: str = ""
     connected_at: str | None = None
     web_url: str | None = None
@@ -548,7 +563,10 @@ def create_agent_session(body: AgentSessionCreate, s: State):
         row = s.harness_store.create_session(
             scope=body.scope, workspace=body.workspace, run_id=body.run_id, title=body.title, activate=True,
         )
-    return _hydrate_session(s, row)
+    hydrated = _hydrate_session(s, row)
+    if getattr(s, "events", None) is not None:
+        s.events.publish("exchange", {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated}, key=hydrated["key"])
+    return hydrated
 
 
 @router.post("/agent/sessions/{key}/activate", response_model=AgentSession)
@@ -575,7 +593,10 @@ def activate_agent_session(key: str, s: State):
         activated = s.harness_store.activate_session(key)
     if activated is None:
         raise HarnessError("not_found")
-    return _hydrate_session(s, activated)
+    hydrated = _hydrate_session(s, activated)
+    if getattr(s, "events", None) is not None:
+        s.events.publish("exchange", {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated}, key=hydrated["key"])
+    return hydrated
 
 
 def _conversation_rows(key: str, s: State, *, timeline: bool):
@@ -585,6 +606,7 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
     # A turn writes history before releasing its activity. Read in the opposite order
     # so a poll across that handoff sees the pending exchange or its persisted reply.
     pending, writing = s.harness_sessions.timeline_activity(key) if timeline else (None, False)
+    pending_question = s.harness_sessions.pending_question(key) if timeline else None
     exchanges = recent_exchanges(s.root, key)
     if timeline:
         if pending and all(row["id"] != pending["id"] for row in exchanges):
@@ -596,7 +618,7 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
         row["proposals"] = (
             [
                 store.public_proposal(proposal)
-                for pid in ids[-2:]
+                for pid in dict.fromkeys(ids)
                 if isinstance(pid, str)
                 and (proposal := store.get_proposal(pid))
                 and proposal["scope_key"] == key
@@ -607,7 +629,7 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
         if "operation_ids" not in row and (operation_id := row.get("operation_id")):
             row["operation_ids"] = [operation_id]
     if timeline:
-        payload = {"exchanges": exchanges, "writing": writing}
+        payload = {"exchanges": exchanges, "writing": writing, "pending_question": pending_question}
         return {**payload, "revision": _snapshot_revision(payload)}
     return {"exchanges": exchanges}
 
@@ -638,7 +660,14 @@ def sync_agent_composer(key: str, body: ComposerSync, s: State) -> responses.Com
     snapshot = body.composer.model_dump(exclude_none=True) if body.composer else None
     if snapshot is not None and (snapshot.get("mode") != body.workspace or snapshot.get("revision") != body.revision):
         raise HarnessError("invalid_argument", details={"fields": ["composer"], "reason": "快照的工作区和版本须与请求一致"})
-    return sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
+    res = sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
+    if res.get("patch") and getattr(s, "events", None) is not None:
+        s.events.publish(
+            "composer",
+            {"session_key": key, "workspace": body.workspace, "revision": res["patch"].get("revision") or body.revision, "patch": res["patch"]},
+            key=key,
+        )
+    return res
 
 
 @readable(router, "/agent/conversations/{key}/timeline", response_model=ConversationTimeline)
@@ -664,7 +693,14 @@ def delete_agent_conversation(key: str, s: State):
         active = s.harness_store.delete_session(key)
     if getattr(s, "dsh", None) is not None:
         s.dsh.forget(dsh_session_id)
-    return {"deleted": True, "next_active": _hydrate_session(s, active) if active else None}
+    next_active = _hydrate_session(s, active) if active else None
+    if getattr(s, "events", None) is not None:
+        s.events.publish(
+            "exchange",
+            {"session_key": key, "phase": "session_deleted", "next_active": next_active},
+            key=key,
+        )
+    return {"deleted": True, "next_active": next_active}
 
 
 @router.post("/agent/conversations/{key}/stop", response_model=StopResult)
@@ -696,7 +732,10 @@ def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
     response_class=StreamingResponse,
     responses={
         200: {
-            "description": "逐行 JSON 事件（started、session、tool、text_delta、question、question_resolved、heartbeat、done 或 error）",
+            "description": (
+                "逐行 JSON 事件（started、session、session_updated、tool、text_delta、thinking_delta、"
+                "thinking、assistant_segment、plan、host_approval、question、question_resolved、heartbeat、done 或 error）"
+            ),
             "content": {
                 "application/x-ndjson": {
                     "schema": {"type": "string"},
@@ -759,14 +798,7 @@ def agent_turn(body: AgentTurn, s: State):
     dsh = getattr(s, "dsh", None)
     if dsh is None or not dsh.connected:
         raise host_disconnected_error()
-    has_model = bool(dsh.has_routable_model())
-    if not has_model:
-        try:
-            s.studio.llm.resolve()
-            has_model = True
-        except (ValueError, LlmError):
-            pass
-    if not has_model:
+    if not dsh.has_routable_model():
         raise HarnessError("model_unconfigured")
     if body.workspace != "workflow" and (body.run_id or body.selected_step or body.selected_shot):
         raise HarnessError("invalid_argument")

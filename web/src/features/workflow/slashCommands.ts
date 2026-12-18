@@ -248,7 +248,7 @@ export function matchModel(
   const all: { provider: string; model: string; label: string }[] = []
 
   for (const g of groups) {
-    if (!routableSet.has(g.id) || g.id.startsWith('studio-') || !g.models.length) continue
+    if (!routableSet.has(g.id) || !g.models.length) continue
     for (const m of g.models) {
       all.push({ provider: g.id, model: m.id, label: m.name || m.id })
     }

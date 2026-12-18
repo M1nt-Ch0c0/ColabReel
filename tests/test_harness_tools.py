@@ -258,7 +258,7 @@ class HarnessToolTests(unittest.TestCase):
     def test_error_contract_has_all_standard_codes(self):
         from draw_studio.api.error_models import ERROR_CODES
 
-        self.assertEqual(len(HARNESS_ERROR_CODES), 18)
+        self.assertEqual(len(HARNESS_ERROR_CODES), 20)
         self.assertEqual(len(AGENT_ERROR_CODES), 20)
         self.assertTrue(set(AGENT_ERROR_CODES) <= set(ERROR_DEFAULTS))
         self.assertEqual(set(ERROR_DEFAULTS), set(ERROR_CODES))

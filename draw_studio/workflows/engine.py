@@ -74,7 +74,30 @@ class WorkflowEngine:
         self._closing = False
         self._paused: dict[str, tuple[int, dict[str, Any]]] = {}
         self.harness_store: HarnessStore | None = None
+        self.on_run_change: Callable[[str, dict[str, Any]], None] | None = None
         self._recover_interrupted_runs()
+
+    def _notify_run(self, run_id: str, payload: dict[str, Any] | None, *, deleted: bool = False) -> None:
+        cb = self.on_run_change
+        if not callable(cb):
+            return
+        try:
+            if deleted:
+                cb(run_id, {"deleted": True, "run_id": run_id})
+            elif payload is not None:
+                cb(run_id, payload)
+        except Exception:
+            pass
+
+    def publish_run(self, run_id: str) -> None:
+        if not callable(self.on_run_change):
+            return
+        try:
+            run = self.get_run(run_id)
+        except Exception:
+            return
+        if run is not None:
+            self._notify_run(run_id, run)
 
     # ── definitions ───────────────────────────────────────────────────
 
@@ -255,7 +278,9 @@ class WorkflowEngine:
             self._repo.create_run_dir(run_id)
             self._write_run_locked(run, create=True)
             run["assets"] = []
-        return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def update_run_config(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -273,7 +298,9 @@ class WorkflowEngine:
             if removed and self.harness_store:
                 self.harness_store.clear_shots(run_id, removed)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def bind_step_rounds(self, run_id: str, step_id: str, round_ids: list[str]) -> dict[str, Any]:
         with self._lock:
@@ -285,7 +312,9 @@ class WorkflowEngine:
             apply_bind_rounds(run, step_id, round_ids, self.store)
             self._write_run_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def delete_run(self, run_id: str) -> bool:
         with self._lock:
@@ -297,7 +326,8 @@ class WorkflowEngine:
                 self.harness_store.clear_shots(run_id)
             self._repo.delete_run_dir(run_id)
             self._paused.pop(run_id, None)
-            return True
+        self._notify_run(run_id, None, deleted=True)
+        return True
 
     # ── run assets ────────────────────────────────────────────────────
 
@@ -326,6 +356,7 @@ class WorkflowEngine:
                 raise ValueError("请选择可接收素材的步骤")
         # Phase 2 (UNLOCKED): write & fsync asset bytes outside WorkflowEngine._lock.
         staged_tmp: Path | None = None
+        snap: dict[str, Any] | None = None
         try:
             try:
                 staged_tmp = stage_uploaded_asset(self._repo, run_id, data, fname)
@@ -345,15 +376,20 @@ class WorkflowEngine:
                 if dirty:
                     self._write_run_locked(run)
                 assets = self._repo.list_assets(run_id)
+                run["assets"] = assets
+                snap = copy.deepcopy(run)
         finally:
             if staged_tmp is not None:
                 staged_tmp.unlink(missing_ok=True)
+        if snap is not None:
+            self._notify_run(run_id, snap)
         return {"asset": entry, "filename": fname, "assets": assets}
 
     def delete_asset(self, run_id: str, filename: str) -> list[dict[str, Any]]:
         p = self.asset_path(run_id, filename)
         if not p:
             raise ValueError("未找到该资产文件")
+        snap: dict[str, Any] | None = None
         with self._lock:
             if self._active_run_id == run_id:
                 raise StateConflict("请等待工作流暂停后再删除素材")
@@ -363,7 +399,13 @@ class WorkflowEngine:
                 self._write_run_locked(run)
             p.unlink(missing_ok=True)
             (self._run_dir(run_id) / "thumbs" / (filename + ".jpg")).unlink(missing_ok=True)
-            return self._repo.list_assets(run_id)
+            assets = self._repo.list_assets(run_id)
+            if run:
+                run["assets"] = assets
+                snap = copy.deepcopy(run)
+        if snap is not None:
+            self._notify_run(run_id, snap)
+        return assets
 
     # ── step control & execution loop ─────────────────────────────────
 
@@ -384,7 +426,9 @@ class WorkflowEngine:
             if stamped:
                 self._sync_shots_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def start_run(
         self,
@@ -448,7 +492,9 @@ class WorkflowEngine:
                     pass
                 raise
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         with self._lock:
@@ -466,7 +512,9 @@ class WorkflowEngine:
                 self._append_log_locked(run, "工作流已终止")
                 self._write_run_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def _append_log_locked(self, run: dict[str, Any], msg: str) -> None:
         clean_msg = redact_secrets(str(msg))
@@ -497,6 +545,7 @@ class WorkflowEngine:
         *,
         active_job_id: str | None = None,
     ) -> None:
+        snap: dict[str, Any] | None = None
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
@@ -511,8 +560,13 @@ class WorkflowEngine:
                     state.pop("active_job_id", None)
             try:
                 self._write_run_locked(run)
+                if callable(self.on_run_change):
+                    run["assets"] = self._repo.list_assets(run_id)
+                    snap = copy.deepcopy(run)
             except FileNotFoundError:
                 pass
+        if snap is not None:
+            self._notify_run(run_id, snap)
 
     def _get_step_scene_jobs(self, run_id: str, step_id: str) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -531,6 +585,7 @@ class WorkflowEngine:
         *,
         partial_output: dict[str, Any] | None = None,
     ) -> bool:
+        snap: dict[str, Any] | None = None
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
@@ -545,9 +600,14 @@ class WorkflowEngine:
                 state["output"] = copy.deepcopy(partial_output)
             try:
                 self._write_run_locked(run)
+                if callable(self.on_run_change):
+                    run["assets"] = self._repo.list_assets(run_id)
+                    snap = copy.deepcopy(run)
             except FileNotFoundError:
                 return False
-            return True
+        if snap is not None:
+            self._notify_run(run_id, snap)
+        return True
 
     def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future) -> None:
         state = run["step_states"][step["id"]]
@@ -596,6 +656,8 @@ class WorkflowEngine:
         try:
             with ThreadPoolExecutor(max_workers=max(1, len(scope)), thread_name_prefix="workflow") as pool:
                 while True:
+                    snap: dict[str, Any] | None = None
+                    finished_now = False
                     with self._lock:
                         run = self._read_run_locked(run_id, sync_shots=False)
                         if not run:
@@ -633,14 +695,23 @@ class WorkflowEngine:
                             self._sync_shots_locked(run)
                         except FileNotFoundError:
                             return
+                        if callable(self.on_run_change):
+                            run["assets"] = self._repo.list_assets(run_id)
+                            snap = copy.deepcopy(run)
                         if not ready and not in_flight:
                             self._active_run_id = self._active_thread = None
                             self._pending_checkpoints = []
-                            return
-                        for step in ready:
-                            in_flight[pool.submit(self._run_step, copy.deepcopy(run), step)] = step
+                            finished_now = True
+                        else:
+                            for step in ready:
+                                in_flight[pool.submit(self._run_step, copy.deepcopy(run), step)] = step
+                    if snap is not None:
+                        self._notify_run(run_id, snap)
+                    if finished_now:
+                        return
                     wait(in_flight, return_when=FIRST_COMPLETED)
         except Exception as exc:
+            err_snap: dict[str, Any] | None = None
             with self._lock:
                 run = self._read_run_locked(run_id, sync_shots=False)
                 if run:
@@ -652,8 +723,13 @@ class WorkflowEngine:
                     self._append_log_locked(run, message)
                     try:
                         self._write_run_locked(run)
+                        if callable(self.on_run_change):
+                            run["assets"] = self._repo.list_assets(run_id)
+                            err_snap = copy.deepcopy(run)
                     except FileNotFoundError:
                         pass
+            if err_snap is not None:
+                self._notify_run(run_id, err_snap)
         finally:
             with self._lock:
                 if self._active_thread is threading.current_thread():

@@ -9,7 +9,7 @@ import { supportsGgufModel } from '../lib/modelHint'
 import { videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
-  GrabOptions, H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowActive, WorkflowsResponse,
+  GrabOptions, H3Precision, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowActive, WorkflowsResponse,
 } from '../api/types'
 import { LS_KEYS, lsGet, lsSet, migrateLocalStorage, now, requestId, setClockSkew } from '../lib/util'
 import { flushActiveNumericInput } from '../ui/NumericInput'
@@ -340,17 +340,14 @@ interface Store {
   toasts: ToastItem[]
   theme: 'light' | 'dark' | 'system'
   wfData: WorkflowsResponse | null; wfRun: WfRun | null
-  llm: LlmState | null
   dsh: DshStatus | null
   dshLoaded: boolean
   dshStatusError: string
-  modelSource: 'dsh' | 'legacy' | null
   libraryOpen: boolean
   logsOpen: boolean
   assistantOpen: boolean
-  loadLlm: () => Promise<void>
   loadDsh: () => Promise<void>
-  setDshStatus: (next: DshStatus, modelSource?: 'dsh' | 'legacy') => void
+  setDshStatus: (next: DshStatus) => void
   setLibraryOpen: (v: boolean) => void
   setLogsOpen: (v: boolean) => void
   toggleLogs: () => void
@@ -532,37 +529,28 @@ export const useStore = create<Store>((set, get) => {
   toasts: [],
   theme: initialTheme === 'light' || initialTheme === 'dark' ? initialTheme : 'system',
   wfData: null, wfRun: null,
-  llm: null,
   dsh: null,
   dshLoaded: false,
   dshStatusError: '',
-  modelSource: null,
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),
   logsOpen: false,
   // 助手抽屉开关跨生图/视频/工作流工作台保持，不落盘 localStorage，刷新默认收起（除非带 ?assistant=open）
   assistantOpen: initialSearch.get('assistant') === 'open',
-  loadLlm: async () => { try { set({ llm: await api.llm.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载改写模型失败', 'err') } },
   loadDsh: async () => {
     const request = ++dshRequest
     try {
       const next = await api.wf.dsh()
       if (request !== dshRequest) return
-      const prev = get().dsh
-      const changed = !!prev && (
-        prev.connected !== next.connected
-        || prev.default_model?.provider !== next.default_model?.provider
-        || prev.default_model?.model !== next.default_model?.model
-      )
-      get().setDshStatus(next, changed ? 'dsh' : undefined)
+      get().setDshStatus(next)
     } catch (e) {
       if (request !== dshRequest) return
       set({ dshLoaded: true, dshStatusError: e instanceof ApiError ? `读取失败（HTTP ${e.status}）` : '读取失败，请重试' })
     }
   },
-  setDshStatus: (next, modelSource) => {
+  setDshStatus: next => {
     ++dshRequest
-    set({ dsh: next, dshLoaded: true, dshStatusError: '', modelSource: modelSource ?? get().modelSource })
+    set({ dsh: next, dshLoaded: true, dshStatusError: '' })
   },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
   setLogsOpen: v => set(v ? { logsOpen: true, assistantOpen: false } : { logsOpen: false }),
@@ -584,7 +572,7 @@ export const useStore = create<Store>((set, get) => {
         set(s => applyConfigDefaultsToDraft(s, cfg))
         const statusPromise = runRefresh(false)
         const roundsPromise = fetchRounds()
-        const auxPromise = Promise.allSettled([get().loadLlm(), get().loadDsh()])
+        const auxPromise = Promise.allSettled([get().loadDsh()])
         await statusPromise
         if (!get().status) return
         const deadline = Date.now() + BOOT_HYDRATION_GRACE_MS

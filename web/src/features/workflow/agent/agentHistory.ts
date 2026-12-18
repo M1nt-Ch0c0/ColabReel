@@ -177,7 +177,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.error?.runId === b.error?.runId
     && a.error?.unsaved === b.error?.unsaved
     && a.error?.disconnectedAtSeq === b.error?.disconnectedAtSeq
-    && sameCommand(a.command, b.command)
+    && sameCommand(a.command ?? undefined, b.command ?? undefined)
     && sameStringList(a.operation_ids, b.operation_ids)
     && sameStringList(a.dismissedProposalIds, b.dismissedProposalIds)
     && sameStringList(a.images, b.images)

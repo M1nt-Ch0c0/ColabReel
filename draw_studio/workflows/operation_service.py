@@ -286,6 +286,7 @@ class Operations:
         self.store = store
         self.studio = studio
         self.gallery = studio.store
+        self.events = None
         self.inputs = store.path.parent / "operation-inputs"
         self._op_locks_guard = threading.Lock()
         self._op_locks: dict[str, list] = {}
@@ -295,6 +296,15 @@ class Operations:
         self._closed = False
         if getattr(studio, "is_operation_job_active", None) is None:
             studio.is_operation_job_active = self.is_job_active
+
+    def _publish_op(self, public_op: dict | None) -> None:
+        events = self.events
+        if events is None or not isinstance(public_op, dict):
+            return
+        try:
+            events.publish("operation", public_op, key=public_op.get("operation_id"))
+        except Exception:
+            pass
 
     def is_job_active(self, operation_id: str, job_id: str) -> bool:
         """Return True iff SQLite still considers `job_id` an active item job for `operation_id`."""
@@ -879,7 +889,9 @@ class Operations:
             if stage_dir is not None:
                 shutil.rmtree(stage_dir, ignore_errors=True)
             return self.get(existing_return_oid)
-        return self.get(operation_id)
+        created = self.get(operation_id)
+        self._publish_op(created)
+        return created
 
     # ── DB helpers & lock-free observation/reconciliation ──────────────
 
@@ -925,14 +937,23 @@ class Operations:
 
     def _cleanup_frozen_binaries(self, operation_id: str) -> None:
         folder = self.inputs / operation_id
+        remaining = False
         try:
-            if not folder.is_dir():
-                return
-            for path in folder.iterdir():
-                if path.suffix in (".bin", ".mp4"):
-                    path.unlink(missing_ok=True)
+            if folder.is_dir():
+                for path in folder.iterdir():
+                    if path.suffix in (".bin", ".mp4"):
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            remaining = True
         except OSError as exc:
+            remaining = True
             self.studio.log(f"冻结素材清理失败 ({type(exc).__name__})")
+        if not remaining and hasattr(self.store, "mark_inputs_pruned"):
+            try:
+                self.store.mark_inputs_pruned(operation_id, 1)
+            except Exception:
+                pass
 
     def _held_gpus(self) -> list[str]:
         valid = {gpu["id"] for gpu in GPUS}
@@ -1095,6 +1116,7 @@ class Operations:
         pending_retries: list[tuple[str, str, str, bool]] = []
         held_only = bool((job.get("payload") or {}).get("held_only"))
         cleanup_op_id: str | None = None
+        published_pair: tuple[dict, list[dict]] | None = None
         try:
             rid = job.get("round_id")
             err_text = job.get("error") or ""
@@ -1105,7 +1127,8 @@ class Operations:
             with self.store.transaction() as db:
                 if row := self._item_update(db, jid, state, rid, error_detail=err_text):
                     op, items = self._rows(db, row["operation_id"])
-                    _, should_clean = self._aggregate_db(db, op, items)
+                    updated_op, should_clean = self._aggregate_db(db, op, items)
+                    published_pair = (updated_op, items)
                     if should_clean:
                         cleanup_op_id = row["operation_id"]
                     if state == "failed" and op.get("retry_once") and int(row["retry_count"] or 0) < 1:
@@ -1128,6 +1151,11 @@ class Operations:
             return
         if cleanup_op_id:
             self._cleanup_frozen_binaries(cleanup_op_id)
+        if published_pair is not None and self.events is not None:
+            try:
+                self._publish_op(self._public(published_pair[0], published_pair[1]))
+            except Exception:
+                pass
         self._schedule_auto_retries(pending_retries)
 
     def _public(self, op, items):
@@ -1177,13 +1205,22 @@ class Operations:
 
     def list(self, scope=None, limit=24, *, offset=0, status=None):
         pending_retries: list[tuple[str, str, str, bool]] = []
+        active_states = ("queued", "running", "unknown", "partial")
         if status:
             with self.store.transaction() as db:
                 active_ids = [
                     row["operation_id"]
                     for row in db.execute(
                         """SELECT operation_id FROM operations
-                           WHERE (? IS NULL OR scope_key=?) AND state IN ('queued','running','unknown','partial')""",
+                           WHERE (? IS NULL OR scope_key=?)
+                             AND (
+                                 state IN ('queued','running','unknown','partial')
+                                 OR EXISTS (
+                                     SELECT 1 FROM operation_items i
+                                     WHERE i.operation_id = operations.operation_id
+                                       AND i.state IN ('queued','running','unknown')
+                                 )
+                             )""",
                         (scope, scope),
                     ).fetchall()
                 ]
@@ -1193,33 +1230,53 @@ class Operations:
                 except HarnessError:
                     continue
             with self.store.transaction() as db:
-                op_ids = [
-                    row["operation_id"]
+                ops = [
+                    dict(row)
                     for row in db.execute(
-                        """SELECT operation_id FROM operations WHERE (? IS NULL OR scope_key=?) AND state=?
+                        """SELECT * FROM operations WHERE (? IS NULL OR scope_key=?) AND state=?
                            ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?""",
                         (scope, scope, status, limit, offset),
                     ).fetchall()
                 ]
+                items_by_op = self._batch_items_db(db, [op["operation_id"] for op in ops])
         else:
             with self.store.transaction() as db:
-                op_ids = [
-                    row["operation_id"]
+                ops = [
+                    dict(row)
                     for row in db.execute(
-                        """SELECT operation_id FROM operations WHERE (? IS NULL OR scope_key=?)
+                        """SELECT * FROM operations WHERE (? IS NULL OR scope_key=?)
                            ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?""",
                         (scope, scope, limit, offset),
                     ).fetchall()
                 ]
+                items_by_op = self._batch_items_db(db, [op["operation_id"] for op in ops])
         result = []
-        for oid in op_ids:
-            try:
-                op, items = self._reconcile_operation(oid, retry_queue=pending_retries)
-            except HarnessError:
-                continue
-            result.append(self._public(op, items))
+        for op in ops:
+            oid = op["operation_id"]
+            items = items_by_op.get(oid) or []
+            if op.get("state") in active_states or any(it.get("state") in ACTIVE for it in items):
+                try:
+                    op, items = self._reconcile_operation(oid, retry_queue=pending_retries)
+                except HarnessError:
+                    continue
+            if items:
+                result.append(self._public(op, items))
         self._schedule_auto_retries(pending_retries)
         return result
+
+    @staticmethod
+    def _batch_items_db(db, op_ids: list[str]) -> dict[str, list[dict]]:
+        if not op_ids:
+            return {}
+        placeholders = ",".join("?" for _ in op_ids)
+        grouped: dict[str, list[dict]] = {oid: [] for oid in op_ids}
+        rows = db.execute(
+            f"SELECT * FROM operation_items WHERE operation_id IN ({placeholders}) ORDER BY operation_id, seq",
+            op_ids,
+        ).fetchall()
+        for row in rows:
+            grouped.setdefault(row["operation_id"], []).append(dict(row))
+        return grouped
 
     def for_job(self, job_id, *, scope=None):
         with self.store.transaction() as db:
@@ -1266,7 +1323,7 @@ class Operations:
                         "WHERE operation_id=? AND item_key=? AND state IN ('canceled','failed')",
                         ((now, operation_id, key) for key in reopenable),
                     )
-                    db.execute("UPDATE operations SET cancel_reason=NULL WHERE operation_id=?", (operation_id,))
+                    db.execute("UPDATE operations SET cancel_reason=NULL, inputs_pruned=0 WHERE operation_id=?", (operation_id,))
                     op_cur, cur_items = self._rows(db, operation_id)
                     self._aggregate_db(db, op_cur, cur_items)
             if prior_job_ids and hasattr(self.studio, "invalidate_job_ids"):
@@ -1274,7 +1331,9 @@ class Operations:
             if not reopenable:
                 return self._public(op_cur, cur_items)
         self.studio.log(f"操作 {operation_id} 已重新打开待确认（{len(reopenable)} 项）")
-        return self.get(operation_id)
+        updated = self.get(operation_id)
+        self._publish_op(updated)
+        return updated
 
     def _submit(self, operation_id, *, retry=False, item_keys=None, grab=None, wait_for_gpu=False, held_only=False):
         studio = self.studio
@@ -1550,7 +1609,9 @@ class Operations:
                     studio.log(f"取消已失效的操作任务 {jid} 失败（将在调度或恢复时继续核对清理）：{exc}")
         if reconcile_after_error:
             self._reconcile_operation(operation_id)
-        return self.get(operation_id)
+        updated = self.get(operation_id)
+        self._publish_op(updated)
+        return updated
 
     def cancel(self, operation_id, *, reason: str = "user_canceled"):
         """Mark cancelable items canceled and collect active job IDs, then release ALL locks before cancel_job HTTP."""
@@ -1604,4 +1665,6 @@ class Operations:
             except OSError as exc:
                 self.studio.log(f"取消待提交操作任务 {jid} 失败（将在调度或恢复时继续核对清理）：{exc}")
         self.studio.log(f"操作 {operation_id} 已取消（原因：{reason}，待确认项 {len(cancelable)}，活跃任务 {canceled_jobs}）")
-        return self.get(operation_id)
+        updated = self.get(operation_id)
+        self._publish_op(updated)
+        return updated

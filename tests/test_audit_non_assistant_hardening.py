@@ -18,19 +18,14 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
-from draw_studio.api.error_models import ErrorDetails
 from draw_studio.api.errors import _sanitize_details
 from draw_studio.application import create_app
 from draw_studio.colab import h3_telemetry, worker_comfy
 from draw_studio.errors import StateConflict, StepCanceled
 from draw_studio.gallery import Store
 from draw_studio.generation.hf_links import detect_weight_format
-from draw_studio.generation.prompt_service import (
-    minor_sexual_request,
-    vision_fallback_error,
-)
+from draw_studio.generation.prompt_service import minor_sexual_request
 from draw_studio.generation.queue_state import recover as recover_queue
-from draw_studio.llm import _uses_max_completion_tokens
 from draw_studio.logs import LogBuffer
 from draw_studio.network.transport import is_socks_ruleset_error
 from draw_studio.proxy import Route
@@ -352,26 +347,14 @@ def test_error_sanitization_safety_word_boundaries_and_llm_rewrite_errors(tmp_pa
     assert "topsecret123" not in sanitized["outer"]["nested_list"][1]
     assert "secret-colab-tok" not in sanitized["items"][1]["header"]
 
-    # 2. ErrorDetails accepts string vision_fallback="unconfigured" and copy omits "DSH".
-    ed = ErrorDetails(vision_fallback="unconfigured")
-    assert ed.vision_fallback == "unconfigured"
-    assert "DSH" not in str(vision_fallback_error(RuntimeError("image unsupported")))
-    assert "DSH" not in str(
-        vision_fallback_error(
-            RuntimeError("image unsupported"),
-            fallback_model="m1",
-            fallback_exc=RuntimeError("fallback failed"),
-        )
-    )
-
-    # 3. Word-boundary minor_sexual_request allows benign phrases and blocks actual violations.
+    # 2. Word-boundary minor_sexual_request allows benign phrases and blocks actual violations.
     assert minor_sexual_request("一位女孩身穿裸色lolita裙在花园散步") is False
     assert minor_sexual_request("unisex lolita fashion editorial photoshoot") is False
     assert minor_sexual_request("小学生在科技馆看裸眼3D电影") is False
     assert minor_sexual_request("nude underage portrait") is True
     assert minor_sexual_request("未成年人色情写真") is True
 
-    # 4. /api/prompt returns HTTP 400 (not 502) on safety refusal, and 409 on StateConflict.
+    # 3. /api/prompt returns HTTP 400 (not 502) on safety refusal, and 409 on StateConflict.
     with _runtime_client(tmp_path, monkeypatch) as (rt, client):
         refused = client.post("/api/prompt", json={"text": "nude underage portrait", "mode": "image"})
         assert refused.status_code == 400
@@ -385,9 +368,9 @@ def test_error_sanitization_safety_word_boundaries_and_llm_rewrite_errors(tmp_pa
 
 
 # ---------------------------------------------------------------------------
-# Item 6: Route empty port, SOCKS ruleset matching, llm max_completion_tokens
+# Item 6: Route empty port & SOCKS ruleset matching
 # ---------------------------------------------------------------------------
-def test_proxy_route_socks_matching_and_llm_max_completion_tokens():
+def test_proxy_route_socks_matching():
     # Empty port rejected consistently at Route construction time.
     with pytest.raises(ValueError):
         Route("p1", "test", "http://example.com:")
@@ -397,13 +380,6 @@ def test_proxy_route_socks_matching_and_llm_max_completion_tokens():
     assert is_socks_ruleset_error(RuntimeError("0x02: Connection not allowed by ruleset")) is True
     assert is_socks_ruleset_error(RuntimeError("TLS alert 0x02 unexpected_message")) is False
     assert is_socks_ruleset_error(RuntimeError("error code 0x02ab while reading")) is False
-
-    # OpenAI reasoning / GPT-5 models behind custom proxy gateways use max_completion_tokens.
-    assert _uses_max_completion_tokens("https://api.openai.com/v1", "gpt-4o") is True
-    assert _uses_max_completion_tokens("https://proxy.example.com/v1", "o3-mini") is True
-    assert _uses_max_completion_tokens("https://proxy.example.com/v1", "openai/o4-mini") is True
-    assert _uses_max_completion_tokens("https://proxy.example.com/v1", "gpt-5") is True
-    assert _uses_max_completion_tokens("https://proxy.example.com/v1", "gpt-4o") is False
 
 
 # ---------------------------------------------------------------------------

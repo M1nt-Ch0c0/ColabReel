@@ -184,7 +184,7 @@ export function AgentExchangeRow({
               disabled={locked || busy || !connected}
               onRegenerate={() => {
                 onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })
-                onResend(item.user, item.attachments, item.command)
+                onResend(item.user, item.attachments, item.command ?? undefined)
               }}
               onKeep={() => onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })}
             />

@@ -405,12 +405,15 @@ def test_a03_retired_surface_absent(architecture):
     for path in sorted(registered_paths):
         if path == "/api/workflows/agent/plugins" or path.startswith("/api/workflows/agent/plugins/"):
             violations.append(f"A03 retired plugin route still registered: {path}")
-    for preserved in ("/api/login", "/api/logout", "/api/colab/auth/logout"):
+        if path == "/api/llm" or path.startswith("/api/llm/"):
+            violations.append(f"A03 retired legacy LLM route still registered: {path}")
+    for preserved in ("/api/login", "/api/logout", "/api/colab/auth/logout", "/api/prompt", "/api/events"):
         if preserved not in registered_paths:
-            violations.append(f"A03 required auth route missing: {preserved}")
+            violations.append(f"A03 required route missing: {preserved}")
 
     for retired_file in (
         DRAW_STUDIO / "legacy_ui.py",
+        DRAW_STUDIO / "llm.py",
         DRAW_STUDIO / "workflows" / "agent_plugins.py",
         WEB_SRC / "features" / "workflow" / "AgentPlugins.tsx",
     ):
@@ -1230,7 +1233,29 @@ def test_a08_hf_parser_ownership(architecture):
 # A09 — Workflow & Catalog SSOT Parity
 # ---------------------------------------------------------------------------
 def test_a09_workflow_catalog_parity(architecture):
-    from draw_studio.workflows.definitions import STEP_CATALOG
+    from draw_studio.api.requests.workflows import (
+        AssetInputConfig,
+        H3PromptConfig,
+        ImageGenConfig,
+        LlmScriptConfig,
+        VideoGenConfig,
+        VideoStitchConfig,
+        WebAssetFetchConfig,
+    )
+    from draw_studio.generation.catalog import (
+        IMAGE_MODELS,
+        IMAGE_SIZES,
+        VIDEO_ALIGNED_FRAMES,
+        VIDEO_FPS,
+        VIDEO_FRAME_ALIGN_OFFSET,
+        VIDEO_FRAME_ALIGN_STEP,
+        VIDEO_FRAME_PRESETS,
+        VIDEO_H3_PRECISIONS,
+        VIDEO_MODELS,
+        VIDEO_OFFLOAD_MODES,
+        VIDEO_WORKFLOWS,
+    )
+    from draw_studio.workflows.definitions import STEP_CATALOG, STEP_WIRE_KEYS
     from draw_studio.workflows.graph import (
         INFRA_CONFIG_FIELDS,
         INPUT_FIELDS,
@@ -1238,8 +1263,12 @@ def test_a09_workflow_catalog_parity(architecture):
         SOURCE_TYPES,
         TEMPLATE_FIELDS,
     )
+    from draw_studio.workflows.tool_schema import TOOL_META, TOOLS
 
     violations: list[str] = []
+    if set(TOOL_META.keys()) != set(TOOLS.keys()):
+        violations.append("A09 TOOL_META keys drifted from TOOLS keys")
+
     gen_path = WEB_SRC / "api" / "generatedCatalog.ts"
     if not gen_path.is_file():
         pytest.fail("A09 missing web/src/api/generatedCatalog.ts")
@@ -1247,15 +1276,49 @@ def test_a09_workflow_catalog_parity(architecture):
     generated = _parse_generated_catalog(gen_path)
     expected = {
         "GENERATED_STEP_CATALOG": STEP_CATALOG,
+        "GENERATED_STEP_WIRE_KEYS": {k: list(v) for k, v in STEP_WIRE_KEYS.items()},
         "GENERATED_INFRA_CONFIG_FIELDS": sorted(INFRA_CONFIG_FIELDS),
         "GENERATED_INPUT_FIELDS": {k: list(v) for k, v in INPUT_FIELDS.items()},
         "GENERATED_SOURCE_TYPES": {k: list(v) for k, v in SOURCE_TYPES.items()},
         "GENERATED_MULTI_PORTS": list(MULTI_PORTS),
         "GENERATED_TEMPLATE_FIELDS": {k: list(v) for k, v in TEMPLATE_FIELDS.items()},
+        "GENERATED_IMAGE_MODELS": IMAGE_MODELS,
+        "GENERATED_IMAGE_SIZES": IMAGE_SIZES,
+        "GENERATED_VIDEO_MODELS": VIDEO_MODELS,
+        "GENERATED_VIDEO_WORKFLOWS": VIDEO_WORKFLOWS,
+        "GENERATED_VIDEO_OFFLOAD_MODES": VIDEO_OFFLOAD_MODES,
+        "GENERATED_VIDEO_H3_PRECISIONS": VIDEO_H3_PRECISIONS,
+        "GENERATED_VIDEO_FRAME_PRESETS": VIDEO_FRAME_PRESETS,
+        "GENERATED_VIDEO_FRAME_ALIGNMENT": {
+            "fps": VIDEO_FPS,
+            "step": VIDEO_FRAME_ALIGN_STEP,
+            "offset": VIDEO_FRAME_ALIGN_OFFSET,
+            "min": VIDEO_ALIGNED_FRAMES[0],
+            "max": VIDEO_ALIGNED_FRAMES[-1],
+            "valid_values": list(VIDEO_ALIGNED_FRAMES),
+        },
     }
     for key, py_val in expected.items():
         if generated.get(key) != py_val:
             violations.append(f"A09 {key} in generatedCatalog.ts drifted from Python SSOT (run catalog:gen)")
+
+    config_models = {
+        "asset_input": AssetInputConfig,
+        "llm_script": LlmScriptConfig,
+        "web_asset_fetch": WebAssetFetchConfig,
+        "image_gen": ImageGenConfig,
+        "h3_prompt": H3PromptConfig,
+        "video_gen": VideoGenConfig,
+        "video_stitch": VideoStitchConfig,
+    }
+    for step_type, model_cls in config_models.items():
+        wire_keys = set(STEP_WIRE_KEYS.get(step_type, ()))
+        pydantic_keys = set(model_cls.model_fields.keys())
+        if wire_keys != pydantic_keys:
+            violations.append(
+                f"A09 STEP_WIRE_KEYS[{step_type!r}] drifted from {model_cls.__name__}: "
+                f"missing={sorted(pydantic_keys - wire_keys)}, extra={sorted(wire_keys - pydantic_keys)}"
+            )
 
     if "auto_fallback" not in INFRA_CONFIG_FIELDS:
         violations.append("A09 INFRA_CONFIG_FIELDS missing 'auto_fallback'")
@@ -1419,7 +1482,7 @@ def test_a13_module_layer_boundaries(architecture):
     }
     remote_mod_names = {p.stem for p in remote_files}
     host_only_external = frozenset({"fastapi", "starlette", "uvicorn", "pydantic", "sqlite3"})
-    leaf_root_modules = frozenset({"errors.py", "logs.py", "media.py", "gallery.py", "llm.py", "proxy.py"})
+    leaf_root_modules = frozenset({"errors.py", "events.py", "logs.py", "media.py", "gallery.py", "proxy.py"})
     private_locks = frozenset({"_lock", "_work", "_release_lock"})
 
     violations: list[str] = []

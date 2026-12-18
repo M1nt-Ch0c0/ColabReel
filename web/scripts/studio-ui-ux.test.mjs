@@ -90,8 +90,8 @@ function resetStore() {
   storeMod.useStore.setState({
     booted: false, bootError: '', statusError: '', cfg: SAMPLE_CONFIG, status: null, rounds: [], roundsRev: -1,
     logSeq: 0, logs: [], workspace: 'image', draftMode: h.draftMode, draft: h.draft, modeDrafts: h.modeDrafts,
-    modeRevisions: h.modeRevisions, draftRevision: h.draftRevision, dsh: null, dshLoaded: false, llm: null,
-    modelSource: null, assistantOpen: false, toasts: [],
+    modeRevisions: h.modeRevisions, draftRevision: h.draftRevision, dsh: null, dshLoaded: false,
+    assistantOpen: false, toasts: [],
   })
 }
 
@@ -274,7 +274,7 @@ describe('#102 useComposerBridge polling discipline and hidden-tab safety', () =
 describe('#103 boot hydration, rounds dedup, and ModelPicker dshLoaded guard', () => {
   test('hydrates once without flash, deduplicates concurrent rounds, and does not block boot on slow gallery', async () => {
     resetStore()
-    const orig = { config: clientMod.api.config, status: clientMod.api.status, rounds: clientMod.api.rounds, llm: clientMod.api.llm.get, dsh: clientMod.api.wf.dsh }
+    const orig = { config: clientMod.api.config, status: clientMod.api.status, rounds: clientMod.api.rounds, dsh: clientMod.api.wf.dsh }
     let roundsCalls = 0
     let resolveSlowRounds
     const dshPayload = {
@@ -282,13 +282,11 @@ describe('#103 boot hydration, rounds dedup, and ModelPicker dshLoaded guard', (
       default_model: { provider: 'ollma', model: 'kimi-k3' },
       groups: [{ id: 'ollma', name: 'ollma', models: [{ id: 'kimi-k3', name: 'kimi-k3' }] }],
     }
-    const llmPayload = { providers: [{ id: 'p1', name: 'DS', kind: 'openai', key_set: true, models: ['m1'] }], active: { provider_id: 'p1', model: 'm1' } }
 
     try {
       clientMod.api.config = async () => SAMPLE_CONFIG
       clientMod.api.status = async () => makeStatus({ gallery_rev: 4, log_seq: 10 })
       clientMod.api.rounds = async () => { roundsCalls++; return { rev: 4, rounds: [{ id: '001', kind: 'image', prompt: 'p' }] } }
-      clientMod.api.llm.get = async () => llmPayload
       clientMod.api.wf.dsh = async () => dshPayload
 
       await storeMod.useStore.getState().boot()
@@ -328,12 +326,12 @@ describe('#103 boot hydration, rounds dedup, and ModelPicker dshLoaded guard', (
       await flush()
       assert.equal(storeMod.useStore.getState().roundsRev, 2)
 
-      assert.equal(composerMod.resolveModelPickerValue({ dsh: null, dshLoaded: false, llm: llmPayload, modelSource: null }).ready, false)
-      assert.equal(composerMod.resolveModelPickerValue({ dsh: dshPayload, dshLoaded: true, llm: llmPayload, modelSource: null }).value, 'dsh::ollma::kimi-k3')
-      assert.equal(composerMod.resolveModelPickerValue({ dsh: null, dshLoaded: true, llm: llmPayload, modelSource: null }).value, 'legacy::p1::m1')
+      assert.equal(composerMod.resolveModelPickerValue({ dsh: null, dshLoaded: false }).ready, false)
+      assert.equal(composerMod.resolveModelPickerValue({ dsh: dshPayload, dshLoaded: true }).value, 'dsh::ollma::kimi-k3')
+      assert.equal(composerMod.resolveModelPickerValue({ dsh: null, dshLoaded: true }).value, '')
     } finally {
       Object.assign(clientMod.api, { config: orig.config, status: orig.status, rounds: orig.rounds })
-      clientMod.api.llm.get = orig.llm; clientMod.api.wf.dsh = orig.dsh
+      clientMod.api.wf.dsh = orig.dsh
     }
   })
 })

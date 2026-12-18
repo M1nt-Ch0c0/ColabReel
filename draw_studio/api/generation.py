@@ -17,14 +17,22 @@ from ..generation.catalog import (
     DEFAULTS,
     GPUS,
     IMAGE_MODELS,
+    IMAGE_SIZES,
     LIMITS,
     STUDIO_BUILTIN_PRESETS,
+    VIDEO_ALIGNED_FRAMES,
+    VIDEO_FPS,
+    VIDEO_FRAME_ALIGN_OFFSET,
+    VIDEO_FRAME_ALIGN_STEP,
+    VIDEO_FRAME_PRESETS,
+    VIDEO_H3_PRECISIONS,
     VIDEO_MODELS,
     VIDEO_OFFLOAD_MODES,
     VIDEO_WORKFLOWS,
 )
 from ..generation.diffusion_estimate import DiffusionEstimate, EstimateInput, estimate
 from ..generation.parameters import normalize_grab, normalize_job, parse_model_link
+from ..generation.video_reference import VIDEO_TASKS
 from ..logs import redact_secrets
 from ..workflows.definitions import STEP_CATALOG
 from ..workflows.video import ffmpeg_available
@@ -57,10 +65,23 @@ def config(s: State) -> responses.StudioConfig:
         "version": release_version(),
         "gpus": GPUS,
         "image_models": IMAGE_MODELS,
+        "image_sizes": IMAGE_SIZES,
         "video_models": VIDEO_MODELS,
         "recent_models": s.studio.recent_models(),
         "video_workflows": VIDEO_WORKFLOWS,
         "video_offload_modes": VIDEO_OFFLOAD_MODES,
+        "video_h3_precisions": VIDEO_H3_PRECISIONS,
+        "video_frame_presets": VIDEO_FRAME_PRESETS,
+        "video_fps": VIDEO_FPS,
+        "video_frame_alignment": {
+            "fps": VIDEO_FPS,
+            "step": VIDEO_FRAME_ALIGN_STEP,
+            "offset": VIDEO_FRAME_ALIGN_OFFSET,
+            "min": VIDEO_ALIGNED_FRAMES[0],
+            "max": VIDEO_ALIGNED_FRAMES[-1],
+            "valid_values": list(VIDEO_ALIGNED_FRAMES),
+        },
+        "video_tasks": list(VIDEO_TASKS),
         "comfy": {
             "templates": COMFY_TEMPLATES,
             "samplers": COMFY_SAMPLERS,
@@ -325,12 +346,14 @@ def colab_complete(body: OAuthCompleteInput, s: State) -> responses.ColabStatus:
         s.log(f"Google Colab 授权异常 ({type(exc).__name__})")
         raise HTTPException(400, "Colab 授权失败，请重新获取授权链接后重试") from exc
     s.studio.resume_queue()
+    s.publish_studio()
     return report
 
 
 @router.post("/colab/auth/logout")
 def colab_logout(s: State) -> responses.Ok:
     s.colab.logout()
+    s.publish_studio()
     return {"ok": True}
 
 
@@ -356,4 +379,5 @@ def hf_token(body: HfTokenInput, s: State) -> responses.TokenState:
         raise ValueError("HF Token 格式不对（应以 hf_ 开头）")
     s.colab.set_hf_token(token)
     s.colab.invalidate_status()
+    s.publish_studio()
     return {"ok": True, "set": bool(token)}

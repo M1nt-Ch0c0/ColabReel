@@ -137,16 +137,14 @@ H="Authorization: Bearer $QP_TOKEN"
 - `POST /api/comfy/presets` body `{"name": "Omni BF16 + Turbo 8步", "template": "qwen-image-2.1", "diffusion": "...", "text_encoder": "...", "vae": "...", "sampler": "euler", "scheduler": "simple", "steps": 8, "cfg": 1.0, "width": 1024, "height": 1536, "loras": [...]}` → 返回 `{"ok": true, "preset": {...}, "presets": [...]}`
 - `DELETE /api/comfy/presets/{preset_id}` → 删除自定义组合方案，返回 `{"ok": true, "presets": [...]}`
 
-### 模型服务商（`/api/llm*`）
+### 实时事件流（`GET /api/events`）
 
-| 方法与路径 | 请求与返回 |
-|---|---|
-| GET `/api/llm` | 返回 `{providers, active}`（所有密钥脱敏，不回显原文） |
-| POST `/api/llm/providers` | 创建或更新服务商（`kind: openai|anthropic|gemini`、`name`、`base_url`、`api_key?`、`models?`、`enhanced_rewrite?`） |
-| DELETE `/api/llm/providers/{provider_id}` | 删除服务商并返回最新 `{providers, active}` |
-| POST `/api/llm/providers/{provider_id}/models` | 从上游服务商拉取可用模型列表并落盘；拉取期间并发修改返回 409 |
-| POST `/api/llm/providers/{provider_id}/test` | 发起真实短对话测试，返回 `{ok, ms, model, error}` |
-| POST `/api/llm/active` | 切换默认改写服务商与模型 `{provider_id, model}` |
+统一的 Server-Sent Events（`text/event-stream`）推送通道，覆盖工作流运行（`run`）、操作账本（`operation`）、提示词提案（`proposal`）、交互提问（`question`）、助手回合与会话（`exchange`）、创作台草稿同步（`composer`）、助手端连接与权限审批（`host`）、工作台与队列状态（`studio`）以及作品库增量变更（`round`）：
+
+- 支持 `Last-Event-ID` 请求头或 `?since=<seq>` 断点补发；游标落后于环形缓冲或超前于当前服务端序号（服务重启）时发送 `event: reset`（`reason: "history_gap" | "queue_overflow" | "server_restarted"`），客户端据此执行一次全量快照拉取。
+- 可选 `?topics=run,operation,...` 按主题过滤；空闲期间每 15 秒发送 `: keepalive` 注释心跳；OpenAPI 中以 `#/components/schemas/StudioSseEvent` 声明事件结构。
+
+> 原直连大模型服务商接口 `/api/llm*` 已永久移除（已登录返回 HTTP 404 `not_found`）。提示词改写（`POST /api/prompt`）与工作台助手统一通过已连接的助手端（`GET /api/workflows/agent/dsh`、`POST /api/workflows/agent/dsh/model`）路由模型。
 
 ### 出口代理线路
 

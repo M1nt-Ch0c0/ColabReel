@@ -1,15 +1,12 @@
-"""Multimodal prompt rewriting, LLM routing, and H3 alignment normalization."""
+"""Multimodal prompt rewriting, pure-DSH LLM routing, and H3 alignment normalization."""
 from __future__ import annotations
 
 import base64
 import io
 import re
-import sys
 from typing import Any
 
 from ..errors import LlmError
-from ..llm import _DEFAULT_CHAT
-from ..logs import redact_secrets
 from ..workflows.prompt_rules import PromptConversation, build_rewrite_prompt, load_h3_guide
 from . import references
 from .catalog import LIMITS
@@ -126,7 +123,7 @@ def clean_rewrite(raw: str) -> str:
     if content.startswith("REFUSED_MINOR"):
         raise ValueError("不能改写涉及未成年人的性内容")
     if not content or rewrite_refused(content):
-        raise RuntimeError("模型没有返回可用的提示词")
+        raise LlmError(502, "模型没有返回可用的提示词", code="model_error")
     # Guard required English MiniMax-H3 alignment headers and normalize localized I2VA headers if emitted.
     if "integrated_multimodal_description:" in content and not content.startswith(
         ("For the target video,", "How the reference pictures align with the target video")
@@ -138,23 +135,6 @@ def clean_rewrite(raw: str) -> str:
             count=1,
         )
     return content[: LIMITS["prompt_max"]]
-
-
-def _invoke_chat(studio, provider, model: str, messages: list[dict], *, temperature: float, max_tokens: int, timeout: int) -> str:
-    # Late-bound lookup preserves test monkeypatches on draw_studio.generation.studio.chat.
-    studio_mod = sys.modules.get("draw_studio.generation.studio")
-    chat_fn = getattr(studio_mod, "chat", _DEFAULT_CHAT) if studio_mod is not None else _DEFAULT_CHAT
-    if chat_fn is _DEFAULT_CHAT:
-        return chat_fn(
-            provider,
-            model,
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
-            route=studio.proxies.snapshot(),
-        )
-    return chat_fn(provider, model, messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
 
 
 def collect_prompt_images(
@@ -196,7 +176,7 @@ def collect_prompt_images(
 
 
 def dsh_routable_model(studio) -> tuple[str, str] | None:
-    if studio.dsh is None:
+    if studio.dsh is None or not getattr(studio.dsh, "connected", False):
         return None
     st = studio.dsh.status(wait=False)
     dm = st.get("default_model") or {}
@@ -205,81 +185,15 @@ def dsh_routable_model(studio) -> tuple[str, str] | None:
     return None
 
 
-def resolve_dsh_selection(studio, dsh_sel: tuple[str, str]) -> tuple[Any | None, str, bool]:
-    dsh_provider, dsh_model = dsh_sel
-    if dsh_provider.startswith("studio-"):
-        try:
-            provider, resolved = studio.llm.resolve(dsh_provider[len("studio-"):], dsh_model)
-            return provider, resolved, False
-        except ValueError:
-            return None, dsh_model, True
-    return None, dsh_model, True
-
-
-def resolve_llm_target(
-    studio,
-    provider_id: str | None = None,
-    model: str | None = None,
-    *,
-    ensure_dsh_on_fallback: bool = True,
-) -> tuple[Any | None, str, bool]:
-    """Resolve (legacy_provider, model, use_dsh) honoring explicit overrides, dsh default, then active."""
-    if provider_id is not None or model is not None:
-        provider, resolved = studio.llm.resolve(provider_id, model)
-        return provider, resolved, False
-    dsh_sel = dsh_routable_model(studio)
-    if dsh_sel:
-        return resolve_dsh_selection(studio, dsh_sel)
-    try:
-        provider, resolved = studio.llm.resolve()
-        return provider, resolved, False
-    except ValueError:
-        if studio.dsh is not None:
-            if not ensure_dsh_on_fallback:
-                return None, "", True
-            try:
-                studio.dsh.ensure_started(timeout=15.0)
-                res_sel = dsh_routable_model(studio)
-            except Exception:
-                res_sel = None
-            if res_sel:
-                return resolve_dsh_selection(studio, res_sel)
-        raise
-
-
-def vision_fallback_error(
-    exc: Exception,
-    *,
-    fallback_provider: Any = None,
-    fallback_model: str = "",
-    fallback_exc: Exception | None = None,
-) -> Exception:
-    safe_exc = redact_secrets(str(exc))
-    if fallback_exc is not None:
-        pname = getattr(fallback_provider, "name", "") or "本地改写模型"
-        safe_fb = redact_secrets(str(fallback_exc))
-        msg = f"当前视觉模型失败（{safe_exc}），回退模型 {pname} / {fallback_model} 也失败（{safe_fb}）"
-        if isinstance(fallback_exc, LlmError):
-            return LlmError(fallback_exc.status, msg)
-        if hasattr(fallback_exc, "code") and hasattr(fallback_exc, "status"):
-            return type(fallback_exc)(
-                fallback_exc.code,
-                status=fallback_exc.status,
-                message=msg,
-                details=getattr(fallback_exc, "details", {}),
-            )
-        return RuntimeError(msg)
-    msg = f"当前视觉模型无法处理附带图片的请求（{safe_exc}），且未配置可用的本地改写模型作为回退"
-    if hasattr(exc, "code") and hasattr(exc, "status"):
-        return type(exc)(
-            exc.code,
-            status=exc.status,
-            message=msg,
-            details={**getattr(exc, "details", {}), "vision_fallback": "unconfigured"},
-        )
-    if isinstance(exc, LlmError):
-        return LlmError(exc.status, msg)
-    return RuntimeError(msg)
+def resolve_llm_target(studio) -> tuple[str, str]:
+    """Resolve active paired host (provider, model), raising structured error codes when unavailable."""
+    dsh = getattr(studio, "dsh", None)
+    if dsh is None or not getattr(dsh, "connected", False):
+        raise LlmError(409, "助手端还没连上", code="host_disconnected", details={"reason": "host_disconnected"})
+    sel = dsh_routable_model(studio)
+    if sel is not None:
+        return sel
+    raise LlmError(400, "还没选对话模型", code="model_unconfigured", details={"reason": "model_unconfigured"})
 
 
 def build_vision_messages(messages: list[dict], images: list[tuple[str, bytes]]) -> list[dict]:
@@ -304,49 +218,13 @@ def write_in_chat(
     guide: str,
     user: str,
     images: list[tuple[str, bytes]],
-    provider,
     model: str,
-    use_dsh: bool,
     *,
     temperature: float,
     max_tokens: int,
     timeout: int,
 ) -> tuple[str, str]:
-    def make_direct(target_provider, target_model: str):
-        def direct(history):
-            content: Any = user
-            if images:
-                content = [{"type": "text", "text": user}]
-                for label, blob in images:
-                    content.extend([
-                        {"type": "text", "text": f"{label}:"},
-                        {"type": "image_url", "image_url": {"url": encode_vision_image(blob)}},
-                    ])
-            messages = [
-                {"role": "system", "content": guide},
-                *({"role": m["role"], "content": m["text"]} for m in history),
-                {"role": "user", "content": content},
-            ]
-            return _invoke_chat(
-                studio, target_provider, target_model, messages,
-                temperature=temperature, max_tokens=max_tokens, timeout=timeout,
-            )
-
-        return direct
-
-    if studio.prompt_turn is None:
-        if provider is None:
-            provider, model = studio.llm.resolve()
-        return make_direct(provider, model)([]), model
-
-    native_provider = None
-    if provider is not None and studio.dsh is not None and studio.dsh.connected:
-        status = studio.dsh.status(wait=False)
-        route = f"studio-{provider.id}"
-        if route in status.get("routable_providers", ()):
-            native_provider = route
-    direct_fn = None if (use_dsh or native_provider) else make_direct(provider, model)
-    try:
+    if studio.prompt_turn is not None:
         return studio.prompt_turn(
             conversation,
             guide,
@@ -354,43 +232,22 @@ def write_in_chat(
             images,
             model,
             timeout=timeout,
-            direct=direct_fn,
-            native_provider=native_provider,
         )
-    except Exception as exc:
-        cancelled = (
-            (conversation.cancel is not None and conversation.cancel.is_set())
-            or getattr(exc, "code", None) == "turn_stopped"
-        )
-        if not images or direct_fn is not None or cancelled or getattr(exc, "code", None) == "busy":
-            raise
-        fb_provider, fb_model = provider, model
-        if fb_provider is None:
-            try:
-                fb_provider, fb_model = studio.llm.resolve()
-            except ValueError as cfg_exc:
-                raise vision_fallback_error(exc) from cfg_exc
-        studio.log(f"DSH 多模态改写失败（{exc}），自动回退到改写模型 {fb_provider.name} / {fb_model}")
-        try:
-            return studio.prompt_turn(
-                conversation,
-                guide,
-                user,
-                images,
-                fb_model,
-                timeout=timeout,
-                direct=make_direct(fb_provider, fb_model),
-                native_provider=None,
-            )
-        except Exception as fb_exc:
-            if (
-                (conversation.cancel is not None and conversation.cancel.is_set())
-                or getattr(fb_exc, "code", None) == "turn_stopped"
-            ):
-                raise
-            raise vision_fallback_error(
-                exc, fallback_provider=fb_provider, fallback_model=fb_model, fallback_exc=fb_exc
-            ) from fb_exc
+    # Fallback for isolated Studio tests without a Runtime prompt_turn binding.
+    messages = [
+        {"role": "system", "content": guide},
+        {"role": "user", "content": user},
+    ]
+    kw: dict[str, Any] = {
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "timeout": timeout,
+        "cancel": getattr(conversation, "cancel", None),
+    }
+    if images:
+        kw["images"] = images
+    res = studio.dsh.complete_llm(messages, **kw)
+    return res["text"], res.get("model") or model
 
 
 def call_llm(
@@ -403,7 +260,7 @@ def call_llm(
     conversation: PromptConversation | None = None,
     images: list[tuple[str, bytes]] = (),
 ) -> tuple[str, str]:
-    provider, model, use_dsh = resolve_llm_target(studio, ensure_dsh_on_fallback=False)
+    _, model = resolve_llm_target(studio)
     img_list = list(images or ())
     if conversation is not None:
         sys_txt = messages[0]["content"] if messages else ""
@@ -414,53 +271,16 @@ def call_llm(
             sys_txt,
             user_txt,
             img_list,
-            provider,
             model,
-            use_dsh,
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
         )
-    has_images = bool(img_list) or any(
-        isinstance(m.get("content"), list)
-        and any(isinstance(part, dict) and part.get("type") == "image_url" for part in m["content"])
-        for m in messages
-    )
-    if use_dsh:
-        try:
-            kw: dict[str, Any] = {"temperature": temperature, "max_tokens": max_tokens, "timeout": timeout}
-            if img_list:
-                kw["images"] = img_list
-            res = studio.dsh.complete_llm(messages, **kw)
-            return res["text"], res["model"]
-        except Exception as exc:
-            if not has_images or getattr(exc, "code", None) in {"turn_stopped", "busy"}:
-                raise
-            try:
-                fb_provider, fb_model = studio.llm.resolve()
-            except ValueError as cfg_exc:
-                raise vision_fallback_error(exc) from cfg_exc
-            studio.log(f"DSH 多模态调用失败（{exc}），自动回退到改写模型 {fb_provider.name} / {fb_model}")
-            fb_messages = build_vision_messages(messages, img_list)
-            try:
-                return (
-                    _invoke_chat(
-                        studio, fb_provider, fb_model, fb_messages,
-                        temperature=temperature, max_tokens=max_tokens, timeout=timeout,
-                    ),
-                    fb_model,
-                )
-            except Exception as fb_exc:
-                raise vision_fallback_error(
-                    exc, fallback_provider=fb_provider, fallback_model=fb_model, fallback_exc=fb_exc
-                ) from fb_exc
-    return (
-        _invoke_chat(
-            studio, provider, model, build_vision_messages(messages, img_list),
-            temperature=temperature, max_tokens=max_tokens, timeout=timeout,
-        ),
-        model,
-    )
+    kw: dict[str, Any] = {"temperature": temperature, "max_tokens": max_tokens, "timeout": timeout}
+    if img_list:
+        kw["images"] = img_list
+    res = studio.dsh.complete_llm(messages, **kw)
+    return res["text"], res.get("model") or model
 
 
 def write_prompt_rich(
@@ -475,14 +295,12 @@ def write_prompt_rich(
     has_last_image: bool = False,
     override_images: list[tuple[str, bytes]] | None = None,
     *,
-    provider_id: str | None = None,
-    model: str | None = None,
     video_task: str | None = None,
     has_image: bool = True,
     conversation: PromptConversation | None = None,
 ) -> dict[str, Any]:
     validate_rewrite_request(text)
-    provider, model, use_dsh = resolve_llm_target(studio, provider_id, model, ensure_dsh_on_fallback=True)
+    _, model = resolve_llm_target(studio)
 
     wf = workflow if workflow in {"t2va", "fl2va", "ref2va"} else "t2va"
     if override_images is not None:
@@ -503,7 +321,6 @@ def write_prompt_rich(
         eff_refs=eff_refs,
         has_last_image=has_last_image,
         video_task=video_task,
-        enhanced_rewrite=bool(provider and provider.enhanced_rewrite),
     )
 
     raw, model = write_in_chat(
@@ -512,9 +329,7 @@ def write_prompt_rich(
         system_prompt,
         user_text,
         attached,
-        provider,
         model,
-        use_dsh,
         temperature=0.4,
         max_tokens=8192,
         timeout=180,
@@ -539,11 +354,9 @@ __all__ = [
     "encode_vision_image",
     "load_h3_guide",
     "minor_sexual_request",
-    "resolve_dsh_selection",
     "resolve_llm_target",
     "rewrite_refused",
     "validate_rewrite_request",
-    "vision_fallback_error",
     "write_in_chat",
     "write_prompt_rich",
 ]

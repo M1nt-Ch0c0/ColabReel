@@ -244,15 +244,15 @@ def test_ws_reconnect_grace_reattaches_and_legacy_timeout_queues_stop(tmp_path):
 
             async def host_blip_and_resume():
                 async with websockets.connect(ws_uri) as ws1:
-                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.3.1"}))
+                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.4.0"}))
                     ack1 = json.loads(await ws1.recv())
-                    assert ack1["ok"] is True and ack1["min_plugin_version"] == "1.3.1"
+                    assert ack1["ok"] is True and ack1["min_plugin_version"] == "1.4.0"
                     req = json.loads(await ws1.recv())
                     req_id = req["req_id"]
                     await ws1.send(json.dumps({"type": "stream", "req_id": req_id, "event": {"type": "text_delta", "text": "前半段"}}))
                 await asyncio.sleep(0.05)
                 async with websockets.connect(ws_uri) as ws2:
-                    await ws2.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.3.1", "active_req_ids": [req_id]}))
+                    await ws2.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.4.0", "active_req_ids": [req_id]}))
                     ack2 = json.loads(await ws2.recv())
                     assert ack2["ok"] is True and ack2["active_turns"][0]["req_id"] == req_id
                     await ws2.send(json.dumps({"type": "stream", "req_id": req_id, "event": {"type": "text_delta", "text": "后半段"}}))
@@ -275,12 +275,12 @@ def test_ws_reconnect_grace_reattaches_and_legacy_timeout_queues_stop(tmp_path):
 
             async def host_drop_then_reconnect():
                 async with websockets.connect(ws_uri) as ws1:
-                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.3.1"}))
+                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.4.0"}))
                     await ws1.recv()
                     await ws1.recv()
                 await asyncio.to_thread(cancelled_done.wait, 2.0)
                 async with websockets.connect(ws_uri) as ws2:
-                    await ws2.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.3.1", "active_req_ids": []}))
+                    await ws2.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.4.0", "active_req_ids": []}))
                     await ws2.recv()
                     msg = json.loads(await asyncio.wait_for(ws2.recv(), timeout=2.0))
                     if msg.get("op") == "stop":
@@ -322,7 +322,7 @@ def test_ws_pending_question_fails_cleanly_and_rotate_blocks_reattach(tmp_path):
 
             async def host_question_then_drop():
                 async with websockets.connect(ws_uri) as ws1:
-                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 5151, "plugin_version": "1.3.1"}))
+                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 5151, "plugin_version": "1.4.0"}))
                     await ws1.recv()
                     req = json.loads(await ws1.recv())
                     await ws1.send(json.dumps({
@@ -352,7 +352,7 @@ def test_ws_pending_question_fails_cleanly_and_rotate_blocks_reattach(tmp_path):
 
             async def host_rotate():
                 async with websockets.connect(ws_uri) as ws1:
-                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 5151, "plugin_version": "1.3.1"}))
+                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 5151, "plugin_version": "1.4.0"}))
                     await ws1.recv()
                     old_req.append(json.loads(await ws1.recv())["req_id"])
                     turn_seen.set()
@@ -367,7 +367,7 @@ def test_ws_pending_question_fails_cleanly_and_rotate_blocks_reattach(tmp_path):
                 assert exc.value.code == "host_disconnected" and exc.value.details.get("reason") == "mid_turn_disconnect"
                 await t
                 async with websockets.connect(ws_uri) as ws2:
-                    await ws2.send(json.dumps({"type": "hello", "token": rt.dsh.bridge_token, "pid": 5151, "plugin_version": "1.3.1", "active_req_ids": old_req}))
+                    await ws2.send(json.dumps({"type": "hello", "token": rt.dsh.bridge_token, "pid": 5151, "plugin_version": "1.4.0", "active_req_ids": old_req}))
                     ack = json.loads(await ws2.recv())
                     assert ack["ok"] is True and "active_turns" not in ack
 
@@ -386,13 +386,13 @@ def test_ws_already_succeeded_turn_survives_socket_replacement(tmp_path):
 
             async def host_finish_then_supersede():
                 async with websockets.connect(ws_uri) as ws1:
-                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 6161, "plugin_version": "1.3.1"}))
+                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 6161, "plugin_version": "1.4.0"}))
                     await ws1.recv()
                     rid = json.loads(await ws1.recv())["req_id"]
                     await ws1.send(json.dumps({"type": "stream", "req_id": rid, "event": {"type": "done", "message": "完整结果"}}))
                     await ws1.send(json.dumps({"type": "response", "req_id": rid, "ok": True}))
                     async with websockets.connect(ws_uri) as ws2:
-                        await ws2.send(json.dumps({"type": "hello", "token": token, "pid": 9999, "plugin_version": "1.3.1"}))
+                        await ws2.send(json.dumps({"type": "hello", "token": token, "pid": 9999, "plugin_version": "1.4.0"}))
                         await ws2.recv()
                         await asyncio.sleep(0.05)
 
@@ -407,8 +407,8 @@ def test_ws_already_succeeded_turn_survives_socket_replacement(tmp_path):
 
 
 def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplog):
-    assert dsh_daemon.is_plugin_outdated("") and dsh_daemon.is_plugin_outdated("1.3.0") and dsh_daemon.is_plugin_outdated("1.3.1-rc.1")
-    assert not dsh_daemon.is_plugin_outdated("1.3.1") and not dsh_daemon.is_plugin_outdated("2.0.0")
+    assert dsh_daemon.is_plugin_outdated("") and dsh_daemon.is_plugin_outdated("1.3.1") and dsh_daemon.is_plugin_outdated("1.4.0-rc.1")
+    assert not dsh_daemon.is_plugin_outdated("1.4.0") and not dsh_daemon.is_plugin_outdated("2.0.0")
     assert not dsh_daemon.is_plugin_outdated("9" * 10000 + ".0.0")
     err_conn = dsh_daemon._turn_error("host_disconnected")
     assert err_conn.details["reason"] == "mid_turn_disconnect" and "没连上" not in err_conn.message
@@ -416,10 +416,10 @@ def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplo
         ed_off = EditorTools(rt, {"topic": "", "workflow": _wf()}, scope="wr_" + "1" * 32)
         ev_off = asyncio.run(_collect_turn(ed_off, "hi", None, None, "6" * 32))
         assert ev_off[-1]["code"] == "host_disconnected" and ev_off[-1]["reason"] == "host_disconnected"
-        with caplog.at_level("WARNING"), stateful_model(tmp_path, runtime=rt) as _:
+        with caplog.at_level("WARNING"), stateful_model(tmp_path, runtime=rt, plugin_version="1.3.0") as _:
             st = rt.dsh.status(wait=False)
-            assert st["plugin_outdated"] is True and st["min_plugin_version"] == "1.3.1"
-            assert any("1.3.1" in rec.message for rec in caplog.records)
+            assert st["plugin_outdated"] is True and st["min_plugin_version"] == "1.4.0"
+            assert any("1.4.0" in rec.message for rec in caplog.records)
         # #111-be: Aborted turn preserves recoverable staged workflow edits + base_revision on AgentEventError & timeline.
         run = rt.workflows.create_run({"topic": "原题", "workflow": _wf("原名")})
         stale_rev = editor_revision(run)

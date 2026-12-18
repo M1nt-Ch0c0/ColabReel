@@ -269,6 +269,8 @@ def grab_worker(
             if hasattr(studio.colab, "set_grab_state"):
                 studio.colab.set_grab_state(grabbing=False)
             studio._wake_runner_locked()
+        if hasattr(studio, "notify_state_changed"):
+            studio.notify_state_changed()
 
 
 def legacy_job_session(studio, p: dict, cancel_check: Callable[[], bool]):
@@ -457,6 +459,8 @@ def finish_release_all(studio) -> None:
         with studio._work:
             studio._releasing_all = False
             studio._wake_runner_locked()
+        if hasattr(studio, "notify_state_changed"):
+            studio.notify_state_changed()
 
 
 def start_release_all(studio) -> bool:

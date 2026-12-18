@@ -105,7 +105,7 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
 
   const routableSet = useMemo(() => new Set(dsh?.routable_providers ?? []), [dsh?.routable_providers])
   const groups = useMemo(
-    () => (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && !g.id.startsWith('studio-') && g.models.length > 0),
+    () => (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0),
     [dsh?.groups, routableSet],
   )
 
@@ -196,7 +196,7 @@ export function ModelPicker({ dsh, open, onOpenChange, initialQuery = '', onOpen
     setSwitchingKey(key)
     try {
       const next = await api.wf.selectDshModel(opt.provider, opt.model)
-      useStore.getState().setDshStatus(next, 'dsh')
+      useStore.getState().setDshStatus(next)
       toast(C.agent.model.switched(`${opt.providerName} · ${opt.label}`), 'ok')
       closeAndRestoreFocus()
     } catch (err) {

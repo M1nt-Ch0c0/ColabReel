@@ -19,7 +19,6 @@ import type {
   GeneratePayload,
   GenerationCompute,
   GrabOptions,
-  LlmProviderBody,
   Lora,
   LoraTarget,
   Operation,
@@ -467,20 +466,6 @@ export const api = {
       body: { ...target, loras } as unknown as S['LoraCheckInput'],
     }),
   saveLora: (row: Lora) => json('post', '/api/loras/recent', { body: row }),
-
-  llm: {
-    get: () => json('get', '/api/llm'),
-    save: (b: LlmProviderBody) => json('post', '/api/llm/providers', { body: b }),
-    remove: (id: string) =>
-      json('delete', '/api/llm/providers/{provider_id}', { path: { provider_id: id } }),
-    test: (id: string, model?: string) =>
-      json('post', '/api/llm/providers/{provider_id}/test', {
-        path: { provider_id: id },
-        body: { model },
-      }),
-    setActive: (provider_id: string, model: string) =>
-      json('post', '/api/llm/active', { body: { provider_id, model } }),
-  },
 
   colab: {
     status: () => json('get', '/api/colab/status'),

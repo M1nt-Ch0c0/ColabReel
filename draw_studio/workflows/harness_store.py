@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS operations (
     executor_ids_json TEXT NOT NULL, result_json TEXT NOT NULL, error_code TEXT, error_detail TEXT,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
     cancel_reason TEXT, retry_once INTEGER NOT NULL DEFAULT 0,
+    inputs_pruned INTEGER NOT NULL DEFAULT 0,
     UNIQUE(scope_key, tool, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS operations_scope ON operations (scope_key, created_at DESC);
@@ -312,7 +313,12 @@ class HarnessStore:
             self._ensure_columns("operations", {
                 "cancel_reason": "TEXT",
                 "retry_once": "INTEGER NOT NULL DEFAULT 0",
+                "inputs_pruned": "INTEGER NOT NULL DEFAULT 0",
             })
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS operations_inputs_pruned "
+                "ON operations (inputs_pruned, state, updated_at)"
+            )
             self._ensure_columns("operation_items", {
                 "error_detail": "TEXT",
                 "retry_count": "INTEGER NOT NULL DEFAULT 0",
@@ -542,18 +548,29 @@ class HarnessStore:
         return (self.root / "workflows" / "runs" / key / "run.json").is_file()
 
     @staticmethod
-    def _clean_operation_binaries(folder: Path) -> int:
+    def _clean_operation_binaries(folder: Path) -> tuple[int, bool]:
         removed = 0
+        remaining = False
         try:
             if not folder.is_dir():
-                return 0
+                return 0, False
             for path in folder.iterdir():
                 if path.suffix in (".bin", ".mp4"):
-                    path.unlink(missing_ok=True)
-                    removed += 1
+                    try:
+                        path.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        remaining = True
         except OSError:
-            pass
-        return removed
+            return removed, True
+        return removed, remaining
+
+    def mark_inputs_pruned(self, operation_id: str, value: int = 1) -> None:
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE operations SET inputs_pruned = ? WHERE operation_id = ?",
+                (int(value), operation_id),
+            )
 
     def prune_expired(
         self,
@@ -563,7 +580,13 @@ class HarnessStore:
         prune_history: bool = False,
         now: int | None = None,
     ) -> dict[str, int]:
-        """Run retention cleanup across transient records and (only when `prune_history=True`) historical ops/sessions."""
+        """Run retention cleanup.
+
+        Always reclaims transient records, stale >7d awaiting_approval states,
+        heavy frozen binaries (.bin/.mp4) for eligible terminal/expired ops, and
+        orphan input directories. Deletes historical SQLite rows (operations,
+        sessions, composers) only when ``prune_history=True``.
+        """
         now_ts = int(time.time()) if now is None else int(now)
         active_set = {k for k in active_keys if k}
         saved_run_fn = is_saved_run or self._default_saved_run
@@ -614,40 +637,43 @@ class HarnessStore:
             ).rowcount
             counts["telemetry"] = deleted_tel_age + deleted_tel_cap
 
-            if prune_history:
-                # 1. Expire stale awaiting_approval operations (>7d) with no active/unknown child items.
-                stale_awaiting = db.execute(
-                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
-                       WHERE o.state = 'awaiting_approval'
-                         AND o.updated_at < ?
-                         AND NOT EXISTS (
-                             SELECT 1 FROM operation_items i
-                             WHERE i.operation_id = o.operation_id
-                               AND i.state IN ('queued', 'running', 'unknown')
-                         )
-                       LIMIT ?""",
-                    (now_ts - AWAITING_OP_TTL, _GC_BATCH_LIMIT),
-                ).fetchall()
-                for row in stale_awaiting:
-                    op_id = row["operation_id"]
-                    db.execute(
-                        """UPDATE operation_items SET state = 'canceled', updated_at = ?
-                           WHERE operation_id = ? AND state = 'awaiting_approval'""",
-                        (now_ts, op_id),
-                    )
-                    db.execute(
-                        """UPDATE operations
-                           SET state = 'canceled',
-                               cancel_reason = COALESCE(cancel_reason, 'expired'),
-                               updated_at = ?
-                           WHERE operation_id = ?""",
-                        (now_ts, op_id),
-                    )
-                    # Never delete frozen binaries for legacy records lacking SHA-256 digests.
-                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
-                        clean_binary_ops.append(op_id)
-                counts["expired_awaiting_ops"] = len(stale_awaiting)
+            # 1. Always expire stale awaiting_approval operations (>7d) with no active/unknown child items
+            # (transitions state to canceled and reclaims heavy binaries while keeping SQLite history rows intact).
+            stale_awaiting = db.execute(
+                """SELECT o.operation_id, o.frozen_refs_json FROM operations o
+                   WHERE o.state = 'awaiting_approval'
+                     AND o.updated_at < ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM operation_items i
+                         WHERE i.operation_id = o.operation_id
+                           AND i.state IN ('queued', 'running', 'unknown')
+                     )
+                   ORDER BY o.updated_at ASC
+                   LIMIT ?""",
+                (now_ts - AWAITING_OP_TTL, _GC_BATCH_LIMIT),
+            ).fetchall()
+            for row in stale_awaiting:
+                op_id = row["operation_id"]
+                db.execute(
+                    """UPDATE operation_items SET state = 'canceled', updated_at = ?
+                       WHERE operation_id = ? AND state = 'awaiting_approval'""",
+                    (now_ts, op_id),
+                )
+                has_digests = _frozen_has_complete_digests(row["frozen_refs_json"])
+                db.execute(
+                    """UPDATE operations
+                       SET state = 'canceled',
+                           cancel_reason = COALESCE(cancel_reason, 'expired'),
+                           updated_at = ?,
+                           inputs_pruned = CASE WHEN ? THEN inputs_pruned ELSE 2 END
+                       WHERE operation_id = ?""",
+                    (now_ts, int(has_digests), op_id),
+                )
+                if has_digests:
+                    clean_binary_ops.append(op_id)
+            counts["expired_awaiting_ops"] = len(stale_awaiting)
 
+            if prune_history:
                 # 2. Identify terminal operations (>30d) with zero active/unknown/awaiting children for full purge.
                 purge_rows = [
                     row["operation_id"]
@@ -660,6 +686,7 @@ class HarnessStore:
                                  WHERE i.operation_id = o.operation_id
                                    AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
                              )
+                           ORDER BY o.updated_at ASC
                            LIMIT ?""",
                         (now_ts - TERMINAL_OP_TTL, _GC_BATCH_LIMIT),
                     ).fetchall()
@@ -669,26 +696,6 @@ class HarnessStore:
                     db.execute("DELETE FROM operations WHERE operation_id = ?", (op_id,))
                     purge_op_dirs.append(op_id)
                 counts["purged_operations"] = len(purge_rows)
-
-                # 3. Identify remaining terminal operations eligible for heavy binary cleanup
-                # (done immediately; failed/canceled/partial >7d), skipping legacy records without digests.
-                binary_rows = db.execute(
-                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
-                       WHERE (
-                           o.state = 'done'
-                           OR (o.state IN ('failed', 'canceled', 'partial') AND o.updated_at < ?)
-                       )
-                         AND NOT EXISTS (
-                             SELECT 1 FROM operation_items i
-                             WHERE i.operation_id = o.operation_id
-                               AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
-                         )
-                       LIMIT ?""",
-                    (now_ts - FAILED_INPUT_TTL, _GC_BATCH_LIMIT),
-                ).fetchall()
-                for row in binary_rows:
-                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
-                        clean_binary_ops.append(row["operation_id"])
 
                 # 4. Prune inactive orphan draft sessions (7d) & inactive orphan sessions (30d),
                 # always protecting active_keys, selected/active sessions, saved runs, ops, and undelivered composer patches.
@@ -762,12 +769,82 @@ class HarnessStore:
             }
 
         # Post-commit filesystem cleanup (never while holding SQLite lock).
+        purged_set = set(purge_op_dirs)
         for op_id in dict.fromkeys(purge_op_dirs):
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
+
+        # 3. Always reclaim heavy frozen binaries (.bin/.mp4) in bounded batches using inputs_pruned + ORDER BY
+        # so already-cleaned `done` operations can never starve older `failed`/`canceled`/`partial` operations.
+        expired_to_mark: list[str] = []
         for op_id in dict.fromkeys(clean_binary_ops):
-            if op_id not in purge_op_dirs:
-                if self._clean_operation_binaries(self.inputs_dir / op_id):
+            if op_id in purged_set:
+                continue
+            removed, remaining = self._clean_operation_binaries(self.inputs_dir / op_id)
+            if removed:
+                counts["cleaned_binary_ops"] += 1
+            if not remaining:
+                expired_to_mark.append(op_id)
+        if expired_to_mark:
+            with self.transaction() as db:
+                db.executemany(
+                    """UPDATE operations SET inputs_pruned = 1
+                       WHERE operation_id = ? AND state IN ('done', 'failed', 'canceled', 'partial')""",
+                    ((op_id,) for op_id in expired_to_mark),
+                )
+
+        max_binary_batches = 20
+        for _ in range(max_binary_batches):
+            with self.transaction() as db:
+                binary_rows = db.execute(
+                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
+                       WHERE o.inputs_pruned = 0
+                         AND (
+                             o.state = 'done'
+                             OR (o.state IN ('failed', 'canceled', 'partial') AND o.updated_at < ?)
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM operation_items i
+                             WHERE i.operation_id = o.operation_id
+                               AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
+                         )
+                       ORDER BY o.updated_at ASC
+                       LIMIT ?""",
+                    (now_ts - FAILED_INPUT_TTL, _GC_BATCH_LIMIT),
+                ).fetchall()
+                legacy_ids: list[str] = []
+                batch_clean: list[str] = []
+                for row in binary_rows:
+                    op_id = row["operation_id"]
+                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
+                        batch_clean.append(op_id)
+                    else:
+                        legacy_ids.append(op_id)
+                if legacy_ids:
+                    db.executemany(
+                        "UPDATE operations SET inputs_pruned = 2 WHERE operation_id = ?",
+                        ((op_id,) for op_id in legacy_ids),
+                    )
+            if not binary_rows:
+                break
+            cleaned_ids: list[str] = []
+            for op_id in batch_clean:
+                if op_id in purged_set:
+                    continue
+                removed, remaining = self._clean_operation_binaries(self.inputs_dir / op_id)
+                if removed:
                     counts["cleaned_binary_ops"] += 1
+                if not remaining:
+                    cleaned_ids.append(op_id)
+            if cleaned_ids:
+                with self.transaction() as db:
+                    db.executemany(
+                        """UPDATE operations SET inputs_pruned = 1
+                           WHERE operation_id = ? AND state IN ('done', 'failed', 'canceled', 'partial')""",
+                        ((op_id,) for op_id in cleaned_ids),
+                    )
+            if len(binary_rows) < _GC_BATCH_LIMIT or (not cleaned_ids and not legacy_ids):
+                break
+
         if self.inputs_dir.is_dir():
             candidates: list[Path] = []
             for entry in list(self.inputs_dir.iterdir()):
@@ -809,14 +886,17 @@ class HarnessStore:
 
     def telemetry(self):
         with self.transaction() as db:
-            rows = db.execute("""SELECT tool_name, ok, error_code, retry_in_turn, latency_ms, cache_hit_tokens,
+            rows = db.execute("""SELECT tool_name, op, ok, error_code, retry_in_turn, latency_ms, cache_hit_tokens,
                                cache_miss_tokens, proposal_outcome FROM tool_telemetry WHERE created_at >= ?
                                ORDER BY id DESC LIMIT ?""", (int(time.time()) - TELEMETRY_TTL, TELEMETRY_MAX)).fetchall()
         tool_rows = [row for row in rows if row["tool_name"] != "_turn"]
         groups = defaultdict(list)
+        op_groups = defaultdict(list)
         errors, outcomes = Counter(), Counter()
         for row in tool_rows:
             groups[row["tool_name"]].append(row)
+            op_key = f"{row['tool_name']}:{row['op']}" if row["op"] else row["tool_name"]
+            op_groups[op_key].append(row)
             if row["error_code"]:
                 errors[row["error_code"]] += 1
             if row["proposal_outcome"]:
@@ -831,10 +911,16 @@ class HarnessStore:
                     "retries": sum(entry["retry_in_turn"] for entry in records)}
         adopted = outcomes["applied"] + outcomes["undone"]
         decided = adopted + outcomes["rejected"]
-        return {**summary(tool_rows), "by_tool": {name: summary(group) for name, group in sorted(groups.items())},
-                "by_error": dict(errors), "cache_hit_tokens": sum(row["cache_hit_tokens"] for row in rows),
-                "cache_miss_tokens": sum(row["cache_miss_tokens"] for row in rows), "proposal_outcomes": dict(outcomes),
-                "proposal_adoption_rate": adopted / decided if decided else 0}
+        return {
+            **summary(tool_rows),
+            "by_tool": {name: summary(group) for name, group in sorted(groups.items())},
+            "by_tool_op": {key: summary(group) for key, group in sorted(op_groups.items())},
+            "by_error": dict(errors),
+            "cache_hit_tokens": sum(row["cache_hit_tokens"] for row in rows),
+            "cache_miss_tokens": sum(row["cache_miss_tokens"] for row in rows),
+            "proposal_outcomes": dict(outcomes),
+            "proposal_adoption_rate": adopted / decided if decided else 0,
+        }
 
     @staticmethod
     def _iso_now() -> str:

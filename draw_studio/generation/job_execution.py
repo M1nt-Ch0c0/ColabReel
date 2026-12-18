@@ -121,6 +121,8 @@ def set_stage(studio, job: dict, stage: str) -> None:
         job["stage"] = stage
         job["progress"] = None
         update_running_phase_locked(studio)
+    if hasattr(studio, "notify_state_changed"):
+        studio.notify_state_changed()
 
 
 def start_job_locked(studio, job: dict, session: SessionState | None = None, error: str = "") -> None:
@@ -227,6 +229,8 @@ def job_worker(studio, job: dict, session: SessionState | None, error: str) -> N
             queue_state.cleanup_job_refs_best_effort(studio, [evicted_id])
         if pending_cb is not None:
             queue_state.dispatch_job_finished(studio, [pending_cb])
+        if hasattr(studio, "notify_state_changed"):
+            studio.notify_state_changed()
 
 
 def _query_held_gpu_sessions(studio) -> dict:

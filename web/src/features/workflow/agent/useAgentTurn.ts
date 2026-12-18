@@ -234,7 +234,7 @@ export function useAgentTurn({
         composer: base.workspace ? assistantComposerContext() : undefined,
         composer_client: base.workspace ? composerClient : undefined,
       }, active.controller.signal, event => {
-        if (event.type === 'session' && event.key && event.title) {
+        if (event.type === 'session_updated' && event.key && event.title) {
           upsertSession({ key: event.key, title: event.title })
         }
         if (event.type === 'tool' && (event.refresh_library || event.created_run_id)) {

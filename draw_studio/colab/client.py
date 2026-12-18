@@ -994,6 +994,39 @@ class ColabBackend:
             drained = False
         return drained
 
+    def cached_status_report(self) -> dict:
+        """Return the latest in-memory Colab status snapshot without triggering network/background refreshes."""
+        if not self.has_credentials():
+            return dict(self._unauthed_report())
+        with self._status_lock:
+            cached = self._status_cache
+            in_flight = self._refresh_in_flight
+        if cached is not None and cached.get("authed"):
+            out = dict(cached)
+            out["hf_token_set"] = bool(self.get_hf_token())
+            out["gpu_health"] = self.gpu_health_snapshot()
+            out["refreshing"] = in_flight
+            out.update(self._grab_snapshot())
+            return out
+        return self._unauthed_report() if not self.has_credentials() else {
+            "authed": True,
+            "ok": False,
+            "email": "",
+            "balance": None,
+            "rate_per_hour": None,
+            "checked_at": None,
+            "assignments_count": 0,
+            "sessions": [],
+            "any_running": False,
+            "eligible_gpus": [],
+            "eligible_tpus": [],
+            "gpu_health": self.gpu_health_snapshot(),
+            "hf_token_set": bool(self.get_hf_token()),
+            "refreshing": in_flight,
+            "error": "",
+            **self._grab_snapshot(),
+        }
+
     def status_report(self, force: bool = False, blocking: bool = True) -> dict:
         if not self.has_credentials():
             report = self._unauthed_report()

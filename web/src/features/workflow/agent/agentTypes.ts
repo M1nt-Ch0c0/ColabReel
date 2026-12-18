@@ -79,7 +79,7 @@ export interface ExchangeError {
 export interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments' | 'questions'> {
   state: 'working' | 'done' | 'error' | 'stopped' | 'stale'
   attachments?: ChatImage[]
-  command?: AgentCommandCall
+  command?: AgentCommandCall | null
   fresh?: boolean
   staleDismissed?: boolean
   dismissedProposalIds?: string[]

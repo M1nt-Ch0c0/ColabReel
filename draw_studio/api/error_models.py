@@ -85,6 +85,7 @@ class ErrorDetails(BaseModel):
     fields: list[str] | None = None
     reason: str | None = None
     hint: str | None = None
+    next_step: str | None = None
     limit_bytes: int | None = None
     current_revision: str | None = None
     conflicts: list[dict[str, Any]] | None = None
