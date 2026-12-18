@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../../api/client'
+import { useStudioEvent, useStudioReset } from '../../../api/events'
 import type { Operation } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import { operationActive, operationNeedsAttention, operationReconciling } from '../OperationCard'
 import { exchangeOperationIds, reconcileOperations } from './agentHistory'
 import type { Exchange, PreviewState } from './agentTypes'
-
-const RECONCILE_BACKOFF = [1500, 3000, 6000, 12000] as const
 
 interface UseAgentOperationsArgs {
   activeKey: string
@@ -30,14 +29,20 @@ export function useAgentOperations({
   const operationRef = useRef<Operation[]>([])
   const operationVersion = useRef(0)
   const lastRevisionRef = useRef<string | null>(null)
+  const fetchSeqRef = useRef(0)
   const [pinnedBottomIds, setPinnedBottomIds] = useState<ReadonlySet<string>>(() => new Set())
   const [syncStalled, setSyncStalled] = useState(false)
   const [syncNonce, setSyncNonce] = useState(0)
 
-  const rememberOperations = useCallback((incoming: Operation[], polled = false, revision?: string | null) => {
+  const rememberOperations = useCallback((
+    incoming: Operation[],
+    polled = false,
+    revision?: string | null,
+    notifyBackground = polled,
+  ) => {
     if (polled && revision && revision === lastRevisionRef.current) return
     const previous = operationRef.current
-    if (polled && !shownRef.current.open) {
+    if (notifyBackground && !shownRef.current.open) {
       for (const op of incoming) {
         const before = previous.find(item => item.operation_id === op.operation_id)
         if (!before || !operationActive(before.state)) continue
@@ -62,6 +67,8 @@ export function useAgentOperations({
     operationRef.current = []
     operationVersion.current++
     lastRevisionRef.current = null
+    fetchSeqRef.current++
+    setSyncStalled(false)
     setPinnedBottomIds(prev => (prev.size ? new Set() : prev))
   }, [])
 
@@ -90,53 +97,46 @@ export function useAgentOperations({
     setSyncNonce(n => n + 1)
   }, [])
 
-  const watching = operations.some(op => operationActive(op.state))
-  const hasAwaiting = open && operations.some(op => op.state === 'awaiting_approval')
-  const reconciling = open && !watching && operations.some(operationReconciling)
+  const loadOnce = useCallback(async () => {
+    if (!activeKey || resolvedScope !== scopeKey) return
+    const req = ++fetchSeqRef.current
+    const ver = operationVersion.current
+    setSyncStalled(false)
+    try {
+      const result = await api.wf.operations(activeKey)
+      if (req !== fetchSeqRef.current) return
+      if (ver !== operationVersion.current) {
+        // Newer SSE/local update landed while GET was in flight; merge conservatively without overwriting.
+        rememberOperations(result.operations, false, undefined, false)
+        return
+      }
+      rememberOperations(result.operations, true, result.revision, true)
+      setSyncStalled(result.operations.some(operationReconciling))
+    } catch {
+      if (req === fetchSeqRef.current) setSyncStalled(true)
+    }
+  }, [activeKey, rememberOperations, resolvedScope, scopeKey])
 
+  // One-shot initial load and explicit manual sync / auth transition calibration (no periodic polling).
   useEffect(() => {
     if (!activeKey || resolvedScope !== scopeKey) return
-    let active = true
-    let timer = 0
-    let reconcileAttempt = 0
+    void loadOnce()
+  }, [activeKey, scopeKey, resolvedScope, colabAuthed, syncNonce, loadOnce])
+
+  const sseEnabled = !!activeKey && resolvedScope === scopeKey
+  useStudioEvent('operation', frame => {
+    const op = frame.data
+    const tracked = op.scope_key === activeKey
+      || operationRef.current.some(item => item.operation_id === op.operation_id)
+    if (!tracked) return
     setSyncStalled(false)
+    rememberOperations([op], false, undefined, true)
+  }, sseEnabled)
 
-    async function poll() {
-      const ver = operationVersion.current
-      try {
-        const result = await api.wf.operations(activeKey)
-        if (!active) return
-        if (ver !== operationVersion.current) {
-          timer = window.setTimeout(() => void poll(), 0)
-          return
-        }
-        rememberOperations(result.operations, true, result.revision)
-      } catch {
-        /* The next poll will reload the ledger. */
-      }
-      if (!active) return
-      if (operationRef.current.some(op => operationActive(op.state))) {
-        reconcileAttempt = 0
-        setSyncStalled(false)
-        timer = window.setTimeout(() => void poll(), 1200)
-      } else if (open && operationRef.current.some(operationReconciling)) {
-        const delay = RECONCILE_BACKOFF[reconcileAttempt++]
-        if (delay !== undefined) timer = window.setTimeout(() => void poll(), delay)
-        else setSyncStalled(true)
-      } else if (open && operationRef.current.some(op => op.state === 'awaiting_approval')) {
-        setSyncStalled(false)
-        timer = window.setTimeout(() => void poll(), 4000)
-      } else {
-        setSyncStalled(false)
-      }
-    }
-
-    void poll()
-    return () => {
-      active = false
-      clearTimeout(timer)
-    }
-  }, [activeKey, scopeKey, resolvedScope, open, watching, hasAwaiting, reconciling, colabAuthed, syncNonce, rememberOperations])
+  useStudioReset(() => {
+    lastRevisionRef.current = null
+    void loadOnce()
+  }, sseEnabled)
 
   useEffect(() => {
     if (!open) {

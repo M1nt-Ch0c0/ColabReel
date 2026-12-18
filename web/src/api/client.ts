@@ -1,6 +1,7 @@
 // 唯一的网络出口。组件只调用 api.xxx()，不直接 fetch，全部走同源 /api/*。
 import type { components, paths } from './schema'
 import type {
+  AgentDoneEvent,
   AgentEvent,
   AgentSettingsPatch,
   AgentTurnBody,
@@ -10,6 +11,7 @@ import type {
   ComposerPatch,
   ComposerPrompt,
   ComposerSync,
+  ConversationTimeline,
   CreateRunBody,
   CreateSessionBody,
   CropBox,
@@ -28,7 +30,6 @@ import type {
   RewriteBody,
   RewriteInput,
   Round,
-  SavedAgentExchange,
   ShotEdit,
   ShotWriteResult,
   StudioPresetBody,
@@ -47,6 +48,10 @@ type Verb = 'get' | 'post' | 'patch' | 'delete'
 type Method<P extends Route> = {
   [M in Extract<keyof paths[P], Verb>]: NonNullable<paths[P][M]> extends never ? never : M
 }[Extract<keyof paths[P], Verb>]
+
+type GetRoute = {
+  [P in Route]: 'get' extends Method<P> ? P : never
+}[Route]
 
 type Op<P extends Route, M extends Method<P>> = NonNullable<paths[P][M]>
 
@@ -82,6 +87,10 @@ type JsonResult<O> = O extends { responses: infer R }
 
 type PathOpt<O> = [PathParams<O>] extends [never] ? { path?: never } : { path: PathParams<O> }
 type QueryOpt<O> = [QueryParams<O>] extends [never] ? { query?: never } : { query?: QueryParams<O> }
+type CacheBustQuery = { v?: number | string; t?: number | string }
+type MediaQueryOpt<O> = [QueryParams<O>] extends [never]
+  ? { query?: CacheBustQuery }
+  : { query?: QueryParams<O> & CacheBustQuery }
 type BodyOpt<O> = [JsonBody<O>] extends [never]
   ? { body?: never }
   : BodyRequired<O> extends true
@@ -90,8 +99,10 @@ type BodyOpt<O> = [JsonBody<O>] extends [never]
 
 type JsonOptions<O> = PathOpt<O> & QueryOpt<O> & BodyOpt<O> & { signal?: AbortSignal }
 type UploadOptions<O> = PathOpt<O> & QueryOpt<O> & { body: Blob; signal?: AbortSignal }
+type MediaOptions<O> = PathOpt<O> & MediaQueryOpt<O>
 
 type NeedsOptions<O> = [PathParams<O>] extends [never] ? (BodyRequired<O> extends true ? true : false) : true
+type NeedsMediaOptions<O> = [PathParams<O>] extends [never] ? false : true
 
 const STATUS_FALLBACK_CODE: Record<number, ErrorCode> = {
   400: 'invalid_argument',
@@ -139,12 +150,32 @@ export class TransportError extends ApiError {
   }
 }
 
-export const promptChatEvent = 'colabreel:prompt-chat'
+type PromptChatHandler = (finished: boolean) => string | undefined
+const promptChatHandlers = new Map<string, Set<PromptChatHandler>>()
 
-export function showPromptChat(scope: string, finished = false) {
-  const detail: { scope: string; finished: boolean; key?: string } = { scope, finished }
-  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(promptChatEvent, { detail }))
-  return detail.key
+export function registerPromptChatHandler(scope: string, handler: PromptChatHandler): () => void {
+  if (!scope) return () => {}
+  let set = promptChatHandlers.get(scope)
+  if (!set) {
+    set = new Set()
+    promptChatHandlers.set(scope, set)
+  }
+  set.add(handler)
+  return () => {
+    set?.delete(handler)
+    if (set && set.size === 0) promptChatHandlers.delete(scope)
+  }
+}
+
+export function showPromptChat(scope: string, finished = false): string | undefined {
+  const handlers = promptChatHandlers.get(scope)
+  if (!handlers?.size) return undefined
+  let resolvedKey: string | undefined
+  for (const handler of [...handlers]) {
+    const key = handler(finished)
+    if (key && !resolvedKey) resolvedKey = key
+  }
+  return resolvedKey
 }
 
 async function inPromptChat<T>(scope: string | null | undefined, submit: (key?: string) => Promise<T>): Promise<T> {
@@ -160,9 +191,20 @@ async function inPromptChat<T>(scope: string | null | undefined, submit: (key?: 
 const BASE = ''
 const enc = encodeURIComponent
 
-function redirectToLoginOn401(relPath: string): void {
+const unauthorizedHandlers = new Set<() => void>()
+
+export function registerUnauthorizedHandler(handler: () => void): () => void {
+  unauthorizedHandlers.add(handler)
+  return () => { unauthorizedHandlers.delete(handler) }
+}
+
+export function redirectToLoginOn401(relPath = ''): void {
+  if (relPath === 'api/login') return
+  for (const handler of [...unauthorizedHandlers]) {
+    try { handler() } catch { /* isolate handler errors */ }
+  }
   if (typeof location === 'undefined') return
-  if (relPath === 'api/login' || location.hash.startsWith('#login?')) return
+  if (location.hash.startsWith('#login?')) return
   const view = new URLSearchParams(location.hash.slice(1))
   location.hash = view.has('monitor') ? 'login?' + view.toString() : 'login'
 }
@@ -178,7 +220,7 @@ function toApiError(status: number, data: unknown): ApiError {
   return new ApiError(status, message, code, details)
 }
 
-function buildUrl(
+export function buildUrl(
   route: string,
   pathParams?: Record<string, unknown>,
   queryParams?: Record<string, unknown>,
@@ -276,20 +318,30 @@ export function upload<P extends Route, M extends Method<P>>(
   return rawRequest(method.toUpperCase(), relUrl, opts.body, opts.signal) as Promise<JsonResult<Op<P, M>>>
 }
 
-export function mediaUrl<P extends Route>(
+type GetOp<P extends GetRoute> = NonNullable<paths[P]['get']>
+
+export function mediaUrl<P extends GetRoute>(
   route: P,
-  options?: { path?: Record<string, unknown>; query?: Record<string, unknown> },
+  ...args: NeedsMediaOptions<GetOp<P>> extends true
+    ? [options: MediaOptions<GetOp<P>>]
+    : [options?: MediaOptions<GetOp<P>>]
 ): string {
-  return buildUrl(route, options?.path, options?.query)
+  const opts = (args[0] ?? {}) as { path?: Record<string, unknown>; query?: Record<string, unknown> }
+  return buildUrl(route, opts.path, opts.query)
+}
+
+function isAgentEventFrame(value: unknown): value is AgentEvent {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    && typeof (value as { type?: unknown }).type === 'string'
 }
 
 async function ndjsonTurn(
   body: AgentTurnBody,
   signal: AbortSignal,
   receive: (event: AgentEvent) => void,
-) {
+): Promise<AgentDoneEvent> {
   const relPath = buildUrl('/api/workflows/agent/turn')
-  function consume(event: AgentEvent) {
+  function consume(event: AgentEvent): AgentDoneEvent | undefined {
     if (event.type === 'error') {
       receive(event)
       throw new ApiError(200, event.message, event.code, event.reason ? { reason: event.reason } : {})
@@ -329,13 +381,16 @@ async function ndjsonTurn(
       buffer = chunk.done ? '' : (lines.pop() ?? '')
       for (const line of lines) {
         if (!line.trim()) continue
-        let event: AgentEvent
+        let parsed: unknown
         try {
-          event = JSON.parse(line)
+          parsed = JSON.parse(line)
         } catch (err) {
           throw new TransportError(res.status, 'Invalid NDJSON event', err)
         }
-        const done = consume(event)
+        if (!isAgentEventFrame(parsed)) {
+          throw new TransportError(res.status, 'Invalid NDJSON event payload')
+        }
+        const done = consume(parsed)
         if (done) return done
       }
       if (chunk.done) break
@@ -344,6 +399,10 @@ async function ndjsonTurn(
     await reader.cancel().catch(() => {})
   }
   throw new TransportError(0, 'The stream ended before a result')
+}
+
+export type ComposerSyncResponse = Omit<S['ComposerSyncResult'], 'patch'> & {
+  patch?: ComposerPatch & { revision: string }
 }
 
 /** 媒体地址 */
@@ -359,7 +418,7 @@ export const media = {
       ? mediaUrl('/api/rounds/{rid}/thumb', { path: { rid: r.id }, query: { v: r.mtime } })
       : mediaUrl('/api/rounds/{rid}', { path: { rid: r.id } }),
   download: (id: string) =>
-    mediaUrl('/api/rounds/{rid}', { path: { rid: id }, query: { download: 1 } }),
+    mediaUrl('/api/rounds/{rid}', { path: { rid: id }, query: { download: true } }),
   trashThumb: (r: Round) =>
     r.has_thumb
       ? mediaUrl('/api/trash/{rid}/thumb', { path: { rid: r.id } })
@@ -377,7 +436,7 @@ export const media = {
   assetThumb: (runId: string, f: string) =>
     mediaUrl('/api/workflows/runs/{run_id}/assets/{filename}', {
       path: { run_id: runId, filename: f },
-      query: { thumb: 1 },
+      query: { thumb: true },
     }),
 }
 
@@ -388,8 +447,7 @@ export const api = {
   status: (since: number) => json('get', '/api/status', { query: { log_since: since } }),
   storage: () => json('get', '/api/storage'),
 
-  generate: (p: GeneratePayload) =>
-    json('post', '/api/generate', { body: p as unknown as S['GenerateInput'] }),
+  generate: (p: GeneratePayload) => json('post', '/api/generate', { body: p }),
   rewrite: (b: RewriteBody) =>
     inPromptChat(b.composer_scope, key =>
       json('post', '/api/prompt', { body: { ...b, conversation_key: key ?? b.conversation_key } }),
@@ -403,7 +461,6 @@ export const api = {
   retry: (id: string) => json('post', '/api/queue/{job_id}/retry', { path: { job_id: id } }),
   deleteFailedJob: (id: string) =>
     json('delete', '/api/queue/history/{job_id}', { path: { job_id: id } }),
-  clearQueue: () => json('post', '/api/queue/clear'),
   setIdle: (idle_minutes: number) => json('post', '/api/settings', { body: { idle_minutes } }),
 
   rounds: (signal?: AbortSignal) => json('get', '/api/rounds', { query: { limit: 0 }, signal }),
@@ -462,9 +519,7 @@ export const api = {
   listLoras: (repo_id: string, revision?: string) =>
     json('post', '/api/hf/list-loras', { body: { repo_id, revision } }),
   checkLoras: (target: LoraTarget, loras: Lora[]) =>
-    json('post', '/api/loras/check', {
-      body: { ...target, loras } as unknown as S['LoraCheckInput'],
-    }),
+    json('post', '/api/loras/check', { body: { ...target, loras } }),
   saveLora: (row: Lora) => json('post', '/api/loras/recent', { body: row }),
 
   colab: {
@@ -495,16 +550,11 @@ export const api = {
       json('post', '/api/workflows/agent/conversations/{key}/composer', {
         path: { key },
         body,
-      }) as Promise<{
-        patch?: ComposerPatch & { revision: string }
-        needs_snapshot?: boolean
-        retry_after_ms?: number
-        conflict?: boolean
-      }>,
+      }) as Promise<ComposerSyncResponse>,
     conversation: (key: string) =>
       json('get', '/api/workflows/agent/conversations/{key}/timeline', {
         path: { key },
-      }) as Promise<{ exchanges: SavedAgentExchange[]; writing?: boolean; revision?: string | null }>,
+      }) as Promise<ConversationTimeline>,
     deleteConversation: (key: string) =>
       json('delete', '/api/workflows/agent/conversations/{key}', { path: { key } }),
     stopTurn: (key: string, turn_id: string, signal?: AbortSignal) =>
@@ -570,7 +620,7 @@ export const api = {
     approveOperation: (id: string, compute?: GenerationCompute) =>
       json('post', '/api/workflows/agent/operations/{operation_id}/approve', {
         path: { operation_id: id },
-        body: compute as S['OperationApproval'] | undefined,
+        body: compute,
       }),
     cancelOperation: (id: string) =>
       json('post', '/api/workflows/agent/operations/{operation_id}/cancel', {
@@ -579,7 +629,7 @@ export const api = {
     retryOperation: (id: string, item_keys?: string[], compute?: GenerationCompute) =>
       json('post', '/api/workflows/agent/operations/{operation_id}/retry-failed', {
         path: { operation_id: id },
-        body: { item_keys, ...compute } as S['RetryItems'],
+        body: { item_keys, ...compute },
       }),
     createMask: (body: EditMask) => json('post', '/api/workflows/agent/masks', { body }),
     mask: (id: string) => json('get', '/api/workflows/agent/masks/{mask_id}', { path: { mask_id: id } }),

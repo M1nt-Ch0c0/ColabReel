@@ -61,7 +61,8 @@
 
 ---
 
-## 控制面与错误契约
+## 控制面、实时通道与错误契约
 
-- 助手控制面位于 `/api/workflows/agent/*`（完整路由见 [`docs/API.md`](../API.md#创作助手接口)），包括对话流 `/turn`、会话管理 `/sessions`、对话与时间线 `/conversations/{key}*`、助手设置 `GET/PATCH /settings`（`auto_confirm` / `auto_confirm_held_only`）、反向 WebSocket 桥接 `WS /dsh/bridge` 与状态 `GET /dsh`、提案与撤销 `/proposals/*` `/undo/*`、操作账本 `/operations/*`、蒙版 `/masks/*` 及遥测 `/telemetry`。
-- 所有 `/api/*` 非 2xx JSON 响应统一返回 `ErrorEnvelope`（`{"error": "...", "code": "...", "details": {}}`）；宿主机未连接时返回 HTTP 409 `host_disconnected`。
+- **助手控制面**：位于 `/api/workflows/agent/*`（完整路由见 [`docs/API.md`](../API.md#创作助手接口)），包括对话流 `/turn`（支持 v1.4.0 有序过程块 `thinking_delta`/`thinking`/`assistant_segment`/`plan`/`host_approval`/`blocks[]`）、会话管理 `/sessions`、对话与时间线 `/conversations/{key}*`（含 `pending_question` 恢复）、助手设置 `GET/PATCH /settings`（`auto_confirm` / `auto_confirm_held_only`）、反向 WebSocket 桥接 `WS /dsh/bridge` 与状态 `GET /dsh`（含 `capabilities` 与 `host_approval`）、提案与撤销 `/proposals/*` `/undo/*`、操作账本 `/operations/*`、蒙版 `/masks/*` 及遥测 `/telemetry`。
+- **单通道实时推送**：全站由 `GET /api/events` SSE 统一广播 `studio` / `round` / `run` / `operation` / `proposal` / `question` / `exchange` / `composer` / `host` 9 大域，支持单调 `seq`、`Last-Event-ID`（`?since=`）环回与 `event: reset` 全量校准。
+- **错误契约**：所有 `/api/*` 非 2xx JSON 响应统一返回 `ErrorEnvelope`（`{"error": "...", "code": "...", "details": {}}`，共 20 个结构化错误码）；宿主机未连接时返回 HTTP 409 `host_disconnected`，活跃会话并发删除返回 HTTP 409 `session_busy`。

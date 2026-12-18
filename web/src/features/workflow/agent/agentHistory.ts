@@ -1,5 +1,6 @@
 import type {
-  AgentCommandCall, AgentQuestionBatch, AgentTool, Operation, Proposal, SavedAgentExchange,
+  AgentBlock, AgentCommandCall, AgentPlanItem, AgentQuestionBatch, AgentTool,
+  Operation, Proposal, SavedAgentExchange,
 } from '../../../api/types'
 import type { Exchange } from './agentTypes'
 
@@ -7,6 +8,128 @@ export interface MergeHistoryOptions {
   activeStreamingTurnId?: string | null
   reconcileTurnIds?: ReadonlySet<string>
   unresolvedDetachedIds?: ReadonlySet<string>
+  pendingQuestion?: AgentQuestionBatch | null
+}
+
+export function appendOrUpdateTextBlock(
+  blocks: readonly AgentBlock[] | undefined,
+  blockType: 'text' | 'thinking',
+  text: string,
+  blockId?: string | null,
+  replace = false,
+): AgentBlock[] {
+  const list = blocks ? [...blocks] : []
+  if (blockId) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const b = list[i]
+      if (b.type === blockType && b.block_id === blockId) {
+        list[i] = { ...b, text: replace ? text : b.text + text }
+        return list
+      }
+    }
+  } else if (list.length > 0) {
+    const last = list[list.length - 1]
+    if (last.type === blockType && !last.block_id) {
+      list[list.length - 1] = { ...last, text: replace ? text : last.text + text }
+      return list
+    }
+  }
+  const entry: AgentBlock = blockId
+    ? { type: blockType, text, block_id: blockId }
+    : { type: blockType, text }
+  list.push(entry)
+  return list
+}
+
+export function upsertToolBlock(
+  blocks: readonly AgentBlock[] | undefined,
+  tool: AgentTool,
+  operationIds: readonly string[] = [],
+): AgentBlock[] {
+  const list = blocks ? [...blocks] : []
+  const toolBlock: AgentBlock = { type: 'tool', ...tool }
+  const idx = tool.call_id
+    ? list.findIndex(b => b.type === 'tool' && b.call_id === tool.call_id)
+    : -1
+  if (idx < 0) list.push(toolBlock)
+  else list[idx] = toolBlock
+  for (const oid of operationIds) {
+    if (!list.some(b => b.type === 'operation' && b.operation_id === oid)) {
+      list.push({ type: 'operation', operation_id: oid })
+    }
+  }
+  return list
+}
+
+export function upsertPlanBlock(
+  blocks: readonly AgentBlock[] | undefined,
+  items: readonly AgentPlanItem[],
+): AgentBlock[] {
+  const list = blocks ? [...blocks] : []
+  const cloned = items.map(item => ({ ...item }))
+  if (list.length > 0 && list[list.length - 1].type === 'plan') {
+    list[list.length - 1] = { type: 'plan', items: cloned }
+  } else {
+    list.push({ type: 'plan', items: cloned })
+  }
+  return list
+}
+
+export function upsertHostApprovalBlock(
+  blocks: readonly AgentBlock[] | undefined,
+  approval: { state: 'waiting' | 'resolved'; kind?: string | null; summary?: string | null },
+): AgentBlock[] {
+  const list = blocks ? [...blocks] : []
+  if (approval.state === 'resolved') {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const b = list[i]
+      if (b.type === 'host_approval' && b.state === 'waiting') {
+        list[i] = { ...b, ...approval }
+        return list
+      }
+    }
+  }
+  list.push({ type: 'host_approval', ...approval })
+  return list
+}
+
+export function upsertQuestionBlock(
+  blocks: readonly AgentBlock[] | undefined,
+  batch: AgentQuestionBatch,
+): AgentBlock[] {
+  const list = blocks ? [...blocks] : []
+  const idx = list.findIndex(b => b.type === 'question' && b.request_id === batch.request_id)
+  const block: AgentBlock = { type: 'question', ...batch }
+  if (idx < 0) list.push(block)
+  else list[idx] = block
+  return list
+}
+
+export function resolveQuestionBlock(
+  blocks: readonly AgentBlock[] | undefined,
+  requestId: string,
+  outcome: AgentQuestionBatch['outcome'],
+  answers: AgentQuestionBatch['answers'],
+): AgentBlock[] | undefined {
+  if (!blocks?.length) return blocks ? [...blocks] : undefined
+  let changed = false
+  const next = blocks.map(b => {
+    if (b.type !== 'question' || b.request_id !== requestId) return b
+    changed = true
+    return { ...b, outcome, ...(answers !== undefined ? { answers } : {}) }
+  })
+  return changed ? next : [...blocks]
+}
+
+export function cancelOpenQuestionBlocks(blocks: readonly AgentBlock[] | undefined): AgentBlock[] | undefined {
+  if (!blocks?.length) return blocks ? [...blocks] : undefined
+  let changed = false
+  const next = blocks.map(b => {
+    if (b.type !== 'question' || b.outcome) return b
+    changed = true
+    return { ...b, outcome: 'cancelled' as const }
+  })
+  return changed ? next : [...blocks]
 }
 
 export function exchangeOperationIds(exchange: Pick<SavedAgentExchange, 'operation_ids' | 'operation_id'>): string[] {
@@ -38,16 +161,25 @@ export function turnHistory(rows: readonly Exchange[]): { role: 'user' | 'assist
   return items.slice(-12)
 }
 
-export function splitCommandBubble(text: string): { cmd: string; rest: string } | null {
-  if (!text.startsWith('/')) return null
-  const match = /^(\/[^\s]+)([\s\S]*)$/.exec(text)
-  if (!match) return null
-  return { cmd: match[1], rest: match[2] }
+/**
+ * Render structured command bubble only when an explicit persisted `AgentCommandCall` is attached,
+ * preventing ordinary leading-slash file paths (e.g. `/workspace/a.png`) from being misclassified.
+ */
+export function commandBubbleParts(
+  user: string,
+  command?: AgentCommandCall | null,
+): { cmd: string; rest: string } | null {
+  if (!command?.name) return null
+  const cmd = command.name.startsWith('/') ? command.name : `/${command.name}`
+  if (user.startsWith(cmd) && (user.length === cmd.length || /\s/.test(user[cmd.length]))) {
+    return { cmd, rest: user.slice(cmd.length) }
+  }
+  return { cmd, rest: command.args ? ` ${command.args}` : '' }
 }
 
 /**
  * Normalize persisted editor failure/conflict outcomes on server-completed exchanges so
- * initial load, polling, reconnect, and preview never erase unsaved workflow edit errors.
+ * initial load, SSE sync, reconnect, and preview never erase unsaved workflow edit errors.
  */
 export function normalizeExchangeEditorOutcome(exchange: Exchange, staleDismissed?: boolean): Exchange {
   if (exchange.state !== 'done') return exchange
@@ -92,7 +224,45 @@ function sameTools(a: readonly AgentTool[], b: readonly AgentTool[]): boolean {
       || a[i].ok !== b[i].ok
       || a[i].call_id !== b[i].call_id
       || a[i].code !== b[i].code
+      || a[i].summary !== b[i].summary
+      || a[i].error !== b[i].error
     ) return false
+  }
+  return true
+}
+
+function sameBlocks(a: readonly AgentBlock[] | undefined, b: readonly AgentBlock[] | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return (!a?.length && !b?.length)
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]
+    const y = b[i]
+    if (x.type !== y.type) return false
+    if (x.type === 'text' && y.type === 'text') {
+      if (x.text !== y.text || x.block_id !== y.block_id) return false
+    } else if (x.type === 'thinking' && y.type === 'thinking') {
+      if (x.text !== y.text || x.block_id !== y.block_id) return false
+    } else if (x.type === 'tool' && y.type === 'tool') {
+      if (
+        x.name !== y.name || x.op !== y.op || x.ok !== y.ok
+        || x.call_id !== y.call_id || x.code !== y.code
+        || x.summary !== y.summary || x.error !== y.error
+      ) return false
+    } else if (x.type === 'plan' && y.type === 'plan') {
+      if (x.items.length !== y.items.length) return false
+      for (let j = 0; j < x.items.length; j++) {
+        if (x.items[j].id !== y.items[j].id || x.items[j].content !== y.items[j].content || x.items[j].status !== y.items[j].status) return false
+      }
+    } else if (x.type === 'host_approval' && y.type === 'host_approval') {
+      if (x.state !== y.state || x.kind !== y.kind || x.summary !== y.summary) return false
+    } else if (x.type === 'question' && y.type === 'question') {
+      if (x.request_id !== y.request_id || x.outcome !== y.outcome || (x.answers?.length ?? 0) !== (y.answers?.length ?? 0)) return false
+    } else if (x.type === 'proposal' && y.type === 'proposal') {
+      if (x.proposal_id !== y.proposal_id) return false
+    } else if (x.type === 'operation' && y.type === 'operation') {
+      if (x.operation_id !== y.operation_id) return false
+    }
   }
   return true
 }
@@ -182,6 +352,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && sameStringList(a.dismissedProposalIds, b.dismissedProposalIds)
     && sameStringList(a.images, b.images)
     && sameTools(a.tools, b.tools)
+    && sameBlocks(a.blocks, b.blocks)
     && sameProposals(a.proposals, b.proposals)
     && sameQuestions(a.questions, b.questions)
     && sameAttachments(a.attachments, b.attachments)
@@ -234,13 +405,34 @@ export function reconcileOperations(incoming: Operation[], previous: Operation[]
   return next
 }
 
+function hydratePendingQuestion(
+  rows: Exchange[],
+  pendingQuestion?: AgentQuestionBatch | null,
+): Exchange[] {
+  if (!pendingQuestion || pendingQuestion.outcome) return rows
+  const targetIdx = pendingQuestion.turn_id
+    ? rows.findIndex(row => row.id === pendingQuestion.turn_id)
+    : rows.findLastIndex(row => row.state === 'working')
+  if (targetIdx < 0) return rows
+  const target = rows[targetIdx]
+  const alreadyHas = target.questions?.some(q => q.request_id === pendingQuestion.request_id)
+  if (alreadyHas) return rows
+  const nextQuestions = [...(target.questions ?? []), pendingQuestion]
+  const nextBlocks = target.blocks?.length
+    ? upsertQuestionBlock(target.blocks, pendingQuestion)
+    : target.blocks
+  return rows.map((row, idx) => (
+    idx === targetIdx ? { ...row, questions: nextQuestions, ...(nextBlocks ? { blocks: nextBlocks } : {}) } : row
+  ))
+}
+
 export function mergeHistory(
   saved: SavedAgentExchange[],
   current: Exchange[],
   writing = false,
   options: MergeHistoryOptions = {},
 ): Exchange[] {
-  const { activeStreamingTurnId = null, reconcileTurnIds, unresolvedDetachedIds } = options
+  const { activeStreamingTurnId = null, reconcileTurnIds, unresolvedDetachedIds, pendingQuestion } = options
   const savedIds = new Set(saved.map(row => row.id))
   const firstSaved = current.findIndex(row => savedIds.has(row.id))
   const local = new Map(current.map(row => [row.id, row]))
@@ -265,6 +457,7 @@ export function mergeHistory(
         ...row,
         state: 'error',
         questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' as const }),
+        blocks: cancelOpenQuestionBlocks(row.blocks),
       })
     } else if (!(saved.length >= 24 && (firstSaved < 0 || index < firstSaved) && row.state === 'done')) {
       pending.push(row)
@@ -295,6 +488,11 @@ export function mergeHistory(
       || (!!own?.fresh && row.state === 'working')
 
     const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
+    const blocks = row.blocks?.length
+      ? row.blocks
+      : own?.blocks?.length
+        ? (serverIsTerminal ? cancelOpenQuestionBlocks(own.blocks) : own.blocks)
+        : undefined
     let merged: Exchange
     if (
       own && !reconcileTurnIds?.has(row.id) && (
@@ -317,6 +515,9 @@ export function mergeHistory(
         editor_conflict: locallyRecovered ? false : (row.editor_conflict ?? own.editor_conflict),
         editor_revision: row.editor_revision ?? own.editor_revision,
         editor_error_code: locallyRecovered ? null : (row.editor_error_code ?? own.editor_error_code),
+        blocks: ((own.fresh || isActivelyStreaming) && own.state === 'working' && !serverIsTerminal)
+          ? (own.blocks?.length ? own.blocks : blocks)
+          : blocks,
         questions: ((own.fresh || isActivelyStreaming) && own.state === 'working' && !serverIsTerminal)
           ? own.questions
           : (questions ?? own.questions),
@@ -326,8 +527,9 @@ export function mergeHistory(
         ...row,
         ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
         tools: row.tools.filter(tool => typeof tool.name === 'string'),
+        blocks,
         fresh: serverIsTerminal ? false : own?.fresh,
-        command: own?.command,
+        command: row.command ?? own?.command,
         staleDismissed: own?.staleDismissed,
         applied: own?.applied,
         action: own?.action,
@@ -345,7 +547,7 @@ export function mergeHistory(
     ordered.push(own && exchangeEqual(own, merged) ? own : merged)
   }
 
-  const combined = [...ordered, ...tail]
+  const combined = hydratePendingQuestion([...ordered, ...tail], pendingQuestion)
   if (combined.length === current.length && combined.every((row, idx) => row === current[idx])) {
     return current
   }

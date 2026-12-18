@@ -1,4 +1,4 @@
-import { CircleAlert, Film, ImageIcon, RefreshCw, RotateCcw } from 'lucide-react'
+import { CircleAlert, Film, ImageIcon, ImagePlus, RefreshCw, RotateCcw } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useId, useState } from 'react'
 import { api, ApiError } from '../../api/client'
@@ -74,17 +74,19 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
   }, [items])
 
   const locked = disabled || !!busy
-  const media = operation.results.length ? operation.results : operation.references
+  const hasResults = operation.results.length > 0
+  const media = hasResults ? operation.results : operation.references
   const failures = items.filter(item => item.state === 'failed')
   const visibleFailures = items.filter(item => item.state === 'failed' || Object.hasOwn(seenFailed, item.item_key))
   const hasUnknown = items.some(item => item.state === 'unknown')
-  const canCancel = state === 'awaiting_approval' || state === 'queued' || state === 'running'
-    || (hasUnknown && !(failures.length > 0 && operation.results.length > 0))
   const canConfirm = state === 'awaiting_approval'
   const canRetryFailed = (state === 'failed' || state === 'partial' || state === 'unknown') && failures.length > 0
   const canRetryCanceled = (state === 'canceled' || state === 'partial') && items.some(item => item.state === 'canceled')
   const canRetry = canRetryFailed || canRetryCanceled
-  const canView = (state === 'done' || state === 'partial') && operation.results.length > 0
+  const canView = (state === 'done' || state === 'partial') && hasResults
+  // Respect max-2-button footer discipline even in `partial` + `unknown` edge cases.
+  const canCancel = (state === 'awaiting_approval' || state === 'queued' || state === 'running' || hasUnknown)
+    && !(canRetry && canView)
   const hasFooter = canCancel || canConfirm || canRetry || canView
   const cancelNote = (state === 'canceled' || canRetryCanceled) ? copy.cancelReason(operation.cancel_reason) : ''
   const Icon = kind === 'video' ? Film : ImageIcon
@@ -127,12 +129,28 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
     }
   }
 
-  async function view() {
+  async function view(roundId?: string) {
     const store = useStore.getState()
-    const round = operation.results[0]
-    if (!round) return
+    const targetId = roundId ?? operation.results[0]?.id
+    if (!targetId) return
     await store.loadRounds()
-    store.openSheet('lightbox', { id: round.id })
+    store.setViewing(targetId)
+    store.openSheet('lightbox', { id: targetId })
+  }
+
+  async function useAsRef(roundId: string) {
+    if (locked) return
+    const store = useStore.getState()
+    setBusy(`ref:${roundId}`)
+    try {
+      await api.useRound(roundId, kind === 'video' ? 'video' : 'first')
+      store.toast(C.toast.refSet, 'ok')
+      void store.refresh()
+    } catch (error) {
+      store.toast(errorCopy(error instanceof ApiError ? error.code : undefined).text, 'err')
+    } finally {
+      setBusy(undefined)
+    }
   }
 
   return (
@@ -174,17 +192,55 @@ export function OperationCard({ operation, update, disabled, animateEntry = true
       </p>
       {cancelNote && <p className="op-cancel-note">{cancelNote}</p>}
       {media.length > 0 && (
-        <div className="proposal-refs" aria-label={operation.results.length ? copy.view : C.proposal.refsAria(media.length)}>
+        <div
+          className={hasResults ? 'op-results' : 'proposal-refs'}
+          aria-label={hasResults ? copy.view : C.proposal.refsAria(media.length)}
+        >
           {media.slice(0, 4).map((ref, i) => (
-            <motion.img
-              key={ref.id}
-              src={ref.thumb}
-              alt={C.proposal.refAlt(ref.label || C.board.refs)}
-              data-user-content=""
-              initial={reduce || !operation.results.length || !animateEntry ? false : { opacity: 0, scale: .96 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={reduce ? instant : { ...springSmall, delay: i * .04 }}
-            />
+            hasResults ? (
+              <motion.div
+                key={ref.id}
+                className="op-result-tile"
+                initial={reduce || !animateEntry ? false : { opacity: 0, scale: .96 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={reduce ? instant : { ...springSmall, delay: i * .04 }}
+              >
+                <button
+                  type="button"
+                  className="op-result-preview"
+                  disabled={disabled}
+                  aria-label={copy.previewResultAria(i + 1)}
+                  onClick={() => void view(ref.id)}
+                >
+                  <img
+                    loading="lazy"
+                    src={ref.thumb}
+                    alt={C.proposal.refAlt(ref.label || C.board.refs)}
+                    data-user-content=""
+                  />
+                </button>
+                <button
+                  type="button"
+                  className="iconbtn sm op-result-ref"
+                  disabled={locked}
+                  aria-label={copy.useAsRefAria(i + 1)}
+                  onClick={() => void useAsRef(ref.id)}
+                >
+                  {busy === `ref:${ref.id}` ? <span className="spinner" /> : <ImagePlus size={12} />}
+                </button>
+              </motion.div>
+            ) : (
+              <motion.img
+                key={ref.id}
+                loading="lazy"
+                src={ref.thumb}
+                alt={C.proposal.refAlt(ref.label || C.board.refs)}
+                data-user-content=""
+                initial={false}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={instant}
+              />
+            )
           ))}
           {media.length > 4 && <span>{C.proposal.moreRefs(media.length - 4)}</span>}
         </div>

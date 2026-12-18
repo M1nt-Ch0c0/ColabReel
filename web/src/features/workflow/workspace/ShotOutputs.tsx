@@ -1,4 +1,4 @@
-import { CircleAlert, WandSparkles, X } from 'lucide-react'
+import { WandSparkles, X } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../../../api/client'
@@ -7,6 +7,7 @@ import { copyText } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { expand, instant } from '../../../ui/motion'
 import { AGENT_COPY as C, errorCopy, STEP_OUTPUT_COPY } from '../agentCopy'
+import { ConflictNotice } from '../ConflictBar'
 import { WorkflowProposal } from '../ProposalCard'
 import { ShotPrompt } from './ShotPrompt'
 import type { EditablePrompt, OutputEditor, OutputShot } from './workflowTypes'
@@ -180,11 +181,10 @@ export function ShotOutputs({ runId, stepId, shots, field, styleBible, stale, di
       </div>
       {stale && <div className="warnbox">{STEP_OUTPUT_COPY.staleWarning}</div>}
       {orphanedConflicts.length > 0 && !disabled && (
-        <div className="conflict-bar" role="status">
-          <div className="warnbox">
-            <CircleAlert size={14} />
-            <span className="grow">{C.conflict.orphanedShotTitle}</span>
-            <div className="conflict-actions">
+        <ConflictNotice
+          message={C.conflict.orphanedShotTitle}
+          actions={
+            <>
               <button
                 type="button"
                 className="btn sm"
@@ -203,9 +203,9 @@ export function ShotOutputs({ runId, stepId, shots, field, styleBible, stale, di
               >
                 {C.conflict.discardOrphaned}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       )}
       {rewriteForm(batch)}
       {proposalCard(batch)}

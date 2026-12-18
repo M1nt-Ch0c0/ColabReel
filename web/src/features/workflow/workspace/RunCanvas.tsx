@@ -45,10 +45,10 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
         steps: run.workflow.steps,
         ...(run.workflow.variables ? { variables: run.workflow.variables } : {}),
       }))
-      toast('已存为模板', 'ok')
+      toast(C.workspace.templateSaved, 'ok')
       void loadWf()
     } catch (e) {
-      toast(e instanceof Error ? e.message : '保存失败', 'err')
+      toast(e instanceof Error ? e.message : C.workspace.saveFailed, 'err')
     }
     setSavingTpl(false)
   }
@@ -150,7 +150,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
 
       {!running && (
         <div className="add-step glass">
-          <span className="lbl">添加步骤</span>
+          <span className="lbl">{C.workspace.addStep}</span>
           <div className="chips">
             {data.step_catalog.map(c => (
               <button
@@ -172,7 +172,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
 
       {savingTpl && (
         <NamePrompt
-          title="存为模板"
+          title={C.workspace.saveAsTemplate}
           initial={run.workflow.name}
           onClose={() => setSavingTpl(false)}
           onSubmit={saveTpl}

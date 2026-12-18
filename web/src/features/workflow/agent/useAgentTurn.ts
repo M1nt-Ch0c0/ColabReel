@@ -18,7 +18,7 @@ import {
   snapshotFingerprint, unwrapAppliedEditor, type AgentBinding, type DetachedTurn, type EditorToken,
   type Exchange, type PreviewState,
 } from './agentTypes'
-import { reconcileDetachedOutcome } from './useAgentTimeline'
+import { reconcileTerminalExchange } from './useAgentTimeline'
 
 const STOP_HTTP_TIMEOUT_MS = 5000
 const STOP_STREAM_GRACE_MS = 1000
@@ -61,8 +61,21 @@ interface UseAgentTurnArgs {
   upsertSession: (patch: { key: string; title?: string }) => void
   reloadSessions: () => Promise<void>
   handledRemoteEditors: RefObject<Set<string>>
+  localTurnIdsRef: RefObject<Set<string>>
   onHostDisconnected?: () => number
   onPromotedRun?: (runId: string) => void
+}
+
+const MAX_LOCAL_TURN_IDS = 64
+
+function trackLocalTurnId(set: Set<string>, turnId: string) {
+  set.delete(turnId)
+  set.add(turnId)
+  while (set.size > MAX_LOCAL_TURN_IDS) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
 }
 
 function waitCancellable(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -84,7 +97,7 @@ export function useAgentTurn({
   scopeKey, activeKeyRef, scopeReadyRef, sessionTransitioningRef, latestBinding, selected, selectedShot,
   stateRef, dispatch, busy, preview, setPreview, setInput, setUnread, shownRef,
   chatImages, rememberOperations, prunePinnedBottom, triggerOpsSync, triggerTimelineSync,
-  upsertSession, reloadSessions, handledRemoteEditors, onHostDisconnected, onPromotedRun,
+  upsertSession, reloadSessions, handledRemoteEditors, localTurnIdsRef, onHostDisconnected, onPromotedRun,
 }: UseAgentTurnArgs) {
   const toast = useStore(s => s.toast)
   const requestRef = useRef<ActiveStreamState | null>(null)
@@ -133,6 +146,7 @@ export function useAgentTurn({
     const targetKey = activeKeyRef.current
     const isCurrentSession = () => mountedRef.current && activeKeyRef.current === targetKey
     const id = requestId()
+    trackLocalTurnId(localTurnIdsRef.current, id)
     const active: ActiveStreamState = {
       controller: new AbortController(),
       id,
@@ -165,6 +179,7 @@ export function useAgentTurn({
         attachments: images,
         ...(command ? { command } : {}),
         tools: [],
+        blocks: [],
         fresh: true,
       },
     })
@@ -247,11 +262,27 @@ export function useAgentTurn({
           dispatch({ type: 'TURN_SERVER_STARTED', turnId: id })
         }
         if (event.type === 'text_delta') {
-          dispatch({ type: 'APPEND_DELTA', id, text: event.text })
+          dispatch({ type: 'APPEND_DELTA', id, text: event.text, blockId: event.block_id })
+        }
+        if (event.type === 'assistant_segment') {
+          dispatch({ type: 'UPSERT_TEXT_SEGMENT', id, text: event.text, blockId: event.block_id })
+        }
+        if (event.type === 'thinking_delta') {
+          dispatch({ type: 'APPEND_THINKING', id, text: event.text, blockId: event.block_id })
+        }
+        if (event.type === 'thinking') {
+          dispatch({ type: 'APPEND_THINKING', id, text: event.text, blockId: event.block_id, replace: true })
+        }
+        if (event.type === 'plan') {
+          dispatch({ type: 'UPSERT_PLAN', id, items: event.items })
+        }
+        if (event.type === 'host_approval') {
+          dispatch({ type: 'UPSERT_HOST_APPROVAL', id, state: event.state, kind: event.kind, summary: event.summary })
         }
         if (event.type === 'error') {
           streamError.current = event
           if (event.attachments?.length) dispatch({ type: 'AMEND_EXCHANGE', id, patch: { attachments: event.attachments } })
+          if (event.blocks?.length) dispatch({ type: 'AMEND_EXCHANGE', id, patch: { blocks: event.blocks } })
           if (event.run_updated?.length) {
             for (const update of event.run_updated) latestBinding.current.onShotUpdate?.(update)
           }
@@ -331,6 +362,7 @@ export function useAgentTurn({
         id,
         patch: {
           answer: done.message,
+          ...(done.blocks?.length ? { blocks: done.blocks } : {}),
           attachments: done.attachments ?? existingRow?.attachments,
           created_run_id: createdRunId ?? existingRow?.created_run_id,
           proposals: savedProposals(proposals, existingRow?.proposals),
@@ -453,7 +485,6 @@ export function useAgentTurn({
         if (!isCurrentSession()) return
         if (refreshed) {
           nextEditor = refreshed
-          // Legacy fallback strictly for non-persisted runs when outcome flags are absent.
           if (
             done.editor_saved === undefined
             && done.editor_conflict === undefined
@@ -515,6 +546,7 @@ export function useAgentTurn({
             ...row,
             state: 'done' as const,
             answer: done.message,
+            ...(done.blocks?.length ? { blocks: done.blocks } : {}),
             attachments: refAttachments(done.attachments ?? row.attachments),
             proposals: savedProposals(proposals, row.proposals),
             operation_ids: [...new Set([...touched, ...exchangeOperationIds(row)])],
@@ -564,33 +596,20 @@ export function useAgentTurn({
           const serverRow = visibleSaved.find(row => row.id === id)
           if (serverRow && serverRow.state !== 'working') {
             alreadyReconciled = true
-            dispatch({
-              type: 'RECONCILE_TURN_TERMINAL',
+            await reconcileTerminalExchange({
               key: targetKey,
               turnId: id,
-              saved: visibleSaved,
+              serverRow,
+              visibleSaved,
               writing: !!timeline.writing,
               revision: timeline.revision,
+              handoff: active.handoff,
+              activeKeyRef,
+              latestBinding,
+              dispatch,
+              handledRemoteEditors,
+              triggerOpsSync,
             })
-            if (serverRow.state === 'done') {
-              void useStore.getState().loadWf()
-              void useStore.getState().loadRounds()
-              void useStore.getState().refresh()
-              triggerOpsSync()
-            }
-            const handoff = active.handoff
-            if (handoff) {
-              await reconcileDetachedOutcome({
-                row: serverRow,
-                handoff,
-                activeKeyRef,
-                latestBinding,
-                dispatch,
-                handledRemoteEditors,
-              })
-            } else if (serverRow.state === 'done') {
-              await latestBinding.current.refresh?.().catch(() => undefined)
-            }
             settledPhase = serverRow.state === 'done' ? 'completed' : serverRow.state === 'stopped' ? 'stopped' : 'failed'
             return
           }
@@ -612,6 +631,7 @@ export function useAgentTurn({
           /* Fall through to detached reconciliation. */
         }
         detached = true
+        localTurnIdsRef.current.delete(id)
         if (isCurrentSession()) {
           dispatch({ type: 'AMEND_EXCHANGE', id, patch: { fresh: false } })
           dispatch({ type: 'TURN_DETACHED', turnId: id, handoff: active.handoff })
@@ -625,6 +645,15 @@ export function useAgentTurn({
       const reconcileErrorEditor = async (): Promise<Partial<Exchange>> => {
         const errEv = streamError.current
         if (!errEv || !isCurrentSession() || !baseToken || !baseSnapshot) return {}
+        if (errEv.composer_patch) {
+          try {
+            await applySerializedComposerPatch(
+              errEv.composer_patch,
+              errEv.composer_patch_revision ?? undefined,
+              isCurrentSession,
+            )
+          } catch { /* ignore best-effort composer patch recovery on error turn */ }
+        }
         const patch: Partial<Exchange> = {
           editor: errEv.editor ?? undefined, base_revision: errEv.base_revision ?? undefined,
           editor_saved: errEv.editor_saved ?? undefined, editor_conflict: errEv.editor_conflict ?? undefined,
@@ -695,6 +724,7 @@ export function useAgentTurn({
         }
         if (shouldDetach) {
           detached = true
+          localTurnIdsRef.current.delete(id)
           if (isCurrentSession()) {
             dispatch({ type: 'AMEND_EXCHANGE', id, patch: { fresh: false } })
             dispatch({ type: 'TURN_DETACHED', turnId: id, handoff: active.handoff })
@@ -785,7 +815,7 @@ export function useAgentTurn({
     }
   }, [
     activeKeyRef, busy, chatImages, clearStopResources, dispatch, handledRemoteEditors,
-    latestBinding, onHostDisconnected, onPromotedRun, preview, prunePinnedBottom, reloadSessions, rememberOperations, scopeKey,
+    latestBinding, localTurnIdsRef, onHostDisconnected, onPromotedRun, preview, prunePinnedBottom, reloadSessions, rememberOperations, scopeKey,
     scopeReadyRef, selected, selectedShot, sessionTransitioningRef, setInput, setPreview, setUnread,
     shownRef, stateRef, toast, triggerOpsSync, triggerTimelineSync, upsertSession,
   ])
@@ -889,33 +919,21 @@ export function useAgentTurn({
               graceTimerRef.current = 0
               matchingActive.controller.abort()
             }
-            dispatch({
-              type: 'RECONCILE_TURN_TERMINAL',
+            const handoff = matchingActive?.handoff ?? stateRef.current.detachedTurns[targetId]
+            await reconcileTerminalExchange({
               key: targetKey,
               turnId: targetId,
-              saved: visibleSaved,
+              serverRow: row,
+              visibleSaved,
               writing: !!timeline.writing,
               revision: timeline.revision,
+              handoff,
+              activeKeyRef,
+              latestBinding,
+              dispatch,
+              handledRemoteEditors,
+              triggerOpsSync,
             })
-            if (row.state === 'done') {
-              void useStore.getState().loadWf()
-              void useStore.getState().loadRounds()
-              void useStore.getState().refresh()
-              triggerOpsSync()
-            }
-            const handoff = matchingActive?.handoff ?? stateRef.current.detachedTurns[targetId]
-            if (handoff) {
-              await reconcileDetachedOutcome({
-                row,
-                handoff,
-                activeKeyRef,
-                latestBinding,
-                dispatch,
-                handledRemoteEditors,
-              })
-            } else if (row.state === 'done') {
-              await latestBinding.current.refresh?.().catch(() => undefined)
-            }
             timelineSettled = true
           } else if (!timeline.writing && !row) {
             if (!active) {
@@ -960,11 +978,15 @@ export function useAgentTurn({
   }, [activeKeyRef, dispatch, handledRemoteEditors, latestBinding, scopeKey, stateRef, toast, triggerOpsSync, triggerTimelineSync])
 
   const hasActiveLocalRequest = useCallback(() => !!requestRef.current, [])
+  const getActiveLocalTurnId = useCallback(() => requestRef.current?.id ?? null, [])
+  const abortLocalTurn = useCallback(() => { requestRef.current?.controller.abort() }, [])
 
   return {
     send,
     stop,
+    abortLocalTurn,
     requestRef,
     hasActiveLocalRequest,
+    getActiveLocalTurnId,
   }
 }

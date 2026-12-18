@@ -5,12 +5,13 @@ import { cx } from '../../lib/util'
 import { EASE, instant } from '../../ui/motion'
 import { AGENT_COPY as C } from './agentCopy'
 
-export type HostState = 'loading' | 'offline' | 'no-model' | 'ready'
+export type HostState = 'loading' | 'offline' | 'no-model' | 'approval' | 'ready'
 
 export function hostState(dsh: DshStatus | null): HostState {
   if (!dsh) return 'loading'
   if (!dsh.connected) return 'offline'
   if (!dsh.routable) return 'no-model'
+  if (dsh.host_approval?.state === 'waiting') return 'approval'
   return 'ready'
 }
 
@@ -30,14 +31,14 @@ export function AgentStatusCapsule({ dsh, onOpenSettings, onOpenModels, onOpenPl
   useEffect(() => {
     const prev = prevState.current
     prevState.current = state
-    if ((prev === 'offline' || prev === 'loading') && (state === 'ready' || state === 'no-model')) {
+    if ((prev === 'offline' || prev === 'loading') && (state === 'ready' || state === 'no-model' || state === 'approval')) {
       setPulseCount(n => n + 1)
     }
   }, [state])
 
   const routableSet = new Set(dsh?.routable_providers ?? [])
   const hasModels = (dsh?.groups ?? []).some(
-    g => routableSet.has(g.id) && !g.id.startsWith('studio-') && g.models.length > 0,
+    g => routableSet.has(g.id) && g.models.length > 0,
   )
 
   const profileLabel = dsh?.host_profile === 'desktop'
@@ -48,14 +49,19 @@ export function AgentStatusCapsule({ dsh, onOpenSettings, onOpenModels, onOpenPl
   const label = state === 'loading' ? C.agent.host.loading
     : state === 'offline' ? C.agent.host.offline
     : state === 'no-model' ? C.agent.host.noModel
+    : state === 'approval' ? C.agent.hostApproval.capsule
     : profileLabel
 
   const ariaLabel = state === 'loading' ? C.agent.host.aria.loading
     : state === 'offline' ? C.agent.host.aria.offline
     : state === 'no-model' ? C.agent.host.aria.noModel
+    : state === 'approval' ? C.agent.hostApproval.waiting
     : C.agent.host.aria.ready(profileLabel)
 
-  const dotTone = state === 'offline' ? 'bad' : state === 'no-model' ? 'warn' : state === 'ready' ? 'ok' : ''
+  const dotTone = state === 'offline' ? 'bad'
+    : state === 'no-model' || state === 'approval' ? 'warn'
+    : state === 'ready' ? 'ok'
+    : ''
 
   function handleClick() {
     if (state === 'loading') return

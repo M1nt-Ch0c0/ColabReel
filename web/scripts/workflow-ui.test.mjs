@@ -451,9 +451,28 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
     assert.deepEqual(pausedReviewStepIds(run), [])
   })
 
-  test('all new nodeFields, board, and STEP_OUTPUT_COPY strings have zero banned chrome terms', () => {
+  test('all nodeFields, graph, workspace, rich stream block, and STEP_OUTPUT_COPY strings have zero banned chrome terms', () => {
+    const collectStrings = (obj) => {
+      const out = []
+      for (const value of Object.values(obj)) {
+        if (typeof value === 'string') out.push(value)
+        else if (typeof value === 'function') {
+          try { out.push(String(value(35, 5, 8, false))) } catch { /* skip typed callback */ }
+        } else if (value && typeof value === 'object') {
+          out.push(...collectStrings(value))
+        }
+      }
+      return out
+    }
     const samples = [
-      ...Object.values(AGENT_COPY.nodeFields).map(v => (typeof v === 'function' ? v(35, 5, 8) : v)),
+      ...collectStrings(AGENT_COPY.nodeFields),
+      ...collectStrings(AGENT_COPY.graph),
+      ...collectStrings(AGENT_COPY.workspace),
+      ...collectStrings(AGENT_COPY.agent.thinking),
+      ...collectStrings(AGENT_COPY.agent.plan),
+      ...collectStrings(AGENT_COPY.agent.hostApproval),
+      ...collectStrings(AGENT_COPY.agent.markdown),
+      ...collectStrings(AGENT_COPY.runStatus),
       AGENT_COPY.board.inspectStaleResult,
       AGENT_COPY.board.resumeRun,
       AGENT_COPY.board.resumeStep,
@@ -471,6 +490,161 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
     for (const text of samples) {
       assert.deepEqual(findBannedTerms(text, 'chrome'), [], `banned term in: ${text}`)
     }
+  })
+
+  test('ordered process blocks (thinking, plan, host_approval, assistant_segment, pendingQuestion) and coordinator conflict invariants', async () => {
+    const reducerMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentReducer.ts')
+    const queueMod = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunSaveQueue.ts')
+    const capsuleMod = await vite.ssrLoadModule('/src/features/workflow/AgentStatusCapsule.tsx')
+
+    let st = reducerMod.INITIAL_AGENT_STATE
+    st = reducerMod.agentReducer(st, {
+      type: 'APPEND_EXCHANGE',
+      exchange: { id: 't1', user: 'hi', answer: '', state: 'working', tools: [], blocks: [], fresh: true },
+    })
+    st = reducerMod.agentReducer(st, { type: 'APPEND_THINKING', id: 't1', text: 'first ', blockId: 'th-1' })
+    st = reducerMod.agentReducer(st, { type: 'APPEND_THINKING', id: 't1', text: 'step', blockId: 'th-1' })
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_PLAN',
+      id: 't1',
+      items: [{ id: 'p1', content: 'analyze', status: 'in_progress' }],
+    })
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_HOST_APPROVAL',
+      id: 't1',
+      state: 'waiting',
+      summary: 'Confirm tool action',
+    })
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_HOST_APPROVAL',
+      id: 't1',
+      state: 'resolved',
+      summary: 'Confirm tool action',
+    })
+    st = reducerMod.agentReducer(st, { type: 'APPEND_DELTA', id: 't1', text: 'Answer ', blockId: 'txt-1' })
+    st = reducerMod.agentReducer(st, { type: 'UPSERT_TEXT_SEGMENT', id: 't1', text: 'Final answer', blockId: 'txt-1' })
+
+    const blocks = st.exchanges[0].blocks
+    assert.deepEqual(blocks.map(b => b.type), ['thinking', 'plan', 'host_approval', 'text'])
+    assert.equal(blocks[0].text, 'first step')
+    assert.equal(blocks[2].state, 'resolved')
+    assert.equal(blocks[3].text, 'Final answer')
+
+    // pending_question hydration attaches unanswered question onto working exchange
+    st = reducerMod.agentReducer(st, {
+      type: 'MERGE_TIMELINE',
+      key: 'k1',
+      writing: true,
+      saved: [{ id: 't1', user: 'hi', answer: 'Final answer', state: 'working', tools: [], blocks }],
+      pendingQuestion: {
+        request_id: 'q1',
+        turn_id: 't1',
+        questions: [{ id: 'f1', question: 'Pick?', options: [{ label: 'A' }] }],
+        outcome: null,
+        answers: null,
+      },
+    })
+    assert.equal(st.exchanges[0].questions?.length, 1)
+    assert.equal(st.exchanges[0].questions[0].request_id, 'q1')
+
+    // Terminal exchange rejects late incremental SSE deltas/thinking/questions and working regression
+    st = reducerMod.agentReducer(st, { type: 'AMEND_EXCHANGE', id: 't1', patch: { state: 'stale', answer: 'Final answer' } })
+    const beforeLate = st.exchanges[0]
+    st = reducerMod.agentReducer(st, { type: 'APPEND_DELTA', id: 't1', text: 'DUPLICATE' })
+    st = reducerMod.agentReducer(st, { type: 'APPEND_THINKING', id: 't1', text: 'LATE' })
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_QUESTION',
+      id: 't1',
+      batch: { request_id: 'q-late', turn_id: 't1', questions: [{ id: 'f', question: 'Late?', options: [] }], outcome: null, answers: null },
+    })
+    assert.equal(st.exchanges[0], beforeLate, 'late incremental deltas/questions must be ignored once terminal')
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'k1',
+      exchange: { id: 't1', user: 'hi', answer: 'working...', state: 'working', tools: [] },
+    })
+    assert.equal(st.exchanges[0].state, 'stale', 'working SSE frame must never regress terminal exchange')
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'k1',
+      exchange: { id: 't1', user: 'hi', answer: 'Final answer', state: 'done', tools: [], blocks: [{ type: 'proposal', proposal_id: 'pr_1' }] },
+      terminal: true,
+    })
+    assert.equal(st.exchanges[0].state, 'stale', 'terminal done SSE must preserve undismissed stale conflict state')
+    st = reducerMod.agentReducer(st, {
+      type: 'UPDATE_PROPOSAL',
+      proposal: {
+        proposal_id: 'pr_1', kind: 'shot', status: 'pending', expires_at: 9999999999,
+        before: [], after: [], readset: [], target: { instruction: 'x' },
+      },
+    })
+    assert.equal(st.exchanges[0].proposals?.some(p => p.proposal_id === 'pr_1'), true, 'UPDATE_PROPOSAL must hydrate proposals referenced in blocks[]')
+
+    // Host approval waiting state maps to 'approval' in AgentStatusCapsule
+    assert.equal(
+      capsuleMod.hostState({ connected: true, routable: true, host_approval: { state: 'waiting' } }),
+      'approval',
+    )
+
+    // recordShotConflict ALWAYS enforces status === 'conflict' and applyRunCoordinatorOverlays preserves edits
+    queueMod.discardRunSaves('wr_coord')
+    queueMod.recordShotConflict('wr_coord', 'output:script:s1:keyframe_prompt', {
+      key: 'output:script:s1:keyframe_prompt',
+      shortKey: 's1:keyframe_prompt',
+      stepId: 'script',
+      shotId: 's1',
+      field: 'keyframe_prompt',
+      localValue: 'local draft',
+      remoteValue: 'remote draft',
+      remoteVersion: 2,
+      remoteGeneration: 1,
+    }, {
+      shot_id: 's1',
+      field: 'keyframe_prompt',
+      generation: 1,
+      expected_version: 1,
+      value: 'local draft',
+    })
+    const coord = queueMod.getRunCoordinator('wr_coord')
+    assert.equal(coord.status, 'conflict')
+    const remoteRun = makeRun({
+      id: 'wr_coord',
+      workflow: makeWf({ steps: [makeStep('script', '分镜')] }),
+      step_states: {
+        script: {
+          status: 'done',
+          progress: '',
+          error: '',
+          output: { scenes: [{ shot_id: 's1', generation: 1, field_versions: { keyframe_prompt: 2 }, keyframe_prompt: 'remote draft' }] },
+        },
+      },
+    })
+    const overlaid = queueMod.applyRunCoordinatorOverlays(remoteRun)
+    assert.equal(overlaid.step_states.script.output.scenes[0].keyframe_prompt, 'local draft')
+    queueMod.discardRunSaves('wr_coord')
+
+    // safeStudioMediaUrl allows only same-origin studio media paths and blocks external/encoded/fragment traversal URLs
+    const mdMod = await vite.ssrLoadModule('/src/features/workflow/ChatMarkdown.tsx')
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/0042/thumb?v=1'), '/api/rounds/0042/thumb?v=1')
+    assert.equal(mdMod.safeStudioMediaUrl('/api/workflows/runs/wr_1/assets/a.png'), '/api/workflows/runs/wr_1/assets/a.png')
+    assert.equal(mdMod.safeStudioMediaUrl('/api/reference/first'), '/api/reference/first')
+    assert.equal(mdMod.safeStudioMediaUrl('https://evil.example/a.png'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('//evil.example/a.png'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/../secrets'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/..#x'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/%2e%2e/config'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/..%2fconfig'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/001\x00.png'), undefined)
+    assert.equal(mdMod.safeStudioMediaUrl('javascript:alert(1)'), undefined)
+
+    // Structured commandBubbleParts never misclassifies leading-slash file paths like /workspace/a.png
+    const histMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentHistory.ts')
+    assert.equal(histMod.commandBubbleParts('/workspace/a.png', undefined), null)
+    assert.equal(histMod.commandBubbleParts('/api/rounds/001', null), null)
+    assert.deepEqual(
+      histMod.commandBubbleParts('/model kimi-k3', { name: 'model', args: 'kimi-k3', source: 'app' }),
+      { cmd: '/model', rest: ' kimi-k3' },
+    )
   })
 })
 

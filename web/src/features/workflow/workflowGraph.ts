@@ -4,18 +4,11 @@ import {
   GENERATED_STEP_CATALOG,
   GENERATED_TEMPLATE_FIELDS,
 } from '../../api/generatedCatalog'
+import { AGENT_COPY as C } from './agentCopy'
 
 export type Point = { x: number; y: number }
 
-export const PORT_LABELS: Record<string, string> = {
-  scenes_from: '分镜',
-  keyframe_from: '关键帧',
-  prompts_from: '视频提示词',
-  clips_from: '视频片段',
-  video_from: '参考视频',
-  ref_sources: '参考图',
-  extra_ref_sources: '补充参考图',
-}
+export const PORT_LABELS: Record<string, string> = C.graph.ports
 
 export const INFRA_CONFIG_FIELDS: readonly string[] = GENERATED_INFRA_CONFIG_FIELDS
 
@@ -34,12 +27,7 @@ function portSpecs(type: StepType, catalog: Catalog): Record<string, PortSpec> {
   return catalog?.find(c => c.type === type)?.input_ports ?? LEGACY_PORTS[type] ?? {}
 }
 
-const TEMPLATE_LABEL: Record<string, string> = {
-  url: '网址模板',
-  search_query: '检索模板',
-  instruction: '指令模板',
-  prompt_template: '提示词模板',
-}
+const TEMPLATE_LABEL: Record<string, string> = C.graph.templateFields
 const TEMPLATE = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g
 const TEMPLATE_CHECK = /\{\{\s*[A-Za-z0-9_.-]+\s*\}\}/
 
@@ -47,15 +35,7 @@ export function hasTemplateExpr(value: string): boolean {
   return TEMPLATE_CHECK.test(value)
 }
 
-export const OUTPUT_LABEL: Record<StepType, string> = {
-  asset_input: '素材',
-  llm_script: '脚本',
-  web_asset_fetch: '参考图',
-  image_gen: '关键帧',
-  h3_prompt: '提示词',
-  video_gen: '片段',
-  video_stitch: '成片',
-}
+export const OUTPUT_LABEL: Record<StepType, string> = C.graph.outputs
 
 export type Socket = { step: string; field: string; source?: string; slot?: number }
 export type InputSocket = Socket & { label: string; template?: boolean }
@@ -285,14 +265,15 @@ export function validateWorkflowGraph(
     issues.push({ code, step_id, field, source, message })
   }
 
+  const v = C.graph.validation
   const nodes = new Map<string, WfStep>()
   for (const step of steps) {
     if (!step.id || !STEP_ID_RE.test(step.id)) {
-      pushIssue(step.id || '', '', '', `步骤 ID 无效：${step.id}`)
+      pushIssue(step.id || '', '', '', v.invalidStepId(step.id))
       continue
     }
     if (nodes.has(step.id)) {
-      pushIssue(step.id, '', '', `步骤 ID 重复：${step.id}`)
+      pushIssue(step.id, '', '', v.duplicateStepId(step.id))
       continue
     }
     nodes.set(step.id, step)
@@ -313,7 +294,7 @@ export function validateWorkflowGraph(
         const val = cfg[field]
         const nonEmpty = Array.isArray(val) ? val.length > 0 : Boolean(val)
         if (nonEmpty) {
-          pushIssue(sid, field, '', `${sid}（${step.type}）没有输入端口 ${field}`)
+          pushIssue(sid, field, '', v.unknownPort(sid, step.type, field))
         }
       }
     }
@@ -328,13 +309,13 @@ export function validateWorkflowGraph(
         if (Array.isArray(value)) sources = value
         else if (typeof value === 'string') sources = [value]
         else {
-          pushIssue(sid, field, '', `${sid}.${field} 需要上游步骤 ID 或步骤 ID 列表`)
+          pushIssue(sid, field, '', v.needUpstreamOrList(sid, field))
           continue
         }
       } else if (spec.multiple) {
         if (value == null) continue
         if (!Array.isArray(value)) {
-          pushIssue(sid, field, '', `${sid}.${field} 需要上游步骤 ID 列表`)
+          pushIssue(sid, field, '', v.needUpstreamList(sid, field))
           continue
         }
         sources = value
@@ -344,13 +325,12 @@ export function validateWorkflowGraph(
       }
       for (const source of sources) {
         if (typeof source !== 'string' || !STEP_ID_RE.test(source)) {
-          pushIssue(sid, field, '', `${sid}.${field} 需要有效的上游步骤 ID`)
+          pushIssue(sid, field, '', v.needValidUpstream(sid, field))
           continue
         }
         const upstream = nodes.get(source)
         if (!upstream || !spec.source_types.includes(upstream.type)) {
-          const label = field === 'video_from' ? '上游视频步骤' : '上游步骤'
-          pushIssue(sid, field, source, `${sid}.${field} 引用的${label} ${source} 不存在或类型不符`)
+          pushIssue(sid, field, source, v.missingUpstream(sid, field, source, field === 'video_from'))
         } else {
           parents.get(sid)!.add(source)
         }
@@ -368,7 +348,7 @@ export function validateWorkflowGraph(
         if (nodes.has(root)) {
           parents.get(sid)!.add(root)
         } else if (!['topic', 'vars', 'scene', 'scene_count'].includes(root)) {
-          pushIssue(sid, field, root, `${sid}.${field} 引用的步骤 ${root} 不存在`)
+          pushIssue(sid, field, root, v.missingTemplateStep(sid, field, root))
         }
       }
     }
@@ -399,7 +379,7 @@ export function validateWorkflowGraph(
     const cycle = findCyclePath(parents, remaining)
     const last = cycle[cycle.length - 1] ?? remaining[0] ?? ''
     const prev = cycle[cycle.length - 2] ?? last
-    pushIssue(last, '', prev, `工作流存在循环依赖：${cycle.join(' → ')}`, 'dependency_cycle')
+    pushIssue(last, '', prev, v.cycle(cycle.join(' → ')), 'dependency_cycle')
   }
 
   if (issues.length) {

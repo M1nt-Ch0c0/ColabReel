@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../../api/client'
+import { useStudioEvent, useStudioReset } from '../../../api/events'
 import type { AgentSettings, AgentSettingsPatch } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
@@ -61,9 +62,17 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
         markHealthy(startedWatermark)
         return true
       }
-    } catch { /* transient probe failure; caller retries */ }
+    } catch { /* transient probe failure; SSE push or manual retry recovers */ }
     return false
   }, [markHealthy, setDshStatus])
+
+  useStudioEvent('host', frame => {
+    const status = frame.data
+    setDshStatus(status)
+    if (status.connected) {
+      markHealthy(watermarkRef.current)
+    }
+  })
 
   useEffect(() => {
     const nowConnected = !!dsh?.connected
@@ -99,23 +108,12 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
   useEffect(() => {
     if (!open) return
     void loadSettings()
-  }, [open, tab, loadSettings])
+    if (dsh === null) void probeHost()
+  }, [open, tab, dsh === null, loadSettings, probeHost]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Poll host health while panel is open and uninitialized, offline, or awaiting post-disconnect probe: 4s x 3, then 15s.
-  useEffect(() => {
-    if (!open) return
-    const needsInitial = dsh === null
-    if (!needsInitial && dsh.connected && hostHealthySeq >= hostDisconnectWatermark) return
-    let alive = true, attempts = 0, timer = 0
-    const step = async () => {
-      const ok = await probeHost()
-      if (!alive || ok) return
-      timer = window.setTimeout(() => void step(), attempts++ < 3 ? 4000 : 15000)
-    }
-    if (needsInitial) void step()
-    else timer = window.setTimeout(() => void step(), attempts++ < 3 ? 4000 : 15000)
-    return () => { alive = false; clearTimeout(timer) }
-  }, [open, dsh?.connected, dsh === null, hostHealthySeq, hostDisconnectWatermark, probeHost])
+  useStudioReset(() => {
+    if (open) void loadSettings()
+  }, open)
 
   const notifyHostDisconnected = useCallback((): number => {
     const requiredSeq = watermarkRef.current + 1
@@ -159,6 +157,8 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
   return {
     dsh,
     connected: !!dsh?.connected,
+    hostApproval: dsh?.host_approval ?? null,
+    capabilities: dsh?.capabilities ?? {},
     hostHealthySeq,
     hostDisconnectWatermark,
     notifyHostDisconnected,

@@ -91,7 +91,7 @@ export function StepCard({
           </div>
           <span className="grow" />
           {staleOut && <span className="tag warn">{STEP_OUTPUT_COPY.staleTag}</span>}
-          {step.pause_after && <span className="tag">完成后暂停</span>}
+          {step.pause_after && <span className="tag">{C.workspace.pauseAfterTag}</span>}
           <span className={cx('tag', st === 'done' ? 'ok' : st === 'running' ? 'run' : st === 'error' ? 'bad' : '')}>
             {STEP_STATUS[st]}
           </span>
@@ -126,13 +126,13 @@ export function StepCard({
                     value={step.name}
                     disabled={running}
                     onChange={e => onUpdateStep(prev => ({ ...prev, name: e.target.value }))}
-                    aria-label="步骤名"
+                    aria-label={C.workspace.stepNameAria}
                   />
                   <Toggle on={step.enabled} onChange={v => onUpdateStep(prev => ({ ...prev, enabled: v }))}>
-                    启用
+                    {C.workspace.enabled}
                   </Toggle>
                   <Toggle on={step.pause_after} onChange={v => onUpdateStep(prev => ({ ...prev, pause_after: v }))}>
-                    完成后暂停
+                    {C.workspace.pauseAfterTag}
                   </Toggle>
                 </div>
                 <SourceFields step={step} steps={steps} run={run} disabled={running} onUpdateStep={onUpdateStep} />
@@ -154,18 +154,18 @@ export function StepCard({
                       <button
                         className="btn sm"
                         disabled={running}
-                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.()), hasPartialCheckpoint ? C.board.resumeStep : '只跑这一步')}
+                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.()), hasPartialCheckpoint ? C.board.resumeStep : C.workspace.runOnlyThisStep)}
                       >
                         <RotateCcw size={13} />
-                        {hasPartialCheckpoint ? C.board.resumeStep : '只跑这一步'}
+                        {hasPartialCheckpoint ? C.board.resumeStep : C.workspace.runOnlyThisStep}
                       </button>
                       <button
                         className="btn sm"
                         disabled={running}
-                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, false, getRevision?.()), hasPartialCheckpoint ? C.board.resumeFromHere : '从这一步往后跑')}
+                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, false, getRevision?.()), hasPartialCheckpoint ? C.board.resumeFromHere : C.workspace.runFromHereToast)}
                       >
                         <Play size={13} />
-                        {hasPartialCheckpoint ? C.board.resumeFromHere : '从这里往后跑'}
+                        {hasPartialCheckpoint ? C.board.resumeFromHere : C.workspace.runFromHere}
                       </button>
                       {hasPartialCheckpoint && (
                         <button
@@ -180,17 +180,17 @@ export function StepCard({
                     </>
                   )}
                   <span className="grow" />
-                  <button className="iconbtn sm" disabled={running || idx === 0} onClick={() => onMove(-1)} aria-label="上移">
+                  <button className="iconbtn sm" disabled={running || idx === 0} onClick={() => onMove(-1)} aria-label={C.workspace.moveUpAria}>
                     <ArrowUp size={14} />
                   </button>
-                  <button className="iconbtn sm" disabled={running || idx === steps.length - 1} onClick={() => onMove(1)} aria-label="下移">
+                  <button className="iconbtn sm" disabled={running || idx === steps.length - 1} onClick={() => onMove(1)} aria-label={C.workspace.moveDownAria}>
                     <ArrowDown size={14} />
                   </button>
                   <button
                     className="iconbtn sm"
                     disabled={running || (!!run && steps.length === 1)}
                     onClick={onRemove}
-                    aria-label="删除步骤"
+                    aria-label={C.workspace.deleteStepAria}
                   >
                     <Trash2 size={14} />
                   </button>

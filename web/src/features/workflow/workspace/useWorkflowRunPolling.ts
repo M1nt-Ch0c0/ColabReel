@@ -1,50 +1,55 @@
-import { useEffect } from 'react'
-import { api } from '../../../api/client'
-import type { RunStatus } from '../../../api/types'
+import { useCallback, useEffect, useRef } from 'react'
+import { api, ApiError } from '../../../api/client'
+import { useStudioEvent, useStudioReset } from '../../../api/events'
+import type { RunStatus, WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
+import { AGENT_COPY as C, errorCopy } from '../agentCopy'
+import { commitRemoteWorkflowRun } from './useRunSaveQueue'
 
 export function useWorkflowRunPolling(runId: string | undefined, status: RunStatus | undefined) {
   const loadWf = useStore(s => s.loadWf)
-  const setRun = useStore(s => s.setWfRun)
   const toast = useStore(s => s.toast)
-  const activeStatus = useStore(s => s.status?.workflow_active?.status)
-  const activeId = useStore(s => s.status?.workflow_active?.id)
+  const prevStatusRef = useRef<RunStatus | undefined>(status)
 
   useEffect(() => {
-    if (!runId || status !== 'running') return
-    let fetching = false
-    let active = true
-    const id = window.setInterval(async () => {
-      if (fetching) return
-      fetching = true
-      try {
-        const r = await api.wf.run(runId)
-        if (!active || useStore.getState().wfRun?.id !== runId) return
-        setRun(r.run)
-        if (r.run.status !== 'running') {
-          void loadWf()
-          if (r.run.status === 'done') toast('工作流完成，成片已存入作品库', 'ok')
-          else if (r.run.status === 'paused') toast(r.run.pause_reason || '已暂停，检查后继续', '')
-          else if (r.run.status === 'error') toast(r.run.error || '工作流失败', 'err')
-        }
-      } catch (e) {
-        if (active) toast(e instanceof Error ? e.message : '读取工作流失败', 'err')
-      } finally {
-        fetching = false
-      }
-    }, 1200)
-    return () => {
-      active = false
-      window.clearInterval(id)
+    prevStatusRef.current = status
+  }, [runId, status])
+
+  const applyIncomingRun = useCallback((remote: WfRun) => {
+    const prev = prevStatusRef.current
+    const committed = commitRemoteWorkflowRun(remote)
+    if (!committed) return
+    prevStatusRef.current = committed.status
+    if (prev === 'running' && committed.status !== 'running') {
+      void loadWf()
+      if (committed.status === 'done') toast(C.toast.runDone, 'ok')
+      else if (committed.status === 'paused') toast(C.toast.runPaused, '')
+      else if (committed.status === 'error') toast(C.toast.runError, 'err')
     }
-  }, [runId, status, loadWf, setRun, toast])
+  }, [loadWf, toast])
 
-  useEffect(() => {
-    if (!runId || activeId !== runId || activeStatus === status || status === 'running') return
-    let active = true
+  useStudioEvent('run', frame => {
+    if (!runId) return
+    const payload = frame.data
+    if (payload.deleted) {
+      const deletedId = payload.id ?? payload.run_id
+      if (deletedId === runId && useStore.getState().wfRun?.id === runId) {
+        useStore.getState().setWfRun(null)
+      }
+      return
+    }
+    if (payload.id !== runId) return
+    applyIncomingRun(payload)
+  }, !!runId)
+
+  useStudioReset(() => {
+    if (!runId) return
     void api.wf.run(runId)
-      .then(r => { if (active && useStore.getState().wfRun?.id === runId) setRun(r.run) })
-      .catch(e => { if (active) toast(e instanceof Error ? e.message : '读取工作流失败', 'err') })
-    return () => { active = false }
-  }, [activeId, activeStatus, runId, status, setRun, toast])
+      .then(r => {
+        if (useStore.getState().wfRun?.id === runId) applyIncomingRun(r.run)
+      })
+      .catch(err => {
+        toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
+      })
+  }, !!runId)
 }

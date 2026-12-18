@@ -187,8 +187,8 @@ describe('#101 topbar Colab pill dedupes grabbing and preserves balance / burn r
   })
 })
 
-describe('#102 useComposerBridge polling discipline and hidden-tab safety', () => {
-  test('suspends when hidden, slow-polls when closed, wakes on open/edit, respects retry_after_ms, skips hidden in-flight patches', async () => {
+describe('#102 useComposerBridge SSE push discipline and hidden-tab safety', () => {
+  test('suspends when hidden, keeps zero idle timers, wakes on open/edit, respects retry_after_ms, skips hidden in-flight patches', async () => {
     resetStore()
     const origSync = clientMod.api.wf.syncComposer
     const calls = []
@@ -207,25 +207,27 @@ describe('#102 useComposerBridge polling discipline and hidden-tab safety', () =
       assert.equal(nextDelay(), 0)
       await fireAllTimers()
       assert.equal(calls.length, 1)
-      assert.equal(nextDelay(), bridgeMod.COMPOSER_POLL_CLOSED_MS)
+      assert.equal(timers.size, 0, 'idle composer bridge must not schedule periodic polling timers')
 
       storeMod.useStore.getState().setAssistantOpen(true)
       assert.equal(nextDelay(), 0)
       await fireAllTimers()
       assert.equal(calls.length, 2)
-      assert.equal(nextDelay(), bridgeMod.COMPOSER_POLL_OPEN_MS)
+      assert.equal(timers.size, 0)
 
       storeMod.useStore.getState().patchDraft({ prompt: 'sunset' })
       assert.equal(nextDelay(), bridgeMod.COMPOSER_EDIT_DEBOUNCE_MS)
       await fireAllTimers()
       assert.equal(calls.length, 3)
       assert.equal(calls[2].body.composer?.prompt, 'sunset')
+      assert.equal(timers.size, 0)
 
       const realNow = Date.now
       let fakeNow = realNow()
       Date.now = () => fakeNow
       try {
         nextReply = () => ({ retry_after_ms: 6000, needs_snapshot: false, patch: null, conflict: false })
+        storeMod.useStore.getState().patchDraft({ prompt: 'sunset-2' })
         await fireAllTimers()
         assert.equal(calls.length, 4)
         assert.equal(nextDelay(), 6000)
@@ -238,18 +240,20 @@ describe('#102 useComposerBridge polling discipline and hidden-tab safety', () =
         await fireAllTimers()
         assert.equal(calls.length, 5)
         assert.ok(calls[4].body.composer, 'retry after retry_after_ms must resend full snapshot')
+        assert.equal(timers.size, 0)
       } finally { Date.now = realNow }
 
       // Staying hidden while sync is in flight skips applying/persisting patch and leaves zero timers
       const revBefore = storeMod.useStore.getState().draftRevision
       let resolveInFlight
       nextReply = () => new Promise(r => { resolveInFlight = r })
+      storeMod.useStore.getState().patchDraft({ prompt: 'sunset-3' })
       await fireAllTimers()
       assert.equal(calls.length, 6)
       mockHidden = true; docTarget.dispatchEvent('visibilitychange')
       resolveInFlight({ needs_snapshot: false, conflict: false, patch: { workspace: 'image', base_revision: revBefore, revision: 'a'.repeat(32), changes: { prompt: 'hidden-drop' } } })
       await flush()
-      assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset')
+      assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset-3')
       assert.equal(timers.size, 0)
 
       // Hide + quick return before stale reply settles also discards stale reply and triggers fresh sync
@@ -262,12 +266,119 @@ describe('#102 useComposerBridge polling discipline and hidden-tab safety', () =
       nextReply = () => ({ needs_snapshot: false, patch: null, conflict: false })
       resolveInFlight({ needs_snapshot: false, conflict: false, patch: { workspace: 'image', base_revision: revBefore, revision: 'b'.repeat(32), changes: { prompt: 'stale-return' } } })
       await flush()
-      assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset')
+      assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset-3')
       assert.equal(nextDelay(), 0)
       stop()
     } finally {
       clientMod.api.wf.syncComposer = origSync
     }
+  })
+})
+
+describe('SSE event bus client and store snapshot/round/run push appliers', () => {
+  test('StudioEventStream enforces monotonic seq dedup and emits reset on server reset frames', async () => {
+    const eventsMod = await vite.ssrLoadModule('/src/api/events.ts')
+    const createdSources = []
+    class FakeEventSource {
+      constructor(url) {
+        this.url = url
+        this.readyState = 1
+        this.onerror = null
+        this.onopen = null
+        this.listeners = new Map()
+        this.closed = false
+        createdSources.push(this)
+      }
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? []
+        list.push(fn)
+        this.listeners.set(type, list)
+      }
+      emit(type, payload, lastEventId = '') {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ data: JSON.stringify(payload), lastEventId })
+        }
+      }
+      close() { this.closed = true; this.readyState = 2 }
+    }
+    const bus = new eventsMod.StudioEventStream({
+      createEventSource: url => new FakeEventSource(url),
+      isHidden: () => false,
+    })
+    const received = []
+    let resets = 0
+    const unsub1 = bus.subscribe('studio', frame => received.push(frame.seq))
+    const unsub2 = bus.subscribeReset(() => { resets++ })
+    assert.equal(createdSources.length, 1, 'multiple subscribers must share one EventSource')
+    const es = createdSources[0]
+    es.emit('studio', { seq: 5, topic: 'studio', ts: 1, data: { ok: 1 } }, '5')
+    es.emit('studio', { seq: 5, topic: 'studio', ts: 1, data: { ok: 1 } }, '5') // duplicate seq ignored
+    es.emit('studio', { seq: 4, topic: 'studio', ts: 1, data: { ok: 1 } }, '4') // stale seq ignored
+    es.emit('studio', { seq: 6, topic: 'studio', ts: 2, data: { ok: 2 } }, '6')
+    assert.deepEqual(received, [5, 6])
+    assert.equal(bus.getLastSeq(), 6)
+
+    es.emit('reset', { seq: 10, topic: 'reset', ts: 3, reason: 'queue_overflow' }, '10')
+    assert.equal(resets, 1)
+    assert.equal(bus.getLastSeq(), 10)
+
+    unsub1()
+    assert.equal(es.closed, false, 'source stays open while reset subscriber remains')
+    unsub2()
+    assert.equal(es.closed, true, 'source closes once all subscribers detach')
+
+    // 401 auth probe failure stops reconnect loop immediately, resets lastSeq, and triggers onUnauthorized
+    const unauthSources = []
+    let unauthorizedCalls = 0
+    let scheduledTimers = 0
+    const unauthBus = new eventsMod.StudioEventStream({
+      createEventSource: url => {
+        const s = new FakeEventSource(url)
+        unauthSources.push(s)
+        return s
+      },
+      probeAuth: async () => false,
+      onUnauthorized: () => { unauthorizedCalls++ },
+      setTimeoutFn: () => { scheduledTimers++; return 1 },
+      isHidden: () => false,
+    })
+    const off = unauthBus.subscribe('studio', () => {})
+    assert.equal(unauthSources.length, 1)
+    unauthSources[0].emit('studio', { seq: 7, topic: 'studio', ts: 4, data: { ok: 1 } }, '7')
+    assert.equal(unauthBus.getLastSeq(), 7)
+    unauthSources[0].onerror?.(new Event('error'))
+    await flush()
+    assert.equal(unauthorizedCalls, 1, '401 probe must invoke onUnauthorized once')
+    assert.equal(scheduledTimers, 0, '401 probe must NOT schedule reconnect timers')
+    assert.equal(unauthBus.getLastSeq(), null, '401 stop must clear lastSeq')
+    off()
+  })
+
+  test('store applyRoundEvent handles upsert/delete/restore/purge and applyStudioSnapshot syncs without selectPollInterval', () => {
+    resetStore()
+    assert.equal('selectPollInterval' in storeMod, false, 'legacy selectPollInterval should be removed')
+    storeMod.useStore.setState({ cfg: SAMPLE_CONFIG, rounds: [], roundsRev: 0 })
+
+    const r1 = { id: '001', kind: 'image', prompt: 'first', mtime: 100 }
+    const r2 = { id: '002', kind: 'video', prompt: 'second', mtime: 200 }
+    storeMod.useStore.getState().applyRoundEvent({ action: 'upsert', rev: 1, round: r1 })
+    storeMod.useStore.getState().applyRoundEvent({ action: 'upsert', rev: 2, round: r2 })
+    assert.deepEqual(storeMod.useStore.getState().rounds.map(r => r.id), ['002', '001'])
+    assert.equal(storeMod.useStore.getState().roundsRev, 2)
+
+    storeMod.useStore.getState().setViewing('002')
+    storeMod.useStore.getState().applyRoundEvent({ action: 'delete', rev: 3, round_ids: ['002'] })
+    assert.deepEqual(storeMod.useStore.getState().rounds.map(r => r.id), ['001'])
+    assert.equal(storeMod.useStore.getState().viewing, null)
+    assert.equal(storeMod.useStore.getState().roundsRev, 3)
+
+    storeMod.useStore.getState().applyRoundEvent({ action: 'restore', rev: 4, rounds: [r2] })
+    assert.deepEqual(storeMod.useStore.getState().rounds.map(r => r.id), ['002', '001'])
+    assert.equal(storeMod.useStore.getState().roundsRev, 4)
+
+    storeMod.useStore.getState().applyStudioSnapshot(makeStatus({ gallery_rev: 4, log_seq: 9 }))
+    assert.equal(storeMod.useStore.getState().status?.gallery_rev, 4)
+    assert.equal(storeMod.useStore.getState().status?.log_seq, 9)
   })
 })
 

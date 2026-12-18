@@ -2,25 +2,25 @@
 
 **设计决定**　让浏览器和 dsh 成为同一个 Studio 创作引擎的两个客户端。**Harness 只负责界面内的创作与编排操作，运维与基础设施管理（抢/释 GPU、代理与服务商密钥、永久清理等）全部留在设置页，不进入 Harness。** 节点详情里的「AI 改写」直接调用领域服务，浮窗通过同一服务协作。服务端保管草稿、任务、会话和插件配置。dsh 专注理解意图、选择工具、组织多步创作。
 
-> 当前生产架构通过宿主机 `colabreel` 插件经反向 WebSocket 隧道（`WS /api/workflows/agent/dsh/bridge`，实现见 `draw_studio/workflows/dsh_daemon.py`）连接工作台，服务端在 `hello_ack` 下发 26 个静态注册的创作工具（定义于 `draw_studio/workflows/tool_schema.py:TOOLS`，经 `draw_studio/workflows/agent_tools.py` 导出），不再在服务端拉起本地 `dsh` 子进程或调用包管理器安装插件。配对方法见[部署说明](../deployment.md#连接-deepseek-harness)，工具清单见[26 项工具目录](./tool-catalog.md)。
+> **当前生产架构（v1.4.0）**：所有助手/LLM 流量纯粹经宿主机 `colabreel` 插件的反向 WebSocket 隧道（`WS /api/workflows/agent/dsh/bridge`，实现见 `draw_studio/workflows/dsh_daemon.py`）连接工作台，服务端在 `hello_ack` 下发 26 个静态注册的创作工具（定义于 `draw_studio/workflows/tool_schema.py:TOOLS`，经 `draw_studio/workflows/agent_tools.py` 导出），并在全站以单通道重负载 SSE（`GET /api/events`，支持 9 大域推送、`Last-Event-ID` 环回与 `reset` 校准）取代 7 路独立轮询。配对方法见[部署说明](../deployment.md#连接-deepseek-harness)，工具清单见[26 项工具目录](./tool-catalog.md)。
 
 本篇记录助手系统的能力边界、数据事实来源与演进决策。[26 项工具目录](./tool-catalog.md) · [详细设计](./detailed-design.md)
 
 ## 一次真实的制作过程
 
-导演选中「月面行走」这一镜，请助手保留首帧和人物，改为低机位跟拍。浮窗把选中的项目、运行、镜头和字段一起发送。助手读取这一镜的关键帧和旧词，调用 Studio 已有的 H3 改写服务，返回候选稿和使用过的参考图。导演可以直接采用，也可以先改两字。采用后，节点检查器显示同一个字段的新版本。
+导演选中「月面行走」这一镜，请助手保留首帧和人物，改为低机位跟拍。浮窗把选中的项目、运行、镜头和字段一起发送。助手调用两段式 `studio_rewrite_prompt` 读取这一镜的关键帧、旧词和官方写作规范，再提交改写稿生成持久化候选提案卡。导演可以直接在界面采用（多张提案可一键全部采用），也可以先改两字。采用后，节点检查器经 SSE 实时同步同一字段的新版本。
 
-接着导演说“其余月面镜头也这样处理，先给我预览一镜”。助手查出匹配镜头，对它们批量提出改写，再按明确的镜头提交一次生成。GPU 队列拥有任务。关掉页面后，已经提交的任务继续执行，重开时按 ID 查回进度与结果。后台工作和跨设备草稿是目标架构。分支原型已打通读草稿、修改参数、保存后回读及多轮会话。
+接着导演说“其余月面镜头也这样处理，先给我预览一镜”。助手查出匹配镜头，实时输出可折叠思考块、执行计划卡与工具执行胶囊，对目标镜头批量提出改写，再按明确镜头提交一次生成。GPU 队列拥有任务，操作进度与产出缩略图通过 `GET /api/events` SSE 实时推送；关掉页面后已提交任务继续执行，重开时按操作 ID 与事件游标自动续接。
 
 ## 能力边界和现状
 
-| 层 | 最新主干已有 | Harness 分支已验证 | 交付目标与缺口 |
-|---|---|---|---|
-| 界面 | 生图、视频、线性工作流、作品库、模型与算力设置。模板预览、笔刷、播放器选择保存在浏览器。 | 拖动/收起助手、选中节点、显示真实工具调用及参数差异。 | 按镜头显示提案、冲突、部分成功和可撤销改动。多设备共用持久草稿。 |
-| 媒体与模型 | 图片导入/裁切/局部改图、MP4 导入/取帧/裁段、视频翻修/续拍/白模动作、首尾帧和逐镜上游视频。已有专业提示词改写与模型服务商选择。 | 助手能在作品库检索素材。 | 向工具提供显式资源句柄、来源角色与顺序，复用现有媒体和推理实现。 |
-| 编排与执行 | 工作流定义、运行快照、七类步骤、审核暂停、继续/重试、输出编辑、持久生成队列、FFmpeg 拼接。执行按步骤顺序。 | 五个核心工具可读图、列节点、查作品、暂存编辑、请求运行。运行请求在界面落地。 | 逐镜标识、细粒度版本、幂等提交、后台采用提案及可续读事件。任意并行图另有调度要求。 |
-| 助手会话 | 反向 WebSocket `DshBridge`（`dsh_daemon.py`）与 `HarnessSessions` 租约（`copilot.py`） | 同上下文复用会话、并发删除返回 409 `session_busy`、停止与超时使用单调时钟控制 | 保持外部 `dsh` 反向 WS 协议稳定，无需服务端管理本地子进程 |
-| 助手设置与扩展 | 宿主机插件上报 `skills`/`commands`/`builtin_tools`，服务端提供 `GET/PATCH /api/workflows/agent/settings` | 浮窗「设置」页（`AgentSettingsPanel.tsx`）管理 `auto_confirm` / `auto_confirm_held_only` 与宿主状态 | 服务端不再承担本地插件安装；生产 Docker 镜像不含 Node/包管理器 |
+| 层 | 当前生产实现（v1.4.0） | 关键不变量与边界 |
+|---|---|---|
+| 界面与实时同步 | 实色/鸢尾紫创作工作台；单一共享 `EventSource`（`web/src/api/events.ts`）订阅 `studio`/`round`/`run`/`operation`/`proposal`/`question`/`exchange`/`composer`/`host` 9 大域，彻底取代 7 路独立轮询；有序过程块（思考/计划/工具/宿主确认/追问/Markdown 正文/提案组/内联产出操作卡）；`remark-gfm` + 站内同源安全图片白名单 + 舞台引用芯片。 | A07 对整个 `web/src/features/workflow/**` 实现零豁免全覆盖；可见中文全部归口 `agentCopy.ts`；绝不泄漏内部术语。 |
+| 媒体与模型 | 图片导入/裁切/局部改图、MP4 导入/取帧/裁段、视频翻修/续拍/白模动作、首尾帧和逐镜上游视频。全栈模型/尺寸/帧率/卸载目录由 `model_registry.py` → `generatedCatalog.ts` 单一源派生。 | 向工具提供显式资源句柄、来源角色与顺序；任务入队时冻结素材快照。 |
+| 编排与执行 | 并行 DAG 拓扑调度（`STEPS_MAX = 32`）、运行快照、七类步骤、审核暂停、继续/单步重试、逐镜稳定 `shot_id` + 字段级 CAS、幂等提交、FFmpeg 拼接。 | `WorkflowEngine` 与前端受控 `RunCoordinator`（`applyRunCoordinatorOverlays`）防止 SSE/刷新覆盖未保存或冲突中的本地编辑。 |
+| 助手会话与富流协议 | 反向 WebSocket `DshBridge`（`dsh_daemon.py`）与 `HarnessSessions` 租约（`copilot.py`），支持 v1.4.0 富事件流（`thinking_delta`/`thinking`/`assistant_segment`/`plan`/`host_approval`/`blocks[]`）、`pending_question` 刷新恢复与 `prune_expired` 独立清理任务。 | 同上下文复用会话、并发冲突返回 409 `busy` / `session_busy`（统一 20 个 `ErrorEnvelope` 错误码）；同步 WS RPC 与 SQLite 均与事件循环隔离。 |
+| 助手设置与扩展 | 宿主机插件上报 `skills`/`commands`/`builtin_tools`/`capabilities`/`host_approval`，服务端提供 `GET/PATCH /api/workflows/agent/settings` | 浮窗「设置」页（`AgentSettingsPanel.tsx`）管理 `auto_confirm` / `auto_confirm_held_only`；生产 Docker 镜像仅含 Python 3.13 + FFmpeg（零 Node/包管理器）。 |
 
 应用 OpenAPI 完整路由见 [HTTP API](../API.md)，已注册的 26 个创作工具定义见 [`draw_studio/workflows/tool_schema.py`](../../draw_studio/workflows/tool_schema.py)（经 [`draw_studio/workflows/agent_tools.py`](../../draw_studio/workflows/agent_tools.py) 导出）与 [工具目录](./tool-catalog.md)。
 

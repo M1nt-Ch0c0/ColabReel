@@ -39,6 +39,8 @@ function Options({ label, value, choices, change }: {
   )
 }
 
+const NF = C.nodeFields
+
 function IdList({ label, ids, change }: { label: string; ids: string[]; change: (ids: string[]) => void }) {
   const [editing, setEditing] = useState<string | null>(null)
   return (
@@ -46,7 +48,7 @@ function IdList({ label, ids, change }: { label: string; ids: string[]; change: 
       <input
         type="text"
         value={editing ?? ids.join(', ')}
-        placeholder="逗号分隔"
+        placeholder={NF.commaSeparated}
         onChange={e => {
           setEditing(e.target.value)
           change(e.target.value.split(/[,，\s]+/).filter(Boolean))
@@ -59,10 +61,10 @@ function IdList({ label, ids, change }: { label: string; ids: string[]; change: 
 
 function SceneIndexField({ value, change }: { value: number | null | undefined; change: (next: number | null) => void }) {
   return (
-    <Field label="指定镜头" hint="默认运行全部镜头；选序号只跑单个镜头">
+    <Field label={NF.onlySceneLabel} hint={NF.onlySceneHint}>
       <select value={value == null ? '' : String(value)} onChange={e => change(e.target.value ? Number(e.target.value) : null)}>
-        <option value="">全部镜头</option>
-        {[1, 2, 3, 4, 5, 6, 7, 8].map(n => <option key={n} value={n}>仅第 {n} 镜</option>)}
+        <option value="">{NF.allScenes}</option>
+        {[1, 2, 3, 4, 5, 6, 7, 8].map(n => <option key={n} value={n}>{NF.onlySceneN(n)}</option>)}
       </select>
     </Field>
   )
@@ -73,13 +75,13 @@ function RuntimeField({ value, change }: { value: string; change: (endpoint: str
   const gpus = useStore(s => s.cfg?.gpus)
   const held = (sessions || []).filter(s => s.endpoint && gpus?.some(g => g.id === s.gpu.toUpperCase()))
   return (
-    <Field label="运行 GPU">
+    <Field label={NF.runtimeGpuLabel}>
       <select value={value} onChange={e => change(e.target.value)}>
-        <option value="">自动选择已持有 GPU</option>
-        {value && !held.some(s => s.endpoint === value) && <option value={value}>当前不可用 · {value}</option>}
+        <option value="">{NF.autoGpuOption}</option>
+        {value && !held.some(s => s.endpoint === value) && <option value={value}>{NF.gpuUnavailableOption(value)}</option>}
         {held.map(s => <option key={s.endpoint} value={s.endpoint}>{s.gpu} · {s.name} · {s.endpoint}</option>)}
       </select>
-      {sessions && !held.length && <small className="help">当前没有已持有的 GPU</small>}
+      {sessions && !held.length && <small className="help">{NF.noHeldGpuHint}</small>}
     </Field>
   )
 }
@@ -103,14 +105,14 @@ function ImageModel({ config, patch }: FieldProps) {
   return (
     <>
       <Options
-        label="生图引擎"
+        label={NF.imageEngineLabel}
         value={config.engine || 'diffusers'}
         choices={[['diffusers', 'Diffusers'], ['comfyui', 'ComfyUI']]}
         change={engine => patch({ engine })}
       />
       {config.engine !== 'comfyui' ? (
         <>
-          <Field label="生图模型" hint="HF 仓库 ID / 链接 / 内置名">
+          <Field label={NF.imageModelLabel} hint={NF.imageModelHint}>
             <input
               type="text"
               list={listId}
@@ -130,7 +132,7 @@ function ImageModel({ config, patch }: FieldProps) {
         </>
       ) : (
         <>
-          <Field label="组合方案">
+          <Field label={NF.comfyPresetLabel}>
             <select
               value=""
               onChange={e => {
@@ -138,14 +140,14 @@ function ImageModel({ config, patch }: FieldProps) {
                 if (p) applyPreset(p)
               }}
             >
-              <option value="">选择组合方案</option>
+              <option value="">{NF.comfyPresetPlaceholder}</option>
               {[...(saved || []), ...(cfg?.comfy.builtin_presets || [])].map(p => (
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
             </select>
           </Field>
           <details className="fold">
-            <summary>ComfyUI 模型与采样器</summary>
+            <summary>{NF.comfySummary}</summary>
             <ComfyFields
               draft={comfy}
               patch={({ steps, cfg: nextCfg, ...changes }) => patch(prevCfg => ({
@@ -180,7 +182,7 @@ function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_promp
       <VideoModes options={modes} value={config.workflow} change={workflow => patch({ workflow })} />
       <FramePresets value={config.num_frames} change={num_frames => patch({ num_frames })} />
       {type === 'video_gen' && (
-        <Field label="视频模型" hint="内置名或 HF 仓库 ID">
+        <Field label={NF.videoModelLabel} hint={NF.videoModelHint}>
           <input
             type="text"
             list={modelListId}
@@ -205,9 +207,9 @@ function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_promp
               from: 'previous_segment',
             },
           }))}
-          title="从上游参考视频节点自动抽末帧作为本段首帧"
+          title={NF.autoChainLastFrameHint}
         >
-          自动续接上一段末帧
+          {NF.autoChainLastFrame}
         </Toggle>
       )}
       {(tail || (ref && !videoFrom)) && (
@@ -220,17 +222,19 @@ function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_promp
               onPick: (r: { id: string }) => patch({ [field]: r.id }),
             })}
           >
-            {id ? `更换${tail ? '尾帧' : '视频'} ${rid(id)}` : tail ? '从作品库选尾帧' : '从作品库选视频'}
+            {id
+              ? (tail ? NF.replaceTailFrame(rid(id)) : NF.replaceVideoRef(rid(id)))
+              : (tail ? NF.pickTailFrame : NF.pickVideoRef)}
           </button>
-          {id && <button type="button" className="btn sm ghost" onClick={() => patch({ [field]: '' })}>移除</button>}
+          {id && <button type="button" className="btn sm ghost" onClick={() => patch({ [field]: '' })}>{NF.remove}</button>}
         </div>
       )}
       {ref && (videoFrom || config.video_round_id) && (
-        <Field label="参考视频用途">
+        <Field label={NF.videoTaskLabel}>
           <select value={config.video_task || 'edit'} onChange={e => patch({ video_task: e.target.value })}>
-            <option value="edit">翻修原片</option>
-            <option value="continue">续拍下一段</option>
-            <option value="motion">白模 + 人设</option>
+            <option value="edit">{NF.videoTaskEdit}</option>
+            <option value="continue">{NF.videoTaskContinue}</option>
+            <option value="motion">{NF.videoTaskMotion}</option>
           </select>
         </Field>
       )}
@@ -274,20 +278,20 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
       ) : (
         <>
           <ImageModel config={config} patch={patch} />
-          <Field label="提示词模板">
+          <Field label={NF.promptTemplateLabel}>
             <textarea rows={2} value={config.prompt_template} onChange={e => patch({ prompt_template: e.target.value })} />
           </Field>
           {hasScenesSource && config.scene_index == null && (
-            <Field label={C.nodeFields.maxScenesLabel}>
-              <Slider label={C.nodeFields.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
+            <Field label={NF.maxScenesLabel}>
+              <Slider label={NF.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
             </Field>
           )}
           {truncatesScript && (
             <div className="warnbox node-field-warn" role="status">
-              <span>{C.nodeFields.maxScenesTruncate(maxScenesVal, scriptScenes)}</span>
+              <span>{NF.maxScenesTruncate(maxScenesVal, scriptScenes)}</span>
               {!disabled && (
                 <button type="button" className="btn sm" onClick={() => patch({ max_scenes: scriptScenes })}>
-                  {C.nodeFields.syncMaxScenes(scriptScenes)}
+                  {NF.syncMaxScenes(scriptScenes)}
                 </button>
               )}
             </div>
@@ -295,13 +299,13 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
         </>
       )}
       <div className="field">
-        <span className="fl">画幅 <b className="tabular">{config.width} × {config.height}</b></span>
+        <span className="fl">{NF.frameSizeLabel} <b className="tabular">{config.width} × {config.height}</b></span>
         <SizePresets video={video} width={config.width} height={config.height} change={(width, height) => patch({ width, height })} />
       </div>
       <RuntimeField value={config.runtime_endpoint || ''} change={runtime_endpoint => patch({ runtime_endpoint })} />
       <details className="fold node-sampling">
         <summary>
-          {C.nodeFields.samplingSummary(
+          {NF.samplingSummary(
             config.steps,
             config.cfg,
             !video && config.scene_index == null ? maxScenesVal : undefined,
@@ -311,7 +315,7 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
           {(['width', 'height'] as const).map((key, i) => {
             const currentValue = typeof config[key] === 'number' ? config[key] : undefined
             return (
-              <Field key={key} label={i ? '高' : '宽'}>
+              <Field key={key} label={i ? NF.heightLabel : NF.widthLabel}>
                 <NumericInput
                   integer
                   value={currentValue}
@@ -326,7 +330,7 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
           })}
         </div>
         <SamplingFields video={video} steps={config.steps} cfg={config.cfg} limits={limits} change={patch} />
-        <Field label="种子">
+        <Field label={NF.seedLabel}>
           <NumericInput
             integer
             min={-1}
@@ -335,24 +339,24 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
             onCommit={value => patch({ seed: value ?? -1 })}
           />
         </Field>
-        <Field label="负面提示词">
+        <Field label={NF.negativePromptLabel}>
           <textarea rows={2} value={config.negative || ''} onChange={e => patch({ negative: e.target.value })} />
         </Field>
         {!video && (
           <>
             <SceneIndexField value={config.scene_index} change={scene_index => patch({ scene_index })} />
-            <Field label="提示词前缀">
+            <Field label={NF.promptPrefixLabel}>
               <input type="text" value={config.prompt_prefix || ''} onChange={e => patch({ prompt_prefix: e.target.value })} />
             </Field>
             {(!hasScenesSource || config.scene_index != null) && (
-              <Field label={C.nodeFields.maxScenesLabel}>
-                <Slider label={C.nodeFields.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
+              <Field label={NF.maxScenesLabel}>
+                <Slider label={NF.maxScenesLabel} min={1} max={8} value={maxScenesVal} onChange={max_scenes => patch({ max_scenes })} />
               </Field>
             )}
           </>
         )}
         {video && (
-          <Field label="自定义帧数">
+          <Field label={NF.customFramesLabel}>
             <NumericInput
               integer
               value={typeof config.num_frames === 'number' ? config.num_frames : undefined}
@@ -417,18 +421,22 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
       body = (
         <>
           <Options
-            label="资产角色"
+            label={NF.assetRoleLabel}
             value={config.role}
-            choices={[['character', '角色人设'], ['style', '风格参考'], ['scene', '场景参考']]}
+            choices={[
+              ['character', NF.assetRoles.character],
+              ['style', NF.assetRoles.style],
+              ['scene', NF.assetRoles.scene],
+            ]}
             change={role => patch({ role })}
           />
           <AssetInputs step={step} local={local} onAct={onAct} run={run} change={round_ids => patch({ round_ids })} />
-          <Field label="素材备注">
+          <Field label={NF.assetNoteLabel}>
             <input type="text" value={config.note || ''} onChange={e => patch({ note: e.target.value })} />
           </Field>
           <details className="fold">
-            <summary>按作品编号选择</summary>
-            <IdList label="画廊作品编号" ids={config.round_ids || []} change={round_ids => patch({ round_ids })} />
+            <summary>{NF.pickByRoundId}</summary>
+            <IdList label={NF.galleryRoundIdsLabel} ids={config.round_ids || []} change={round_ids => patch({ round_ids })} />
           </details>
         </>
       )
@@ -437,15 +445,18 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
       body = (
         <>
           <Options
-            label="输出格式"
+            label={NF.outputFormatLabel}
             value={config.output_format}
-            choices={[['storyboard', '结构化分镜'], ['text', '纯文本']]}
+            choices={[
+              ['storyboard', NF.outputFormats.storyboard],
+              ['text', NF.outputFormats.text],
+            ]}
             change={output_format => patch({ output_format })}
           />
-          <Field label="镜头数">
-            <Slider label="镜头数" min={1} max={8} value={config.scene_count} onChange={scene_count => patch({ scene_count })} />
+          <Field label={NF.sceneCountLabel}>
+            <Slider label={NF.sceneCountLabel} min={1} max={8} value={config.scene_count} onChange={scene_count => patch({ scene_count })} />
           </Field>
-          {instruction('导演指令')}
+          {instruction(NF.directorInstructionLabel)}
         </>
       )
       break
@@ -453,37 +464,37 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
       const rawUrl = String(config.url || '').trim()
       const hasUrl = Boolean(rawUrl) && !hasTemplateExpr(rawUrl)
       const hasScenes = Boolean(String(config.scenes_from || '').trim())
-      const queryLabel = hasScenes && !hasUrl ? C.nodeFields.webFallbackQueryLabel : C.nodeFields.webQueryLabel
+      const queryLabel = hasScenes && !hasUrl ? NF.webFallbackQueryLabel : NF.webQueryLabel
       const queryHint = hasUrl
-        ? C.nodeFields.webQueryIgnoredByUrl
+        ? NF.webQueryIgnoredByUrl
         : hasScenes
-          ? C.nodeFields.webQueryFallbackHint
-          : C.nodeFields.webQueryActiveHint
-      const urlHint = hasUrl ? C.nodeFields.webUrlActiveHint : C.nodeFields.webUrlHint
+          ? NF.webQueryFallbackHint
+          : NF.webQueryActiveHint
+      const urlHint = hasUrl ? NF.webUrlActiveHint : NF.webUrlHint
       body = (
         <>
           <p className="help node-source-mode">
             {hasUrl
-              ? C.nodeFields.webSourceModeUrl
+              ? NF.webSourceModeUrl
               : hasScenes
-                ? C.nodeFields.webSourceModeScenes
-                : C.nodeFields.webSourceModeQuery}
+                ? NF.webSourceModeScenes
+                : NF.webSourceModeQuery}
           </p>
           <Field label={queryLabel} hint={queryHint}>
             <input type="text" value={config.search_query || ''} onChange={e => patch({ search_query: e.target.value })} />
           </Field>
           {hasScenes && !hasUrl && !disabled && (
             <button type="button" className="btn sm ghost" onClick={() => patch({ scenes_from: '' })}>
-              {C.nodeFields.webUseQueryOnly}
+              {NF.webUseQueryOnly}
             </button>
           )}
-          <Field label={C.nodeFields.webUrlLabel} hint={urlHint}>
-            <input type="url" placeholder={C.nodeFields.webUrlPlaceholder} value={config.url || ''} onChange={e => patch({ url: e.target.value })} />
+          <Field label={NF.webUrlLabel} hint={urlHint}>
+            <input type="url" placeholder={NF.webUrlPlaceholder} value={config.url || ''} onChange={e => patch({ url: e.target.value })} />
           </Field>
-          <Field label="最多张数">
-            <Slider label="最多张数" min={1} max={limits?.refs_max ?? 6} value={config.max_images} onChange={max_images => patch({ max_images })} />
+          <Field label={NF.maxImagesLabel}>
+            <Slider label={NF.maxImagesLabel} min={1} max={limits?.refs_max ?? 6} value={config.max_images} onChange={max_images => patch({ max_images })} />
           </Field>
-          {instruction('选图要求')}
+          {instruction(NF.imagePickInstructionLabel)}
         </>
       )
       break
@@ -492,7 +503,7 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
       body = (
         <>
           <VideoParameters config={config} patch={patch} type="h3_prompt" />
-          {instruction('运镜与声音指令')}
+          {instruction(NF.motionAudioInstructionLabel)}
         </>
       )
       break
@@ -504,10 +515,18 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
       body = (
         <>
           <GalleryItems ids={config.clip_round_ids || []} videos change={clip_round_ids => patch({ clip_round_ids })} />
-          <IdList label="指定片段编号" ids={config.clip_round_ids || []} change={clip_round_ids => patch({ clip_round_ids })} />
-          <Options label="转场" value={config.transition} choices={[['cut', '硬切'], ['fade', '淡入淡出']]} change={transition => patch({ transition })} />
+          <IdList label={NF.clipRoundIdsLabel} ids={config.clip_round_ids || []} change={clip_round_ids => patch({ clip_round_ids })} />
+          <Options
+            label={NF.transitionLabel}
+            value={config.transition}
+            choices={[
+              ['cut', NF.transitions.cut],
+              ['fade', NF.transitions.fade],
+            ]}
+            change={transition => patch({ transition })}
+          />
           {config.transition === 'fade' && (
-            <Field label="转场秒数">
+            <Field label={NF.transitionSecondsLabel}>
               <NumericInput
                 min={0.1}
                 max={1.5}
@@ -519,7 +538,7 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
             </Field>
           )}
           <div className="field">
-            <span className="fl">成片画幅</span>
+            <span className="fl">{NF.finalSizeLabel}</span>
             <SizePresets
               video
               width={config.target_width}
@@ -529,9 +548,9 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
           </div>
           <div className="g2">
             {([
-              ['target_width', '成片宽', 256, 4096],
-              ['target_height', '成片高', 256, 4096],
-              ['fps', '帧率', 12, 60],
+              ['target_width', NF.targetWidthLabel, 256, 4096],
+              ['target_height', NF.targetHeightLabel, 256, 4096],
+              ['fps', NF.fpsLabel, 12, 60],
             ] as const).map(([key, label, min, max]) => {
               const currentValue = typeof config[key] === 'number' ? config[key] : undefined
               return (
@@ -557,7 +576,7 @@ export function NodeFields({ step, steps, disabled, onUpdateStep, run, local, on
     <fieldset
       className={cx('node-fields', (step.type === 'video_gen' || step.type === 'h3_prompt') && 'video-mode')}
       disabled={disabled}
-      aria-label={`${step.name}参数`}
+      aria-label={NF.stepParamsAria(step.name)}
     >
       {body}
     </fieldset>
@@ -597,7 +616,7 @@ export function SourceFields({ steps, step, run, disabled, onUpdateStep }: {
 }) {
   const catalog = useStore(s => s.wfData?.step_catalog)
   return (
-    <fieldset className="node-fields" disabled={disabled} aria-label="节点输入">
+    <fieldset className="node-fields" disabled={disabled} aria-label={NF.nodeInputsAria}>
       {activeFields(step, catalog).map(([field, spec]) => {
         const label = PORT_LABELS[field] ?? field
         const value = step.config[field]
@@ -636,17 +655,17 @@ export function SourceFields({ steps, step, run, disabled, onUpdateStep }: {
                   )
                 })}
                 {!sources.length && (
-                  <span className="dim">{field === 'clips_from' ? '还没有视频片段节点' : '还没有参考图节点'}</span>
+                  <span className="dim">{field === 'clips_from' ? NF.noClipNodes : NF.noRefNodes}</span>
                 )}
               </div>
             </div>
           )
         }
         return (
-          <Field key={field} label={`${label}来源`}>
+          <Field key={field} label={NF.sourceLabel(label)}>
             <select value={value || ''} onChange={e => change(e.target.value)}>
-              <option value="">未连接</option>
-              {value && !sources.some(s => s.id === value) && <option value={value}>{value}（来源不可用）</option>}
+              <option value="">{NF.unconnected}</option>
+              {value && !sources.some(s => s.id === value) && <option value={value}>{NF.sourceUnavailable(value)}</option>}
               {sources.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           </Field>

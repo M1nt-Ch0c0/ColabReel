@@ -33,24 +33,24 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
   if (!data) return <aside className="wf-side glass" />
 
   const delRun = async (id: string) => {
-    if (!(await ask({ title: '删除这条运行记录？', body: '已生成的作品仍保留在作品库。', ok: '删除', danger: true }))) return
+    if (!(await ask({ title: C.workspace.deleteRunTitle, body: C.workspace.deleteRunBody, ok: C.workspace.deleteOk, danger: true }))) return
     try {
       await api.wf.deleteRun(id)
       discardRunSaves(id)
       if (run?.id === id) setRun(null)
       await loadWf()
     } catch (e) {
-      toast(e instanceof Error ? e.message : '删除失败', 'err')
+      toast(e instanceof Error ? e.message : C.workspace.deleteFailed, 'err')
     }
   }
 
   const delTpl = async (id: string) => {
-    if (!(await ask({ title: '删除这个模板？', ok: '删除', danger: true }))) return
+    if (!(await ask({ title: C.workspace.deleteTemplateTitle, ok: C.workspace.deleteOk, danger: true }))) return
     try {
       await api.wf.deleteTemplate(id)
       await loadWf()
     } catch (e) {
-      toast(e instanceof Error ? e.message : '删除失败', 'err')
+      toast(e instanceof Error ? e.message : C.workspace.deleteFailed, 'err')
     }
   }
 
@@ -78,9 +78,9 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
         )}
         <div className="wf-side-h">
           <LayoutTemplate size={15} />
-          <h2>模板</h2>
+          <h2>{C.workspace.templatesHeading}</h2>
           <span className={cx('tag', data.ffmpeg_available ? 'ok' : 'warn')}>
-            FFmpeg {data.ffmpeg_available ? '就绪' : '未安装'}
+            {data.ffmpeg_available ? C.workspace.ffmpegReady : C.workspace.ffmpegMissing}
           </span>
         </div>
         <div className="wf-list">
@@ -97,12 +97,12 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
               <div className="wt">
                 <b>{t.name}</b>
                 {t.builtin ? (
-                  <span className="tag">内置</span>
+                  <span className="tag">{C.workspace.builtinTag}</span>
                 ) : (
                   <button
                     className="iconbtn sm"
                     onClick={e => { e.stopPropagation(); void delTpl(t.id) }}
-                    aria-label="删除模板"
+                    aria-label={C.workspace.deleteTemplateAria}
                   >
                     <X size={12} />
                   </button>
@@ -110,7 +110,7 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
               </div>
               {t.description && <p>{t.description}</p>}
               <small className="dim">
-                {t.steps.length} 步{' '}
+                {C.workspace.stepCount(t.steps.length)}{' '}
                 {t.steps.some(s => s.enabled && s.pause_after) && (
                   <>
                     <Pause size={12} />
@@ -123,7 +123,7 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
         </div>
         <div className="wf-side-h">
           <History size={15} />
-          <h2>运行记录</h2>
+          <h2>{C.workspace.runsHeading}</h2>
           <span className="dim">{data.runs.length}</span>
         </div>
         <div className="wf-list">
@@ -144,7 +144,7 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
                 <button
                   className="iconbtn sm"
                   onClick={e => { e.stopPropagation(); void delRun(r.id) }}
-                  aria-label="删除记录"
+                  aria-label={C.workspace.deleteRunAria}
                 >
                   <X size={12} />
                 </button>
@@ -154,8 +154,8 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
                 <i style={{ width: `${r.total_steps ? (r.done_steps / r.total_steps) * 100 : 0}%` }} />
               </div>
               <small className="dim">
-                {r.done_steps}/{r.total_steps} 步
-                {r.final_round_id ? ` · 成片 ${rid(r.final_round_id)}` : ''} · {ago(r.updated_at)}
+                {C.workspace.stepProgress(r.done_steps, r.total_steps)}
+                {r.final_round_id ? C.workspace.finalRoundSuffix(rid(r.final_round_id)) : ''} · {ago(r.updated_at)}
               </small>
             </div>
           ))}

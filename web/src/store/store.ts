@@ -1,12 +1,14 @@
 import type { GalleryFilter } from '../features/library/gallery'
 import { workflowLink } from '../features/workflow/workspace/workflowNavigation'
-// 全局状态。服务端数据以轮询为准，本地只保留草稿、视图偏好和弹层。
+// 全局状态。服务端数据由统一 SSE 实时推送，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError, TransportError } from '../api/client'
+import type { RoundSsePayload, RunSsePayload, StudioSsePayload } from '../api/events'
+import { GENERATED_VIDEO_H3_PRECISIONS } from '../api/generatedCatalog'
 import { canonicalVideoModelId, isRepositoryId, normalizeLoraLink, normalizeVideoModel } from '../lib/hfLinks'
 import { checkLoras, loraCheckKey } from '../lib/loraCheck'
 import { supportsGgufModel } from '../lib/modelHint'
-import { videoOffloadMode } from '../api/types'
+import { normalizeWorkflowRun, videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
   GrabOptions, H3Precision, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowActive, WorkflowsResponse,
@@ -30,7 +32,7 @@ const DEFAULT_IMAGE_PARAMS: ModeDraftParams = { width: 768, height: 1152, steps:
 const DEFAULT_VIDEO_PARAMS: ModeDraftParams = { width: 1280, height: 768, steps: 30, cfg: 5, loras: [] }
 const REVISION_RE = /^[a-f0-9]{32}$/
 export const BOOT_HYDRATION_GRACE_MS = 1500
-const VALID_H3_PRECISIONS = new Set<H3Precision>(['bf16', 'auto_int8', 'int8_encoder', 'int8_denoiser', 'int8_both'])
+const VALID_H3_PRECISIONS = new Set<H3Precision>(GENERATED_VIDEO_H3_PRECISIONS.map(item => item.id))
 const SHARED_COMPOSER_FIELDS = new Set<keyof Draft>(['prompt', 'idea', 'negative', 'seed', 'count'])
 
 export interface Draft {
@@ -348,6 +350,9 @@ interface Store {
   assistantOpen: boolean
   loadDsh: () => Promise<void>
   setDshStatus: (next: DshStatus) => void
+  applyStudioSnapshot: (snap: StudioSsePayload) => void
+  applyRoundEvent: (ev: RoundSsePayload) => void
+  applyRunSseEvent: (ev: RunSsePayload) => void
   setLibraryOpen: (v: boolean) => void
   setLogsOpen: (v: boolean) => void
   toggleLogs: () => void
@@ -382,6 +387,7 @@ interface Store {
 
 let toastSeq = 1
 let saveTimer = 0
+let logSyncTimer = 0
 const pendingSubmissions = new Set<string>()
 let booting: Promise<void> | null = null
 let statusRequest = 0
@@ -390,6 +396,15 @@ let roundsInFlight: { promise: Promise<boolean>; request: number } | null = null
 let dshRequest = 0
 const initialTheme = typeof document !== 'undefined' ? document.documentElement.dataset.theme : undefined
 const initialSearch = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams()
+
+function sortRoundsDesc(items: readonly Round[]): Round[] {
+  return [...items].sort((a, b) => {
+    const numA = Number(a.id)
+    const numB = Number(b.id)
+    if (Number.isFinite(numA) && Number.isFinite(numB) && numA !== numB) return numB - numA
+    return (b.mtime ?? 0) - (a.mtime ?? 0)
+  })
+}
 
 export function reconcileRuntimeEndpoint(
   draft: Draft,
@@ -435,7 +450,7 @@ if (initialDraftState.needsPersist) {
 }
 
 export const useStore = create<Store>((set, get) => {
-  const fetchRounds = async (opts?: { targetRev?: number; force?: boolean }): Promise<boolean> => {
+  const fetchRounds = async (opts?: { targetRev?: number; force?: boolean; reportError?: boolean }): Promise<boolean> => {
     const targetRev = opts?.targetRev
     const force = !!opts?.force
     if (!force && targetRev !== undefined && targetRev === get().roundsRev) return true
@@ -456,8 +471,10 @@ export const useStore = create<Store>((set, get) => {
           return { rounds: r.rounds, roundsRev: r.rev, viewing, selected }
         })
         return true
-      } catch {
-        /* 轮询会重试 */
+      } catch (err) {
+        if (opts?.reportError && !(err instanceof ApiError && err.status === 401)) {
+          get().toast(err instanceof Error ? err.message : '加载作品库失败', 'err')
+        }
         return false
       } finally {
         if (roundsInFlight?.request === request) roundsInFlight = null
@@ -467,45 +484,74 @@ export const useStore = create<Store>((set, get) => {
     return promise
   }
 
+  const commitStatus = (st: Status, opts: { syncRounds: boolean; applyLogs: boolean }) => {
+    const prevStatus = get().status
+    const prevActive = prevStatus?.workflow_active
+    const notifyError = shouldNotifyError(st, prevStatus)
+    setClockSkew(st.server_time)
+    const incomingLogs = opts.applyLogs && Array.isArray(st.logs) ? st.logs : []
+    const logs = incomingLogs.length ? [...get().logs, ...incomingLogs].slice(-600) : get().logs
+    const nextLogSeq = opts.applyLogs ? st.log_seq : get().logSeq
+    set(s => {
+      const wfData = mergeRunSummary(s.wfData, st.workflow_active, { requireNewer: true })
+      return {
+        status: { ...st, logs: incomingLogs },
+        logs,
+        logSeq: nextLogSeq,
+        bootError: '',
+        statusError: '',
+        ...(wfData !== s.wfData ? { wfData } : {}),
+      }
+    })
+    if (
+      prevActive?.status === 'running'
+      && st.workflow_active?.id !== prevActive.id
+      && get().wfData
+      && get().wfRun?.id !== prevActive.id
+    ) {
+      void get().loadWf()
+    }
+    const reconciled = reconcileRuntimeEndpoint(get().draft, st, get().cfg)
+    if (reconciled) get().patchDraft(reconciled)
+    if (opts.syncRounds && st.gallery_rev !== get().roundsRev && get().cfg) {
+      void fetchRounds({ targetRev: st.gallery_rev })
+    }
+    if (!opts.applyLogs && st.log_seq > get().logSeq && get().logsOpen) {
+      scheduleLogSync()
+    }
+    if (notifyError) get().toast(st.error, 'err')
+  }
+
   const runRefresh = async (syncRounds: boolean): Promise<void> => {
     const request = ++statusRequest
     try {
       const st = await api.status(get().logSeq)
       if (request !== statusRequest) return
-      const prevActive = get().status?.workflow_active
-      const notifyError = shouldNotifyError(st, get().status)
-      setClockSkew(st.server_time)
-      const logs = st.logs.length ? [...get().logs, ...st.logs].slice(-600) : get().logs
-      set(s => {
-        const wfData = mergeRunSummary(s.wfData, st.workflow_active, { requireNewer: true })
-        return {
-          status: st,
-          logs,
-          logSeq: st.log_seq,
-          bootError: '',
-          statusError: '',
-          ...(wfData !== s.wfData ? { wfData } : {}),
-        }
-      })
-      if (
-        prevActive?.status === 'running'
-        && st.workflow_active?.id !== prevActive.id
-        && get().wfData
-        && get().wfRun?.id !== prevActive.id
-      ) {
-        void get().loadWf()
-      }
-      const reconciled = reconcileRuntimeEndpoint(get().draft, st, get().cfg)
-      if (reconciled) get().patchDraft(reconciled)
-      if (syncRounds && st.gallery_rev !== get().roundsRev && get().cfg) {
-        void fetchRounds({ targetRev: st.gallery_rev })
-      }
-      if (notifyError) get().toast(st.error, 'err')
+      commitStatus(st, { syncRounds, applyLogs: true })
     } catch (e) {
       if (request !== statusRequest || (e instanceof ApiError && e.status === 401)) return
       const message = e instanceof Error ? e.message : '无法读取工作台状态'
       set(get().status ? { statusError: message } : { bootError: message })
     }
+  }
+
+  const scheduleLogSync = (immediate = false) => {
+    if (typeof window === 'undefined') return
+    if (logSyncTimer) {
+      if (!immediate) return
+      window.clearTimeout(logSyncTimer)
+      logSyncTimer = 0
+    }
+    if (immediate) {
+      void runRefresh(false)
+      return
+    }
+    logSyncTimer = window.setTimeout(() => {
+      logSyncTimer = 0
+      if (get().logsOpen && (get().status?.log_seq ?? 0) > get().logSeq) {
+        void runRefresh(false)
+      }
+    }, 250)
   }
 
   return {
@@ -552,9 +598,81 @@ export const useStore = create<Store>((set, get) => {
     ++dshRequest
     set({ dsh: next, dshLoaded: true, dshStatusError: '' })
   },
+  applyStudioSnapshot: snap => {
+    ++statusRequest
+    commitStatus({ ...snap, logs: snap.logs ?? [] }, { syncRounds: true, applyLogs: false })
+  },
+  applyRoundEvent: ev => {
+    if (get().roundsRev < 0) return
+    if (ev.action === 'upsert' && ev.round) {
+      const incoming = ev.round
+      set(s => {
+        const exists = s.rounds.some(item => item.id === incoming.id)
+        const nextRounds = exists
+          ? s.rounds.map(item => (item.id === incoming.id ? incoming : item))
+          : sortRoundsDesc([incoming, ...s.rounds])
+        return { rounds: nextRounds, roundsRev: Math.max(s.roundsRev, ev.rev) }
+      })
+      return
+    }
+    if (ev.action === 'delete') {
+      const removed = new Set(ev.round_ids ?? (ev.round_id ? [ev.round_id] : []))
+      if (!removed.size) return
+      set(s => {
+        const nextRounds = s.rounds.filter(item => !removed.has(item.id))
+        const viewing = s.viewing && removed.has(s.viewing) ? null : s.viewing
+        const selected = s.selected.filter(id => !removed.has(id))
+        return { rounds: nextRounds, roundsRev: Math.max(s.roundsRev, ev.rev), viewing, selected }
+      })
+      return
+    }
+    if (ev.action === 'restore' && Array.isArray(ev.rounds)) {
+      const restored = ev.rounds
+      set(s => {
+        const byId = new Map(s.rounds.map(item => [item.id, item]))
+        for (const item of restored) byId.set(item.id, item)
+        return { rounds: sortRoundsDesc([...byId.values()]), roundsRev: Math.max(s.roundsRev, ev.rev) }
+      })
+      return
+    }
+    if (ev.action === 'purge') {
+      set(s => ({ roundsRev: Math.max(s.roundsRev, ev.rev) }))
+      return
+    }
+    void fetchRounds({ targetRev: ev.rev })
+  },
+  applyRunSseEvent: ev => {
+    if (ev.deleted) {
+      const deletedId = ev.id ?? ev.run_id
+      if (!deletedId) return
+      set(s => {
+        if (!s.wfData || !s.wfData.runs.some(item => item.id === deletedId)) return s
+        return { wfData: { ...s.wfData, runs: s.wfData.runs.filter(item => item.id !== deletedId) } }
+      })
+      return
+    }
+    const normalized = normalizeWorkflowRun(ev)
+    const summary = toRunSummary(normalized)
+    set(s => {
+      if (!s.wfData) return s
+      const existing = s.wfData.runs.some(item => item.id === summary.id)
+      if (!existing) {
+        return { wfData: { ...s.wfData, runs: [summary, ...s.wfData.runs] } }
+      }
+      const nextWfData = mergeRunSummary(s.wfData, summary)
+      return nextWfData !== s.wfData ? { wfData: nextWfData } : s
+    })
+  },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
-  setLogsOpen: v => set(v ? { logsOpen: true, assistantOpen: false } : { logsOpen: false }),
-  toggleLogs: () => set(s => (s.logsOpen ? { logsOpen: false } : { logsOpen: true, assistantOpen: false })),
+  setLogsOpen: v => {
+    set(v ? { logsOpen: true, assistantOpen: false } : { logsOpen: false })
+    if (v && (get().status?.log_seq ?? 0) > get().logSeq) scheduleLogSync(true)
+  },
+  toggleLogs: () => {
+    const nextOpen = !get().logsOpen
+    set(nextOpen ? { logsOpen: true, assistantOpen: false } : { logsOpen: false })
+    if (nextOpen && (get().status?.log_seq ?? 0) > get().logSeq) scheduleLogSync(true)
+  },
   setAssistantOpen: open => set(open ? { assistantOpen: true, logsOpen: false } : { assistantOpen: false }),
   toggleAssistant: () => set(s => (s.assistantOpen ? { assistantOpen: false } : { assistantOpen: true, logsOpen: false })),
   grabPool: lsGet<string[]>(LS_KEYS.grab, ['A100', 'H100']),
@@ -606,7 +724,7 @@ export const useStore = create<Store>((set, get) => {
     return booting
   },
   refresh: () => runRefresh(true),
-  loadRounds: async () => { await fetchRounds({ force: true }) },
+  loadRounds: async () => { await fetchRounds({ force: true, reportError: true }) },
   setWorkspace: w => {
     const s = get()
     if (w === s.workspace) return
@@ -664,11 +782,14 @@ export const useStore = create<Store>((set, get) => {
     if (revision) save()
     else saveTimer = window.setTimeout(save, 300)
   },
-  openSheet: (s, args = {}) => (
-    s === 'logs'
-      ? set({ sheet: null, sheetArgs: {}, logsOpen: true, assistantOpen: false })
-      : set({ sheet: s, sheetArgs: args })
-  ),
+  openSheet: (s, args = {}) => {
+    if (s === 'logs') {
+      set({ sheet: null, sheetArgs: {}, logsOpen: true, assistantOpen: false })
+      if ((get().status?.log_seq ?? 0) > get().logSeq) scheduleLogSync(true)
+      return
+    }
+    set({ sheet: s, sheetArgs: args })
+  },
   closeSheet: () => set({ sheet: null, sheetArgs: {} }),
   toast: (text, kind = '', undo) => {
     const toasts = get().toasts
@@ -880,12 +1001,6 @@ export const useStore = create<Store>((set, get) => {
   }),
   }
 })
-
-export function selectPollInterval({ status }: Store) {
-  if (isGrabbing(status)) return 750
-  if (status && (status.current || status.queue.some(j => j.stage !== 'waiting_for_gpu') || status.phase === 'stopping' || status.workflow_active?.status === 'running')) return 1300
-  return 5000
-}
 
 export function isGrabbing(status: Status | null) {
   return !!status?.colab.grabbing || (status?.phase === 'starting' && !status.current)

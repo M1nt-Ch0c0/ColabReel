@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../../api/client'
 import { normalizeWorkflowDef, normalizeWorkflowRun, type WfDef, type WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
+import { AGENT_COPY as C } from '../agentCopy'
 import { useWorkflowSelection } from '../WorkflowBoard'
 import { applyCoordinatorOverlays } from './useRunEditor'
 import { flushRunSaves, getRunCoordinator, notifyCoordinator } from './useRunSaveQueue'
@@ -133,7 +134,7 @@ export function useWorkflowNavigation() {
       }
     } catch (e) {
       if (requestSeq.current === req && !controller.signal.aborted) {
-        toast(e instanceof Error ? e.message : '打开记录失败', 'err')
+        toast(e instanceof Error ? e.message : C.workspace.openRunFailed, 'err')
       }
     } finally {
       if (activeFetchRef.current === controller) activeFetchRef.current = null

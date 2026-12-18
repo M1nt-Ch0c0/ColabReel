@@ -3,6 +3,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { Bot, Clapperboard, Cloud, Workflow, Image as ImageIcon, LayoutGrid, LogOut, Moon, ScrollText, Settings, Sun, Timer } from 'lucide-react'
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { api } from '../api/client'
+import { studioEvents } from '../api/events'
 import { isGrabbing, useStore } from '../store/store'
 import { CardMonitor } from '../features/settings/CardMonitor'
 import { AGENT_COPY } from '../features/workflow/agentCopy'
@@ -116,6 +117,8 @@ export function Topbar() {
     setLoggingOut(true)
     try {
       await api.logout()
+      studioEvents.stop({ resetSeq: true })
+      useStore.setState({ booted: false })
       location.hash = 'login'
     } catch (e) {
       useStore.getState().toast(e instanceof Error ? e.message : '退出失败', 'err')

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react'
 import { ApiError } from '../../../api/client'
-import type { ShotEdit, WfDef } from '../../../api/types'
+import { normalizeWorkflowRun, type ShotEdit, type WfDef, type WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
 import { errorCopy } from '../agentCopy'
-import type {
-  FlushOptions, PendingWrite, RunConflictState, RunSaveQueue, SaveStatus, ShotEditConflict,
+import {
+  getStepShotRows, outputKey, shotListKeyForField,
+  type EditablePrompt, type FlushOptions, type OutputShot, type PendingWrite,
+  type RunConflictState, type RunSaveQueue, type SaveStatus, type ShotEditConflict,
 } from './workflowTypes'
 
 export interface RunCoordinator {
@@ -105,7 +107,19 @@ function maybePruneCoordinator(entry: RunCoordinator) {
   }
 }
 
+export function recomputeCoordinatorStatus(entry: RunCoordinator): SaveStatus {
+  if (entry.conflict || entry.shotConflicts.size > 0) {
+    entry.status = 'conflict'
+  } else if (entry.status === 'conflict') {
+    entry.status = entry.pending.size > 0 || entry.shotEdits.size > 0 || !!entry.retainedDraft || hasPendingAssets(entry)
+      ? 'pending'
+      : 'saved'
+  }
+  return entry.status
+}
+
 export function notifyCoordinator(entry: RunCoordinator) {
+  recomputeCoordinatorStatus(entry)
   entry.version++
   syncBeforeUnload()
   for (const listener of [...entry.listeners]) {
@@ -144,6 +158,223 @@ export function subscribeRunCoordinator(runId: string, listener: () => void): ()
     entry.listeners.delete(listener)
     maybePruneCoordinator(entry)
   }
+}
+
+export function recordShotEdit(runId: string, key: string, edit: ShotEdit): void {
+  const entry = getRunCoordinator(runId)
+  entry.shotEdits.set(key, edit)
+  entry.shotEditGeneration++
+  const existingConflict = entry.shotConflicts.get(key)
+  if (existingConflict) {
+    entry.shotConflicts.set(key, { ...existingConflict, localValue: edit.value })
+    entry.status = 'conflict'
+  }
+  notifyCoordinator(entry)
+}
+
+export function recordShotConflict(
+  runId: string,
+  key: string,
+  conflict: ShotEditConflict,
+  activeEdit?: ShotEdit,
+): void {
+  const entry = getRunCoordinator(runId)
+  if (activeEdit) entry.shotEdits.set(key, activeEdit)
+  entry.shotConflicts.set(key, conflict)
+  entry.status = 'conflict'
+  notifyCoordinator(entry)
+}
+
+export function clearShotConflictAndEdit(
+  runId: string,
+  key: string,
+  opts: { clearEdit?: boolean; clearPending?: boolean; replacementEdit?: ShotEdit } = {},
+): void {
+  const entry = getRunCoordinator(runId)
+  entry.shotConflicts.delete(key)
+  if (opts.replacementEdit) {
+    entry.shotEdits.set(key, opts.replacementEdit)
+  } else if (opts.clearEdit) {
+    entry.shotEdits.delete(key)
+  }
+  if (opts.clearPending) entry.pending.delete(key)
+  recomputeCoordinatorStatus(entry)
+  notifyCoordinator(entry)
+}
+
+export function clearStepShotEditsState(runId: string, stepId: string): boolean {
+  const entry = coordinators.get(runId)
+  if (!entry) return false
+  const prefix = `output:${stepId}:`
+  let changed = false
+  for (const key of [...entry.shotEdits.keys()]) {
+    if (key.startsWith(prefix)) {
+      entry.pending.delete(key)
+      entry.shotEdits.delete(key)
+      changed = true
+    }
+  }
+  for (const key of [...entry.shotConflicts.keys()]) {
+    if (key.startsWith(prefix)) {
+      entry.shotConflicts.delete(key)
+      changed = true
+    }
+  }
+  if (changed) {
+    recomputeCoordinatorStatus(entry)
+    notifyCoordinator(entry)
+    resumeCoordinatorQueue(entry)
+  }
+  return changed
+}
+
+export function hasStepShotEditsState(runId: string, stepId: string): boolean {
+  const entry = coordinators.get(runId)
+  if (!entry) return false
+  const prefix = `output:${stepId}:`
+  for (const key of entry.shotEdits.keys()) {
+    if (key.startsWith(prefix)) return true
+  }
+  for (const key of entry.shotConflicts.keys()) {
+    if (key.startsWith(prefix)) return true
+  }
+  return false
+}
+
+export function getShotConflictsMap(runId: string): Record<string, ShotEditConflict> {
+  const entry = coordinators.get(runId)
+  const out: Record<string, ShotEditConflict> = {}
+  if (!entry) return out
+  for (const conflict of entry.shotConflicts.values()) {
+    out[conflict.shortKey] = conflict
+  }
+  return out
+}
+
+export function updateConflictRemoteRun(runId: string, remoteRun: WfRun): void {
+  const entry = coordinators.get(runId)
+  if (!entry?.conflict || entry.resolvingConflict) return
+  if (remoteRun.editor_revision && remoteRun.editor_revision !== entry.conflict.remote.editor_revision) {
+    entry.conflict = { ...entry.conflict, remote: remoteRun }
+    entry.acknowledgedRevision = remoteRun.editor_revision
+    notifyCoordinator(entry)
+  }
+}
+
+export function overlayShotCoordinatorState(run: WfRun, entryOrRunId: RunCoordinator | string): WfRun {
+  const entry = typeof entryOrRunId === 'string' ? coordinators.get(entryOrRunId) : entryOrRunId
+  if (!entry) return run
+  const stepById = new Map(run.workflow.steps.map(step => [step.id, step]))
+  let coordinatorMutated = false
+
+  for (const [key, edit] of [...entry.shotEdits.entries()]) {
+    const parts = key.split(':')
+    if (parts.length < 3 || parts[0] !== 'output') continue
+    const stepId = parts[1]
+    const step = stepById.get(stepId)
+    const field = edit.field as EditablePrompt
+    const state = step ? run.step_states[stepId] : undefined
+    const rows = getStepShotRows(state?.output, field)
+    const shotExists = !!step && !!rows?.some(item => item.shot_id === edit.shot_id)
+    if (!step || !shotExists) {
+      if (entry.pending.delete(key)) coordinatorMutated = true
+      const existing = entry.shotConflicts.get(key)
+      if (!existing || !existing.orphaned || existing.localValue !== edit.value) {
+        entry.shotConflicts.set(key, {
+          key,
+          shortKey: existing?.shortKey ?? outputKey(edit.shot_id, edit.field),
+          stepId,
+          shotId: edit.shot_id,
+          field,
+          localValue: edit.value,
+          remoteValue: '',
+          remoteVersion: 0,
+          remoteGeneration: edit.generation,
+          remoteOutput: undefined,
+          orphaned: true,
+          shotNumber: existing?.shotNumber,
+        })
+        coordinatorMutated = true
+      }
+    }
+  }
+
+  for (const [key, conflict] of [...entry.shotConflicts.entries()]) {
+    const parts = key.split(':')
+    if (parts.length < 3 || parts[0] !== 'output') continue
+    const stepId = parts[1]
+    const step = stepById.get(stepId)
+    const state = step ? run.step_states[stepId] : undefined
+    const rows = getStepShotRows(state?.output, conflict.field)
+    const shotExists = !!step && !!rows?.some(item => item.shot_id === conflict.shotId)
+    if (!step || !shotExists) {
+      if (entry.pending.delete(key)) coordinatorMutated = true
+      if (!conflict.orphaned) {
+        entry.shotConflicts.set(key, {
+          ...conflict,
+          remoteValue: '',
+          remoteVersion: 0,
+          remoteOutput: undefined,
+          orphaned: true,
+        })
+        coordinatorMutated = true
+      }
+    }
+  }
+
+  if (coordinatorMutated) {
+    recomputeCoordinatorStatus(entry)
+    notifyCoordinator(entry)
+  }
+
+  if (!entry.shotEdits.size) return run
+  let changed = false
+  const nextStates = { ...run.step_states }
+  for (const [key, edit] of entry.shotEdits.entries()) {
+    const parts = key.split(':')
+    if (parts.length < 3 || parts[0] !== 'output') continue
+    const stepId = parts[1]
+    const state = nextStates[stepId]
+    if (!state) continue
+    const field = edit.field as EditablePrompt
+    const list = shotListKeyForField(field)
+    const rows = getStepShotRows(state.output, field)
+    if (!rows) continue
+    const idx = rows.findIndex(item => item.shot_id === edit.shot_id)
+    if (idx < 0 || rows[idx][edit.field] === edit.value) continue
+    const updatedRows: OutputShot[] = rows.map((item, i) => (i === idx ? { ...item, [edit.field]: edit.value } : item))
+    nextStates[stepId] = { ...state, output: { ...state.output, [list]: updatedRows } }
+    changed = true
+  }
+  return changed ? { ...run, step_states: nextStates } : run
+}
+
+/**
+ * Canonical single entry point for merging a remote WfRun snapshot with any locally
+ * retained config draft, conflict state, or unsaved shot edits so external updates
+ * (SSE, fetches, navigation) can never flash back over in-progress edits.
+ */
+export function applyRunCoordinatorOverlays(remoteRun: WfRun, entryOrRunId?: RunCoordinator | string): WfRun {
+  const normalized = normalizeWorkflowRun(remoteRun)
+  const entry = typeof entryOrRunId === 'string'
+    ? coordinators.get(entryOrRunId)
+    : entryOrRunId ?? coordinators.get(normalized.id)
+  if (!entry) return normalized
+  const retained = entry.conflict?.local ?? entry.retainedDraft
+  const withConfig = retained && (normalized.topic !== retained.topic || normalized.workflow !== retained.workflow)
+    ? { ...normalized, topic: retained.topic, workflow: retained.workflow }
+    : normalized
+  return overlayShotCoordinatorState(withConfig, entry)
+}
+
+export function commitRemoteWorkflowRun(remoteRun: WfRun, opts?: { force?: boolean }): WfRun | null {
+  const normalized = normalizeWorkflowRun(remoteRun)
+  const store = useStore.getState()
+  if (!opts?.force && store.wfRun?.id !== normalized.id) return null
+  updateConflictRemoteRun(normalized.id, normalized)
+  const overlaid = applyRunCoordinatorOverlays(normalized)
+  store.setWfRun(overlaid)
+  return overlaid
 }
 
 export function scheduleCoordinator(entry: RunCoordinator): void {
