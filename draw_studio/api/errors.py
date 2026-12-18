@@ -49,16 +49,22 @@ def code_for_status(status: int) -> ErrorCode:
     return "internal_error" if status >= 500 else "invalid_argument"
 
 
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, Mapping):
+        return {k: _sanitize_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_value(v) for v in value]
+    return value
+
+
 def _sanitize_details(details: Mapping[str, Any] | None) -> dict[str, Any]:
     if not details:
         return {}
-    clean: dict[str, Any] = {}
-    for key, value in details.items():
-        if isinstance(value, str):
-            clean[key] = redact_secrets(value)
-        else:
-            clean[key] = value
-    return clean
+    return {key: _sanitize_value(value) for key, value in details.items()}
 
 
 def error_payload(

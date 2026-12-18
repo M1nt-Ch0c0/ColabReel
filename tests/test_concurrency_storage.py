@@ -29,7 +29,6 @@ from draw_studio.generation.parameters import normalize_job
 from draw_studio.generation.studio import Studio
 from draw_studio.generation.video_reference import VIDEO_TASKS, reference_prompt
 from draw_studio.generation.worker_bundle import build_runner_code, worker_rev
-from draw_studio.llm import Provider, Providers, chat
 from draw_studio.logs import LogBuffer
 from draw_studio.network.routes import ProxyTransport, RouteSnapshot
 from draw_studio.network.transport import (
@@ -284,71 +283,6 @@ def test_allocation_routes_cas_commit_vs_manual_override(tmp_path):
     p.configure("")  # Manual user switch to system network.
     assert p.commit_allocation_route(stale_a) is False
     assert p.state()["active"] == ""
-
-
-# ── P2-07 & Legacy llm.db discovery ────────────────────────────────────
-
-
-def test_llm_temperature_forwarding_all_providers_and_legacy_db_discovery(tmp_path, monkeypatch):
-    # Provider must not have dead fields.
-    assert not hasattr(Provider, "context_window")
-    assert not hasattr(Provider, "model_max_tokens")
-    assert not hasattr(Provider, "max_tokens")
-
-    sent: list[tuple[str, dict]] = []
-
-    def fake_request(p, path, *, payload=None, params=None, timeout=30, route=None, transport=None):
-        sent.append((p.kind, payload or {}))
-        if p.kind == "openai":
-            return {"choices": [{"message": {"content": "ok"}}]}
-        if p.kind == "anthropic":
-            return {"content": [{"type": "text", "text": "ok"}]}
-        return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
-
-    monkeypatch.setattr("draw_studio.llm._request", fake_request)
-    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
-    for kind in ("openai", "anthropic", "gemini"):
-        prov = Provider("id1", kind, kind, "https://api.example.com", "sk-test", ["m1"], 1, legacy=False, enhanced_rewrite=False)
-        assert chat(prov, "m1", msgs, max_tokens=64, timeout=10, temperature=0.35) == "ok"
-
-    assert sent[0][1]["temperature"] == 0.35  # non-legacy OpenAI now forwards temperature!
-    assert sent[1][1]["temperature"] == 0.35  # Anthropic forwards temperature!
-    assert sent[2][1]["generationConfig"]["temperature"] == 0.35  # Gemini forwards temperature!
-
-    # Legacy llm.db read-only discovery seeds canonical private/llm.sqlite3 when absent without modifying llm.db.
-    legacy_root = tmp_path / "legacy_case"
-    priv = legacy_root / "private"
-    priv.mkdir(parents=True)
-    legacy_db = priv / "llm.db"
-    with sqlite3.connect(legacy_db) as db:
-        db.execute("""CREATE TABLE providers (
-            id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL,
-            api_key TEXT NOT NULL, models TEXT NOT NULL, fetched INTEGER,
-            revision INTEGER NOT NULL DEFAULT 0, legacy INTEGER NOT NULL DEFAULT 0
-        )""")
-        db.execute("CREATE TABLE settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), provider_id TEXT, model TEXT)")
-        db.execute(
-            "INSERT INTO providers(id,kind,name,base_url,api_key,models) VALUES(?,?,?,?,?,?)",
-            ("llm_old", "openai", "Legacy", "https://legacy.example/v1", "sk-legacy", '["m-old"]'),
-        )
-        db.execute("INSERT INTO settings(singleton,provider_id,model) VALUES(1,'llm_old','m-old')")
-    legacy_before = legacy_db.read_bytes()
-
-    provs = Providers(legacy_root)
-    assert provs.path == priv / "llm.sqlite3" and provs.path.is_file()
-    assert provs.state()["active"] == {"provider_id": "llm_old", "model": "m-old"}
-    assert legacy_db.read_bytes() == legacy_before  # legacy llm.db never mutated
-
-    # When private/llm.sqlite3 already exists, legacy llm.db is NEVER merged.
-    provs.save(kind="openai", name="Canonical", base_url_value="https://canon.example/v1", api_key="sk-new", models=["m-new"])
-    with sqlite3.connect(legacy_db) as db:
-        db.execute(
-            "INSERT INTO providers(id,kind,name,base_url,api_key,models) VALUES(?,?,?,?,?,?)",
-            ("llm_extra", "openai", "Extra", "https://extra.example/v1", "sk-extra", '["m-extra"]'),
-        )
-    reopened = Providers(legacy_root)
-    ids = {p["id"] for p in reopened.state()["providers"]}
-    assert "llm_extra" not in ids
 
 
 # ── P1-01 & P3-01: Atomic gallery concurrent readers & TRASH_DAYS ──────

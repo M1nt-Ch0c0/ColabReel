@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS operations (
     executor_ids_json TEXT NOT NULL, result_json TEXT NOT NULL, error_code TEXT, error_detail TEXT,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
     cancel_reason TEXT, retry_once INTEGER NOT NULL DEFAULT 0,
+    inputs_pruned INTEGER NOT NULL DEFAULT 0,
     UNIQUE(scope_key, tool, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS operations_scope ON operations (scope_key, created_at DESC);
@@ -156,6 +157,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     preview TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 0,
     background INTEGER NOT NULL DEFAULT 0,
+    dsh_session_id TEXT,
     updated_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -175,6 +177,65 @@ def _parse_iso_epoch(text: str | None) -> float | None:
         return datetime.fromisoformat(text.strip().replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+_PREVIEW_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>+|[#]{1,6}(?=[ \t]|$)|[-*+][ \t]+(?:\[[ xX]\][ \t]+)?|\d+[.)][ \t]+)[ \t]*)+")
+_PREVIEW_INLINE_RULES = (
+    (re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~])"), r"\1"),
+    (re.compile(r"(?:`{3,}|~{3,})[A-Za-z0-9_+-]*"), ""),
+    (re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)?"), r"\1"),
+    (re.compile(r"!?\[([^\]\n]+)\]\[[^\]\n]*\]"), r"\1"),
+    (re.compile(r"<((?:https?://|mailto:)[^>\s]+)>"), r"\1"),
+    (re.compile(r"(`+)([^`\n]+?)\1"), r"\2"),
+    (re.compile(r"(\*{1,3})(?=\S)([^*\n]+?)(?<=\S)\1"), r"\2"),
+    (re.compile(r"~~(?=\S)([^~\n]+?)(?<=\S)~~"), r"\1"),
+    (re.compile(r"(?<!\w)(_{1,3})(?=\S)([^_\n]+?)(?<=\S)\1(?!\w)"), r"\2"),
+)
+_PREVIEW_RESIDUAL_RE = re.compile(r"(?:`+|\*{2,}|~~|(?<!\w)_{2,}(?!\w))")
+_PREVIEW_HR_RE = re.compile(r"^(?:[-*_][ \t]*){3,}$")
+_PREVIEW_REF_DEF_RE = re.compile(r"^[ \t]*\[[^\]\n]{1,120}\]:[ \t]*\S")
+_STUDIO_SESSION_KEY_RE = re.compile(r"(?:wr_[A-Za-z0-9_-]{4,48}|(?:cr|as)_[a-f0-9]{32})")
+
+
+def _is_table_sep(cell: str) -> bool:
+    return len(cell) >= 3 and "-" in cell and set(cell) <= {"-", ":"}
+
+
+def plain_preview(text: str | None, limit: int = 80) -> str:
+    """Strip Markdown to a clean, idempotent single-line snippet (O(1) via 320-char prefix slice)."""
+    if not text:
+        return ""
+    raw = str(text)[:320].replace("\r\n", "\n").replace("\r", "\n")
+    lines: list[str] = []
+    for line in raw.split("\n"):
+        s = line.strip()
+        if not s or _PREVIEW_HR_RE.match(s) or _PREVIEW_REF_DEF_RE.match(line):
+            continue
+        if s.startswith(("```", "~~~")):
+            s = _PREVIEW_INLINE_RULES[1][0].sub("", s).strip()
+            if not s:
+                continue
+        if "|" in s and (s.startswith("|") or s.endswith("|") or s.count("|") >= 2):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if cells and any(_is_table_sep(c) for c in cells) and all(not c or _is_table_sep(c) for c in cells):
+                continue
+            s = " ".join(c for c in cells if c and not _is_table_sep(c))
+        is_heading = s.startswith("#")
+        s = _PREVIEW_PREFIX_RE.sub("", s)
+        if is_heading:
+            s = re.sub(r"[ \t]+#{1,6}[ \t]*$", "", s)
+        s = s.strip()
+        if s:
+            lines.append(s)
+    cleaned = " ".join(lines)
+    for _ in range(3):
+        prev = cleaned
+        for pat, repl in _PREVIEW_INLINE_RULES:
+            cleaned = pat.sub(repl, cleaned)
+        if cleaned == prev:
+            break
+    cleaned = re.sub(r"\s+", " ", _PREVIEW_PREFIX_RE.sub("", _PREVIEW_RESIDUAL_RE.sub("", cleaned))).strip()
+    return "" if _PREVIEW_HR_RE.match(cleaned) else cleaned[:limit].rstrip()
 
 
 def shot_seq(row, position):
@@ -245,11 +306,19 @@ class HarnessStore:
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
-            self._ensure_columns("agent_sessions", {"background": "INTEGER NOT NULL DEFAULT 0"})
+            self._ensure_columns("agent_sessions", {
+                "background": "INTEGER NOT NULL DEFAULT 0",
+                "dsh_session_id": "TEXT",
+            })
             self._ensure_columns("operations", {
                 "cancel_reason": "TEXT",
                 "retry_once": "INTEGER NOT NULL DEFAULT 0",
+                "inputs_pruned": "INTEGER NOT NULL DEFAULT 0",
             })
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS operations_inputs_pruned "
+                "ON operations (inputs_pruned, state, updated_at)"
+            )
             self._ensure_columns("operation_items", {
                 "error_detail": "TEXT",
                 "retry_count": "INTEGER NOT NULL DEFAULT 0",
@@ -479,18 +548,29 @@ class HarnessStore:
         return (self.root / "workflows" / "runs" / key / "run.json").is_file()
 
     @staticmethod
-    def _clean_operation_binaries(folder: Path) -> int:
+    def _clean_operation_binaries(folder: Path) -> tuple[int, bool]:
         removed = 0
+        remaining = False
         try:
             if not folder.is_dir():
-                return 0
+                return 0, False
             for path in folder.iterdir():
                 if path.suffix in (".bin", ".mp4"):
-                    path.unlink(missing_ok=True)
-                    removed += 1
+                    try:
+                        path.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        remaining = True
         except OSError:
-            pass
-        return removed
+            return removed, True
+        return removed, remaining
+
+    def mark_inputs_pruned(self, operation_id: str, value: int = 1) -> None:
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE operations SET inputs_pruned = ? WHERE operation_id = ?",
+                (int(value), operation_id),
+            )
 
     def prune_expired(
         self,
@@ -500,7 +580,13 @@ class HarnessStore:
         prune_history: bool = False,
         now: int | None = None,
     ) -> dict[str, int]:
-        """Run retention cleanup across transient records and (only when `prune_history=True`) historical ops/sessions."""
+        """Run retention cleanup.
+
+        Always reclaims transient records, stale >7d awaiting_approval states,
+        heavy frozen binaries (.bin/.mp4) for eligible terminal/expired ops, and
+        orphan input directories. Deletes historical SQLite rows (operations,
+        sessions, composers) only when ``prune_history=True``.
+        """
         now_ts = int(time.time()) if now is None else int(now)
         active_set = {k for k in active_keys if k}
         saved_run_fn = is_saved_run or self._default_saved_run
@@ -551,40 +637,43 @@ class HarnessStore:
             ).rowcount
             counts["telemetry"] = deleted_tel_age + deleted_tel_cap
 
-            if prune_history:
-                # 1. Expire stale awaiting_approval operations (>7d) with no active/unknown child items.
-                stale_awaiting = db.execute(
-                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
-                       WHERE o.state = 'awaiting_approval'
-                         AND o.updated_at < ?
-                         AND NOT EXISTS (
-                             SELECT 1 FROM operation_items i
-                             WHERE i.operation_id = o.operation_id
-                               AND i.state IN ('queued', 'running', 'unknown')
-                         )
-                       LIMIT ?""",
-                    (now_ts - AWAITING_OP_TTL, _GC_BATCH_LIMIT),
-                ).fetchall()
-                for row in stale_awaiting:
-                    op_id = row["operation_id"]
-                    db.execute(
-                        """UPDATE operation_items SET state = 'canceled', updated_at = ?
-                           WHERE operation_id = ? AND state = 'awaiting_approval'""",
-                        (now_ts, op_id),
-                    )
-                    db.execute(
-                        """UPDATE operations
-                           SET state = 'canceled',
-                               cancel_reason = COALESCE(cancel_reason, 'expired'),
-                               updated_at = ?
-                           WHERE operation_id = ?""",
-                        (now_ts, op_id),
-                    )
-                    # Never delete frozen binaries for legacy records lacking SHA-256 digests.
-                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
-                        clean_binary_ops.append(op_id)
-                counts["expired_awaiting_ops"] = len(stale_awaiting)
+            # 1. Always expire stale awaiting_approval operations (>7d) with no active/unknown child items
+            # (transitions state to canceled and reclaims heavy binaries while keeping SQLite history rows intact).
+            stale_awaiting = db.execute(
+                """SELECT o.operation_id, o.frozen_refs_json FROM operations o
+                   WHERE o.state = 'awaiting_approval'
+                     AND o.updated_at < ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM operation_items i
+                         WHERE i.operation_id = o.operation_id
+                           AND i.state IN ('queued', 'running', 'unknown')
+                     )
+                   ORDER BY o.updated_at ASC
+                   LIMIT ?""",
+                (now_ts - AWAITING_OP_TTL, _GC_BATCH_LIMIT),
+            ).fetchall()
+            for row in stale_awaiting:
+                op_id = row["operation_id"]
+                db.execute(
+                    """UPDATE operation_items SET state = 'canceled', updated_at = ?
+                       WHERE operation_id = ? AND state = 'awaiting_approval'""",
+                    (now_ts, op_id),
+                )
+                has_digests = _frozen_has_complete_digests(row["frozen_refs_json"])
+                db.execute(
+                    """UPDATE operations
+                       SET state = 'canceled',
+                           cancel_reason = COALESCE(cancel_reason, 'expired'),
+                           updated_at = ?,
+                           inputs_pruned = CASE WHEN ? THEN inputs_pruned ELSE 2 END
+                       WHERE operation_id = ?""",
+                    (now_ts, int(has_digests), op_id),
+                )
+                if has_digests:
+                    clean_binary_ops.append(op_id)
+            counts["expired_awaiting_ops"] = len(stale_awaiting)
 
+            if prune_history:
                 # 2. Identify terminal operations (>30d) with zero active/unknown/awaiting children for full purge.
                 purge_rows = [
                     row["operation_id"]
@@ -597,6 +686,7 @@ class HarnessStore:
                                  WHERE i.operation_id = o.operation_id
                                    AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
                              )
+                           ORDER BY o.updated_at ASC
                            LIMIT ?""",
                         (now_ts - TERMINAL_OP_TTL, _GC_BATCH_LIMIT),
                     ).fetchall()
@@ -606,26 +696,6 @@ class HarnessStore:
                     db.execute("DELETE FROM operations WHERE operation_id = ?", (op_id,))
                     purge_op_dirs.append(op_id)
                 counts["purged_operations"] = len(purge_rows)
-
-                # 3. Identify remaining terminal operations eligible for heavy binary cleanup
-                # (done immediately; failed/canceled/partial >7d), skipping legacy records without digests.
-                binary_rows = db.execute(
-                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
-                       WHERE (
-                           o.state = 'done'
-                           OR (o.state IN ('failed', 'canceled', 'partial') AND o.updated_at < ?)
-                       )
-                         AND NOT EXISTS (
-                             SELECT 1 FROM operation_items i
-                             WHERE i.operation_id = o.operation_id
-                               AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
-                         )
-                       LIMIT ?""",
-                    (now_ts - FAILED_INPUT_TTL, _GC_BATCH_LIMIT),
-                ).fetchall()
-                for row in binary_rows:
-                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
-                        clean_binary_ops.append(row["operation_id"])
 
                 # 4. Prune inactive orphan draft sessions (7d) & inactive orphan sessions (30d),
                 # always protecting active_keys, selected/active sessions, saved runs, ops, and undelivered composer patches.
@@ -699,12 +769,82 @@ class HarnessStore:
             }
 
         # Post-commit filesystem cleanup (never while holding SQLite lock).
+        purged_set = set(purge_op_dirs)
         for op_id in dict.fromkeys(purge_op_dirs):
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
+
+        # 3. Always reclaim heavy frozen binaries (.bin/.mp4) in bounded batches using inputs_pruned + ORDER BY
+        # so already-cleaned `done` operations can never starve older `failed`/`canceled`/`partial` operations.
+        expired_to_mark: list[str] = []
         for op_id in dict.fromkeys(clean_binary_ops):
-            if op_id not in purge_op_dirs:
-                if self._clean_operation_binaries(self.inputs_dir / op_id):
+            if op_id in purged_set:
+                continue
+            removed, remaining = self._clean_operation_binaries(self.inputs_dir / op_id)
+            if removed:
+                counts["cleaned_binary_ops"] += 1
+            if not remaining:
+                expired_to_mark.append(op_id)
+        if expired_to_mark:
+            with self.transaction() as db:
+                db.executemany(
+                    """UPDATE operations SET inputs_pruned = 1
+                       WHERE operation_id = ? AND state IN ('done', 'failed', 'canceled', 'partial')""",
+                    ((op_id,) for op_id in expired_to_mark),
+                )
+
+        max_binary_batches = 20
+        for _ in range(max_binary_batches):
+            with self.transaction() as db:
+                binary_rows = db.execute(
+                    """SELECT o.operation_id, o.frozen_refs_json FROM operations o
+                       WHERE o.inputs_pruned = 0
+                         AND (
+                             o.state = 'done'
+                             OR (o.state IN ('failed', 'canceled', 'partial') AND o.updated_at < ?)
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM operation_items i
+                             WHERE i.operation_id = o.operation_id
+                               AND i.state IN ('awaiting_approval', 'queued', 'running', 'unknown')
+                         )
+                       ORDER BY o.updated_at ASC
+                       LIMIT ?""",
+                    (now_ts - FAILED_INPUT_TTL, _GC_BATCH_LIMIT),
+                ).fetchall()
+                legacy_ids: list[str] = []
+                batch_clean: list[str] = []
+                for row in binary_rows:
+                    op_id = row["operation_id"]
+                    if _frozen_has_complete_digests(row["frozen_refs_json"]):
+                        batch_clean.append(op_id)
+                    else:
+                        legacy_ids.append(op_id)
+                if legacy_ids:
+                    db.executemany(
+                        "UPDATE operations SET inputs_pruned = 2 WHERE operation_id = ?",
+                        ((op_id,) for op_id in legacy_ids),
+                    )
+            if not binary_rows:
+                break
+            cleaned_ids: list[str] = []
+            for op_id in batch_clean:
+                if op_id in purged_set:
+                    continue
+                removed, remaining = self._clean_operation_binaries(self.inputs_dir / op_id)
+                if removed:
                     counts["cleaned_binary_ops"] += 1
+                if not remaining:
+                    cleaned_ids.append(op_id)
+            if cleaned_ids:
+                with self.transaction() as db:
+                    db.executemany(
+                        """UPDATE operations SET inputs_pruned = 1
+                           WHERE operation_id = ? AND state IN ('done', 'failed', 'canceled', 'partial')""",
+                        ((op_id,) for op_id in cleaned_ids),
+                    )
+            if len(binary_rows) < _GC_BATCH_LIMIT or (not cleaned_ids and not legacy_ids):
+                break
+
         if self.inputs_dir.is_dir():
             candidates: list[Path] = []
             for entry in list(self.inputs_dir.iterdir()):
@@ -746,14 +886,17 @@ class HarnessStore:
 
     def telemetry(self):
         with self.transaction() as db:
-            rows = db.execute("""SELECT tool_name, ok, error_code, retry_in_turn, latency_ms, cache_hit_tokens,
+            rows = db.execute("""SELECT tool_name, op, ok, error_code, retry_in_turn, latency_ms, cache_hit_tokens,
                                cache_miss_tokens, proposal_outcome FROM tool_telemetry WHERE created_at >= ?
                                ORDER BY id DESC LIMIT ?""", (int(time.time()) - TELEMETRY_TTL, TELEMETRY_MAX)).fetchall()
         tool_rows = [row for row in rows if row["tool_name"] != "_turn"]
         groups = defaultdict(list)
+        op_groups = defaultdict(list)
         errors, outcomes = Counter(), Counter()
         for row in tool_rows:
             groups[row["tool_name"]].append(row)
+            op_key = f"{row['tool_name']}:{row['op']}" if row["op"] else row["tool_name"]
+            op_groups[op_key].append(row)
             if row["error_code"]:
                 errors[row["error_code"]] += 1
             if row["proposal_outcome"]:
@@ -768,10 +911,16 @@ class HarnessStore:
                     "retries": sum(entry["retry_in_turn"] for entry in records)}
         adopted = outcomes["applied"] + outcomes["undone"]
         decided = adopted + outcomes["rejected"]
-        return {**summary(tool_rows), "by_tool": {name: summary(group) for name, group in sorted(groups.items())},
-                "by_error": dict(errors), "cache_hit_tokens": sum(row["cache_hit_tokens"] for row in rows),
-                "cache_miss_tokens": sum(row["cache_miss_tokens"] for row in rows), "proposal_outcomes": dict(outcomes),
-                "proposal_adoption_rate": adopted / decided if decided else 0}
+        return {
+            **summary(tool_rows),
+            "by_tool": {name: summary(group) for name, group in sorted(groups.items())},
+            "by_tool_op": {key: summary(group) for key, group in sorted(op_groups.items())},
+            "by_error": dict(errors),
+            "cache_hit_tokens": sum(row["cache_hit_tokens"] for row in rows),
+            "cache_miss_tokens": sum(row["cache_miss_tokens"] for row in rows),
+            "proposal_outcomes": dict(outcomes),
+            "proposal_adoption_rate": adopted / decided if decided else 0,
+        }
 
     @staticmethod
     def _iso_now() -> str:
@@ -786,7 +935,7 @@ class HarnessStore:
             "workspace": row["workspace"] if row["workspace"] in {"workflow", "image", "video"} else "workflow",
             "updated_at": row["updated_at"],
             "message_count": int(row["message_count"] or 0),
-            "preview": row["preview"] or "",
+            "preview": plain_preview(row["preview"] or ""),
             "active": bool(row["active"]),
             "background": bool(row["background"]) if "background" in row.keys() else False,
             "run_id": row["run_id"],
@@ -811,6 +960,25 @@ class HarnessStore:
         with self.transaction() as db:
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row) if row else None
+
+    def resolve_dsh_session_id(self, key: str) -> str:
+        """Return the host DSH session ID bound to `key` (defaults to `key` for non-forked sessions)."""
+        with self.transaction() as db:
+            row = db.execute("SELECT dsh_session_id FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        dsh_id = row["dsh_session_id"] if row is not None else None
+        return dsh_id if isinstance(dsh_id, str) and dsh_id else key
+
+    def dsh_session_ids_for_scope(self, scope: str) -> list[str]:
+        """Return every host DSH session ID bound to `scope` via `scope` or `run_id`."""
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT key, dsh_session_id FROM agent_sessions WHERE scope = ? OR run_id = ?",
+                (scope, scope),
+            ).fetchall()
+        return list(dict.fromkeys(
+            (row["dsh_session_id"] if isinstance(row["dsh_session_id"], str) and row["dsh_session_id"] else row["key"])
+            for row in rows
+        ))
 
     def session_keys_for_run(self, run_id: str) -> list[str]:
         """Return every session key bound to `run_id` via `scope` or `run_id`, with no row cap."""
@@ -852,11 +1020,14 @@ class HarnessStore:
             if active:
                 return active["key"]
             now = self._iso_now()
+            owner = db.execute("SELECT scope FROM agent_sessions WHERE key=?", (scope,)).fetchone()
+            key = scope if owner is None or owner["scope"] == scope else f"as_{secrets.token_hex(16)}"
+            db.execute("UPDATE agent_sessions SET active=0 WHERE scope=?", (scope,))
             db.execute("""INSERT INTO agent_sessions
                        (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
-                       VALUES(?,?,'',?,?,0,'',1,?,?) ON CONFLICT(key) DO UPDATE SET active=1""",
-                       (scope, scope, workspace, run_id, now, now))
-            return scope
+                       VALUES(?,?,'',?,?,0,'',1,?,?) ON CONFLICT(key) DO UPDATE SET active=1, updated_at=excluded.updated_at""",
+                       (key, scope, workspace, run_id, now, now))
+            return key
 
     def background_session(self, scope: str, workspace: str, run_id: str | None, title: str = "") -> str:
         with self.transaction() as db:
@@ -885,27 +1056,40 @@ class HarnessStore:
         preferred_key: str | None = None,
         activate: bool = True,
         background: bool = False,
+        message_count: int = 0,
+        preview: str = "",
+        dsh_session_id: str | None = None,
     ) -> dict:
         ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
+        clean_dsh_id = dsh_session_id.strip() if isinstance(dsh_session_id, str) and dsh_session_id.strip() else None
+        clean_preview = plain_preview(preview)
         with self.transaction() as db:
             existing_for_scope = db.execute(
                 "SELECT COUNT(*) FROM agent_sessions WHERE scope = ?",
                 (scope,),
             ).fetchone()[0]
             if preferred_key:
+                owner = db.execute("SELECT scope FROM agent_sessions WHERE key = ?", (preferred_key,)).fetchone()
+                if owner is not None and owner["scope"] != scope:
+                    raise HarnessError("invalid_argument", details={"fields": ["key"], "reason": "session key belongs to another scope"})
                 key = preferred_key
-            elif existing_for_scope == 0 and not background:
+            elif (
+                existing_for_scope == 0
+                and not background
+                and db.execute("SELECT 1 FROM agent_sessions WHERE key = ?", (scope,)).fetchone() is None
+            ):
                 key = scope
             else:
                 key = f"as_{secrets.token_hex(16)}"
             if activate:
                 db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (scope,))
             db.execute(
-                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?)
-                   ON CONFLICT(key) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at""",
-                (key, scope, (title or "")[:80], ws, run_id, 1 if activate else 0, 1 if background else 0, now, now),
+                """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, dsh_session_id, updated_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at,
+                       dsh_session_id = COALESCE(agent_sessions.dsh_session_id, excluded.dsh_session_id)""",
+                (key, scope, (title or "")[:80], ws, run_id, max(0, int(message_count)), clean_preview, 1 if activate else 0, 1 if background else 0, clean_dsh_id, now, now),
             )
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)
@@ -937,7 +1121,7 @@ class HarnessStore:
             db.execute(
                 """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, updated_at, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (key, scope, (title or "")[:80], ws, run_id, max(0, int(message_count)), (preview or "")[:80], 1 if activate else 0, now, now),
+                (key, scope, (title or "")[:80], ws, run_id, max(0, int(message_count)), plain_preview(preview), 1 if activate else 0, now, now),
             )
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)
@@ -955,9 +1139,11 @@ class HarnessStore:
         activate: bool = True,
         background: bool = False,
         create_if_missing: bool = True,
+        dsh_session_id: str | None = None,
     ) -> dict | None:
         ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
+        clean_dsh_id = dsh_session_id.strip() if isinstance(dsh_session_id, str) and dsh_session_id.strip() else None
         with self.transaction() as db:
             existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
             if existing is None and not create_if_missing:
@@ -967,23 +1153,24 @@ class HarnessStore:
                 db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (eff_scope,))
             if existing is None:
                 clean_title = (title or "").strip()[:48]
-                clean_preview = re.sub(r"\s+", " ", (preview or "")).strip()[:80]
+                clean_preview = plain_preview(preview)
                 db.execute(
-                    """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (key, scope, clean_title, ws, run_id, 1 if increment_count else 0, clean_preview, 1 if activate else 0, 1 if background else 0, now, now),
+                    """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, dsh_session_id, updated_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, scope, clean_title, ws, run_id, 1 if increment_count else 0, clean_preview, 1 if activate else 0, 1 if background else 0, clean_dsh_id, now, now),
                 )
             else:
                 new_title = existing["title"] or ((title or "").strip()[:48])
-                new_preview = re.sub(r"\s+", " ", (preview or "")).strip()[:80] if preview is not None else existing["preview"]
+                new_preview = plain_preview(preview) if preview is not None else plain_preview(existing["preview"])
                 new_count = int(existing["message_count"] or 0) + (1 if increment_count else 0)
                 db.execute(
                     """UPDATE agent_sessions
                        SET title = ?, preview = ?, message_count = ?, run_id = COALESCE(run_id, ?),
+                           dsh_session_id = COALESCE(dsh_session_id, ?),
                            active = CASE WHEN ? THEN 1 ELSE active END,
                            updated_at = ?
                        WHERE key = ?""",
-                    (new_title, new_preview, new_count, run_id, 1 if activate else 0, now, key),
+                    (new_title, new_preview, new_count, run_id, clean_dsh_id, 1 if activate else 0, now, key),
                 )
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)
@@ -995,6 +1182,47 @@ class HarnessStore:
                 "UPDATE agent_sessions SET run_id = COALESCE(run_id, ?) WHERE scope = ?",
                 (target_run_id, scope),
             )
+
+    def migrate_scope_run_id(
+        self, old_scope: str, run_id: str, *, active_key: str | None = None, workspace: str = "workflow", title: str = "",
+    ) -> dict | None:
+        """Bind/migrate unbound draft sessions from ``old_scope`` into ``run_id`` in one transaction."""
+        ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
+        now, clean_title = self._iso_now(), (title or "").strip()[:48]
+        with self.transaction() as db:
+            if old_scope == run_id:
+                db.execute("UPDATE agent_sessions SET run_id = COALESCE(run_id, ?) WHERE scope = ?", (run_id, old_scope))
+            else:
+                unbound = db.execute("SELECT key, active FROM agent_sessions WHERE scope = ? AND run_id IS NULL", (old_scope,)).fetchall()
+                if any(bool(r["active"]) for r in unbound):
+                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (run_id,))
+                if unbound:
+                    db.execute("UPDATE agent_sessions SET scope = ?, run_id = ? WHERE scope = ? AND run_id IS NULL", (run_id, run_id, old_scope))
+            if active_key:
+                row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (active_key,)).fetchone()
+                if row is None:
+                    if isinstance(active_key, str) and _STUDIO_SESSION_KEY_RE.fullmatch(active_key):
+                        db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (run_id,))
+                        db.execute(
+                            """INSERT INTO agent_sessions (key, scope, title, workspace, run_id, message_count, preview, active, background, updated_at, created_at)
+                               VALUES (?, ?, ?, ?, ?, 0, '', 1, 0, ?, ?)""",
+                            (active_key, run_id, clean_title, ws, run_id, now, now),
+                        )
+                elif row["scope"] in (old_scope, run_id) and (row["run_id"] is None or row["run_id"] == run_id):
+                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ? AND key != ?", (run_id, active_key))
+                    db.execute(
+                        "UPDATE agent_sessions SET scope = ?, run_id = ?, active = 1, title = CASE WHEN title = '' THEN ? ELSE title END, updated_at = ? WHERE key = ?",
+                        (run_id, run_id, clean_title, now, active_key),
+                    )
+                result = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (active_key,)).fetchone()
+            else:
+                result = db.execute(
+                    "SELECT * FROM agent_sessions WHERE scope = ? AND active = 1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if result is not None:
+                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ? AND key != ?", (run_id, result["key"]))
+        return self._session_dict(result) if result else None
 
     def activate_session(self, key: str) -> dict | None:
         now = self._iso_now()
@@ -1049,19 +1277,30 @@ class HarnessStore:
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
         return self._session_dict(active) if active else None
 
+    @staticmethod
+    def _owned_scope_keys_db(db, scope: str) -> list[str]:
+        rows = db.execute("SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope)).fetchall()
+        keys = [row["key"] for row in rows]
+        owner = db.execute("SELECT scope, run_id FROM agent_sessions WHERE key = ?", (scope,)).fetchone()
+        if owner is None or owner["scope"] == scope or owner["run_id"] == scope:
+            return list(dict.fromkeys([scope, *keys]))
+        return list(dict.fromkeys(keys))
+
     def delete_scope_sessions(self, scope: str) -> list[str]:
-        """Transactionally cascade-delete sessions, composers, proposals, undo records, and non-active operations for a scope/run."""
+        """Transactionally cascade-delete sessions, composers, proposals, undo records, and non-active operations owned by a scope/run."""
         deleted_op_ids: list[str] = []
         with self.transaction() as db:
-            rows = db.execute("SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope)).fetchall()
-            keys = [row["key"] for row in rows]
-            all_keys = list(dict.fromkeys([scope, *keys]))
-            placeholders = ",".join("?" for _ in all_keys)
-            db.executemany("DELETE FROM agent_composers WHERE key = ?", ((key,) for key in all_keys))
-            db.execute("DELETE FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope))
-            db.execute(f"DELETE FROM proposals WHERE scope_key IN ({placeholders}) OR run_id = ?", (*all_keys, scope))
-            db.execute(f"DELETE FROM undo_records WHERE scope_key IN ({placeholders}) OR run_id = ?", (*all_keys, scope))
-            deleted_op_ids = self._delete_non_active_operations_db(db, all_keys)
+            owned_keys = self._owned_scope_keys_db(db, scope)
+            if owned_keys:
+                placeholders = ",".join("?" for _ in owned_keys)
+                db.executemany("DELETE FROM agent_composers WHERE key = ?", ((key,) for key in owned_keys))
+                db.execute("DELETE FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope))
+                db.execute(f"DELETE FROM proposals WHERE scope_key IN ({placeholders}) OR run_id = ?", (*owned_keys, scope))
+                db.execute(f"DELETE FROM undo_records WHERE scope_key IN ({placeholders}) OR run_id = ?", (*owned_keys, scope))
+                deleted_op_ids = self._delete_non_active_operations_db(db, owned_keys)
+            else:
+                db.execute("DELETE FROM proposals WHERE run_id = ?", (scope,))
+                db.execute("DELETE FROM undo_records WHERE run_id = ?", (scope,))
         for op_id in deleted_op_ids:
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
-        return keys
+        return owned_keys

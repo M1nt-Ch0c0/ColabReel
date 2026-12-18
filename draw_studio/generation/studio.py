@@ -14,7 +14,6 @@ from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
 from ..colab.h3_telemetry import append_event
 from ..gallery import Store
-from ..llm import Providers, chat
 from ..logs import LogBuffer
 from ..proxy import ProxyProfiles
 from ..workflows.prompt_rules import PromptConversation, load_h3_guide
@@ -43,7 +42,6 @@ class Studio:
     ) -> None:
         self.root = root
         self.secret = secret
-        self.llm = Providers(root)
         self.colab = colab
         self.store = store
         self.log = log
@@ -88,6 +86,7 @@ class Studio:
         self._job_seq = 0
         self.on_job_finished: Callable[[dict], None] | None = None
         self.is_operation_job_active: Callable[[str, str], bool] | None = None
+        self.on_state_changed: Callable[[], None] | None = None
         self._recent_models: list[str] = []
         self._recent_loras: list[dict] = []
         self._comfy_presets: list[dict] = []
@@ -96,19 +95,25 @@ class Studio:
         self.dsh = None
         self.prompt_turn = None
         self.proxies = ProxyProfiles(root, secret, self.queue_state_path, on_change=self._proxy_changed, log=log)
-        self.llm.set_transport(self.proxies)
         if hasattr(self.colab, "set_transport"):
             self.colab.set_transport(self.proxies)
         elif hasattr(self.colab, "transport"):
             self.colab.transport = self.proxies
+
+    def notify_state_changed(self) -> None:
+        cb = self.on_state_changed
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _proxy_changed(self) -> None:
         if hasattr(self.colab, "clear_gpu_health"):
             self.colab.clear_gpu_health()
         else:
             self.colab.invalidate_status()
-        if self.dsh is not None:
-            self.dsh.notify_providers_changed()
+        self.notify_state_changed()
 
     # ── preferences, LoRAs & presets ──────────────────────────────────
 
@@ -133,37 +138,53 @@ class Studio:
             return list(self._recent_loras)
 
     def save_recent_lora(self, raw) -> list[dict]:
-        return preferences.save_recent_lora(self, raw)
+        rows = preferences.save_recent_lora(self, raw)
+        self.notify_state_changed()
+        return rows
 
     def recent_models(self) -> list[str]:
         with self._lock:
             return list(self._recent_models)
 
     def add_recent_model(self, raw_model: str) -> list[str]:
-        return preferences.add_recent_model(self, raw_model)
+        rows = preferences.add_recent_model(self, raw_model)
+        self.notify_state_changed()
+        return rows
 
     def remove_recent_model(self, raw_model: str) -> list[str]:
-        return preferences.remove_recent_model(self, raw_model)
+        rows = preferences.remove_recent_model(self, raw_model)
+        self.notify_state_changed()
+        return rows
 
     def comfy_presets(self) -> list[dict]:
         with self._lock:
             return [dict(p) for p in self._comfy_presets]
 
     def save_comfy_preset(self, body: dict) -> tuple[dict, list[dict]]:
-        return preferences.save_comfy_preset(self, body)
+        res = preferences.save_comfy_preset(self, body)
+        self.notify_state_changed()
+        return res
 
     def delete_comfy_preset(self, preset_id: str) -> tuple[bool, list[dict]]:
-        return preferences.delete_comfy_preset(self, preset_id)
+        res = preferences.delete_comfy_preset(self, preset_id)
+        if res[0]:
+            self.notify_state_changed()
+        return res
 
     def studio_presets(self) -> list[dict]:
         with self._lock:
             return [dict(p) for p in self._studio_presets]
 
     def save_studio_preset(self, body: dict) -> tuple[dict, list[dict]]:
-        return preferences.save_studio_preset(self, body)
+        res = preferences.save_studio_preset(self, body)
+        self.notify_state_changed()
+        return res
 
     def delete_studio_preset(self, preset_id: str) -> tuple[bool, list[dict]]:
-        return preferences.delete_studio_preset(self, preset_id)
+        res = preferences.delete_studio_preset(self, preset_id)
+        if res[0]:
+            self.notify_state_changed()
+        return res
 
     def list_hf_safetensors(self, repo_id: str, revision: str = "main") -> list[str]:
         return preferences.list_hf_safetensors(self, repo_id, revision)
@@ -202,30 +223,45 @@ class Studio:
 
     def set_video_ref(self, data: bytes | Path, source: str) -> None:
         references.set_video_ref(self, data, source)
+        self.notify_state_changed()
 
     def clear_video_ref(self, ref_id: str) -> None:
         references.clear_video_ref(self, ref_id)
+        self.notify_state_changed()
 
     def add_ref(self, data: bytes, source: str) -> dict:
-        return references.add_ref(self, data, source)
+        item = references.add_ref(self, data, source)
+        self.notify_state_changed()
+        return item
 
     def replace_ref(self, ref_id: str, data: bytes, source: str) -> dict:
-        return references.replace_ref(self, ref_id, data, source)
+        item = references.replace_ref(self, ref_id, data, source)
+        self.notify_state_changed()
+        return item
 
     def remove_ref(self, ref_id: str) -> bool:
-        return references.remove_ref(self, ref_id)
+        removed = references.remove_ref(self, ref_id)
+        if removed:
+            self.notify_state_changed()
+        return removed
 
-    def set_ref(self, slot: str, data: bytes, source: str) -> None:
-        references.set_ref(self, slot, data, source)
+    def set_ref(self, slot: str, data: bytes, source: str) -> str:
+        item_id = references.set_ref(self, slot, data, source)
+        self.notify_state_changed()
+        return item_id
 
     def clear_ref(self, slot: str) -> None:
         references.clear_ref(self, slot)
+        self.notify_state_changed()
 
     def prepend_ref(self, data: bytes, source: str) -> dict:
-        return references.prepend_ref(self, data, source)
+        item = references.prepend_ref(self, data, source)
+        self.notify_state_changed()
+        return item
 
     def use_round(self, rid: str, slot: str = "first", append: bool = False, prepend: bool = False) -> None:
         references.use_round(self, rid, slot=slot, append=append, prepend=prepend)
+        self.notify_state_changed()
 
     # ── prompt & LLM service ──────────────────────────────────────────
 
@@ -263,19 +299,8 @@ class Studio:
     ) -> list[tuple[str, bytes]]:
         return prompt_service.collect_prompt_images(self, mode, workflow, editing, chain, has_last_image, has_image)
 
-    def _resolve_llm_target(
-        self,
-        provider_id: str | None = None,
-        model: str | None = None,
-        *,
-        ensure_dsh_on_fallback: bool = True,
-    ):
-        return prompt_service.resolve_llm_target(
-            self,
-            provider_id,
-            model,
-            ensure_dsh_on_fallback=ensure_dsh_on_fallback,
-        )
+    def _resolve_llm_target(self):
+        return prompt_service.resolve_llm_target(self)
 
     def call_llm(
         self,
@@ -309,8 +334,6 @@ class Studio:
         has_last_image: bool = False,
         override_images: list[tuple[str, bytes]] | None = None,
         *,
-        provider_id: str | None = None,
-        model: str | None = None,
         video_task: str | None = None,
         has_image: bool = True,
         conversation: PromptConversation | None = None,
@@ -326,8 +349,6 @@ class Studio:
             chain=chain,
             has_last_image=has_last_image,
             override_images=override_images,
-            provider_id=provider_id,
-            model=model,
             video_task=video_task,
             has_image=has_image,
             conversation=conversation,
@@ -586,7 +607,9 @@ class Studio:
         return queue_state.job_public(job)
 
     def enqueue(self, payload: dict, *, grab: dict | None = None, wait_for_gpu: bool = False) -> list[dict]:
-        return queue_state.enqueue(self, payload, grab=grab, wait_for_gpu=wait_for_gpu)
+        jobs = queue_state.enqueue(self, payload, grab=grab, wait_for_gpu=wait_for_gpu)
+        self.notify_state_changed()
+        return jobs
 
     def enqueue_with_refs(
         self,
@@ -594,7 +617,9 @@ class Studio:
         ref_blobs: list[bytes] | None = None,
         last_ref: bytes | None = None,
     ) -> list[dict]:
-        return queue_state.enqueue_with_refs(self, payload, ref_blobs=ref_blobs, last_ref=last_ref)
+        jobs = queue_state.enqueue_with_refs(self, payload, ref_blobs=ref_blobs, last_ref=last_ref)
+        self.notify_state_changed()
+        return jobs
 
     def _enqueue_internal(
         self,
@@ -636,7 +661,7 @@ class Studio:
         wait_for_gpu: bool = False,
         before_commit: Callable[[], bool] | None = None,
     ) -> list[dict]:
-        return self._enqueue_internal(
+        result = self._enqueue_internal(
             jobs[0][1],
             ref_blobs=refs,
             last_ref=last,
@@ -647,12 +672,20 @@ class Studio:
             wait_for_gpu=wait_for_gpu,
             before_commit=before_commit,
         )
+        if result:
+            self.notify_state_changed()
+        return result
 
     def retry_job(self, job_id: str) -> str:
-        return queue_state.retry_job(self, job_id)
+        new_id = queue_state.retry_job(self, job_id)
+        self.notify_state_changed()
+        return new_id
 
     def delete_failed_job(self, job_id: str) -> bool:
-        return queue_state.delete_failed_job(self, job_id)
+        removed = queue_state.delete_failed_job(self, job_id)
+        if removed:
+            self.notify_state_changed()
+        return removed
 
     def find_job(self, job_id: str) -> dict | None:
         return queue_state.find_job(self, job_id)
@@ -666,22 +699,33 @@ class Studio:
         return queue_state.wait_for_job(self, job_id, cancel_check=cancel_check, timeout=timeout)
 
     def remove_queued(self, job_id: str) -> bool:
-        return queue_state.remove_queued(self, job_id)
+        removed = queue_state.remove_queued(self, job_id)
+        if removed:
+            self.notify_state_changed()
+        return removed
 
     def reconcile_operation_queue(self, is_active: Callable[[str, str], bool] | None = None) -> list[str]:
         return queue_state.reconcile_operation_queue(self, is_active=is_active)
 
     def cancel_job(self, job_id: str) -> bool:
-        return queue_state.cancel_job(self, job_id)
+        canceled = queue_state.cancel_job(self, job_id)
+        if canceled:
+            self.notify_state_changed()
+        return canceled
 
     def clear_queue(self) -> int:
-        return queue_state.clear_queue(self)
+        removed = queue_state.clear_queue(self)
+        if removed:
+            self.notify_state_changed()
+        return removed
 
     def cancel_current(self, clear_queue: bool = False) -> None:
         queue_state.cancel_current(self, clear_queue_flag=clear_queue)
+        self.notify_state_changed()
 
     def cancel_grab(self) -> None:
         queue_state.cancel_grab(self)
+        self.notify_state_changed()
 
     def invalidate_job_ids(self, job_ids: Iterable[str]) -> None:
         """Record canceled/superseded job IDs in memory so in-flight enqueues abort without locked callbacks."""
@@ -713,6 +757,7 @@ class Studio:
         cancel_check=None,
         *,
         prefer_held: bool = False,
+        allocate_new: bool = False,
         on_allocated=None,
     ):
         return allocation.acquire_session(
@@ -722,6 +767,7 @@ class Studio:
             poll_all_proxies,
             cancel_check=cancel_check,
             prefer_held=prefer_held,
+            allocate_new=allocate_new,
             on_allocated=on_allocated,
         )
 
@@ -730,18 +776,38 @@ class Studio:
 
     def grab_card(self, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
         allocation.grab_card(self, gpu_pool, poll_rounds, poll_all_proxies)
+        self.notify_state_changed()
 
-    def _start_grab_locked(self, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:
-        allocation.start_grab_locked(self, gpu_pool, poll_rounds, poll_all_proxies)
+    def _start_grab_locked(
+        self,
+        gpu_pool: list[str],
+        poll_rounds: int,
+        poll_all_proxies: bool,
+        *,
+        allocate_new: bool = False,
+    ) -> None:
+        allocation.start_grab_locked(
+            self,
+            gpu_pool,
+            poll_rounds,
+            poll_all_proxies,
+            allocate_new=allocate_new,
+        )
 
     def release_endpoint(self, endpoint: str) -> bool:
-        return allocation.release_endpoint(self, endpoint)
+        released = allocation.release_endpoint(self, endpoint)
+        self.notify_state_changed()
+        return released
 
     def start_release_all(self) -> bool:
-        return allocation.start_release_all(self)
+        started = allocation.start_release_all(self)
+        if started:
+            self.notify_state_changed()
+        return started
 
     def release_all(self, *, idle_timer: threading.Timer | None = None) -> None:
         allocation.release_all(self, idle_timer=idle_timer)
+        self.notify_state_changed()
 
     def _run_loop(self) -> None:
         job_execution.run_loop(self)
@@ -775,7 +841,6 @@ __all__ = [
     "SESSION_NAME",
     "Studio",
     "append_event",
-    "chat",
     "_can_retry",
     "_h3_progress",
     "_held_only",

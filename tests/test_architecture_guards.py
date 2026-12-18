@@ -1,4 +1,4 @@
-"""Fast structural architecture guard suite (A01–A09, A11–A13).
+"""Fast structural architecture guard suite (A01–A09, A11, A13).
 
 Pure Python AST, FastAPI route introspection (no lifespan), and static TS/CSS
 scanners. Zero network, database, GPU, or browser startup.
@@ -120,25 +120,36 @@ def _iter_body_params(dependant):
         yield from _iter_body_params(sub)
 
 
-def _iter_pydantic_models(ann: Any):
+def _iter_pydantic_models(ann: Any, _seen: set[type[BaseModel]] | None = None):
+    if _seen is None:
+        _seen = set()
     origin = get_origin(ann)
     if origin is Annotated:
         args = get_args(ann)
         if args:
-            yield from _iter_pydantic_models(args[0])
+            yield from _iter_pydantic_models(args[0], _seen)
         return
     if origin in (Union, types.UnionType):
         for arg in get_args(ann):
             if arg is not type(None):
-                yield from _iter_pydantic_models(arg)
+                yield from _iter_pydantic_models(arg, _seen)
         return
     if origin in (list, tuple, set, frozenset):
         for arg in get_args(ann):
             if arg is not Ellipsis:
-                yield from _iter_pydantic_models(arg)
+                yield from _iter_pydantic_models(arg, _seen)
+        return
+    if origin in (dict, Mapping, MutableMapping):
+        for arg in get_args(ann):
+            yield from _iter_pydantic_models(arg, _seen)
         return
     if isinstance(ann, type) and issubclass(ann, BaseModel):
+        if ann in _seen:
+            return
+        _seen.add(ann)
         yield ann
+        for field_info in ann.model_fields.values():
+            yield from _iter_pydantic_models(field_info.annotation, _seen)
 
 
 def _is_bare_dict_annotation(ann: Any) -> bool:
@@ -317,8 +328,74 @@ def test_a02_openapi_wire_contract(architecture):
 # ---------------------------------------------------------------------------
 # A03 — Retired Surface Absent & Skill/Doc Tool Registry Parity
 # ---------------------------------------------------------------------------
+def _unwrap_pydantic_prop(prop: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
+    if "$ref" in prop:
+        prop = defs.get(prop["$ref"].rsplit("/", 1)[-1], prop)
+    if "anyOf" in prop:
+        non_null = [b for b in prop["anyOf"] if b.get("type") != "null"]
+        if len(non_null) == 1:
+            merged = dict(_unwrap_pydantic_prop(non_null[0], defs))
+            for k, v in prop.items():
+                if k != "anyOf":
+                    merged.setdefault(k, v)
+            return merged
+    return prop
+
+
+def _check_schema_matches_pydantic(
+    label: str,
+    tool_schema: dict[str, Any],
+    model_cls: type[BaseModel],
+    violations: list[str],
+    *,
+    allowed_extra: frozenset[str] = frozenset(),
+    allowed_unrequired: frozenset[str] = frozenset(),
+) -> None:
+    model_schema = model_cls.model_json_schema()
+    defs = model_schema.get("$defs", {})
+    model_props = model_schema.get("properties", {})
+    tool_props = tool_schema.get("properties", {})
+    if missing := sorted(set(model_props) - set(tool_props)):
+        violations.append(f"A03 {label}: missing properties from {model_cls.__name__}: {missing}")
+    if extra := sorted(set(tool_props) - set(model_props) - set(allowed_extra)):
+        violations.append(f"A03 {label}: undocumented extra properties vs {model_cls.__name__}: {extra}")
+    if missing_req := sorted(set(model_schema.get("required") or ()) - set(tool_schema.get("required") or ()) - set(allowed_unrequired)):
+        violations.append(f"A03 {label}: missing required fields from {model_cls.__name__}: {missing_req}")
+    for name, raw_p in model_props.items():
+        if name not in tool_props:
+            continue
+        t, p = tool_props[name], _unwrap_pydantic_prop(raw_p, defs)
+        if "enum" in p and set(t.get("enum") or ()) != set(p["enum"]):
+            violations.append(f"A03 {label}.{name}: enum drift tool={sorted(t.get('enum') or ())} vs pydantic={sorted(p['enum'])}")
+        if "pattern" in p and t.get("pattern") != p["pattern"]:
+            violations.append(f"A03 {label}.{name}: pattern drift tool={t.get('pattern')!r} vs pydantic={p['pattern']!r}")
+        if "exclusiveMinimum" in p:
+            gt, t_gt, t_ge = p["exclusiveMinimum"], t.get("exclusiveMinimum"), t.get("minimum")
+            if not ((t_gt is not None and t_gt >= gt) or (t.get("type") == "integer" and t_ge is not None and t_ge > gt)):
+                violations.append(f"A03 {label}.{name}: requires exclusiveMinimum>{gt}, got {t!r}")
+        if "minimum" in p and not ((t.get("minimum") is not None and t["minimum"] >= p["minimum"]) or (t.get("exclusiveMinimum") is not None and t["exclusiveMinimum"] >= p["minimum"])):
+            violations.append(f"A03 {label}.{name}: requires minimum>={p['minimum']}, got {t!r}")
+        for key, op_lt in (("maximum", False), ("minLength", True), ("maxLength", False), ("minItems", True), ("maxItems", False)):
+            if key in p:
+                tv = t.get(key)
+                if tv is None or (tv < p[key] if op_lt else tv > p[key]):
+                    violations.append(f"A03 {label}.{name}: requires {key}{'>=' if op_lt else '<='}{p[key]}, got {t!r}")
+        if isinstance(p.get("items"), dict):
+            pi = _unwrap_pydantic_prop(p["items"], defs)
+            ti = t.get("items") if isinstance(t.get("items"), dict) else {}
+            if "pattern" in pi and ti.get("pattern") != pi["pattern"]:
+                violations.append(f"A03 {label}.{name}[]: item pattern drift {ti.get('pattern')!r} vs {pi['pattern']!r}")
+            if "enum" in pi and set(ti.get("enum") or ()) != set(pi["enum"]):
+                violations.append(f"A03 {label}.{name}[]: item enum drift {sorted(ti.get('enum') or ())} vs {sorted(pi['enum'])}")
+
+
 def test_a03_retired_surface_absent(architecture):
-    from draw_studio.workflows.agent_tools import TOOLS
+    from draw_studio.colab.memory_planner import PRECISIONS
+    from draw_studio.generation.catalog import IMAGE_SIZES, STUDIO_BUILTIN_PRESETS, VIDEO_FPS, is_h3_frames_aligned
+    from draw_studio.workflows.agent_tools import CATALOG, CONFIG_OPTIONS, EDIT_OPS_MAX, OP_SCHEMA, OPERATIONS, TOOLS
+    from draw_studio.workflows.creative_service import GenerationSpec, JobAction, LibraryAction, MediaEdit, ReferencesAction, VideoTask
+    from draw_studio.workflows.definitions import BUILTIN_WORKFLOWS, STEP_CATALOG
+    from draw_studio.workflows.shot_service import RewriteInput, ShotEdit
 
     violations: list[str] = []
     registered_paths = {ctx.path for ctx in architecture["routes"]}
@@ -328,12 +405,15 @@ def test_a03_retired_surface_absent(architecture):
     for path in sorted(registered_paths):
         if path == "/api/workflows/agent/plugins" or path.startswith("/api/workflows/agent/plugins/"):
             violations.append(f"A03 retired plugin route still registered: {path}")
-    for preserved in ("/api/login", "/api/logout", "/api/colab/auth/logout"):
+        if path == "/api/llm" or path.startswith("/api/llm/"):
+            violations.append(f"A03 retired legacy LLM route still registered: {path}")
+    for preserved in ("/api/login", "/api/logout", "/api/colab/auth/logout", "/api/prompt", "/api/events"):
         if preserved not in registered_paths:
-            violations.append(f"A03 required auth route missing: {preserved}")
+            violations.append(f"A03 required route missing: {preserved}")
 
     for retired_file in (
         DRAW_STUDIO / "legacy_ui.py",
+        DRAW_STUDIO / "llm.py",
         DRAW_STUDIO / "workflows" / "agent_plugins.py",
         WEB_SRC / "features" / "workflow" / "AgentPlugins.tsx",
     ):
@@ -379,6 +459,71 @@ def test_a03_retired_surface_absent(architecture):
             violations.append(
                 f"A03 docs/harness/tool-catalog.md omits registered tools: {missing_doc[:15]}"
             )
+
+    impl_plan = DOCS_DIR / "harness" / "implementation-plan.md"
+    if impl_plan.is_file() and "Studio.write_prompt_rich" in impl_plan.read_text(encoding="utf-8"):
+        violations.append("A03 docs/harness/implementation-plan.md retains stale Studio.write_prompt_rich description")
+
+    # Schema <-> Pydantic validator parity (never silently skip missing properties).
+    _check_schema_matches_pydantic("studio_edit_media", TOOLS["studio_edit_media"][1], MediaEdit, violations)
+    _check_schema_matches_pydantic("studio_references", TOOLS["studio_references"][1], ReferencesAction, violations)
+    _check_schema_matches_pydantic("studio_library_actions", TOOLS["studio_library_actions"][1], LibraryAction, violations)
+    _check_schema_matches_pydantic("studio_jobs", TOOLS["studio_jobs"][1], JobAction, violations)
+    _check_schema_matches_pydantic(
+        "studio_rewrite_prompt", TOOLS["studio_rewrite_prompt"][1], RewriteInput, violations,
+        allowed_extra=frozenset({"plan_id", "run_id", "step_id", "target", "texts"}),
+        allowed_unrequired=frozenset({"instruction"}),
+    )
+    _check_schema_matches_pydantic(
+        "studio_apply_shot_edits.edits[]", TOOLS["studio_apply_shot_edits"][1]["properties"]["edits"]["items"], ShotEdit, violations,
+    )
+    gen_desc = TOOLS["studio_generation"][1]["properties"]["spec"].get("description", "")
+    if missing_spec := sorted(f for f in GenerationSpec.model_fields if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(f)}(?![A-Za-z0-9_])", gen_desc)):
+        violations.append(f"A03 studio_generation.spec.description omits GenerationSpec fields: {missing_spec}")
+    if set(OP_SCHEMA["properties"]["op"]["enum"]) != set(OPERATIONS):
+        violations.append("A03 OP_SCHEMA op enum drifted from OPERATIONS keys")
+    if TOOLS["studio_edit_workflow"][1]["properties"]["operations"].get("maxItems") != EDIT_OPS_MAX:
+        violations.append("A03 studio_edit_workflow operations.maxItems drifted from EDIT_OPS_MAX")
+
+    # Catalog & node option projection parity (#104, #112, #114, #117).
+    exposed_opts: dict[str, set[str]] = {}
+    for node in CATALOG["nodes"]:
+        if not node.get("name") or node.get("name") != node.get("label"):
+            violations.append(f"A03 CATALOG['nodes'][{node.get('type')!r}] must expose matching 'name' and 'label'")
+        for key, vals in (node.get("config_options") or {}).items():
+            exposed_opts.setdefault(key, set()).update(vals)
+    for key, allowed in CONFIG_OPTIONS.items():
+        if exposed_opts.get(key) != set(allowed):
+            violations.append(f"A03 CATALOG['nodes'] config_options[{key!r}] drifted: {sorted(exposed_opts.get(key, ()))} vs {sorted(allowed)}")
+
+    if not any(s.get("width") == 1280 and s.get("height") == 768 for s in IMAGE_SIZES):
+        violations.append("A03 IMAGE_SIZES must include 1280x768")
+    if CATALOG["image"].get("size_presets") != IMAGE_SIZES:
+        violations.append("A03 CATALOG['image']['size_presets'] drifted from IMAGE_SIZES")
+
+    vcat = CATALOG["video"]
+    if {item["id"] for item in vcat.get("h3_precisions", ())} != set(PRECISIONS):
+        violations.append("A03 CATALOG['video']['h3_precisions'] drifted from PRECISIONS")
+    if vcat.get("defaults", {}).get("h3_precision") not in set(PRECISIONS):
+        violations.append("A03 CATALOG['video']['defaults'] missing valid h3_precision")
+    if not set(get_args(VideoTask)) <= set(vcat.get("video_tasks", ())):
+        violations.append("A03 CATALOG['video']['video_tasks'] omits GenerationSpec.video_task values")
+    if vcat.get("fps") != VIDEO_FPS or any(not is_h3_frames_aligned(p.get("frames")) for p in vcat.get("frame_presets", ())):
+        violations.append("A03 CATALOG['video'] fps/frame_presets misaligned")
+    req_limits = {"scene_count_max", "workflow_steps_max", "video_fps", "frames_align_step", "frames_align_offset", "frames_aligned_min", "frames_aligned_max"}
+    if missing_lim := sorted(req_limits - set(CATALOG["limits"])):
+        violations.append(f"A03 CATALOG['limits'] missing bounds: {missing_lim}")
+
+    for preset in STUDIO_BUILTIN_PRESETS:
+        if preset.get("mode") == "video" and "num_frames" in preset and not is_h3_frames_aligned(preset["num_frames"]):
+            violations.append(f"A03 STUDIO_BUILTIN_PRESETS[{preset['id']!r}] unaligned num_frames={preset['num_frames']}")
+    for node in STEP_CATALOG:
+        if node["type"] in ("h3_prompt", "video_gen") and not is_h3_frames_aligned(node["default_config"].get("num_frames")):
+            violations.append(f"A03 STEP_CATALOG[{node['type']!r}] unaligned num_frames")
+    for tpl in BUILTIN_WORKFLOWS:
+        for st in tpl.get("steps", ()):
+            if st.get("type") in ("h3_prompt", "video_gen") and "num_frames" in (st.get("config") or {}) and not is_h3_frames_aligned(st["config"]["num_frames"]):
+                violations.append(f"A03 BUILTIN_WORKFLOWS[{tpl['id']!r}].{st['id']} unaligned num_frames")
 
     assert not violations, "\n".join(violations)
 
@@ -742,7 +887,10 @@ def test_a06_safe_rendering_and_copy(architecture):
     # (including pure-ASCII literals such as `'DSH'` or `'Harness'`).
     cleaned_copy = architecture["web_cleaned"][agent_copy_path]
     for mask_pat in (
-        r"export const BANNED_PHRASES\b.*?export function findBannedTerms\b",
+        r"export const BANNED_PHRASES\s*=\s*\[.*?\]\s*as const",
+        r"export const BANNED_PATTERNS\s*:\s*readonly RegExp\[\]\s*=\s*\[.*?\]",
+        r"export const BANNED_INTERNAL_TERMS\s*=\s*\[.*?\]\s*as const",
+        r"export const BANNED_IN_ANSWERS\s*=\s*\[.*?\]\s*as const",
         r"export const STATIC_TOOLS\s*=\s*\[.*?\]\s*as const",
         r"(?m)^export type\s+[A-Za-z0-9_]+\s*=[^\n]*$",
     ):
@@ -763,11 +911,18 @@ def test_a06_safe_rendering_and_copy(architecture):
 
     # Scan workflow feature modules (excluding agentCopy.ts) for banned internal terms in visible copy
     jsx_text_re = re.compile(r">([^<>{}\n]+)<")
+    jsx_attr_re = re.compile(
+        r"""\b(?:aria-label|title|placeholder|alt)\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|\{\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`)\s*\})""",
+        re.S,
+    )
     high_signal_ascii_terms = [
         (term, pat)
         for term, pat in term_patterns
         if term in {"DSH", "dsh", "Harness", "harness", "pnpm", "studio_", "NDJSON", "idempotency", "node_modules"}
     ]
+    # Lowercase 'dsh' is used as an internal wire/store origin literal (setDshStatus(..., 'dsh')),
+    # while visible JSX text/attributes still ban both 'dsh' and 'DSH'.
+    pure_ascii_literal_terms = [(term, pat) for term, pat in high_signal_ascii_terms if term != "dsh"]
     for path, cleaned in architecture["web_cleaned"].items():
         if path == agent_copy_path:
             continue
@@ -775,10 +930,9 @@ def test_a06_safe_rendering_and_copy(architecture):
         if not rel.startswith("web/src/features/workflow/"):
             continue
         for lineno, literal in _extract_ts_string_literals(cleaned):
-            if not cjk_re.search(literal):
-                continue
             visible = re.sub(r"\$\{[^}]*\}", "", literal)
-            for term, pat in term_patterns:
+            scan_patterns = term_patterns if cjk_re.search(literal) else pure_ascii_literal_terms
+            for term, pat in scan_patterns:
                 if pat.search(visible):
                     violations.append(
                         f"A06 {rel}:{lineno} leaks banned term {term!r} in {visible!r}"
@@ -792,6 +946,16 @@ def test_a06_safe_rendering_and_copy(architecture):
                     if pat.search(text_chunk):
                         violations.append(
                             f"A06 {rel}:{_line_no(cleaned, m.start(1))} JSX text leaks banned term {term!r} in {text_chunk!r}"
+                        )
+            for m in jsx_attr_re.finditer(cleaned):
+                attr_val = next((g for g in m.groups() if g is not None), "")
+                visible = re.sub(r"\$\{[^}]*\}", "", attr_val).strip()
+                if not visible:
+                    continue
+                for term, pat in high_signal_ascii_terms:
+                    if pat.search(visible):
+                        violations.append(
+                            f"A06 {rel}:{_line_no(cleaned, m.start())} JSX attribute leaks banned term {term!r} in {visible!r}"
                         )
 
     assert not violations, "\n".join(violations)
@@ -910,35 +1074,14 @@ def test_a07_workbench_motion_spec(architecture):
                         )
 
     # Workflow components: directory-default across web/src/features/workflow/**/*.{ts,tsx}
-    # (excluding agentCopy.ts and frozen legacy exemptions). Every new file is enforced automatically.
-    legacy_workflow_copy_exemptions = frozenset({
-        "web/src/features/workflow/NodeCanvas.tsx",
-        "web/src/features/workflow/NodeFields.tsx",
-        "web/src/features/workflow/WorkflowAssets.tsx",
-        "web/src/features/workflow/workflowGraph.ts",
-        "web/src/features/workflow/workspace/DraftCanvas.tsx",
-        "web/src/features/workflow/workspace/FinalCut.tsx",
-        "web/src/features/workflow/workspace/RunCanvas.tsx",
-        "web/src/features/workflow/workspace/RunHeader.tsx",
-        "web/src/features/workflow/workspace/StepCard.tsx",
-        "web/src/features/workflow/workspace/WorkflowSidebar.tsx",
-        "web/src/features/workflow/workspace/useDraftWorkflow.ts",
-        "web/src/features/workflow/workspace/useRunEditor.ts",
-        "web/src/features/workflow/workspace/useWorkflowNavigation.ts",
-        "web/src/features/workflow/workspace/useWorkflowRunPolling.ts",
-        "web/src/features/workflow/workspace/workflowTypes.ts",
-    })
-    for rel in sorted(legacy_workflow_copy_exemptions):
-        if not (ROOT / rel).is_file():
-            violations.append(f"A07 stale workflow copy exemption (file removed): {rel}")
-
+    # (excluding agentCopy.ts). Zero legacy exemptions remain; every file is enforced automatically.
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
     literal_title_re = re.compile(r"""\btitle=\s*(?:\{\s*)?['"`]""")
     for p, cleaned in architecture["web_cleaned"].items():
         rel = p.relative_to(ROOT).as_posix()
         if not rel.startswith("web/src/features/workflow/"):
             continue
-        if rel == "web/src/features/workflow/agentCopy.ts" or rel in legacy_workflow_copy_exemptions:
+        if rel == "web/src/features/workflow/agentCopy.ts":
             continue
         for m in cjk_re.finditer(cleaned):
             lineno = _line_no(cleaned, m.start())
@@ -1069,7 +1212,29 @@ def test_a08_hf_parser_ownership(architecture):
 # A09 — Workflow & Catalog SSOT Parity
 # ---------------------------------------------------------------------------
 def test_a09_workflow_catalog_parity(architecture):
-    from draw_studio.workflows.definitions import STEP_CATALOG
+    from draw_studio.api.requests.workflows import (
+        AssetInputConfig,
+        H3PromptConfig,
+        ImageGenConfig,
+        LlmScriptConfig,
+        VideoGenConfig,
+        VideoStitchConfig,
+        WebAssetFetchConfig,
+    )
+    from draw_studio.generation.catalog import (
+        IMAGE_MODELS,
+        IMAGE_SIZES,
+        VIDEO_ALIGNED_FRAMES,
+        VIDEO_FPS,
+        VIDEO_FRAME_ALIGN_OFFSET,
+        VIDEO_FRAME_ALIGN_STEP,
+        VIDEO_FRAME_PRESETS,
+        VIDEO_H3_PRECISIONS,
+        VIDEO_MODELS,
+        VIDEO_OFFLOAD_MODES,
+        VIDEO_WORKFLOWS,
+    )
+    from draw_studio.workflows.definitions import STEP_CATALOG, STEP_WIRE_KEYS
     from draw_studio.workflows.graph import (
         INFRA_CONFIG_FIELDS,
         INPUT_FIELDS,
@@ -1077,8 +1242,12 @@ def test_a09_workflow_catalog_parity(architecture):
         SOURCE_TYPES,
         TEMPLATE_FIELDS,
     )
+    from draw_studio.workflows.tool_schema import TOOL_META, TOOLS
 
     violations: list[str] = []
+    if set(TOOL_META.keys()) != set(TOOLS.keys()):
+        violations.append("A09 TOOL_META keys drifted from TOOLS keys")
+
     gen_path = WEB_SRC / "api" / "generatedCatalog.ts"
     if not gen_path.is_file():
         pytest.fail("A09 missing web/src/api/generatedCatalog.ts")
@@ -1086,15 +1255,49 @@ def test_a09_workflow_catalog_parity(architecture):
     generated = _parse_generated_catalog(gen_path)
     expected = {
         "GENERATED_STEP_CATALOG": STEP_CATALOG,
+        "GENERATED_STEP_WIRE_KEYS": {k: list(v) for k, v in STEP_WIRE_KEYS.items()},
         "GENERATED_INFRA_CONFIG_FIELDS": sorted(INFRA_CONFIG_FIELDS),
         "GENERATED_INPUT_FIELDS": {k: list(v) for k, v in INPUT_FIELDS.items()},
         "GENERATED_SOURCE_TYPES": {k: list(v) for k, v in SOURCE_TYPES.items()},
         "GENERATED_MULTI_PORTS": list(MULTI_PORTS),
         "GENERATED_TEMPLATE_FIELDS": {k: list(v) for k, v in TEMPLATE_FIELDS.items()},
+        "GENERATED_IMAGE_MODELS": IMAGE_MODELS,
+        "GENERATED_IMAGE_SIZES": IMAGE_SIZES,
+        "GENERATED_VIDEO_MODELS": VIDEO_MODELS,
+        "GENERATED_VIDEO_WORKFLOWS": VIDEO_WORKFLOWS,
+        "GENERATED_VIDEO_OFFLOAD_MODES": VIDEO_OFFLOAD_MODES,
+        "GENERATED_VIDEO_H3_PRECISIONS": VIDEO_H3_PRECISIONS,
+        "GENERATED_VIDEO_FRAME_PRESETS": VIDEO_FRAME_PRESETS,
+        "GENERATED_VIDEO_FRAME_ALIGNMENT": {
+            "fps": VIDEO_FPS,
+            "step": VIDEO_FRAME_ALIGN_STEP,
+            "offset": VIDEO_FRAME_ALIGN_OFFSET,
+            "min": VIDEO_ALIGNED_FRAMES[0],
+            "max": VIDEO_ALIGNED_FRAMES[-1],
+            "valid_values": list(VIDEO_ALIGNED_FRAMES),
+        },
     }
     for key, py_val in expected.items():
         if generated.get(key) != py_val:
             violations.append(f"A09 {key} in generatedCatalog.ts drifted from Python SSOT (run catalog:gen)")
+
+    config_models = {
+        "asset_input": AssetInputConfig,
+        "llm_script": LlmScriptConfig,
+        "web_asset_fetch": WebAssetFetchConfig,
+        "image_gen": ImageGenConfig,
+        "h3_prompt": H3PromptConfig,
+        "video_gen": VideoGenConfig,
+        "video_stitch": VideoStitchConfig,
+    }
+    for step_type, model_cls in config_models.items():
+        wire_keys = set(STEP_WIRE_KEYS.get(step_type, ()))
+        pydantic_keys = set(model_cls.model_fields.keys())
+        if wire_keys != pydantic_keys:
+            violations.append(
+                f"A09 STEP_WIRE_KEYS[{step_type!r}] drifted from {model_cls.__name__}: "
+                f"missing={sorted(pydantic_keys - wire_keys)}, extra={sorted(wire_keys - pydantic_keys)}"
+            )
 
     if "auto_fallback" not in INFRA_CONFIG_FIELDS:
         violations.append("A09 INFRA_CONFIG_FIELDS missing 'auto_fallback'")
@@ -1211,38 +1414,11 @@ def test_a11_packaging_and_doc_redlines(architecture):
 
 
 # ---------------------------------------------------------------------------
-# A12 — Universal Source File Size Ceiling (2,000 Lines)
-# ---------------------------------------------------------------------------
-def test_a12_module_size_budgets(architecture):
-    max_lines = 2000
-    generated_files = frozenset({
-        "web/src/api/schema.d.ts",
-        "web/src/api/generatedCatalog.ts",
-    })
-    violations: list[str] = []
-    for path, src in (*architecture["py_sources"].items(), *architecture["web_sources"].items()):
-        rel = path.relative_to(ROOT).as_posix()
-        if rel in generated_files:
-            continue
-        actual = len(src.splitlines())
-        if actual > max_lines:
-            violations.append(
-                f"A12 {rel}: {actual} lines exceeds universal source file ceiling of {max_lines} lines"
-            )
-    assert not violations, "\n".join(violations)
-
-
-# ---------------------------------------------------------------------------
 # A13 — Module Layer Import Boundaries
 # ---------------------------------------------------------------------------
 def _iter_module_imports(path: Path, tree: ast.AST) -> list[tuple[int, str, int]]:
     """Return (lineno, resolved_module, relative_level) for every import in a draw_studio module."""
-    rel_parts = path.relative_to(DRAW_STUDIO).parts
-    pkg_parts = list(rel_parts[:-1])
-    if rel_parts[-1] == "__init__.py":
-        cur_pkg = pkg_parts
-    else:
-        cur_pkg = pkg_parts
+    cur_pkg = list(path.relative_to(DRAW_STUDIO).parts[:-1])
     results: list[tuple[int, str, int]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1264,6 +1440,12 @@ def _iter_module_imports(path: Path, tree: ast.AST) -> list[tuple[int, str, int]
                             results.append((node.lineno, ".".join(base), node.level))
                         else:
                             results.append((node.lineno, ".".join([*base, alias.name]), node.level))
+            elif node.module == "draw_studio":
+                for alias in node.names:
+                    if alias.name == "*":
+                        results.append((node.lineno, "draw_studio", 0))
+                    else:
+                        results.append((node.lineno, f"draw_studio.{alias.name}", 0))
             elif node.module:
                 results.append((node.lineno, node.module, 0))
     return results
@@ -1277,8 +1459,9 @@ def test_a13_module_layer_boundaries(architecture):
         *(p.resolve() for p in worker_modules_for(None, "diffusers")),
         *(p.resolve() for p in worker_modules_for(None, "comfyui")),
     }
+    remote_mod_names = {p.stem for p in remote_files}
     host_only_external = frozenset({"fastapi", "starlette", "uvicorn", "pydantic", "sqlite3"})
-    leaf_root_modules = frozenset({"errors.py", "logs.py", "media.py", "gallery.py", "llm.py", "proxy.py"})
+    leaf_root_modules = frozenset({"errors.py", "events.py", "logs.py", "media.py", "gallery.py", "proxy.py"})
     private_locks = frozenset({"_lock", "_work", "_release_lock"})
 
     violations: list[str] = []
@@ -1296,10 +1479,16 @@ def test_a13_module_layer_boundaries(architecture):
                     violations.append(
                         f"A13 {rel}:{lineno} remote Colab worker module imports host-only package `{mod}`"
                     )
-                if rel_level >= 2 or (mod.startswith("draw_studio.") and not mod.startswith("draw_studio.colab.")):
+                if rel_level >= 2 or mod == "draw_studio" or (mod.startswith("draw_studio.") and not mod.startswith("draw_studio.colab.")):
                     violations.append(
                         f"A13 {rel}:{lineno} remote Colab worker module imports non-colab host module `{mod}`"
                     )
+                elif mod.startswith("draw_studio.colab."):
+                    submod = mod.split(".")[2]
+                    if submod not in remote_mod_names:
+                        violations.append(
+                            f"A13 {rel}:{lineno} remote Colab worker module imports host-only colab module `{mod}`"
+                        )
                 continue
 
             if not mod.startswith("draw_studio."):

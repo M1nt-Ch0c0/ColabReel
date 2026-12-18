@@ -127,7 +127,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "height": 768,
             "steps": 35,
             "cfg": 5.0,
-            "max_scenes": 6,
+            "max_scenes": 8,
             "loras": [],
         },
     },
@@ -210,6 +210,16 @@ for _node in STEP_CATALOG:
     _node["template_fields"] = list(TEMPLATE_FIELDS.get(_node["type"], ()))
 _STEP_BY_TYPE = {s["type"]: s for s in STEP_CATALOG}
 
+_EXTRA_STEP_WIRE_KEYS: dict[str, tuple[str, ...]] = {
+    "image_gen": ("custom_transformer_repo", "custom_transformer_file", "auto_fallback", "lint", "pose_guard"),
+    "h3_prompt": ("scene_lock",),
+    "video_gen": ("auto_fallback",),
+}
+STEP_WIRE_KEYS: dict[str, tuple[str, ...]] = {
+    node["type"]: tuple(dict.fromkeys((*node["default_config"].keys(), *_EXTRA_STEP_WIRE_KEYS.get(node["type"], ()))))
+    for node in STEP_CATALOG
+}
+
 
 BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
     {
@@ -284,7 +294,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "height": 768,
                     "steps": 35,
                     "cfg": 5.0,
-                    "max_scenes": 6,
+                    "max_scenes": 8,
                     "loras": [],
                 },
             },
@@ -395,7 +405,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "height": 768,
                     "steps": 35,
                     "cfg": 5.0,
-                    "max_scenes": 6,
+                    "max_scenes": 8,
                     "loras": [],
                 },
             },
@@ -520,7 +530,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "height": 1152,
                     "steps": 35,
                     "cfg": 5.0,
-                    "max_scenes": 6,
+                    "max_scenes": 8,
                     "loras": [],
                 },
             },

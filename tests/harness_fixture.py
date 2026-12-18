@@ -51,9 +51,28 @@ def _ws_bridge_url(http_url: str) -> str:
 
 
 @contextmanager
-def stateful_model(directory, *, runtime=None, url: str | None = None, turn_reply=None):
+def stateful_model(
+    directory,
+    *,
+    runtime=None,
+    url: str | None = None,
+    turn_reply=None,
+    plugin_version: str = "1.4.0",
+    capabilities: dict[str, bool] | None = None,
+):
     """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""
     del directory
+    eff_capabilities = (
+        {
+            "dynamic_system_prompt": True,
+            "thinking_stream": True,
+            "assistant_segments": True,
+            "plan_events": True,
+            "host_approval": True,
+        }
+        if capabilities is None
+        else dict(capabilities)
+    )
     state = SimpleNamespace(
         held=threading.Event(),
         release=threading.Event(),
@@ -83,25 +102,12 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
         runtime.dsh.enabled = True
 
     def build_status() -> dict:
-        studio_providers = []
-        if runtime is not None and getattr(runtime.studio, "llm", None) is not None:
-            for row in runtime.studio.llm.state().get("providers", []):
-                if row.get("key_set") and row.get("models"):
-                    studio_providers.append(row)
         groups = [
             {
                 "id": "openai",
                 "name": "OpenAI (Fixture)",
                 "models": [{"id": "test", "name": "test"}, {"id": "test-v2", "name": "test-v2"}],
             },
-            *[
-                {
-                    "id": f"studio-{row['id']}",
-                    "name": row.get("name") or f"studio-{row['id']}",
-                    "models": [{"id": m, "name": m} for m in row.get("models", [])],
-                }
-                for row in studio_providers
-            ],
         ]
         routable_providers = [g["id"] for g in groups]
         dm = state.default_model
@@ -117,7 +123,7 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
             "prompt_chat": True,
             "host_profile": "web",
             "host_version": "0.1.0-fixture",
-            "plugin_version": "1.0.0",
+            "plugin_version": plugin_version,
             "web_url": "http://127.0.0.1:3080/?token=fixture-dsh-token",
             "preset": "standard",
             "busy": False,
@@ -130,7 +136,7 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                 {
                     "name": "colabreel-dsh-plugin",
                     "title": "ColabReel 助手插件",
-                    "version": "1.0.0",
+                    "version": plugin_version,
                     "description": "ColabReel 工作台会话的创作工具与提示词技能",
                     "enabled": True,
                     "installed": True,
@@ -415,7 +421,8 @@ def stateful_model(directory, *, runtime=None, url: str | None = None, turn_repl
                     "protocol": 1,
                     "host_profile": "web",
                     "host_version": "0.1.0-fixture",
-                    "plugin_version": "1.0.0",
+                    "plugin_version": plugin_version,
+                    "capabilities": eff_capabilities,
                     "pid": os.getpid(),
                     "web_url": init_status["web_url"],
                     "status": init_status,

@@ -769,12 +769,12 @@ def test_studio_vision_fallback_and_clean_rewrite(tmp_path, monkeypatch):
     )
     assert studio.clean_rewrite(zh_i2va) == en_i2va
 
-    # 2. DSH rejects vision turn -> without configured self.llm, clear error is raised.
+    # 2. Pure-DSH routing: vision failure propagates cleanly without legacy direct LLM fallback.
     class FakeDsh:
         connected = True
 
         def status(self, wait=False):
-            return {"routable": True, "default_model": {"provider": "ollma", "model": "kimi-k3.1-pro"}, "routable_providers": []}
+            return {"routable": True, "default_model": {"provider": "ollma", "model": "kimi-k3.1-pro"}, "routable_providers": ["ollma"]}
 
         def complete_llm(self, *args, **kwargs):
             raise HarnessError("model_error", message="image input not supported")
@@ -782,44 +782,25 @@ def test_studio_vision_fallback_and_clean_rewrite(tmp_path, monkeypatch):
     studio.dsh = FakeDsh()
     calls = []
 
-    def fake_prompt_turn(conv, guide, user, images, model, *, timeout, direct=None, native_provider=None):
-        calls.append((model, direct is not None, len(images)))
-        if direct is None:
-            raise HarnessError("model_error", message="model rejected image attachment")
-        return direct([]), model
+    def fake_prompt_turn(conv, guide, user, images, model, *, timeout):
+        calls.append((model, len(images)))
+        raise HarnessError("model_error", message="model rejected image attachment")
 
     studio.prompt_turn = fake_prompt_turn
     sample_img = [("图1", png())]
-    with pytest.raises(HarnessError, match="未配置可用的本地改写模型作为回退"):
+    with pytest.raises(HarnessError) as err:
         studio.write_prompt_rich("看图写提示词", override_images=sample_img)
+    assert err.value.code == "model_error"
+    assert calls[-1] == ("kimi-k3.1-pro", 1)
 
-    # 3. With self.llm configured, DSH vision failure falls back automatically to self.llm.
-    studio.llm.save(kind="openai", name="VisionFallback", base_url_value="http://127.0.0.1:9999/v1",
-                    api_key="sk-test", models=["gpt-4o-mini"])
-    with patch("draw_studio.generation.studio.chat", return_value=en_i2va) as chat_mock:
-        res = studio.write_prompt_rich("看图写提示词", mode="video", workflow="fl2va", override_images=sample_img)
-    assert res["prompt"] == en_i2va
-    assert res["model"] == "gpt-4o-mini"
-    assert calls[-2:] == [("kimi-k3.1-pro", False, 1), ("gpt-4o-mini", True, 1)]
-    assert chat_mock.call_count == 1
+    # Disconnected host raises structured host_disconnected error.
+    studio.dsh.connected = False
+    with pytest.raises(LlmError) as disc_err:
+        studio.write_prompt_rich("看图写提示词", override_images=sample_img)
+    assert disc_err.value.code == "host_disconnected"
+    studio.dsh.connected = True
 
-    # call_llm with images also falls back from DSH complete_llm to self.llm.
-    with patch("draw_studio.generation.studio.chat", return_value="fallback vision ok") as chat_mock2:
-        out_txt, out_model = studio.call_llm(
-            [{"role": "system", "content": "sys"}, {"role": "user", "content": "describe"}],
-            images=sample_img,
-        )
-    assert (out_txt, out_model) == ("fallback vision ok", "gpt-4o-mini")
-    assert chat_mock2.call_count == 1
-
-    # 4. If both DSH and fallback fail, clear combined error is propagated with secrets redacted.
-    with patch("draw_studio.generation.studio.chat", side_effect=LlmError(502, "proxy https://user:secretpass@proxy.invalid failed")):
-        with pytest.raises(LlmError) as fb_err:
-            studio.write_prompt_rich("看图写提示词", override_images=sample_img)
-    assert "回退模型 VisionFallback / gpt-4o-mini 也失败" in str(fb_err.value)
-    assert "secretpass" not in str(fb_err.value) and "https://***@proxy.invalid" in str(fb_err.value)
-
-    # 5. Cancelled / turn_stopped turn must NOT fall back.
+    # 3. Cancelled / turn_stopped turn propagates turn_stopped immediately.
     cancel_ev = threading.Event()
     cancel_ev.set()
 
@@ -1867,14 +1848,13 @@ def test_blocked_route_skips_dns_and_transport_rejects_port_zero_socks(tmp_path,
             jt.dial_websocket_socket("wss://gpu.colab.dev/channels")
 
 
-def test_llm_single_hop_routed_session_does_not_drain_302_body(monkeypatch):
+def test_single_hop_routed_session_does_not_drain_302_body():
     from requests.adapters import BaseAdapter
-    from draw_studio import llm
-    from draw_studio.errors import LlmError
     from draw_studio.network.routes import DIRECT_ROUTE
     from draw_studio.network.transport import SingleHopRoutedSession, build_session
 
-    assert isinstance(build_session(DIRECT_ROUTE, single_hop=True), SingleHopRoutedSession)
+    sess = build_session(DIRECT_ROUTE, single_hop=True)
+    assert isinstance(sess, SingleHopRoutedSession)
 
     consumed = {"bytes": 0, "closed": False}
 
@@ -1912,28 +1892,14 @@ def test_llm_single_hop_routed_session_does_not_drain_302_body(monkeypatch):
         def close(self):
             pass
 
-    orig_init = SingleHopRoutedSession.__init__
-
-    def patched_init(self, *args, **kwargs):
-        orig_init(self, *args, **kwargs)
-        adapter = RedirectBodyAdapter()
-        self.mount("https://", adapter)
-        self.mount("http://", adapter)
-
-    monkeypatch.setattr(SingleHopRoutedSession, "__init__", patched_init)
-    provider = llm.Provider(
-        id="llm_1",
-        kind="openai",
-        name="test",
-        base="https://api.example.invalid/v1",
-        key="sk-test",
-        models=["m1"],
-        revision=1,
-        legacy=False,
-        enhanced_rewrite=False,
-    )
-    with pytest.raises(LlmError, match="HTTP 302"):
-        llm._request(provider, "/models", route=DIRECT_ROUTE)
+    adapter = RedirectBodyAdapter()
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    resp = sess.get("https://api.example.invalid/v1/models", stream=True, timeout=5)
+    try:
+        assert resp.status_code == 302
+    finally:
+        resp.close()
     assert consumed["bytes"] == 0, f"302 body was drained ({consumed['bytes']} bytes)!"
     assert consumed["closed"] is True
 
@@ -2140,3 +2106,80 @@ def test_3a_p1_02_shutdown_cancels_colab_retry_backoff_and_bounds_joins(tmp_path
         release_hung.set()
         t_hung.join(timeout=2.0)
         rt2.harness_store.close()
+
+
+def test_ensure_session_optimistically_populates_status_cache_before_bg_refresh(tmp_path):
+    import time
+
+    backend = client.ColabBackend(tmp_path, lambda _line: None)
+    backend.token_path.write_text("{}", encoding="utf-8")
+    backend._status_cache = {
+        "authed": True, "ok": True, "email": "u@example.com", "error": "",
+        "checked_at": 1000, "balance": 100.0, "rate_per_hour": 0.0, "assignments_count": 0,
+        "eligible_gpus": ["L4"], "eligible_tpus": [], "sessions": [], "any_running": False,
+        "hf_token_set": False, "refreshing": False,
+    }
+    backend._status_at = time.time()
+
+    live = _live_assignment("ep-l4-1", "https://l4.invalid", "L4")
+    fake_cloud = Mock(spec=client.Client)
+    fake_cloud.session = Mock()
+    fake_cloud.list_assignments.return_value = [live]
+    with patch.object(backend, "_client", return_value=fake_cloud), \
+         patch.object(backend, "_trigger_bg_refresh"):
+        sess = backend.ensure_session(gpu="L4", prefer_held=True)
+        assert sess.endpoint == "ep-l4-1"
+        # Even after grab_worker calls invalidate_status(), status_report(blocking=False)
+        # immediately exposes the held session while background refresh is in flight.
+        backend.invalidate_status()
+        rep = backend.status_report(blocking=False)
+        assert rep["refreshing"] is True
+        assert rep["any_running"] is True
+        assert [s["endpoint"] for s in rep["sessions"]] == ["ep-l4-1"]
+        assert rep["sessions"][0]["gpu"] == "L4"
+
+        # Stale optimistic write after a concurrent release must NOT resurrect or bump generation.
+        gen_before_release = backend._status_generation
+        backend._released_endpoint("ep-l4-1")
+        gen_after_release = backend._status_generation
+        backend._remember_session_in_status_cache(sess, expected_generation=gen_before_release)
+        assert backend._status_generation == gen_after_release
+        rep_after = backend.status_report(blocking=False)
+        assert rep_after["sessions"] == [] and rep_after["any_running"] is False
+
+        # Cold-boot cache (None) is populated immediately when generation matches.
+        backend._status_cache = None
+        gen_cold = backend._status_generation
+        backend._remember_session_in_status_cache(sess, expected_generation=gen_cold)
+        rep_cold = backend.status_report(blocking=False)
+        assert [s["endpoint"] for s in rep_cold["sessions"]] == ["ep-l4-1"] and rep_cold["any_running"] is True
+
+
+def test_h3_progress_handles_load_substages_vram_staging_and_step1_rate_guard():
+    from draw_studio.generation.studio import _h3_progress
+
+    load_ev = {
+        "event": "progress", "stage": "load", "substage": "Fetching 12 files",
+        "pct": 42, "detail": "21.0/50.0 GiB", "rate": "88.5 MB/s",
+    }
+    assert _h3_progress(load_ev, 29) == {
+        "label": "H3 加载模型 · Fetching 12 files",
+        "pct": 42, "detail": "21.0/50.0 GiB", "rate": "88.5 MB/s",
+    }
+    stage_ev = {
+        "event": "progress", "stage": "denoise.stage_weights",
+        "pct": 55, "detail": "34.0/61.7 GiB", "rate": "0.3 GiB/s",
+    }
+    assert _h3_progress(stage_ev, 29) == {
+        "label": "H3 载入显存", "pct": 55, "detail": "34.0/61.7 GiB", "rate": "0.3 GiB/s",
+    }
+    # Step 1 without step_s must NOT synthesize a polluted fallback rate from denoise_start_s.
+    step1 = {"event": "progress", "stage": "denoise.denoise", "forwards_finished": 1, "elapsed_s": 320.0}
+    assert _h3_progress(step1, 29, denoise_start_s=20.0) == {
+        "label": "H3 去噪", "pct": 3, "detail": "1/29", "rate": "",
+    }
+    # Step 2 fallback still works when step_s is absent.
+    step2 = {"event": "heartbeat", "stage": "denoise.denoise", "forwards_finished": 2, "elapsed_s": 40.0}
+    assert _h3_progress(step2, 29, denoise_start_s=20.0) == {
+        "label": "H3 去噪", "pct": 7, "detail": "2/29", "rate": "10.0s/step",
+    }

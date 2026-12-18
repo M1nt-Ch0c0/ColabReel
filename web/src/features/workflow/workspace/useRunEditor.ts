@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api, ApiError } from '../../../api/client'
-import { toWorkflowDraftWire, type StepCatalogItem, type WfDef, type WfRun, type WfStep } from '../../../api/types'
+import { normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire, type StepCatalogItem, type WfDef, type WfRun, type WfStep } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import { snapshotFingerprint } from '../agent/agentTypes'
@@ -8,11 +8,13 @@ import type { AgentBinding } from '../WorkflowAgent'
 import type { RunAction } from '../WorkflowAssets'
 import { LEGACY_PORTS, LEGACY_TEMPLATE_FIELDS, newNode, removeNode, validateWorkflowGraph } from '../workflowGraph'
 import {
-  getRunCoordinator, notifyCoordinator, resumeCoordinatorQueue, scheduleCoordinator,
-  serializeCoordinatorWrite, subscribeRunCoordinator, useRunSaveQueue, type RunCoordinator,
+  applyRunCoordinatorOverlays, getRunCoordinator, notifyCoordinator, resumeCoordinatorQueue,
+  scheduleCoordinator, serializeCoordinatorWrite, subscribeRunCoordinator, useRunSaveQueue,
+  type RunCoordinator,
 } from './useRunSaveQueue'
 import { findOrphanedShotConflicts, overlayRetainedShotEdits, useShotEdits } from './useShotEdits'
-import type { CarriedChat, OutputEditor, PendingWrite, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
+import type { DescriptionEditMeta } from './WorkflowDescription'
+import type { CarriedChat, OpenRunOptions, OutputEditor, PendingWrite, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -44,11 +46,7 @@ export type RebaseAttempt =
   | { ok: false; message: string; stepIds: string[] }
 
 export function applyCoordinatorOverlays(remoteRun: WfRun, entry: RunCoordinator): WfRun {
-  const retained = entry.conflict?.local ?? entry.retainedDraft
-  const withConfig = retained && (remoteRun.topic !== retained.topic || remoteRun.workflow !== retained.workflow)
-    ? { ...remoteRun, topic: retained.topic, workflow: retained.workflow }
-    : remoteRun
-  return overlayRetainedShotEdits(withConfig, entry)
+  return applyRunCoordinatorOverlays(remoteRun, entry)
 }
 
 const TEMPLATE_REF_RE = /\{\{(\s*)([A-Za-z0-9_-]+)((?:\.[A-Za-z0-9_.-]+)?\s*)\}\}/g
@@ -230,6 +228,13 @@ function mergeStep(
   }
 }
 
+function mergeScalar<T>(baseVal: T, localVal: T, remoteVal: T): { ok: true; value: T } | { ok: false } {
+  const localChanged = !jsonEq(localVal, baseVal)
+  const remoteChanged = !jsonEq(remoteVal, baseVal)
+  if (localChanged && remoteChanged && !jsonEq(localVal, remoteVal)) return { ok: false }
+  return { ok: true, value: localChanged ? localVal : remoteVal }
+}
+
 export function tryRebaseRunEdits(
   base: { topic: string; workflow: WfDef } | undefined,
   local: { topic: string; workflow: WfDef },
@@ -239,19 +244,19 @@ export function tryRebaseRunEdits(
 ): RebaseAttempt {
   const idRemap = new Map<string, string>()
   if (!base) {
-    return {
-      ok: true,
-      idRemap,
-      draft: {
-        topic: local.topic,
-        workflow: {
-          ...local.workflow,
-          variables: local.workflow.variables ?? {},
-        },
-      },
-    }
+    return { ok: false, message: C.conflict.rebaseNoBase, stepIds: [] }
   }
-  const topic = local.topic !== base.topic ? local.topic : remote.topic
+  const baseWf = normalizeWorkflowDef(base.workflow)
+  const localWf = normalizeWorkflowDef(local.workflow)
+  const remoteWf = normalizeWorkflowDef(remote.workflow)
+  const mergedTopic = mergeScalar(base.topic, local.topic, remote.topic)
+  const mergedName = mergeScalar(baseWf.name, localWf.name, remoteWf.name)
+  const mergedDesc = mergeScalar(baseWf.description, localWf.description, remoteWf.description)
+  const mergedDefaultTopic = mergeScalar(baseWf.default_topic, localWf.default_topic, remoteWf.default_topic)
+  if (!mergedTopic.ok || !mergedName.ok || !mergedDesc.ok || !mergedDefaultTopic.ok) {
+    return { ok: false, message: C.conflict.rebaseFieldConflict, stepIds: [] }
+  }
+  const topic = mergedTopic.value
   const baseVars = base.workflow.variables ?? {}
   const localVars = local.workflow.variables ?? {}
   const remoteVars = remote.workflow.variables ?? {}
@@ -375,7 +380,7 @@ export function tryRebaseRunEdits(
     if (conflictStepIds.length > 0) {
       return {
         ok: false,
-        message: '节点在两端发生冲突，请点「覆盖保存」或「放弃修改」',
+        message: C.conflict.rebaseStepConflict,
         stepIds: [...new Set(conflictStepIds)],
       }
     }
@@ -392,7 +397,7 @@ export function tryRebaseRunEdits(
       if (droppedAssetSteps.length > 0) {
         return {
           ok: false,
-          message: '待上传素材对应的节点已被远端更改或删除，请点「覆盖保存」或「放弃修改」',
+          message: C.conflict.rebaseAssetConflict,
           stepIds: [...new Set(droppedAssetSteps)],
         }
       }
@@ -405,7 +410,7 @@ export function tryRebaseRunEdits(
       if (localValid.ok && remoteValid.ok) {
         return {
           ok: false,
-          message: '节点连线在两端发生冲突，请点「覆盖保存」或「放弃修改」',
+          message: C.conflict.rebaseEdgeConflict,
           stepIds: [...new Set(mergedValid.issues.map(issue => issue.step_id).filter(Boolean))],
         }
       }
@@ -418,14 +423,10 @@ export function tryRebaseRunEdits(
     draft: {
       topic,
       workflow: {
-        ...remote.workflow,
-        name: local.workflow.name !== base.workflow.name ? local.workflow.name : remote.workflow.name,
-        description: local.workflow.description !== base.workflow.description
-          ? local.workflow.description
-          : remote.workflow.description,
-        default_topic: local.workflow.default_topic !== base.workflow.default_topic
-          ? local.workflow.default_topic
-          : remote.workflow.default_topic,
+        ...remoteWf,
+        name: mergedName.value,
+        description: mergedDesc.value,
+        default_topic: mergedDefaultTopic.value,
         variables: mergedVars,
         steps,
       },
@@ -751,7 +752,7 @@ function createConfigWriter(
     }).catch(async error => {
       if (error instanceof ApiError && error.code === 'revision_conflict') {
         try {
-          const { run: remote } = await api.wf.run(runId)
+          const remote = normalizeWorkflowRun((await api.wf.run(runId)).run)
           if (remote.editor_revision) liveEntry.acknowledgedRevision = remote.editor_revision
           liveEntry.pending.delete('config')
           liveEntry.conflict = {
@@ -799,11 +800,27 @@ function createConfigWriter(
   return writeConfig
 }
 
+export function canCommitAgentRefresh(params: {
+  startEditGen: number
+  liveEditGen: number
+  startAckRev?: string
+  liveAckRev?: string
+  hasPending: boolean
+  hasRetainedDraft: boolean
+}): boolean {
+  return params.liveEditGen === params.startEditGen
+    && params.liveAckRev === params.startAckRev
+    && !params.hasPending
+    && !params.hasRetainedDraft
+}
+
 export function useRunEditor(
   run: WfRun,
-  openRun: (id: string, handoff?: CarriedChat) => void,
+  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void,
   selection: Selection,
   carriedChat?: CarriedChat | null,
+  consumePendingAction?: () => void,
+  clearCarriedChat?: () => void,
 ) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
@@ -820,6 +837,10 @@ export function useRunEditor(
   const [acting, setActing] = useState(false)
   const [localEditSequence, setLocalEditSequence] = useState(0)
   const localEditSeqRef = useRef(0)
+  const refreshSeqRef = useRef(0)
+  const dirtyInlineRef = useRef(false)
+  const setInlineDirty = useCallback((dirty: boolean) => { dirtyInlineRef.current = dirty }, [])
+  useEffect(() => () => { refreshSeqRef.current++ }, [])
 
   const queue = useRunSaveQueue(run.id)
   const shots = useShotEdits(run.id, queue)
@@ -843,11 +864,13 @@ export function useRunEditor(
     if (
       entry.conflict
       && !entry.resolvingConflict
-      && entry.conflict.remote.status === 'running'
-      && current.status !== 'running'
+      && (
+        (!!current.editor_revision && current.editor_revision !== entry.conflict.remote.editor_revision)
+        || (entry.conflict.remote.status === 'running' && current.status !== 'running')
+      )
       && (current.topic !== entry.conflict.local.topic || current.workflow !== entry.conflict.local.workflow)
     ) {
-      entry.conflict = { ...entry.conflict, remote: current }
+      entry.conflict = { ...entry.conflict, remote: normalizeWorkflowRun(current) }
       if (current.editor_revision) entry.acknowledgedRevision = current.editor_revision
       notifyCoordinator(entry)
     }
@@ -1088,7 +1111,7 @@ export function useRunEditor(
     } catch (error) {
       if (error instanceof ApiError && error.code === 'revision_conflict') {
         try {
-          const { run: remote } = await api.wf.run(run.id)
+          const remote = normalizeWorkflowRun((await api.wf.run(run.id)).run)
           if (remote.editor_revision) entry.acknowledgedRevision = remote.editor_revision
           if (entry.conflict) {
             entry.conflict = {
@@ -1145,6 +1168,31 @@ export function useRunEditor(
     save({ topic: value })
   }, [save])
 
+  const updateDescription = useCallback((description: string, meta?: DescriptionEditMeta) => {
+    const current = useStore.getState().wfRun
+    if (current?.id !== run.id) return
+    const entry = getRunCoordinator(run.id)
+    if (
+      meta?.baseDescription !== undefined
+      && !entry.conflict
+      && !entry.retainedDraft
+      && normalizeWorkflowDef(current.workflow).description.trim() !== meta.baseDescription.trim()
+    ) {
+      const baseWf = { ...normalizeWorkflowDef(current.workflow), description: meta.baseDescription }
+      const localDraft = { topic: current.topic, workflow: { ...normalizeWorkflowDef(current.workflow), description } }
+      bumpLocalEditSeq()
+      entry.editGeneration++
+      entry.baseSnapshot = { topic: current.topic, workflow: baseWf }
+      entry.retainedDraft = localDraft
+      entry.conflict = { local: localDraft, remote: normalizeWorkflowRun(current), base: entry.baseSnapshot }
+      entry.status = 'conflict'
+      notifyCoordinator(entry)
+      setRun({ ...current, workflow: localDraft.workflow })
+      return
+    }
+    updateWorkflow(prev => ({ ...normalizeWorkflowDef(prev), description }))
+  }, [bumpLocalEditSeq, run.id, setRun, updateWorkflow])
+
   const act: RunAction = useCallback(async (fn, msg) => {
     setActing(true)
     try {
@@ -1157,7 +1205,7 @@ export function useRunEditor(
       await loadWf()
       if (msg) toast(msg, 'ok')
     } catch (e) {
-      toast(e instanceof Error ? e.message : '操作失败', 'err')
+      toast(e instanceof Error ? e.message : C.workspace.actionFailed, 'err')
     } finally {
       setActing(false)
     }
@@ -1190,15 +1238,19 @@ export function useRunEditor(
     })
   }, [updateWorkflow])
 
-  const applyAgent: AgentBinding['apply'] = useCallback(async (next, revision) => {
+  const applyAgent: AgentBinding['apply'] = useCallback(async (next, revision, meta) => {
     setActing(true)
     try {
       const entry = getRunCoordinator(run.id)
-      const saved = (await api.wf.update(run.id, {
+      const force = !!meta?.forceOverwrite
+      if (!force && (entry.conflict || queue.hasPending() || dirtyInlineRef.current || (revision && entry.acknowledgedRevision && revision !== entry.acknowledgedRevision))) {
+        throw new ApiError(409, '', 'revision_conflict')
+      }
+      const saved = normalizeWorkflowRun((await api.wf.update(run.id, {
         topic: next.topic,
         workflow: toWorkflowDraftWire(next.workflow),
-        if_revision: revision ?? entry.acknowledgedRevision ?? undefined,
-      })).run
+        if_revision: (force ? entry.acknowledgedRevision : (revision ?? entry.acknowledgedRevision)) ?? undefined,
+      })).run)
       if (saved.editor_revision) entry.acknowledgedRevision = saved.editor_revision
       entry.baseSnapshot = { topic: saved.topic, workflow: saved.workflow }
       entry.retainedDraft = undefined
@@ -1209,34 +1261,47 @@ export function useRunEditor(
       notifyCoordinator(entry)
       resumeCoordinatorQueue(entry)
       const committedEditor = { topic: saved.topic, workflow: saved.workflow }
-      if (useStore.getState().wfRun?.id === run.id) {
-        setTopic(saved.topic)
-        setRun(overlaid)
-      }
+      if (useStore.getState().wfRun?.id === run.id) { setTopic(saved.topic); setRun(overlaid) }
       await loadWf()
       return {
         editor: committedEditor,
-        token: {
-          editorRevision: saved.editor_revision,
-          localEditSequence: localEditSeqRef.current,
-          fingerprint: snapshotFingerprint(committedEditor),
-        },
+        token: { editorRevision: saved.editor_revision, localEditSequence: localEditSeqRef.current, fingerprint: snapshotFingerprint(committedEditor) },
       }
     } finally {
       setActing(false)
     }
-  }, [loadWf, run.id, setRun])
+  }, [loadWf, queue, run.id, setRun])
 
   const refreshAgent = useCallback(async () => {
     const entry = getRunCoordinator(run.id)
-    if (queue.hasPending() || entry.conflict) return
-    const latest = useStore.getState().wfRun
-    const saved = (await api.wf.run(run.id)).run
-    if (useStore.getState().wfRun === latest && latest?.id === run.id && !queue.hasPending() && !entry.conflict) {
+    if (!entry.conflict && (queue.hasPending() || entry.retainedDraft)) return
+    const reqSeq = ++refreshSeqRef.current
+    const startEditGen = entry.editGeneration
+    const startAckRev = entry.acknowledgedRevision
+    const saved = normalizeWorkflowRun((await api.wf.run(run.id)).run)
+    const liveEntry = getRunCoordinator(run.id)
+    if (reqSeq !== refreshSeqRef.current || liveEntry !== entry || useStore.getState().wfRun?.id !== run.id) return
+    if (entry.conflict) {
+      const r = entry.conflict.remote
+      if (!entry.resolvingConflict && (saved.editor_revision !== r.editor_revision || saved.status !== r.status || saved.updated_at !== r.updated_at)) {
+        entry.conflict = { ...entry.conflict, remote: saved }
+        if (saved.editor_revision) entry.acknowledgedRevision = saved.editor_revision
+        notifyCoordinator(entry)
+      }
+      return
+    }
+    if (canCommitAgentRefresh({
+      startEditGen,
+      liveEditGen: entry.editGeneration,
+      startAckRev,
+      liveAckRev: entry.acknowledgedRevision,
+      hasPending: queue.hasPending(),
+      hasRetainedDraft: !!entry.retainedDraft,
+    })) {
       if (saved.editor_revision) entry.acknowledgedRevision = saved.editor_revision
       entry.baseSnapshot = { topic: saved.topic, workflow: saved.workflow }
       setTopic(saved.topic)
-      setRun(saved)
+      setRun(overlayRetainedShotEdits(saved, entry))
       return { topic: saved.topic, workflow: saved.workflow }
     }
   }, [queue, run.id, setRun])
@@ -1279,9 +1344,13 @@ export function useRunEditor(
     beforeSend: queue.flush,
     apply: applyAgent,
     refresh: refreshAgent,
+    getRevision,
     getEditorToken,
     openRun,
     carriedChat,
+    clearCarriedChat,
+    consumePendingAction,
+    hasDirtyInlineEdit: () => dirtyInlineRef.current,
     run: runAgent,
     onShotUpdate: shots.receiveOutput,
   }
@@ -1302,6 +1371,8 @@ export function useRunEditor(
     data,
     topic,
     updateTopic,
+    updateDescription,
+    setInlineDirty,
     acting: effectiveActing,
     running,
     queue,

@@ -6,18 +6,20 @@ import { useStore } from '../../../store/store'
 import { NamePrompt } from '../../../ui/NamePrompt'
 import { AutoOffloadBadge, workflowUsesAutoOffload } from '../../../ui/OffloadField'
 import { AGENT_COPY as C } from '../agentCopy'
-import { activeStepJob, formatJobProgress, StepIcon } from '../NodeCanvas'
+import { activeStepJob, formatStepLiveProgress, StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
 import { useRunEditor } from './useRunEditor'
-import { jumpToSection, pausedReviewStepId, type CarriedChat, type Selection } from './workflowTypes'
+import { isStaleStepOutput, jumpToSection, pausedReviewStepIds, type CarriedChat, type OpenRunOptions, type Selection } from './workflowTypes'
 
-export function RunCanvas({ run, openRun, selection, carriedChat }: {
+export function RunCanvas({ run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat }: {
   run: WfRun
-  openRun: (id: string, handoff?: CarriedChat) => void
+  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void
   selection: Selection
   carriedChat?: CarriedChat | null
+  consumePendingAction?: () => void
+  clearCarriedChat?: () => void
 }) {
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
@@ -25,14 +27,14 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
 
   const [savingTpl, setSavingTpl] = useState(false)
   const [logOpen, setLogOpen] = useState(false)
-  const [reviewExpandSeq, setReviewExpandSeq] = useState(0)
+  const [reviewExpand, setReviewExpand] = useState<{ stepId: string; seq: number } | null>(null)
 
   const {
-    data, topic, updateTopic, acting, running, queue, conflict, orphanedShotConflicts,
+    data, topic, updateTopic, updateDescription, setInlineDirty, acting, running, queue, conflict, orphanedShotConflicts,
     dismissOrphanedShotConflicts, resolveConflict, act,
     updateWorkflow, updateStep, remove, addStep, moveStep,
     agentBinding, outputEditor, getRevision,
-  } = useRunEditor(run, openRun, selection, carriedChat)
+  } = useRunEditor(run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat)
 
   const saveTpl = async (name: string) => {
     try {
@@ -43,10 +45,10 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
         steps: run.workflow.steps,
         ...(run.workflow.variables ? { variables: run.workflow.variables } : {}),
       }))
-      toast('已存为模板', 'ok')
+      toast(C.workspace.templateSaved, 'ok')
       void loadWf()
     } catch (e) {
-      toast(e instanceof Error ? e.message : '保存失败', 'err')
+      toast(e instanceof Error ? e.message : C.workspace.saveFailed, 'err')
     }
     setSavingTpl(false)
   }
@@ -54,15 +56,19 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
   const done = run.workflow.steps.filter(s => ['done', 'skipped'].includes(run.step_states[s.id]?.status)).length
   const finalRid = [...run.workflow.steps]
     .reverse()
-    .map(s => run.step_states[s.id]?.output?.final_round_id)
+    .map(s => {
+      const st = run.step_states[s.id]
+      return st?.status === 'done' && !isStaleStepOutput(st) ? st.output?.final_round_id : undefined
+    })
     .find(Boolean) as string | undefined
-  const reviewStepId = pausedReviewStepId(run)
+  const reviewStepIds = pausedReviewStepIds(run)
   const activeStep = running
     ? run.workflow.steps.find(s => run.step_states[s.id]?.status === 'running' || run.current_step_id === s.id)
     : undefined
-  const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id) : null
+  const activeState = activeStep ? run.step_states[activeStep.id] : undefined
+  const activeJob = activeStep ? activeStepJob(activeStep, appStatus, run.id, activeState?.active_job_id) : null
   const activeProgressText = running
-    ? (formatJobProgress(activeJob?.progress) || (activeStep ? run.step_states[activeStep.id]?.progress : '') || '')
+    ? formatStepLiveProgress(activeState?.progress, activeJob?.progress, { preparing: activeState?.progress_preparing })
     : ''
 
   return (
@@ -77,9 +83,11 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
         conflict={conflict}
         orphanedShotConflicts={orphanedShotConflicts}
         logOpen={logOpen}
-        reviewStepId={reviewStepId}
+        reviewStepIds={reviewStepIds}
         finalRid={finalRid}
         onTopicChange={updateTopic}
+        onDescriptionChange={updateDescription}
+        onDescriptionDirtyChange={setInlineDirty}
         onFlush={() => void queue.flush({ flushActiveInput: true })}
         onResolveConflict={mode => void resolveConflict(mode)}
         onDismissOrphanedShots={() => dismissOrphanedShotConflicts()}
@@ -89,7 +97,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
         getRevision={getRevision}
         onReviewStep={stepId => {
           selection.select(stepId)
-          setReviewExpandSeq(v => v + 1)
+          setReviewExpand(prev => ({ stepId, seq: (prev?.seq ?? 0) + 1 }))
           const el = document.getElementById(`workflow-step-${stepId}`)
           if (el) {
             el.focus({ preventScroll: true })
@@ -127,8 +135,8 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
             step={s}
             idx={i}
             state={run.step_states[s.id]}
-            pausedTarget={reviewStepId === s.id}
-            expandSignal={reviewExpandSeq}
+            pausedTarget={reviewStepIds.includes(s.id)}
+            expandSignal={reviewExpand?.stepId === s.id ? reviewExpand.seq : 0}
             select={selection.select}
             onUpdateStep={updater => updateStep(s.id, updater)}
             onMove={d => moveStep(i, d)}
@@ -142,7 +150,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
 
       {!running && (
         <div className="add-step glass">
-          <span className="lbl">添加步骤</span>
+          <span className="lbl">{C.workspace.addStep}</span>
           <div className="chips">
             {data.step_catalog.map(c => (
               <button
@@ -164,7 +172,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat }: {
 
       {savingTpl && (
         <NamePrompt
-          title="存为模板"
+          title={C.workspace.saveAsTemplate}
           initial={run.workflow.name}
           onClose={() => setSavingTpl(false)}
           onSubmit={saveTpl}

@@ -33,6 +33,11 @@ WORKFLOWS_MAX = 40
 RUNS_MAX = 40
 ASSET_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 RUN_ID_RE = re.compile(r"wr_[A-Za-z0-9_-]{4,48}")
+_SCENE_SELECTION_FIELDS: dict[str, tuple[str, ...]] = {
+    "image_gen": ("max_scenes", "scene_index"),
+    "h3_prompt": ("scene_index",),
+    "video_gen": ("scene_index",),
+}
 
 
 def pending_step(previous: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -97,6 +102,7 @@ def build_new_run(raw_wf: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
         "status": "draft",
         "current_step_id": None,
         "paused_step_id": "",
+        "paused_step_ids": [],
         "pause_reason": "",
         "error": "",
         "step_states": {st["id"]: pending_step() for st in wf_obj["steps"]},
@@ -155,21 +161,76 @@ def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str
                 changed.add(sid)
                 if old is not None:
                     removed.add(sid)
-            elif st["enabled"] != old.get("enabled", True) or input_values(st) != input_values(old):
+            elif (
+                st["enabled"] != old.get("enabled", True)
+                or input_values(st) != input_values(old)
+                or any(
+                    st["config"].get(field) != (old.get("config") or {}).get(field)
+                    for field in _SCENE_SELECTION_FIELDS.get(kind, ())
+                )
+            ):
                 changed.add(sid)
             new_states[sid] = state
         removed.update(old_states.keys() - new_states.keys())
         affected = WorkflowGraph(norm["steps"]).descendants(changed)
         for sid in affected:
             state = new_states[sid]
-            new_states[sid] = {**pending_step(state), "output": state.get("output", {})}
+            old = old_steps.get(sid)
+            step_kind = next((st["type"] for st in norm["steps"] if st["id"] == sid), None)
+            prev_output = state.get("output") or {}
+            if isinstance(prev_output, dict) and prev_output.get("partial"):
+                prev_output = {k: v for k, v in prev_output.items() if k not in {"partial", "completed", "total"}}
+            next_state = {**pending_step(state), "output": prev_output}
+            if (
+                old is not None
+                and old.get("type") == step_kind
+                and isinstance(state.get("scene_jobs"), dict)
+                and state["scene_jobs"]
+            ):
+                next_state["scene_jobs"] = copy.deepcopy(state["scene_jobs"])
+            if prev_output and (state.get("status") != "pending" or state.get("stale")):
+                next_state["stale"] = True
+            new_states[sid] = next_state
         run["step_states"] = new_states
         if affected or removed:
             run.pop("execution_scope", None)
+            rerun_names = [
+                str(st.get("name") or st["id"])
+                for st in norm["steps"]
+                if st.get("enabled", True)
+                and (
+                    (new_states.get(st["id"]) or {}).get("stale")
+                    or (st["id"] in affected and (old_states.get(st["id"]) or {}).get("status") == "done")
+                )
+            ]
+
+            def _reset_reason(names: list[str]) -> str:
+                if not names:
+                    return "工作流连接已更新，继续可执行受影响的步骤"
+                targets = "、".join(f"「{n}」" for n in names[:3]) + (" 等步骤" if len(names) > 3 else "")
+                return f"步骤配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
+
             if run["status"] != "draft" and all(st["status"] in {"done", "skipped"} for st in new_states.values()):
-                run.update(status="done", error="", pause_reason="", paused_step_id="")
+                run.update(status="done", error="", pause_reason="", paused_step_id="", paused_step_ids=[])
             elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
-                run.update(status="paused", error="", pause_reason="工作流连接已更新，继续可执行受影响的步骤", paused_step_id="")
+                run.update(status="paused", error="", pause_reason=_reset_reason(rerun_names), paused_step_id="", paused_step_ids=[])
+            elif run["status"] == "paused":
+                prev_ids = run.get("paused_step_ids") or ([run["paused_step_id"]] if run.get("paused_step_id") else [])
+                valid_ids = normalize_paused_step_ids(norm["steps"], prev_ids, states=new_states)
+                prev_list = list(prev_ids) if isinstance(prev_ids, list) else []
+                checkpoints_changed = valid_ids != prev_list or str(run.get("paused_step_id") or "") != (valid_ids[0] if valid_ids else "")
+                if checkpoints_changed or rerun_names or removed or (affected and not valid_ids):
+                    run["paused_step_ids"] = valid_ids
+                    run["paused_step_id"] = valid_ids[0] if valid_ids else ""
+                    if valid_ids:
+                        base_reason = format_pause_reason(norm["steps"], valid_ids)
+                        if rerun_names:
+                            targets = "、".join(f"「{n}」" for n in rerun_names[:3]) + (" 等步骤" if len(rerun_names) > 3 else "")
+                            run["pause_reason"] = f"{base_reason}；配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
+                        else:
+                            run["pause_reason"] = base_reason
+                    else:
+                        run["pause_reason"] = _reset_reason(rerun_names)
     return removed
 
 
@@ -234,13 +295,19 @@ def apply_step_output_patch(
     shot_list = SHOT_LISTS.get(step_type) if has_harness_store else None
     previous = cur_out.get(shot_list) if shot_list else None
     cur_out.update(output_patch)
+    if "partial" not in output_patch:
+        for key in ("partial", "completed", "total"):
+            cur_out.pop(key, None)
     ss["output"] = cur_out
     stamped = bool(shot_list and shot_list in output_patch)
     if stamped:
         stamp_shots(ss, step_type, previous=previous if isinstance(previous, list) else [])
-    if ss.get("status") in {"pending", "error"}:
+    if ss.get("status") in {"pending", "error", "canceled"}:
         ss["status"] = "done"
         ss["error"] = ""
+    if ss.get("status") == "done":
+        ss.pop("scene_jobs", None)
+    ss.pop("stale", None)
     return stamped
 
 
@@ -250,6 +317,7 @@ def plan_run_start(
     from_step_id: str | None = None,
     single_step: bool = False,
     draft_only: bool = False,
+    clear_checkpoint: bool = False,
 ) -> tuple[WorkflowGraph, set[str], str]:
     """Validate and mutate `run` into `running` state; return `(graph, scope, action_log)`."""
     if draft_only and run["status"] != "draft":
@@ -296,13 +364,20 @@ def plan_run_start(
     for sid in reset:
         prev = states[sid]
         next_state = pending_step(prev)
-        # Preserve persisted scene_jobs across crash/error recovery resume so submitted GPU jobs reconcile instead of duplicating.
-        if not from_step_id and prev.get("status") in {"pending", "error"} and isinstance(prev.get("scene_jobs"), dict) and prev["scene_jobs"]:
+        # Preserve persisted scene_jobs and partial output across error/cancel/crash resume unless clearing checkpoint.
+        if (
+            not clear_checkpoint
+            and prev.get("status") in {"pending", "error", "canceled"}
+            and isinstance(prev.get("scene_jobs"), dict)
+            and prev["scene_jobs"]
+        ):
             next_state["scene_jobs"] = copy.deepcopy(prev["scene_jobs"])
+            if isinstance(prev.get("output"), dict) and prev["output"].get("partial"):
+                next_state["output"] = copy.deepcopy(prev["output"])
         states[sid] = next_state
     if target:
         run["execution_scope"] = {"from_step_id": target, "single_step": single}
-    run.update(status="running", current_step_id=None, error="", pause_reason="", paused_step_id="")
+    run.update(status="running", current_step_id=None, error="", pause_reason="", paused_step_id="", paused_step_ids=[])
     action = "执行工作流"
     if target:
         action = f"单步执行 {target}" if single else f"执行 {target} 及下游步骤"
@@ -335,6 +410,7 @@ def attach_asset_to_step(run: dict[str, Any], step_id: str, fname: str, size: in
             out["count"] = len(imgs)
             ss["status"] = "done"
             ss["error"] = ""
+            ss.pop("stale", None)
 
 
 def detach_asset_from_run(run: dict[str, Any], filename: str) -> None:
@@ -424,7 +500,9 @@ class RunRepository:
             for step in workflow.get("steps", ()):
                 if step["id"] not in states:
                     states[step["id"]] = pending_step()
-        data.setdefault("paused_step_id", "")
+        legacy_checkpoint = data.setdefault("paused_step_id", "")
+        if not isinstance(data.get("paused_step_ids"), list):
+            data["paused_step_ids"] = [legacy_checkpoint] if isinstance(legacy_checkpoint, str) and legacy_checkpoint else []
         return data
 
     def write_run(self, run: dict[str, Any], *, touch: bool = True, create: bool = False) -> Path:
@@ -549,21 +627,49 @@ class RunRepository:
         return fname, ext
 
 
+def normalize_paused_step_ids(
+    steps: list[dict[str, Any]],
+    raw_ids: Any,
+    *,
+    states: dict[str, Any] | None = None,
+) -> list[str]:
+    """Deduplicate checkpoint step IDs and order them by workflow step order."""
+    wanted = {sid for sid in (raw_ids if isinstance(raw_ids, list) else []) if isinstance(sid, str) and sid}
+    return [
+        step["id"]
+        for step in steps
+        if step["id"] in wanted
+        and (states is None or (states.get(step["id"]) or {}).get("status") == "done")
+    ]
+
+
+def format_pause_reason(steps: list[dict[str, Any]], checkpoint_ids: list[str]) -> str:
+    names = {step["id"]: str(step.get("name") or step["id"]) for step in steps}
+    targets = "、".join(f"「{names[sid]}」" for sid in checkpoint_ids if sid in names)
+    if targets:
+        return f"已在{targets}后暂停，请检查或编辑结果后继续"
+    return "所选步骤已完成，可继续执行剩余步骤"
+
+
 def finish_execution_state(
     run: dict[str, Any],
     scope: set[str],
     graph: WorkflowGraph,
     *,
     canceled: bool,
+    paused_step_ids: list[str] | None = None,
 ) -> str:
     """Compute terminal/paused status & message for `run`, mutating `run` in place."""
     from ..logs import redact_secrets
 
+    steps = run["workflow"]["steps"]
     states = run["step_states"]
+    raw_checkpoints = run.get("paused_step_ids", []) if paused_step_ids is None else paused_step_ids
+    ordered_checkpoints = normalize_paused_step_ids(steps, raw_checkpoints, states=states)
     pending = [sid for sid, state in states.items() if sid in scope and state["status"] == "pending"]
     failures = [
         f"步骤「{step['name']}」失败：{states[step['id']]['error']}"
-        for step in run["workflow"]["steps"]
+        for step in steps
         if states[step["id"]]["status"] == "error"
     ]
     skipped = {sid for sid, state in states.items() if state["status"] == "skipped"}
@@ -580,18 +686,21 @@ def finish_execution_state(
         status, message = "error", "。".join(failures)
     elif blocked:
         status, message = "error", f"以下步骤依赖已禁用的上游：{'；'.join(blocked)}"
-    elif pending and not run["pause_reason"]:
+    elif pending and not ordered_checkpoints:
         status, message = "error", f"以下步骤无法继续执行：{'、'.join(sorted(pending))}"
     elif all(s["status"] in {"done", "skipped"} for s in states.values()):
         status, message = "done", "工作流全部步骤执行完成！"
     else:
-        status, message = "paused", run["pause_reason"] or "所选步骤已完成，可继续执行剩余步骤"
+        status = "paused"
+        message = format_pause_reason(steps, ordered_checkpoints)
+    checkpoint_ids = ordered_checkpoints if status == "paused" else []
     message = redact_secrets(message)
     run.update(
         status=status,
         error=message if status == "error" else "",
         pause_reason=message if status == "paused" else "",
-        paused_step_id=str(run.get("paused_step_id") or "") if status == "paused" else "",
+        paused_step_id=checkpoint_ids[0] if checkpoint_ids else "",
+        paused_step_ids=checkpoint_ids,
         current_step_id=None,
     )
     return message
@@ -687,6 +796,7 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
             run["status"] = "paused"
             run["current_step_id"] = None
             run["paused_step_id"] = ""
+            run["paused_step_ids"] = []
             run["pause_reason"] = "服务重启，工作流已暂停，可点击「继续」恢复执行"
             for sid, state in run.get("step_states", {}).items():
                 if state.get("status") == "running":
@@ -694,6 +804,8 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
                     reset_state = pending_step(state)
                     if isinstance(preserved_jobs, dict) and preserved_jobs:
                         reset_state["scene_jobs"] = copy.deepcopy(preserved_jobs)
+                    if isinstance(state.get("output"), dict) and state["output"].get("partial"):
+                        reset_state["output"] = copy.deepcopy(state["output"])
                     run["step_states"][sid] = reset_state
             write_fn(run)
         elif run.get("status") == "paused":

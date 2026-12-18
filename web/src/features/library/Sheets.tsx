@@ -8,7 +8,9 @@ import type { CleanupBody, CleanupResult, Round, TrashResponse } from '../../api
 import { ago, cx, fmtBytes, now, rid } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { fade, instant, springSmall } from '../../ui/motion'
+import { flushActiveNumericInput, NumericInput } from '../../ui/NumericInput'
 import { Drawer, Modal, Scrim, Toggle, useConfirm } from '../../ui/Overlay'
+import { ProgressiveImage } from '../../ui/ProgressiveImage'
 import { Library } from './Library'
 
 const TRASH_BATCH_SIZE = 2000
@@ -48,6 +50,7 @@ export function CleanupSheet() {
     return () => { active = false; clearTimeout(t) }
   }, [key, serialized])
   const go = async () => {
+    flushActiveNumericInput()
     if (!plan?.count || inFlight.current) return
     inFlight.current = true
     setBusy(true)
@@ -85,9 +88,9 @@ export function CleanupSheet() {
   return (
     <Modal title="清理旧作品" icon={<Wind size={16} />} onClose={close}
       foot={<><button className="btn" onClick={close}>取消</button><button className="btn solid-danger" disabled={busy || !plan?.count} onClick={() => void go()}><Trash2 size={14} />{plan?.count ? `删除 ${plan.count} 个` : '删除'}</button></>}>
-      <label className="opt"><input type="checkbox" checked={daysOn} onChange={e => { setDaysOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />删除 <input className="inl" type="number" min={0} value={days} onChange={e => { setDays(+e.target.value); refresh(n => n + 1) }} /> 天前生成的作品</label>
-      <label className="opt"><input type="checkbox" checked={keepOn} onChange={e => { setKeepOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />只保留最近 <input className="inl" type="number" min={0} value={keep} onChange={e => { setKeep(+e.target.value); refresh(n => n + 1) }} /> 个</label>
-      <label className="opt"><input type="checkbox" checked={mbOn} onChange={e => { setMbOn(e.target.checked); if (e.target.checked) { setDaysOn(false); setKeepOn(false) } refresh(n => n + 1) }} />总占用压到 <input className="inl" type="number" min={0} value={mb} onChange={e => { setMb(+e.target.value); refresh(n => n + 1) }} /> MB 以内</label>
+      <label className="opt"><input type="checkbox" checked={daysOn} onChange={e => { setDaysOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />删除 <NumericInput className="inl" min={0} step={1} value={days} preserveOnEmpty onCommit={v => { if (v !== undefined) { setDays(v); refresh(n => n + 1) } }} /> 天前生成的作品</label>
+      <label className="opt"><input type="checkbox" checked={keepOn} onChange={e => { setKeepOn(e.target.checked); setMbOn(false); refresh(n => n + 1) }} />只保留最近 <NumericInput className="inl" integer min={0} value={keep} preserveOnEmpty onCommit={v => { if (v !== undefined) { setKeep(v); refresh(n => n + 1) } }} /> 个</label>
+      <label className="opt"><input type="checkbox" checked={mbOn} onChange={e => { setMbOn(e.target.checked); if (e.target.checked) { setDaysOn(false); setKeepOn(false) } refresh(n => n + 1) }} />总占用压到 <NumericInput className="inl" min={0} step={10} value={mb} preserveOnEmpty onCommit={v => { if (v !== undefined) { setMb(v); refresh(n => n + 1) } }} /> MB 以内</label>
       <div className="row wrap">
         <select value={kind} onChange={e => { setKind(e.target.value as typeof kind); refresh(n => n + 1) }} style={{ width: 'auto' }}><option value="">图片和视频</option><option value="image">只清理图片</option><option value="video">只清理视频</option></select>
         <Toggle on={starred} onChange={v => { setStarred(v); refresh(n => n + 1) }}>包括收藏的</Toggle>
@@ -205,6 +208,13 @@ export function TrashSheet() {
   )
 }
 
+interface LightboxAssetItem {
+  src: string
+  thumb?: string
+  title?: string
+  download?: string
+}
+
 export function Lightbox() {
   const reduce = useReducedMotion()
   const present = useIsPresent()
@@ -214,28 +224,54 @@ export function Lightbox() {
   const roundsRev = useStore(s => s.roundsRev)
   const setViewing = useStore(s => s.setViewing)
   const filter = useStore(s => s.galleryFilter)
+
+  const assetItems = useMemo(
+    () => (Array.isArray(args.items) ? (args.items as LightboxAssetItem[]).filter(it => !!it?.src) : null),
+    [args.items],
+  )
+  const isAssetMode = !!(assetItems && assetItems.length > 0)
+  const scopedIds = useMemo(
+    () => (Array.isArray(args.ids) ? (args.ids as unknown[]).filter((x): x is string => typeof x === 'string') : null),
+    [args.ids],
+  )
+
   const [id, setId] = useState(String(args.id || ''))
+  const [assetIdx, setAssetIdx] = useState(() => {
+    const len = Array.isArray(args.items) ? args.items.length : 0
+    return len > 0 ? Math.max(0, Math.min(Number(args.index) || 0, len - 1)) : 0
+  })
   const dialogRef = useRef<HTMLDivElement>(null)
 
-  const results = useMemo(() => galleryResults(rounds, filter), [rounds, filter])
-  const r = useMemo(() => rounds.find(x => x.id === id), [rounds, id])
+  const results = useMemo(() => {
+    if (scopedIds && scopedIds.length > 0) {
+      return scopedIds.map(sid => rounds.find(x => x.id === sid)).filter((x): x is Round => !!x)
+    }
+    return galleryResults(rounds, filter)
+  }, [scopedIds, rounds, filter])
+  const r = useMemo(() => (isAssetMode ? undefined : rounds.find(x => x.id === id)), [isAssetMode, rounds, id])
+  const activeAsset = isAssetMode ? assetItems![Math.min(assetIdx, assetItems!.length - 1)] : undefined
 
   const go = useCallback((d: number) => {
+    if (isAssetMode && assetItems) {
+      if (assetItems.length <= 1) return
+      setAssetIdx(i => (i + d + assetItems.length) % assetItems.length)
+      return
+    }
     const next = adjacentRound(results, id, d)
     if (next) {
       setId(next.id)
-      setViewing(next.id)
+      if (!scopedIds) setViewing(next.id)
     }
-  }, [results, id, setViewing])
+  }, [isAssetMode, assetItems, results, id, scopedIds, setViewing])
 
   useEffect(() => {
-    if (roundsRev >= 0 && !r) {
+    if (!isAssetMode && roundsRev >= 0 && !r) {
       close()
     }
-  }, [roundsRev, r, close])
+  }, [isAssetMode, roundsRev, r, close])
 
   useEffect(() => {
-    if (!present || !r) return
+    if (!present || (!r && !activeAsset)) return
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey) return
       if (useConfirm.getState().open) return
@@ -246,29 +282,61 @@ export function Lightbox() {
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [present, r, go])
+  }, [present, r, activeAsset, go])
 
-  if (!r) return null
+  if (!r && !activeAsset) return null
+  const hasNav = isAssetMode ? (assetItems!.length > 1) : results.some(item => item.id !== id)
+  const label = activeAsset ? `全屏预览 ${activeAsset.title || '参考图'}` : `全屏预览 ${rid(r!.id)}`
   return (
-    <Scrim onClose={close} dialogRef={dialogRef}>
-      <div ref={dialogRef} tabIndex={-1} className="lightbox" role="dialog" aria-modal="true" aria-label={`全屏预览 ${rid(r.id)}`}>
+    <Scrim onClose={close} dialogRef={dialogRef} className="lightbox-scrim">
+      <div ref={dialogRef} tabIndex={-1} className="lightbox" role="dialog" aria-modal="true" aria-label={label}>
         <motion.div
-          key={r.id}
           className="lb-media"
           initial={reduce ? false : { opacity: 0, scale: 0.97 }}
           animate={{ opacity: 1, scale: 1 }}
           exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97 }}
           transition={reduce ? instant : { ...springSmall, opacity: fade }}
         >
-          {r.kind === 'video' ? <video src={media.round(r.id)} controls autoPlay loop /> : <img src={media.round(r.id, r.mtime)} alt="" />}
+          {activeAsset ? (
+            <ProgressiveImage src={activeAsset.src} thumbSrc={activeAsset.thumb} alt={activeAsset.title || ''} />
+          ) : r!.kind === 'video' ? (
+            <video
+              key={r!.id}
+              src={media.round(r!.id, r!.mtime)}
+              controls
+              autoPlay
+              loop
+              playsInline
+              poster={r!.has_thumb ? media.thumb(r!) : undefined}
+            />
+          ) : (
+            <ProgressiveImage
+              src={media.round(r!.id, r!.mtime)}
+              thumbSrc={r!.has_thumb ? media.thumb(r!) : undefined}
+              alt=""
+              width={r!.width}
+              height={r!.height}
+            />
+          )}
         </motion.div>
         <div className="lb-bar glass">
-          <b>{rid(r.id)}</b><span className="dim">{r.width}×{r.height} · {ago(r.created_at)}</span>
-          <span className="grow" />
-          <a className="iconbtn" href={media.download(r.id)} download aria-label="下载"><Download size={16} /></a>
+          {activeAsset ? (
+            <>
+              <b className="lb-title">{activeAsset.title || '参考图'}</b>
+              {assetItems!.length > 1 && <span className="dim tabular">{assetIdx + 1}/{assetItems!.length}</span>}
+              <span className="grow" />
+              <a className="iconbtn" href={activeAsset.download || activeAsset.src} download aria-label="下载"><Download size={16} /></a>
+            </>
+          ) : (
+            <>
+              <b>{rid(r!.id)}</b><span className="dim">{r!.width}×{r!.height} · {ago(r!.created_at)}</span>
+              <span className="grow" />
+              <a className="iconbtn" href={media.download(r!.id)} download aria-label="下载"><Download size={16} /></a>
+            </>
+          )}
           <button className="iconbtn" data-autofocus="" onClick={close} aria-label="关闭"><X size={16} /></button>
         </div>
-        {results.some(item => item.id !== id) && <>
+        {hasNav && <>
           <button className="vnav l" onClick={() => go(-1)} aria-label="上一张"><ChevronLeft size={22} /></button>
           <button className="vnav r" onClick={() => go(1)} aria-label="下一张"><ChevronRight size={22} /></button>
         </>}

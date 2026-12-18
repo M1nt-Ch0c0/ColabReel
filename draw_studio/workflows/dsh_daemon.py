@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hmac
 import io
@@ -26,13 +27,69 @@ from fastapi import WebSocket, WebSocketDisconnect
 from ..errors import LlmError
 from ..logs import redact_secrets
 from .agent_bridge import ToolBridge, tool_event
-from .agent_tools import TOOL_LABELS, TOOLS
+from .agent_tools import TOOL_LABELS, TOOLS, tool_meta
 from .harness_errors import HarnessError, host_disconnected_error
+from .workbench_prompt import workbench_skills_payload, workbench_system_prompt
 
 log = logging.getLogger(__name__)
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_BRIDGE_IMAGES_BYTES = 10 * 1024 * 1024
 HELLO_TIMEOUT_SECONDS = 10.0
+# Host turns: allowed silence between host events, and the absolute cap for one turn.
+TURN_IDLE_SECONDS = 180.0
+TURN_MAX_SECONDS = 1800.0
+# Hosts get a slightly later hard cap so the studio always stops the turn first with a valid cancel.
+HOST_DEADLINE_MARGIN_SECONDS = 30.0
+RECONNECT_GRACE_S = 15.0
+REATTACH_CONFIRM_S = 5.0
+MIN_PLUGIN_VERSION = "1.4.0"
+_SEMVER_RE = re.compile(r"^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-([0-9A-Za-z.-]{1,32}))?(?:\+[0-9A-Za-z.-]{1,32})?$")
+
+
+def _parse_semver(version: str | None) -> tuple[int, int, int, int] | None:
+    if not isinstance(version, str) or len(version) > 64:
+        return None
+    match = _SEMVER_RE.fullmatch(version.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)), 0 if match.group(4) else 1)
+
+
+def is_plugin_outdated(plugin_version: str | None, *, min_version: str = MIN_PLUGIN_VERSION) -> bool:
+    raw = str(plugin_version or "").strip()
+    if not raw:
+        return True
+    cur, req = _parse_semver(raw), _parse_semver(min_version)
+    return cur < req if (cur is not None and req is not None) else False
+
+
+def _disconnect_error(mid_turn: bool = False, msg: str | None = None) -> HarnessError:
+    if not mid_turn and not msg:
+        return host_disconnected_error()
+    reason = "mid_turn_disconnect" if mid_turn else "host_disconnected"
+    default = "本轮连接中断，请重试" if mid_turn else "助手端还没连上"
+    return HarnessError("host_disconnected", message=msg or default, details={"reason": reason})
+
+
+@dataclass(slots=True)
+class _ActiveTurn:
+    req_id: str
+    session_id: str
+    turn_id: str
+    ws: WebSocket | None
+    fut: concurrent.futures.Future
+    ev_queue: queue.Queue
+    host_profile: str
+    host_pid: int | None
+    token_gen: int
+
+
+def _same_host(turn: _ActiveTurn, host_meta: dict) -> bool:
+    new_pid = host_meta.get("pid")
+    if turn.host_pid is not None and new_pid is not None:
+        return turn.host_pid == new_pid
+    new_profile = str(host_meta.get("host_profile") or "")
+    return turn.host_profile == new_profile if (turn.host_profile and new_profile) else True
 
 
 def _ensure_not_in_event_loop(method: str) -> None:
@@ -44,7 +101,13 @@ def _ensure_not_in_event_loop(method: str) -> None:
 
 
 class TurnDeadline:
-    """Deadline tracker that pauses elapsed time while waiting on interactive questions."""
+    """Idle deadline with an optional absolute cap for one host turn.
+
+    ``timeout_seconds`` is the allowed silence between host events: ``touch()`` re-arms it and
+    open tool calls (``tool_started``/``tool_finished``) suspend it. ``max_seconds`` caps the
+    whole turn regardless of activity. Waiting on interactive questions or host approvals pauses both clocks.
+    Without ``touch()`` or ``max_seconds`` it behaves as a single fixed deadline.
+    """
 
     def __init__(
         self,
@@ -52,14 +115,27 @@ class TurnDeadline:
         *,
         grace_seconds: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        max_seconds: float | None = None,
     ) -> None:
         self._clock = clock
-        self._deadline = clock() + max(0.1, float(timeout_seconds)) + max(0.0, float(grace_seconds))
+        self._idle = max(0.1, float(timeout_seconds))
+        self._grace = max(0.0, float(grace_seconds))
+        now = clock()
+        self.started_at = now
+        self._deadline = now + self._idle + self._grace
+        self._max_deadline = (
+            None if max_seconds is None else now + max(self._idle, float(max_seconds)) + self._grace
+        )
         self._paused_at: float | None = None
+        self._open_tools: set[str] = set()
 
     @property
     def paused(self) -> bool:
         return self._paused_at is not None
+
+    @property
+    def open_tools(self) -> int:
+        return len(self._open_tools)
 
     def pause(self) -> None:
         if self._paused_at is None:
@@ -67,16 +143,45 @@ class TurnDeadline:
 
     def resume(self) -> None:
         if self._paused_at is not None:
-            self._deadline += max(0.0, self._clock() - self._paused_at)
+            paused_for = max(0.0, self._clock() - self._paused_at)
+            self._deadline += paused_for
+            if self._max_deadline is not None:
+                self._max_deadline += paused_for
             self._paused_at = None
 
+    def touch(self) -> None:
+        """Record host activity: re-arm the idle window (never shortens it)."""
+        if self._paused_at is None:
+            self._deadline = max(self._deadline, self._clock() + self._idle + self._grace)
+
+    def tool_started(self, call_id: str) -> None:
+        self._open_tools.add(call_id)
+        self.touch()
+
+    def tool_finished(self, call_id: str) -> None:
+        self._open_tools.discard(call_id)
+        self.touch()
+
+    def _effective(self) -> float:
+        idle = float("inf") if self._open_tools else self._deadline
+        return min(idle, self._max_deadline) if self._max_deadline is not None else idle
+
     def remaining(self) -> float:
-        if self._paused_at is not None:
-            return max(0.0, self._deadline - self._paused_at)
-        return self._deadline - self._clock()
+        now = self._paused_at if self._paused_at is not None else self._clock()
+        left = self._effective() - now
+        return max(0.0, left) if self._paused_at is not None else left
 
     def expired(self) -> bool:
-        return not self.paused and self._clock() >= self._deadline
+        return not self.paused and self._clock() >= self._effective()
+
+    def reason(self) -> str:
+        """Which limit tripped: ``max`` for the absolute cap, otherwise ``idle``."""
+        if self._max_deadline is not None and self._clock() >= self._max_deadline:
+            return "max"
+        return "idle"
+
+    def elapsed(self) -> float:
+        return max(0.0, self._clock() - self.started_at)
 
 
 def _normalize_vision_bytes(raw: bytes, *, max_side: int = 1024, quality: int = 85) -> bytes:
@@ -115,11 +220,16 @@ def _prepare_bridge_images(images: list[tuple[str, bytes]]) -> list[dict]:
 
 
 def tools_payload() -> list[dict]:
-    """Return fixed-order Studio tool schemas for the ColabReel bridge plugin."""
-    return [
-        {"name": name, "description": desc, "parameters": schema}
-        for name, (desc, schema) in TOOLS.items()
-    ]
+    """Return fixed-order Studio tool schemas with optional bridge metadata for the plugin."""
+    payload: list[dict] = []
+    for name, (desc, schema) in TOOLS.items():
+        entry: dict = {"name": name, "description": desc, "parameters": schema}
+        meta = tool_meta(name)
+        bridge = meta.bridge_payload() if meta else {}
+        if bridge:
+            entry["bridge"] = bridge
+        payload.append(entry)
+    return payload
 
 
 def _private_dir(path: Path) -> Path:
@@ -135,7 +245,7 @@ def _now_iso() -> str:
 def _turn_error(code: str, message: str | None = None, *, has_images: bool = False) -> HarnessError:
     clean_msg = redact_secrets(str(message or "")).strip()[:400] or None
     if code == "host_disconnected":
-        return host_disconnected_error()
+        return _disconnect_error(True, clean_msg)
     if code == "question_expired":
         return HarnessError("revision_conflict", message="这个问题已结束，请查看最新回复", details={"reason": code})
     if code in {"session_archived", "session_blocked"}:
@@ -159,7 +269,7 @@ def _turn_error(code: str, message: str | None = None, *, has_images: bool = Fal
     if has_images:
         return HarnessError(
             "model_error",
-            message="当前模型未回应或不支持图片附件，请切换支持视觉的模型或在设置中配置兜底视觉模型",
+            message="当前模型未回应或不支持图片附件，请切换支持视觉的模型后重试",
             details=details,
         )
     return HarnessError("model_error", details=details)
@@ -168,11 +278,16 @@ def _turn_error(code: str, message: str | None = None, *, has_images: bool = Fal
 class DshBridge:
     """Own the authenticated reverse WebSocket bridge to an external host DSH instance."""
 
-    def __init__(self, runtime, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, runtime, *, clock: Callable[[], float] = time.monotonic,
+        reconnect_grace_seconds: float = RECONNECT_GRACE_S, reattach_confirm_seconds: float = REATTACH_CONFIRM_S,
+    ) -> None:
         self.runtime = runtime
         self.root = Path(runtime.root).resolve()
         self.enabled = os.environ.get("QP_DSH_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
         self._clock = clock
+        self._reconnect_grace_seconds = max(0.0, float(reconnect_grace_seconds))
+        self._reattach_confirm_seconds = max(0.0, float(reattach_confirm_seconds))
         self._lock = threading.RLock()
         self._rotate_lock = threading.Lock()
         self._token_path = self.root / "private" / "dsh-bridge.json"
@@ -186,13 +301,33 @@ class DshBridge:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._host_meta: dict = {}
         self._host_status: dict = {}
+        self._host_approval: dict | None = None
         self._last_error: str = ""
         self._closing = False
 
-        self._pending_rpcs: dict[str, tuple[WebSocket, concurrent.futures.Future]] = {}
-        self._stream_queues: dict[str, tuple[WebSocket, queue.Queue]] = {}
+        self._pending_rpcs: dict[str, tuple[WebSocket | None, concurrent.futures.Future]] = {}
+        self._stream_queues: dict[str, tuple[WebSocket | None, queue.Queue]] = {}
+        self._active_turns: dict[str, _ActiveTurn] = {}
+        self._pending_stops: set[str] = set()
         self._inbound_rpc_cancels: dict[tuple[WebSocket, str], threading.Event] = {}
-        self._questions: dict[tuple[str, str, str], tuple[WebSocket, bool]] = {}
+        self._questions: dict[tuple[str, str, str], tuple[WebSocket | None, bool]] = {}
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def _publish_host_status(self) -> None:
+        events = getattr(self.runtime, "events", None)
+        if events is None:
+            return
+        try:
+            events.publish("host", self.status(wait=False), key="dsh")
+        except Exception:
+            log.debug("Failed to publish SSE host event", exc_info=True)
+
+    def has_capability(self, cap: str) -> bool:
+        with self._lock:
+            if self._ws is None:
+                return False
+            caps = self._host_meta.get("capabilities")
+            return bool(isinstance(caps, dict) and caps.get(cap))
 
     def _load_or_create_token(self) -> str:
         env_token = (os.environ.get("QP_DSH_BRIDGE_TOKEN") or "").strip()
@@ -250,33 +385,74 @@ class DshBridge:
                 self._ws_lock = None
                 self._host_meta = {}
                 self._host_status = {}
+                self._host_approval = None
                 self._last_error = ""
-        if old_ws is not None:
-            self._fail_socket_waiters(old_ws)
-            if old_loop is not None and not old_loop.is_closed():
-                try:
-                    asyncio.run_coroutine_threadsafe(old_ws.close(code=4001, reason="token rotated"), old_loop)
-                except RuntimeError:
-                    log.debug("Bridge loop already closed during token rotation")
-        return self.status(wait=False)
+                self._pending_stops.clear()
+        self._fail_socket_waiters(old_ws, permanent=True, include_detached=True)
+        if old_ws is not None and old_loop is not None and not old_loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(old_ws.close(code=4001, reason="token rotated"), old_loop)
+            except RuntimeError:
+                log.debug("Bridge loop already closed during token rotation")
+        status_snap = self.status(wait=False)
+        self._publish_host_status()
+        return status_snap
 
-    def _fail_socket_waiters(self, target_ws: WebSocket) -> None:
+    def _drop_turn_locked(self, turn: _ActiveTurn) -> None:
+        self._active_turns.pop(turn.req_id, None)
+        self._pending_rpcs.pop(turn.req_id, None)
+        self._stream_queues.pop(turn.req_id, None)
+        for qk in [qk for qk in self._questions if qk[0] == turn.session_id and qk[1] == turn.turn_id]:
+            self._questions.pop(qk, None)
+
+    def _fail_socket_waiters(
+        self, target_ws: WebSocket | None, *, permanent: bool = False, include_detached: bool = False,
+    ) -> None:
+        rpc_items: list[tuple[concurrent.futures.Future, bool]] = []
+        queue_notices: list[tuple[queue.Queue, dict]] = []
         with self._lock:
-            rpc_items = [(rid, fut) for rid, (sock, fut) in self._pending_rpcs.items() if sock is target_ws]
-            for rid, _ in rpc_items:
-                self._pending_rpcs.pop(rid, None)
-            q_items = [(rid, q) for rid, (sock, q) in self._stream_queues.items() if sock is target_ws]
-            for rid, _ in q_items:
-                self._stream_queues.pop(rid, None)
-            for key in [key for key in self._inbound_rpc_cancels if key[0] is target_ws]:
-                self._inbound_rpc_cancels.pop(key).set()
-            for qkey in [qkey for qkey, (sock, _) in self._questions.items() if sock is target_ws]:
-                self._questions.pop(qkey, None)
-        for _rid, fut in rpc_items:
+            now = self._clock()
+            matched = [
+                t for t in self._active_turns.values()
+                if (target_ws is not None and t.ws is target_ws) or (include_detached and t.ws is None)
+            ]
+            turn_ids = {t.req_id for t in matched}
+            allow_grace = (not permanent) and (not self._closing) and self._reconnect_grace_seconds > 0
+            for turn in matched:
+                if turn.fut.done():
+                    self._drop_turn_locked(turn)
+                    queue_notices.append((turn.ev_queue, {"_bridge_response_ready": True}))
+                    continue
+                has_q = any(qk[0] == turn.session_id and qk[1] == turn.turn_id for qk in self._questions)
+                if allow_grace and not has_q:
+                    turn.ws = None
+                    if turn.req_id in self._pending_rpcs:
+                        self._pending_rpcs[turn.req_id] = (None, turn.fut)
+                    if turn.req_id in self._stream_queues:
+                        self._stream_queues[turn.req_id] = (None, turn.ev_queue)
+                    queue_notices.append((turn.ev_queue, {"_bridge_blip": True, "at": now}))
+                else:
+                    self._drop_turn_locked(turn)
+                    rpc_items.append((turn.fut, True))
+                    queue_notices.append((turn.ev_queue, {"_bridge_disconnected": True, "permanent": True}))
+            if target_ws is not None:
+                for rid, (sock, fut) in list(self._pending_rpcs.items()):
+                    if sock is target_ws and rid not in turn_ids:
+                        self._pending_rpcs.pop(rid, None)
+                        rpc_items.append((fut, False))
+                for rid, (sock, q) in list(self._stream_queues.items()):
+                    if sock is target_ws and rid not in turn_ids:
+                        self._stream_queues.pop(rid, None)
+                        queue_notices.append((q, {"_bridge_disconnected": True, "permanent": True}))
+                for key in [k for k in self._inbound_rpc_cancels if k[0] is target_ws]:
+                    self._inbound_rpc_cancels.pop(key).set()
+                for qkey in [qk for qk, (sock, _) in self._questions.items() if sock is target_ws]:
+                    self._questions.pop(qkey, None)
+        for fut, is_turn in rpc_items:
             if not fut.done():
-                fut.set_exception(host_disconnected_error())
-        for _rid, q in q_items:
-            q.put({"_bridge_disconnected": True})
+                fut.set_exception(_disconnect_error(True) if is_turn else host_disconnected_error())
+        for q, payload in queue_notices:
+            q.put(payload)
 
     async def _send_json(self, websocket: WebSocket, send_lock: asyncio.Lock, payload: dict) -> None:
         text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
@@ -296,8 +472,10 @@ class DshBridge:
         body = msg.get("body")
         if not isinstance(req_id, str) or not req_id:
             return
+        tool_name = body.get("name") if (path == "/tool" and isinstance(body, dict) and isinstance(body.get("name"), str)) else ""
+        meta = tool_meta(tool_name) if tool_name else None
         try:
-            if path == "/tool" and isinstance(body, dict) and body.get("name") == "studio_rewrite_prompt":
+            if meta is not None and meta.requires_prompt_chat:
                 with self._lock:
                     supports_chat = self._host_status.get("prompt_chat")
                 if not supports_chat:
@@ -308,7 +486,7 @@ class DshBridge:
                 body if isinstance(body, dict) else {},
                 cancel=rpc_cancel,
             )
-            if path == "/tool" and isinstance(body, dict) and body.get("name") == "studio_inspect_asset":
+            if meta is not None and meta.inject_media_url and isinstance(result, dict) and "download_path" in result:
                 base = websocket.base_url.replace(scheme="https" if websocket.url.scheme == "wss" else "http")
                 result["media_url"] = urljoin(str(base), result["download_path"])
             reply = {"type": "rpc_from_studio", "req_id": req_id, "ok": True, "result": result}
@@ -374,17 +552,26 @@ class DshBridge:
 
         loop = asyncio.get_running_loop()
         status_snapshot = hello.get("status") if isinstance(hello.get("status"), dict) else {}
+        raw_caps = hello.get("capabilities")
+        capabilities = {
+            str(k): bool(v)
+            for k, v in raw_caps.items()
+            if isinstance(k, str)
+        } if isinstance(raw_caps, dict) else {}
         host_meta = {
             "host_profile": str(hello.get("host_profile") or status_snapshot.get("host_profile") or "web"),
             "host_version": str(hello.get("host_version") or status_snapshot.get("host_version") or ""),
             "plugin_version": str(hello.get("plugin_version") or status_snapshot.get("plugin_version") or ""),
             "pid": hello.get("pid") or status_snapshot.get("pid"),
             "web_url": hello.get("web_url") if hello.get("web_url") is not None else status_snapshot.get("web_url"),
+            "capabilities": capabilities,
             "connected_at": _now_iso(),
         }
 
-        stale_token = False
-        closing = False
+        raw_active = hello.get("active_req_ids")
+        active_req_ids = {x for x in raw_active if isinstance(x, str) and x} if isinstance(raw_active, list) else None
+        stale_token = closing = False
+        rebound_hints, rebound_notices, dropped_turns, pending_stops = [], [], [], []
         with self._lock:
             if self._closing:
                 closing = True
@@ -401,8 +588,37 @@ class DshBridge:
                 self._loop = loop
                 self._host_meta = host_meta
                 self._host_status = status_snapshot
+                self._host_approval = None
                 self._last_error = ""
                 registered = True
+                now = self._clock()
+                rebound_sessions: set[str] = set()
+                for turn in list(self._active_turns.values()):
+                    if turn.ws is not None and turn.ws is not old_ws:
+                        continue
+                    if turn.fut.done():
+                        self._drop_turn_locked(turn)
+                        rebound_notices.append((turn.ev_queue, {"_bridge_response_ready": True}))
+                        continue
+                    has_q = any(qk[0] == turn.session_id and qk[1] == turn.turn_id for qk in self._questions)
+                    same = _same_host(turn, host_meta) and turn.token_gen == self._token_generation
+                    missing = active_req_ids is not None and turn.req_id not in active_req_ids
+                    if has_q or not same or missing or self._reconnect_grace_seconds <= 0:
+                        self._drop_turn_locked(turn)
+                        dropped_turns.append((turn.fut, turn.ev_queue))
+                        continue
+                    turn.ws = websocket
+                    if turn.req_id in self._pending_rpcs:
+                        self._pending_rpcs[turn.req_id] = (websocket, turn.fut)
+                    if turn.req_id in self._stream_queues:
+                        self._stream_queues[turn.req_id] = (websocket, turn.ev_queue)
+                    confirmed = active_req_ids is not None and turn.req_id in active_req_ids
+                    rebound_sessions.add(turn.session_id)
+                    rebound_hints.append({"req_id": turn.req_id, "session_id": turn.session_id, "turn_id": turn.turn_id})
+                    rebound_notices.append((turn.ev_queue, {"_bridge_reconnected": True, "confirmed": confirmed, "at": now}))
+                if self._pending_stops:
+                    pending_stops = [sid for sid in self._pending_stops if sid not in rebound_sessions]
+                    self._pending_stops.clear()
 
         if closing:
             await self._safe_close(websocket, code=1001, reason="server shutting down")
@@ -415,8 +631,17 @@ class DshBridge:
             await self._safe_close(websocket, code=4401, reason="token rotated")
             return
 
+        if is_plugin_outdated(host_meta["plugin_version"]):
+            log.warning("Host bridge plugin version %r < %s", host_meta["plugin_version"] or "(missing)", MIN_PLUGIN_VERSION)
+        for fut, ev_q in dropped_turns:
+            if not fut.done():
+                fut.set_exception(_disconnect_error(True))
+            ev_q.put({"_bridge_disconnected": True, "permanent": True})
+        for ev_q, notice in rebound_notices:
+            ev_q.put(notice)
+
         if old_ws is not None and old_ws is not websocket:
-            self._fail_socket_waiters(old_ws)
+            self._fail_socket_waiters(old_ws, permanent=True)
             if old_loop is not None and not old_loop.is_closed():
                 try:
                     asyncio.run_coroutine_threadsafe(old_ws.close(code=4001, reason="superseded"), old_loop)
@@ -424,7 +649,22 @@ class DshBridge:
                     log.debug("Previous bridge loop closed while superseding socket")
 
         try:
-            await self._send_json(websocket, send_lock, {"type": "hello_ack", "ok": True, "tools": tools_payload()})
+            ack: dict = {
+                "type": "hello_ack",
+                "ok": True,
+                "tools": tools_payload(),
+                "system_prompt": workbench_system_prompt(),
+                "skills": workbench_skills_payload(),
+                "min_plugin_version": MIN_PLUGIN_VERSION,
+            }
+            if rebound_hints:
+                ack["active_turns"] = rebound_hints
+            await self._send_json(websocket, send_lock, ack)
+            self._publish_host_status()
+            for sid in pending_stops:
+                await self._send_json(websocket, send_lock, {
+                    "type": "request", "req_id": uuid.uuid4().hex, "op": "stop", "payload": {"session_id": sid},
+                })
             while True:
                 raw_msg = await websocket.receive_text()
                 try:
@@ -441,6 +681,7 @@ class DshBridge:
                 elif mtype == "status_update":
                     snap = msg.get("status")
                     if isinstance(snap, dict):
+                        updated = False
                         with self._lock:
                             if self._ws is websocket:
                                 self._host_status = snap
@@ -448,6 +689,11 @@ class DshBridge:
                                     self._host_meta["web_url"] = snap.get("web_url")
                                 if snap.get("host_profile"):
                                     self._host_meta["host_profile"] = str(snap["host_profile"])
+                                if snap.get("plugin_version"):
+                                    self._host_meta["plugin_version"] = str(snap["plugin_version"])
+                                updated = True
+                        if updated:
+                            self._publish_host_status()
                 elif mtype == "stream":
                     req_id = msg.get("req_id")
                     event = msg.get("event")
@@ -459,10 +705,19 @@ class DshBridge:
                 elif mtype == "response":
                     req_id = msg.get("req_id")
                     if isinstance(req_id, str):
+                        matched, turn_q = None, None
                         with self._lock:
-                            entry = self._pending_rpcs.pop(req_id, None)
-                        if entry is not None and entry[0] is websocket and not entry[1].done():
-                            entry[1].set_result(msg)
+                            entry = self._pending_rpcs.get(req_id)
+                            if entry is not None and entry[0] is websocket:
+                                self._pending_rpcs.pop(req_id, None)
+                                matched = entry
+                                turn = self._active_turns.get(req_id)
+                                if turn is not None and turn.ws is websocket:
+                                    turn_q = turn.ev_queue
+                        if matched is not None and not matched[1].done():
+                            matched[1].set_result(msg)
+                            if turn_q is not None:
+                                turn_q.put({"_bridge_response_ready": True})
                 elif mtype == "rpc_to_studio":
                     req_id = msg.get("req_id")
                     if not isinstance(req_id, str) or not req_id:
@@ -472,7 +727,9 @@ class DshBridge:
                         if self._ws is not websocket or (websocket, req_id) in self._inbound_rpc_cancels:
                             continue
                         self._inbound_rpc_cancels[(websocket, req_id)] = rpc_cancel
-                    asyncio.create_task(self._handle_inbound_rpc(websocket, send_lock, msg, rpc_cancel))
+                    task = asyncio.create_task(self._handle_inbound_rpc(websocket, send_lock, msg, rpc_cancel))
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
                 elif mtype == "rpc_cancel":
                     req_id = msg.get("req_id")
                     if isinstance(req_id, str):
@@ -487,15 +744,19 @@ class DshBridge:
         finally:
             if registered:
                 cleared = False
+                permanent = False
                 with self._lock:
                     if self._ws is websocket:
                         self._ws = None
                         self._ws_lock = None
                         self._host_meta = {}
                         self._host_status = {}
+                        self._host_approval = None
                         cleared = True
-                if cleared or old_ws is websocket:
-                    self._fail_socket_waiters(websocket)
+                    permanent = self._closing or not cleared
+                self._fail_socket_waiters(websocket, permanent=permanent)
+                if cleared:
+                    self._publish_host_status()
 
     def _call_ws(
         self,
@@ -575,9 +836,6 @@ class DshBridge:
                 if stream_queue is not None:
                     self._stream_queues.pop(req_id, None)
 
-    def start_async(self) -> None:
-        return None
-
     def ensure_started(self, timeout: float = 20.0) -> ToolBridge:
         del timeout
         if not self.enabled or not self.connected:
@@ -595,6 +853,7 @@ class DshBridge:
             ws = self._ws
             meta = dict(self._host_meta)
             snap = dict(self._host_status)
+            host_approval = dict(self._host_approval) if isinstance(self._host_approval, dict) else None
             token = self._bridge_token
             err = self._last_error
 
@@ -606,11 +865,14 @@ class DshBridge:
                     with self._lock:
                         if self._ws is ws:
                             self._host_status = snap
+                            if snap.get("plugin_version"):
+                                self._host_meta["plugin_version"] = meta["plugin_version"] = str(snap["plugin_version"])
             except HarnessError:
                 log.debug("Host status refresh skipped due to transient bridge error")
 
         is_conn = ws is not None and self.enabled
         is_ready = bool(is_conn and snap.get("ready", True))
+        plugin_version = meta.get("plugin_version", "") if is_conn else ""
         return {
             "enabled": self.enabled,
             "connected": is_conn,
@@ -620,7 +882,11 @@ class DshBridge:
             "port": None,
             "host_profile": meta.get("host_profile") if is_conn else None,
             "host_version": meta.get("host_version", "") if is_conn else "",
-            "plugin_version": meta.get("plugin_version", "") if is_conn else "",
+            "plugin_version": plugin_version,
+            "min_plugin_version": MIN_PLUGIN_VERSION,
+            "plugin_outdated": is_plugin_outdated(plugin_version) if is_conn else False,
+            "capabilities": dict(meta.get("capabilities") or {}) if is_conn else {},
+            "host_approval": host_approval if is_conn else None,
             "bridge_token": token,
             "connected_at": meta.get("connected_at") if is_conn else None,
             "web_url": (snap.get("web_url") if is_conn else None) or (meta.get("web_url") if is_conn else None),
@@ -658,7 +924,9 @@ class DshBridge:
         if isinstance(data, dict):
             with self._lock:
                 self._host_status = dict(data)
-        return self.status(wait=False)
+        status_snap = self.status(wait=False)
+        self._publish_host_status()
+        return status_snap
 
     def complete_llm(
         self,
@@ -739,24 +1007,31 @@ class DshBridge:
         command: dict | None = None,
         provider: str | None = None,
         model: str | None = None,
-        timeout_seconds: float = 180.0,
+        timeout_seconds: float = TURN_IDLE_SECONDS,
+        max_seconds: float = TURN_MAX_SECONDS,
         images=(),
         local_history=(),
         interactive_questions: bool = False,
         deadline: TurnDeadline | None = None,
     ) -> str:
         _ensure_not_in_event_loop("DshBridge.run_turn")
+        if not self.enabled or not self.connected:
+            raise _disconnect_error(False)
         bridge = self.ensure_started()
         if cancel.is_set():
             raise HarnessError("turn_stopped")
-        deadline_seconds = max(0.1, float(timeout_seconds))
+        idle_seconds = max(0.1, float(timeout_seconds))
+        cap_seconds = max(idle_seconds, float(max_seconds))
         payload = {
             "session_id": session_id,
             "turn_id": turn_id,
             "message": message,
             "history": history,
             **({"local_history": local_history} if local_history else {}),
-            "timeout_seconds": deadline_seconds,
+            # Hosts treat timeout_seconds as a hard cap; the studio enforces the idle window itself
+            # (stop_turn on silence), so hosts only need a backstop just past the absolute cap.
+            "timeout_seconds": cap_seconds + HOST_DEADLINE_MARGIN_SECONDS,
+            "idle_timeout_seconds": idle_seconds,
             "interactive_questions": interactive_questions,
             **({"context_note": context_note} if context_note else {}),
             **({"command": command} if command else {}),
@@ -772,57 +1047,118 @@ class DshBridge:
 
         ev_queue: queue.Queue = queue.Queue()
         with self._lock:
-            ws = self._ws
-            send_lock = self._ws_lock
-            loop = self._loop
+            ws, send_lock, loop = self._ws, self._ws_lock, self._loop
+            host_profile = str(self._host_meta.get("host_profile") or "")
+            host_pid = self._host_meta.get("pid")
+            token_gen = self._token_generation
         if ws is None or send_lock is None or loop is None or loop.is_closed():
-            raise host_disconnected_error()
+            raise _disconnect_error(False)
 
         req_id = uuid.uuid4().hex
         fut: concurrent.futures.Future = concurrent.futures.Future()
+        active_turn = _ActiveTurn(req_id, session_id, turn_id, ws, fut, ev_queue, host_profile, host_pid, token_gen)
         with self._lock:
-            if self._ws is not ws:
-                raise host_disconnected_error()
+            if self._closing or self._ws is not ws:
+                raise _disconnect_error(False)
+            self._pending_stops.discard(session_id)
             self._pending_rpcs[req_id] = (ws, fut)
             self._stream_queues[req_id] = (ws, ev_queue)
+            self._active_turns[req_id] = active_turn
 
         answer = ""
         waiting: set[str] = set()
-        turn_deadline = deadline or TurnDeadline(deadline_seconds, grace_seconds=2.0, clock=self._clock)
+        host_approval_waiting = 0
+        turn_deadline = deadline or TurnDeadline(
+            idle_seconds, grace_seconds=2.0, clock=self._clock, max_seconds=cap_seconds,
+        )
+        stats = {"events": 0, "tools": 0, "last": ""}
+        turn_dispatched = False
+        disconnect_since: float | None = None
+        reattach_deadline: float | None = None
         try:
             with bridge.bind(editor, emit, cancel, session_id=session_id):
                 frame = {"type": "request", "req_id": req_id, "op": "turn", "payload": payload}
                 send_fut = asyncio.run_coroutine_threadsafe(self._send_json(ws, send_lock, frame), loop)
                 send_fut.result(timeout=10.0)
+                turn_dispatched = True
 
                 while True:
                     if cancel.is_set():
                         self.stop_turn(session_id)
                         raise HarnessError("turn_stopped")
-                    if not waiting and turn_deadline.expired():
+                    if fut.done() and ev_queue.empty():
+                        res = fut.result()
+                        if not res.get("ok"):
+                            raise _turn_error(str(res.get("code") or "model_error"), res.get("error") or res.get("message"), has_images=bool(images))
+                        return answer
+                    now = self._clock()
+                    grace_limit = (disconnect_since + self._reconnect_grace_seconds) if disconnect_since is not None else None
+                    if reattach_deadline is not None:
+                        grace_limit = min(grace_limit, reattach_deadline) if grace_limit is not None else reattach_deadline
+                    if grace_limit is not None and now >= grace_limit:
+                        self.stop_turn(session_id)
+                        raise _disconnect_error(True)
+                    is_paused = bool(waiting) or host_approval_waiting > 0
+                    if not is_paused and turn_deadline.expired():
+                        log.warning(
+                            "Host turn %s timed out (%s limit): elapsed=%.1fs events=%d tools=%d open_tools=%d last=%s",
+                            turn_id, turn_deadline.reason(), turn_deadline.elapsed(), stats["events"],
+                            stats["tools"], turn_deadline.open_tools, stats["last"] or "-",
+                        )
                         self.stop_turn(session_id)
                         raise HarnessError("turn_timeout")
 
-                    remaining = 0.25 if waiting else max(0.05, min(0.25, turn_deadline.remaining()))
+                    remaining = 0.25 if is_paused else max(0.05, min(0.25, turn_deadline.remaining()))
+                    if grace_limit is not None:
+                        remaining = max(0.02, min(remaining, max(0.0, grace_limit - now)))
                     try:
                         ev = ev_queue.get(timeout=remaining)
                     except queue.Empty:
-                        if fut.done():
-                            if ev_queue.empty():
-                                res = fut.result()
-                                if not res.get("ok"):
-                                    code = str(res.get("code") or "model_error")
-                                    msg = res.get("error") or res.get("message")
-                                    raise _turn_error(code, msg, has_images=bool(images))
-                                return answer
                         continue
 
+                    if ev.get("_bridge_response_ready"):
+                        continue
                     if ev.get("_bridge_disconnected"):
                         if cancel.is_set():
+                            self.stop_turn(session_id)
                             raise HarnessError("turn_stopped")
-                        raise host_disconnected_error()
+                        if fut.done() and not fut.cancelled() and fut.exception() is None:
+                            continue
+                        raise _disconnect_error(True)
+                    if ev.get("_bridge_blip"):
+                        if fut.done() and not fut.cancelled() and fut.exception() is None:
+                            continue
+                        if waiting:
+                            raise _disconnect_error(True)
+                        disconnect_since = disconnect_since or float(ev.get("at") or self._clock())
+                        reattach_deadline = None
+                        continue
+                    if ev.get("_bridge_reconnected"):
+                        if ev.get("confirmed"):
+                            disconnect_since = reattach_deadline = None
+                            turn_deadline.touch()
+                        else:
+                            reconn_at = float(ev.get("at") or self._clock())
+                            disconnect_since = disconnect_since or reconn_at
+                            reattach_deadline = reconn_at + self._reattach_confirm_seconds
+                        continue
+                    if disconnect_since is not None or reattach_deadline is not None:
+                        disconnect_since = reattach_deadline = None
 
                     kind = ev.get("type")
+                    stats["events"] += 1
+                    tool_name = ev.get("name") if kind in ("tool_call", "tool_result") else None
+                    stats["last"] = f"{kind}:{tool_name}"[:64] if isinstance(tool_name, str) else str(kind or "")[:32]
+                    call_key = ev.get("call_id") if isinstance(ev.get("call_id"), str) else None
+                    if kind == "tool_call" and call_key:
+                        stats["tools"] += 1
+                        turn_deadline.tool_started(call_key)
+                    elif kind == "tool_result" and call_key:
+                        turn_deadline.tool_finished(call_key)
+                    else:
+                        turn_deadline.touch()
+                    if kind in ("progress", "heartbeat", "keepalive"):
+                        continue
                     if kind == "question":
                         if not interactive_questions:
                             self.stop_turn(session_id)
@@ -831,11 +1167,14 @@ class DshBridge:
                         questions = ev.get("questions")
                         if not isinstance(question_id, str) or not question_id or not isinstance(questions, list) or not questions:
                             raise HarnessError("internal_error")
-                        if not waiting:
+                        if not waiting and host_approval_waiting == 0:
                             turn_deadline.pause()
                         waiting.add(question_id)
                         with self._lock:
-                            self._questions.setdefault((session_id, turn_id, question_id), (ws, False))
+                            owner_ws = active_turn.ws
+                            if owner_ws is None:
+                                raise _disconnect_error(True)
+                            self._questions.setdefault((session_id, turn_id, question_id), (owner_ws, False))
                         emit({"type": "question", "request_id": question_id, "questions": questions})
                     elif kind == "question_resolved":
                         question_id = ev.get("request_id")
@@ -844,9 +1183,46 @@ class DshBridge:
                         waiting.remove(question_id)
                         with self._lock:
                             self._questions.pop((session_id, turn_id, question_id), None)
-                        if not waiting:
+                        if not waiting and host_approval_waiting == 0:
                             turn_deadline.resume()
                         emit({k: ev[k] for k in ("type", "request_id", "outcome", "answers") if k in ev})
+                    elif kind == "host_approval":
+                        appr_state = ev.get("state")
+                        if appr_state not in ("waiting", "resolved"):
+                            continue
+                        appr_kind = str(ev.get("kind") or "").strip()[:64] or None
+                        appr_summary = redact_secrets(str(ev.get("summary") or "")).strip()[:240] or None
+                        appr_event: dict = {"type": "host_approval", "state": appr_state}
+                        if appr_kind:
+                            appr_event["kind"] = appr_kind
+                        if appr_summary:
+                            appr_event["summary"] = appr_summary
+                        if appr_state == "waiting":
+                            if not waiting and host_approval_waiting == 0:
+                                turn_deadline.pause()
+                            host_approval_waiting += 1
+                            with self._lock:
+                                self._host_approval = {
+                                    "state": "waiting",
+                                    "session_id": session_id,
+                                    "turn_id": turn_id,
+                                    **({"kind": appr_kind} if appr_kind else {}),
+                                    **({"summary": appr_summary} if appr_summary else {}),
+                                }
+                            self._publish_host_status()
+                        else:
+                            host_approval_waiting = max(0, host_approval_waiting - 1)
+                            if not waiting and host_approval_waiting == 0:
+                                turn_deadline.resume()
+                            if host_approval_waiting == 0:
+                                cleared_appr = False
+                                with self._lock:
+                                    if isinstance(self._host_approval, dict) and self._host_approval.get("turn_id") == turn_id:
+                                        self._host_approval = None
+                                        cleared_appr = True
+                                if cleared_appr:
+                                    self._publish_host_status()
+                        emit(appr_event)
                     elif kind == "session":
                         emit({"type": "session", "state": ev.get("state", "new"), "process_id": ev.get("process_id", 0),
                               "model": ev.get("model", "")})
@@ -862,11 +1238,35 @@ class DshBridge:
                         call_id = ev.get("call_id")
                         if isinstance(name, str) and name not in TOOLS and isinstance(call_id, str):
                             event = tool_event(name, ev.get("args"), call_id, bool(ev.get("ok")))
-                            if not ev.get("ok"):
+                            if ev.get("ok"):
+                                summary_val = redact_secrets(str(ev.get("summary") or "")).strip()[:240]
+                                if summary_val:
+                                    event["summary"] = summary_val
+                            else:
                                 event["code"] = "internal_error"
+                                err_val = redact_secrets(str(ev.get("error") or "")).strip()[:240]
+                                if err_val:
+                                    event["error"] = err_val
                             emit(event)
-                    elif kind == "text_delta" and isinstance(ev.get("text"), str):
-                        emit({"type": "text_delta", "text": ev["text"]})
+                    elif kind in ("text_delta", "thinking_delta", "thinking", "assistant_segment") and isinstance(ev.get("text"), str):
+                        block_id = ev.get("block_id")
+                        out_ev: dict = {"type": kind, "text": ev["text"]}
+                        if isinstance(block_id, str) and block_id:
+                            out_ev["block_id"] = block_id[:120]
+                        emit(out_ev)
+                    elif kind == "plan" and isinstance(ev.get("items"), list):
+                        plan_items = []
+                        for item in ev["items"][:64]:
+                            if not isinstance(item, dict) or not isinstance(item.get("content"), str):
+                                continue
+                            plan_entry: dict = {
+                                "content": redact_secrets(item["content"]).strip()[:300],
+                                "status": str(item.get("status") or "pending")[:32],
+                            }
+                            if isinstance(item.get("id"), str) and item["id"].strip():
+                                plan_entry["id"] = item["id"].strip()[:64]
+                            plan_items.append(plan_entry)
+                        emit({"type": "plan", "items": plan_items})
                     elif kind == "done":
                         answer = str(ev.get("message") or "")
                         continue
@@ -880,20 +1280,27 @@ class DshBridge:
             if cancel.is_set():
                 raise HarnessError("turn_stopped") from exc
             if not self.connected:
-                raise host_disconnected_error() from exc
+                raise _disconnect_error(turn_dispatched) from exc
             raise HarnessError("model_error") from exc
         finally:
+            cleared_appr = False
             with self._lock:
+                self._active_turns.pop(req_id, None)
                 self._pending_rpcs.pop(req_id, None)
                 self._stream_queues.pop(req_id, None)
                 for question_id in waiting:
                     self._questions.pop((session_id, turn_id, question_id), None)
+                if isinstance(self._host_approval, dict) and self._host_approval.get("turn_id") == turn_id:
+                    self._host_approval = None
+                    cleared_appr = True
+            if cleared_appr:
+                self._publish_host_status()
 
     def answer_question(self, session_id: str, turn_id: str, request_id: str, answers: list[dict]) -> dict:
         key = (session_id, turn_id, request_id)
         with self._lock:
             entry = self._questions.get(key)
-            if not entry or entry[0] is not self._ws or entry[1]:
+            if not entry or entry[0] is None or self._ws is None or entry[0] is not self._ws or entry[1]:
                 raise _turn_error("question_expired")
             owner = entry[0]
             self._questions[key] = (owner, True)
@@ -912,13 +1319,41 @@ class DshBridge:
 
     def stop_turn(self, session_id: str) -> bool:
         if not self.connected:
+            with self._lock:
+                if not self._closing and len(self._pending_stops) < 32:
+                    self._pending_stops.add(session_id)
             return False
         try:
             res = self._call_ws("stop", {"session_id": session_id}, timeout=3.0)
             data = res.get("data") if isinstance(res.get("data"), dict) else {}
             return data.get("state") in {"cancelled", "idle"}
-        except HarnessError:
+        except HarnessError as exc:
+            if exc.code == "host_disconnected":
+                with self._lock:
+                    if not self._closing and len(self._pending_stops) < 32:
+                        self._pending_stops.add(session_id)
             return False
+
+    def fork_session(self, session_id: str, *, at_seq: int | None = None) -> str | None:
+        _ensure_not_in_event_loop("DshBridge.fork_session")
+        if not self.connected:
+            return None
+        payload: dict[str, object] = {"session_id": session_id}
+        if at_seq is not None:
+            payload["at_seq"] = at_seq
+        try:
+            res = self._call_ws("fork", payload, timeout=15.0)
+        except HarnessError as exc:
+            log.debug("Host fork skipped for %s (%s)", session_id, exc.code)
+            return None
+        if not res.get("ok"):
+            log.debug("Host fork rejected for %s (%s)", session_id, res.get("code") or res.get("error"))
+            return None
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        child_id = data.get("session_id")
+        if isinstance(child_id, str) and child_id.strip():
+            return child_id.strip()
+        return None
 
     def forget(self, session_id: str) -> None:
         self._bridge.forget_ephemeral(session_id)
@@ -929,27 +1364,26 @@ class DshBridge:
         except HarnessError:
             log.debug("Host forget skipped for %s", session_id)
 
-    def notify_providers_changed(self) -> None:
-        if self.connected:
-            try:
-                self.status(wait=True)
-            except HarnessError:
-                log.debug("Host provider notification skipped")
-
     def shutdown(self) -> None:
-        self._closing = True
         with self._lock:
-            ws = self._ws
-            loop = self._loop
-            self._ws = None
-            self._ws_lock = None
-        if ws is not None:
-            self._fail_socket_waiters(ws)
-            if loop is not None and not loop.is_closed():
+            self._closing = True
+            ws, loop = self._ws, self._loop
+            self._ws = self._ws_lock = None
+            self._host_approval = None
+            self._pending_stops.clear()
+            tasks = list(self._bg_tasks)
+        self._fail_socket_waiters(ws, permanent=True, include_detached=True)
+        if loop is not None and not loop.is_closed():
+            for task in tasks:
                 try:
-                    asyncio.run_coroutine_threadsafe(ws.close(code=1001, reason="server shutting down"), loop)
+                    loop.call_soon_threadsafe(task.cancel)
                 except RuntimeError:
-                    log.debug("Bridge loop already closed on shutdown")
+                    break
+        if ws is not None and loop is not None and not loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(ws.close(code=1001, reason="server shutting down"), loop)
+            except RuntimeError:
+                log.debug("Bridge loop already closed on shutdown")
 
 
 DshWebDaemon = DshBridge

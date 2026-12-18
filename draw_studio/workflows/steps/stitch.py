@@ -61,15 +61,20 @@ def exec_video_stitch(engine: Any, engine_mod: Any, run: dict[str, Any], step: d
     with tempfile.TemporaryDirectory(prefix=".stitch-", dir=engine._run_dir(run["id"])) as stage:
         out_mp4 = Path(stage) / "final.mp4"
         out_thumb = Path(stage) / "thumb.jpg"
+        raw_fade = cfg.get("fade_s")
+        fade_s = 0.35 if raw_fade is None else float(raw_fade)
+        transition = cfg.get("transition", "fade")
+        if transition == "fade" and fade_s <= 0:
+            transition = "cut"
         info = video.stitch_videos(
             clip_paths,
             out_mp4,
             out_thumb,
-            target_width=safe_int(cfg.get("target_width"), 1280, low=256),
-            target_height=safe_int(cfg.get("target_height"), 768, low=256),
+            target_width=safe_int(cfg.get("target_width"), 1280, low=256, high=4096),
+            target_height=safe_int(cfg.get("target_height"), 768, low=256, high=4096),
             fps=safe_int(cfg.get("fps"), 24, low=12, high=60),
-            transition=cfg.get("transition", "fade"),
-            fade_s=float(cfg.get("fade_s") or 0.35),
+            transition=transition,
+            fade_s=fade_s,
             cancel=engine._cancel_event,
         )
         if engine._cancel_event.is_set():

@@ -80,18 +80,31 @@ export interface ModelCatalogHint {
   defaultModel?: string
 }
 
+import { GENERATED_IMAGE_MODELS, GENERATED_VIDEO_MODELS } from '../api/generatedCatalog'
+
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/
 const REVISION_RE = /^[A-Za-z0-9._/-]{1,80}$/
-const DEFAULT_IMAGE_MODEL = 'qwen-2.1-bf16'
-const DEFAULT_VIDEO_MODEL = 'minimax-h3'
-const DEFAULT_BUILTIN_IMAGE_IDS = new Set(['qwen-2.1-bf16', 'qwen-2.1-q5', 'flux2-dev'])
-const DEFAULT_BUILTIN_VIDEO_IDS = new Set(['minimax-h3'])
-const VIDEO_ALIASES = new Map<string, string>([
-  ['minimax-h3', 'minimax-h3'],
-  ['minimaxai/minimax-h3', 'minimax-h3'],
-])
+const DEFAULT_IMAGE_MODEL = GENERATED_IMAGE_MODELS[0]?.id ?? 'qwen-2.1-bf16'
+const DEFAULT_VIDEO_MODEL = GENERATED_VIDEO_MODELS[0]?.id ?? 'minimax-h3'
+const DEFAULT_BUILTIN_IMAGE_IDS = new Set(GENERATED_IMAGE_MODELS.map(m => m.id))
+const DEFAULT_BUILTIN_VIDEO_IDS = new Set(GENERATED_VIDEO_MODELS.map(m => m.id))
+const VIDEO_ALIASES = new Map<string, string>(
+  GENERATED_VIDEO_MODELS.flatMap(m => {
+    const entries: [string, string][] = [[m.id.toLowerCase(), m.id]]
+    if (m.repo) entries.push([m.repo.toLowerCase(), m.id])
+    return entries
+  }),
+)
 
-const FORMAT_TAGS: readonly [string, WeightFormat][] = [
+const GGUF_QUANT_TAGS: readonly [string, WeightFormat][] = [
+  ['q8_0', 'Q8_0'],
+  ['q6_k', 'Q6_K'],
+  ['q5_k_m', 'Q5_K_M'],
+  ['q4_k_m', 'Q4_K_M'],
+  ['q4_0', 'Q4_0'],
+]
+
+const PRECISION_TAGS: readonly [string, WeightFormat][] = [
   ['nvfp4', 'NVFP4'],
   ['fp8', 'FP8'],
   ['int8', 'INT8'],
@@ -99,11 +112,11 @@ const FORMAT_TAGS: readonly [string, WeightFormat][] = [
   ['bf16', 'BF16'],
   ['fp16', 'FP16'],
   ['fp32', 'FP32'],
-  ['q8_0', 'Q8_0'],
-  ['q6_k', 'Q6_K'],
-  ['q5_k_m', 'Q5_K_M'],
-  ['q4_k_m', 'Q4_K_M'],
-  ['q4_0', 'Q4_0'],
+]
+
+const FORMAT_TAGS: readonly [string, WeightFormat][] = [
+  ...PRECISION_TAGS,
+  ...GGUF_QUANT_TAGS,
 ]
 
 function fail<T>(reason: string, message: string): ParseResult<T> {
@@ -124,13 +137,22 @@ function fileExt(path: string): string {
   return dot > 0 ? base.slice(dot).toLowerCase() : ''
 }
 
-export function detectWeightFormat(pathText: string): WeightFormat {
-  const low = String(pathText || '').toLowerCase()
-  if (low.endsWith('.gguf')) return 'GGUF'
-  for (const [tag, label] of FORMAT_TAGS) {
-    if (low.includes(tag)) return label
+function matchFormatTags(text: string, tags: readonly [string, WeightFormat][]): WeightFormat | null {
+  for (const [tag, label] of tags) {
+    if (text.includes(tag)) return label
   }
-  if (low.endsWith('.safetensors')) return 'SAFETENSORS'
+  return null
+}
+
+export function detectWeightFormat(pathText: string): WeightFormat {
+  const low = String(pathText || '').replace(/\\/g, '/').toLowerCase()
+  const base = low.split('/').pop() || ''
+  if (base.endsWith('.gguf')) {
+    return matchFormatTags(base, GGUF_QUANT_TAGS) ?? matchFormatTags(low, GGUF_QUANT_TAGS) ?? 'GGUF'
+  }
+  const matched = matchFormatTags(base, FORMAT_TAGS) ?? matchFormatTags(low, FORMAT_TAGS)
+  if (matched) return matched
+  if (base.endsWith('.safetensors')) return 'SAFETENSORS'
   return 'WEIGHT'
 }
 

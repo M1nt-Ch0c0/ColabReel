@@ -6,7 +6,7 @@ ColabReel 是可自托管的开源图像与视频创作工作台。可以从一�
 
 ![ColabReel 创作台，左侧调整提示词，中间预览，右侧检索作品](docs/media/studio.webp)
 
-[看宣传片](docs/media/launch.mp4) · [快速开始](#快速开始) · [创作指南](docs/guide.md) · [部署与运维](docs/deployment.md) · [版本发布](https://github.com/M1nt-Ch0c0/colab-playground/releases)
+[看宣传片](docs/media/launch.mp4) · [快速开始](#快速开始) · [创作指南](docs/guide.md) · [部署与运维](docs/deployment.md) · [版本发布](https://github.com/M1nt-Ch0c0/ColabReel/releases)
 
 ## 在工作台里做什么
 
@@ -41,8 +41,8 @@ ColabReel 是可自托管的开源图像与视频创作工作台。可以从一�
 准备好 **uv**、**Node.js 22.12+**、**FFmpeg**（含 `ffprobe`），以及一个能申请 Colab GPU 的 Google 账号。首次安装时，用 uv 创建 Python 3.13 虚拟环境，再构建前端。
 
 ```bash
-git clone https://github.com/M1nt-Ch0c0/colab-playground.git
-cd colab-playground
+git clone https://github.com/M1nt-Ch0c0/ColabReel.git
+cd ColabReel
 uv venv --python 3.13
 uv pip install --python .venv -r requirements.txt
 npm --prefix web ci
@@ -82,4 +82,4 @@ Colab GPU 的可用性、配额和费用由你的账号和套餐决定，不保�
 - [部署与运维](docs/deployment.md)：本机运行、环境变量、可选 Docker 配置与自动发布。
 - [贡献指南](CONTRIBUTING.md) · [后端设计](docs/backend-redesign.md) · [HTTP API](docs/API.md)
 
-欢迎通过 [Issues](https://github.com/M1nt-Ch0c0/colab-playground/issues) 报告问题或提出建议。按 [MIT License](LICENSE) 开源；外部模型和服务适用各自的许可与条款。
+欢迎通过 [Issues](https://github.com/M1nt-Ch0c0/ColabReel/issues) 报告问题或提出建议。按 [MIT License](LICENSE) 开源；外部模型和服务适用各自的许可与条款。

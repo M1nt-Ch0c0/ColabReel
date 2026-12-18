@@ -15,6 +15,7 @@ import importlib
 import inspect
 import json
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -35,6 +36,12 @@ COMFY_BASE_URL = f"http://127.0.0.1:{COMFY_PORT}"
 MODELS_DIR = Path("/content/models")
 LORAS_DIR = Path("/content/loras")
 REF_CACHE_DIR = Path("/content/ref_cache")
+JOB_STATUS_PATH = Path("/content/.job_status.json")
+STALE_OUTPUT_PATHS = (
+    Path("/content/generated.png"),
+    Path("/content/generated.mp4"),
+    Path("/content/generated_thumb.jpg"),
+)
 
 if "_CACHE" not in globals():
     _CACHE: dict[str, Any] = {
@@ -244,6 +251,19 @@ def _read_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any
     raise RuntimeError(f"未知生图模型：{model_key}")
 
 
+def _estimate_step_seconds(dts: list[float], *, window: int = 6) -> float | None:
+    """Estimate steady-state per-step seconds, excluding step 0 encoding/prefill warmup."""
+    if len(dts) < 2:
+        return None
+    return statistics.median(dts[1:][-window:])
+
+
+def _format_step_rate(step_s: float | None) -> str:
+    if step_s is None or step_s <= 0:
+        return ""
+    return f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}step/s"
+
+
 def _run_image_job(job: dict, hf_token: str | None) -> None:
     import torch
     from PIL import Image
@@ -288,6 +308,8 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             else:
                 step_idx = cb_kwargs.get("step", cb_kwargs.get("step_index", 0))
                 ret = cb_kwargs.get("callback_kwargs", {})
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.synchronize()
             now = time.monotonic()
             dt = max(0.001, now - step_state["last_t"])
             step_state["last_t"] = now
@@ -297,10 +319,7 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
             except (TypeError, ValueError):
                 done = len(step_state["dts"])
             pct = max(0, min(100, round(100 * done / max(1, steps))))
-            dts = step_state["dts"]
-            sample_dts = dts[1:] if len(dts) > 1 else dts
-            avg_s = sum(sample_dts) / len(sample_dts)
-            rate_str = f"{avg_s:.1f}s/step" if avg_s >= 1.0 else f"{1.0 / max(0.001, avg_s):.2f}step/s"
+            rate_str = _format_step_rate(_estimate_step_seconds(step_state["dts"]))
             payload = {
                 "stage": "image_denoise",
                 "label": "图像去噪",
@@ -323,8 +342,10 @@ def _run_image_job(job: dict, hf_token: str | None) -> None:
 
     torch.cuda.reset_peak_memory_stats()
     planner = _worker_module("image_offload")
-    text = 64 + max(len(prompt.encode()), len(negative.encode()) if cfg > 1 else 0)
-    shape = planner.ImageShape(width, height, tuple(im.size for im in refs), text, steps, cfg > 1)
+    # Conservative character-level upper bound on prompt tokens (avoids 3x-5x UTF-8 byte inflation on CJK).
+    text = 64 + len(prompt)
+    neg_text = 64 + len(negative) if cfg > 1 else 0
+    shape = planner.ImageShape(width, height, tuple(im.size for im in refs), text, steps, cfg > 1, neg_text=neg_text)
     image = planner.run(sys.modules[__name__], model_key, job, hf_token, shape, call_once)
 
     out_path = Path("/content/generated.png")
@@ -407,66 +428,80 @@ def _read_h3_components(
     manager = ComponentsManager()
     repo = _resolve_video_repo(repo)
     common = dict(token=hf_token or None, components_manager=manager)
-    try:
-        pipe = ModularPipeline.from_pretrained(repo, workflow=workflow, **common)
-        load_args = {}
-    except TypeError as exc:
-        if "workflow" not in str(exc):
-            raise
-        pipe = ModularPipeline.from_pretrained(repo, **common)
-        load_args = {"workflow": workflow}
-    if precision != "bf16":
-        with trace.cost("load_and_quantize") if trace else nullcontext():
-            _worker_module("h3_execution").quantized_components(
-                pipe, workflow, precision, repo, torch.bfloat16, hf_token or None, quant_backend
+
+    def _note_load(substage: str, msg: str) -> None:
+        print(msg, flush=True)
+        if trace is not None and hasattr(trace, "report_progress"):
+            trace.report_progress(substage=substage)
+
+    tqdm_ctx = _worker_module("h3_telemetry").bridge_tqdm(trace) if trace is not None else nullcontext()
+    with tqdm_ctx:
+        _note_load("解析模型配置", f"正在加载 MiniMax-H3（{repo} · workflow={workflow} · precision={precision}）…")
+        try:
+            pipe = ModularPipeline.from_pretrained(repo, workflow=workflow, **common)
+            load_args = {}
+        except TypeError as exc:
+            if "workflow" not in str(exc):
+                raise
+            pipe = ModularPipeline.from_pretrained(repo, **common)
+            load_args = {"workflow": workflow}
+        if precision != "bf16":
+            _note_load(f"量化 {precision}", f"正在加载并量化 MiniMax-H3（{precision} · {quant_backend}）…")
+            with trace.cost("load_and_quantize") if trace else nullcontext():
+                _worker_module("h3_execution").quantized_components(
+                    pipe, workflow, precision, repo, torch.bfloat16, hf_token or None, quant_backend
+                )
+        for name in early_disk:
+            _note_load(f"加载 {name}", f"正在加载组件 {name}（准备落盘卸载）…")
+            pipe.load_components(names=[name], dtype=torch.bfloat16)
+            module = getattr(pipe, name, None)
+            if module is None:
+                raise RuntimeError(f"H3 未能加载需落盘的组件 {name}")
+            if name == "text_encoder" and trim:
+                _worker_module("h3_execution").trim_conditioner(pipe)
+            _note_load(f"落盘 {name}", f"正在为 {name} 建立磁盘卸载布局…")
+            with trace.cost("prepare_backing_" + name) if trace else nullcontext():
+                _worker_module("h3_execution").install_group(module, name, "disk", spool, repo=repo)
+        if trim and "text_encoder" not in early_disk:
+            if getattr(pipe, "text_encoder", None) is None:
+                _note_load("加载 text_encoder", "正在加载组件 text_encoder…")
+                pipe.load_components(names=["text_encoder"], dtype=torch.bfloat16)
+            if getattr(pipe, "text_encoder", None) is not None:
+                _worker_module("h3_execution").trim_conditioner(pipe)
+        _note_load("加载剩余权重", "正在加载 MiniMax-H3 剩余权重组件…")
+        with trace.cost("remaining_checkpoint") if trace else nullcontext():
+            pipe.load_components(dtype=torch.bfloat16, **load_args)
+
+        missing = _missing_minimax_components(pipe, workflow)
+        if missing:
+            _disable_hf_xet()
+            load_sig = inspect.signature(pipe.load_components).parameters
+            for attempt_idx, delay in enumerate((6, 15, 30), start=1):
+                _note_load(
+                    f"补拉组件 {attempt_idx}/3",
+                    f"MiniMax-H3 组件下载不完整（缺失：{', '.join(missing)}），已关闭 Xet 加速，{delay}s 后第 {attempt_idx}/3 次重试补拉…",
+                )
+                time.sleep(delay)
+                retry_kwargs: dict[str, Any] = {"dtype": torch.bfloat16}
+                if "names" in load_sig:
+                    retry_kwargs["names"] = missing
+                elif "workflow" in load_sig:
+                    retry_kwargs["workflow"] = workflow
+                pipe.load_components(**retry_kwargs)
+                missing = _missing_minimax_components(pipe, workflow)
+                if not missing:
+                    print("MiniMax-H3 缺失组件补拉成功", flush=True)
+                    break
+
+        if missing:
+            _clear_cache()
+            raise RuntimeError(
+                f"MiniMax-H3 组件加载失败（缺失：{', '.join(missing)}），"
+                "通常是 Hugging Face 对 Colab 共享 IP 限流 (429) 导致，请稍等 1 分钟后重试"
             )
-    for name in early_disk:
-        pipe.load_components(names=[name], dtype=torch.bfloat16)
-        module = getattr(pipe, name, None)
-        if module is None:
-            raise RuntimeError(f"H3 未能加载需落盘的组件 {name}")
-        if name == "text_encoder" and trim:
+
+        if trim and "text_encoder" not in early_disk:
             _worker_module("h3_execution").trim_conditioner(pipe)
-        with trace.cost("prepare_backing_" + name) if trace else nullcontext():
-            _worker_module("h3_execution").install_group(module, name, "disk", spool)
-    if trim and "text_encoder" not in early_disk:
-        if getattr(pipe, "text_encoder", None) is None:
-            pipe.load_components(names=["text_encoder"], dtype=torch.bfloat16)
-        if getattr(pipe, "text_encoder", None) is not None:
-            _worker_module("h3_execution").trim_conditioner(pipe)
-    with trace.cost("remaining_checkpoint") if trace else nullcontext():
-        pipe.load_components(dtype=torch.bfloat16, **load_args)
-
-    missing = _missing_minimax_components(pipe, workflow)
-    if missing:
-        _disable_hf_xet()
-        load_sig = inspect.signature(pipe.load_components).parameters
-        for attempt_idx, delay in enumerate((6, 15, 30), start=1):
-            print(
-                f"MiniMax-H3 组件下载不完整（缺失：{', '.join(missing)}），已关闭 Xet 加速，{delay}s 后第 {attempt_idx}/3 次重试补拉…",
-                flush=True,
-            )
-            time.sleep(delay)
-            retry_kwargs: dict[str, Any] = {"dtype": torch.bfloat16}
-            if "names" in load_sig:
-                retry_kwargs["names"] = missing
-            elif "workflow" in load_sig:
-                retry_kwargs["workflow"] = workflow
-            pipe.load_components(**retry_kwargs)
-            missing = _missing_minimax_components(pipe, workflow)
-            if not missing:
-                print("MiniMax-H3 缺失组件补拉成功", flush=True)
-                break
-
-    if missing:
-        _clear_cache()
-        raise RuntimeError(
-            f"MiniMax-H3 组件加载失败（缺失：{', '.join(missing)}），"
-            "通常是 Hugging Face 对 Colab 共享 IP 限流 (429) 导致，请稍等 1 分钟后重试"
-        )
-
-    if trim and "text_encoder" not in early_disk:
-        _worker_module("h3_execution").trim_conditioner(pipe)
     return pipe, manager
 
 
@@ -615,43 +650,79 @@ def _run_video_job(job: dict, hf_token: str | None, *, attempt) -> None:
     _release_transient_vram(pipe, plan)
 
 
+def _write_job_status(job_id: str, state: str, **extra: Any) -> None:
+    if not job_id:
+        return
+    payload: dict[str, Any] = {
+        "job_id": job_id,
+        "state": state,
+        "updated_at": round(time.time(), 3),
+        **extra,
+    }
+    try:
+        JOB_STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = JOB_STATUS_PATH.with_name(f"{JOB_STATUS_PATH.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, JOB_STATUS_PATH)
+    except OSError:
+        pass
+
+
 def run_job(job_path: str = "/content/job.json") -> None:
     _clear_last_exception()
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     hf_token = os.environ.get("HF_TOKEN") or ""
+    job_id = str(job.get("job_id") or "").strip()
     mode = str(job.get("mode") or "image")
     engine = str(job.get("engine") or "diffusers")
-    Path("/content/generated_thumb.jpg").unlink(missing_ok=True)
+    for stale in STALE_OUTPUT_PATHS:
+        stale.unlink(missing_ok=True)
+    _write_job_status(job_id, "running", mode=mode)
 
-    if mode == "image" and engine == "comfyui":
-        import torch
+    try:
+        if mode == "image" and engine == "comfyui":
+            import torch
 
-        if not torch.cuda.is_available():
-            raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
-        gpu_name = torch.cuda.get_device_name(0)
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
-        print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) · 引擎=ComfyUI", flush=True)
-        _run_comfy_image_job(job, hf_token, vram_gb)
-        return
+            if not torch.cuda.is_available():
+                raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+            print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) · 引擎=ComfyUI", flush=True)
+            _run_comfy_image_job(job, hf_token, vram_gb)
+        else:
+            _comfy_free_vram()
+            ensure_env()
+            import torch
 
-    _comfy_free_vram()
-    ensure_env()
-    import torch
+            if not torch.cuda.is_available():
+                raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+            print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM)", flush=True)
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("当前 Colab 运行时没有检测到 CUDA GPU")
-    gpu_name = torch.cuda.get_device_name(0)
-    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
-    print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM)", flush=True)
+            if mode == "video":
+                try:
+                    _worker_module("h3_runner").run(sys.modules[__name__], job, hf_token)
+                except (Exception, KeyboardInterrupt):
+                    _clear_cache()
+                    raise
+            else:
+                _run_image_job(job, hf_token)
+    except KeyboardInterrupt:
+        _write_job_status(job_id, "canceled")
+        raise
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        if hf_token:
+            err_text = err_text.replace(hf_token, "[REDACTED]")
+        _write_job_status(job_id, "error", error=err_text[:500])
+        raise
 
-    if mode == "video":
-        try:
-            _worker_module("h3_runner").run(sys.modules[__name__], job, hf_token)
-        except (Exception, KeyboardInterrupt):
-            _clear_cache()
-            raise
-    else:
-        _run_image_job(job, hf_token)
+    _write_job_status(
+        job_id,
+        "done",
+        output="generated.mp4" if mode == "video" else "generated.png",
+    )
 
 
 if __name__ == "__main__":

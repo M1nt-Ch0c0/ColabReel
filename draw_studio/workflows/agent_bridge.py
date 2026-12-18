@@ -8,10 +8,20 @@ import threading
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
 
-from .agent_tools import TOOLS, EditorTools, editor_revision
+from .agent_tools import (
+    TOOLS,
+    EditorTools,
+    editor_revision,
+    tool_flushes_workflow_edits,
+    tool_meta,
+    tool_needs_mutation_lock,
+    tool_produces_operation,
+    tool_stages_composer,
+)
 from .composer_sessions import read_composer, stage_composer, sync_composer
 from .engine import RUN_ID_RE
 from .harness_errors import HarnessError, invalid_argument
+from ..logs import redact_secrets
 
 EPHEMERAL_CAP = 32
 log = logging.getLogger(__name__)
@@ -24,28 +34,48 @@ def tool_event(name, args, call_id, ok):
     return event
 
 
+def _summarize_tool_result(value) -> str:
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for k in ("state", "status", "round_id", "operation_id", "proposal_id", "run_id", "created_run_id", "count"):
+            v = value.get(k)
+            if v not in (None, "", []):
+                parts.append(f"{k}={v}")
+        if parts:
+            return redact_secrets(", ".join(parts))[:200]
+    elif isinstance(value, list):
+        return f"{len(value)} 项"
+    return ""
+
+
 class ToolBridge:
     def __init__(self, *, runtime=None, allow_rebind=False, on_ready=None):
         del allow_rebind, on_ready
         self.token = secrets.token_urlsafe(32)
         self.active = None
         self.active_turns = {}
-        self._ephemeral_editors: OrderedDict[str, tuple[EditorTools, threading.Lock, list[int | None]]] = OrderedDict()
+        self._ephemeral_editors: OrderedDict[str, tuple[EditorTools, list[int | None]]] = OrderedDict()
+        self._ephemeral_gates: OrderedDict[str, threading.Lock] = OrderedDict()
+        self._ephemeral_promoted: OrderedDict[str, str] = OrderedDict()
         self._ephemeral_in_flight: Counter[str] = Counter()
         self.runtime = runtime
         self.lock = threading.Lock()
 
     @contextmanager
     def bind(self, editor, emit, cancel, session_id=None):
-        if (session_id and not session_id.startswith("once-") and editor.workspace in ("image", "video")
-                and editor.composer and editor.composer.get("revision") and not editor.writing_only):
-            snapshot = {**editor.composer, "mode": editor.workspace}
+        with editor.lock:
+            workspace = editor.workspace
+            composer = copy.deepcopy(editor.composer) if isinstance(editor.composer, dict) else None
+            composer_client, writing_only = editor.composer_client, editor.writing_only
+        if (session_id and not session_id.startswith("once-") and workspace in ("image", "video")
+                and composer and composer.get("revision") and not writing_only):
+            snapshot = {**composer, "mode": workspace}
             synced = sync_composer(
                 editor.runtime.harness_store,
                 session_id,
-                editor.composer_client,
+                composer_client,
                 snapshot["revision"],
-                editor.workspace,
+                workspace,
                 snapshot,
                 bind=True,
             )
@@ -71,78 +101,91 @@ class ToolBridge:
             return
         with self.lock:
             self._ephemeral_editors.pop(session_id, None)
+            self._ephemeral_promoted.pop(session_id, None)
+            if self._ephemeral_in_flight.get(session_id, 0) <= 0:
+                self._ephemeral_gates.pop(session_id, None)
         if self.runtime is not None:
             with self.runtime.harness_store.transaction() as db:
                 db.execute("DELETE FROM agent_composers WHERE key = ?", (session_id,))
 
     def _evict_ephemeral_locked(self) -> None:
-        if len(self._ephemeral_editors) <= EPHEMERAL_CAP:
-            return
-        for candidate in list(self._ephemeral_editors):
-            if len(self._ephemeral_editors) <= EPHEMERAL_CAP:
-                break
-            if self._ephemeral_in_flight.get(candidate, 0) > 0:
+        for mapping in (self._ephemeral_editors, self._ephemeral_gates):
+            if len(mapping) <= EPHEMERAL_CAP:
                 continue
-            self._ephemeral_editors.pop(candidate, None)
+            for candidate in list(mapping):
+                if len(mapping) <= EPHEMERAL_CAP:
+                    break
+                if self._ephemeral_in_flight.get(candidate, 0) > 0:
+                    continue
+                mapping.pop(candidate, None)
+        while len(self._ephemeral_promoted) > EPHEMERAL_CAP:
+            self._ephemeral_promoted.popitem(last=False)
 
     def _ephemeral_editor(self, session_id, session):
+        """Resolve current ephemeral editor; caller holds per-session gate when session_id is set."""
         if self.runtime is None:
-            return None, None, None, None
-        run = None
-        if session is None or session["workspace"] == "workflow":
-            bound_run = session["run_id"] if session else None
-            scope = session["scope"] if session else session_id
-            # A workflow scope is also its run ID once the draft is saved.
-            run_id = scope if RUN_ID_RE.fullmatch(scope) else bound_run
-            if run_id and RUN_ID_RE.fullmatch(run_id):
-                run = self.runtime.workflows.get_run(run_id)
-            if bound_run and run_id == bound_run and run is None:
-                raise HarnessError("not_found")
-        if run:
-            with self.lock:
-                self._ephemeral_editors.pop(session_id, None)
-            snapshot = {"workflow": copy.deepcopy(run["workflow"]), "topic": run.get("topic", "")}
-            return EditorTools(
-                self.runtime,
-                snapshot,
-                run_id=run["id"],
-                scope=session_id,
-                workspace="workflow",
-            ), None, None, editor_revision(run)
+            return None, None, None
+        run, bound_run = None, session["run_id"] if session else None
+        promoted_run = cached_ed = None
         if isinstance(session_id, str) and session_id:
             with self.lock:
-                cached = self._ephemeral_editors.get(session_id)
-                if cached is not None:
+                promoted_run = self._ephemeral_promoted.get(session_id)
+                cached_ed = (self._ephemeral_editors.get(session_id) or (None,))[0]
+        if not promoted_run and cached_ed is not None:
+            with cached_ed.lock:
+                promoted_run = cached_ed.run_id
+        if session is None or session["workspace"] == "workflow":
+            scope = session["scope"] if session else session_id
+            run_id = scope if RUN_ID_RE.fullmatch(scope) else (bound_run or promoted_run)
+            if run_id and RUN_ID_RE.fullmatch(run_id):
+                run = self.runtime.workflows.get_run(run_id)
+            if run is None and RUN_ID_RE.fullmatch(scope) and promoted_run and RUN_ID_RE.fullmatch(promoted_run):
+                run_id, run = promoted_run, self.runtime.workflows.get_run(promoted_run)
+            if run is None and run_id in {r for r in (bound_run, promoted_run) if r}:
+                if promoted_run and session_id:
+                    with self.lock:
+                        self._ephemeral_promoted.pop(session_id, None)
+                        self._ephemeral_editors.pop(session_id, None)
+                raise HarnessError("not_found")
+        if run:
+            if session_id:
+                with self.lock:
+                    self._ephemeral_editors.pop(session_id, None)
+            rev = editor_revision(run)
+            snap = {"workflow": copy.deepcopy(run["workflow"]), "topic": run.get("topic", "")}
+            return EditorTools(self.runtime, snap, run_id=run["id"], scope=session_id, workspace="workflow", revision=rev), None, rev
+        blank = {"workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []}, "topic": ""}
+        if isinstance(session_id, str) and session_id:
+            with self.lock:
+                if (cached := self._ephemeral_editors.get(session_id)) is not None:
                     self._ephemeral_editors.move_to_end(session_id)
-                    self._ephemeral_in_flight[session_id] += 1
-                    return (*cached, None)
-                snapshot = {
-                    "workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []},
-                    "topic": "",
-                }
-                ed = EditorTools(
-                    self.runtime,
-                    snapshot,
-                    run_id=None,
-                    scope=session_id,
-                    workspace="workflow",
-                )
-                entry = (ed, threading.Lock(), [None])
+                    return cached[0], cached[1], None
+                ed = EditorTools(self.runtime, blank, run_id=None, scope=session_id, workspace="workflow")
+                entry = (ed, [None])
                 self._ephemeral_editors[session_id] = entry
-                self._ephemeral_in_flight[session_id] += 1
                 self._evict_ephemeral_locked()
-                return (*entry, None)
-        snapshot = {
-            "workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []},
-            "topic": "",
-        }
-        return EditorTools(
-            self.runtime,
-            snapshot,
-            run_id=None,
-            scope=None,
-            workspace="workflow",
-        ), None, None, None
+                return ed, entry[1], None
+        return EditorTools(self.runtime, blank, run_id=None, scope=None, workspace="workflow"), None, None
+
+    def _flush_editor_edits(
+        self, editor: EditorTools, *, ephemeral: bool, snapshot_revision: str | None,
+    ) -> tuple[bool, bool, str | None, str | None, list[str]]:
+        runtime = self.runtime if self.runtime is not None else getattr(editor, "runtime", None)
+        saved_run, outcome = editor.flush_saved_edits(
+            runtime=runtime, ephemeral=ephemeral, raise_on_error=ephemeral,
+            require_revision=ephemeral, snapshot_revision=snapshot_revision,
+        )
+        if saved_run is not None:
+            rev = outcome.get("editor_revision") if isinstance(outcome, dict) else editor_revision(saved_run)
+            stale_steps = [
+                step["id"]
+                for step in saved_run.get("workflow", {}).get("steps", ())
+                if (saved_run.get("step_states", {}).get(step["id"]) or {}).get("stale")
+            ]
+            return True, False, None, rev, stale_steps
+        if isinstance(outcome, dict) and outcome.get("editor_saved") is False:
+            return False, bool(outcome.get("editor_conflict")), outcome.get("editor_error_code"), None, []
+        return False, False, None, None, []
 
     def handle(self, path, body, *, cancel=None):
         if cancel is not None and cancel.is_set():
@@ -153,43 +196,62 @@ class ToolBridge:
             raise HarnessError("not_found")
 
         session_id = body.get("session_id") if isinstance(body.get("session_id"), str) else ""
+        ephemeral = False
+        ephemeral_gate = None
+        tracked_ephemeral_key = ""
         with self.lock:
             active = self.active_turns.get(session_id) if session_id else self.active
-
-        ephemeral = False
-        ephemeral_lock = None
-        ephemeral_epoch = None
-        snapshot_revision = None
-        session = None
-        tracked_ephemeral_key = ""
-        if not active:
-            # Allow direct tool calls originating inside the host when no Studio turn lease is held.
-            if session_id and self.runtime is not None:
-                session = self.runtime.harness_store.get_session(session_id)
-            editor, ephemeral_lock, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id, session)
-            if editor is None:
-                raise HarnessError("busy")
-            if ephemeral_lock is not None and session_id:
-                tracked_ephemeral_key = session_id
-            emit = lambda _event: None  # noqa: E731
-            ephemeral = True
-        else:
-            if active[2].is_set():
-                raise HarnessError("busy")
-            editor, emit, _ = active
+            if not active:
+                if self.runtime is None:
+                    raise HarnessError("busy")
+                ephemeral = True
+                if session_id:
+                    gate = self._ephemeral_gates.get(session_id)
+                    if gate is None:
+                        gate = threading.Lock()
+                        self._ephemeral_gates[session_id] = gate
+                    else:
+                        self._ephemeral_gates.move_to_end(session_id)
+                    self._ephemeral_in_flight[session_id] += 1
+                    tracked_ephemeral_key = session_id
+                    ephemeral_gate = gate
 
         try:
-            with ephemeral_lock or nullcontext():
+            with ephemeral_gate or nullcontext():
+                ephemeral_epoch = None
+                snapshot_revision = None
+                session = None
+                if ephemeral:
+                    if cancel is not None and cancel.is_set():
+                        raise HarnessError("turn_stopped")
+                    with self.lock:
+                        if session_id and session_id in self.active_turns:
+                            raise HarnessError("busy")
+                    if session_id and self.runtime is not None:
+                        session = self.runtime.harness_store.get_session(session_id)
+                    editor, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id, session)
+                    if editor is None:
+                        raise HarnessError("busy")
+                    emit = lambda _event: None  # noqa: E731
+                else:
+                    if active[2].is_set():
+                        raise HarnessError("busy")
+                    editor, emit, _ = active
+
                 missing_composer = False
-                if ephemeral and session_id and not editor.run_id:
-                    snapshot = read_composer(self.runtime.harness_store, session_id)
-                    if snapshot:
-                        editor.workspace, editor.composer = snapshot["mode"], snapshot
-                    else:
-                        editor.workspace = session["workspace"] if session else "workflow"
-                        editor.composer = None
-                        missing_composer = session_id.startswith("cr_") or editor.workspace in ("image", "video")
-                    editor.composer_patch = None
+                if ephemeral and session_id:
+                    with editor.lock:
+                        has_run_id = bool(editor.run_id)
+                    if not has_run_id:
+                        snapshot = read_composer(self.runtime.harness_store, session_id)
+                        with editor.lock:
+                            if snapshot:
+                                editor.workspace, editor.composer = snapshot["mode"], snapshot
+                            else:
+                                editor.workspace = session["workspace"] if session else "workflow"
+                                editor.composer = None
+                                missing_composer = session_id.startswith("cr_") or editor.workspace in ("image", "video")
+                            editor.composer_patch = None
                 if path == "/context":
                     return editor.context()
                 turn_epoch = body.get("turn_epoch")
@@ -201,80 +263,153 @@ class ToolBridge:
                 name, args = body.get("name"), body.get("args")
                 if not isinstance(name, str) or name not in TOOLS:
                     raise HarnessError("invalid_argument")
+                meta = tool_meta(name)
                 call_id = secrets.token_hex(8)
                 emit(tool_event(name, args, call_id, None))
-                ok, code, proposal_id, updates = False, "internal_error", None, {}
-                prev_updates = len(editor.run_updates)
-                prev_refresh_run = editor.refresh_run
-                prev_refresh_library = editor.refresh_library
-                prev_created_run_id = getattr(editor, "created_run_id", None)
-                prev_run_request = editor.run_request
-                prev_mask_editor = editor.mask_editor
+                ok, code, err_summary, res_summary, proposal_id, updates = False, "internal_error", "", "", None, {}
+                needs_mut = tool_needs_mutation_lock(name, args)
+                mut_ctx = getattr(editor, "_mutation_lock", None) if needs_mut else None
                 try:
-                    if (
-                        ephemeral
-                        and name == "studio_generation"
-                        and isinstance(args, dict)
-                        and args.get("op") == "edit_composer"
-                        and (missing_composer or not session_id)
-                    ):
-                        raise invalid_argument("此会话尚未同步创作台草稿", "composer", hint="在图片或视频创作台打开此会话")
-                    value = editor.call(name, args, cancel=cancel)
-                    if missing_composer and name == "studio_read_context":
-                        value["hint"] = "在图片或视频创作台打开此会话以同步提示词"
-                        if not session:
-                            value["workspace"] = None
-                    if ephemeral and name == "studio_generation" and "composer_patch" in value:
-                        staged_rev = stage_composer(self.runtime.harness_store, session_id, value["composer_patch"])
-                        value["delivery"] = "pending_browser"
-                        value["composer_patch_revision"] = staged_rev
-                    if ephemeral and editor.run_id and editor.editor != editor.original:
-                        config_update = {"topic": editor.editor["topic"], "workflow": editor.editor["workflow"]}
-                        if snapshot_revision is not None:
-                            config_update["if_revision"] = snapshot_revision
-                        saved_run = self.runtime.workflows.update_run_config(editor.run_id, config_update)
-                        editor.original = copy.deepcopy(editor.editor)
-                        editor.revision = editor_revision(saved_run)
-                        editor.refresh_run = True
-                        editor.refresh_library = True
-                    if name == "studio_rewrite_prompt":
-                        proposal_id = value.get("proposal_id")
-                    if name in ("studio_generation", "studio_jobs") and isinstance(args, dict) and args.get("op") in ("submit_image", "submit_video", "retry"):
-                        if "operation" in value:
+                    with mut_ctx or nullcontext():
+                        with editor.lock:
+                            prev_updates = len(editor.run_updates)
+                            prev_refresh_run, prev_refresh_run_seq = editor.refresh_run, getattr(editor, "_refresh_run_seq", 0)
+                            prev_refresh_library, prev_refresh_library_seq = editor.refresh_library, getattr(editor, "_refresh_library_seq", 0)
+                            prev_created_run_id = getattr(editor, "created_run_id", None)
+                            prev_promoted_run_id = getattr(editor, "promoted_run_id", None)
+                            prev_run_request = copy.deepcopy(editor.run_request)
+                            prev_mask_editor = copy.deepcopy(editor.mask_editor)
+                        if (
+                            ephemeral and name == "studio_generation"
+                            and isinstance(args, dict) and args.get("op") == "edit_composer"
+                            and (missing_composer or not session_id)
+                        ):
+                            raise invalid_argument(
+                                "此会话尚未同步创作台草稿",
+                                "composer",
+                                hint="在图片或视频创作台打开此会话",
+                                next_step="打开创作台同步草稿后重试 edit_composer",
+                            )
+                        value = editor.call(name, args, cancel=cancel)
+                        if missing_composer and name == "studio_read_context":
+                            value["hint"] = "在图片或视频创作台打开此会话以同步提示词"
+                            if not session:
+                                value["workspace"] = None
+                        if ephemeral and tool_stages_composer(name, args) and isinstance(value, dict) and "composer_patch" in value:
+                            try:
+                                staged_rev = stage_composer(self.runtime.harness_store, session_id, value["composer_patch"])
+                            except HarnessError as exc:
+                                if name == "studio_references" and exc.code == "revision_conflict":
+                                    sync_keys = sorted((value["composer_patch"].get("changes") or {}).keys())
+                                    field_label = ", ".join(sync_keys) or "has_image"
+                                    if set(sync_keys) == {"has_last_image"}:
+                                        hint = "无需重复修改参考槽；请重新读取 studio_read_context，若草稿未刷新可在 prepare/submit_video 的 spec 中显式传 has_last_image"
+                                    else:
+                                        hint = f"无需重复修改参考槽；请重新读取 studio_read_context，必要时用 studio_generation(op='edit_composer') 同步 {field_label}"
+                                    raise HarnessError(
+                                        "revision_conflict",
+                                        details={
+                                            **exc.details,
+                                            "references_updated": True,
+                                            "reason": f"参考槽已更新，但创作台草稿已变化，未能自动同步 {field_label}",
+                                            "hint": hint,
+                                            "next_step": "调用 studio_read_context({}) 刷新草稿版本",
+                                        },
+                                    ) from exc
+                                raise
+                            value["delivery"] = "pending_browser"
+                            value["composer_patch_revision"] = staged_rev
+                            events = getattr(self.runtime, "events", None)
+                            if events is not None:
+                                events.publish(
+                                    "composer",
+                                    {
+                                        "session_key": session_id,
+                                        "workspace": value["composer_patch"].get("workspace"),
+                                        "revision": staged_rev,
+                                        "patch": {**value["composer_patch"], "revision": staged_rev},
+                                    },
+                                    key=session_id,
+                                )
+                        flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = (False, False, None, None, [])
+                        if tool_flushes_workflow_edits(name, args):
+                            flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = self._flush_editor_edits(
+                                editor, ephemeral=ephemeral, snapshot_revision=snapshot_revision
+                            )
+                        with editor.lock:
+                            new_run_updates = copy.deepcopy(editor.run_updates[prev_updates:])
+                            cur_refresh_run, cur_refresh_run_seq = editor.refresh_run, getattr(editor, "_refresh_run_seq", 0)
+                            cur_refresh_library, cur_refresh_library_seq = editor.refresh_library, getattr(editor, "_refresh_library_seq", 0)
+                            created_run_id = getattr(editor, "created_run_id", None)
+                            promoted_run_id = getattr(editor, "promoted_run_id", None)
+                            initial_run_id = getattr(editor, "initial_run_id", editor.run_id)
+                            cur_run_request = copy.deepcopy(editor.run_request)
+                            cur_mask_editor = copy.deepcopy(editor.mask_editor)
+                            cur_revision = editor.revision
+                        if ephemeral and session_id and promoted_run_id and promoted_run_id != prev_promoted_run_id:
+                            with self.lock:
+                                self._ephemeral_editors.pop(session_id, None)
+                                self._ephemeral_promoted[session_id] = promoted_run_id
+                                self._ephemeral_promoted.move_to_end(session_id)
+                                self._evict_ephemeral_locked()
+                        if name == "studio_edit_workflow" and isinstance(value, dict) and value.get("state") == "awaiting_editor":
+                            if flushed_saved:
+                                value = {
+                                    **value,
+                                    "state": "saved",
+                                    "saved": True,
+                                    "revision": flushed_rev or cur_revision,
+                                    **({"invalidated_steps": invalidated_steps} if invalidated_steps else {}),
+                                }
+                            elif flushed_conflict:
+                                value = {**value, "state": "conflict", "saved": False, "conflict": True, "error_code": flushed_err}
+                            elif flushed_err:
+                                value = {**value, "saved": False, "error_code": flushed_err}
+                        if meta and meta.produces_proposal and isinstance(value, dict):
+                            proposal_id = value.get("proposal_id")
+                        if tool_produces_operation(name, args) and isinstance(value, dict) and "operation" in value:
                             updates["operations"] = [value["operation"]]
-                    if name == "studio_generation" and "composer_patch" in value:
-                        updates["composer_patch"] = value["composer_patch"]
-                    if len(editor.run_updates) > prev_updates:
-                        updates["run_updated"] = editor.run_updates[prev_updates:]
-                    if editor.refresh_run and not prev_refresh_run:
-                        updates["refresh_run"] = True
-                    if editor.refresh_library and not prev_refresh_library:
-                        updates["refresh_library"] = True
-                    created_run_id = getattr(editor, "created_run_id", None)
-                    if created_run_id and created_run_id != prev_created_run_id:
-                        updates["created_run_id"] = created_run_id
-                        if created_run_id != editor.run_id:
-                            updates["open_run_id"] = created_run_id
-                    if ephemeral and isinstance(value, dict):
-                        if editor.run_request is not None and editor.run_request != prev_run_request:
-                            value.setdefault("run_request", copy.deepcopy(editor.run_request))
-                        if editor.mask_editor is not None and editor.mask_editor != prev_mask_editor:
-                            value.setdefault("mask_editor", copy.deepcopy(editor.mask_editor))
-                        for key in ("run_updated", "refresh_run", "refresh_library", "created_run_id", "open_run_id"):
-                            if key in updates:
-                                value.setdefault(key, updates[key])
-                    ok = True
-                    return value
+                        if tool_stages_composer(name, args) and isinstance(value, dict) and "composer_patch" in value:
+                            updates["composer_patch"] = value["composer_patch"]
+                        if new_run_updates:
+                            updates["run_updated"] = new_run_updates
+                        if flushed_saved or cur_refresh_run_seq > prev_refresh_run_seq or (cur_refresh_run and not prev_refresh_run):
+                            updates["refresh_run"] = True
+                        if flushed_saved or cur_refresh_library_seq > prev_refresh_library_seq or (cur_refresh_library and not prev_refresh_library):
+                            updates["refresh_library"] = True
+                        if created_run_id and created_run_id != prev_created_run_id:
+                            updates["created_run_id"] = created_run_id
+                            if created_run_id != initial_run_id:
+                                updates["open_run_id"] = created_run_id
+                        if promoted_run_id and promoted_run_id != prev_promoted_run_id:
+                            updates["promoted_run_id"] = promoted_run_id
+                        if ephemeral and isinstance(value, dict):
+                            if cur_run_request is not None and cur_run_request != prev_run_request:
+                                value.setdefault("run_request", cur_run_request)
+                            if cur_mask_editor is not None and cur_mask_editor != prev_mask_editor:
+                                value.setdefault("mask_editor", cur_mask_editor)
+                            for key in ("run_updated", "refresh_run", "refresh_library", "created_run_id", "open_run_id", "promoted_run_id"):
+                                if key in updates:
+                                    value.setdefault(key, updates[key])
+                        res_summary = _summarize_tool_result(value)
+                        ok = True
+                        return value
                 except HarnessError as exc:
                     code = exc.code
+                    err_summary = redact_secrets(str(exc.details.get("reason") or exc.message or ""))[:200]
                     raise
                 except Exception as exc:
                     log.exception("Tool bridge call %s failed", name)
+                    err_summary = redact_secrets(str(exc))[:200]
                     raise HarnessError("internal_error") from exc
                 finally:
                     result = {**tool_event(name, args, call_id, ok), **updates}
+                    if ok and res_summary:
+                        result["summary"] = res_summary
                     if not ok:
                         result["code"] = code
+                        if err_summary:
+                            result["error"] = err_summary
                     if proposal_id:
                         result["_proposal_id"] = proposal_id
                     emit(result)

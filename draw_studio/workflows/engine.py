@@ -49,6 +49,10 @@ _extract_json_object = extract_json_object
 _pending_step = pending_step
 
 
+class RunNotFound(ValueError):
+    """Raised when a workflow run ID does not exist."""
+
+
 class WorkflowEngine:
     """Thin façade coordinating workflow definitions, persistent runs, and DAG execution."""
 
@@ -66,10 +70,34 @@ class WorkflowEngine:
         self._active_run_id: str | None = None
         self._active_thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
+        self._pending_checkpoints: list[str] = []
         self._closing = False
         self._paused: dict[str, tuple[int, dict[str, Any]]] = {}
         self.harness_store: HarnessStore | None = None
+        self.on_run_change: Callable[[str, dict[str, Any]], None] | None = None
         self._recover_interrupted_runs()
+
+    def _notify_run(self, run_id: str, payload: dict[str, Any] | None, *, deleted: bool = False) -> None:
+        cb = self.on_run_change
+        if not callable(cb):
+            return
+        try:
+            if deleted:
+                cb(run_id, {"deleted": True, "run_id": run_id})
+            elif payload is not None:
+                cb(run_id, payload)
+        except Exception:
+            pass
+
+    def publish_run(self, run_id: str) -> None:
+        if not callable(self.on_run_change):
+            return
+        try:
+            run = self.get_run(run_id)
+        except Exception:
+            return
+        if run is not None:
+            self._notify_run(run_id, run)
 
     # ── definitions ───────────────────────────────────────────────────
 
@@ -250,7 +278,9 @@ class WorkflowEngine:
             self._repo.create_run_dir(run_id)
             self._write_run_locked(run, create=True)
             run["assets"] = []
-        return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def update_run_config(self, run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -262,13 +292,15 @@ class WorkflowEngine:
             if "if_revision" in body:
                 self._check_revision_locked(run_id, run, body["if_revision"])
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             removed = apply_run_config_patch(run, body)
             self._write_run_locked(run)
             if removed and self.harness_store:
                 self.harness_store.clear_shots(run_id, removed)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def bind_step_rounds(self, run_id: str, step_id: str, round_ids: list[str]) -> dict[str, Any]:
         with self._lock:
@@ -280,7 +312,9 @@ class WorkflowEngine:
             apply_bind_rounds(run, step_id, round_ids, self.store)
             self._write_run_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def delete_run(self, run_id: str) -> bool:
         with self._lock:
@@ -292,7 +326,8 @@ class WorkflowEngine:
                 self.harness_store.clear_shots(run_id)
             self._repo.delete_run_dir(run_id)
             self._paused.pop(run_id, None)
-            return True
+        self._notify_run(run_id, None, deleted=True)
+        return True
 
     # ── run assets ────────────────────────────────────────────────────
 
@@ -311,7 +346,7 @@ class WorkflowEngine:
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             if self._active_run_id == run_id:
                 raise StateConflict("请等待工作流暂停后再上传素材")
             if step_id and not any(
@@ -321,16 +356,17 @@ class WorkflowEngine:
                 raise ValueError("请选择可接收素材的步骤")
         # Phase 2 (UNLOCKED): write & fsync asset bytes outside WorkflowEngine._lock.
         staged_tmp: Path | None = None
+        snap: dict[str, Any] | None = None
         try:
             try:
                 staged_tmp = stage_uploaded_asset(self._repo, run_id, data, fname)
             except FileNotFoundError as exc:
-                raise ValueError("运行记录不存在") from exc
+                raise RunNotFound("运行记录不存在") from exc
             # Phase 3: reacquire _lock, revalidate, atomically replace staged file, and commit run.json if attached.
             with self._lock:
                 run = self._read_run_locked(run_id)
                 if not run:
-                    raise ValueError("运行记录不存在")
+                    raise RunNotFound("运行记录不存在")
                 if self._active_run_id == run_id:
                     raise StateConflict("请等待工作流暂停后再上传素材")
                 entry, dirty = publish_uploaded_asset(
@@ -340,15 +376,20 @@ class WorkflowEngine:
                 if dirty:
                     self._write_run_locked(run)
                 assets = self._repo.list_assets(run_id)
+                run["assets"] = assets
+                snap = copy.deepcopy(run)
         finally:
             if staged_tmp is not None:
                 staged_tmp.unlink(missing_ok=True)
+        if snap is not None:
+            self._notify_run(run_id, snap)
         return {"asset": entry, "filename": fname, "assets": assets}
 
     def delete_asset(self, run_id: str, filename: str) -> list[dict[str, Any]]:
         p = self.asset_path(run_id, filename)
         if not p:
             raise ValueError("未找到该资产文件")
+        snap: dict[str, Any] | None = None
         with self._lock:
             if self._active_run_id == run_id:
                 raise StateConflict("请等待工作流暂停后再删除素材")
@@ -358,7 +399,13 @@ class WorkflowEngine:
                 self._write_run_locked(run)
             p.unlink(missing_ok=True)
             (self._run_dir(run_id) / "thumbs" / (filename + ".jpg")).unlink(missing_ok=True)
-            return self._repo.list_assets(run_id)
+            assets = self._repo.list_assets(run_id)
+            if run:
+                run["assets"] = assets
+                snap = copy.deepcopy(run)
+        if snap is not None:
+            self._notify_run(run_id, snap)
+        return assets
 
     # ── step control & execution loop ─────────────────────────────────
 
@@ -370,7 +417,7 @@ class WorkflowEngine:
                 raise StateConflict("工作流正在运行，请先暂停再修改步骤输出")
             run = self._read_run_locked(run_id)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             stamped = apply_step_output_patch(
                 run, step_id, output_patch, has_harness_store=self.harness_store is not None
             )
@@ -379,7 +426,9 @@ class WorkflowEngine:
             if stamped:
                 self._sync_shots_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def start_run(
         self,
@@ -389,6 +438,7 @@ class WorkflowEngine:
         single_step: bool = False,
         draft_only: bool = False,
         if_revision: str | None = None,
+        clear_checkpoint: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._closing:
@@ -401,15 +451,34 @@ class WorkflowEngine:
             if if_revision is not None:
                 self._check_revision_locked(run_id, run, if_revision)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             previous_run = copy.deepcopy(run)
             graph, scope, action = plan_run_start(
-                run, from_step_id=from_step_id, single_step=single_step, draft_only=draft_only
+                run,
+                from_step_id=from_step_id,
+                single_step=single_step,
+                draft_only=draft_only,
+                clear_checkpoint=clear_checkpoint,
             )
+            if clear_checkpoint:
+                find_job = getattr(self.studio, "find_job", None)
+                if callable(find_job):
+                    for sid in scope:
+                        prev_jobs = (previous_run.get("step_states", {}).get(sid) or {}).get("scene_jobs")
+                        if not isinstance(prev_jobs, dict):
+                            continue
+                        for entry in prev_jobs.values():
+                            jid = str((entry or {}).get("job_id") or "").strip() if isinstance(entry, dict) else ""
+                            if not jid:
+                                continue
+                            job = find_job(jid)
+                            if isinstance(job, dict) and job.get("status") in {"queued", "running"}:
+                                raise StateConflict("该步骤仍有排队或运行中的 GPU 任务，请先等待或取消后再重新生成全部")
             self._append_log_locked(run, action)
             self._write_run_locked(run)
             self._active_run_id = run_id
             self._cancel_event.clear()
+            self._pending_checkpoints = []
             t = threading.Thread(target=self._execute_run_loop, args=(run_id, graph, scope), daemon=True)
             self._active_thread = t
             try:
@@ -423,13 +492,15 @@ class WorkflowEngine:
                     pass
                 raise
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         with self._lock:
             run = self._read_run_locked(run_id)
             if not run:
-                raise ValueError("运行记录不存在")
+                raise RunNotFound("运行记录不存在")
             if self._active_run_id == run_id:
                 self._cancel_event.set()
                 self._append_log_locked(run, "已收到终止信号，正在停止当前步骤…")
@@ -437,10 +508,13 @@ class WorkflowEngine:
             elif run.get("status") in {"paused", "running"}:
                 run["status"] = "canceled"
                 run["paused_step_id"] = ""
+                run["paused_step_ids"] = []
                 self._append_log_locked(run, "工作流已终止")
                 self._write_run_locked(run)
             run["assets"] = self._repo.list_assets(run_id)
-            return copy.deepcopy(run)
+            snap = copy.deepcopy(run)
+        self._notify_run(run_id, snap)
+        return snap
 
     def _append_log_locked(self, run: dict[str, Any], msg: str) -> None:
         clean_msg = redact_secrets(str(msg))
@@ -463,16 +537,36 @@ class WorkflowEngine:
             else:
                 self._append_log_locked(run, msg)
 
-    def _set_step_progress(self, run_id: str, step_id: str, text: str) -> None:
+    def _set_step_progress(
+        self,
+        run_id: str,
+        step_id: str,
+        text: str,
+        *,
+        active_job_id: str | None = None,
+    ) -> None:
+        snap: dict[str, Any] | None = None
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
                 return
-            run["step_states"].setdefault(step_id, {})["progress"] = redact_secrets(str(text))
+            state = run["step_states"].setdefault(step_id, {})
+            state["progress"] = redact_secrets(str(text))
+            state.pop("progress_preparing", None)
+            if active_job_id is not None:
+                if active_job_id:
+                    state["active_job_id"] = str(active_job_id)
+                else:
+                    state.pop("active_job_id", None)
             try:
                 self._write_run_locked(run)
+                if callable(self.on_run_change):
+                    run["assets"] = self._repo.list_assets(run_id)
+                    snap = copy.deepcopy(run)
             except FileNotFoundError:
                 pass
+        if snap is not None:
+            self._notify_run(run_id, snap)
 
     def _get_step_scene_jobs(self, run_id: str, step_id: str) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -482,7 +576,16 @@ class WorkflowEngine:
             jobs = (run.get("step_states", {}).get(step_id) or {}).get("scene_jobs")
             return copy.deepcopy(jobs) if isinstance(jobs, dict) else {}
 
-    def _record_step_scene_job(self, run_id: str, step_id: str, scene_key: str, entry: dict[str, Any]) -> bool:
+    def _record_step_scene_job(
+        self,
+        run_id: str,
+        step_id: str,
+        scene_key: str,
+        entry: dict[str, Any],
+        *,
+        partial_output: dict[str, Any] | None = None,
+    ) -> bool:
+        snap: dict[str, Any] | None = None
         with self._lock:
             run = self._read_run_locked(run_id, sync_shots=False)
             if not run:
@@ -493,15 +596,24 @@ class WorkflowEngine:
                 scene_jobs = {}
                 state["scene_jobs"] = scene_jobs
             scene_jobs[scene_key] = dict(entry)
+            if partial_output is not None:
+                state["output"] = copy.deepcopy(partial_output)
             try:
                 self._write_run_locked(run)
+                if callable(self.on_run_change):
+                    run["assets"] = self._repo.list_assets(run_id)
+                    snap = copy.deepcopy(run)
             except FileNotFoundError:
                 return False
-            return True
+        if snap is not None:
+            self._notify_run(run_id, snap)
+        return True
 
     def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future) -> None:
         state = run["step_states"][step["id"]]
         state["finished_at"] = int(time.time())
+        state.pop("active_job_id", None)
+        state.pop("progress_preparing", None)
         try:
             output = task.result()
         except Exception as exc:
@@ -517,15 +629,26 @@ class WorkflowEngine:
             return
         state.update(status="done", output=output, progress="已完成", error="")
         state.pop("scene_jobs", None)
+        state.pop("stale", None)
         if self.harness_store and step["type"] in SHOT_LISTS:
             stamp_shots(state, step["type"], replace=True)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
-        if step.get("pause_after") and not run["pause_reason"]:
-            run["pause_reason"] = f"已在「{step['name']}」后暂停，请检查或编辑结果后继续"
-            run["paused_step_id"] = step["id"]
+        if step.get("pause_after") and step["id"] not in self._pending_checkpoints:
+            self._pending_checkpoints.append(step["id"])
 
     def _finish_execution(self, run: dict[str, Any], scope: set[str], graph: WorkflowGraph) -> None:
-        message = finish_execution_state(run, scope, graph, canceled=self._cancel_event.is_set())
+        message = finish_execution_state(
+            run,
+            scope,
+            graph,
+            canceled=self._cancel_event.is_set(),
+            paused_step_ids=self._pending_checkpoints,
+        )
+        # Step errors were already logged individually when they failed; keep scheduler-level errors (blocked/pending).
+        if run["status"] == "error" and any(
+            st.get("status") == "error" for st in run["step_states"].values()
+        ):
+            return
         self._append_log_locked(run, message)
 
     def _execute_run_loop(self, run_id: str, graph: WorkflowGraph, scope: set[str]) -> None:
@@ -533,6 +656,8 @@ class WorkflowEngine:
         try:
             with ThreadPoolExecutor(max_workers=max(1, len(scope)), thread_name_prefix="workflow") as pool:
                 while True:
+                    snap: dict[str, Any] | None = None
+                    finished_now = False
                     with self._lock:
                         run = self._read_run_locked(run_id, sync_shots=False)
                         if not run:
@@ -552,9 +677,15 @@ class WorkflowEngine:
                             waiting = graph.parents[sid] - done
                             if waiting:
                                 states[sid]["progress"] = "等待上游：" + "、".join(sorted(waiting))
-                            elif not run["pause_reason"] and not self._cancel_event.is_set():
+                            elif not self._pending_checkpoints and not self._cancel_event.is_set():
                                 ready.append(step)
-                                states[sid].update(status="running", started_at=int(time.time()), progress="准备中…")
+                                states[sid].pop("active_job_id", None)
+                                states[sid].update(
+                                    status="running",
+                                    started_at=int(time.time()),
+                                    progress="准备中…",
+                                    progress_preparing=True,
+                                )
                                 self._append_log_locked(run, f"执行步骤：{step['name']} ({step['type']})")
                         run["current_step_id"] = next((sid for sid, s in states.items() if s["status"] == "running"), None)
                         if not ready and not in_flight:
@@ -564,30 +695,46 @@ class WorkflowEngine:
                             self._sync_shots_locked(run)
                         except FileNotFoundError:
                             return
+                        if callable(self.on_run_change):
+                            run["assets"] = self._repo.list_assets(run_id)
+                            snap = copy.deepcopy(run)
                         if not ready and not in_flight:
                             self._active_run_id = self._active_thread = None
-                            return
-                        for step in ready:
-                            in_flight[pool.submit(self._run_step, copy.deepcopy(run), step)] = step
+                            self._pending_checkpoints = []
+                            finished_now = True
+                        else:
+                            for step in ready:
+                                in_flight[pool.submit(self._run_step, copy.deepcopy(run), step)] = step
+                    if snap is not None:
+                        self._notify_run(run_id, snap)
+                    if finished_now:
+                        return
                     wait(in_flight, return_when=FIRST_COMPLETED)
         except Exception as exc:
+            err_snap: dict[str, Any] | None = None
             with self._lock:
                 run = self._read_run_locked(run_id, sync_shots=False)
                 if run:
                     message = redact_secrets(f"工作流调度失败：{exc}")
-                    run.update(status="error", error=message, current_step_id=None, paused_step_id="")
+                    run.update(status="error", error=message, current_step_id=None, paused_step_id="", paused_step_ids=[])
                     for state in run["step_states"].values():
                         if state["status"] == "running":
                             state.update(status="error", error=message, finished_at=int(time.time()))
                     self._append_log_locked(run, message)
                     try:
                         self._write_run_locked(run)
+                        if callable(self.on_run_change):
+                            run["assets"] = self._repo.list_assets(run_id)
+                            err_snap = copy.deepcopy(run)
                     except FileNotFoundError:
                         pass
+            if err_snap is not None:
+                self._notify_run(run_id, err_snap)
         finally:
             with self._lock:
                 if self._active_thread is threading.current_thread():
                     self._active_run_id = self._active_thread = None
+                    self._pending_checkpoints = []
 
     # ── step dispatch delegates ───────────────────────────────────────
 

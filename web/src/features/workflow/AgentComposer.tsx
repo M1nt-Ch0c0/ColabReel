@@ -107,21 +107,16 @@ export function AgentComposer({
   const prevCanMenuRef = useRef(canMenuFromText)
   const menuVisible = slashOpen && !commandState.locked && !commandState.previewing
 
-  // Record explicit dismissal synchronously whenever slashOpen transitions true -> false
-  // (e.g. switching to ModelPicker or external close) while '/' remains in the textarea.
-  if (prevSlashOpenRef.current && !slashOpen) {
-    if (canMenuFromText) {
-      dismissedRef.current = true
-    }
-    openedByButtonRef.current = false
-  }
-  prevSlashOpenRef.current = slashOpen
-
   useEffect(() => {
-    if (!slashOpen && canMenuFromText && dismissedRef.current && !dismissed) {
-      setDismissed(true)
+    const wasOpen = prevSlashOpenRef.current
+    prevSlashOpenRef.current = slashOpen
+    if (wasOpen && !slashOpen) {
+      openedByButtonRef.current = false
+      if (canMenuFromText) {
+        setDismissedSync(true)
+      }
     }
-  }, [canMenuFromText, dismissed, slashOpen])
+  }, [canMenuFromText, setDismissedSync, slashOpen])
 
   const dismissSlash = useCallback((restoreFocus = false) => {
     const fromButton = openedByButtonRef.current

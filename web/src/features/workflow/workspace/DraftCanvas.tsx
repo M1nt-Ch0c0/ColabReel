@@ -6,67 +6,90 @@ import { StepIcon } from '../NodeCanvas'
 import { WorkflowBoard } from '../WorkflowBoard'
 import { StepCard } from './StepCard'
 import { useDraftWorkflow } from './useDraftWorkflow'
+import { WorkflowDescription } from './WorkflowDescription'
 import { WorkflowTopic } from './WorkflowTopic'
-import { jumpToSection, type CarriedChat, type Selection } from './workflowTypes'
+import { jumpToSection, type CarriedChat, type OpenRunOptions, type PendingRunAction, type Selection } from './workflowTypes'
 
-export function DraftCanvas({ tpl, draftGen, openRun, commitDraftRun, selection }: {
+export function DraftCanvas({
+  tpl, draftGen, initialDraftId, pendingAction, consumePendingAction,
+  isNavGenCurrent, getExplicitNavSeq, openRun, commitDraftRun, selection,
+}: {
   tpl: WfDef
   draftGen: number
-  openRun: (id: string, handoff?: CarriedChat) => void
+  initialDraftId?: string
+  pendingAction?: PendingRunAction | null
+  consumePendingAction?: () => void
+  isNavGenCurrent?: (gen: number) => boolean
+  getExplicitNavSeq?: () => number
+  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void
   commitDraftRun: (gen: number, run: WfRun) => boolean
   selection: Selection
 }) {
   const {
-    data, wf, topic, setTopic, pending, starting, local,
+    data, wf, topic, setTopic, pending, starting, local, setInlineDirty,
     updateWorkflow, updateStep, remove, addStep, moveStep, start, agentBinding,
-  } = useDraftWorkflow(tpl, draftGen, openRun, commitDraftRun, selection)
+  } = useDraftWorkflow(tpl, draftGen, openRun, commitDraftRun, selection, {
+    initialDraftId,
+    pendingAction,
+    consumePendingAction,
+    isNavGenCurrent,
+    getExplicitNavSeq,
+  })
 
   return (
     <div className="run" inert={starting}>
       <div className="run-head glass">
-        <div className="row between">
+        <div className="run-head-bar">
           <div className="run-title">
-            <h2>{wf.name}</h2>
-            <span className="tag">未保存</span>
-            <span className="dim tabular">{wf.steps.length} 步</span>
+            <div className="run-title-main">
+              <h2>{wf.name}</h2>
+              <span className="tag">{C.workspace.unsavedTag}</span>
+              <span className="dim tabular">{C.workspace.stepCount(wf.steps.length)}</span>
+            </div>
           </div>
-          <span className="grow" />
-          <button
-            className="btn sm ghost"
-            disabled={starting || !wf.steps.length}
-            onClick={() => void start(false)}
-          >
-            {pending === 'save' ? (
-              <>
-                <span className="spinner" />
-                正在保存
-              </>
-            ) : (
-              <>
-                <Save size={13} />
-                {C.board.saveDraft}
-              </>
-            )}
-          </button>
-          <button
-            className="btn sm primary"
-            disabled={starting || !wf.steps.some(s => s.enabled)}
-            onClick={() => void start()}
-          >
-            {pending === 'run' ? (
-              <>
-                <span className="spinner" />
-                正在启动
-              </>
-            ) : (
-              <>
-                <Play size={13} />
-                {C.agent.run.start}
-              </>
-            )}
-          </button>
+          <div className="run-actions">
+            <button
+              className="btn sm ghost"
+              disabled={starting || !wf.steps.length}
+              onClick={() => void start(false)}
+            >
+              {pending === 'save' ? (
+                <>
+                  <span className="spinner" />
+                  {C.workspace.saving}
+                </>
+              ) : (
+                <>
+                  <Save size={13} />
+                  {C.board.saveDraft}
+                </>
+              )}
+            </button>
+            <button
+              className="btn sm primary"
+              disabled={starting || !wf.steps.some(s => s.enabled)}
+              onClick={() => void start()}
+            >
+              {pending === 'run' ? (
+                <>
+                  <span className="spinner" />
+                  {C.workspace.starting}
+                </>
+              ) : (
+                <>
+                  <Play size={13} />
+                  {C.agent.run.start}
+                </>
+              )}
+            </button>
+          </div>
         </div>
-        {wf.description && <p className="dim">{wf.description}</p>}
+        <WorkflowDescription
+          value={wf.description}
+          disabled={starting}
+          onChange={description => updateWorkflow(prev => ({ ...prev, description }))}
+          onDirtyChange={setInlineDirty}
+        />
         <WorkflowTopic value={topic} onChange={setTopic} />
       </div>
 
@@ -106,7 +129,7 @@ export function DraftCanvas({ tpl, draftGen, openRun, commitDraftRun, selection 
       </ul>
 
       <div className="add-step glass">
-        <span className="lbl">添加步骤</span>
+        <span className="lbl">{C.workspace.addStep}</span>
         <div className="chips">
           {data.step_catalog.map(c => (
             <button

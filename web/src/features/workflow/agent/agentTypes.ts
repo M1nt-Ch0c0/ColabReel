@@ -12,6 +12,15 @@ export function unwrapAppliedEditor(result: AppliedEditorResult): { editor: Edit
   return 'editor' in result ? result : { editor: result }
 }
 
+export type PendingRunAction = {
+  exchangeId: string
+  action: AgentRunRequest
+  fingerprint: string
+  editorRevision?: string | null
+}
+export type OpenRunOptions = { auto?: boolean; guard?: () => boolean }
+export type ApplyEditorMeta = { exchangeId?: string; runRequest?: AgentRunRequest | null; forceOverwrite?: boolean }
+
 export interface AgentBinding {
   editor: EditorSnapshot
   /** Backend-issued opaque concurrency token (WfRun.editor_revision). */
@@ -25,12 +34,24 @@ export interface AgentBinding {
   status?: RunStatus
   locked?: boolean
   beforeSend?: () => Promise<boolean>
-  apply: (next: EditorSnapshot, revision: string | null) => Promise<AppliedEditorResult>
+  apply: (next: EditorSnapshot, revision: string | null, meta?: ApplyEditorMeta) => Promise<AppliedEditorResult>
   refresh?: () => Promise<EditorSnapshot | void>
+  getRevision?: () => string | undefined
   getEditorToken?: () => EditorToken
   onShotUpdate?: (update: RunShotUpdate, output?: Record<string, unknown>) => void
-  openRun: (id: string, handoff?: { fromKey: string; exchanges: SavedAgentExchange[] }) => void
-  carriedChat?: { fromKey: string; exchanges: SavedAgentExchange[] } | null
+  openRun: (
+    id: string,
+    handoff?: { fromKey: string; exchanges: SavedAgentExchange[]; pendingAction?: PendingRunAction | null },
+    opts?: OpenRunOptions,
+  ) => void
+  carriedChat?: { fromKey: string; exchanges: SavedAgentExchange[]; pendingAction?: PendingRunAction | null } | null
+  clearCarriedChat?: () => void
+  pendingAction?: PendingRunAction | null
+  consumePendingAction?: () => void
+  isLifecycleCurrent?: () => boolean
+  getNavIntentSeq?: () => number
+  hasDirtyInlineEdit?: () => boolean
+  hasPendingFiles?: () => boolean
   run: (request: AgentRunRequest) => void
 }
 
@@ -52,12 +73,13 @@ export interface ExchangeError {
   reason?: string
   runId?: string
   unsaved?: boolean
+  disconnectedAtSeq?: number
 }
 
 export interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachments' | 'questions'> {
   state: 'working' | 'done' | 'error' | 'stopped' | 'stale'
   attachments?: ChatImage[]
-  command?: AgentCommandCall
+  command?: AgentCommandCall | null
   fresh?: boolean
   staleDismissed?: boolean
   dismissedProposalIds?: string[]
@@ -83,7 +105,12 @@ export interface DetachedTurn {
   status?: RunStatus
   runId?: string
   workspace?: 'image' | 'video'
+  navIntentSeq?: number
 }
+
+export const isHostRecoveredAfterDisconnect = (p: {
+  connected: boolean; hostHealthySeq: number; hostDisconnectWatermark: number; disconnectedAtSeq?: number
+}) => p.connected && p.hostHealthySeq >= (p.disconnectedAtSeq ?? p.hostDisconnectWatermark)
 
 export type TurnPhase =
   | 'idle'
@@ -129,7 +156,7 @@ export function snapshotFingerprint({ workflow, topic }: EditorSnapshot): string
   return JSON.stringify([
     topic,
     workflow.name,
-    workflow.description,
+    workflow.description ?? '',
     workflow.default_topic,
     workflow.variables ?? {},
     workflow.steps,

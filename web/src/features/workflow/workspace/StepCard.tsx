@@ -7,11 +7,12 @@ import { cx } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { expand, instant } from '../../../ui/motion'
 import { Toggle } from '../../../ui/Overlay'
-import { activeStepJob, formatJobProgress, NODE_ICONS, STEP_STATUS } from '../NodeCanvas'
+import { AGENT_COPY as C, STEP_OUTPUT_COPY } from '../agentCopy'
+import { activeStepJob, formatStepLiveProgress, NODE_ICONS, STEP_STATUS } from '../NodeCanvas'
 import { NodeFields, SourceFields } from '../NodeFields'
 import type { DraftFiles, RunAction } from '../WorkflowAssets'
 import { StepOutput } from './StepOutput'
-import type { OutputEditor, StepUpdate } from './workflowTypes'
+import { isStaleStepOutput, partialStepProgress, type OutputEditor, type StepUpdate } from './workflowTypes'
 
 export function StepCard({
   run, step, idx, state, pausedTarget, expandSignal,
@@ -41,10 +42,15 @@ export function StepCard({
   const [open, setOpen] = useState(st === 'error' || st === 'running' || run?.current_step_id === step.id || !!pausedTarget)
   const running = run?.status === 'running'
   const hasOut = state && Object.keys(state.output || {}).length > 0
+  const staleOut = isStaleStepOutput(state)
+  const partialProgress = partialStepProgress(state)
+  const hasPartialCheckpoint = (st === 'error' || st === 'canceled' || st === 'pending') && partialProgress !== null
   const steps = run?.workflow.steps || draft?.steps || []
-  const activeJob = st === 'running' ? activeStepJob(step, appStatus, run?.id) : null
+  const activeJob = st === 'running' ? activeStepJob(step, appStatus, run?.id, state?.active_job_id) : null
   const jobProgress = activeJob?.progress
-  const jobProgressText = formatJobProgress(jobProgress)
+  const liveProgressText = st === 'running'
+    ? formatStepLiveProgress(state?.progress, jobProgress, { preparing: state?.progress_preparing })
+    : (state?.progress || '')
 
   useEffect(() => {
     if (st === 'running' || st === 'error' || run?.current_step_id === step.id || pausedTarget) setOpen(true)
@@ -80,12 +86,12 @@ export function StepCard({
             <b>{step.name}</b>
             <small className="dim">
               {catLabel} · {step.id}
-              {state?.progress ? ` · ${state.progress}` : ''}
-              {jobProgressText ? ` · ${jobProgressText}` : ''}
+              {liveProgressText ? ` · ${liveProgressText}` : ''}
             </small>
           </div>
           <span className="grow" />
-          {step.pause_after && <span className="tag">完成后暂停</span>}
+          {staleOut && <span className="tag warn">{STEP_OUTPUT_COPY.staleTag}</span>}
+          {step.pause_after && <span className="tag">{C.workspace.pauseAfterTag}</span>}
           <span className={cx('tag', st === 'done' ? 'ok' : st === 'running' ? 'run' : st === 'error' ? 'bad' : '')}>
             {STEP_STATUS[st]}
           </span>
@@ -105,7 +111,7 @@ export function StepCard({
                 {st === 'running' && (jobProgress || state?.progress) && (
                   <div className="step-live-progress" role="status">
                     <div className="row between">
-                      <span>{jobProgressText || state?.progress}</span>
+                      <span>{liveProgressText}</span>
                       {activeJob?.gpu && <span className="dim tabular">{activeJob.gpu}</span>}
                     </div>
                     <div className={cx('bar', jobProgress?.pct == null && 'indet')}>
@@ -120,19 +126,20 @@ export function StepCard({
                     value={step.name}
                     disabled={running}
                     onChange={e => onUpdateStep(prev => ({ ...prev, name: e.target.value }))}
-                    aria-label="步骤名"
+                    aria-label={C.workspace.stepNameAria}
                   />
                   <Toggle on={step.enabled} onChange={v => onUpdateStep(prev => ({ ...prev, enabled: v }))}>
-                    启用
+                    {C.workspace.enabled}
                   </Toggle>
                   <Toggle on={step.pause_after} onChange={v => onUpdateStep(prev => ({ ...prev, pause_after: v }))}>
-                    完成后暂停
+                    {C.workspace.pauseAfterTag}
                   </Toggle>
                 </div>
-                <SourceFields step={step} steps={steps} disabled={running} onUpdateStep={onUpdateStep} />
+                <SourceFields step={step} steps={steps} run={run} disabled={running} onUpdateStep={onUpdateStep} />
                 <NodeFields
                   run={run}
                   step={step}
+                  steps={steps}
                   disabled={running}
                   onUpdateStep={onUpdateStep}
                   local={local}
@@ -147,33 +154,43 @@ export function StepCard({
                       <button
                         className="btn sm"
                         disabled={running}
-                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.()), '只跑这一步')}
+                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.()), hasPartialCheckpoint ? C.board.resumeStep : C.workspace.runOnlyThisStep)}
                       >
                         <RotateCcw size={13} />
-                        只跑这一步
+                        {hasPartialCheckpoint ? C.board.resumeStep : C.workspace.runOnlyThisStep}
                       </button>
                       <button
                         className="btn sm"
                         disabled={running}
-                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, false, getRevision?.()), '从这一步往后跑')}
+                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, false, getRevision?.()), hasPartialCheckpoint ? C.board.resumeFromHere : C.workspace.runFromHereToast)}
                       >
                         <Play size={13} />
-                        从这里往后跑
+                        {hasPartialCheckpoint ? C.board.resumeFromHere : C.workspace.runFromHere}
                       </button>
+                      {hasPartialCheckpoint && (
+                        <button
+                          className="btn sm ghost"
+                          disabled={running}
+                          onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.(), true), C.board.restartStep)}
+                        >
+                          <RotateCcw size={13} />
+                          {C.board.restartStep}
+                        </button>
+                      )}
                     </>
                   )}
                   <span className="grow" />
-                  <button className="iconbtn sm" disabled={running || idx === 0} onClick={() => onMove(-1)} aria-label="上移">
+                  <button className="iconbtn sm" disabled={running || idx === 0} onClick={() => onMove(-1)} aria-label={C.workspace.moveUpAria}>
                     <ArrowUp size={14} />
                   </button>
-                  <button className="iconbtn sm" disabled={running || idx === steps.length - 1} onClick={() => onMove(1)} aria-label="下移">
+                  <button className="iconbtn sm" disabled={running || idx === steps.length - 1} onClick={() => onMove(1)} aria-label={C.workspace.moveDownAria}>
                     <ArrowDown size={14} />
                   </button>
                   <button
                     className="iconbtn sm"
                     disabled={running || (!!run && steps.length === 1)}
                     onClick={onRemove}
-                    aria-label="删除步骤"
+                    aria-label={C.workspace.deleteStepAria}
                   >
                     <Trash2 size={14} />
                   </button>

@@ -139,7 +139,11 @@ def clear_cache(worker: Any) -> None:
     cache = worker._CACHE
     worker._clear_last_exception()
     layout = cache.pop("h3_layout", None)
+    plan_obj = cache.get("plan")
+    image_layout = plan_obj.pop("layout", None) if isinstance(plan_obj, dict) else None
+    clear_reason = cache.pop("_clear_reason", None)
     stray_spool = cache.pop("h3_spool", None)
+    spool_lock_fd = cache.pop("h3_spool_lock_fd", None)
     h3_owner_flag = bool(cache.pop("h3_owner", False))
     key_str = str(cache.get("key") or "")
     # Detect H3 v2 ownership explicitly (including partial preparation before Layout commit).
@@ -154,6 +158,13 @@ def clear_cache(worker: Any) -> None:
                 print(f"H3 执行环境释放异常（{type(exc).__name__}），清除整条管线", flush=True)
             del layout
 
+        if image_layout is not None:
+            try:
+                image_layout.close(discard=True)
+            except (RuntimeError, AttributeError, OSError) as exc:
+                print(f"图像显存布局释放异常（{type(exc).__name__}），清除整条管线", flush=True)
+            del image_layout
+
         try:
             import torch
         except ImportError:
@@ -161,7 +172,7 @@ def clear_cache(worker: Any) -> None:
 
         had_cached = (cache.get("pipe") is not None) or (cache.get("manager") is not None)
         if had_cached:
-            print("切换模型/工作流，释放旧显存…", flush=True)
+            print(clear_reason or "切换模型/工作流，释放旧显存…", flush=True)
             pipe = cache.get("pipe")
             manager = cache.get("manager")
             discard_image = (cache.get("plan") or {}).get("adapter") == "image_v2"
@@ -262,6 +273,11 @@ def clear_cache(worker: Any) -> None:
     finally:
         if stray_spool is not None:
             shutil.rmtree(stray_spool, ignore_errors=True)
+        if isinstance(spool_lock_fd, int):
+            try:
+                os.close(spool_lock_fd)
+            except OSError:
+                pass
         offload_root = worker.Path("/content/offload_cache")
         if offload_root.exists():
             shutil.rmtree(offload_root, ignore_errors=True)

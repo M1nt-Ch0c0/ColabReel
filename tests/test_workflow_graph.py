@@ -347,18 +347,26 @@ def test_generation_steps_enqueue_held_only_with_independent_endpoints(engine):
 
 
 def test_concurrent_prompt_steps_write_distinct_chat_histories(tmp_path, monkeypatch):
-    # Exercise the real workflow, provider routing, turn registration and persisted histories.
-    # Only the provider response is substituted, with a barrier before either turn returns.
+    # Exercise the real workflow, pure-DSH turn routing, turn registration and persisted histories.
     with local_runtime(tmp_path) as runtime:
-        runtime.studio.llm.save(kind="openai", name="test", base_url_value="http://127.0.0.1:1/v1",
-                                api_key="fixture", models=["test"])
         writing = threading.Barrier(3, timeout=5)
         release = threading.Event()
-        def chat(provider, model, messages, **kwargs):
+
+        def fake_run_turn(editor, session_id, turn_id, prompt, prior, emit, cancel, **kwargs):
             writing.wait()
             assert release.wait(5)
-            return messages[-1]["content"]
-        monkeypatch.setattr("draw_studio.generation.studio.chat", chat)
+            # Extract the user step prompt (between title line and 写作要求).
+            body = prompt.split("\n\n写作要求\n", 1)[0].split("\n\n", 1)[-1]
+            return body
+
+        monkeypatch.setattr(runtime.dsh, "enabled", True)
+        monkeypatch.setattr(type(runtime.dsh), "connected", property(lambda self: True))
+        monkeypatch.setattr(
+            runtime.dsh,
+            "status",
+            lambda wait=False: {"routable": True, "default_model": {"provider": "openai", "model": "test"}},
+        )
+        monkeypatch.setattr(runtime.dsh, "run_turn", fake_run_turn)
         engine = runtime.workflows
         rid = create(engine, *(node(sid, "llm_script", instruction=sid, output_format="text") for sid in ("a", "b")))
         engine.start_run(rid)

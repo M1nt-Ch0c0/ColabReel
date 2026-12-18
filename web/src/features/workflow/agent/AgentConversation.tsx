@@ -25,6 +25,8 @@ export interface AgentConversationProps {
   activeToken: string
   dsh: DshStatus | null
   connected: boolean
+  hostHealthySeq: number
+  hostDisconnectWatermark: number
   retryingConnect: boolean
   autoConfirmEnabled: boolean
   conversationReady: boolean
@@ -94,6 +96,7 @@ export interface AgentConversationProps {
     onAmend: (id: string, patch: Partial<Exchange>) => void
     onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
     onErrorAction: (action: ErrorAction, item: Exchange) => void
+    onApplyRecoveredEditor: (item: Exchange, forceOverwrite?: boolean) => Promise<void>
     onRunAction: (action: AgentRunRequest) => void
     onOpenRun: (runId: string) => void
     onCancelPending: () => void
@@ -106,6 +109,7 @@ export interface AgentConversationProps {
 
 export function AgentConversation({
   binding, step, selectedShot, preview, activeKey, activeToken, dsh, connected,
+  hostHealthySeq, hostDisconnectWatermark,
   retryingConnect, autoConfirmEnabled, conversationReady, displayExchanges, displayOperations,
   opLayout, carriedIdSet, emptyHeading, choices, helpNote, commands, commandState,
   locked, busy, stopping, syncStalled, pending, drawerOpen, clearConfirm, scopeResolveError,
@@ -150,7 +154,7 @@ export function AgentConversation({
               <button type="button" className="btn sm ghost" onClick={actions.onExitPreview}>
                 {chat.session.backToCurrent}
               </button>
-              {preview.session.run_id && (
+              {preview.session.run_id && preview.session.run_id !== binding.runId && (
                 <button type="button" className="btn sm primary" onClick={() => actions.onOpenAndContinue(preview.session)}>
                   {chat.session.openAndContinue}
                 </button>
@@ -183,6 +187,8 @@ export function AgentConversation({
               preview={preview}
               dsh={dsh}
               connected={connected}
+              hostHealthySeq={hostHealthySeq}
+              hostDisconnectWatermark={hostDisconnectWatermark}
               retryingConnect={retryingConnect}
               emptyHeading={emptyHeading}
               choices={choices}
@@ -208,6 +214,7 @@ export function AgentConversation({
               onAmend={actions.onAmend}
               onResend={actions.onResend}
               onErrorAction={actions.onErrorAction}
+              onApplyRecoveredEditor={actions.onApplyRecoveredEditor}
               onRunAction={actions.onRunAction}
               onOpenRun={actions.onOpenRun}
             />

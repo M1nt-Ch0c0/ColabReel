@@ -237,11 +237,13 @@ class StartRunInput(StrictRequest):
     single_step: bool = False
     draft_only: bool = False
     if_revision: str | None = None
+    clear_checkpoint: bool = False
 
 
 class RetryStepInput(StrictRequest):
     single_step: bool = False
     if_revision: str | None = None
+    clear_checkpoint: bool = False
 
 
 class OutputPatchInput(StrictRequest):

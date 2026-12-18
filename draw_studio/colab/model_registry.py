@@ -6,6 +6,7 @@ a flat top-level ``model_registry`` module on remote Colab GPU kernels.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 
 QWEN21_FAMILY = "Qwen-Image 2.1"
@@ -39,10 +40,12 @@ class ModelSpec:
     expose_repo: bool = False
     loader_capabilities: tuple[str, ...] = ()
 
-    def to_catalog_entry(self) -> dict[str, str]:
-        entry = {"id": self.id, "label": self.label, "hint": self.hint}
+    def to_catalog_entry(self) -> dict[str, Any]:
+        entry: dict[str, Any] = {"id": self.id, "label": self.label, "hint": self.hint}
         if self.expose_repo:
             entry["repo"] = self.repo
+        if "gguf" in self.loader_capabilities:
+            entry["supports_gguf"] = True
         return entry
 
 
@@ -156,6 +159,22 @@ def resolve_model_spec(raw: str | None, *, mode: str | None = None) -> ModelSpec
     return _ALIAS_INDEX.get((mode, clean.lower()))
 
 
+def model_engine(raw: str | None, *, mode: str = "image") -> str | None:
+    """Derive the canonical inference engine ('diffusers' or 'comfyui') from model_registry SSOT."""
+    clean = str(raw or "").strip()
+    if not clean:
+        return None
+    if mode == "image" and clean.lower().startswith("comfyui:"):
+        return "comfyui"
+    spec = resolve_model_spec(clean, mode=mode)
+    if spec is not None:
+        if "comfyui" in spec.loader_capabilities:
+            return "comfyui"
+        if "diffusers" in spec.loader_capabilities:
+            return "diffusers"
+    return None
+
+
 def canonical_video_model_id(raw: str | None) -> str:
     clean = str(raw or "").strip().strip("/")
     if not clean:
@@ -172,6 +191,6 @@ def resolve_video_repo(raw: str | None) -> str:
     return spec.repo if spec is not None else clean
 
 
-def catalog_entries(mode: str) -> list[dict[str, str]]:
+def catalog_entries(mode: str) -> list[dict[str, Any]]:
     specs = IMAGE_MODEL_SPECS if mode == "image" else VIDEO_MODEL_SPECS
     return [spec.to_catalog_entry() for spec in specs]

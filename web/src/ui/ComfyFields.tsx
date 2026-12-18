@@ -30,6 +30,9 @@ export function ComfyFields({ draft, patch }: {
       </Field>
     )
   }
+  const activeTemplate = cfg.comfy.templates.find(x => x.id === draft.comfyTemplate) ?? cfg.comfy.templates[0]
+  const defaultSampler = activeTemplate?.defaults.sampler ?? cfg.comfy.samplers[0] ?? 'euler'
+  const defaultScheduler = activeTemplate?.defaults.scheduler ?? cfg.comfy.schedulers[0] ?? 'simple'
   return <>
       <Field label="架构模板"><select value={draft.comfyTemplate} onChange={e => onTemplate(e.target.value)}>{cfg.comfy.templates.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
       {link('comfyDiff', '扩散模型（Diffusion / UNET）', '粘贴 HF 文件链接，支持 safetensors / NVFP4 / FP8 / GGUF')}
@@ -51,8 +54,8 @@ export function ComfyFields({ draft, patch }: {
         />
       </Field>
       <div className="chips">
-        <button type="button" className="chip" onClick={() => patch({ steps: 35, cfg: 5, comfySampler: 'euler', comfyScheduler: 'simple' })}>35 步精细 · CFG 5</button>
-        <button type="button" className="chip" onClick={() => patch({ steps: 8, cfg: 1, comfySampler: 'euler', comfyScheduler: 'simple' })}>8 步 Turbo · CFG 1</button>
+        <button type="button" className="chip" onClick={() => patch({ steps: 35, cfg: 5, comfySampler: defaultSampler, comfyScheduler: defaultScheduler })}>35 步精细 · CFG 5</button>
+        <button type="button" className="chip" onClick={() => patch({ steps: 8, cfg: 1, comfySampler: defaultSampler, comfyScheduler: defaultScheduler })}>8 步 Turbo · CFG 1</button>
       </div>
   </>
 }

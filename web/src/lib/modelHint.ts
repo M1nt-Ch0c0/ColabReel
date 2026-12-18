@@ -1,21 +1,61 @@
+import { GENERATED_IMAGE_MODELS } from '../api/generatedCatalog'
 import type { ModelInfo } from '../api/types'
 import { isRepositoryId, parseModelRepository } from './hfLinks'
 
+const BUILTIN_IDS_SAMPLE = GENERATED_IMAGE_MODELS.map(m => m.id).join(' / ')
+const DEFAULT_IMAGE_INFO = GENERATED_IMAGE_MODELS[0]
+
 export const DIFFUSERS_MODEL_PLACEHOLDER = 'owner/repo、HF 仓库链接或内置简称'
 export const DIFFUSERS_MODEL_GUIDE =
-  '填 Hugging Face 仓库 ID（owner/repo，如 black-forest-labs/FLUX.1-dev）、仓库链接，或内置简称（qwen-2.1-bf16 / qwen-2.1-q5 / flux2-dev）；整套参数可在顶部「参数预设」一键切换。'
+  `填 Hugging Face 仓库 ID（owner/repo，如 black-forest-labs/FLUX.1-dev）、仓库链接，或内置简称（${BUILTIN_IDS_SAMPLE}）；整套参数可在顶部「参数预设」一键切换。`
 export const DIFFUSERS_NODE_GUIDE =
-  '填 Hugging Face 仓库 ID（owner/repo）、仓库链接，或内置简称（如 qwen-2.1-bf16 / flux2-dev）。'
+  `填 Hugging Face 仓库 ID（owner/repo）、仓库链接，或内置简称（如 ${GENERATED_IMAGE_MODELS.slice(0, 2).map(m => m.id).join(' / ')}）。`
 
 export interface ModelFeedback {
   readonly text: string
   readonly warn?: boolean
 }
 
-export function describeDiffusersModel(raw: string, builtins: readonly ModelInfo[] = []): ModelFeedback {
+export interface ModelSuggestionOption {
+  readonly id: string
+  readonly label?: string
+}
+
+export function supportsGgufModel(raw: string, builtins?: readonly ModelInfo[]): boolean {
+  const id = raw.trim()
+  if (!id) return false
+  const catalog = builtins && builtins.length > 0 && builtins.some(m => m.supports_gguf !== undefined)
+    ? builtins
+    : GENERATED_IMAGE_MODELS
+  return Boolean(catalog.find(m => m.id === id)?.supports_gguf)
+}
+
+export function dedupeImageModelOptions(
+  builtins?: readonly Pick<ModelInfo, 'id' | 'label'>[],
+  recent?: readonly string[],
+): ModelSuggestionOption[] {
+  const seen = new Set<string>()
+  const out: ModelSuggestionOption[] = []
+  for (const m of builtins || []) {
+    const id = m.id.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, label: m.label })
+  }
+  for (const raw of recent || []) {
+    const id = raw.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id })
+  }
+  return out
+}
+
+export function describeDiffusersModel(raw: string, builtins: readonly ModelInfo[] = GENERATED_IMAGE_MODELS): ModelFeedback {
   const value = raw.trim()
   if (!value) {
-    return { text: '留空默认使用 qwen-2.1-bf16（Qwen-Image-2.1 · BF16）。' }
+    const def = builtins[0] ?? DEFAULT_IMAGE_INFO
+    return { text: def ? `留空默认使用 ${def.id}（${def.label}）。` : '留空使用默认生图模型。' }
   }
   const matched = builtins.find(m => m.id === value)
   if (matched) {

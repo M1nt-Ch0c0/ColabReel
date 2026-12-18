@@ -1,44 +1,75 @@
+import {
+  GENERATED_IMAGE_SIZES,
+  GENERATED_VIDEO_FRAME_ALIGNMENT,
+  GENERATED_VIDEO_FRAME_PRESETS,
+} from '../api/generatedCatalog'
 import type { Limits, VideoWorkflow, VideoWorkflowInfo } from '../api/types'
 import { cx } from '../lib/util'
 import { Field, Seg, Slider } from './Overlay'
 
-interface SizePreset {
+export interface SizePreset {
   readonly label: string
   readonly width: number
   readonly height: number
   readonly matchRatio: boolean
 }
 
-const IMAGE_SIZES: readonly SizePreset[] = [
-  { label: '1:1', width: 1024, height: 1024, matchRatio: true },
-  { label: '2:3', width: 768, height: 1152, matchRatio: true },
-  { label: '3:2', width: 1152, height: 768, matchRatio: true },
-  { label: '3:4', width: 896, height: 1152, matchRatio: true },
-  { label: '4:3', width: 1152, height: 896, matchRatio: true },
-  { label: '9:16', width: 768, height: 1344, matchRatio: true },
-  { label: '16:9', width: 1344, height: 768, matchRatio: true },
-  { label: '2:3 高清', width: 1024, height: 1536, matchRatio: false },
-  { label: '3:2 高清', width: 1536, height: 1024, matchRatio: false },
-]
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a), y = Math.abs(b)
+  while (y) { const t = x % y; x = y; y = t }
+  return x || 1
+}
 
-const VIDEO_SIZES: readonly SizePreset[] = [
+function buildSizePresets(rows: readonly { label: string; width: number; height: number }[]): readonly SizePreset[] {
+  const seenRatios = new Set<string>()
+  return rows.map(row => {
+    const g = gcd(row.width, row.height)
+    const ratioKey = `${row.width / g}:${row.height / g}`
+    const matchRatio = !seenRatios.has(ratioKey)
+    seenRatios.add(ratioKey)
+    return { ...row, matchRatio }
+  })
+}
+
+export const IMAGE_SIZES: readonly SizePreset[] = buildSizePresets(GENERATED_IMAGE_SIZES)
+
+export const VIDEO_SIZES: readonly SizePreset[] = [
   { label: '16:9 横', width: 1280, height: 768, matchRatio: true },
   { label: '9:16 竖', width: 768, height: 1280, matchRatio: true },
   { label: '1:1', width: 768, height: 768, matchRatio: true },
   { label: '预览', width: 512, height: 768, matchRatio: false },
 ]
 
-const FRAMES: readonly [number, string][] = [[124, '5 秒'], [175, '7 秒'], [243, '10 秒'], [345, '14 秒']]
+export const VIDEO_FPS = GENERATED_VIDEO_FRAME_ALIGNMENT.fps
+
+export function alignVideoFrames(n: number, framesMin: number, framesMax: number): number {
+  const { step, offset } = GENERATED_VIDEO_FRAME_ALIGNMENT
+  const minAligned = offset + step * Math.ceil((framesMin - offset) / step)
+  const maxAligned = offset + step * Math.floor((framesMax - offset) / step)
+  const clamped = Math.min(maxAligned, Math.max(minAligned, Math.round(n)))
+  return Math.min(maxAligned, Math.max(minAligned, offset + step * Math.ceil((clamped - offset) / step)))
+}
+
+export function videoWindowSeconds(frames: number, maxFrames: number): number {
+  const { step, offset, fps } = GENERATED_VIDEO_FRAME_ALIGNMENT
+  const aligned = offset + step * Math.ceil((Math.min(frames, maxFrames) - offset) / step)
+  return aligned / fps
+}
+
+export function resolveActiveSizePresetIndex(presets: readonly SizePreset[], width: number, height: number): number {
+  const exactIndex = presets.findIndex(p => width === p.width && height === p.height)
+  if (exactIndex >= 0) return exactIndex
+  if (width > 0 && height > 0) {
+    return presets.findIndex(p => p.matchRatio && width * p.height === height * p.width)
+  }
+  return -1
+}
 
 export function SizePresets({ video, width, height, change }: {
   video: boolean; width: number; height: number; change: (width: number, height: number) => void
 }) {
   const presets = video ? VIDEO_SIZES : IMAGE_SIZES
-  const exactIndex = presets.findIndex(p => width === p.width && height === p.height)
-  const ratioIndex = exactIndex < 0 && width > 0 && height > 0
-    ? presets.findIndex(p => p.matchRatio && width * p.height === height * p.width)
-    : -1
-  const activeIndex = exactIndex >= 0 ? exactIndex : ratioIndex
+  const activeIndex = resolveActiveSizePresetIndex(presets, width, height)
   return <div className="chips" role="group" aria-label="画幅">
     {presets.map((p, idx) => {
       const on = idx === activeIndex
@@ -74,10 +105,10 @@ export function VideoModes({ options, value, change }: {
 export function FramePresets({ value, change, hint }: { value: number; change: (frames: number) => void; hint?: string }) {
   return <fieldset className="video-options">
     <legend><span className="block-h">时长
-      {!FRAMES.some(([n]) => n === value) && <small>当前 {value} 帧 · 约 {(value / 24).toFixed(1)} 秒</small>}
+      {!GENERATED_VIDEO_FRAME_PRESETS.some(p => p.frames === value) && <small>当前 {value} 帧 · 约 {(value / VIDEO_FPS).toFixed(1)} 秒</small>}
     </span></legend>
-    <div className="video-duration-options">{FRAMES.map(([n, label]) => <button key={n} type="button"
-      aria-pressed={value === n} onClick={() => change(n)}><span>{label}</span><small>{n} 帧</small></button>)}</div>
+    <div className="video-duration-options">{GENERATED_VIDEO_FRAME_PRESETS.map(p => <button key={p.frames} type="button"
+      aria-pressed={value === p.frames} onClick={() => change(p.frames)}><span>{p.label}</span><small>{p.frames} 帧</small></button>)}</div>
     {hint && <p className="help">{hint}</p>}
   </fieldset>
 }

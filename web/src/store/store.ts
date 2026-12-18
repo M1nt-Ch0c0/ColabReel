@@ -1,20 +1,39 @@
 import type { GalleryFilter } from '../features/library/gallery'
-// 全局状态。服务端数据以轮询为准，本地只保留草稿、视图偏好和弹层。
+import { workflowLink } from '../features/workflow/workspace/workflowNavigation'
+// 全局状态。服务端数据由统一 SSE 实时推送，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError, TransportError } from '../api/client'
+import type { RoundSsePayload, RunSsePayload, StudioSsePayload } from '../api/events'
+import { GENERATED_VIDEO_H3_PRECISIONS } from '../api/generatedCatalog'
 import { canonicalVideoModelId, isRepositoryId, normalizeLoraLink, normalizeVideoModel } from '../lib/hfLinks'
 import { checkLoras, loraCheckKey } from '../lib/loraCheck'
-import { videoOffloadMode } from '../api/types'
+import { supportsGgufModel } from '../lib/modelHint'
+import { normalizeWorkflowRun, videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
-  GrabOptions, H3Precision, LlmState, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowsResponse,
+  GrabOptions, H3Precision, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowActive, WorkflowsResponse,
 } from '../api/types'
 import { LS_KEYS, lsGet, lsSet, migrateLocalStorage, now, requestId, setClockSkew } from '../lib/util'
 import { flushActiveNumericInput } from '../ui/NumericInput'
 
 export interface ToastItem { id: number; text: string; kind: 'ok' | 'err' | ''; undo?: { label: string; fn: () => void } }
 export type Workspace = 'image' | 'video' | 'workflow'
+export type StudioMode = 'image' | 'video'
 export type SheetName = 'settings' | 'library' | 'trash' | 'cleanup' | 'logs' | 'compare' | 'picker' | 'lightbox' | 'mask' | 'crop' | 'clip' | null
+
+export interface ModeDraftParams { width: number; height: number; steps: number; cfg: number; loras: Lora[] }
+export interface StoredDraftPayload extends Partial<Draft> {
+  draftRevision?: string
+  modeDrafts?: Partial<Record<StudioMode, Partial<ModeDraftParams>>>
+  modeRevisions?: Partial<Record<StudioMode, string>>
+}
+
+const DEFAULT_IMAGE_PARAMS: ModeDraftParams = { width: 768, height: 1152, steps: 35, cfg: 5, loras: [] }
+const DEFAULT_VIDEO_PARAMS: ModeDraftParams = { width: 1280, height: 768, steps: 30, cfg: 5, loras: [] }
+const REVISION_RE = /^[a-f0-9]{32}$/
+export const BOOT_HYDRATION_GRACE_MS = 1500
+const VALID_H3_PRECISIONS = new Set<H3Precision>(GENERATED_VIDEO_H3_PRECISIONS.map(item => item.id))
+const SHARED_COMPOSER_FIELDS = new Set<keyof Draft>(['prompt', 'idea', 'negative', 'seed', 'count'])
 
 export interface Draft {
   engine: 'diffusers' | 'comfyui'
@@ -66,13 +85,254 @@ export function comfyPayload(draft: ComfyDraft): ComfyConfig {
   }
 }
 
+function cloneLoras(loras: readonly Lora[] | undefined): Lora[] {
+  if (!Array.isArray(loras)) return []
+  return loras
+    .filter((row): row is Lora => !!row && typeof row === 'object' && typeof row.repo_id === 'string')
+    .map(row => ({ ...row }))
+}
+
+function isValidRevision(rev: unknown): rev is string {
+  return typeof rev === 'string' && REVISION_RE.test(rev)
+}
+
+function defaultVideoPrecision(cfg: Config | null): H3Precision | undefined {
+  const raw = cfg?.defaults.video?.h3_precision
+  return raw && VALID_H3_PRECISIONS.has(raw) ? raw : undefined
+}
+
+function finiteNum(value: unknown, fallback: number, min: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min ? value : fallback
+}
+
+export function modeDefaultsFromConfig(mode: StudioMode, cfg: Config | null): ModeDraftParams {
+  const src = mode === 'video' ? cfg?.defaults.video : cfg?.defaults.image
+  const base = mode === 'video' ? DEFAULT_VIDEO_PARAMS : DEFAULT_IMAGE_PARAMS
+  return {
+    width: finiteNum(src?.width, base.width, 1),
+    height: finiteNum(src?.height, base.height, 1),
+    steps: finiteNum(src?.steps, base.steps, 1),
+    cfg: finiteNum(src?.cfg, base.cfg, 0),
+    loras: [],
+  }
+}
+
+function sanitizeModeParams(raw: Partial<ModeDraftParams> | null | undefined, fallback: ModeDraftParams): ModeDraftParams {
+  return {
+    width: finiteNum(raw?.width, fallback.width, 1),
+    height: finiteNum(raw?.height, fallback.height, 1),
+    steps: finiteNum(raw?.steps, fallback.steps, 1),
+    cfg: finiteNum(raw?.cfg, fallback.cfg, 0),
+    loras: Array.isArray(raw?.loras) ? cloneLoras(raw.loras) : cloneLoras(fallback.loras),
+  }
+}
+
+function hasModeDraftField(p: Partial<Draft> | null | undefined): boolean {
+  if (!p) return false
+  return Object.hasOwn(p, 'width') || Object.hasOwn(p, 'height') || Object.hasOwn(p, 'steps')
+    || Object.hasOwn(p, 'cfg') || Object.hasOwn(p, 'loras')
+}
+
+function pickModeParams(draft: Draft): ModeDraftParams {
+  return { width: draft.width, height: draft.height, steps: draft.steps, cfg: draft.cfg, loras: cloneLoras(draft.loras) }
+}
+
+export interface HydratedDraftState {
+  draft: Draft
+  draftMode: StudioMode
+  modeDrafts: Record<StudioMode, ModeDraftParams | null>
+  modeRevisions: Record<StudioMode, string>
+  draftRevision: string
+  explicitFields: Set<keyof Draft>
+  needsPersist: boolean
+}
+
+export function hydrateInitialDraftState(stored: StoredDraftPayload | null | undefined): HydratedDraftState {
+  const source = stored && typeof stored === 'object' ? stored : {}
+  const { draftRevision: savedRevision, modeDrafts: savedModeDrafts, modeRevisions: savedModeRevisions, ...rawFlat } = source
+  const explicitFields = new Set<keyof Draft>()
+  for (const key of Object.keys(rawFlat) as (keyof Draft)[]) {
+    if (Object.hasOwn(EMPTY_DRAFT, key) && rawFlat[key] !== undefined) explicitFields.add(key)
+  }
+  const hasContainer = !!savedModeDrafts && typeof savedModeDrafts === 'object'
+  const imageModeDraft = hasContainer && savedModeDrafts!.image && typeof savedModeDrafts!.image === 'object'
+    ? sanitizeModeParams(savedModeDrafts!.image, DEFAULT_IMAGE_PARAMS)
+    : !hasContainer && hasModeDraftField(rawFlat)
+      ? sanitizeModeParams(rawFlat, DEFAULT_IMAGE_PARAMS)
+      : null
+  const videoModeDraft = hasContainer && savedModeDrafts!.video && typeof savedModeDrafts!.video === 'object'
+    ? sanitizeModeParams(savedModeDrafts!.video, DEFAULT_VIDEO_PARAMS)
+    : null
+  const activeImage = imageModeDraft ?? DEFAULT_IMAGE_PARAMS
+  const draft: Draft = {
+    ...EMPTY_DRAFT,
+    ...rawFlat,
+    width: activeImage.width,
+    height: activeImage.height,
+    steps: activeImage.steps,
+    cfg: activeImage.cfg,
+    loras: cloneLoras(activeImage.loras),
+  }
+  const imageRev = isValidRevision(savedModeRevisions?.image)
+    ? savedModeRevisions!.image!
+    : isValidRevision(savedRevision) ? savedRevision : requestId()
+  let videoRev = isValidRevision(savedModeRevisions?.video) ? savedModeRevisions!.video! : requestId()
+  if (videoRev === imageRev) videoRev = requestId()
+  return {
+    draft,
+    draftMode: 'image',
+    modeDrafts: { image: imageModeDraft, video: videoModeDraft },
+    modeRevisions: { image: imageRev, video: videoRev },
+    draftRevision: imageRev,
+    explicitFields,
+    needsPersist: imageRev !== savedRevision,
+  }
+}
+
+export function serializeDraftState(state: {
+  draft: Draft
+  draftMode: StudioMode
+  modeDrafts: Record<StudioMode, ModeDraftParams | null>
+  modeRevisions: Record<StudioMode, string>
+  cfg: Config | null
+}): StoredDraftPayload {
+  const imageParams = state.modeDrafts.image
+    ?? (state.draftMode === 'image' ? pickModeParams(state.draft) : modeDefaultsFromConfig('image', state.cfg))
+  const modeDrafts: Partial<Record<StudioMode, ModeDraftParams>> = {}
+  if (state.modeDrafts.image) modeDrafts.image = { ...state.modeDrafts.image, loras: cloneLoras(state.modeDrafts.image.loras) }
+  if (state.modeDrafts.video) modeDrafts.video = { ...state.modeDrafts.video, loras: cloneLoras(state.modeDrafts.video.loras) }
+  return {
+    ...state.draft,
+    width: imageParams.width,
+    height: imageParams.height,
+    steps: imageParams.steps,
+    cfg: imageParams.cfg,
+    loras: cloneLoras(imageParams.loras),
+    draftRevision: state.modeRevisions.image,
+    modeDrafts,
+    modeRevisions: { ...state.modeRevisions },
+  }
+}
+
+export function applyConfigDefaultsToDraft(
+  s: Pick<Store, 'draft' | 'draftMode' | 'modeDrafts'>,
+  cfg: Config,
+  explicit: ReadonlySet<keyof Draft> = explicitDraftFields,
+): Partial<Store> {
+  const nextDraft: Draft = { ...s.draft }
+  let changed = false
+  const apply = <K extends keyof Draft>(key: K, val: Draft[K] | undefined) => {
+    if (!explicit.has(key) && val !== undefined && nextDraft[key] !== val) {
+      nextDraft[key] = val
+      changed = true
+    }
+  }
+  if (!s.modeDrafts[s.draftMode]) {
+    const modeDef = modeDefaultsFromConfig(s.draftMode, cfg)
+    if (
+      nextDraft.width !== modeDef.width || nextDraft.height !== modeDef.height
+      || nextDraft.steps !== modeDef.steps || nextDraft.cfg !== modeDef.cfg
+    ) {
+      Object.assign(nextDraft, { width: modeDef.width, height: modeDef.height, steps: modeDef.steps, cfg: modeDef.cfg })
+      changed = true
+    }
+  }
+  apply('model', cfg.defaults.image?.model || undefined)
+  apply('videoModel', cfg.defaults.video?.model ? canonicalVideoModelId(cfg.defaults.video.model) : undefined)
+  apply('workflow', cfg.defaults.video?.workflow)
+  apply('frames', cfg.defaults.video?.num_frames || undefined)
+  apply('offload', cfg.defaults.video?.offload_mode ? videoOffloadMode(cfg.defaults.video) : undefined)
+  apply('precision', defaultVideoPrecision(cfg))
+  apply('gpu', cfg.defaults.gpu || undefined)
+  return changed ? { cfg, bootError: '', draft: nextDraft } : { cfg, bootError: '' }
+}
+
+export function toRunSummary(run: WfRun): WorkflowActive {
+  const steps = run.workflow.steps
+  const doneSteps = steps.filter(s => ['done', 'skipped'].includes(run.step_states[s.id]?.status)).length
+  let finalRid: string | null = null
+  let bestFinished = -1
+  let bestNum = -1
+  for (const st of Object.values(run.step_states)) {
+    const id = st?.status === 'done' && typeof st.output?.final_round_id === 'string' ? st.output.final_round_id : ''
+    if (!/^\d+$/.test(id)) continue
+    const fin = st.finished_at || 0
+    const num = Number(id)
+    if (fin > bestFinished || (fin === bestFinished && num > bestNum)) {
+      bestFinished = fin
+      bestNum = num
+      finalRid = id
+    }
+  }
+  return {
+    id: run.id,
+    workflow_id: run.workflow.id || '',
+    workflow_name: run.workflow.name,
+    topic: (run.topic || '').slice(0, 120),
+    status: run.status,
+    current_step_id: run.current_step_id ?? null,
+    done_steps: doneSteps,
+    total_steps: steps.length,
+    final_round_id: finalRid,
+    created_at: run.created_at,
+    updated_at: run.updated_at,
+    pause_reason: run.pause_reason,
+    error: run.error,
+  }
+}
+
+export function mergeRunSummary(
+  wfData: WorkflowsResponse | null,
+  summary: WorkflowActive | null | undefined,
+  opts?: { requireNewer?: boolean },
+): WorkflowsResponse | null {
+  if (!wfData || !summary) return wfData
+  const idx = wfData.runs.findIndex(item => item.id === summary.id)
+  if (idx < 0) return wfData
+  const prev = wfData.runs[idx]
+  if (
+    opts?.requireNewer
+    && (
+      summary.updated_at < prev.updated_at
+      || (
+        summary.updated_at === prev.updated_at
+        && summary.status === 'running'
+        && (prev.status !== 'running' || summary.done_steps < prev.done_steps)
+      )
+    )
+  ) {
+    return wfData
+  }
+  const next: WorkflowActive = { ...prev, ...summary }
+  if (
+    prev.status === next.status
+    && prev.done_steps === next.done_steps
+    && prev.total_steps === next.total_steps
+    && prev.workflow_name === next.workflow_name
+    && prev.topic === next.topic
+    && prev.final_round_id === next.final_round_id
+    && prev.current_step_id === next.current_step_id
+    && prev.updated_at === next.updated_at
+    && prev.pause_reason === next.pause_reason
+    && prev.error === next.error
+  ) {
+    return wfData
+  }
+  const runs = wfData.runs.slice()
+  runs[idx] = next
+  return { ...wfData, runs }
+}
+
 interface Store {
   booted: boolean; bootError: string; statusError: string
   cfg: Config | null; status: Status | null; storage: Storage | null
   rounds: Round[]; roundsRev: number
   logSeq: number; logs: string[]
   workspace: Workspace
+  draftMode: StudioMode
   draft: Draft
+  modeDrafts: Record<StudioMode, ModeDraftParams | null>
+  modeRevisions: Record<StudioMode, string>
   draftRevision: string
   sheet: SheetName; sheetArgs: Record<string, unknown>
   viewing: string | null
@@ -82,15 +342,22 @@ interface Store {
   toasts: ToastItem[]
   theme: 'light' | 'dark' | 'system'
   wfData: WorkflowsResponse | null; wfRun: WfRun | null
-  llm: LlmState | null
   dsh: DshStatus | null
+  dshLoaded: boolean
   dshStatusError: string
-  modelSource: 'dsh' | 'legacy' | null
   libraryOpen: boolean
-  loadLlm: () => Promise<void>
+  logsOpen: boolean
+  assistantOpen: boolean
   loadDsh: () => Promise<void>
-  setDshStatus: (next: DshStatus, modelSource?: 'dsh' | 'legacy') => void
+  setDshStatus: (next: DshStatus) => void
+  applyStudioSnapshot: (snap: StudioSsePayload) => void
+  applyRoundEvent: (ev: RoundSsePayload) => void
+  applyRunSseEvent: (ev: RunSsePayload) => void
   setLibraryOpen: (v: boolean) => void
+  setLogsOpen: (v: boolean) => void
+  toggleLogs: () => void
+  setAssistantOpen: (open: boolean) => void
+  toggleAssistant: () => void
   grabPool: string[]; pollRounds: number; pollAllProxies: boolean
   setGrabPool: (pool: string[]) => void
   monitorEndpoint: string
@@ -100,6 +367,7 @@ interface Store {
   refresh: () => Promise<void>
   loadRounds: () => Promise<void>
   setWorkspace: (w: Workspace) => void
+  openWorkflowRun: (runId: string, stepId?: string) => void
   patchDraft: (p: Partial<Draft>, revision?: string) => void
   openSheet: (s: SheetName, args?: Record<string, unknown>) => void
   closeSheet: () => void
@@ -119,12 +387,24 @@ interface Store {
 
 let toastSeq = 1
 let saveTimer = 0
+let logSyncTimer = 0
 const pendingSubmissions = new Set<string>()
 let booting: Promise<void> | null = null
 let statusRequest = 0
 let roundsRequest = 0
+let roundsInFlight: { promise: Promise<boolean>; request: number } | null = null
 let dshRequest = 0
-const initialTheme = document.documentElement.dataset.theme
+const initialTheme = typeof document !== 'undefined' ? document.documentElement.dataset.theme : undefined
+const initialSearch = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams()
+
+function sortRoundsDesc(items: readonly Round[]): Round[] {
+  return [...items].sort((a, b) => {
+    const numA = Number(a.id)
+    const numB = Number(b.id)
+    if (Number.isFinite(numA) && Number.isFinite(numB) && numA !== numB) return numB - numA
+    return (b.mtime ?? 0) - (a.mtime ?? 0)
+  })
+}
 
 export function reconcileRuntimeEndpoint(
   draft: Draft,
@@ -161,20 +441,132 @@ function shouldNotifyError(st: Status, previous: Status | null) {
 
 // 初始状态在模块加载时读取 localStorage，必须先把旧 key 搬过来。
 migrateLocalStorage()
-const { draftRevision: savedRevision, ...savedDraft } = lsGet<Partial<Draft> & { draftRevision?: string }>(LS_KEYS.draft, {}) ?? {}
-const initialRevision = savedRevision && /^[a-f0-9]{32}$/.test(savedRevision) ? savedRevision : requestId()
-if (initialRevision !== savedRevision) lsSet(LS_KEYS.draft, { ...savedDraft, draftRevision: initialRevision })
+const storedDraftRaw = lsGet<StoredDraftPayload>(LS_KEYS.draft, {})
+const initialDraftState = hydrateInitialDraftState(storedDraftRaw)
+const explicitDraftFields = initialDraftState.explicitFields
+if (initialDraftState.needsPersist) {
+  const base = storedDraftRaw && typeof storedDraftRaw === 'object' ? storedDraftRaw : {}
+  lsSet(LS_KEYS.draft, { ...base, draftRevision: initialDraftState.modeRevisions.image, modeRevisions: { ...initialDraftState.modeRevisions } })
+}
 
-export const useStore = create<Store>((set, get) => ({
+export const useStore = create<Store>((set, get) => {
+  const fetchRounds = async (opts?: { targetRev?: number; force?: boolean; reportError?: boolean }): Promise<boolean> => {
+    const targetRev = opts?.targetRev
+    const force = !!opts?.force
+    if (!force && targetRev !== undefined && targetRev === get().roundsRev) return true
+    if (!force && roundsInFlight) {
+      const ok = await roundsInFlight.promise
+      if (!ok || targetRev === undefined || targetRev === get().roundsRev) return ok
+      if (roundsInFlight) return roundsInFlight.promise
+    }
+    const request = ++roundsRequest
+    const promise = (async (): Promise<boolean> => {
+      try {
+        const r = await api.rounds()
+        if (request !== roundsRequest) return false
+        set(s => {
+          const idSet = new Set(r.rounds.map(item => item.id))
+          const viewing = s.viewing && idSet.has(s.viewing) ? s.viewing : null
+          const selected = s.selected.filter(id => idSet.has(id))
+          return { rounds: r.rounds, roundsRev: r.rev, viewing, selected }
+        })
+        return true
+      } catch (err) {
+        if (opts?.reportError && !(err instanceof ApiError && err.status === 401)) {
+          get().toast(err instanceof Error ? err.message : '加载作品库失败', 'err')
+        }
+        return false
+      } finally {
+        if (roundsInFlight?.request === request) roundsInFlight = null
+      }
+    })()
+    roundsInFlight = { promise, request }
+    return promise
+  }
+
+  const commitStatus = (st: Status, opts: { syncRounds: boolean; applyLogs: boolean }) => {
+    const prevStatus = get().status
+    const prevActive = prevStatus?.workflow_active
+    const notifyError = shouldNotifyError(st, prevStatus)
+    setClockSkew(st.server_time)
+    const incomingLogs = opts.applyLogs && Array.isArray(st.logs) ? st.logs : []
+    const logs = incomingLogs.length ? [...get().logs, ...incomingLogs].slice(-600) : get().logs
+    const nextLogSeq = opts.applyLogs ? st.log_seq : get().logSeq
+    set(s => {
+      const wfData = mergeRunSummary(s.wfData, st.workflow_active, { requireNewer: true })
+      return {
+        status: { ...st, logs: incomingLogs },
+        logs,
+        logSeq: nextLogSeq,
+        bootError: '',
+        statusError: '',
+        ...(wfData !== s.wfData ? { wfData } : {}),
+      }
+    })
+    if (
+      prevActive?.status === 'running'
+      && st.workflow_active?.id !== prevActive.id
+      && get().wfData
+      && get().wfRun?.id !== prevActive.id
+    ) {
+      void get().loadWf()
+    }
+    const reconciled = reconcileRuntimeEndpoint(get().draft, st, get().cfg)
+    if (reconciled) get().patchDraft(reconciled)
+    if (opts.syncRounds && st.gallery_rev !== get().roundsRev && get().cfg) {
+      void fetchRounds({ targetRev: st.gallery_rev })
+    }
+    if (!opts.applyLogs && st.log_seq > get().logSeq && get().logsOpen) {
+      scheduleLogSync()
+    }
+    if (notifyError) get().toast(st.error, 'err')
+  }
+
+  const runRefresh = async (syncRounds: boolean): Promise<void> => {
+    const request = ++statusRequest
+    try {
+      const st = await api.status(get().logSeq)
+      if (request !== statusRequest) return
+      commitStatus(st, { syncRounds, applyLogs: true })
+    } catch (e) {
+      if (request !== statusRequest || (e instanceof ApiError && e.status === 401)) return
+      const message = e instanceof Error ? e.message : '无法读取工作台状态'
+      set(get().status ? { statusError: message } : { bootError: message })
+    }
+  }
+
+  const scheduleLogSync = (immediate = false) => {
+    if (typeof window === 'undefined') return
+    if (logSyncTimer) {
+      if (!immediate) return
+      window.clearTimeout(logSyncTimer)
+      logSyncTimer = 0
+    }
+    if (immediate) {
+      void runRefresh(false)
+      return
+    }
+    logSyncTimer = window.setTimeout(() => {
+      logSyncTimer = 0
+      if (get().logsOpen && (get().status?.log_seq ?? 0) > get().logSeq) {
+        void runRefresh(false)
+      }
+    }, 250)
+  }
+
+  return {
   booted: false, bootError: '', statusError: '',
   cfg: null, status: null, storage: null,
   rounds: [], roundsRev: -1,
   logSeq: 0, logs: [],
-  workspace: new URLSearchParams(location.search).has('workflow') ? 'workflow' : 'image',
+  workspace: initialSearch.has('workflow') ? 'workflow' : 'image',
+  draftMode: initialDraftState.draftMode,
   submitting: false,
   videoRefBusy: false,
-  draft: { ...EMPTY_DRAFT, ...savedDraft },
-  draftRevision: initialRevision,
+  draft: initialDraftState.draft,
+  modeDrafts: initialDraftState.modeDrafts,
+  modeRevisions: initialDraftState.modeRevisions,
+  draftRevision: initialDraftState.draftRevision,
   sheet: null, sheetArgs: {},
   viewing: null,
   galleryFilter: { kind: '', starred: false, q: '' },
@@ -183,35 +575,106 @@ export const useStore = create<Store>((set, get) => ({
   toasts: [],
   theme: initialTheme === 'light' || initialTheme === 'dark' ? initialTheme : 'system',
   wfData: null, wfRun: null,
-  llm: null,
   dsh: null,
+  dshLoaded: false,
   dshStatusError: '',
-  modelSource: null,
   // 作品库默认收起，和旧版一致；展开状态按浏览器记住
   libraryOpen: lsGet<boolean>(LS_KEYS.libopen, false),
-  loadLlm: async () => { try { set({ llm: await api.llm.get() }) } catch (e) { if (!(e instanceof ApiError && e.status === 401)) get().toast(e instanceof Error ? e.message : '加载改写模型失败', 'err') } },
+  logsOpen: false,
+  // 助手抽屉开关跨生图/视频/工作流工作台保持，不落盘 localStorage，刷新默认收起（除非带 ?assistant=open）
+  assistantOpen: initialSearch.get('assistant') === 'open',
   loadDsh: async () => {
     const request = ++dshRequest
     try {
       const next = await api.wf.dsh()
       if (request !== dshRequest) return
-      const prev = get().dsh
-      const changed = !!prev && (
-        prev.connected !== next.connected
-        || prev.default_model?.provider !== next.default_model?.provider
-        || prev.default_model?.model !== next.default_model?.model
-      )
-      get().setDshStatus(next, changed ? 'dsh' : undefined)
+      get().setDshStatus(next)
     } catch (e) {
       if (request !== dshRequest) return
-      set({ dshStatusError: e instanceof ApiError ? `读取失败（HTTP ${e.status}）` : '读取失败，请重试' })
+      set({ dshLoaded: true, dshStatusError: e instanceof ApiError ? `读取失败（HTTP ${e.status}）` : '读取失败，请重试' })
     }
   },
-  setDshStatus: (next, modelSource) => {
+  setDshStatus: next => {
     ++dshRequest
-    set({ dsh: next, dshStatusError: '', modelSource: modelSource ?? get().modelSource })
+    set({ dsh: next, dshLoaded: true, dshStatusError: '' })
+  },
+  applyStudioSnapshot: snap => {
+    ++statusRequest
+    commitStatus({ ...snap, logs: snap.logs ?? [] }, { syncRounds: true, applyLogs: false })
+  },
+  applyRoundEvent: ev => {
+    if (get().roundsRev < 0) return
+    if (ev.action === 'upsert' && ev.round) {
+      const incoming = ev.round
+      set(s => {
+        const exists = s.rounds.some(item => item.id === incoming.id)
+        const nextRounds = exists
+          ? s.rounds.map(item => (item.id === incoming.id ? incoming : item))
+          : sortRoundsDesc([incoming, ...s.rounds])
+        return { rounds: nextRounds, roundsRev: Math.max(s.roundsRev, ev.rev) }
+      })
+      return
+    }
+    if (ev.action === 'delete') {
+      const removed = new Set(ev.round_ids ?? (ev.round_id ? [ev.round_id] : []))
+      if (!removed.size) return
+      set(s => {
+        const nextRounds = s.rounds.filter(item => !removed.has(item.id))
+        const viewing = s.viewing && removed.has(s.viewing) ? null : s.viewing
+        const selected = s.selected.filter(id => !removed.has(id))
+        return { rounds: nextRounds, roundsRev: Math.max(s.roundsRev, ev.rev), viewing, selected }
+      })
+      return
+    }
+    if (ev.action === 'restore' && Array.isArray(ev.rounds)) {
+      const restored = ev.rounds
+      set(s => {
+        const byId = new Map(s.rounds.map(item => [item.id, item]))
+        for (const item of restored) byId.set(item.id, item)
+        return { rounds: sortRoundsDesc([...byId.values()]), roundsRev: Math.max(s.roundsRev, ev.rev) }
+      })
+      return
+    }
+    if (ev.action === 'purge') {
+      set(s => ({ roundsRev: Math.max(s.roundsRev, ev.rev) }))
+      return
+    }
+    void fetchRounds({ targetRev: ev.rev })
+  },
+  applyRunSseEvent: ev => {
+    if (ev.deleted) {
+      const deletedId = ev.id ?? ev.run_id
+      if (!deletedId) return
+      set(s => {
+        if (!s.wfData || !s.wfData.runs.some(item => item.id === deletedId)) return s
+        return { wfData: { ...s.wfData, runs: s.wfData.runs.filter(item => item.id !== deletedId) } }
+      })
+      return
+    }
+    const normalized = normalizeWorkflowRun(ev)
+    const summary = toRunSummary(normalized)
+    set(s => {
+      if (!s.wfData) return s
+      const existing = s.wfData.runs.some(item => item.id === summary.id)
+      if (!existing) {
+        return { wfData: { ...s.wfData, runs: [summary, ...s.wfData.runs] } }
+      }
+      const nextWfData = mergeRunSummary(s.wfData, summary)
+      return nextWfData !== s.wfData ? { wfData: nextWfData } : s
+    })
   },
   setLibraryOpen: v => { lsSet(LS_KEYS.libopen, v); set({ libraryOpen: v }) },
+  setLogsOpen: v => {
+    set(v ? { logsOpen: true, assistantOpen: false } : { logsOpen: false })
+    if (v && (get().status?.log_seq ?? 0) > get().logSeq) scheduleLogSync(true)
+  },
+  toggleLogs: () => {
+    const nextOpen = !get().logsOpen
+    set(nextOpen ? { logsOpen: true, assistantOpen: false } : { logsOpen: false })
+    if (nextOpen && (get().status?.log_seq ?? 0) > get().logSeq) scheduleLogSync(true)
+  },
+  setAssistantOpen: open => set(open ? { assistantOpen: true, logsOpen: false } : { assistantOpen: false }),
+  toggleAssistant: () => set(s => (s.assistantOpen ? { assistantOpen: false } : { assistantOpen: true, logsOpen: false })),
   grabPool: lsGet<string[]>(LS_KEYS.grab, ['A100', 'H100']),
   setGrabPool: pool => { lsSet(LS_KEYS.grab, pool); set({ grabPool: pool }) },
   pollRounds: lsGet<number>(LS_KEYS.rounds, 2),
@@ -224,65 +687,109 @@ export const useStore = create<Store>((set, get) => ({
     booting = (async () => {
       try {
         const cfg = await api.config()
-        set({ cfg, bootError: '' })
-        await get().refresh()
+        set(s => applyConfigDefaultsToDraft(s, cfg))
+        const statusPromise = runRefresh(false)
+        const roundsPromise = fetchRounds()
+        const auxPromise = Promise.allSettled([get().loadDsh()])
+        await statusPromise
         if (!get().status) return
-        set({ booted: true, bootError: '' })
+        const deadline = Date.now() + BOOT_HYDRATION_GRACE_MS
+        const waitBounded = async (work: Promise<unknown>) => {
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) return
+          let timer: number | undefined
+          try {
+            await Promise.race([
+              work,
+              new Promise<void>(resolve => { timer = window.setTimeout(resolve, remaining) }),
+            ])
+          } finally {
+            if (timer !== undefined) window.clearTimeout(timer)
+          }
+        }
+        await waitBounded(Promise.allSettled([roundsPromise, auxPromise]))
         const st = get().status
-        if (st && st.gallery_rev !== get().roundsRev) void get().loadRounds()
-        await Promise.allSettled([get().loadLlm(), get().loadDsh()])
+        if (st && get().roundsRev >= 0 && st.gallery_rev !== get().roundsRev) {
+          await waitBounded(fetchRounds({ targetRev: st.gallery_rev }))
+        }
+        set({ booted: true, bootError: '' })
+        void roundsPromise.then(ok => {
+          const cur = get().status
+          if (ok && cur && cur.gallery_rev !== get().roundsRev) void fetchRounds({ targetRev: cur.gallery_rev })
+        })
       } catch (e) {
         set({ bootError: e instanceof Error ? e.message : '无法连接服务' })
       }
     })().finally(() => { booting = null })
     return booting
   },
-  refresh: async () => {
-    const request = ++statusRequest
-    try {
-      const st = await api.status(get().logSeq)
-      if (request !== statusRequest) return
-      const notifyError = shouldNotifyError(st, get().status)
-      setClockSkew(st.server_time)
-      const logs = st.logs.length ? [...get().logs, ...st.logs].slice(-600) : get().logs
-      const patch: Partial<Store> = { status: st, logs, logSeq: st.log_seq }
-      set({ ...patch, bootError: '', statusError: '' })
-      const reconciled = reconcileRuntimeEndpoint(get().draft, st, get().cfg)
-      if (reconciled) get().patchDraft(reconciled)
-      if (st.gallery_rev !== get().roundsRev && get().cfg) void get().loadRounds()
-      if (notifyError) get().toast(st.error, 'err')
-    } catch (e) {
-      if (request !== statusRequest || (e instanceof ApiError && e.status === 401)) return
-      const message = e instanceof Error ? e.message : '无法读取工作台状态'
-      set(get().status ? { statusError: message } : { bootError: message })
+  refresh: () => runRefresh(true),
+  loadRounds: async () => { await fetchRounds({ force: true, reportError: true }) },
+  setWorkspace: w => {
+    const s = get()
+    if (w === s.workspace) return
+    if (w === 'workflow' || w === s.draftMode) {
+      set({ workspace: w })
+      return
     }
+    const nextParams = s.modeDrafts[w] ?? modeDefaultsFromConfig(w, s.cfg)
+    const nextDraft: Draft = {
+      ...s.draft,
+      width: nextParams.width,
+      height: nextParams.height,
+      steps: nextParams.steps,
+      cfg: nextParams.cfg,
+      loras: cloneLoras(nextParams.loras),
+    }
+    set({ workspace: w, draftMode: w, draft: nextDraft, draftRevision: s.modeRevisions[w] })
   },
-  loadRounds: async () => {
-    const request = ++roundsRequest
-    try {
-      const r = await api.rounds()
-      if (request !== roundsRequest) return
-      set(s => {
-        const idSet = new Set(r.rounds.map(item => item.id))
-        const viewing = s.viewing && idSet.has(s.viewing) ? s.viewing : null
-        const selected = s.selected.filter(id => idSet.has(id))
-        return { rounds: r.rounds, roundsRev: r.rev, viewing, selected }
-      })
-    } catch { /* 轮询会重试 */ }
+  openWorkflowRun: (runId, stepId = '') => {
+    workflowLink(runId, stepId)
+    set({ wfRun: null })
+    get().setWorkspace('workflow')
   },
-  setWorkspace: w => set({ workspace: w }),
   patchDraft: (p, revision) => {
-    const draft = { ...get().draft, ...p }
+    const prev = get()
+    const draft = { ...prev.draft, ...p }
+    if (p.loras) draft.loras = cloneLoras(p.loras)
     if (p.useRef || p.chain) { draft.editMask = null; draft.maskId = null }
     if (Object.hasOwn(p, 'editMask') && !Object.hasOwn(p, 'maskId')) draft.maskId = null
+    if (
+      (Object.hasOwn(p, 'model') || Object.hasOwn(p, 'engine'))
+      && !Object.hasOwn(p, 'ggufRepo')
+      && !Object.hasOwn(p, 'ggufFile')
+      && (draft.engine !== 'diffusers' || !supportsGgufModel(draft.model, prev.cfg?.image_models))
+    ) {
+      draft.ggufRepo = ''
+      draft.ggufFile = ''
+    }
+    for (const key of Object.keys(p) as (keyof Draft)[]) explicitDraftFields.add(key)
     const draftRevision = revision ?? requestId()
-    set({ draft, draftRevision })
-    clearTimeout(saveTimer)
-    const save = () => lsSet(LS_KEYS.draft, { ...draft, draftRevision })
+    const mode = prev.draftMode
+    const otherMode: StudioMode = mode === 'image' ? 'video' : 'image'
+    const modeDrafts = hasModeDraftField(p)
+      ? { ...prev.modeDrafts, [mode]: pickModeParams(draft) }
+      : prev.modeDrafts
+    let otherRev = prev.modeRevisions[otherMode]
+    if ((Object.keys(p) as (keyof Draft)[]).some(k => SHARED_COMPOSER_FIELDS.has(k))) {
+      otherRev = requestId()
+      if (otherRev === draftRevision) otherRev = requestId()
+    }
+    const modeRevisions = { ...prev.modeRevisions, [mode]: draftRevision, [otherMode]: otherRev }
+    set({ draft, draftRevision, modeDrafts, modeRevisions })
+    window.clearTimeout(saveTimer)
+    const save = () => lsSet(LS_KEYS.draft, serializeDraftState(get()))
     if (revision) save()
     else saveTimer = window.setTimeout(save, 300)
   },
-  openSheet: (s, args = {}) => set({ sheet: s, sheetArgs: args }),
+  openSheet: (s, args = {}) => {
+    if (s === 'logs') {
+      set({ sheet: null, sheetArgs: {}, logsOpen: true, assistantOpen: false })
+      if ((get().status?.log_seq ?? 0) > get().logSeq) scheduleLogSync(true)
+      return
+    }
+    set({ sheet: s, sheetArgs: args })
+  },
   closeSheet: () => set({ sheet: null, sheetArgs: {} }),
   toast: (text, kind = '', undo) => {
     const toasts = get().toasts
@@ -326,7 +833,7 @@ export const useStore = create<Store>((set, get) => ({
   generate: async () => {
     flushActiveNumericInput()
     const store = get()
-    const { draft, draftRevision, workspace, status, cfg, toast, promptHist } = store
+    const { draft, draftRevision, workspace, status, cfg, toast } = store
     if (status?.phase === 'stopping') return
     const v = workspace === 'video'
     const refs = status?.references
@@ -390,7 +897,13 @@ export const useStore = create<Store>((set, get) => ({
       p.engine = draft.engine; p.chain = draft.chain; p.has_image = draft.useRef && !draft.chain
       if (draft.editMask) { p.edit_mask = draft.editMask; p.has_image = true }
       if (draft.engine === 'comfyui') p.comfy = comfyPayload(draft)
-      else { p.model = draft.model.trim(); p.custom_transformer_repo = draft.ggufRepo.trim(); p.custom_transformer_file = draft.ggufFile.trim() }
+      else {
+        p.model = draft.model.trim()
+        if (supportsGgufModel(p.model, cfg?.image_models)) {
+          p.custom_transformer_repo = draft.ggufRepo.trim()
+          p.custom_transformer_file = draft.ggufFile.trim()
+        }
+      }
     }
     const submission = `${workspace}/${draftRevision}`
     if (pendingSubmissions.has(submission)) return
@@ -434,7 +947,8 @@ export const useStore = create<Store>((set, get) => ({
         }
       }
       const r = await api.generate(p)
-      const hist = [p.prompt, ...promptHist.filter(h => h !== p.prompt)].slice(0, 15)
+      const latestHist = get().promptHist
+      const hist = [p.prompt, ...latestHist.filter(h => h !== p.prompt)].slice(0, 15)
       lsSet(LS_KEYS.phist, hist); set({ promptHist: hist, viewing: null })
       toast(r.jobs.some(j => j.stage === 'waiting_for_gpu') ? '已预提交，等待算力' : r.jobs.length > 1 ? `已加入队列，${r.jobs.length} 个任务` : '已提交', 'ok')
       await get().refresh()
@@ -445,49 +959,48 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
   applyPreset: p => {
+    const targetMode: StudioMode = p.mode === 'video' ? 'video' : 'image'
+    get().setWorkspace(targetMode)
+    const cur = get().draft
     const d: Partial<Draft> = {
       width: p.width,
       height: p.height,
       steps: p.steps,
       cfg: p.cfg,
-      gpu: p.gpu || get().draft.gpu,
+      gpu: p.gpu || cur.gpu,
       runtimeEndpoint: undefined,
       loras: p.loras ? p.loras.map(row => ({ ...row })) : [],
       editMask: null,
       maskId: null,
     }
     if (p.mode === 'video') {
-      d.videoModel = canonicalVideoModelId(p.model || get().draft.videoModel || 'minimax-h3')
+      d.videoModel = canonicalVideoModelId(p.model || cur.videoModel || 'minimax-h3')
       d.workflow = p.workflow || 't2va'
       d.videoTask = p.video_task || 'images'
       d.frames = p.num_frames || 124
       d.offload = videoOffloadMode(p)
-      d.precision = p.h3_precision || 'bf16'
-      set({ workspace: 'video' })
+      d.precision = p.h3_precision || defaultVideoPrecision(get().cfg) || 'bf16'
     } else {
       d.engine = p.engine || 'diffusers'
-      d.model = p.model || get().draft.model
+      d.model = p.model || cur.model
       d.ggufRepo = ''
       d.ggufFile = ''
       if (d.engine === 'comfyui') Object.assign(d, comfyDraftFields(p.comfy))
-      set({ workspace: 'image' })
     }
     get().patchDraft(d); get().toast(`已套用「${p.name}」`, 'ok')
   },
   loadWf: async () => {
     try {
       const wfData = await api.wf.list()
-      set({ wfData })
+      set(s => ({ wfData: mergeRunSummary(wfData, s.status?.workflow_active, { requireNewer: true }) }))
     } catch (e) { get().toast(e instanceof Error ? e.message : '加载工作流失败', 'err') }
   },
-  setWfRun: r => set({ wfRun: r }),
-}))
-
-export function selectPollInterval({ status }: Store) {
-  if (isGrabbing(status)) return 750
-  if (status && (status.current || status.queue.some(j => j.stage !== 'waiting_for_gpu') || status.phase === 'stopping' || status.workflow_active?.status === 'running')) return 1300
-  return 5000
-}
+  setWfRun: r => set(s => {
+    const wfData = r ? mergeRunSummary(s.wfData, toRunSummary(r)) : s.wfData
+    return wfData !== s.wfData ? { wfRun: r, wfData } : { wfRun: r }
+  }),
+  }
+})
 
 export function isGrabbing(status: Status | null) {
   return !!status?.colab.grabbing || (status?.phase === 'starting' && !status.current)
@@ -547,16 +1060,17 @@ export function assistantComposerContext(): ComposerContext {
     .map(row => sanitizeContextLora(row, maxScale))
     .filter((row): row is Lora => row !== null)
     .slice(0, maxLoras)
+  const fallbackMode = modeDefaultsFromConfig(workspace === 'video' ? 'video' : 'image', cfg)
   const common = {
     revision: draftRevision,
     prompt: d.prompt.slice(0, lim?.prompt_max ?? 12000),
     idea: d.idea.slice(0, 600),
     negative: d.negative.slice(0, lim?.negative_max ?? 1200),
-    width: clampInt(d.width, 1, 4096, EMPTY_DRAFT.width),
-    height: clampInt(d.height, 1, 4096, EMPTY_DRAFT.height),
-    steps: clampInt(d.steps, 1, 200, EMPTY_DRAFT.steps),
+    width: clampInt(d.width, 1, 4096, fallbackMode.width),
+    height: clampInt(d.height, 1, 4096, fallbackMode.height),
+    steps: clampInt(d.steps, 1, 200, fallbackMode.steps),
     count: clampInt(d.count, 1, lim?.count_max ?? 4, 1),
-    cfg: clampFloat(d.cfg, 0, 100, EMPTY_DRAFT.cfg),
+    cfg: clampFloat(d.cfg, 0, 100, fallbackMode.cfg),
     seed: Number.isInteger(seed) && seed >= 0 && seed <= 2 ** 31 - 1 ? seed : -1,
     loras,
   }
@@ -572,7 +1086,8 @@ export function assistantComposerContext(): ComposerContext {
       has_last_image: d.workflow === 'fl2va' && !!refs?.last.set,
     }
   }
-  const ggufRepo = d.ggufRepo.trim().replace(/^\/+|\/+$/g, '')
+  const useGguf = d.engine !== 'comfyui' && supportsGgufModel(d.model, cfg?.image_models)
+  const ggufRepo = useGguf ? d.ggufRepo.trim().replace(/^\/+|\/+$/g, '') : ''
   const comfyRaw = d.engine === 'comfyui' ? comfyPayload(d) : undefined
   const comfy = comfyRaw ? {
     template: comfyRaw.template.trim().slice(0, 80),
@@ -589,9 +1104,10 @@ export function assistantComposerContext(): ComposerContext {
     ...common, mode: 'image', engine: d.engine, model: d.model.trim().slice(0, 160), chain: d.chain,
     has_image: d.useRef || !!d.editMask,
     mask_id: d.maskId && MASK_ID_RE.test(d.maskId) ? d.maskId : null,
+    ...(d.editMask && !d.maskId ? { has_local_mask: true } : {}),
     comfy,
-    custom_transformer_repo: isRepositoryId(ggufRepo) ? ggufRepo : '',
-    custom_transformer_file: d.ggufFile.trim().slice(0, 200),
+    custom_transformer_repo: useGguf && isRepositoryId(ggufRepo) ? ggufRepo : '',
+    custom_transformer_file: useGguf ? d.ggufFile.trim().slice(0, 200) : '',
   }
 }
 
@@ -604,7 +1120,7 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
   if (!applies()) return false
   const mask = changes.mask_id ? await api.wf.mask(changes.mask_id) : undefined
   if (!applies()) return false
-  const { draft, patchDraft } = useStore.getState()
+  const { draft, cfg, patchDraft } = useStore.getState()
   const patch: Partial<Draft> = {}
   for (const field of ['prompt', 'idea', 'negative'] as const) {
     if (typeof changes[field] === 'string') patch[field] = changes[field]
@@ -615,11 +1131,34 @@ export async function applyAssistantComposerPatch({ workspace, base_revision, ch
   if (changes.seed != null) patch.seed = String(changes.seed)
   if (changes.loras) patch.loras = changes.loras.map(row => ({ ...row, revision: row.revision ?? undefined, scale: row.scale ?? 1 }))
   if (workspace === 'image') {
+    const hasDiffusersField = typeof changes.model === 'string'
+      || changes.custom_transformer_repo != null
+      || changes.custom_transformer_file != null
     if (typeof changes.model === 'string') patch.model = changes.model
     if (changes.engine) patch.engine = changes.engine
-    if (changes.comfy) Object.assign(patch, comfyDraftFields({ ...comfyPayload(draft), ...Object.fromEntries(
-      Object.entries(changes.comfy).filter(([, value]) => value != null),
-    ) }))
+    else if (hasDiffusersField && !changes.comfy) patch.engine = 'diffusers'
+    else if (changes.comfy && !hasDiffusersField) patch.engine = 'comfyui'
+    if (changes.comfy || (patch.engine === 'comfyui' && draft.engine !== 'comfyui')) {
+      const baseComfy = draft.engine === 'comfyui'
+        ? comfyPayload(draft)
+        : (() => {
+            const tplId = changes.comfy?.template || EMPTY_DRAFT.comfyTemplate
+            const tpl = cfg?.comfy.templates.find(t => t.id === tplId) ?? cfg?.comfy.templates[0]
+            return {
+              template: tpl?.id || tplId,
+              diffusion: '',
+              text_encoder: tpl?.defaults.text_encoder || '',
+              vae: tpl?.defaults.vae || '',
+              sampler: tpl?.defaults.sampler || EMPTY_DRAFT.comfySampler,
+              scheduler: tpl?.defaults.scheduler || EMPTY_DRAFT.comfyScheduler,
+              clip_type: tpl?.clip_type,
+              denoise: undefined,
+            }
+          })()
+      Object.assign(patch, comfyDraftFields({ ...baseComfy, ...Object.fromEntries(
+        Object.entries(changes.comfy ?? {}).filter(([, value]) => value != null),
+      ) }))
+    }
     if (changes.custom_transformer_repo != null) patch.ggufRepo = changes.custom_transformer_repo
     if (changes.custom_transformer_file != null) patch.ggufFile = changes.custom_transformer_file
     if (changes.chain != null) patch.chain = changes.chain

@@ -1,9 +1,53 @@
-import type { RunShotUpdate, RunStatus, SavedAgentExchange, ShotField, WfDef, WfRun, WfStep } from '../../../api/types'
+import type { RunShotUpdate, RunStatus, SavedAgentExchange, ShotField, StepState, WfDef, WfRun, WfStep } from '../../../api/types'
+import { AGENT_COPY as C } from '../agentCopy'
+import type { OpenRunOptions, PendingRunAction } from '../agent/agentTypes'
 import type { useWorkflowSelection } from '../WorkflowBoard'
 
 export type Selection = ReturnType<typeof useWorkflowSelection>
-export type CarriedChat = { fromKey: string; exchanges: SavedAgentExchange[] }
+export type CarriedChat = { fromKey: string; exchanges: SavedAgentExchange[]; pendingAction?: PendingRunAction | null }
+export type { OpenRunOptions, PendingRunAction }
+export interface OpenTplOptions {
+  draftId?: string
+  pendingAction?: PendingRunAction | null
+}
 export type EditablePrompt = 'keyframe_prompt' | 'video_prompt'
+export type ShotListKey = 'scenes' | 'items'
+
+export const SHOT_LIST_KEY_BY_FIELD: Readonly<Record<EditablePrompt, ShotListKey>> = {
+  keyframe_prompt: 'scenes',
+  video_prompt: 'items',
+}
+
+export function shotListKeyForField(field: EditablePrompt): ShotListKey {
+  return SHOT_LIST_KEY_BY_FIELD[field]
+}
+
+export function getStepShotRows(
+  output: Record<string, unknown> | undefined,
+  field: EditablePrompt,
+): OutputShot[] | undefined {
+  const rows = output?.[shotListKeyForField(field)]
+  return Array.isArray(rows) ? (rows as OutputShot[]) : undefined
+}
+
+export function findStepShot(
+  output: Record<string, unknown> | undefined,
+  field: EditablePrompt,
+  shotId: string,
+): OutputShot | undefined {
+  return getStepShotRows(output, field)?.find(item => item.shot_id === shotId)
+}
+
+export function inferShotListKey(
+  output: Record<string, unknown> | undefined,
+  changes?: readonly { field?: string }[],
+): ShotListKey {
+  const firstField = changes?.[0]?.field
+  if (firstField === 'keyframe_prompt' || firstField === 'video_prompt') {
+    return SHOT_LIST_KEY_BY_FIELD[firstField]
+  }
+  return Array.isArray(output?.scenes) ? 'scenes' : 'items'
+}
 
 export type WorkflowUpdate = (previous: WfDef) => WfDef
 export type StepUpdate = (previous: WfStep) => WfStep
@@ -67,14 +111,7 @@ export interface OutputEditor {
   dismissOrphanedConflicts: (stepId?: string) => void
 }
 
-export const RUN_ZH: Record<RunStatus, string> = {
-  draft: '草稿',
-  running: '运行中',
-  paused: '待审核',
-  done: '已完成',
-  error: '失败',
-  canceled: '已终止',
-}
+export const RUN_ZH: Record<RunStatus, string> = C.runStatus
 
 export const RUN_TAG: Record<RunStatus, string> = {
   draft: '',
@@ -88,39 +125,64 @@ export const RUN_TAG: Record<RunStatus, string> = {
 export const outputKey = (id: string, field: ShotField) => `${id}:${field}`
 
 export function blankWorkflow(): WfDef {
-  return { id: '', builtin: false, name: '未命名工作流', description: '', steps: [] }
+  return { id: '', builtin: false, name: C.agent.session.untitledWorkflow, description: '', steps: [] }
 }
 
-export function pausedReviewStepId(run?: WfRun): string | null {
-  if (!run || run.status !== 'paused') return null
+export function isStaleStepOutput(state?: StepState): boolean {
+  if (!state) return false
+  const out = state.output || {}
+  if (Object.keys(out).length === 0) return false
+  if (state.stale) return true
+  return state.status === 'pending' && !out.partial
+}
+
+export function partialStepProgress(state?: StepState): { completed: number; total: number } | null {
+  if (!state || state.stale) return null
+  const out = state.output
+  if (!out || !out.partial) return null
+  const completed = typeof out.completed === 'number'
+    ? out.completed
+    : Array.isArray(out.round_ids)
+      ? out.round_ids.length
+      : 0
+  const total = typeof out.total === 'number' ? out.total : 0
+  if (completed <= 0 || total <= 0) return null
+  return { completed, total }
+}
+
+export function pausedReviewStepIds(run?: WfRun): string[] {
+  if (!run || run.status !== 'paused') return []
   const steps = run.workflow.steps
-  if (run.paused_step_id && steps.some(s => s.id === run.paused_step_id)) {
-    return run.paused_step_id
+  const isDoneStep = (id: string) =>
+    steps.some(s => s.id === id) && run.step_states[id]?.status === 'done'
+  const checkpointIds = Array.from(new Set(run.paused_step_ids ?? [])).filter(isDoneStep)
+  if (checkpointIds.length) return checkpointIds
+  if (run.paused_step_id && isDoneStep(run.paused_step_id)) {
+    return [run.paused_step_id]
   }
-  const byReason = steps.find(
-    s => run.step_states[s.id]?.status === 'done' && !!run.pause_reason?.includes(`「${s.name}」`),
-  )
-  if (byReason) return byReason.id
+  if (steps.some(s => isStaleStepOutput(run.step_states[s.id]))) {
+    return []
+  }
   const pauseDone = steps.filter(s => s.pause_after && run.step_states[s.id]?.status === 'done')
   if (pauseDone.length) {
-    return pauseDone.reduce((best, s) => {
+    return [pauseDone.reduce((best, s) => {
       const tBest = run.step_states[best.id]?.finished_at ?? 0
       const tCur = run.step_states[s.id]?.finished_at ?? 0
       return tCur >= tBest ? s : best
-    }).id
+    }).id]
   }
   const hasPending = steps.some(s => run.step_states[s.id]?.status === 'pending')
   if (hasPending) {
     const doneSteps = steps.filter(s => run.step_states[s.id]?.status === 'done')
     if (doneSteps.length) {
-      return doneSteps.reduce((best, s) => {
+      return [doneSteps.reduce((best, s) => {
         const tBest = run.step_states[best.id]?.finished_at ?? 0
         const tCur = run.step_states[s.id]?.finished_at ?? 0
         return tCur >= tBest ? s : best
-      }).id
+      }).id]
     }
   }
-  return null
+  return []
 }
 
 export function jumpToSection(id: 'workflow-graph' | 'workflow-details') {

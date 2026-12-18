@@ -1,6 +1,8 @@
 """Creative only adapters for media, references, presets and generation."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+import copy
 import os
 import re
 from typing import Annotated, Any, Literal
@@ -8,9 +10,12 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
 
 from .. import media
+from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, IMAGE_MODEL_SPECS, model_engine, resolve_model_spec
 from ..errors import StateConflict
-from ..generation.catalog import COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS
-from ..generation.parameters import normalize_job, normalize_loras, parse_model_link
+from ..generation.catalog import (
+    COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_FPS, is_h3_frames_aligned, nearest_h3_frames,
+)
+from ..generation.parameters import comfy_template_by_id, normalize_job, normalize_loras, parse_model_link
 from .harness_errors import HarnessError, invalid_argument
 from .operation_service import MaskId, MaskInput, _read_fd_bounded, round_media
 from .shot_service import RoundId
@@ -79,6 +84,7 @@ class GenerationSpec(StrictInput):
 
 
 IMAGE_FIELDS = {"engine", "comfy", "custom_transformer_repo", "custom_transformer_file", "chain", "mask_id"}
+DIFFUSERS_FIELDS = {"model", "custom_transformer_repo", "custom_transformer_file"}
 VIDEO_FIELDS = {"workflow", "video_task", "num_frames", "offload_mode", "h3_precision", "has_last_image",
                 "last_frame_round_id", "video_round_id", "video_reference_id"}
 REFERENCE_FIELDS = {"reference_round_ids", "last_frame_round_id", "video_round_id", "video_reference_id", "has_last_image"}
@@ -89,6 +95,7 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 class ComposerContext(GenerationSpec):
     revision: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")] | None = None
+    has_local_mask: StrictBool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -343,6 +350,137 @@ def _agent_settings(runtime) -> dict:
     return {"auto_confirm": False, "auto_confirm_held_only": True}
 
 
+def validate_h3_num_frames(num_frames: int, field: str = "spec.num_frames") -> int:
+    if not LIMITS["frames_min"] <= num_frames <= LIMITS["frames_max"]:
+        raise invalid_argument(
+            f"num_frames 须在 {LIMITS['frames_min']}–{LIMITS['frames_max']} 之间且对齐 MiniMax-H3 的 17*n + 5 规则（24 fps）",
+            field, hint="常用预设：124≈5.2s、175≈7.3s、243≈10.1s、345≈14.4s",
+        )
+    if not is_h3_frames_aligned(num_frames):
+        lo, hi = nearest_h3_frames(num_frames)
+        near = f"{lo}（{lo / VIDEO_FPS:.2f}s）" if lo == hi else f"{lo}（{lo / VIDEO_FPS:.2f}s）或 {hi}（{hi / VIDEO_FPS:.2f}s）"
+        raise invalid_argument(
+            f"num_frames={num_frames} 未对齐 MiniMax-H3 的 17*n + 5 规则（24 fps），实际推理会向上对齐到 {hi} 帧（{hi / VIDEO_FPS:.2f}s）",
+            field, hint=f"请改用对齐帧数（最接近：{near}；常用预设：124≈5.2s、175≈7.3s、243≈10.1s、345≈14.4s）",
+        )
+    return num_frames
+
+
+def _editor_lock(editor):
+    return getattr(editor, "lock", None) or nullcontext()
+
+
+def _resolve_image_engine_changes(changes: dict[str, Any], *, inherited_model: str | None = None) -> None:
+    diffusers_keys = sorted(changes.keys() & DIFFUSERS_FIELDS)
+    has_comfy = "comfy" in changes
+    explicit_engine = changes.get("engine")
+    if "model" in changes and model_engine(changes["model"], mode="image") == "comfyui":
+        raise invalid_argument(
+            "ComfyUI 权重请通过 engine='comfyui' 与 comfy 配置，不要写入 model",
+            "spec.model",
+            hint='例如 {"engine":"comfyui","comfy":{"template":"qwen-image-2.1","diffusion":"..."}}',
+        )
+    if explicit_engine == "comfyui" and diffusers_keys:
+        raise invalid_argument(
+            "ComfyUI 引擎不能同时设置 Diffusers 模型字段",
+            "spec.engine",
+            *(f"spec.{k}" for k in diffusers_keys),
+            hint="切回 Diffusers 请设 engine='diffusers'（或省略 engine）；使用 ComfyUI 请仅传 comfy",
+        )
+    if explicit_engine == "diffusers" and has_comfy:
+        raise invalid_argument(
+            "Diffusers 引擎不能同时设置 comfy 配置",
+            "spec.engine",
+            "spec.comfy",
+            hint="使用 ComfyUI 请设 engine='comfyui'（或省略 engine）并仅传 comfy",
+        )
+    if not explicit_engine and diffusers_keys and has_comfy:
+        raise invalid_argument(
+            "不能同时设置 Diffusers 模型字段与 comfy 配置",
+            *(f"spec.{k}" for k in diffusers_keys),
+            "spec.comfy",
+            hint="请只保留一组：Diffusers 传 model（可选 custom_transformer_*），ComfyUI 传 comfy",
+        )
+    if not explicit_engine:
+        if diffusers_keys:
+            derived = model_engine(changes.get("model"), mode="image") if "model" in changes else None
+            changes["engine"] = derived or "diffusers"
+        elif has_comfy:
+            changes["engine"] = "comfyui"
+    if any(str(changes.get(k) or "").strip() for k in ("custom_transformer_repo", "custom_transformer_file")):
+        raw_model = changes["model"] if "model" in changes else inherited_model
+        target_model = str(raw_model or "").strip() or DEFAULT_IMAGE_MODEL_ID
+        spec = resolve_model_spec(target_model, mode="image")
+        if spec is None or "gguf" not in spec.loader_capabilities:
+            gguf_models = ", ".join(s.id for s in IMAGE_MODEL_SPECS if "gguf" in s.loader_capabilities)
+            raise invalid_argument(
+                f"模型 {target_model} 不支持 custom_transformer_* 自定义 GGUF 权重",
+                *(f"spec.{k}" for k in sorted(changes.keys() & DIFFUSERS_FIELDS)),
+                hint=f"支持自定义 GGUF 权重的内置模型：{gguf_models}；请在 spec 中显式指定 model",
+            )
+
+
+def _fresh_comfy_spec(comfy: dict[str, Any]) -> dict[str, Any]:
+    """Fill clean template defaults when switching into ComfyUI from a non-ComfyUI draft."""
+    tpl = comfy_template_by_id(str(comfy.get("template") or "qwen-image-2.1").strip())
+    tpl_def = tpl["defaults"]
+    defaults = {
+        "template": tpl["id"],
+        "diffusion": "",
+        "text_encoder": tpl_def.get("text_encoder") or "",
+        "vae": tpl_def.get("vae") or "",
+        "sampler": tpl_def.get("sampler") or "euler",
+        "scheduler": tpl_def.get("scheduler") or "simple",
+        "clip_type": tpl["clip_type"],
+        "denoise": 1.0,
+    }
+    return {**defaults, **{k: v for k, v in comfy.items() if v is not None}}
+
+
+def sync_references_composer(editor, data: ReferencesAction, result: dict) -> dict | None:
+    if data.op == "read":
+        return None
+    with _editor_lock(editor):
+        workspace = getattr(editor, "workspace", None)
+        context = copy.deepcopy(getattr(editor, "composer", None))
+        prior_patch = copy.deepcopy(getattr(editor, "composer_patch", None))
+        if workspace not in ("image", "video") or not isinstance(context, dict) or not context.get("revision"):
+            return None
+        prev = (prior_patch or {}).get("changes") or {}
+        effective = merge_spec(context, prev)
+        has_mask = bool(prev.get("mask_id")) if "mask_id" in prev else bool(context.get("mask_id") or context.get("has_local_mask"))
+        sync: dict[str, Any] = {}
+        if workspace == "image" and data.slot == "first":
+            if data.op == "use_round":
+                if effective.get("has_image") is not True or effective.get("chain") is not False or has_mask:
+                    sync["has_image"] = True
+                    sync["chain"] = False
+                    if has_mask:
+                        sync["mask_id"] = None
+            elif data.op in ("clear", "remove") and not result.get("items"):
+                if effective.get("has_image") is True and not effective.get("chain") and not has_mask:
+                    sync["has_image"] = False
+        elif workspace == "video":
+            wf = effective.get("workflow")
+            if data.slot == "first" and wf in ("fl2va", "ref2va"):
+                if data.op == "use_round" and effective.get("has_image") is not True:
+                    sync["has_image"] = True
+                elif data.op in ("clear", "remove") and not result.get("items") and effective.get("has_image") is True:
+                    sync["has_image"] = False
+            elif data.slot == "last" and wf == "fl2va":
+                if data.op == "use_round" and effective.get("has_last_image") is not True:
+                    sync["has_last_image"] = True
+                elif data.op in ("clear", "remove") and not (result.get("last") or {}).get("set") and effective.get("has_last_image") is True:
+                    sync["has_last_image"] = False
+        if not sync:
+            return None
+        patch = {"workspace": workspace, "base_revision": context["revision"], "changes": sync}
+        if editor.composer_patch:
+            patch["changes"] = merge_spec(editor.composer_patch["changes"], sync)
+        editor.composer_patch = patch
+        return copy.deepcopy(patch)
+
+
 def generation(editor, args):
     op = args["op"]
     if op not in ("edit_composer", "prepare", "submit_image", "submit_video"):
@@ -350,9 +488,11 @@ def generation(editor, args):
     raw_spec = args.get("spec", {})
     clear_mask = isinstance(raw_spec, dict) and "mask_id" in raw_spec and raw_spec["mask_id"] is None
     changes = GenerationSpec.model_validate(raw_spec).model_dump(exclude_none=True)
-    context = editor.composer or {}
-    base = {k: v for k, v in context.items() if k != "revision"}
-    mode = changes.get("mode") or (editor.workspace if editor.workspace in ("image", "video") else "image")
+    with _editor_lock(editor):
+        context, workspace = copy.deepcopy(editor.composer or {}), editor.workspace
+        prior_patch, scope = copy.deepcopy(editor.composer_patch), editor.scope
+    base = {k: v for k, v in context.items() if k not in ("revision", "has_local_mask")}
+    mode = changes.get("mode") or (workspace if workspace in ("image", "video") else "image")
     if op in ("submit_image", "submit_video"):
         mode = op.removeprefix("submit_")
         if changes.get("mode", mode) != mode:
@@ -361,10 +501,16 @@ def generation(editor, args):
     incompatible = checked_fields & (VIDEO_FIELDS if mode == "image" else IMAGE_FIELDS)
     if incompatible:
         raise invalid_argument(f"{mode} 模式不支持这些字段", *(f"spec.{key}" for key in sorted(incompatible)))
+    prev_changes = (prior_patch or {}).get("changes") or {}
+    if mode == "image":
+        inherited_model = (prev_changes.get("model") or base.get("model")) if workspace == "image" else None
+        _resolve_image_engine_changes(changes, inherited_model=inherited_model)
+    if mode == "video" and "num_frames" in changes:
+        changes["num_frames"] = validate_h3_num_frames(changes["num_frames"], "spec.num_frames")
     service = editor.runtime.operations
     if op == "edit_composer":
-        if editor.workspace not in ("image", "video") or mode != editor.workspace:
-            raise invalid_argument(f"当前工作区为 {editor.workspace}，编辑创作台需要对应的图片或视频工作区",
+        if workspace not in ("image", "video") or mode != workspace:
+            raise invalid_argument(f"当前工作区为 {workspace}，编辑创作台需要对应的图片或视频工作区",
                                    "workspace", "spec.mode", hint="从对应创作台打开此会话")
         if "idempotency_key" in args:
             raise invalid_argument("只有提交生成时需要幂等键", "idempotency_key")
@@ -376,16 +522,22 @@ def generation(editor, args):
             raise invalid_argument("请用 studio_references 调整参考素材", *(f"spec.{key}" for key in sorted(refs)))
         if mask_id := changes.get("mask_id"):
             service.get_mask(mask_id)
-        prev_changes = (editor.composer_patch or {}).get("changes") or {}
-        if mode == "image" and "mask_id" not in changes and (changes.get("chain") is True or changes.get("has_image") is False):
-            if prev_changes.get("mask_id") or ("mask_id" not in prev_changes and base.get("mask_id")):
+        if mode == "image" and "mask_id" not in changes and (
+            changes.get("chain") is True or changes.get("has_image") in (True, False)
+        ):
+            if prev_changes.get("mask_id") or ("mask_id" not in prev_changes and (base.get("mask_id") or context.get("has_local_mask"))):
                 clear_mask = True
         clear_chain = (
             mode == "image" and bool(changes.get("mask_id")) and "chain" not in changes
             and (prev_changes.get("chain") is True or ("chain" not in prev_changes and base.get("chain") is True))
         )
+        prev_engine = prev_changes.get("engine") or base.get("engine") or "diffusers"
+        if mode == "image" and changes.get("engine") == "comfyui" and prev_engine != "comfyui":
+            changes["comfy"] = _fresh_comfy_spec(changes.get("comfy") or {})
         # Reuse the generation validator for supported enums/models. Preserve empty draft prompts.
         view = merge_spec(base, prev_changes, changes)
+        if mode == "image" and view.get("engine") == "comfyui" and prev_engine != "comfyui":
+            view["comfy"] = changes["comfy"]
         if clear_mask:
             view.pop("mask_id", None)
         if clear_chain:
@@ -394,19 +546,27 @@ def generation(editor, args):
         for key in ("width", "height", "steps", "cfg", "num_frames"):
             if key in changes and key in normalized:
                 changes[key] = normalized[key]
+        if "model" in changes and (mode == "video" or normalized.get("engine") == "diffusers"):
+            changes["model"] = normalized["model"]
         emitted = {
             **changes,
             **({"mask_id": None} if clear_mask else {}),
             **({"chain": False} if clear_chain else {}),
         }
-        patch = {"workspace": mode, "base_revision": context.get("revision"), "changes": emitted}
-        if editor.composer_patch:
-            patch["changes"] = merge_spec(editor.composer_patch["changes"], emitted)
-        editor.composer_patch = patch
-        return {"composer_patch": patch}
+        with _editor_lock(editor):
+            patch = {"workspace": mode, "base_revision": context.get("revision"), "changes": emitted}
+            if editor.composer_patch:
+                merged_changes = merge_spec(editor.composer_patch["changes"], emitted)
+                if mode == "image" and emitted.get("engine") == "diffusers":
+                    merged_changes.pop("comfy", None)
+                elif mode == "image" and emitted.get("engine") == "comfyui" and prev_engine != "comfyui" and "comfy" in emitted:
+                    merged_changes["comfy"] = emitted["comfy"]
+                patch["changes"] = merged_changes
+            editor.composer_patch = patch
+            return {"composer_patch": copy.deepcopy(patch)}
 
-    active = editor.composer_patch["changes"] if editor.composer_patch else {}
-    draft = merge_spec(base, active) if editor.workspace == mode else {}
+    active = prior_patch["changes"] if prior_patch else {}
+    draft = merge_spec(base, active) if workspace == mode else {}
     raw = merge_spec(draft, changes, {"mode": mode})
     if (clear_mask or ("mask_id" not in changes and (
             ("mask_id" in active and active["mask_id"] is None)
@@ -452,21 +612,37 @@ def generation(editor, args):
             "references": {"images": len(refs), "last": bool(last), "video": bool(video), "mask": bool(mask_id)},
         }
 
-    operation = service.create(editor.scope, args.get("idempotency_key"), normalized, mask_id, retry_once=bool(args.get("retry_once")))
-    editor.operation_ids.append(operation["operation_id"])
+    operation = service.create(scope, args.get("idempotency_key"), normalized, mask_id, retry_once=bool(args.get("retry_once")))
+    with _editor_lock(editor):
+        editor.operation_ids.append(operation["operation_id"])
     result: dict[str, Any] = {"operation": operation, "operation_id": operation["operation_id"]}
     if args.get("auto_confirm"):
         policy = _agent_settings(editor.runtime)
         if policy.get("auto_confirm"):
             held_only = bool(policy.get("auto_confirm_held_only", True))
-            operation = service.approve(operation["operation_id"], held_only=held_only)
-            result["operation"] = operation
-            result["auto_confirmed"] = True
+            if held_only and _creative_held_gpu_missing(editor, normalized.get("runtime_endpoint")):
+                result["auto_confirmed"] = False
+                result["auto_confirm_denied"] = True
+                result["auto_confirm_reason"] = "held_gpu_required"
+            else:
+                operation = service.approve(operation["operation_id"], held_only=held_only)
+                result["operation"] = operation
+                result["auto_confirmed"] = True
         else:
             result["auto_confirmed"] = False
             result["auto_confirm_denied"] = True
             result["auto_confirm_reason"] = "disabled_in_assistant"
     return result
+
+
+def _creative_held_gpu_missing(editor, runtime_endpoint: str | None = None) -> bool:
+    held_fn = getattr(editor, "_held_gpu_sessions", None)
+    held = held_fn() if callable(held_fn) else []
+    held_endpoints = {item["endpoint"] for item in held if isinstance(item, dict) and item.get("endpoint")}
+    if not held_endpoints:
+        return True
+    ep = str(runtime_endpoint or "").strip()
+    return bool(ep and ep not in held_endpoints)
 
 
 def _normalize(raw, *, transient=False):
@@ -509,6 +685,8 @@ def jobs(editor, args: JobAction, *, cancel=None):
         keys = ("id", "status", "mode", "model", "round_id", "progress", "stage", "error", "created_at", "finished_at")
         return {k: job[k] for k in keys if k in job and job[k] not in (None, "")}
 
+    with _editor_lock(editor):
+        scope = editor.scope
     op, job_id, operation_id = args.op, args.job_id, args.operation_id
     if op == "list" and not job_id and not operation_id:
         state = studio.snapshot()
@@ -523,11 +701,11 @@ def jobs(editor, args: JobAction, *, cancel=None):
             "queue": [summary(row) for row in state["queue"]],
             "history": [summary(row) for row in history_rows],
             "history_total": history_total,
-            "operations": operations.list(editor.scope, op_limit, offset=offset, status=op_status),
+            "operations": operations.list(scope, op_limit, offset=offset, status=op_status),
         }
     if op == "cancel":
         if operation_id and not job_id:
-            operations.get(operation_id, scope=editor.scope)
+            operations.get(operation_id, scope=scope)
             canceled = operations.cancel(operation_id, reason="agent_canceled")
             return {"operation": canceled, "cancel_requested": True}
         if job_id and not operation_id:
@@ -547,7 +725,7 @@ def jobs(editor, args: JobAction, *, cancel=None):
         timeout_ms = 15_000 if args.timeout_ms is None else args.timeout_ms
 
         def snapshot_target():
-            op_rec = operations.get(operation_id, scope=editor.scope) if operation_id else operations.for_job(job_id, scope=editor.scope)
+            op_rec = operations.get(operation_id, scope=scope) if operation_id else operations.for_job(job_id, scope=scope)
             if op_rec:
                 return "operation", op_rec, op_rec["state"]
             job_rec = studio.find_job(job_id)
@@ -575,7 +753,7 @@ def jobs(editor, args: JobAction, *, cancel=None):
         )
         return {kind_key: payload, "matched": matched, "timed_out": not matched, "wait_until": wait_until}
 
-    operation = operations.get(operation_id, scope=editor.scope) if operation_id else operations.for_job(job_id, scope=editor.scope)
+    operation = operations.get(operation_id, scope=scope) if operation_id else operations.for_job(job_id, scope=scope)
     if op == "retry":
         if not operation:
             raise HarnessError("approval_required")
@@ -586,17 +764,28 @@ def jobs(editor, args: JobAction, *, cancel=None):
         if not retryable:
             raise invalid_argument("只有已失败或已取消的任务可以重试", "op")
         item_keys = [item["item_key"] for item in retryable] if job_id else None
+        denied_reason: str | None = None
         if args.auto_confirm:
             policy = _agent_settings(runtime)
             if policy.get("auto_confirm"):
                 held_only = bool(policy.get("auto_confirm_held_only", True))
-                operation = operations.retry(operation["operation_id"], item_keys, held_only=held_only)
-                editor.operation_ids.append(operation["operation_id"])
-                return {"operation": operation, "auto_confirmed": True, "retry_requires_approval": False}
+                if held_only and _creative_held_gpu_missing(editor, None):
+                    denied_reason = "held_gpu_required"
+                else:
+                    operation = operations.retry(operation["operation_id"], item_keys, held_only=held_only)
+                    with _editor_lock(editor):
+                        editor.operation_ids.append(operation["operation_id"])
+                    return {"operation": operation, "auto_confirmed": True, "retry_requires_approval": False}
+            else:
+                denied_reason = "disabled_in_assistant"
         if any(item["state"] == "canceled" for item in retryable):
             operation = operations.reopen(operation["operation_id"], item_keys)
-        editor.operation_ids.append(operation["operation_id"])
-        return {"operation": operation, "retry_requires_approval": True}
+        with _editor_lock(editor):
+            editor.operation_ids.append(operation["operation_id"])
+        result: dict[str, Any] = {"operation": operation, "retry_requires_approval": True}
+        if denied_reason is not None:
+            result.update(auto_confirmed=False, auto_confirm_denied=True, auto_confirm_reason=denied_reason)
+        return result
     if operation:
         return {"operation": operation}
     if job := studio.find_job(job_id):
@@ -610,8 +799,10 @@ def prepare_mask(editor, args):
         raise invalid_argument("需要有效的图片作品编号", "source_id")
     if "strokes" in args:
         mask = editor.runtime.operations.create_mask(MaskInput.model_validate(args))
-        editor.mask_editor = {"source_id": rid, "mask_id": mask["mask_id"]}
+        with _editor_lock(editor):
+            editor.mask_editor = {"source_id": rid, "mask_id": mask["mask_id"]}
         return mask
     round_media(editor.runtime.store, rid, "image")
-    editor.mask_editor = {"source_id": rid, "mask_id": None}
-    return {"mask_editor": editor.mask_editor}
+    with _editor_lock(editor):
+        editor.mask_editor = {"source_id": rid, "mask_id": None}
+        return {"mask_editor": dict(editor.mask_editor)}

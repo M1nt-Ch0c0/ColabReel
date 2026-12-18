@@ -1,67 +1,20 @@
+"""Prompt rewrite endpoint backed exclusively by the paired DSH host."""
+from __future__ import annotations
+
 from contextlib import ExitStack
 from typing import Literal
 
-from fastapi import APIRouter, Body, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 
+from ..errors import LlmError, StateConflict
 from ..generation.catalog import DEFAULTS
 from ..generation.masked_edit import source_image
 from ..workflows.harness_errors import HarnessError
 from ..workflows.prompt_rules import PromptConversation
-from .core import State, readable
+from .core import State
 
-router = APIRouter(prefix="/api", tags=["改写模型"])
-Kind = Literal["openai", "anthropic", "gemini"]
-
-
-class Selection(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    provider_id: str
-    model: str
-
-
-class ProviderInfo(BaseModel):
-    id: str
-    kind: Kind
-    name: str
-    base_url: str
-    key_set: bool
-    key_masked: str
-    models: list[str]
-    models_fetched_at: int | None
-    enhanced_rewrite: bool
-    legacy_template: bool
-
-
-class LlmState(BaseModel):
-    providers: list[ProviderInfo]
-    active: Selection | None
-
-
-class ProviderInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    id: str | None = None
-    kind: Kind
-    name: str
-    base_url: str
-    api_key: SecretStr | None = None
-    models: list[str] | None = None
-    enhanced_rewrite: bool | None = None
-
-
-class Probe(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    model: str | None = None
-
-
-class ProbeResult(BaseModel):
-    ok: bool
-    ms: int
-    model: str
-    error: str
+router = APIRouter(prefix="/api", tags=["提示词改写"])
 
 
 class Rewrite(BaseModel):
@@ -80,8 +33,6 @@ class Rewrite(BaseModel):
     has_last_image: bool = False
     video_task: Literal["edit", "continue", "motion"] | None = None
     edit_source_id: str | None = Field(default=None, pattern=r"^\d{3,7}$")
-    provider_id: str | None = None
-    model: str | None = None
 
 
 class RewriteResult(BaseModel):
@@ -89,50 +40,6 @@ class RewriteResult(BaseModel):
     model: str
     format: str
     images_used: int
-
-
-@readable(router, "/llm", response_model=LlmState)
-def list_providers(s: State):
-    return s.studio.llm.state()
-
-
-@router.post("/llm/providers", response_model=LlmState)
-def save_provider(body: ProviderInput, s: State):
-    state = s.studio.llm.save(kind=body.kind, name=body.name, base_url_value=body.base_url,
-                               api_key=body.api_key.get_secret_value() if body.api_key else "",
-                               models=body.models, provider_id=body.id, enhanced_rewrite=body.enhanced_rewrite)
-    if getattr(s, "dsh", None) is not None:
-        s.dsh.notify_providers_changed()
-    return state
-
-
-@router.delete("/llm/providers/{provider_id}", response_model=LlmState)
-def delete_provider(provider_id: str, s: State):
-    state = s.studio.llm.delete(provider_id)
-    if getattr(s, "dsh", None) is not None:
-        s.dsh.notify_providers_changed()
-    return state
-
-
-@router.post("/llm/providers/{provider_id}/models", response_model=LlmState)
-def fetch_models(provider_id: str, s: State):
-    state = s.studio.llm.refresh(provider_id)
-    if getattr(s, "dsh", None) is not None:
-        s.dsh.notify_providers_changed()
-    return state
-
-
-@router.post("/llm/providers/{provider_id}/test", response_model=ProbeResult)
-def test_provider(provider_id: str, s: State, body: Probe = Body(default_factory=Probe)):
-    return s.studio.llm.test(provider_id, body.model)
-
-
-@router.post("/llm/active", response_model=LlmState)
-def select_provider(body: Selection, s: State):
-    state = s.studio.llm.active(body.provider_id, body.model)
-    if getattr(s, "dsh", None) is not None:
-        s.dsh.notify_providers_changed()
-    return state
 
 
 @router.post("/prompt", response_model=RewriteResult)
@@ -160,5 +67,7 @@ def rewrite(body: Rewrite, s: State):
             if body.edit_source_id and body.mode == "image":
                 options.update(editing=True, override_images=[("局部改图原图", source_image(s.store, body.edit_source_id))])
             return s.studio.write_prompt_rich(text, **options)
+    except (HarnessError, LlmError, StateConflict, ValueError):
+        raise
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc

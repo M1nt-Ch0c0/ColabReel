@@ -770,14 +770,12 @@ class BrowserTest(unittest.TestCase):
                     dsh_box = 'section[aria-label="助手端连接与模型"]'
                     wait.until(lambda d: app.state.runtime.dsh.bridge_token in css(dsh_box).text)
                     self.assertFalse(driver.find_elements(By.XPATH, "//button[normalize-space(.)='添加服务商']"))
-                    app.state.runtime.studio.llm.save(
-                        kind="openai", name="测试网关", base_url_value=upstream + "/open/v1",
-                        api_key=key, models=["open-model"], enhanced_rewrite=True,
-                    )
                     click('button[aria-label="关闭"]')
-                    css("textarea[rows='2']").send_keys("画山")
-                    click(".btn.rewrite")
-                    wait.until(lambda d: d.find_element(By.CSS_SELECTOR, "textarea[rows='4']").get_property("value") == "open result")
+                    with connected_fake_dsh(app.state.runtime), \
+                         patch.object(app.state.runtime.dsh, "run_turn", return_value="open result"):
+                        css("textarea[rows='2']").send_keys("画山")
+                        click(".btn.rewrite")
+                        wait.until(lambda d: d.find_element(By.CSS_SELECTOR, "textarea[rows='4']").get_property("value") == "open result")
 
                     text_click("button", "工作流")
                     text_click("b", "浏览器素材审核")
@@ -1343,9 +1341,7 @@ class BrowserTest(unittest.TestCase):
                        "composer_patch": None, "mask_editor": None, "run_updated": [], "refresh_run": False,
                        "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
 
-            fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
             with connected_fake_dsh(rt), \
-                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fake_turn):
                 driver.get(f"{url}/?workflow={scope}")
                 wait = WebDriverWait(driver, 10)
@@ -1527,9 +1523,7 @@ class BrowserTest(unittest.TestCase):
                 ],
                 "gpu": "A100",
             }
-            fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
             with connected_fake_dsh(rt), \
-                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fake_turn):
                 driver.get(url)
                 driver.execute_script(
@@ -1599,9 +1593,7 @@ class BrowserTest(unittest.TestCase):
                        "composer_patch": patch_obj, "mask_editor": None, "run_updated": [], "refresh_run": False,
                        "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
 
-            fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
             with connected_fake_dsh(rt), \
-                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fake_turn):
                 driver.get(url)
                 driver.execute_script(
@@ -1667,9 +1659,7 @@ class BrowserTest(unittest.TestCase):
                 yield {"type": "error", "code": "model_error", "message": "failed",
                        "run_updated": [res["run_updated"]], "refresh_run": True}
 
-            fake_provider = SimpleNamespace(id="llm_1", kind="openai", base="https://example.invalid/v1", key="k")
             with connected_fake_dsh(rt), \
-                 patch.object(rt.studio.llm, "resolve", return_value=(fake_provider, "demo")), \
                  patch.object(workflow_api, "turn_events", side_effect=fail_after_commit):
                 driver.get(f"{url}/?workflow={rid}")
                 wait = WebDriverWait(driver, 12)

@@ -85,6 +85,7 @@ class ErrorDetails(BaseModel):
     fields: list[str] | None = None
     reason: str | None = None
     hint: str | None = None
+    next_step: str | None = None
     limit_bytes: int | None = None
     current_revision: str | None = None
     conflicts: list[dict[str, Any]] | None = None
@@ -94,7 +95,7 @@ class ErrorDetails(BaseModel):
     endpoint: str | None = None
     capability: str | None = None
     upstream_status: int | None = None
-    vision_fallback: bool | None = None
+    vision_fallback: str | None = None
     retry_after_s: int | None = None
 
 

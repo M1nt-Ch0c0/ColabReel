@@ -14,6 +14,14 @@ import traceback
 import uuid
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+_SPOOL_LOCK_NAME = ".h3_owner.lock"
+_OFFLOAD_CACHE_DIR = Path("/content/offload_cache")
+
 if __package__:
     from . import h3_execution, h3_telemetry, memory_planner, model_registry
 else:
@@ -144,11 +152,48 @@ def _checkpoint_last_encoder_layer(snapshot_root: Path) -> int | None:
     return None
 
 
+def _acquire_spool_lock(spool: Path) -> int | None:
+    if fcntl is None:
+        return None
+    tmp_lock = spool / f"{_SPOOL_LOCK_NAME}.{os.getpid()}.tmp"
+    final_lock = spool / _SPOOL_LOCK_NAME
+    try:
+        fd = os.open(str(tmp_lock), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.replace(tmp_lock, final_lock)
+        return fd
+    except OSError:
+        try:
+            tmp_lock.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _release_spool_lock(fd)
+        return None
+
+
+def _release_spool_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 class _PrepareOwner:
     """Attempt-local owner for provisional spool, pipeline, manager, early groups, and layout."""
 
     def __init__(self) -> None:
         self.spool: Path | None = None
+        self.spool_lock_fd: int | None = None
         self.pipe = None
         self.manager = None
         self.early: list[str] = []
@@ -158,17 +203,20 @@ class _PrepareOwner:
     def create_spool(self) -> Path:
         if self.spool is None:
             self.spool = Path(tempfile.mkdtemp(prefix="h3-groups-"))
+            self.spool_lock_fd = _acquire_spool_lock(self.spool)
         return self.spool
 
     def cleanup(self, torch_mod=None) -> None:
         if self.committed:
             return
         spool = self.spool
+        lock_fd = self.spool_lock_fd
         layout = self.layout
         pipe = self.pipe
         manager = self.manager
         early = list(self.early)
         self.spool = None
+        self.spool_lock_fd = None
         self.layout = None
         self.pipe = None
         self.manager = None
@@ -213,6 +261,7 @@ class _PrepareOwner:
         finally:
             if spool is not None:
                 shutil.rmtree(spool, ignore_errors=True)
+            _release_spool_lock(lock_fd)
             pipe = None
             manager = None
             layout = None
@@ -323,6 +372,117 @@ def _anonymous():
     return h3_telemetry.linux_kib("/proc/self/status", {"RssAnon": "anon"}).get("anon", 0.)
 
 
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        if not path.exists() or path.is_symlink():
+            return 0
+        for root, _dirs, files in os.walk(path, followlinks=False):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    st = os.lstat(fpath)
+                    if not os.path.islink(fpath):
+                        total += st.st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _same_filesystem(a: Path, b: Path) -> bool:
+    try:
+        return a.exists() and b.exists() and os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def _try_reclaim_orphan_spool(entry: Path) -> int:
+    """Reclaim an H3 spool directory only when its ownership lock proves no live owner holds it."""
+    lock_file = entry / _SPOOL_LOCK_NAME
+    if fcntl is None or not lock_file.is_file() or lock_file.is_symlink():
+        return 0
+    try:
+        fd = os.open(str(lock_file), os.O_RDWR)
+    except OSError:
+        return 0
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.fstat(fd).st_ino != os.lstat(lock_file).st_ino:
+                return 0
+        except OSError:
+            return 0
+        size = _dir_size_bytes(entry)
+        shutil.rmtree(entry, ignore_errors=True)
+        return size
+    finally:
+        _release_spool_lock(fd)
+
+
+def _available_disk_gib(
+    tmp_dir: Path,
+    active_spool: Path | None,
+    *,
+    offload_cache: Path = Path("/content/offload_cache"),
+) -> tuple[float, float]:
+    """Reclaim dead owned H3 spools / same-FS offload cache and credit active H3 spool.
+
+    Returns ``(available_disk_gib, reclaimed_and_credited_gib)``.
+    """
+    reclaimed_bytes = 0
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    active_resolved = active_spool.resolve() if active_spool is not None and active_spool.exists() else None
+    try:
+        for entry in tmp_dir.iterdir():
+            if not entry.name.startswith("h3-groups-") or entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                if uid is not None and entry.stat().st_uid != uid:
+                    continue
+                if active_resolved is not None and entry.resolve() == active_resolved:
+                    continue
+            except OSError:
+                continue
+            reclaimed_bytes += _try_reclaim_orphan_spool(entry)
+    except OSError:
+        pass
+    if offload_cache.exists() and not offload_cache.is_symlink() and offload_cache.is_dir():
+        if _same_filesystem(tmp_dir, offload_cache):
+            reclaimed_bytes += _dir_size_bytes(offload_cache)
+            shutil.rmtree(offload_cache, ignore_errors=True)
+    free_bytes = shutil.disk_usage(tmp_dir).free
+    credited_bytes = 0
+    if active_resolved is not None and _same_filesystem(tmp_dir, active_resolved):
+        credited_bytes = _dir_size_bytes(active_resolved)
+    gib = 1024 ** 3
+    return (free_bytes + credited_bytes) / gib, (reclaimed_bytes + credited_bytes) / gib
+
+
+def _other_model_cache_gib(tmp_dir: Path, repo: str, *, path_cls=Path) -> float:
+    """Measure non-current model caches occupying the same filesystem as tmp_dir."""
+    candidates: list[Path] = [
+        path_cls("/content/models"),
+        path_cls("/content/comfy_cache"),
+        path_cls("/content/ComfyUI/models"),
+    ]
+    hub_root = Path(os.environ.get("HF_HUB_CACHE") or (Path.home() / ".cache" / "huggingface" / "hub"))
+    current_dir = f"models--{repo.replace('/', '--')}"
+    if hub_root.is_dir():
+        try:
+            for entry in hub_root.iterdir():
+                if entry.name.startswith("models--") and entry.name != current_dir and entry.is_dir():
+                    candidates.append(entry)
+        except OSError:
+            pass
+    total = 0
+    for path in candidates:
+        if _same_filesystem(tmp_dir, path):
+            total += _dir_size_bytes(path)
+    return total / 1024 ** 3
+
+
 def reclaim_host(torch):
     """Release only unused allocator pages at a model boundary on a persistent Linux VM."""
     gc.collect()
@@ -346,6 +506,7 @@ class Attempt:
         self.static_retry = False
         self.bucket = None
         self.checkpoint = self.previous_signature = None
+        self.external_used = 0.0
 
     def check_shape(self, stage, rows):
         import torch
@@ -418,7 +579,20 @@ class Attempt:
             if "ram" in self.stage_limits:
                 ram = min(ram, self.stage_limits["ram"])
             self.trace.host_floor = max(1., min(4., ram * .02))
-            hw = memory_planner.Resources(gpu, ram, shutil.disk_usage(tempfile.gettempdir()).free / 1024 ** 3,
+            tmp_dir = Path(tempfile.gettempdir())
+            worker_path_cls = getattr(self.worker, "Path", None)
+            path_cls = worker_path_cls or Path
+            offload_cache = worker_path_cls("/content/offload_cache") if worker_path_cls is not None else _OFFLOAD_CACHE_DIR
+            active_spool = getattr(cache.get("h3_layout"), "spool", None)
+            disk_gib, offload_reclaim_gib = _available_disk_gib(
+                tmp_dir, active_spool, offload_cache=offload_cache
+            )
+            if offload_reclaim_gib >= 0.5:
+                print(
+                    f"已感知/回收陈旧卸载缓存 {offload_reclaim_gib:.1f} GiB，当前可用落盘空间 {disk_gib:.1f} GiB",
+                    flush=True,
+                )
+            hw = memory_planner.Resources(gpu, ram, disk_gib,
                                           **cache["h3_bandwidth"], disk_read=cache["h3_disk"][0], gemm_tflops=cache["h3_compute"][0],
                                           attention_tflops=cache["h3_compute"][1], mapped_origins=tuple(sorted(verified_maps)))
             features = shape.features()
@@ -445,7 +619,8 @@ class Attempt:
                         snapshot_root, shape.workflow, backend, last_encoder_layer)
                 headers = profiles[profile_key]
             self.trace.emit("device", **v, h2d_gib_s=round(hw.h2d, 2), checkpoint=checkpoint,
-                            disk_probe=cache["h3_disk"][1], bucket=self.bucket)
+                            disk_probe=cache["h3_disk"][1], bucket=self.bucket,
+                            external_used=round(self.external_used, 3))
             failures = cache.setdefault("h3_failed", {}).setdefault(self.bucket, set()) | past_failures
 
             def select(precision_policy=requested_precision):
@@ -455,11 +630,32 @@ class Attempt:
                     feedback=history, allow_partial=cache["h3_partial_ok"], resolved=self.resolved,
                     step_samples=step_samples, stage_limits={k: v for k, v in self.stage_limits.items() if k != "ram"})
 
+            def raise_infeasible(exc: ValueError) -> None:
+                bottlenecks = tuple(getattr(exc, "bottlenecks", ()))
+                other_cache_gib = _other_model_cache_gib(tmp_dir, repo, path_cls=path_cls) if "disk" in bottlenecks else 0.0
+                reason = str(exc)
+                if "disk" in bottlenecks and other_cache_gib >= 0.5:
+                    reason = f"{reason}；同分区另检测到其他模型缓存约 {other_cache_gib:.1f} GiB"
+                self.trace.emit(
+                    "infeasible",
+                    bucket=self.bucket,
+                    reason=reason,
+                    bottlenecks=list(bottlenecks),
+                    gpu_gib=round(hw.gpu, 2),
+                    ram_gib=round(hw.ram, 2),
+                    disk_gib=round(hw.disk, 2),
+                    reclaimable_offload_gib=round(offload_reclaim_gib, 2),
+                    other_cache_gib=round(other_cache_gib, 2),
+                    workload=features,
+                )
+                if reason != str(exc):
+                    raise memory_planner.InfeasiblePlanError(reason, bottlenecks=bottlenecks) from exc
+                raise exc
+
             try:
                 self.plan = select(requested_precision)
             except ValueError as exc:
-                self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc))
-                raise
+                raise_infeasible(exc)
             plan = self.plan
             quality_key = plan["precision"]
             component_sizes = headers.get(quality_key, {})
@@ -554,8 +750,7 @@ class Attempt:
                                 try:
                                     fallback_plan = select(requested_precision)
                                 except ValueError as exc2:
-                                    self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc2))
-                                    raise
+                                    raise_infeasible(exc2)
                                 if fallback_plan["precision"] != plan["precision"]:
                                     # Never apply an INT8 placement to already-loaded BF16 weights.
                                     self.trace.emit(
@@ -588,12 +783,15 @@ class Attempt:
                                     continue
                                 plan = self.plan = fallback_plan
                             else:
-                                self.trace.emit("infeasible", bucket=self.bucket, reason=str(exc))
-                                raise
+                                raise_infeasible(exc)
 
                     spool_dir = owner.create_spool()
+                    print(f"正在安装 H3 执行布局（{plan['signature']}）…", flush=True)
+                    if hasattr(self.trace, "report_progress"):
+                        self.trace.report_progress(substage="安装执行布局")
                     with self.trace.cost("install_layout"):
-                        layout = h3_execution.Layout(pipe, den, plan, spool_dir, early)
+                        layout_kwargs = {"repo": repo} if repo != model_registry.DEFAULT_VIDEO_REPO else {}
+                        layout = h3_execution.Layout(pipe, den, plan, spool_dir, early, **layout_kwargs)
                         owner.layout = layout
                     plan["resident_weights"] = sum(parts.values())
                     updates = dict(
@@ -608,8 +806,12 @@ class Attempt:
                     if anon_before is not None:
                         updates["h3_anon_before"] = anon_before
                         updates["h3_cpu_credit"] = cpu_credit
+                    old_lock_fd = cache.pop("h3_spool_lock_fd", None)
+                    if owner.spool_lock_fd is not None:
+                        updates["h3_spool_lock_fd"] = owner.spool_lock_fd
                     cache.update(updates)
                     owner.committed = True
+                    _release_spool_lock(old_lock_fd)
                     break
                 except BaseException:
                     pipe = None
@@ -701,6 +903,8 @@ def run(worker, job, token):
                                     excess_by_stage=bias, overlap=overlap,
                                     step_bucket=attempt.step_bucket, step_times=trace.step_times, step_total_s=trace.step_total_s,
                                     previous_signature=attempt.previous_signature, checkpoint=attempt.checkpoint,
+                                    external_used=round(attempt.external_used, 3),
+                                    external_contention=attempt.external_used >= h3_telemetry.EXTERNAL_CONTENTION_GIB,
                                     stage_seconds={k: v["seconds"] for k, v in trace.done.items()}))
                 del history[:-48]
                 return

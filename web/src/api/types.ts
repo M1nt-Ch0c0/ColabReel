@@ -1,4 +1,5 @@
 import type { components, paths } from './schema'
+import { GENERATED_STEP_WIRE_KEYS } from './generatedCatalog'
 
 // ── Generated OpenAPI Wire Types ─────────────────────────────────────────────
 type S = components['schemas']
@@ -14,6 +15,7 @@ export type ErrorEnvelope = S['ErrorEnvelope']
 export type ErrorDetails = S['ErrorDetails']
 export type ErrorCode = ErrorEnvelope['code']
 export type AgentErrorCode = ErrorCode
+export type StudioSseEvent = S['StudioSseEvent']
 
 export type Mode = StripIndex<S['MediaItem']>['kind']
 export type Engine = StripIndex<S['QueueJob']>['engine']
@@ -28,6 +30,10 @@ export type StepStatus = StripIndex<S['StepState']>['status']
 
 export type GpuInfo = StripIndex<S['GpuInfo']>
 export type ModelInfo = StripIndex<S['ModelInfo']>
+export type ImageSizePreset = S['ImageSizePreset']
+export type H3PrecisionInfo = StripIndex<S['H3PrecisionInfo']>
+export type VideoFramePreset = S['VideoFramePreset']
+export type VideoFrameAlignment = S['VideoFrameAlignment']
 export type VideoWorkflowInfo = StripIndex<S['VideoWorkflowInfo']>
 export type OffloadInfo = StripIndex<S['OffloadInfo']>
 export type ComfyTemplate = StripIndex<S['ComfyTemplate']>
@@ -42,12 +48,13 @@ export type Limits = StripIndex<S['StudioLimits']>
 export type PortCondition = S['PortEqualsCondition'] | S['PortEmptyCondition']
 export type PortSpec = S['PortSpec']
 export type StepCatalogItem = StripIndex<S['StepCatalogItem']>
-export type Config = Omit<S['StudioConfig'], 'gpus' | 'image_models' | 'video_models' | 'video_workflows' | 'video_offload_modes' | 'comfy' | 'studio_presets' | 'workflow_step_catalog' | 'limits' | 'defaults'> & {
+export type Config = Omit<S['StudioConfig'], 'gpus' | 'image_models' | 'video_models' | 'video_workflows' | 'video_offload_modes' | 'video_h3_precisions' | 'comfy' | 'studio_presets' | 'workflow_step_catalog' | 'limits' | 'defaults'> & {
   gpus: GpuInfo[]
   image_models: ModelInfo[]
   video_models: ModelInfo[]
   video_workflows: VideoWorkflowInfo[]
   video_offload_modes: OffloadInfo[]
+  video_h3_precisions: H3PrecisionInfo[]
   comfy: {
     templates: ComfyTemplate[]
     samplers: string[]
@@ -129,17 +136,13 @@ export type AssetUpload = S['AssetUpload']
 
 export type RewriteBody = S['Rewrite']
 export type RewriteResult = S['RewriteResult']
-export type ProbeResult = S['ProbeResult']
 export type SessionResult = S['Ok']
-export type LlmProvider = S['ProviderInfo']
-export type LlmKind = LlmProvider['kind']
-export type LlmState = S['LlmState']
-export type LlmProviderBody = S['ProviderInput']
 
 export type ChatImageRef = S['ChatImageRef']
 export type ChatImage = ChatImageRef | (S['ChatImageUpload'] & { size: number })
 export type AgentSettings = S['AgentSettings']
 export type AgentSettingsPatch = S['AgentSettingsPatch']
+export type DshHostApproval = S['DshHostApproval']
 export type DshStatus = S['DshStatus']
 export type DshCommandItem = S['DshCommandItem']
 export type AgentCommandCall = S['AgentCommandCall']
@@ -167,35 +170,23 @@ export type AgentQuestion = S['TimelineQuestion']
 export type AgentQuestionAnswer = S['AgentQuestionAnswer']
 export type AnswerAgentQuestion = S['AnswerAgentQuestion']
 export type AgentQuestionBatch = S['TimelineQuestionBatch']
-export type ConversationTimeline = S['ConversationTimeline']
+export type AgentPlanItem = S['AgentPlanItem']
+export type ConversationTimeline = Omit<S['ConversationTimeline'], 'exchanges'> & {
+  exchanges: SavedAgentExchange[]
+}
 export type WireAgentEvent = S['AgentEvent']
 
 // ── UI & Domain Helper Types ─────────────────────────────────────────────────
 export type JobStage = NonNullable<StripIndex<S['QueueJob']>['stage']>
 
-export interface BrushStroke {
-  size: number
-  points: [number, number][]
-}
-
-export interface EditMask {
-  source_id: string
-  strokes: BrushStroke[]
-}
-
-export const h3PrecisionOptions = [
-  ['bf16', 'BF16 · 原精度'],
-  ['int8_encoder', '仅编码器 INT8'],
-  ['int8_denoiser', '仅去噪器 INT8'],
-  ['int8_both', '编码器与去噪器 INT8'],
-  ['auto_int8', '自动 · 允许 INT8'],
-] as const
+export type BrushStroke = S['EditMaskStrokeInput']
+export type EditMask = S['EditMaskInput']
 
 export function videoOffloadMode(config: { offload_mode?: OffloadMode; auto_offload?: boolean }): OffloadMode {
   return config.offload_mode || (config.auto_offload === false ? 'none' : 'auto')
 }
 
-export type SavedModelLink = string | (Partial<LinkSpec> & { raw?: string }) | null
+export type SavedModelLink = string | S['ModelLinkObjectInput'] | null
 
 export interface ComfyConfig<Link = string> {
   template: string
@@ -210,23 +201,19 @@ export interface ComfyConfig<Link = string> {
 
 export interface LoraTarget {
   mode: Mode
-  engine?: Engine
-  model?: string
+  engine?: Engine | null
+  model?: string | null
   comfy?: { template?: string; diffusion?: SavedModelLink }
 }
 
-export interface GeneratePayload extends GenerationCompute {
+export type GeneratePayload = Omit<S['GenerateInput'], 'mode' | 'prompt' | 'negative' | 'gpu' | 'gpu_pool' | 'poll_rounds' | 'poll_all_proxies' | 'width' | 'height' | 'steps' | 'cfg' | 'seed' | 'count' | 'loras' | 'has_image' | 'comfy'> & {
   mode: Mode
   prompt: string
   negative: string
-  idea?: string
   gpu: string
   gpu_pool: string[]
   poll_rounds: number
   poll_all_proxies: boolean
-  runtime_endpoint?: string
-  workflow_run_id?: string
-  workflow_step_id?: string
   width: number
   height: number
   steps: number
@@ -235,24 +222,7 @@ export interface GeneratePayload extends GenerationCompute {
   count: number
   loras: Lora[]
   has_image: boolean
-  engine?: Engine
-  model?: string
-  chain?: boolean
   comfy?: ComfyConfig
-  custom_transformer_repo?: string
-  custom_transformer_file?: string
-  workflow?: VideoWorkflow
-  num_frames?: number
-  offload_mode?: OffloadMode
-  h3_precision?: H3Precision
-  auto_offload?: boolean
-  has_last_image?: boolean
-  video_reference_id?: string
-  video_task?: VideoTask
-  edit_mask?: EditMask
-  reference_round_ids?: string[]
-  last_frame_round_id?: string
-  video_round_id?: string
 }
 
 // Workflow UI projections derived from generated schema with ergonomic Record<string, any>
@@ -297,32 +267,9 @@ export type WfRun = Omit<StripIndex<S['WorkflowRun']>, 'workflow' | 'step_states
   assets: StripIndex<S['WorkflowAsset']>[]
 }
 
-const STEP_WIRE_KEYS: Record<StepType, readonly string[]> = {
-  asset_input: ['role', 'asset_files', 'round_ids', 'note'],
-  llm_script: ['scene_count', 'output_format', 'instruction'],
-  web_asset_fetch: ['url', 'search_query', 'scenes_from', 'instruction', 'max_images'],
-  image_gen: [
-    'scenes_from', 'ref_sources', 'scene_index', 'prompt_template', 'prompt_prefix', 'engine', 'model', 'comfy',
-    'custom_transformer_repo', 'custom_transformer_file', 'runtime_endpoint', 'negative', 'seed', 'gpu', 'gpu_pool',
-    'poll_rounds', 'poll_all_proxies', 'auto_fallback', 'width', 'height', 'steps', 'cfg', 'max_scenes', 'loras',
-    'lint', 'pose_guard',
-  ],
-  h3_prompt: [
-    'scenes_from', 'keyframe_from', 'extra_ref_sources', 'scene_index', 'workflow', 'video_from', 'video_round_id',
-    'video_task', 'last_frame_round_id', 'num_frames', 'instruction', 'scene_lock',
-  ],
-  video_gen: [
-    'scenes_from', 'keyframe_from', 'prompts_from', 'extra_ref_sources', 'scene_index', 'model', 'workflow',
-    'video_from', 'video_round_id', 'video_task', 'auto_chain', 'last_frame_round_id', 'runtime_endpoint',
-    'negative', 'seed', 'gpu', 'gpu_pool', 'poll_rounds', 'poll_all_proxies', 'auto_fallback', 'width', 'height',
-    'num_frames', 'h3_precision', 'steps', 'cfg', 'offload_mode', 'auto_offload', 'loras',
-  ],
-  video_stitch: ['clips_from', 'clip_round_ids', 'transition', 'fade_s', 'target_width', 'target_height', 'fps'],
-}
-
 function pickStepConfig(type: StepType, raw: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!raw || typeof raw !== 'object') return {}
-  const allowed = STEP_WIRE_KEYS[type]
+  const allowed = GENERATED_STEP_WIRE_KEYS[type]
   const out: Record<string, unknown> = {}
   for (const key of allowed) {
     if (Object.hasOwn(raw, key) && raw[key] !== undefined) {
@@ -359,17 +306,30 @@ export function toWorkflowStepWire(step: WfStep): WorkflowStepWire {
   }
 }
 
+export function normalizeWorkflowDef(wf: WfDef): WfDef {
+  const id = typeof wf.id === 'string' ? wf.id : ''
+  const description = typeof wf.description === 'string' ? wf.description : ''
+  if (wf.id === id && wf.description === description) return wf
+  return { ...wf, id, description }
+}
+
+export function normalizeWorkflowRun(run: WfRun): WfRun {
+  const workflow = normalizeWorkflowDef(run.workflow)
+  return workflow === run.workflow ? run : { ...run, workflow }
+}
+
 export function toWorkflowDraftWire(wf: WfDef): WorkflowDraftWire {
+  const normalized = normalizeWorkflowDef(wf)
   return {
-    ...(wf.id !== undefined ? { id: wf.id } : {}),
-    ...(wf.graph_version !== undefined ? { graph_version: wf.graph_version } : {}),
-    ...(wf.builtin !== undefined ? { builtin: wf.builtin } : {}),
-    name: wf.name,
-    description: wf.description,
-    ...(wf.default_topic !== undefined ? { default_topic: wf.default_topic } : {}),
-    steps: wf.steps.map(toWorkflowStepWire),
-    ...(wf.variables !== undefined ? { variables: wf.variables } : {}),
-    ...(wf.updated_at !== undefined ? { updated_at: wf.updated_at } : {}),
+    ...(normalized.id !== undefined ? { id: normalized.id } : {}),
+    ...(normalized.graph_version !== undefined ? { graph_version: normalized.graph_version } : {}),
+    ...(normalized.builtin !== undefined ? { builtin: normalized.builtin } : {}),
+    name: normalized.name,
+    description: normalized.description,
+    ...(normalized.default_topic !== undefined ? { default_topic: normalized.default_topic } : {}),
+    steps: normalized.steps.map(toWorkflowStepWire),
+    ...(normalized.variables !== undefined ? { variables: normalized.variables } : {}),
+    ...(normalized.updated_at !== undefined ? { updated_at: normalized.updated_at } : {}),
   }
 }
 
@@ -422,64 +382,86 @@ export interface AgentTool {
   name: string
   op?: unknown
   ok: boolean | null
-  call_id?: string
-  code?: ErrorCode
+  call_id?: string | null
+  code?: ErrorCode | null
+  summary?: string | null
+  error?: string | null
 }
 
-export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'editor' | 'run_request'> & {
+export type AgentBlock =
+  | { type: 'text'; text: string; block_id?: string | null }
+  | { type: 'thinking'; text: string; block_id?: string | null }
+  | ({ type: 'tool' } & AgentTool)
+  | { type: 'plan'; items: AgentPlanItem[] }
+  | { type: 'host_approval'; state: 'waiting' | 'resolved'; kind?: string | null; summary?: string | null }
+  | ({ type: 'question' } & AgentQuestionBatch)
+  | { type: 'proposal'; proposal_id: string }
+  | { type: 'operation'; operation_id: string }
+
+export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'blocks' | 'editor' | 'run_request'> & {
   tools: AgentTool[]
+  blocks?: AgentBlock[]
   editor?: EditorSnapshot | null
   run_request?: AgentRunRequest | null
+}
+
+export type AgentToolEvent = Omit<
+  S['AgentEventTool'],
+  'ok' | 'operations' | 'composer_patch' | 'run_updated'
+> & {
+  ok: boolean | null
+  operations?: Operation[] | null
+  composer_patch?: ComposerPatch | null
+  run_updated?: RunShotUpdate[] | null
+}
+
+export type AgentErrorEvent = Omit<
+  S['AgentEventError'],
+  'blocks' | 'editor' | 'attachments' | 'run_updated' | 'composer_patch'
+> & {
+  blocks?: AgentBlock[] | null
+  editor?: EditorSnapshot | null
+  attachments?: ChatImageRef[] | null
+  run_updated?: RunShotUpdate[] | null
+  composer_patch?: ComposerPatch | null
+}
+
+export type AgentDoneEvent = Omit<
+  S['AgentEventDone'],
+  | 'blocks'
+  | 'editor'
+  | 'run_request'
+  | 'proposals'
+  | 'run_updated'
+  | 'operations'
+  | 'composer_patch'
+  | 'mask_editor'
+  | 'attachments'
+> & {
+  blocks?: AgentBlock[] | null
+  editor?: EditorSnapshot | null
+  run_request?: AgentRunRequest | null
+  proposals?: Proposal[] | null
+  run_updated?: RunShotUpdate[] | null
+  operations?: Operation[] | null
+  composer_patch?: ComposerPatch | null
+  mask_editor?: MaskEditorHint | null
+  attachments?: ChatImageRef[] | null
 }
 
 export type AgentEvent =
   | S['AgentEventStarted']
   | S['AgentEventSession']
-  | ({
-      type: 'tool'
-      operations?: Operation[]
-      composer_patch?: ComposerPatch
-      run_updated?: RunShotUpdate[]
-      refresh_run?: boolean
-      refresh_library?: boolean
-      created_run_id?: string | null
-      open_run_id?: string | null
-    } & AgentTool)
+  | S['AgentEventSessionUpdated']
+  | AgentToolEvent
   | S['AgentEventHeartbeat']
   | ({ type: 'question' } & AgentQuestionBatch)
   | S['AgentEventQuestionResolved']
   | S['AgentEventTextDelta']
-  | {
-      type: 'error'
-      code: ErrorCode
-      message: string
-      reason?: 'session_archived' | 'session_blocked' | string
-      attachments?: ChatImageRef[]
-      run_updated?: RunShotUpdate[]
-      refresh_run?: boolean
-      refresh_library?: boolean
-      created_run_id?: string | null
-      open_run_id?: string | null
-    }
-  | {
-      type: 'done'
-      message: string
-      editor: EditorSnapshot | null
-      run_request: AgentRunRequest | null
-      base_revision: string | null
-      editor_saved?: boolean | null
-      editor_conflict?: boolean | null
-      editor_revision?: string | null
-      editor_error_code?: ErrorCode | null
-      proposals?: Proposal[]
-      run_updated?: RunShotUpdate[]
-      refresh_run?: boolean
-      refresh_library?: boolean
-      created_run_id?: string | null
-      open_run_id?: string | null
-      operations?: Operation[]
-      composer_patch?: ComposerPatch | null
-      composer_patch_revision?: string | null
-      mask_editor?: MaskEditorHint | null
-      attachments?: ChatImageRef[]
-    }
+  | S['AgentEventThinkingDelta']
+  | S['AgentEventThinking']
+  | S['AgentEventAssistantSegment']
+  | S['AgentEventPlan']
+  | S['AgentEventHostApproval']
+  | AgentErrorEvent
+  | AgentDoneEvent

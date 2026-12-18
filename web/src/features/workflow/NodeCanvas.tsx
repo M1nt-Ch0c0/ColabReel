@@ -1,6 +1,6 @@
 import { Clapperboard, Film, GripHorizontal, ImageIcon, Images, PanelsTopLeft, ScanSearch, Scissors, Unplug, WandSparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react'
-import type { Progress, Status, StepCatalogItem, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
+import type { GpuInfo, Job, Progress, Status, StepCatalogItem, StepStatus, WfDef, WfRun, WfStep } from '../../api/types'
 import { clamp, cx } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
@@ -14,13 +14,56 @@ export function formatJobProgress(progress?: Progress | null): string {
   return [head, progress.detail, progress.rate].filter(Boolean).join(' · ')
 }
 
-export function activeStepJob(step: WfStep, status?: Status | null, runId?: string | null) {
+export function formatStepLiveProgress(
+  stepProgress?: string | null,
+  jobProgress?: Progress | string | null,
+  options?: { preparing?: boolean },
+): string {
+  const stepText = (stepProgress || '').trim()
+  const jobText = typeof jobProgress === 'string' ? jobProgress.trim() : formatJobProgress(jobProgress)
+  if (!jobText) return stepText
+  if (!stepText || options?.preparing || stepText === jobText) return jobText
+  if (jobText.startsWith(stepText)) return jobText
+  return `${stepText} · ${jobText}`
+}
+
+export function activeStepJob(
+  step: WfStep,
+  status?: Status | null,
+  runId?: string | null,
+  activeJobId?: string | null,
+) {
   if (!status || !runId || (step.type !== 'image_gen' && step.type !== 'video_gen')) return null
   const mode = step.type === 'image_gen' ? 'image' : 'video'
   const jobs = status.running?.length ? status.running : (status.current ? [status.current] : [])
   const matches = (j: typeof jobs[number]) =>
-    j.mode === mode && j.workflow_run_id === runId && j.workflow_step_id === step.id
+    j.mode === mode
+    && j.workflow_run_id === runId
+    && j.workflow_step_id === step.id
+    && (!activeJobId || j.id === activeJobId)
   return jobs.find(j => matches(j) && j.progress) || jobs.find(matches) || null
+}
+
+export function resolveNodeGpuLabel(
+  step: WfStep,
+  activeJob: Job | null,
+  status?: Status | null,
+  gpus?: readonly GpuInfo[],
+): string {
+  if (step.type !== 'image_gen' && step.type !== 'video_gen') return ''
+  if (activeJob?.gpu) return activeJob.gpu
+  const colab = status?.colab
+  const sessions = colab?.sessions || []
+  const endpoint = typeof step.config.runtime_endpoint === 'string' ? step.config.runtime_endpoint.trim() : ''
+  if (endpoint) {
+    const matched = sessions.find(s => s.endpoint === endpoint)
+    if (matched?.gpu) return matched.gpu
+    const confirmed = !!colab && (!colab.authed || (colab.ok && !colab.refreshing && (colab.checked_at ?? 0) > 0))
+    return confirmed ? C.board.gpuUnavailable : ''
+  }
+  const held = sessions.filter(s => s.endpoint && s.gpu && (!gpus?.length || gpus.some(g => g.id === s.gpu.toUpperCase())))
+  const uniqueGpus = [...new Set(held.map(s => s.gpu))]
+  return uniqueGpus.length === 1 ? uniqueGpus[0] : ''
 }
 
 export const NODE_ICONS = {
@@ -38,14 +81,7 @@ export function StepIcon({ type, size = 14 }: { type: WfStep['type']; size?: num
   return <Icon size={size} />
 }
 
-export const STEP_STATUS: Record<StepStatus, string> = {
-  pending: '等待',
-  running: '执行中',
-  done: '完成',
-  error: '失败',
-  skipped: '跳过',
-  canceled: '终止',
-}
+export const STEP_STATUS: Record<StepStatus, string> = C.graph.stepStatus
 
 const HEADER = 48
 const ROW = 32
@@ -99,6 +135,7 @@ export function NodeCanvas({
   const catalog = useStore(s => s.wfData?.step_catalog)
   const toast = useStore(s => s.toast)
   const appStatus = useStore(s => s.status)
+  const gpus = useStore(s => s.cfg?.gpus)
 
   const view = useRef<HTMLDivElement>(null)
   const plane = useRef<HTMLDivElement>(null)
@@ -322,7 +359,7 @@ export function NodeCanvas({
   function connect(a: Socket, b: Socket) {
     const match = pair(a, b)
     if (!match) {
-      toast('请选择匹配的输入和输出端口', 'err')
+      toast(C.graph.canvas.portMismatch, 'err')
       return
     }
     const { input, source } = match
@@ -455,8 +492,7 @@ export function NodeCanvas({
         data-connected={connected}
         data-candidate={activeSocket && !!pair(activeSocket, s)}
         aria-pressed={!!activeSocket && same(activeSocket, s)}
-        aria-label={`${nodeName(nodes.get(s.step)!)} · ${label}${output ? '输出' : '输入'}`}
-        title={readOnly ? `模板引用 · ${s.source}` : s.source ? `${connected ? '来源 · ' : '来源不可用 · '}${(source && source.name) || s.source}` : label}
+        aria-label={C.graph.canvas.portAria(nodeName(nodes.get(s.step)!), label, output)}
         onKeyDown={e => {
           if (s.source && (e.key === 'Delete' || e.key === 'Backspace')) {
             e.preventDefault()
@@ -503,7 +539,9 @@ export function NodeCanvas({
       onPointerCancel={e => end(e, false)}
       onLostPointerCapture={e => end(e, false)}
       onKeyDown={e => {
-        if (e.key === 'Escape') {
+        if (e.key === 'Escape' && (armed || preview || gesture.current)) {
+          e.preventDefault()
+          e.stopPropagation()
           setArmed(undefined)
           setPreview(undefined)
           gesture.current = null
@@ -521,8 +559,7 @@ export function NodeCanvas({
               key={item.type}
               data-tool={item.type}
               disabled={disabled || wf.steps.length >= 32}
-              title={`${item.hint} · 拖入画布或点击添加`}
-              aria-label={`添加${item.label}`}
+              aria-label={C.graph.canvas.addStepAria(item.label)}
               onPointerDown={e => start(e, { kind: 'tool', item })}
               onClick={e => {
                 if (!e.detail || !suppressClick.current) add(item)
@@ -592,6 +629,11 @@ export function NodeCanvas({
               const input = inputs.get(step.id)!
               const Icon = NODE_ICONS[step.type]
               const state = run?.step_states[step.id]
+              const activeJob = state?.status === 'running' ? activeStepJob(step, appStatus, run?.id, state.active_job_id) : null
+              const gpuLabel = resolveNodeGpuLabel(step, activeJob, appStatus, gpus)
+              const progressText = state?.status === 'running'
+                ? formatStepLiveProgress(state.progress, activeJob?.progress, { preparing: state.progress_preparing })
+                : (state?.progress || '')
               return (
                 <article
                   key={step.id}
@@ -608,7 +650,6 @@ export function NodeCanvas({
                     className="graph-handle"
                     type="button"
                     aria-pressed={step.id === selected}
-                    title="拖动或按 Shift + 方向键移动。按 Enter 查看步骤详情。"
                     aria-label={C.board.selectNode(nodeName(step))}
                     onPointerDown={e => {
                       start(e, { kind: 'node', id: step.id, origin: point })
@@ -636,7 +677,7 @@ export function NodeCanvas({
                       <b title={step.name}>{nodeName(step)}</b>
                       <small>
                         {C.board.nodeTypes[step.type]} · {step.id}
-                        {(step.type === 'image_gen' || step.type === 'video_gen') && step.config.gpu && ` · ${step.config.gpu}`}
+                        {gpuLabel && ` · ${gpuLabel}`}
                       </small>
                     </span>
                     {!step.enabled && <small>{C.board.nodeOff}</small>}
@@ -653,8 +694,7 @@ export function NodeCanvas({
                             type="button"
                             className="graph-unplug"
                             disabled={disabled}
-                            title={`断开 ${s.source}`}
-                            aria-label={`断开 ${s.source} → ${step.name} · ${s.label}`}
+                            aria-label={C.graph.canvas.unplugAria(s.source, step.name, s.label)}
                             onClick={() => unplug(s)}
                           >
                             <Unplug size={12} />
@@ -663,13 +703,7 @@ export function NodeCanvas({
                       </div>
                     ))}
                   </div>
-                  {(() => {
-                    const jobProgress = state?.status === 'running'
-                      ? formatJobProgress(activeStepJob(step, appStatus, run?.id)?.progress)
-                      : ''
-                    const text = jobProgress || state?.progress
-                    return text ? <small className="graph-progress">{text}</small> : null
-                  })()}
+                  {progressText ? <small className="graph-progress">{progressText}</small> : null}
                   {fields.get(step.id)}
                 </article>
               )
@@ -719,7 +753,7 @@ export function NodeCanvas({
       )}
       {activeSocket && (
         <div className="graph-link-status" role="status">
-          {activeSocket.field === 'output' ? '点选输入端口，或用方向键切换后按 Enter' : '点选输出端口，或用方向键切换后按 Enter'}
+          {activeSocket.field === 'output' ? C.graph.canvas.connectPickInput : C.graph.canvas.connectPickOutput}
           <button
             type="button"
             className="btn sm ghost"
@@ -729,7 +763,7 @@ export function NodeCanvas({
             }}
           >
             <X size={12} />
-            取消连线
+            {C.graph.canvas.cancelConnect}
           </button>
         </div>
       )}

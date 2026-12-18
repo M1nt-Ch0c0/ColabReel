@@ -6,9 +6,9 @@ import {
   Lock, Minus, Plus, RefreshCw, Save, SlidersHorizontal, Sparkles, Trash2, Wand2, X,
 } from 'lucide-react'
 import { api, media } from '../../api/client'
-import type { ComfyPreset, LlmKind, StudioPreset } from '../../api/types'
+import type { ComfyPreset, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
-import { describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER } from '../../lib/modelHint'
+import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER, supportsGgufModel } from '../../lib/modelHint'
 import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { instant, quick } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
@@ -16,13 +16,14 @@ import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { ResizeHandle } from '../../ui/ResizeHandle'
 import { HeldSession } from '../../ui/HeldSession'
 import { ComfyFields } from '../../ui/ComfyFields'
-import { SizePresets, FramePresets, SamplingFields, VideoModes } from '../../ui/GenerationFields'
+import { FramePresets, SamplingFields, SizePresets, VideoModes, videoWindowSeconds } from '../../ui/GenerationFields'
 import { NamePrompt } from '../../ui/NamePrompt'
 import { AutoOffloadBadge, OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
 import { useDismissiblePopover } from '../../ui/useDismissiblePopover'
 import type { Draft } from '../../store/store'
 import { WorkflowAgent } from '../workflow/WorkflowAgent'
+import { commitRemoteWorkflowRun } from '../workflow/workspace/useRunSaveQueue'
 import { AGENT_COPY as C } from '../workflow/agentCopy'
 import '../workflow/workbench.css'
 import './composer.css'
@@ -55,7 +56,8 @@ function PopoverPanel({ className, contentRef, children }: {
 }
 
 function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video'; scope: string }) {
-  const [open, setOpen] = useState(() => new URLSearchParams(location.search).get('assistant') === 'open')
+  const open = useStore(s => s.assistantOpen)
+  const setOpen = useStore(s => s.setAssistantOpen)
   const locked = useStore(s => !!s.sheet)
   const label = C.agent.workspace[workspace]
   return <WorkflowAgent binding={{
@@ -65,7 +67,7 @@ function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video';
     openRun: async id => {
       try {
         const { run } = await api.wf.run(id)
-        useStore.getState().setWfRun(run)
+        commitRemoteWorkflowRun(run, { force: true })
         useStore.getState().setWorkspace('workflow')
       } catch (e) {
         useStore.getState().toast(e instanceof Error ? e.message : '打开工作流失败', 'err')
@@ -150,17 +152,9 @@ export function Composer() {
       const keyframes = video && draft.workflow === 'fl2va'
       const hasFirst = draft.useFirstFrame && !!refs?.first.set
       const editing = !video && (!!mask || draft.useRef || draft.chain)
-      if (useStore.getState().modelSource !== 'legacy') {
-        await useStore.getState().loadDsh()
-      }
-      const state = useStore.getState()
-      const dsh = state.dsh
-      const dshReady = !!(dsh?.routable && dsh.default_model?.provider && dsh.default_model?.model)
-      const useLegacy = (state.modelSource === 'legacy' || !dshReady) && !!state.llm?.active
-      const active = useLegacy ? state.llm?.active : undefined
+      await useStore.getState().loadDsh()
       const r = await api.rewrite({
         composer_scope: scope,
-        provider_id: active?.provider_id, model: active?.model,
         text: draft.idea.trim(), mode: video ? 'video' : 'image', workflow: draft.workflow, num_frames: draft.frames,
         video_task: videoTask,
         edit_source_id: mask ? mask.source_id : undefined,
@@ -339,62 +333,54 @@ export function Composer() {
   )
 }
 
-const KIND_LABEL: Record<LlmKind, string> = { openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Gemini' }
+/** 改写与助手用的模型，由已连接的助手端提供。 */
+export function resolveModelPickerValue(params: {
+  dsh: ReturnType<typeof useStore.getState>['dsh']
+  dshLoaded: boolean
+}) {
+  const { dsh, dshLoaded } = params
+  if (!dshLoaded) {
+    return { ready: false as const, dshGroups: [], value: '' }
+  }
+  const routableSet = new Set(dsh?.routable_providers ?? [])
+  const dshGroups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0)
+  const dshDefaultProvider = dsh?.routable ? (dsh.default_model?.provider ?? '') : ''
+  const dshDefaultModel = dsh?.routable ? (dsh.default_model?.model ?? '') : ''
+  const value = dshDefaultProvider && dshDefaultModel ? `dsh::${dshDefaultProvider}::${dshDefaultModel}` : ''
+  return { ready: true as const, dshGroups, value }
+}
 
-/** 改写与助手用的模型。优先展示已连接助手端的可用模型，兼容备用直连服务商。 */
 function ModelPicker() {
   const dsh = useStore(s => s.dsh)
-  const llm = useStore(s => s.llm)
-  const modelSource = useStore(s => s.modelSource)
+  const dshLoaded = useStore(s => s.dshLoaded)
   const open = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
   const [busy, setBusy] = useState(false)
 
-  const routableSet = new Set(dsh?.routable_providers ?? [])
-  const dshGroups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
-  const usable = (llm?.providers ?? []).filter(p => p.key_set && p.models.length)
-  if (!dsh && !llm) return null
-  if (!dsh?.connected && !usable.length) {
+  const resolved = resolveModelPickerValue({ dsh, dshLoaded })
+  if (!resolved.ready) return null
+  const { dshGroups, value } = resolved
+  if (!dsh?.connected) {
     return (
       <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'host' })}>
         连接助手端
       </button>
     )
   }
-  if (!dshGroups.length && !usable.length) {
+  if (!dshGroups.length) {
     return dsh?.web_url
       ? <a className="btn sm ghost model-pick empty" href={dsh.web_url} target="_blank" rel="noopener noreferrer">在助手网页端配模型 ↗</a>
       : <button className="btn sm ghost model-pick empty" onClick={() => open('settings', { focus: 'host' })}>选择改写模型</button>
   }
-  const dshDefaultProvider = dsh?.routable ? (dsh.default_model?.provider ?? '') : ''
-  const dshDefaultModel = dsh?.routable ? (dsh.default_model?.model ?? '') : ''
-  const dshReady = !!(dshDefaultProvider && dshDefaultModel)
-  const dshLegacyId = dshDefaultProvider.startsWith('studio-') ? dshDefaultProvider.slice('studio-'.length) : ''
-  const dshDefault = !dshReady
-    ? ''
-    : dshLegacyId && usable.some(p => p.id === dshLegacyId && p.models.includes(dshDefaultModel))
-      ? `legacy::${dshLegacyId}::${dshDefaultModel}`
-      : `dsh::${dshDefaultProvider}::${dshDefaultModel}`
-  const useLegacy = (modelSource === 'legacy' || !dshReady) && !!llm?.active
-  const value = useLegacy ? `legacy::${llm!.active!.provider_id}::${llm!.active!.model}` : dshDefault
   const choose = async (v: string) => {
     if (busy) return
     if (v === '__dsh' && dsh?.web_url) { window.open(dsh.web_url, '_blank', 'noopener,noreferrer'); return }
     if (v === '__settings') { open('settings', { focus: 'host' }); return }
-    const [kind, pid, ...rest] = v.split('::')
+    const [, pid, ...rest] = v.split('::')
     const model = rest.join('::')
     setBusy(true)
     try {
-      if (kind === 'dsh') {
-        useStore.getState().setDshStatus(await api.wf.selectDshModel(pid, model), 'dsh')
-      } else {
-        useStore.setState({ llm: await api.llm.setActive(pid, model), modelSource: 'legacy' })
-        if (dsh?.connected && routableSet.has(`studio-${pid}`)) {
-          try {
-            useStore.getState().setDshStatus(await api.wf.selectDshModel(`studio-${pid}`, model))
-          } catch { /* 助手端同步偏好中，保留前端选择即可 */ }
-        }
-      }
+      useStore.getState().setDshStatus(await api.wf.selectDshModel(pid, model))
     } catch (e) { toast(e instanceof Error ? e.message : '切换失败', 'err') }
     finally { setBusy(false) }
   }
@@ -404,11 +390,6 @@ function ModelPicker() {
       {dshGroups.map(g => (
         <optgroup key={`dsh-${g.id}`} label={`${g.name} · 助手端`}>
           {g.models.map(m => <option key={m.id} value={`dsh::${g.id}::${m.id}`}>{m.name || m.id}</option>)}
-        </optgroup>
-      ))}
-      {usable.map(p => (
-        <optgroup key={p.id} label={`${p.name} · ${KIND_LABEL[p.kind]}`}>
-          {p.models.map(m => <option key={m} value={`legacy::${p.id}::${m}`}>{m}</option>)}
         </optgroup>
       ))}
       {dsh?.web_url && <option value="__dsh">在助手网页端中管理模型…</option>}
@@ -516,7 +497,7 @@ function ImageEngine() {
               <button className="btn sm" disabled={busy} onClick={() => void saveModel()} title="添加到最近使用的生图模型">保存模型</button>
             </div>
           </Field>
-          <datalist id="model-suggest">{cfg.image_models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}{(status?.recent_models || []).map(m => <option key={m} value={m} />)}</datalist>
+          <datalist id="model-suggest">{dedupeImageModelOptions(cfg.image_models, status?.recent_models).map(m => <option key={m.id} value={m.id}>{m.label}</option>)}</datalist>
           <p className="help">{DIFFUSERS_MODEL_GUIDE}</p>
           <p className={cx('help', feedback.warn && 'warn-text')}>{feedback.text}</p>
           {(status?.recent_models || []).length > 0 && (
@@ -524,7 +505,7 @@ function ImageEngine() {
               <span key={m} className={cx('chip', draft.model === m && 'on')}><button onClick={() => patch({ model: m })}>{m.split('/').pop()}</button><button className="x" disabled={busy} onClick={() => void removeModel(m)} aria-label="移除"><X size={11} /></button></span>
             ))}</div>
           )}
-          {draft.model === 'qwen-2.1-q5' && (
+          {supportsGgufModel(draft.model, cfg.image_models) && (
             <details className="fold" open><summary>自定义 GGUF 权重（默认 Q5_K_M）</summary>
               <div className="gguf-links">
                 <input type="text" aria-label="GGUF 仓库" value={draft.ggufRepo} placeholder="仓库，默认 unsloth/Qwen-Image-2.1-GGUF" onChange={e => patch({ ggufRepo: e.target.value })} />
@@ -630,7 +611,7 @@ function VideoRefBoard() {
   const task = useStore(s => s.draft.videoTask)
   const frames = useStore(s => s.draft.frames)
   const maxFrames = useStore(s => s.cfg?.limits.frames_max ?? 345)
-  const windowSeconds = (5 + 17 * Math.ceil((Math.min(frames, maxFrames) - 5) / 17)) / 24
+  const windowSeconds = videoWindowSeconds(frames, maxFrames)
   const maxMB = useStore(s => s.cfg?.limits.video_upload_max_mb ?? 64)
   const open = useStore(s => s.openSheet)
   const busy = useStore(s => s.videoRefBusy)
@@ -664,6 +645,7 @@ function VideoRefBoard() {
 function RefBoard({ video }: { video: boolean }) {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
+  const cfg = useStore(s => s.cfg)
   const refs = useStore(s => s.status?.references ?? null)
   const toast = useStore(s => s.toast)
   const open = useStore(s => s.openSheet)
@@ -683,13 +665,14 @@ function RefBoard({ video }: { video: boolean }) {
   const keyframes = video && draft.workflow === 'fl2va'
   const character = video && draft.workflow === 'ref2va' && draft.videoTask === 'motion'
   const needs = video ? draft.videoTask === 'images' || draft.videoTask === 'motion' : draft.useRef && !draft.chain
+  const uploadMaxMb = cfg?.limits.upload_max_mb ?? 12
   const upload = async (files: FileList | File[], target: 'first' | 'last', append: boolean) => {
     if (busy) return
     setBusy(true)
     try {
       for (const f of keyframes ? [...files].slice(0, 1) : [...files]) {
         if (!/^image\/(png|jpeg|webp)$/.test(f.type)) { toast('只支持 PNG / JPEG / WebP', 'err'); return }
-        if (f.size > 12 * 1048576) { toast('图片超过 12MB', 'err'); return }
+        if (f.size > uploadMaxMb * 1048576) { toast(`图片超过 ${uploadMaxMb}MB`, 'err'); return }
         const r = await api.uploadRef(f, target, append)
         const st = useStore.getState().status
         if (st) useStore.setState({ status: { ...st, references: r.references } })

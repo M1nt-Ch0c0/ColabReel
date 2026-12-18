@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../../api/client'
+import { useStudioEvent, useStudioReset } from '../../../api/events'
 import type { AgentSettings, AgentSettingsPatch } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import type { AgentTab } from './agentTypes'
 
+export const shouldAdvanceHostHealth = (connected: boolean, startedWatermark: number, currentWatermark: number) =>
+  connected && startedWatermark >= currentWatermark
+
 export function useAgentHost(open: boolean, tab: AgentTab) {
   const dsh = useStore(s => s.dsh)
   const dshStatusError = useStore(s => s.dshStatusError)
-  const loadDsh = useStore(s => s.loadDsh)
+  const setDshStatus = useStore(s => s.setDshStatus)
   const openSheet = useStore(s => s.openSheet)
   const toast = useStore(s => s.toast)
 
@@ -17,6 +21,13 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
   const [loadingSettings, setLoadingSettings] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
   const [retryingConnect, setRetryingConnect] = useState(false)
+
+  const initialHealthy = dsh?.connected ? 1 : 0
+  const [hostHealthySeq, setHostHealthySeq] = useState(initialHealthy)
+  const [hostDisconnectWatermark, setHostDisconnectWatermark] = useState(initialHealthy)
+  const watermarkRef = useRef(initialHealthy)
+  const probeSeqRef = useRef(0)
+  const prevConnectedRef = useRef(!!dsh?.connected)
 
   // Separate read and mutation generations so tab-switch GETs can never discard or overwrite a PATCH.
   const getSeqRef = useRef(0)
@@ -31,6 +42,47 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
     return () => { mountedRef.current = false }
   }, [])
 
+  const markHealthy = useCallback((targetSeq?: number) => {
+    const nextSeq = Math.max(watermarkRef.current, targetSeq ?? watermarkRef.current, 1)
+    if (nextSeq > watermarkRef.current) {
+      watermarkRef.current = nextSeq
+      setHostDisconnectWatermark(nextSeq)
+    }
+    setHostHealthySeq(prev => (prev >= nextSeq ? prev : nextSeq))
+  }, [])
+
+  const probeHost = useCallback(async (): Promise<boolean> => {
+    const startedWatermark = watermarkRef.current
+    const reqSeq = ++probeSeqRef.current
+    try {
+      const status = await api.wf.dsh()
+      if (!mountedRef.current || reqSeq !== probeSeqRef.current) return false
+      setDshStatus(status)
+      if (shouldAdvanceHostHealth(!!status.connected, startedWatermark, watermarkRef.current)) {
+        markHealthy(startedWatermark)
+        return true
+      }
+    } catch { /* transient probe failure; SSE push or manual retry recovers */ }
+    return false
+  }, [markHealthy, setDshStatus])
+
+  useStudioEvent('host', frame => {
+    const status = frame.data
+    setDshStatus(status)
+    if (status.connected) {
+      markHealthy(watermarkRef.current)
+    }
+  })
+
+  useEffect(() => {
+    const nowConnected = !!dsh?.connected
+    if (nowConnected && !prevConnectedRef.current) {
+      if (hostHealthySeq >= watermarkRef.current) markHealthy()
+      else void probeHost()
+    }
+    prevConnectedRef.current = nowConnected
+  }, [dsh?.connected, hostHealthySeq, markHealthy, probeHost])
+
   const loadSettings = useCallback(async () => {
     const getSeq = ++getSeqRef.current
     const patchEpoch = patchSeqRef.current
@@ -39,7 +91,6 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
     try {
       const res = await api.wf.agentSettings()
       if (!mountedRef.current) return
-      // Never let a read started before or during a PATCH overwrite the committed PATCH state.
       if (getSeq === getSeqRef.current && patchEpoch === patchSeqRef.current) {
         setAgentSettings(res)
         setSettingsError(false)
@@ -50,52 +101,35 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
       }
     } finally {
       inFlightGetsRef.current = Math.max(0, inFlightGetsRef.current - 1)
-      if (mountedRef.current && inFlightGetsRef.current === 0) {
-        setLoadingSettings(false)
-      }
+      if (mountedRef.current && inFlightGetsRef.current === 0) setLoadingSettings(false)
     }
   }, [])
 
   useEffect(() => {
     if (!open) return
     void loadSettings()
-  }, [open, tab, loadSettings])
+    if (dsh === null) void probeHost()
+  }, [open, tab, dsh === null, loadSettings, probeHost]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Poll host connection status while panel is open and offline: 4s x 3, then 15s.
-  useEffect(() => {
-    if (!open) return
-    if (dsh === null) {
-      void loadDsh()
-      return
-    }
-    if (dsh.connected) return
-    let alive = true
-    let attempts = 0
-    let timer = 0
-    function scheduleNext() {
-      const delay = attempts < 3 ? 4000 : 15000
-      timer = window.setTimeout(async () => {
-        attempts++
-        await loadDsh()
-        if (alive && !useStore.getState().dsh?.connected) scheduleNext()
-      }, delay)
-    }
-    scheduleNext()
-    return () => {
-      alive = false
-      clearTimeout(timer)
-    }
-  }, [open, dsh?.connected, dsh === null, loadDsh])
+  useStudioReset(() => {
+    if (open) void loadSettings()
+  }, open)
+
+  const notifyHostDisconnected = useCallback((): number => {
+    const requiredSeq = watermarkRef.current + 1
+    watermarkRef.current = requiredSeq
+    setHostDisconnectWatermark(requiredSeq)
+    void probeHost()
+    return requiredSeq
+  }, [probeHost])
 
   const updateAgentSettings = useCallback(async (patch: AgentSettingsPatch) => {
     const patchSeq = ++patchSeqRef.current
-    // Invalidate reads started before this PATCH.
     ++getSeqRef.current
     setSavingSettings(true)
     try {
       const next = await api.wf.updateAgentSettings(patch)
       if (mountedRef.current && patchSeq === patchSeqRef.current) {
-        // Invalidate any GET started while this PATCH was in flight so a delayed GET cannot revert it.
         ++getSeqRef.current
         setAgentSettings(next)
         setSettingsError(false)
@@ -103,20 +137,18 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
     } catch {
       toast(C.settings.autoConfirm.saveFailed, 'err')
     } finally {
-      if (mountedRef.current && patchSeq === patchSeqRef.current) {
-        setSavingSettings(false)
-      }
+      if (mountedRef.current && patchSeq === patchSeqRef.current) setSavingSettings(false)
     }
   }, [toast])
 
   const retryConnect = useCallback(async () => {
     setRetryingConnect(true)
     try {
-      await Promise.all([loadDsh(), loadSettings()])
+      await Promise.all([probeHost(), loadSettings()])
     } finally {
       if (mountedRef.current) setRetryingConnect(false)
     }
-  }, [loadDsh, loadSettings])
+  }, [loadSettings, probeHost])
 
   const openHostSettings = useCallback(() => {
     openSheet('settings', { focus: 'host' })
@@ -125,6 +157,11 @@ export function useAgentHost(open: boolean, tab: AgentTab) {
   return {
     dsh,
     connected: !!dsh?.connected,
+    hostApproval: dsh?.host_approval ?? null,
+    capabilities: dsh?.capabilities ?? {},
+    hostHealthySeq,
+    hostDisconnectWatermark,
+    notifyHostDisconnected,
     hostError: dshStatusError || undefined,
     agentSettings,
     settingsError,

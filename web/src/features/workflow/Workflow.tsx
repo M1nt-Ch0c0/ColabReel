@@ -26,9 +26,18 @@ export function WorkflowWorkspace() {
         <ChevronDown size={13} />
         {C.board.library}
       </button>
-      <WorkflowSidebar draft={nav.draft} onOpen={nav.openTpl} openRun={nav.openRun} />
+      <WorkflowSidebar
+        draft={nav.draft}
+        agentOpen={nav.selection.agentOpen}
+        onToggleAgent={() => {
+          nav.selection.setAgentOpen(!nav.selection.agentOpen)
+          nav.setLibrary(false)
+        }}
+        onOpen={nav.openTpl}
+        openRun={nav.openRun}
+      />
       <div className="wf-main" key={run?.id ?? nav.draft?.id ?? 'start'}>
-        {!data ? (
+        {!data || nav.loadingInitialRun ? (
           <div className="empty"><span className="spinner" /></div>
         ) : run ? (
           <RunCanvas
@@ -37,18 +46,33 @@ export function WorkflowWorkspace() {
             openRun={nav.openRun}
             selection={nav.selection}
             carriedChat={nav.carriedChat?.runId === run.id ? nav.carriedChat : null}
+            consumePendingAction={nav.consumePendingAction}
+            clearCarriedChat={nav.clearCarriedChat}
           />
         ) : nav.draft ? (
           <DraftCanvas
             key={nav.draftKey}
             tpl={nav.draft}
             draftGen={nav.draftGen}
+            initialDraftId={nav.draftId}
+            pendingAction={nav.pendingAction}
+            consumePendingAction={nav.consumePendingAction}
+            isNavGenCurrent={nav.isNavGenCurrent}
+            getExplicitNavSeq={nav.getExplicitNavSeq}
             openRun={nav.openRun}
             commitDraftRun={nav.commitDraftRun}
             selection={nav.selection}
           />
         ) : (
-          <WorkflowStart builtin={data.builtin} onOpen={nav.openTpl} />
+          <WorkflowStart
+            builtin={data.builtin}
+            navGen={nav.navGen}
+            isNavGenCurrent={nav.isNavGenCurrent}
+            getExplicitNavSeq={nav.getExplicitNavSeq}
+            onOpen={nav.openTpl}
+            openRun={nav.openRun}
+            selection={nav.selection}
+          />
         )}
       </div>
     </div>

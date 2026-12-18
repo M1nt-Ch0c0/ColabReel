@@ -14,11 +14,13 @@ from functools import partial
 from pathlib import Path
 
 from .colab.client import ColabBackend
+from .events import EventBus
 from .gallery import Store
 from .generation.studio import Studio
 from .logs import LogBuffer
+from .workflows.agent_tools import editor_revision
 from .workflows.copilot import HarnessSessions, run_prompt_turn
-from .workflows.dsh_daemon import DshWebDaemon
+from .workflows.dsh_daemon import DshBridge
 from .workflows.engine import WorkflowEngine
 from .workflows.harness_errors import HarnessError
 from .workflows.harness_paths import prune_profiles
@@ -53,7 +55,8 @@ class Runtime:
     studio: Studio
     workflows: WorkflowEngine
     harness_sessions: HarnessSessions = field(default_factory=HarnessSessions, repr=False)
-    dsh: DshWebDaemon = field(init=False, repr=False)
+    events: EventBus = field(default_factory=EventBus, repr=False)
+    dsh: DshBridge = field(init=False, repr=False)
     harness_store: HarnessStore = field(init=False, repr=False)
     operations: Operations = field(init=False, repr=False)
 
@@ -61,12 +64,52 @@ class Runtime:
         self.harness_store = HarnessStore(self.root)
         self.workflows.harness_store = self.harness_store
         self.operations = Operations(self.harness_store, self.studio)
+        self.operations.events = self.events
         self.studio.on_job_finished = self.operations.record_terminal
         if callable(getattr(self.operations, "is_job_active", None)):
             self.studio.is_operation_job_active = self.operations.is_job_active
-        self.dsh = DshWebDaemon(self)
+        self.dsh = DshBridge(self)
         self.studio.dsh = self.dsh
         self.studio.prompt_turn = partial(run_prompt_turn, self)
+        self.store.on_change = self._on_gallery_change
+        self.studio.on_state_changed = self.publish_studio
+        self.workflows.on_run_change = self._on_run_change
+
+    def _on_gallery_change(self, payload: dict) -> None:
+        self.events.publish("round", payload, key=payload.get("round_id"))
+        self.publish_studio()
+
+    def _on_run_change(self, run_id: str, payload: dict) -> None:
+        if payload.get("deleted"):
+            self.events.publish("run", payload, key=run_id)
+        else:
+            out = {**payload, "editor_revision": editor_revision(payload)}
+            self.events.publish("run", out, key=run_id)
+        self.publish_studio()
+
+    def publish_studio(self) -> None:
+        """Publish an unlocked studio status snapshot onto the SSE EventBus."""
+        try:
+            snap = self.studio.snapshot()
+            snap["server_time"] = int(time.time())
+            snap["gallery_rev"] = self.store.rev
+            snap["latest"] = self.store.latest()
+            snap["references"] = self.studio.refs_report()
+            snap["recent_models"] = self.studio.recent_models()
+            snap["recent_loras"] = self.studio.recent_loras()
+            snap["comfy_presets"] = self.studio.comfy_presets()
+            snap["studio_presets"] = self.studio.studio_presets()
+            colab_report = (
+                self.colab.cached_status_report()
+                if hasattr(self.colab, "cached_status_report")
+                else self.colab.status_report(blocking=False)
+            )
+            snap["colab"] = colab_report
+            snap["workflow_active"] = self.workflows.active_summary()
+            snap["log_seq"] = self.log.since(0)[1]
+            self.events.publish("studio", snap, key="studio")
+        except Exception:
+            pass
 
     @classmethod
     def open(cls, root: Path) -> Runtime:
@@ -90,6 +133,7 @@ class Runtime:
         colab = ColabBackend(root, log)
         store = Store(root / "out", log)
         studio = Studio(root, secret, colab, store, log, _parse_idle_seconds(os.environ.get("QP_IDLE_SECONDS")))
+        colab.set_busy_probe(lambda ep: bool(studio.job_stage_on(ep)))
         return cls(root, secret, log, colab, store, studio, WorkflowEngine(root, studio, store, log))
 
     def agent_settings(self) -> dict:
@@ -118,14 +162,14 @@ class Runtime:
 
     def recover(self) -> None:
         self.studio.recover()
-        self.dsh.start_async()
 
-    def shutdown(self, *, drain_timeout: float = 8.0) -> None:
+    def shutdown(self, *, drain_timeout: float = 8.0, external_writers_alive: tuple[str, ...] = ()) -> None:
         # Strict teardown order:
-        # 0. Stop admission & broadcast cancel to active runs/turns/jobs immediately.
+        # 0. Close SSE EventBus & stop admission and broadcast cancel to active runs/turns/jobs immediately.
         # 1. Shut down harness sessions -> drain DSH -> finish draining unblocked session workers
         # -> stop Studio (incl. Colab background refresh) -> clear callbacks & drain operation executors
         # -> drain/detach WorkflowEngine -> verify all writers exited before closing SQLite.
+        self.events.close()
         drain_timeout = max(0.0, float(drain_timeout))
         deadline = time.monotonic() + drain_timeout
         studio_work = getattr(self.studio, "_work", None)
@@ -286,6 +330,9 @@ class Runtime:
                             still_alive.append("workflow_engine")
                         if studio_err is not None:
                             still_alive.append(f"studio({type(studio_err).__name__})")
+                        for writer in external_writers_alive:
+                            if writer and writer not in still_alive:
+                                still_alive.append(writer)
                         if not still_alive:
                             detached = self.workflows.detach_harness()
                             if detached is False:
@@ -352,7 +399,6 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
                 except (sqlite3.Error, OSError) as exc:
                     s.log(f"助手草稿对话未能清理 ({type(exc).__name__})")
                 try:
-                    s.harness_store.prune_telemetry()
                     s.harness_store.prune_expired(
                         active_keys=s.harness_sessions.active_keys(),
                         is_saved_run=_is_saved_run,
@@ -368,16 +414,25 @@ async def open_runtime(data: Path, services: Runtime | None = None) -> AsyncIter
             yield s
         finally:
             stop.set()
+            s.events.close()
             await asyncio.to_thread(cleaner.join, 30.0)
             cleaner_alive = cleaner.is_alive()
             try:
-                await asyncio.to_thread(s.shutdown)
+                if cleaner_alive:
+                    try:
+                        shutdown_params = inspect.signature(s.shutdown).parameters
+                    except (TypeError, ValueError):
+                        shutdown_params = {}
+                    if "external_writers_alive" in shutdown_params:
+                        await asyncio.to_thread(s.shutdown, external_writers_alive=("housekeeping",))
+                    else:
+                        release_lock = False
+                        raise ShutdownDrainError("关闭超时，后台清理线程仍未退出")
+                else:
+                    await asyncio.to_thread(s.shutdown)
             except ShutdownDrainError:
                 release_lock = False
                 raise
-            if cleaner_alive:
-                release_lock = False
-                raise ShutdownDrainError("关闭超时，后台清理线程仍未退出")
     finally:
         if release_lock:
             owner.close()

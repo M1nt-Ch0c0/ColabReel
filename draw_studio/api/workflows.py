@@ -5,20 +5,20 @@ import math
 import re
 import sqlite3
 import uuid
+from contextlib import ExitStack
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..errors import LlmError
 from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
 from ..workflows.composer_sessions import sync_composer
 from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
-from ..workflows.engine import RUN_ID_RE
+from ..workflows.engine import RUN_ID_RE, RunNotFound
 from ..workflows.harness_errors import HarnessError, host_disconnected_error
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import (
@@ -50,7 +50,7 @@ from ..workflows.shot_service import (
     undo_composer,
 )
 from . import responses
-from .core import IMAGE_BODY, Raw, State, image_type, media_file, media_route, readable
+from .core import IMAGE_BODY, Raw, State, media_file, media_route, readable
 from .error_models import ErrorCode
 from .requests.workflows import (
     CreateRunInput,
@@ -128,7 +128,6 @@ class AgentTurn(BaseModel):
     conversation_key: str | None = Field(default=None, max_length=80)
     command: AgentCommandCall | None = None
     turn_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
-    reload_plugins: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -146,6 +145,8 @@ class TimelineTool(BaseModel):
     ok: bool | None = None
     call_id: str | None = None
     code: ErrorCode | None = None
+    summary: str | None = None
+    error: str | None = None
 
 
 class ExchangeContent(BaseModel):
@@ -153,11 +154,15 @@ class ExchangeContent(BaseModel):
     user: str
     answer: str
     tools: list[TimelineTool]
+    blocks: list[dict[str, Any]] = Field(default_factory=list)
+    command: AgentCommandCall | None = None
+    workspace: Literal["workflow", "image", "video"] | None = None
     proposals: list[Proposal] = Field(default_factory=list)
     operation_id: str | None = None
     operation_ids: list[str] = Field(default_factory=list)
     attachments: list[ChatImageRef] = Field(default_factory=list)
     created_run_id: str | None = None
+    base_revision: str | None = None
     editor_saved: bool | None = None
     editor_conflict: bool | None = None
     editor_revision: str | None = None
@@ -178,6 +183,10 @@ class AgentQuestionAnswer(BaseModel):
     custom: str | None = Field(default=None, max_length=10000)
 
 
+class AgentQuestionAnswerInput(AgentQuestionAnswer):
+    model_config = ConfigDict(extra="forbid")
+
+
 class TimelineQuestionOption(BaseModel):
     label: str
     description: str | None = None
@@ -194,6 +203,7 @@ class TimelineQuestion(BaseModel):
 
 class TimelineQuestionBatch(BaseModel):
     request_id: str
+    turn_id: str | None = None
     questions: list[TimelineQuestion]
     outcome: Literal["answered", "cancelled"] | None = None
     answers: list[AgentQuestionAnswer] | None = None
@@ -214,6 +224,7 @@ class TimelineExchange(ExchangeContent):
     instructions: str | None = None
     images: list[str] = Field(default_factory=list)
     error_code: ErrorCode | None = None
+    error_reason: str | None = None
     step_id: str | None = None
     background: bool = False
     questions: list[TimelineQuestionBatch] = Field(default_factory=list)
@@ -224,6 +235,7 @@ class TimelineExchange(ExchangeContent):
 class ConversationTimeline(BaseModel):
     exchanges: list[TimelineExchange]
     writing: bool = False
+    pending_question: TimelineQuestionBatch | None = None
     revision: str | None = None
 
 
@@ -239,7 +251,7 @@ class StopResult(BaseModel):
 
 class AnswerAgentQuestion(InterruptTurn):
     request_id: str = Field(min_length=1, max_length=200)
-    answers: list[AgentQuestionAnswer] = Field(min_length=1, max_length=100)
+    answers: list[AgentQuestionAnswerInput] = Field(min_length=1, max_length=100)
 
 
 class QuestionAnswerResult(BaseModel):
@@ -302,6 +314,14 @@ class DshCommandItem(BaseModel):
     source: str = "command"
 
 
+class DshHostApproval(BaseModel):
+    state: Literal["waiting", "resolved"]
+    session_id: str | None = None
+    turn_id: str | None = None
+    kind: str | None = None
+    summary: str | None = None
+
+
 class DshStatus(BaseModel):
     enabled: bool
     connected: bool = False
@@ -312,6 +332,10 @@ class DshStatus(BaseModel):
     host_profile: str | None = None
     host_version: str = ""
     plugin_version: str = ""
+    min_plugin_version: str = ""
+    plugin_outdated: bool = False
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+    host_approval: DshHostApproval | None = None
     bridge_token: str = ""
     connected_at: str | None = None
     web_url: str | None = None
@@ -340,6 +364,7 @@ class AgentSession(BaseModel):
     background: bool = False
     running: bool = False
     run_id: str | None = None
+    workflow_name: str | None = None
     active_operations: int = 0
 
 
@@ -373,7 +398,26 @@ def _valid_conversation_key(key: str) -> bool:
     )
 
 
-def _hydrate_session(s: State, row: dict) -> dict:
+def _resolve_workflow_name(s: State, row: dict, run_names: dict[str, str | None] | None = None) -> str | None:
+    if row.get("workspace") != "workflow":
+        return None
+    lookup_id = row.get("run_id") or (row["scope"] if RUN_ID_RE.fullmatch(str(row.get("scope") or "")) else None)
+    if not lookup_id:
+        return None
+    if run_names is not None and lookup_id in run_names:
+        return run_names[lookup_id]
+    try:
+        run = s.workflows.get_run(lookup_id)
+    except Exception:
+        run = None
+    wf = run.get("workflow") if isinstance(run, dict) else None
+    name = str(wf.get("name") or "").strip() or None if isinstance(wf, dict) else None
+    if run_names is not None:
+        run_names[lookup_id] = name
+    return name
+
+
+def _hydrate_session(s: State, row: dict, *, run_names: dict[str, str | None] | None = None) -> dict:
     key = row["key"]
     active_ops = 0
     try:
@@ -383,6 +427,7 @@ def _hydrate_session(s: State, row: dict) -> dict:
         _log.debug("Failed to count active operations for session %s", key, exc_info=True)
     return {
         **row,
+        "workflow_name": _resolve_workflow_name(s, row, run_names=run_names),
         "running": s.harness_sessions.is_turn_active(key),
         "active_operations": active_ops,
     }
@@ -491,7 +536,17 @@ def agent_sessions(
             raise HarnessError("invalid_argument")
         _seed_scope_session_if_needed(s, scope)
     rows = s.harness_store.list_sessions(limit=limit, scope=scope)
-    return {"sessions": [_hydrate_session(s, row) for row in rows]}
+    run_names: dict[str, str | None] | None = None
+    if any(row.get("workspace") == "workflow" for row in rows):
+        try:
+            run_names = {
+                item["id"]: str(item.get("workflow_name") or "").strip() or None
+                for item in s.workflows.list_runs()
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+        except Exception:
+            run_names = {}
+    return {"sessions": [_hydrate_session(s, row, run_names=run_names) for row in rows]}
 
 
 @router.post("/agent/sessions", response_model=AgentSession)
@@ -499,17 +554,19 @@ def create_agent_session(body: AgentSessionCreate, s: State):
     if not _valid_conversation_key(body.scope):
         raise HarnessError("invalid_argument")
     _seed_scope_session_if_needed(s, body.scope)
-    existing = s.harness_store.list_sessions(limit=50, scope=body.scope)
-    if any(s.harness_sessions.is_turn_active(row["key"]) for row in existing):
-        raise HarnessError("session_busy")
-    row = s.harness_store.create_session(
-        scope=body.scope,
-        workspace=body.workspace,
-        run_id=body.run_id,
-        title=body.title,
-        activate=True,
-    )
-    return _hydrate_session(s, row)
+    with s.harness_sessions.reserve_scope(body.scope, body.run_id):
+        existing = s.harness_store.list_sessions(limit=50, scope=body.scope)
+        if s.harness_sessions.is_turn_active(body.scope) or any(
+            s.harness_sessions.is_turn_active(row["key"]) for row in existing
+        ):
+            raise HarnessError("session_busy")
+        row = s.harness_store.create_session(
+            scope=body.scope, workspace=body.workspace, run_id=body.run_id, title=body.title, activate=True,
+        )
+    hydrated = _hydrate_session(s, row)
+    if getattr(s, "events", None) is not None:
+        s.events.publish("exchange", {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated}, key=hydrated["key"])
+    return hydrated
 
 
 @router.post("/agent/sessions/{key}/activate", response_model=AgentSession)
@@ -522,13 +579,24 @@ def activate_agent_session(key: str, s: State):
         row = s.harness_store.get_session(key)
     if row is None:
         raise HarnessError("not_found")
-    peers = s.harness_store.list_sessions(limit=50, scope=row["scope"])
-    if s.harness_sessions.is_turn_active(key) or any(s.harness_sessions.is_turn_active(r["key"]) for r in peers):
-        raise HarnessError("session_busy")
-    activated = s.harness_store.activate_session(key)
+    with s.harness_sessions.reserve_scope(key, row["scope"]):
+        row = s.harness_store.get_session(key)
+        if row is None:
+            raise HarnessError("not_found")
+        peers = s.harness_store.list_sessions(limit=50, scope=row["scope"])
+        if (
+            s.harness_sessions.is_turn_active(key)
+            or s.harness_sessions.is_turn_active(row["scope"])
+            or any(s.harness_sessions.is_turn_active(r["key"]) for r in peers)
+        ):
+            raise HarnessError("session_busy")
+        activated = s.harness_store.activate_session(key)
     if activated is None:
         raise HarnessError("not_found")
-    return _hydrate_session(s, activated)
+    hydrated = _hydrate_session(s, activated)
+    if getattr(s, "events", None) is not None:
+        s.events.publish("exchange", {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated}, key=hydrated["key"])
+    return hydrated
 
 
 def _conversation_rows(key: str, s: State, *, timeline: bool):
@@ -538,6 +606,7 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
     # A turn writes history before releasing its activity. Read in the opposite order
     # so a poll across that handoff sees the pending exchange or its persisted reply.
     pending, writing = s.harness_sessions.timeline_activity(key) if timeline else (None, False)
+    pending_question = s.harness_sessions.pending_question(key) if timeline else None
     exchanges = recent_exchanges(s.root, key)
     if timeline:
         if pending and all(row["id"] != pending["id"] for row in exchanges):
@@ -549,7 +618,7 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
         row["proposals"] = (
             [
                 store.public_proposal(proposal)
-                for pid in ids[-2:]
+                for pid in dict.fromkeys(ids)
                 if isinstance(pid, str)
                 and (proposal := store.get_proposal(pid))
                 and proposal["scope_key"] == key
@@ -560,7 +629,7 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
         if "operation_ids" not in row and (operation_id := row.get("operation_id")):
             row["operation_ids"] = [operation_id]
     if timeline:
-        payload = {"exchanges": exchanges, "writing": writing}
+        payload = {"exchanges": exchanges, "writing": writing, "pending_question": pending_question}
         return {**payload, "revision": _snapshot_revision(payload)}
     return {"exchanges": exchanges}
 
@@ -591,7 +660,14 @@ def sync_agent_composer(key: str, body: ComposerSync, s: State) -> responses.Com
     snapshot = body.composer.model_dump(exclude_none=True) if body.composer else None
     if snapshot is not None and (snapshot.get("mode") != body.workspace or snapshot.get("revision") != body.revision):
         raise HarnessError("invalid_argument", details={"fields": ["composer"], "reason": "快照的工作区和版本须与请求一致"})
-    return sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
+    res = sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
+    if res.get("patch") and getattr(s, "events", None) is not None:
+        s.events.publish(
+            "composer",
+            {"session_key": key, "workspace": body.workspace, "revision": res["patch"].get("revision") or body.revision, "patch": res["patch"]},
+            key=key,
+        )
+    return res
 
 
 @readable(router, "/agent/conversations/{key}/timeline", response_model=ConversationTimeline)
@@ -604,9 +680,7 @@ def conversation_image(key: str, image_id: ImageId, request: Request, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
     path = image_folder(s.root, key) / image_id
-    if not path.is_file():
-        raise HarnessError("not_found")
-    return media_file(request, path, image_type(path))
+    return media_file(request, path, None, not_found=HarnessError("not_found"))
 
 
 @router.delete("/agent/conversations/{key}", response_model=AgentConversationDeleteResult)
@@ -614,11 +688,19 @@ def delete_agent_conversation(key: str, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
     with s.harness_sessions.deletion_guard((key,)):
+        dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
         s.harness_sessions.forget(s.root, key)
         active = s.harness_store.delete_session(key)
     if getattr(s, "dsh", None) is not None:
-        s.dsh.forget(key)
-    return {"deleted": True, "next_active": _hydrate_session(s, active) if active else None}
+        s.dsh.forget(dsh_session_id)
+    next_active = _hydrate_session(s, active) if active else None
+    if getattr(s, "events", None) is not None:
+        s.events.publish(
+            "exchange",
+            {"session_key": key, "phase": "session_deleted", "next_active": next_active},
+            key=key,
+        )
+    return {"deleted": True, "next_active": next_active}
 
 
 @router.post("/agent/conversations/{key}/stop", response_model=StopResult)
@@ -627,7 +709,8 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
         raise HarnessError("invalid_argument")
     stopped = s.harness_sessions.interrupt(key, body.turn_id)
     if stopped and getattr(s, "dsh", None) is not None:
-        s.dsh.stop_turn(key)
+        dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
+        s.dsh.stop_turn(dsh_session_id)
     return {"stopped": stopped}
 
 
@@ -635,8 +718,9 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
 def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
+    dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
     return s.dsh.answer_question(
-        key,
+        dsh_session_id,
         body.turn_id,
         body.request_id,
         [answer.model_dump(exclude_none=True) for answer in body.answers],
@@ -648,7 +732,10 @@ def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
     response_class=StreamingResponse,
     responses={
         200: {
-            "description": "逐行 JSON 事件（started、session、tool、text_delta、question、question_resolved、heartbeat、done 或 error）",
+            "description": (
+                "逐行 JSON 事件（started、session、session_updated、tool、text_delta、thinking_delta、"
+                "thinking、assistant_segment、plan、host_approval、question、question_resolved、heartbeat、done 或 error）"
+            ),
             "content": {
                 "application/x-ndjson": {
                     "schema": {"type": "string"},
@@ -703,20 +790,15 @@ def agent_turn(body: AgentTurn, s: State):
             raise HarnessError("revision_conflict", details={"current_revision": revision})
         normalized.update(id=stored["id"], builtin=bool(stored.get("builtin")))
         snapshot = {"workflow": normalized, "topic": saved["topic"]}
-    elif key and body.workspace == "workflow" and s.workflows.get_run(key):
-        raise HarnessError("draft_already_saved", details={"run_id": key})
+    elif body.workspace == "workflow":
+        draft_check_key = scope_key if (scope_key and DRAFT_KEY.fullmatch(scope_key)) else key
+        if draft_check_key and s.workflows.get_run(draft_check_key):
+            raise HarnessError("draft_already_saved", details={"run_id": draft_check_key})
 
     dsh = getattr(s, "dsh", None)
     if dsh is None or not dsh.connected:
         raise host_disconnected_error()
-    has_model = bool(dsh.has_routable_model())
-    if not has_model:
-        try:
-            s.studio.llm.resolve()
-            has_model = True
-        except (ValueError, LlmError):
-            pass
-    if not has_model:
+    if not dsh.has_routable_model():
         raise HarnessError("model_unconfigured")
     if body.workspace != "workflow" and (body.run_id or body.selected_step or body.selected_shot):
         raise HarnessError("invalid_argument")
@@ -753,7 +835,7 @@ def agent_turn(body: AgentTurn, s: State):
     return StreamingResponse(
         stream(),
         media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache, no-store, no-transform", "X-Accel-Buffering": "no"},
     )
 
 
@@ -840,13 +922,22 @@ def rewrite_shots(run_id: str, step_id: str, body: InlineRewrite, s: State):
     metrics.observe({**call, "ok": None})
     code = "internal_error"
     try:
-        if not RUN_ID_RE.fullmatch(run_id) or not s.workflows.get_run(run_id):
+        if not RUN_ID_RE.fullmatch(run_id):
             raise HarnessError("not_found")
-        key = s.harness_store.prompt_session(run_id, "workflow", run_id, body.conversation_key)
-        with s.harness_sessions.track_shot_rewrite(key):
-            proposal = rewrite_prompt(
-                s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model
-            )
+        with ExitStack() as stack:
+            stack.enter_context(s.harness_sessions.reserve_scope(run_id, body.conversation_key))
+            if not s.workflows.get_run(run_id):
+                raise HarnessError("not_found")
+            key = s.harness_store.prompt_session(run_id, "workflow", run_id, body.conversation_key)
+            if key not in {run_id, body.conversation_key}:
+                stack.enter_context(s.harness_sessions.reserve_scope(key))
+                current = s.harness_store.get_session(key)
+                if current is None or current["scope"] != run_id:
+                    raise HarnessError("session_busy")
+            with s.harness_sessions.track_shot_rewrite(key, scope=run_id):
+                proposal = rewrite_prompt(
+                    s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model
+                )
         metrics.observe({**call, "ok": True, "_proposal_id": proposal["proposal_id"]})
         return proposal
     except HarnessError as exc:
@@ -938,17 +1029,35 @@ def update_run(run_id: str, body: UpdateRunInput, s: State) -> responses.Updated
 def delete_run(run_id: str, s: State) -> responses.Ok:
     if not RUN_ID_RE.fullmatch(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
-    scope_keys = {run_id, *s.harness_store.session_keys_for_run(run_id)}
-    with s.harness_sessions.deletion_guard(scope_keys):
-        if not s.workflows.delete_run(run_id):
-            raise HTTPException(404, "工作流运行记录不存在")
-        extra_keys = s.harness_store.delete_scope_sessions(run_id)
-        for extra_key in extra_keys:
-            s.harness_sessions.forget(s.root, extra_key)
-        s.harness_sessions.forget(s.root, run_id)
+
+    def _owned_guard_keys() -> set[str]:
+        keys = set(s.harness_store.session_keys_for_run(run_id))
+        owner = s.harness_store.get_session(run_id)
+        if owner is None or owner["scope"] == run_id or owner["run_id"] == run_id:
+            keys.add(run_id)
+        return keys
+
+    scope_keys = _owned_guard_keys()
+    forget_keys: list[str] = []
+    dsh_forget_ids: list[str] = []
+    for _ in range(3):
+        with s.harness_sessions.deletion_guard(scope_keys):
+            latest_keys = _owned_guard_keys()
+            if not latest_keys.issubset(scope_keys):
+                scope_keys |= latest_keys
+                continue
+            if not s.workflows.delete_run(run_id):
+                raise HTTPException(404, "工作流运行记录不存在")
+            dsh_forget_ids = s.harness_store.dsh_session_ids_for_scope(run_id)
+            forget_keys = s.harness_store.delete_scope_sessions(run_id)
+            for key in forget_keys:
+                s.harness_sessions.forget(s.root, key)
+            break
+    else:
+        raise HarnessError("session_busy")
     dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
     if dsh_forget is not None:
-        for key in {run_id, *extra_keys}:
+        for key in list(dict.fromkeys([*forget_keys, *dsh_forget_ids])):
             dsh_forget(key)
     return {"ok": True}
 
@@ -960,13 +1069,17 @@ def start(
     s: State,
     body: StartRunInput = Body(default_factory=StartRunInput),
 ) -> responses.UpdatedRun:
-    run = s.workflows.start_run(
-        run_id,
-        from_step_id=body.from_step_id or None,
-        single_step=body.single_step,
-        draft_only=body.draft_only,
-        if_revision=body.if_revision,
-    )
+    try:
+        run = s.workflows.start_run(
+            run_id,
+            from_step_id=body.from_step_id or None,
+            single_step=body.single_step,
+            draft_only=body.draft_only,
+            if_revision=body.if_revision,
+            clear_checkpoint=body.clear_checkpoint,
+        )
+    except RunNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
     return {"ok": True, "run": _public_run(run)}
 
 
@@ -985,12 +1098,16 @@ def retry(
     s: State,
     body: RetryStepInput = Body(default_factory=RetryStepInput),
 ) -> responses.UpdatedRun:
-    run = s.workflows.start_run(
-        run_id,
-        from_step_id=step_id,
-        single_step=body.single_step,
-        if_revision=body.if_revision,
-    )
+    try:
+        run = s.workflows.start_run(
+            run_id,
+            from_step_id=step_id,
+            single_step=body.single_step,
+            if_revision=body.if_revision,
+            clear_checkpoint=body.clear_checkpoint,
+        )
+    except RunNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
     return {"ok": True, "run": _public_run(run)}
 
 
@@ -1005,7 +1122,10 @@ def save_output(
     if isinstance(body, ShotEditsInput):
         edits = [row.model_dump() for row in body.shot_edits]
         return apply_shot_edits(s, run_id=run_id, step_id=step_id, patches=edits, record_undo=False)
-    return {"ok": True, "run": _public_run(s.workflows.update_step_output(run_id, step_id, body.output))}
+    try:
+        return {"ok": True, "run": _public_run(s.workflows.update_step_output(run_id, step_id, body.output))}
+    except RunNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.post("/runs/{run_id}/assets", openapi_extra=IMAGE_BODY, response_model=AssetUpload)
@@ -1019,9 +1139,7 @@ def asset(run_id: str, filename: str, request: Request, s: State, thumb: bool = 
         path = s.workflows.asset_thumbnail(run_id, filename)
         return media_file(request, path, "image/jpeg", "private, max-age=86400")
     path = s.workflows.asset_path(run_id, filename)
-    if path is None:
-        raise HTTPException(404, "素材图片不存在")
-    return media_file(request, path, image_type(path), "private, max-age=86400")
+    return media_file(request, path, None, "private, max-age=86400", not_found="素材图片不存在")
 
 
 @router.delete("/runs/{run_id}/assets/{filename}")

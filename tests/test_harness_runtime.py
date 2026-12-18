@@ -63,7 +63,7 @@ class HarnessRuntimeTests(unittest.TestCase):
 
         folder = Path(copilot.__file__).with_name("skills") / "colabreel-workbench"
         common = (folder / "SKILL.md").read_text(encoding="utf-8")
-        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime) as (_, host):
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime, capabilities={}) as (_, host):
             snapshot = {"workflow": {"name": "Cut", "steps": []}, "topic": "Moon"}
             for workspace, key in (("workflow", KEY), ("image", "cr_" + "b" * 32),
                                    ("video", "cr_" + "c" * 32), ("workflow", KEY)):
@@ -485,24 +485,22 @@ class HarnessRuntimeTests(unittest.TestCase):
                     dsh_daemon._prepare_bridge_images([("图1", b"x" * 20)])
 
             # Real dsh-web daemon reuse across turns + clean child termination on shutdown.
-            with stateful_model(self.root, runtime=runtime) as (gateway, _backend):
-                runtime.studio.llm.save(kind="openai", name="test", base_url_value=gateway, api_key="fixture", models=["test"])
-                provider_obj, model_name = runtime.studio.llm.resolve()
+            with stateful_model(self.root, runtime=runtime) as (_, _backend):
                 ed = EditorTools(runtime, {"topic": "probe", "workflow": {"name": "Probe", "steps": []}},
                                  scope=KEY, workspace="workflow")
                 first = json.loads(runtime.dsh.run_turn(
                     ed, KEY, "t1", "first", [], lambda _: None, threading.Event(),
-                    provider=f"studio-{provider_obj.id}", model=model_name,
+                    provider="openai", model="test",
                 ))
                 second = json.loads(runtime.dsh.run_turn(
                     ed, KEY, "t2", "second", [], lambda _: None, threading.Event(),
-                    provider=f"studio-{provider_obj.id}", model=model_name,
+                    provider="openai", model="test",
                 ))
                 self.assertEqual((first["pid"], first["count"], second["count"]), (second["pid"], 1, 2))
                 with self.assertRaises(HarnessError) as timed_out:
                     runtime.dsh.run_turn(
                         ed, KEY, "t-timeout", "HOLD_ACTIVE_TURN", [], lambda _: None, threading.Event(),
-                        provider=f"studio-{provider_obj.id}", model=model_name, timeout_seconds=0.35,
+                        provider="openai", model="test", timeout_seconds=0.35,
                     )
                 self.assertEqual(timed_out.exception.code, "turn_timeout")
                 _backend.release.set()
@@ -639,7 +637,7 @@ class ShotPersistenceTests(unittest.TestCase):
         return read_shots(self.runtime, self.run_id, "script")
 
     def proposal(self, shots, *, instruction="Warm light", text="Candidate"):
-        with patch.object(self.runtime.studio.llm, "resolve", return_value=(provider(), "fixture-model")), \
+        with patch.object(self.runtime.studio, "_resolve_llm_target", return_value=("openai", "fixture-model")), \
              patch.object(self.runtime.studio, "write_prompt_rich", return_value={"prompt": text}):
             return rewrite_prompt(self.runtime, RewriteInput(shot_ids=[shot["shot_id"] for shot in shots], instruction=instruction),
                                   scope=self.run_id, run_id=self.run_id, step_id="script")
@@ -699,7 +697,7 @@ class ShotPersistenceTests(unittest.TestCase):
             return rewrite_prompt(self.runtime, RewriteInput(shot_ids=[shot["shot_id"]], instruction="Low camera"),
                                   scope=self.run_id, run_id=self.run_id, step_id="script")
 
-        with ThreadPoolExecutor(2) as pool, patch.object(self.runtime.studio.llm, "resolve", return_value=(provider(), "test")), \
+        with ThreadPoolExecutor(2) as pool, patch.object(self.runtime.studio, "_resolve_llm_target", return_value=("openai", "test")), \
              patch.object(self.runtime.studio, "write_prompt_rich", side_effect=write):
             third, fifth = [job.result(5) for job in (pool.submit(rewrite, shots[2]), pool.submit(rewrite, shots[4]))]
             writes = [job.result(5) for job in (pool.submit(self.adopt, third), pool.submit(self.adopt, fifth))]
@@ -1405,16 +1403,15 @@ class OperationTests(unittest.TestCase):
             }]})
             raise TimeoutError("model hung")
 
-        prov = SimpleNamespace(id="p1", kind="openai", base="http://127.0.0.1:9/v1", key="k")
-
         async def collect():
             out = []
             async for ev in copilot.turn_events(ed2, "edit", None, rid, "t1"):
                 out.append(ev)
             return out
 
-        with patch.object(self.runtime.studio.llm, "resolve", return_value=(prov, "demo")), \
-             patch.object(type(self.runtime.dsh), "connected", new_callable=PropertyMock, return_value=True), \
+        host_snap = {"routable": True, "default_model": {"provider": "openai", "model": "demo"}}
+        with patch.object(type(self.runtime.dsh), "connected", new_callable=PropertyMock, return_value=True), \
+             patch.object(self.runtime.dsh, "status", return_value=host_snap), \
              patch.object(self.runtime.dsh, "run_turn", side_effect=timeout_after_write):
             events = asyncio.run(collect())
         err = next(ev for ev in events if ev["type"] == "error")

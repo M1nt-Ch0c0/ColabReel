@@ -9,6 +9,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from draw_studio.colab.model_registry import BUILTIN_MODEL_SPECS
 from draw_studio.generation.catalog import COMFY_BUILTIN_PRESETS, COMFY_TEMPLATES
 from draw_studio.generation.parameters import parse_model_link
 
@@ -23,8 +24,12 @@ def catalog_files():
                     files[link["repo_id"], link["revision"]].add(link["filename"])
         for lora in preset.get("loras", []):
             files[lora["repo_id"], lora.get("revision", "main")].add(lora["weight_name"])
-    files["Qwen/Qwen-Image-2.1", "main"].add("model_index.json")
-    files["unsloth/Qwen-Image-2.1-GGUF", "main"].add("qwen-image-2.1-Q5_K_M.gguf")
+    for spec in BUILTIN_MODEL_SPECS:
+        if spec.repo:
+            index_file = "modular_model_index.json" if "modular" in spec.loader_capabilities else "model_index.json"
+            files[spec.repo, "main"].add(index_file)
+        if spec.gguf_default_repo and spec.gguf_default_file:
+            files[spec.gguf_default_repo, "main"].add(spec.gguf_default_file)
     return files
 
 

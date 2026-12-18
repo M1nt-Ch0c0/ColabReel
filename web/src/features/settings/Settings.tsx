@@ -5,6 +5,7 @@ import { api } from '../../api/client'
 import type { DshStatus } from '../../api/types'
 import { LS_KEYS, ago, cx, fmtBytes, lsSet } from '../../lib/util'
 import { grabOptions, isGrabbing, useStore } from '../../store/store'
+import { NumericInput } from '../../ui/NumericInput'
 import { Drawer, Seg, Toggle, useConfirm } from '../../ui/Overlay'
 import { HeldSession } from '../../ui/HeldSession'
 import { ProxyBox } from './ProxyBox'
@@ -40,7 +41,7 @@ export function SettingsSheet() {
     setActive(id)
   }
   useLayoutEffect(() => {
-    if (focus === 'host' || focus === 'llm') jump('host')
+    if (focus === 'host') jump('host')
     if (focus === 'compute' && hasStatus) jump('compute')
   }, [focus, hasStatus])
 
@@ -221,7 +222,7 @@ function GrabBox() {
       {waiting > 0 && <p className="help">{waiting} 个任务等待算力，抢到后自动执行。</p>}
       {grabbing && <div className="grab-feedback" role="status">
         <div><b>{progress?.gpu ? `正在申请 ${progress.gpu}` : '正在申请算力'}</b>
-          <span>{progress?.round ? `第 ${progress.round}/${progress.rounds} 轮${progress.route ? ' · ' + progress.route : ''}` : '正在查询可复用的实例…'}</span></div>
+          <span>{progress?.round ? `第 ${progress.round}/${progress.rounds} 轮${progress.route ? ' · ' + progress.route : ''}` : c.sessions.length > 0 ? '正在连接 Google Colab 申请新实例…' : '正在查询可复用的实例…'}</span></div>
         <button className="btn sm ghost" onClick={() => open('logs')}>查看日志</button>
       </div>}
       {failed && <div className="grab-feedback failed" role="alert">
@@ -259,21 +260,31 @@ function GrabBox() {
         })}
       </div>
       <p className="help">按顺序申请，抢到第一张即停。顺序保存在当前浏览器。</p>
+      {c.sessions.length > 0 && <p className="help">当前已持有 {c.sessions.length} 台实例；追加抢卡会保留现有运行中 GPU（不会自动释放），多卡并持会同时计费。若达 Colab 并发上限，请先手动释放不需要的实例。</p>}
       <div className="row between wrap">
         <div className="row">
           <span>轮询</span>
-          <input type="number" className="inl" aria-label="抢卡轮数" disabled={grabbing} min={lim.poll_rounds_min} max={lim.poll_rounds_max} value={rounds}
-            onChange={e => {
-              const v = Math.max(lim.poll_rounds_min, Math.min(lim.poll_rounds_max, Math.trunc(+e.target.value) || 1))
+          <NumericInput
+            className="inl"
+            integer
+            aria-label="抢卡轮数"
+            disabled={grabbing}
+            min={lim.poll_rounds_min}
+            max={lim.poll_rounds_max}
+            value={rounds}
+            preserveOnEmpty
+            onCommit={v => {
+              if (v === undefined) return
               lsSet(LS_KEYS.rounds, v)
               useStore.setState({ pollRounds: v })
-            }} />
+            }}
+          />
           <span>轮</span>
         </div>
         <Toggle on={allPx} disabled={grabbing} onChange={v => { lsSet(LS_KEYS.pollpx, v); useStore.setState({ pollAllProxies: v }) }}>每轮换遍所有出口</Toggle>
       </div>
       <div className="row wrap">
-        <button className="btn primary grow-btn" disabled={!c.authed || !pool.length || grabbing || !!st.current} onClick={() => void grab()}>{grabbing ? <><span className="spinner" />正在抢卡</> : waiting ? '继续抢卡' : '开始抢卡'}</button>
+        <button className="btn primary grow-btn" disabled={!c.authed || !pool.length || grabbing || !!st.current} onClick={() => void grab()}>{grabbing ? <><span className="spinner" />正在抢卡</> : waiting ? '继续抢卡' : c.sessions.length > 0 ? '追加抢卡' : '开始抢卡'}</button>
         {progress && <button className="btn" disabled={canceling} onClick={() => void stopGrab()}>停止抢卡</button>}
         <button className="btn danger" disabled={releasing || (!c.any_running && st.phase !== 'starting')} onClick={() => void release()}><Power size={14} />释放全部</button>
       </div>
@@ -329,7 +340,7 @@ function DshBox() {
   useEffect(() => { void loadDsh() }, [loadDsh])
 
   const routableSet = new Set(dsh?.routable_providers ?? [])
-  const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0 && !g.id.startsWith('studio-'))
+  const groups = (dsh?.groups ?? []).filter(g => routableSet.has(g.id) && g.models.length > 0)
   const value = dsh?.default_model ? `${dsh.default_model.provider}::${dsh.default_model.model}` : ''
   const backendUrl = typeof window !== 'undefined' ? window.location.origin : ''
 
@@ -359,7 +370,7 @@ function DshBox() {
     if (!provider || !model) return
     setSaving(true)
     try {
-      useStore.getState().setDshStatus(await api.wf.selectDshModel(provider, model), 'dsh')
+      useStore.getState().setDshStatus(await api.wf.selectDshModel(provider, model))
       toast(`已切换到 ${model}`, 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : '切换模型失败', 'err')

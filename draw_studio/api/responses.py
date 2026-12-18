@@ -310,6 +310,7 @@ class ModelInfo(OpenRecord):
     label: str
     hint: str
     repo: NotRequired[str]
+    supports_gguf: NotRequired[bool]
 
 
 class VideoWorkflowInfo(OpenRecord):
@@ -595,6 +596,7 @@ class VideoDefaults(OpenRecord):
     num_frames: int
     workflow: VideoWorkflow
     offload_mode: OffloadMode
+    h3_precision: H3Precision
     model: str
 
 
@@ -638,14 +640,48 @@ class StepCatalogItem(OpenRecord):
     template_fields: list[str]
 
 
+class ImageSizePreset(TypedDict):
+    label: str
+    width: int
+    height: int
+
+
+class H3PrecisionInfo(OpenRecord):
+    id: H3Precision
+    label: str
+    hint: str
+    ui_allow_quant: NotRequired[bool]
+
+
+class VideoFramePreset(TypedDict):
+    frames: int
+    label: str
+    duration_s: float
+
+
+class VideoFrameAlignment(TypedDict):
+    fps: int
+    step: int
+    offset: int
+    min: int
+    max: int
+    valid_values: list[int]
+
+
 class StudioConfig(TypedDict):
     version: str
     gpus: list[GpuInfo]
     image_models: list[ModelInfo]
+    image_sizes: list[ImageSizePreset]
     video_models: list[ModelInfo]
     recent_models: list[str]
     video_workflows: list[VideoWorkflowInfo]
     video_offload_modes: list[OffloadInfo]
+    video_h3_precisions: list[H3PrecisionInfo]
+    video_frame_presets: list[VideoFramePreset]
+    video_fps: int
+    video_frame_alignment: VideoFrameAlignment
+    video_tasks: list[VideoTask]
     comfy: ComfyCatalog
     studio_presets: Presets
     workflow_step_catalog: list[StepCatalogItem]
@@ -762,6 +798,9 @@ class StepState(OpenRecord):
     progress: str
     output: dict[str, Any]
     error: str
+    stale: NotRequired[bool]
+    active_job_id: NotRequired[str]
+    progress_preparing: NotRequired[bool]
 
 
 class WorkflowAsset(OpenRecord):
@@ -780,6 +819,7 @@ class WorkflowRun(OpenRecord):
     status: RunStatus
     current_step_id: str | None
     paused_step_id: NotRequired[str]
+    paused_step_ids: NotRequired[list[str]]
     pause_reason: str
     error: str
     step_states: dict[str, StepState]
@@ -813,8 +853,13 @@ class AgentEventSession(BaseModel):
     type: Literal["session"]
     state: Literal["new", "reused", "resumed"] | None = None
     process_id: int | None = None
-    key: str | None = None
-    title: str | None = None
+    model: str | None = None
+
+
+class AgentEventSessionUpdated(BaseModel):
+    type: Literal["session_updated"]
+    key: str
+    title: str
 
 
 class AgentEventTool(BaseModel):
@@ -824,12 +869,15 @@ class AgentEventTool(BaseModel):
     ok: bool | None = None
     call_id: str | None = None
     code: ErrorCode | None = None
+    summary: str | None = None
+    error: str | None = None
     operations: list[dict[str, Any]] | None = None
     composer_patch: dict[str, Any] | None = None
     run_updated: list[dict[str, Any]] | None = None
     refresh_run: bool | None = None
     refresh_library: bool | None = None
     created_run_id: str | None = None
+    promoted_run_id: str | None = None
     open_run_id: str | None = None
 
 
@@ -861,6 +909,43 @@ class AgentEventQuestionResolved(BaseModel):
 class AgentEventTextDelta(BaseModel):
     type: Literal["text_delta"]
     text: str
+    block_id: str | None = None
+
+
+class AgentEventThinkingDelta(BaseModel):
+    type: Literal["thinking_delta"]
+    text: str
+    block_id: str | None = None
+
+
+class AgentEventThinking(BaseModel):
+    type: Literal["thinking"]
+    text: str
+    block_id: str | None = None
+
+
+class AgentEventAssistantSegment(BaseModel):
+    type: Literal["assistant_segment"]
+    text: str
+    block_id: str | None = None
+
+
+class AgentPlanItem(BaseModel):
+    id: str | None = None
+    content: str
+    status: str = "pending"
+
+
+class AgentEventPlan(BaseModel):
+    type: Literal["plan"]
+    items: list[AgentPlanItem]
+
+
+class AgentEventHostApproval(BaseModel):
+    type: Literal["host_approval"]
+    state: Literal["waiting", "resolved"]
+    kind: str | None = None
+    summary: str | None = None
 
 
 class AgentEventError(BaseModel):
@@ -868,6 +953,15 @@ class AgentEventError(BaseModel):
     code: ErrorCode
     message: str
     reason: str | None = None
+    blocks: list[dict[str, Any]] | None = None
+    editor: dict[str, Any] | None = None
+    base_revision: str | None = None
+    editor_saved: bool | None = None
+    editor_conflict: bool | None = None
+    editor_revision: str | None = None
+    editor_error_code: ErrorCode | None = None
+    composer_patch: dict[str, Any] | None = None
+    composer_patch_revision: str | None = None
     attachments: list[dict[str, Any]] | None = None
     run_updated: list[dict[str, Any]] | None = None
     refresh_run: bool | None = None
@@ -879,6 +973,7 @@ class AgentEventError(BaseModel):
 class AgentEventDone(BaseModel):
     type: Literal["done"]
     message: str
+    blocks: list[dict[str, Any]] | None = None
     editor: dict[str, Any] | None = None
     run_request: dict[str, Any] | None = None
     base_revision: str | None = None
@@ -904,11 +999,17 @@ class AgentEvent(
         Annotated[
             AgentEventStarted
             | AgentEventSession
+            | AgentEventSessionUpdated
             | AgentEventTool
             | AgentEventHeartbeat
             | AgentEventQuestion
             | AgentEventQuestionResolved
             | AgentEventTextDelta
+            | AgentEventThinkingDelta
+            | AgentEventThinking
+            | AgentEventAssistantSegment
+            | AgentEventPlan
+            | AgentEventHostApproval
             | AgentEventError
             | AgentEventDone,
             Field(discriminator="type"),
@@ -916,3 +1017,29 @@ class AgentEvent(
     ]
 ):
     pass
+
+
+SseTopic = Literal[
+    "ready",
+    "reset",
+    "run",
+    "operation",
+    "proposal",
+    "question",
+    "exchange",
+    "composer",
+    "host",
+    "studio",
+    "round",
+]
+
+
+class StudioSseEvent(BaseModel):
+    seq: int
+    topic: SseTopic
+    key: str | None = None
+    ts: float
+    data: dict[str, Any] | None = None
+    reason: Literal["history_gap", "queue_overflow", "server_restarted"] | None = None
+    oldest_seq: int | None = None
+    latest_seq: int | None = None

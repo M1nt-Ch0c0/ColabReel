@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...gallery import probe_image_dimensions
-from ...generation.catalog import LIMITS
+from ...generation.catalog import LIMITS, VIDEO_H3_PRECISIONS, VIDEO_OFFLOAD_MODES
 from ...generation.masked_edit import source_image
 from ..graph import active_port
 
@@ -157,11 +157,22 @@ def collect_ref_blobs_from_sources(
                     blobs.append(p.read_bytes())
         elif st["type"] == "image_gen":
             items = out.get("items") or []
+            valid_items = [it for it in items if isinstance(it, dict) and it.get("round_id")]
             if scene_index is not None:
-                matched = [it for it in items if it.get("scene_index") == scene_index]
-                pick_rids = [it.get("round_id") for it in matched if it.get("round_id")]
+                matched = [it for it in valid_items if it.get("scene_index") == scene_index]
+                if matched:
+                    pick_rids = [it["round_id"] for it in matched]
+                elif len(valid_items) == 1 and not out.get("partial"):
+                    pick_rids = [valid_items[0]["round_id"]]
+                else:
+                    pick_rids = []
+                    if valid_items and hasattr(engine, "_append_run_log"):
+                        engine._append_run_log(
+                            run,
+                            f"第 {scene_index} 镜未在上游「{st.get('name') or src_id}」中找到对应参考图（共 {len(valid_items)} 张）",
+                        )
             else:
-                pick_rids = [it.get("round_id") for it in items if it.get("round_id")]
+                pick_rids = [it["round_id"] for it in valid_items]
             for rid in pick_rids:
                 found = engine.store.media_path(str(rid))
                 if found and found[0] == "image":
@@ -317,17 +328,22 @@ def video_reference(
     return {**cfg, "video_round_id": shot["round_id"]}
 
 
+_SCENE_FP_RUNTIME_KEYS = frozenset({
+    "gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea",
+})
+_SCENE_FP_OFFLOAD_KEYS = frozenset({"auto_offload", "offload_mode", "h3_precision"})
+
+
 def scene_job_fingerprint(
     payload: dict[str, Any],
     ref_blobs: list[bytes] | tuple[bytes, ...] = (),
     last_ref: bytes | None = None,
+    *,
+    include_offload: bool = False,
 ) -> str:
     """Deterministic digest of a scene generation payload + ref bytes for restart reconciliation."""
-    canonical = {
-        k: v
-        for k, v in payload.items()
-        if k not in {"gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea"}
-    }
+    excluded = _SCENE_FP_RUNTIME_KEYS if include_offload else (_SCENE_FP_RUNTIME_KEYS | _SCENE_FP_OFFLOAD_KEYS)
+    canonical = {k: v for k, v in payload.items() if k not in excluded}
     hasher = hashlib.sha256()
     hasher.update(json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
     for blob in ref_blobs or ():
@@ -339,15 +355,38 @@ def scene_job_fingerprint(
     return hasher.hexdigest()
 
 
+def legacy_video_scene_fingerprints(
+    payload: dict[str, Any],
+    ref_blobs: list[bytes] | tuple[bytes, ...] = (),
+    last_ref: bytes | None = None,
+) -> set[str]:
+    """Legacy digests (pre-offload-exclusion) across all valid offload/precision combinations."""
+    digests = {scene_job_fingerprint(payload, ref_blobs, last_ref, include_offload=True)}
+    for mode_item in VIDEO_OFFLOAD_MODES:
+        mode = mode_item["id"]
+        for prec_item in VIDEO_H3_PRECISIONS:
+            digests.add(
+                scene_job_fingerprint(
+                    {**payload, "offload_mode": mode, "auto_offload": mode != "none", "h3_precision": prec_item["id"]},
+                    ref_blobs,
+                    last_ref,
+                    include_offload=True,
+                )
+            )
+    return digests
+
+
 def reconcile_scene_job(
     engine: Any,
     prev_entry: dict[str, Any] | None,
     *,
     expected_kind: str,
     fingerprint: str,
+    legacy_fingerprints: set[str] | tuple[str, ...] = (),
 ) -> tuple[str | None, Any, str | None]:
     """Return `(completed_round_id, seed, existing_job_id_to_wait)` from persisted per-scene state."""
-    if not isinstance(prev_entry, dict) or prev_entry.get("fingerprint") != fingerprint:
+    accepted = {fingerprint, *legacy_fingerprints}
+    if not isinstance(prev_entry, dict) or prev_entry.get("fingerprint") not in accepted:
         return None, None, None
 
     prev_rid = str(prev_entry.get("round_id") or "").strip()

@@ -30,10 +30,18 @@ _JOB_ID_RE = re.compile(r"j[a-z0-9]{1,40}")
 
 
 def h3_progress(event: dict, total, denoise_start_s=None):
-    """Show real worker boundaries. Percentages apply only to completed denoiser calls."""
-    if event["event"] not in ("stage_start", "heartbeat"):
+    """Show real worker boundaries. Percentages apply only to completed denoiser calls or measured transfers."""
+    if event["event"] not in ("stage_start", "heartbeat", "progress"):
         return None
     stage = event.get("stage") or ""
+    if stage == "denoise.stage_weights":
+        pct = event.get("pct")
+        return dict(
+            label="H3 载入显存",
+            pct=pct if isinstance(pct, int) else None,
+            detail=str(event.get("detail") or ""),
+            rate=str(event.get("rate") or ""),
+        )
     if stage == "denoise.denoise":
         if not total:  # unavailable or lost plan event
             done = event.get("forwards_finished", 0)
@@ -44,7 +52,7 @@ def h3_progress(event: dict, total, denoise_start_s=None):
             return dict(label="H3 去噪", pct=None, detail=f"已完成 {done} 轮" if done else "", rate=rate)
         done = min(total, event.get("forwards_finished", 0))
         step_s = event.get("step_s")
-        if (type(step_s) not in (int, float) or step_s <= 0) and done > 0 and denoise_start_s is not None:
+        if (type(step_s) not in (int, float) or step_s <= 0) and done >= 2 and denoise_start_s is not None:
             elapsed_s = event.get("elapsed_s")
             if type(elapsed_s) in (int, float) and elapsed_s > denoise_start_s:
                 step_s = (elapsed_s - denoise_start_s) / done
@@ -66,7 +74,15 @@ def h3_progress(event: dict, total, denoise_start_s=None):
         "export": "封装视频",
     }.get(stage.split(".")[0])
     if label:
-        return dict(label="H3 " + label, pct=None, detail="", rate="")
+        substage = str(event.get("substage") or "").strip()
+        full_label = f"H3 {label} · {substage}" if substage else f"H3 {label}"
+        pct = event.get("pct")
+        return dict(
+            label=full_label,
+            pct=pct if isinstance(pct, int) else None,
+            detail=str(event.get("detail") or ""),
+            rate=str(event.get("rate") or ""),
+        )
     return None
 
 
@@ -105,6 +121,8 @@ def set_stage(studio, job: dict, stage: str) -> None:
         job["stage"] = stage
         job["progress"] = None
         update_running_phase_locked(studio)
+    if hasattr(studio, "notify_state_changed"):
+        studio.notify_state_changed()
 
 
 def start_job_locked(studio, job: dict, session: SessionState | None = None, error: str = "") -> None:
@@ -211,6 +229,8 @@ def job_worker(studio, job: dict, session: SessionState | None, error: str) -> N
             queue_state.cleanup_job_refs_best_effort(studio, [evicted_id])
         if pending_cb is not None:
             queue_state.dispatch_job_finished(studio, [pending_cb])
+        if hasattr(studio, "notify_state_changed"):
+            studio.notify_state_changed()
 
 
 def _query_held_gpu_sessions(studio) -> dict:
@@ -536,7 +556,7 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         for module_path in studio._worker_modules(p["mode"], engine):
             upload(module_path, "content/" + module_path.name)
 
-        remote = dict(p, gpu=session.accelerator, runtime_endpoint=session.endpoint)
+        remote = dict(p, job_id=job["id"], gpu=session.accelerator, runtime_endpoint=session.endpoint)
         if p["mode"] == "video":
             try:
                 remote["_h3_history"] = calibration(studio.root / "out" / "telemetry" / "h3")
@@ -648,7 +668,8 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                 if p["mode"] != "video":
                     return
                 event = info["h3_event"]
-                record_memory(studio, job, event)
+                if event.get("event") != "progress":
+                    record_memory(studio, job, event)
                 attempt = event["attempt"]
                 with studio._lock:
                     # The kernel stream may replay output after reconnecting. Keep its
@@ -690,11 +711,22 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                     job["progress"] = info
 
         has_ref_inputs = bool((remote.get("has_image") and refs_to_upload) or (remote.get("has_last_image") and last))
+        exec_fn = studio.colab.execute_code
+        sig_target = getattr(exec_fn, "side_effect", None)
+        sig_fn = sig_target if callable(sig_target) else exec_fn
+        try:
+            exec_params = inspect.signature(sig_fn).parameters
+            accepts_job_id = "job_id" in exec_params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in exec_params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_job_id = False
+        exec_kwargs: dict = {"cancel_check": canceled, "idle_timeout": 0.0, "progress_cb": on_progress}
+        if accepts_job_id:
+            exec_kwargs["job_id"] = job["id"]
         for ref_attempt in range(2):
             try:
-                studio.colab.execute_code(
-                    session, runner_code, cancel_check=canceled, idle_timeout=0.0, progress_cb=on_progress
-                )
+                exec_fn(session, runner_code, **exec_kwargs)
                 break
             except Exception as exc:
                 if (

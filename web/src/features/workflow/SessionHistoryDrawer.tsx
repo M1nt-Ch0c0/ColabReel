@@ -5,15 +5,18 @@ import type { AgentSession } from '../../api/types'
 import { cx } from '../../lib/util'
 import { expand, fade, instant, quick, spring } from '../../ui/motion'
 import { AGENT_COPY as C, relativeTime, sessionGroup, type SessionGroupKey } from './agentCopy'
+import { plainSnippet } from './agent/plainSnippet'
 
 export interface PendingAction {
   kind: 'switch' | 'new' | 'clear' | 'delete'
   key?: string
+  session?: AgentSession
 }
 
 export interface SessionHistoryDrawerProps {
   id: string
   open: boolean
+  backLabel?: string
   scopeKey: string
   activeKey: string
   sessions: AgentSession[] | null
@@ -31,7 +34,7 @@ export interface SessionHistoryDrawerProps {
 const GROUP_ORDER: readonly SessionGroupKey[] = ['today', 'yesterday', 'week', 'older']
 
 export function SessionHistoryDrawer({
-  id, open, scopeKey, activeKey, sessions, failed, pending,
+  id, open, backLabel, scopeKey, activeKey, sessions, failed, pending,
   onRetry, onClose, onNew, onOpen, onDelete, onConfirmPending, onCancelPending,
 }: SessionHistoryDrawerProps) {
   const reduce = useReducedMotion()
@@ -63,6 +66,14 @@ export function SessionHistoryDrawer({
     }
   }, [confirmDeleteKey])
 
+  const previewByKey = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const s of sessions ?? []) {
+      map.set(s.key, plainSnippet(s.preview))
+    }
+    return map
+  }, [sessions])
+
   const filtered = useMemo(() => {
     const list = (sessions ?? []).filter(s => !s.background)
     const byScope = filterScope === 'here' ? list.filter(s => s.scope === scopeKey) : list
@@ -70,9 +81,9 @@ export function SessionHistoryDrawer({
     if (!q) return byScope
     return byScope.filter(s =>
       (s.title || '').toLowerCase().includes(q)
-      || (s.preview || '').toLowerCase().includes(q),
+      || (previewByKey.get(s.key) || '').toLowerCase().includes(q),
     )
-  }, [sessions, filterScope, scopeKey, search])
+  }, [sessions, filterScope, scopeKey, search, previewByKey])
 
   const grouped = useMemo(() => {
     const nowMs = Date.now()
@@ -164,7 +175,7 @@ export function SessionHistoryDrawer({
           onKeyDown={handleKeyDown}
         >
           <div className="agent-sessions-head">
-            <button type="button" className="iconbtn sm" aria-label={C.agent.session.back} onClick={onClose}>
+            <button type="button" className="iconbtn sm" aria-label={backLabel ?? C.agent.session.back} onClick={onClose}>
               <ChevronLeft size={16} />
             </button>
             <b>{C.agent.session.title}</b>
@@ -265,6 +276,7 @@ export function SessionHistoryDrawer({
                     const isActive = s.key === activeKey
                     const isHighlighted = idx === highlightIndex
                     const title = s.title || C.agent.session.untitled
+                    const previewText = previewByKey.get(s.key) || ''
                     const wsLabel = C.agent.session.workspace[s.workspace ?? 'workflow']
                     const isConfirming = confirmDeleteKey === s.key
                     return (
@@ -278,7 +290,7 @@ export function SessionHistoryDrawer({
                         data-highlighted={isHighlighted ? '' : undefined}
                         initial={reduce ? false : { opacity: 0 }}
                         animate={{ opacity: 1 }}
-                        exit={reduce ? { opacity: 0 } : { opacity: 0, height: 0, paddingTop: 0, paddingBottom: 0, transition: expand }}
+                        exit={reduce ? { opacity: 0 } : { opacity: 0, height: 0, transition: expand }}
                         transition={reduce ? instant : { ...fade, delay: Math.min(idx, 5) * 0.02 }}
                         onMouseEnter={() => setHighlightIndex(idx)}
                       >
@@ -331,9 +343,9 @@ export function SessionHistoryDrawer({
                                     <span className="tag run">{C.agent.session.generating}</span>
                                   )}
                                 </div>
-                                {s.preview && (
+                                {previewText && (
                                   <p className="agent-session-preview" data-user-content="">
-                                    {s.preview}
+                                    {previewText}
                                   </p>
                                 )}
                               </div>
@@ -341,8 +353,7 @@ export function SessionHistoryDrawer({
                                 type="button"
                                 className="iconbtn sm agent-session-del"
                                 disabled={!!s.running}
-                                title={s.running ? C.agent.session.removeBusy : undefined}
-                                aria-label={C.agent.session.removeAria(title)}
+                                aria-label={s.running ? C.agent.session.removeBusy : C.agent.session.removeAria(title)}
                                 onClick={e => {
                                   e.stopPropagation()
                                   setConfirmDeleteKey(s.key)

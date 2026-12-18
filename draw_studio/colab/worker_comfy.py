@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import time
@@ -822,8 +823,38 @@ def build_comfy_prompt(
     return graph, labels
 
 
+def _comfy_vram_used_gb(worker: Any) -> float | None:
+    """Read ComfyUI child process VRAM usage from /system_stats (in GiB)."""
+    try:
+        stats = worker._comfy_http("/system_stats", timeout=3.0)
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return None
+    devices = stats.get("devices") if isinstance(stats, dict) else None
+    if not isinstance(devices, list):
+        return None
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        dtype = str(dev.get("type") or "").lower()
+        if dtype and dtype != "cuda":
+            continue
+        torch_total = dev.get("torch_vram_total")
+        if isinstance(torch_total, (int, float)) and not isinstance(torch_total, bool) and torch_total > 0:
+            return round(float(torch_total) / 1024**3, 2)
+        vtotal = dev.get("vram_total")
+        vfree = dev.get("vram_free")
+        if (
+            isinstance(vtotal, (int, float))
+            and isinstance(vfree, (int, float))
+            and not isinstance(vtotal, bool)
+            and not isinstance(vfree, bool)
+            and vtotal > 0
+        ):
+            return round(max(0.0, float(vtotal) - float(vfree)) / 1024**3, 2)
+    return None
+
+
 def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: float) -> None:
-    import torch
     import websocket
     from PIL import Image
 
@@ -866,147 +897,173 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
         lora_files.append({"filename": local_lora, "scale": item["scale"]})
 
     ref_names: list[str] = []
-    ref_paths = worker._load_ref_paths(job)
-    if ref_paths:
-        inp_dir = worker.COMFY_DIR / "input"
-        inp_dir.mkdir(parents=True, exist_ok=True)
-        ts_tag = int(time.time() * 1000) % 1000000
-        sizes: list[str] = []
-        for idx, rp in enumerate(ref_paths):
-            with Image.open(rp) as src_img:
-                img = src_img.copy()
-            if img.mode not in ("RGB", "RGBA"):
-                img = img.convert("RGBA")
-            rname = f"colab_ref_{ts_tag}_{idx}.png"
-            img.save(inp_dir / rname, format="PNG")
-            ref_names.append(rname)
-            sizes.append(str(img.size))
-        print(f"启用 ComfyUI 参考图编辑（{len(ref_names)} 张）：{', '.join(sizes)}", flush=True)
-
-    prev_req_gguf = worker._CACHE.get("comfy_require_gguf")
-    worker._CACHE["comfy_require_gguf"] = needs_gguf
+    created_ref_paths: list[Path] = []
     try:
-        worker._ensure_comfy_server(vram_gb)
-    finally:
-        if prev_req_gguf is None:
-            worker._CACHE.pop("comfy_require_gguf", None)
-        else:
-            worker._CACHE["comfy_require_gguf"] = prev_req_gguf
+        ref_paths = worker._load_ref_paths(job)
+        if ref_paths:
+            inp_dir = worker.COMFY_DIR / "input"
+            inp_dir.mkdir(parents=True, exist_ok=True)
+            ts_tag = int(time.time() * 1000) % 1000000
+            sizes: list[str] = []
+            for idx, rp in enumerate(ref_paths):
+                with Image.open(rp) as src_img:
+                    img = src_img.copy()
+                if img.mode not in ("RGB", "RGBA"):
+                    img = img.convert("RGBA")
+                rname = f"colab_ref_{ts_tag}_{idx}.png"
+                rpath = inp_dir / rname
+                img.save(rpath, format="PNG")
+                created_ref_paths.append(rpath)
+                ref_names.append(rname)
+                sizes.append(str(img.size))
+            print(f"启用 ComfyUI 参考图编辑（{len(ref_names)} 张）：{', '.join(sizes)}", flush=True)
 
-    comfy_sig = (
-        diff_name,
-        te_name,
-        vae_name,
-        tuple((x["filename"], x["scale"]) for x in lora_files),
-    )
-    if worker._CACHE.get("comfy_sig") is not None and worker._CACHE.get("comfy_sig") != comfy_sig:
+        prev_req_gguf = worker._CACHE.get("comfy_require_gguf")
+        worker._CACHE["comfy_require_gguf"] = needs_gguf
         try:
-            worker._comfy_http("/free", {"unload_models": True, "free_memory": True}, timeout=10.0)
-            print("ComfyUI 模型组合变化，先卸载旧权重…", flush=True)
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
-            pass
-    worker._CACHE["comfy_sig"] = comfy_sig
+            worker._ensure_comfy_server(vram_gb)
+        finally:
+            if prev_req_gguf is None:
+                worker._CACHE.pop("comfy_require_gguf", None)
+            else:
+                worker._CACHE["comfy_require_gguf"] = prev_req_gguf
 
-    graph, labels = worker._build_comfy_prompt(
-        job,
-        {"diffusion": diff_name, "text_encoder": te_name, "vae": vae_name, "loras": lora_files},
-        has_ref=bool(ref_names),
-        ref_image_name=ref_names[0] if ref_names else "colab_ref.png",
-        ref_image_names=ref_names,
-    )
-    client_id = uuid.uuid4().hex
-    ws = websocket.create_connection(f"ws://127.0.0.1:{worker.COMFY_PORT}/ws?clientId={client_id}", timeout=60)
-    prompt_id = ""
-    try:
-        try:
-            resp = worker._comfy_http("/prompt", {"prompt": graph, "client_id": client_id}, timeout=30.0)
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", "replace")[:800]
-            raise RuntimeError(f"ComfyUI 校验工作流失败（HTTP {exc.code}）：{err_body}") from exc
-        if isinstance(resp, dict) and resp.get("node_errors"):
-            raise RuntimeError(f"ComfyUI 节点校验失败：{json.dumps(resp['node_errors'], ensure_ascii=False)[:600]}")
-        prompt_id = str(resp.get("prompt_id") or "")
-        if not prompt_id:
-            raise RuntimeError(f"ComfyUI 未返回 prompt_id：{resp}")
-
-        step_t0 = 0.0
-        last_node = ""
-        while True:
+        comfy_sig = (
+            diff_name,
+            te_name,
+            vae_name,
+            tuple((x["filename"], x["scale"]) for x in lora_files),
+        )
+        if worker._CACHE.get("comfy_sig") is not None and worker._CACHE.get("comfy_sig") != comfy_sig:
             try:
-                raw_msg = ws.recv()
-            except websocket.WebSocketTimeoutException:
-                hist = worker._comfy_http(f"/history/{prompt_id}", timeout=10.0)
-                if isinstance(hist, dict) and prompt_id in hist:
-                    break
-                continue
-            if not isinstance(raw_msg, str):
-                continue
-            msg = json.loads(raw_msg)
-            mtype = msg.get("type")
-            mdata = msg.get("data") or {}
-            if mdata.get("prompt_id") and mdata.get("prompt_id") != prompt_id:
-                continue
-            if mtype == "executing":
-                node = mdata.get("node")
-                if node is None:
-                    break
-                if node != last_node:
-                    last_node = str(node)
-                    step_t0 = time.time()
-                    print(f"ComfyUI：{labels.get(last_node, '执行节点 ' + last_node)}…", flush=True)
-            elif mtype == "progress":
-                val = int(mdata.get("value") or 0)
-                mx = max(1, int(mdata.get("max") or 1))
-                pct = int(round(val * 100 / mx))
-                dt = max(0.05, time.time() - (step_t0 or time.time()))
-                rate = val / dt if val > 0 else 0.0
-                rem = int((mx - val) / rate) if rate > 0 else 0
-                elap = int(dt)
-                print(
-                    f"ComfyUI 采样: {pct:3d}%|{'█' * (pct // 10)}{' ' * (10 - pct // 10)}| "
-                    f"{val}/{mx} [{elap // 60:02d}:{elap % 60:02d}<{rem // 60:02d}:{rem % 60:02d}, {rate:.2f}it/s]",
-                    flush=True,
-                )
-            elif mtype == "execution_error":
-                ntype = mdata.get("node_type") or mdata.get("node_id") or "unknown"
-                emsg = mdata.get("exception_message") or str(mdata)
-                low_emsg = str(emsg).lower()
-                if "out of memory" in low_emsg or ("cuda" in low_emsg and "oom" in low_emsg):
-                    worker._stop_comfy_server(reason="ComfyUI 显存溢出，重启以释放显存")
-                raise RuntimeError(f"ComfyUI 执行失败（{ntype}）：{emsg}")
-    except KeyboardInterrupt:
+                worker._comfy_http("/free", {"unload_models": True, "free_memory": True}, timeout=10.0)
+                print("ComfyUI 模型组合变化，先卸载旧权重…", flush=True)
+            except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+                pass
+        worker._CACHE["comfy_sig"] = comfy_sig
+
+        graph, labels = worker._build_comfy_prompt(
+            job,
+            {"diffusion": diff_name, "text_encoder": te_name, "vae": vae_name, "loras": lora_files},
+            has_ref=bool(ref_names),
+            ref_image_name=ref_names[0] if ref_names else "colab_ref.png",
+            ref_image_names=ref_names,
+        )
+        client_id = uuid.uuid4().hex
+        ws = websocket.create_connection(f"ws://127.0.0.1:{worker.COMFY_PORT}/ws?clientId={client_id}", timeout=60)
+        prompt_id = ""
         try:
-            worker._comfy_http("/interrupt", {}, timeout=5.0)
-        except (urllib.error.URLError, OSError, TimeoutError):
-            pass
-        raise
+            try:
+                resp = worker._comfy_http("/prompt", {"prompt": graph, "client_id": client_id}, timeout=30.0)
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", "replace")[:800]
+                raise RuntimeError(f"ComfyUI 校验工作流失败（HTTP {exc.code}）：{err_body}") from exc
+            if isinstance(resp, dict) and resp.get("node_errors"):
+                raise RuntimeError(f"ComfyUI 节点校验失败：{json.dumps(resp['node_errors'], ensure_ascii=False)[:600]}")
+            prompt_id = str(resp.get("prompt_id") or "")
+            if not prompt_id:
+                raise RuntimeError(f"ComfyUI 未返回 prompt_id：{resp}")
+
+            step_t0 = 0.0
+            last_node = ""
+            prog_last_val = 0
+            prog_last_t = 0.0
+            prog_dts: list[float] = []
+            while True:
+                try:
+                    raw_msg = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    hist = worker._comfy_http(f"/history/{prompt_id}", timeout=10.0)
+                    if isinstance(hist, dict) and prompt_id in hist:
+                        break
+                    continue
+                if not isinstance(raw_msg, str):
+                    continue
+                msg = json.loads(raw_msg)
+                mtype = msg.get("type")
+                mdata = msg.get("data") or {}
+                if mdata.get("prompt_id") and mdata.get("prompt_id") != prompt_id:
+                    continue
+                if mtype == "executing":
+                    node = mdata.get("node")
+                    if node is None:
+                        break
+                    if node != last_node:
+                        last_node = str(node)
+                        step_t0 = time.monotonic()
+                        prog_last_val = 0
+                        prog_last_t = 0.0
+                        prog_dts.clear()
+                        print(f"ComfyUI：{labels.get(last_node, '执行节点 ' + last_node)}…", flush=True)
+                elif mtype == "progress":
+                    val = int(mdata.get("value") or 0)
+                    mx = max(1, int(mdata.get("max") or 1))
+                    pct = int(round(val * 100 / mx))
+                    now = time.monotonic()
+                    if prog_last_val > 0 and val > prog_last_val:
+                        prog_dts.append(max(0.001, (now - prog_last_t) / (val - prog_last_val)))
+                    elif val < prog_last_val:
+                        prog_dts.clear()
+                    prog_last_val, prog_last_t = val, now
+                    if prog_dts:
+                        step_s = statistics.median(prog_dts[-6:])
+                        rem = int(max(0, mx - val) * step_s)
+                        elap = int(max(0.0, now - (step_t0 or now)))
+                        rate_txt = f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}it/s"
+                        tail = f" [{elap // 60:02d}:{elap % 60:02d}<{rem // 60:02d}:{rem % 60:02d}, {rate_txt}]"
+                    else:
+                        tail = ""
+                    print(
+                        f"ComfyUI 采样: {pct:3d}%|{'█' * (pct // 10)}{' ' * (10 - pct // 10)}| {val}/{mx}{tail}",
+                        flush=True,
+                    )
+                elif mtype == "execution_error":
+                    ntype = mdata.get("node_type") or mdata.get("node_id") or "unknown"
+                    emsg = mdata.get("exception_message") or str(mdata)
+                    low_emsg = str(emsg).lower()
+                    if "out of memory" in low_emsg or ("cuda" in low_emsg and "oom" in low_emsg):
+                        worker._stop_comfy_server(reason="ComfyUI 显存溢出，重启以释放显存")
+                    raise RuntimeError(f"ComfyUI 执行失败（{ntype}）：{emsg}")
+        except KeyboardInterrupt:
+            try:
+                worker._comfy_http("/interrupt", {}, timeout=5.0)
+            except (urllib.error.URLError, OSError, TimeoutError):
+                pass
+            raise
+        finally:
+            try:
+                ws.close()
+            except OSError:
+                pass
+
+        hist = worker._comfy_http(f"/history/{prompt_id}", timeout=15.0)
+        entry = hist.get(prompt_id) if isinstance(hist, dict) else None
+        outputs = (entry or {}).get("outputs") or {}
+        saved_file: Path | None = None
+        for node_out in outputs.values():
+            imgs = node_out.get("images") if isinstance(node_out, dict) else None
+            if imgs:
+                info = imgs[0]
+                sub = str(info.get("subfolder") or "").strip("/")
+                fname = str(info.get("filename") or "")
+                cand = (worker.COMFY_DIR / "output" / sub / fname) if sub else (worker.COMFY_DIR / "output" / fname)
+                if cand.exists():
+                    saved_file = cand
+                    break
+        if not saved_file:
+            raise RuntimeError("ComfyUI 已完成但未找到输出图片")
+
+        out_path = worker.Path("/content/generated.png")
+        with Image.open(saved_file) as img:
+            img.save(out_path, format="PNG")
+            worker._save_thumb(img)
+            size = img.size
+        comfy_vram = _comfy_vram_used_gb(worker)
+        vram_suffix = f" comfy_vram_gb={comfy_vram}" if comfy_vram is not None else ""
+        print(f"saved_image {size} engine=comfyui{vram_suffix}", flush=True)
     finally:
-        try:
-            ws.close()
-        except OSError:
-            pass
-
-    hist = worker._comfy_http(f"/history/{prompt_id}", timeout=15.0)
-    entry = hist.get(prompt_id) if isinstance(hist, dict) else None
-    outputs = (entry or {}).get("outputs") or {}
-    saved_file: Path | None = None
-    for node_out in outputs.values():
-        imgs = node_out.get("images") if isinstance(node_out, dict) else None
-        if imgs:
-            info = imgs[0]
-            sub = str(info.get("subfolder") or "").strip("/")
-            fname = str(info.get("filename") or "")
-            cand = (worker.COMFY_DIR / "output" / sub / fname) if sub else (worker.COMFY_DIR / "output" / fname)
-            if cand.exists():
-                saved_file = cand
-                break
-    if not saved_file:
-        raise RuntimeError("ComfyUI 已完成但未找到输出图片")
-
-    out_path = worker.Path("/content/generated.png")
-    with Image.open(saved_file) as img:
-        img.save(out_path, format="PNG")
-        worker._save_thumb(img)
-        size = img.size
-    peak = round(torch.cuda.max_memory_allocated() / 1024**3, 2) if torch.cuda.is_available() else 0.0
-    print(f"saved_image {size} engine=comfyui peak_mem_gb={peak}", flush=True)
+        for rpath in created_ref_paths:
+            try:
+                rpath.unlink(missing_ok=True)
+            except OSError:
+                pass

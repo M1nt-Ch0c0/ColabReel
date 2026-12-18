@@ -28,6 +28,7 @@ export function useAgentScroll({
   const logContentRef = useRef<HTMLDivElement>(null)
   const nearBottom = useRef(true)
   const immediateScroll = useRef(false)
+  const smoothScrollUntil = useRef(0)
 
   const onReadRef = useRef(onRead)
   onReadRef.current = onRead
@@ -53,22 +54,22 @@ export function useAgentScroll({
       composerRef.current?.focus({ preventScroll: true })
     }
     return () => cancelAnimationFrame(raf)
-  }, [open, tab, drawerOpen]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, tab, drawerOpen, preview, connected, composerRef])
 
   useEffect(() => {
     const content = logContentRef.current
     const element = logRef.current
     if (!open || tab !== 'chat' || drawerOpen || !content || !element) return
     const observer = new ResizeObserver(() => {
-      if (nearBottom.current) {
-        element.scrollTop = element.scrollHeight
-        setJump(false)
-      }
+      if (!nearBottom.current) return
+      if (!reduce && Date.now() < smoothScrollUntil.current) return
+      element.scrollTop = element.scrollHeight
+      setJump(false)
     })
     observer.observe(content)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [open, tab, drawerOpen, activeKey, preview])
+  }, [open, tab, drawerOpen, activeKey, preview, reduce])
 
   useLayoutEffect(() => {
     const element = logRef.current
@@ -83,6 +84,7 @@ export function useAgentScroll({
       return
     }
     if (nearBottom.current) {
+      if (!reduce) smoothScrollUntil.current = Date.now() + 360
       element.scrollTo({ top: element.scrollHeight, behavior: reduce ? 'auto' : 'smooth' })
     }
   }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce, carriedChat, conversationReady])
@@ -91,12 +93,15 @@ export function useAgentScroll({
     const element = event.currentTarget
     const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight <= 48
     nearBottom.current = atBottom
+    if (atBottom) smoothScrollUntil.current = 0
     setJump(!atBottom && element.scrollHeight > element.clientHeight + 24)
   }, [])
 
   const scrollToLatest = useCallback(() => {
     const element = logRef.current
     if (element) {
+      nearBottom.current = true
+      if (!reduce) smoothScrollUntil.current = Date.now() + 360
       element.scrollTo({ top: element.scrollHeight, behavior: reduce ? 'auto' : 'smooth' })
     }
   }, [reduce])

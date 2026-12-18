@@ -89,7 +89,7 @@ export function useAgentCommands({
             const pick = matches[0]
             try {
               const next = await api.wf.selectDshModel(pick.provider, pick.model)
-              useStore.getState().setDshStatus(next, 'dsh')
+              useStore.getState().setDshStatus(next)
               toast(C.agent.model.switched(pick.model), 'ok')
             } catch (err) {
               toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')

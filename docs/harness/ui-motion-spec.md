@@ -1,8 +1,8 @@
 # ColabReel 助手界面：视觉、动效与文案硬规格
 
-适用范围：`WorkflowBoard`、`WorkflowAgent`、`AgentSettingsPanel`、`ProposalCard`、`ConflictBar`、`OperationCard`（含 `agent/*.{ts,tsx}` 拆分子模块），以及 [`web/src/features/workflow/workspace/StepOutput.tsx`](../../web/src/features/workflow/workspace/StepOutput.tsx) 的内联「AI 改写」。文案唯一来源是 [`web/src/features/workflow/agentCopy.ts`](../../web/src/features/workflow/agentCopy.ts)。
+适用范围：整个 `web/src/features/workflow/**` 目录（A07 零豁免全覆盖），包括 `WorkflowBoard`、`WorkflowAgent`、`AgentSettingsPanel`、`ProposalCard`、`ProposalGroup`、`ConflictBar`、`OperationCard`、`AgentProcessBlocks`、`ChatMarkdown`、`AgentQuestionForm`（含 `agent/*` 与 `workspace/*` 全部子模块）。文案唯一来源是 [`web/src/features/workflow/agentCopy.ts`](../../web/src/features/workflow/agentCopy.ts)。
 
-本文每一条都是硬约束。实现与本文冲突时以本文为准；本文没写到的地方，按 `app.css` 文件头的方向处理：macOS 风格创作工作台，冷蓝中性色，单一电光青 `--accent`，液态玻璃，克制。
+本文每一条都是硬约束。实现与本文冲突时以本文为准；本文没写到的地方，按 `app.css` 文件头的方向处理：克制的创作工作台，实色中性层次与单一鸢尾紫 `--accent` 语义色，三层注意力（面板内即时状态 / 浮标与状态胶囊 / 跨工作区 toast）。
 
 术语：「浮窗」指助手面板 `.workflow-agent`；「启动按钮」指收起态 `.agent-launch`；「停靠」指 ≥1280px 时浮窗贴右侧、主区让出位置。
 
@@ -214,7 +214,20 @@ Tab 内容：按 `key={tab}` 换内容，只做入场 `initial={reduce ? false :
 | 「处理中」 | `{ opacity: 0 }` | `{ opacity: 1 }` | `{ ...fade, delay: 0.25 }` | 0.25s 内完成的请求不闪现 |
 | 「回到最新」浮标 | `{ opacity: 0, y: 6 }` | `{ opacity: 1, y: 0 }` | `springSmall` | 退场 `{ opacity: 0, y: 6 }` |
 
-滚动：新内容到来时，如果用户离底部不超过 48px，就 `scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' })`；否则不抢滚动，显示「回到最新」。
+滚动：新内容到来时，如果用户离底部不超过 48px，就 `scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' })`；否则不抢滚动，显示「回到最新」；`ResizeObserver` 在活跃平滑滚动窗口内不打断滚动动画。
+
+#### 2.5.1 有序富过程块与交互卡（v1.4.0）
+
+- **有序时间线 `blocks[]`**：`AgentExchangeRow` 按真实发生顺序渲染 `thinking`、`plan`、`tool`（相邻工具自动聚合为一组胶囊）、`host_approval`、`question`、`text`、`proposal`、`operation`，对无 `blocks` 的历史记录自动回退到扁平结构。
+- **思考块 `AgentThinkingBlock`**：流式思考阶段（且尚未产生后续正文）展示呼吸态并展开，一旦正文到达或回合结束默认平滑收起（`expand`），用户点击可随时展开/折叠，内容带 `data-user-content="answer"`。
+- **执行计划卡 `AgentPlanCard`**：展示 `pending`/`in_progress`/`completed` 列表与右上角进度计数胶囊。
+- **工具胶囊 `ToolBadges`**：运行中带微妙边框高亮；未知第三方工具名带 `data-user-content=""`；含 `summary`/`error` 的工具支持点击就地展开轻量详情条。
+- **宿主本地确认 `AgentHostApprovalBanner` & `AgentStatusCapsule`**：`host_approval.state === 'waiting'` 时在对话流与顶部状态胶囊同步提示「等待宿主机本地确认」/「待本机确认」，绝不出现内部术语。
+- **交互追问卡 `AgentQuestionForm`**：展示 `question.header` 分组标签，并对 `detail`/`option.description` 使用轻量 `ChatMarkdown` 渲染；结合 `ConversationTimeline.pending_question` 与 SSE `question` 事件在刷新/切标签后即时恢复。
+- **提案组 `ProposalGroup`**：不再硬截断 `.slice(-2)`；≥2 张提案时默认展示前 2 张并提供「展开其余 N 项」与「全部采用（N）」批量采用按钮。
+- **富文本 `ChatMarkdown`**：基于 `remark-gfm`（保留 `TableWrap` 横向滚动阴影），代码块附语言标签与一键复制按钮；仅放行同源站内媒体路径（`/api/rounds/...`、`/api/workflows/...`、`/api/reference...`）拦截全部外链图片；作品编号（`#0042`）与镜号（`第 N 镜`）渲染为可点击舞台引用芯片。
+- **结构化命令气泡**：仅当持久化 `item.command` 存在时渲染 `.agent-cmd` 胶囊，普通斜杠路径（如 `/workspace/a.png`）按普通文本渲染。
+- **内联结果预览 `OperationCard`**：完成后直接展示可点击缩略图网格，点击上舞台/灯箱预览，悬浮或聚焦可一键「设为参考图」；底栏严格维持最多 2 个操作按钮。
 
 ### 2.6 `ProposalCard`
 
@@ -680,7 +693,7 @@ div.step-out
 
 ### 4.4 错误码
 
-18 个错误码的文案与动作见 `HARNESS_ERROR_COPY`。呈现位置：
+20 个结构化错误码的文案与动作见 `HARNESS_ERROR_COPY`（含 `host_disconnected` 与 `session_busy`）。呈现位置：
 
 | 触发处 | 呈现 |
 |---|---|

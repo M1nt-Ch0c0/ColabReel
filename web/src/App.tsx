@@ -2,7 +2,8 @@ import { adjacentRound, galleryResults } from './features/library/gallery'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { X } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { selectPollInterval, useStore } from './store/store'
+import { studioEvents, useStudioEvent, useStudioReset } from './api/events'
+import { useStore } from './store/store'
 import { Topbar } from './ui/Topbar'
 import { ConfirmHost, useConfirm } from './ui/Overlay'
 import { hasActiveDismissibleLayer } from './ui/useDismissiblePopover'
@@ -17,12 +18,26 @@ import { SettingsSheet } from './features/settings/Settings'
 import { LogsSheet } from './features/console/Logs'
 import { WorkflowWorkspace } from './features/workflow/Workflow'
 import { Login } from './features/login/Login'
-import { api } from './api/client'
+import { api, redirectToLoginOn401, registerUnauthorizedHandler } from './api/client'
 import { cx } from './lib/util'
 
 export function App() {
   const [hash, setHash] = useState(location.hash)
   useEffect(() => { const f = () => setHash(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f) }, [])
+  useEffect(() => {
+    const clearSession = () => {
+      studioEvents.stop({ resetSeq: true })
+      useStore.setState({ booted: false })
+    }
+    const unregisterHttp401 = registerUnauthorizedHandler(clearSession)
+    studioEvents.setUnauthorizedHandler(() => {
+      redirectToLoginOn401()
+    })
+    return () => {
+      unregisterHttp401()
+      studioEvents.setUnauthorizedHandler(null)
+    }
+  }, [])
   if (hash === '#login' || hash.startsWith('#login?')) return <Login />
   return <Studio monitorEndpoint={new URLSearchParams(hash.slice(1)).get('monitor')} />
 }
@@ -32,9 +47,9 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   const booted = useStore(s => s.booted)
   const bootError = useStore(s => s.bootError)
   const boot = useStore(s => s.boot)
-  const pollInterval = useStore(selectPollInterval)
   const ws = useStore(s => s.workspace)
   const sheet = useStore(s => s.sheet)
+  const logsOpen = useStore(s => s.logsOpen)
   const libOpen = useStore(s => s.libraryOpen)
   const roundsReady = useStore(s => s.roundsRev >= 0)
 
@@ -42,23 +57,6 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   useEffect(() => {
     if (monitorEndpoint) useStore.getState().setMonitorEndpoint(monitorEndpoint)
   }, [monitorEndpoint])
-  useEffect(() => {
-    if (!booted) return
-    let last = 0
-    const syncDsh = () => {
-      if (document.visibilityState === 'hidden') return
-      const nowMs = Date.now()
-      if (nowMs - last < 3000) return
-      last = nowMs
-      void useStore.getState().loadDsh()
-    }
-    addEventListener('focus', syncDsh)
-    document.addEventListener('visibilitychange', syncDsh)
-    return () => {
-      removeEventListener('focus', syncDsh)
-      document.removeEventListener('visibilitychange', syncDsh)
-    }
-  }, [booted])
   useEffect(() => {
     if (!roundsReady) return
     const url = new URL(location.href)
@@ -73,48 +71,27 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
     url.searchParams.delete('tool'); url.searchParams.delete('round')
     history.replaceState(history.state, '', url)
   }, [roundsReady])
-  useEffect(() => {
-    if (!booted) return
-    let active = true
-    let timer: number | undefined
-    let running = false
-    const clear = () => {
-      if (timer !== undefined) {
-        window.clearTimeout(timer)
-        timer = undefined
-      }
-    }
-    const schedule = () => {
-      if (!active) return
-      clear()
-      timer = window.setTimeout(() => { void poll() }, document.hidden ? 10000 : pollInterval)
-    }
-    const poll = async () => {
-      if (!active || running) return
-      running = true
-      clear()
-      try {
-        await useStore.getState().refresh()
-      } finally {
-        running = false
-        if (active) schedule()
-      }
-    }
-    const onResume = () => {
-      if (!document.hidden) void poll()
-    }
-    schedule()
-    document.addEventListener('visibilitychange', onResume)
-    window.addEventListener('pageshow', onResume)
-    window.addEventListener('online', onResume)
-    return () => {
-      active = false
-      clear()
-      document.removeEventListener('visibilitychange', onResume)
-      window.removeEventListener('pageshow', onResume)
-      window.removeEventListener('online', onResume)
-    }
-  }, [booted, pollInterval])
+
+  useStudioEvent('studio', frame => {
+    useStore.getState().applyStudioSnapshot(frame.data)
+  }, booted)
+  useStudioEvent('round', frame => {
+    useStore.getState().applyRoundEvent(frame.data)
+  }, booted)
+  useStudioEvent('host', frame => {
+    useStore.getState().setDshStatus(frame.data)
+  }, booted)
+  useStudioEvent('run', frame => {
+    useStore.getState().applyRunSseEvent(frame.data)
+  }, booted)
+  useStudioReset(() => {
+    const s = useStore.getState()
+    void s.refresh()
+    void s.loadRounds()
+    void s.loadDsh()
+    if (s.wfData) void s.loadWf()
+  }, booted)
+
   useResizablePanelsSync(ws, libOpen)
   useShortcuts()
   usePasteUpload()
@@ -147,8 +124,10 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
         </motion.main>
       </AnimatePresence>
       <AnimatePresence>
+        {logsOpen && <LogsSheet key="logs" />}
+      </AnimatePresence>
+      <AnimatePresence>
         {sheet === 'settings' && <SettingsSheet key="settings" />}
-        {sheet === 'logs' && <LogsSheet key="logs" />}
         {sheet === 'library' && <LibrarySheet key="library" />}
         {sheet === 'trash' && <TrashSheet key="trash" />}
         {sheet === 'cleanup' && <CleanupSheet key="cleanup" />}
@@ -207,15 +186,17 @@ function useShortcuts() {
       ) return
       const target = e.target instanceof Element ? e.target : null
       if (target?.closest('[contenteditable], .workflow-agent, [role="dialog"]')) return
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && s.workspace !== 'workflow') {
+      const inLogs = !!target?.closest('.logs-panel')
+      if (!inLogs && (e.metaKey || e.ctrlKey) && e.key === 'Enter' && s.workspace !== 'workflow') {
         e.preventDefault()
         if (s.status?.phase !== 'stopping') void s.generate()
         return
       }
       if ((target && target.matches('input,textarea,select,video')) || e.altKey || e.metaKey || e.ctrlKey) return
       const k = e.key.toLowerCase()
-      if (k === 'l') { s.openSheet('logs'); return }
-      if (s.workspace === 'workflow') return
+      if (k === 'l') { s.toggleLogs(); return }
+      if (e.key === 'Escape' && s.logsOpen) { s.setLogsOpen(false); return }
+      if (inLogs || s.workspace === 'workflow') return
       const cur = s.rounds.find(r => r.id === s.viewing)
       if (e.key === 'Escape') { if (s.selecting) useStore.setState({ selecting: false, selected: [] }); else s.setViewing(null); return }
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -247,7 +228,7 @@ function usePasteUpload() {
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       const s = useStore.getState()
-      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('.workflow-agent')) ||
+      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('.workflow-agent, .logs-panel')) ||
           s.workspace === 'workflow' || s.sheet) return
       const f = [...(e.clipboardData?.files || [])].find(x => /^image\/(png|jpeg|webp)$/.test(x.type))
       if (!f) return

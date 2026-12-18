@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import secrets
 import time
 from typing import Annotated, Literal
@@ -162,6 +163,7 @@ class ToolStats(BaseModel):
 
 class Telemetry(ToolStats):
     by_tool: dict[str, ToolStats]
+    by_tool_op: dict[str, ToolStats] = Field(default_factory=dict)
     by_error: dict[str, int]
     cache_hit_tokens: int
     cache_miss_tokens: int
@@ -214,6 +216,10 @@ def _matching_asset_keyframe(run, step, seq):
 def _matching_round(run, step, kind, seq):
     config = step["config"]
     source = config.get("scenes_from") if step["type"] == "h3_prompt" else step["id"]
+    if kind == "image_gen" and step["type"] == "h3_prompt":
+        if not str(config.get("keyframe_from") or "").strip():
+            return None
+    fallback_rid = None
     for candidate in reversed(run["workflow"]["steps"]):
         options = candidate["config"]
         if kind == "image_gen":
@@ -234,10 +240,17 @@ def _matching_round(run, step, kind, seq):
                 options.get("scenes_from") == step["id"] or
                 _steps(run).get(prompts, {}).get("config", {}).get("scenes_from") == step["id"])
         if matches:
-            for item in _output(run, candidate["id"]).get("items") or []:
-                if isinstance(item, dict) and item.get("scene_index") == seq and Store.valid_id(item.get("round_id")):
+            cand_out = _output(run, candidate["id"])
+            valid = [
+                item for item in (cand_out.get("items") or [])
+                if isinstance(item, dict) and Store.valid_id(item.get("round_id"))
+            ]
+            for item in valid:
+                if item.get("scene_index") == seq:
                     return item["round_id"]
-    return None
+            if fallback_rid is None and kind == "image_gen" and len(valid) == 1 and not cand_out.get("partial"):
+                fallback_rid = valid[0]["round_id"]
+    return fallback_rid
 
 
 def _shot(run, step, seq, row):
@@ -306,15 +319,25 @@ def _asset_reference(runtime, run_id: str, filename: str):
     )
 
 
-def _slot_reference(runtime, path, *, ref_id, source="", updated_at=0, slot=None):
+def _open_slot_handle(path):
     if not path:
         return None
     try:
-        if not 0 < path.stat().st_size <= LIMITS["upload_max_mb"] * 1048576:
-            return None
-        data = path.read_bytes()
+        return path.open("rb")
     except OSError:
         return None
+
+
+def _slot_reference_from_handle(runtime, fh, *, ref_id, source="", updated_at=0, slot=None):
+    try:
+        st = os.fstat(fh.fileno())
+        if not 0 < st.st_size <= LIMITS["upload_max_mb"] * 1048576:
+            return None
+        data = fh.read()
+    except OSError:
+        return None
+    finally:
+        fh.close()
     if isinstance(source, str) and source.startswith("round:"):
         rid = source.removeprefix("round:")
         if Store.valid_id(rid) and (asset := runtime.store.get(rid)):
@@ -325,20 +348,39 @@ def _slot_reference(runtime, path, *, ref_id, source="", updated_at=0, slot=None
     return ({"id": slot or ref_id, "thumb": thumb, "label": ""}, data)
 
 
+def _slot_reference(runtime, path, *, ref_id, source="", updated_at=0, slot=None):
+    fh = _open_slot_handle(path)
+    if fh is None:
+        return None
+    return _slot_reference_from_handle(
+        runtime, fh, ref_id=ref_id, source=source, updated_at=updated_at, slot=slot
+    )
+
+
 def _composer_images(runtime, options, mode, explicit):
     attached, used_refs = [], {}
     limit = LIMITS["refs_max"]
 
     def read_active_items(max_items):
-        rows = []
+        opened = []
         with runtime.studio._lock:
             report = runtime.studio.refs_report()
             for entry in (report.get("items") or ())[:max_items]:
-                resolved = _slot_reference(runtime, runtime.studio.ref_item_file(entry["id"]),
-                                           ref_id=entry["id"], source=entry.get("source", ""),
-                                           updated_at=entry.get("updated_at", 0))
+                fh = _open_slot_handle(runtime.studio.ref_item_file(entry["id"]))
+                if fh is not None:
+                    opened.append((fh, entry["id"], entry.get("source", ""), entry.get("updated_at", 0)))
+        rows = []
+        try:
+            while opened:
+                fh, ref_id, source, updated_at = opened.pop(0)
+                resolved = _slot_reference_from_handle(
+                    runtime, fh, ref_id=ref_id, source=source, updated_at=updated_at
+                )
                 if resolved:
                     rows.append(resolved)
+        finally:
+            for fh, *_ in opened:
+                fh.close()
         return rows
 
     def read_last_slot():
@@ -346,8 +388,14 @@ def _composer_images(runtime, options, mode, explicit):
             info = runtime.studio.refs_report().get("last") or {}
             if not info.get("set"):
                 return None
-            return _slot_reference(runtime, runtime.studio.ref_file("last"), ref_id="last",
-                                   source=info.get("source", ""), updated_at=info.get("updated_at", 0), slot="last")
+            fh = _open_slot_handle(runtime.studio.ref_file("last"))
+            if fh is None:
+                return None
+            source = info.get("source", "")
+            updated_at = info.get("updated_at", 0)
+        return _slot_reference_from_handle(
+            runtime, fh, ref_id="last", source=source, updated_at=updated_at, slot="last"
+        )
 
     def read_option_refs():
         raw_ids = options.get("reference_round_ids")
@@ -520,11 +568,14 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
                 reference_ids.append(tail)
             references = []
             used = set()
+            has_first_ref = False
+            has_last_ref = False
             if keyframe_asset:
                 asset_ref = _asset_reference(runtime, run_id, keyframe_asset)
                 if asset_ref:
                     item, data = asset_ref
                     refs.setdefault(item["id"], item)
+                    has_first_ref = True
                     if mode == "video" and options.get("workflow") == "fl2va":
                         references.append(("<Picture 1> (First Frame at 0.00s)", data))
                     else:
@@ -537,17 +588,28 @@ def prepare_rewrite(runtime, request: RewriteInput, *, scope, run_id=None, step_
                     refs.setdefault(rid, item)
                     used.add(rid)
                     if mode == "video" and options.get("workflow") == "fl2va":
-                        label = (f"<Picture {len(references) + 1}> (Last Frame at end)" if rid == tail
+                        is_last = rid == tail and (rid != keyframe or has_first_ref)
+                        if is_last:
+                            has_last_ref = True
+                        else:
+                            has_first_ref = True
+                        label = (f"<Picture {len(references) + 1}> (Last Frame at end)" if is_last
                                  else "<Picture 1> (First Frame at 0.00s)" if not references
                                  else f"<Picture {len(references) + 1}>")
                         references.append((label, data))
                     else:
                         references.append(data)
-            writer_options = {**options, "has_last_image": tail in used}
+            if mode == "video" and options.get("workflow") == "fl2va":
+                writer_options = {**options, "has_image": has_first_ref, "has_last_image": has_last_ref}
+            else:
+                writer_options = {**options, "has_last_image": tail in used}
         brief = f"修改要求：{instruction}\n现有提示词：\n{original}"
         if title := shot.get("title"):
             brief = f"镜头：{title}\n{brief}"
-        runtime.studio.validate_rewrite_request(brief)
+        try:
+            runtime.studio.validate_rewrite_request(brief)
+        except ValueError as exc:
+            raise HarnessError("invalid_argument", message=str(exc)) from exc
         jobs.append((brief, _writer_options(mode, writer_options, references)))
         before.append({"shot_id": sid, "n": n, "text": original})
         if sid:
@@ -611,6 +673,8 @@ def finish_rewrite(runtime, proposal, texts, model):
                     has_last_image=False,
                 )
             values.append(cleaned)
+    except ValueError as exc:
+        raise HarnessError("invalid_argument", message=str(exc)) from exc
     except RuntimeError as exc:
         raise HarnessError("model_error", message=str(exc)) from exc
     clean_target = {k: v for k, v in target.items() if k != "_h3_norm"}
@@ -628,7 +692,20 @@ def finish_rewrite(runtime, proposal, texts, model):
         proposal["status"] = "pending"
     else:
         runtime.harness_store.save_proposal(proposal)
+    _publish_proposal(runtime, runtime.harness_store.public_proposal(proposal))
     return proposal
+
+
+def _publish_proposal(runtime, public_proposal: dict | None) -> None:
+    if not public_proposal:
+        return
+    events = getattr(runtime, "events", None)
+    if events is None:
+        return
+    try:
+        events.publish("proposal", public_proposal, key=public_proposal.get("proposal_id"))
+    except Exception:
+        pass
 
 
 def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_id=None, composer=None, cancel=None,
@@ -636,14 +713,13 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
     proposal, jobs = prepare_rewrite(runtime, request, scope=scope, run_id=run_id, step_id=step_id,
                                      composer=composer, cancel=cancel)
     try:
-        provider, model, _ = runtime.studio._resolve_llm_target()
+        _, model = runtime.studio._resolve_llm_target()
     except (LlmError, ValueError) as exc:
-        if runtime.dsh.enabled and not runtime.dsh.connected:
+        if getattr(exc, "code", None) == "host_disconnected" or (runtime.dsh.enabled and not runtime.dsh.connected):
             raise host_disconnected_error() from exc
         raise HarnessError("model_unconfigured") from exc
     if record_model:
-        record_model(model, provider.key if provider else "")
-    options = {"provider_id": provider.id, "model": model} if provider is not None else {}
+        record_model(model, "")
     conversation = PromptConversation(run_id or scope, "workflow" if run_id else composer["mode"], "",
                                       run_id, step_id or "", cancel, key=scope)
     texts = []
@@ -655,8 +731,13 @@ def rewrite_prompt(runtime, request: RewriteInput, *, scope, run_id=None, step_i
         if index == len(jobs) - 1:
             conversation.proposal_id = proposal["proposal_id"]
         try:
-            result = runtime.studio.write_prompt_rich(brief, conversation=conversation, **params, **options)
+            result = runtime.studio.write_prompt_rich(brief, conversation=conversation, **params)
+        except HarnessError:
+            raise
         except (LlmError, ValueError, RuntimeError, OSError) as exc:
+            code = getattr(exc, "code", None)
+            if code in ("host_disconnected", "model_unconfigured"):
+                raise HarnessError(code, message=str(exc) or None, details=getattr(exc, "details", None) or None) from exc
             raise HarnessError("model_error", message=str(exc)) from exc
         texts.append(result.get("prompt"))
         model = result.get("model") or model
@@ -740,6 +821,8 @@ def apply_shot_edits(runtime, *, atomicity="all", proposal_id=None, run_id=None,
         run_id, step_id = p["run_id"], p["step_id"]
     if not run_id or not step_id:
         raise HarnessError("invalid_argument")
+    changed_flag = False
+    pub_proposal = None
     with runtime.workflows.shot_run(run_id, write=True) as run:
         rows = _rows(run, step_id)
         with store.transaction() as db:
@@ -779,14 +862,22 @@ def apply_shot_edits(runtime, *, atomicity="all", proposal_id=None, run_id=None,
             if proposal:
                 proposal["target"].update(conflicts=conflicts, applied=changes)
                 store.proposal_status(db, proposal, "applied", undo_id=undo_id)
+                pub_proposal = store.public_proposal(proposal)
         if changes:
             runtime.workflows.mirror_shot_write(run)
-        return _result(run, step_id, changes, conflicts=conflicts, undo_id=undo_id,
-                       proposal=store.public_proposal(proposal) if proposal else None)
+            changed_flag = True
+        res = _result(run, step_id, changes, conflicts=conflicts, undo_id=undo_id, proposal=pub_proposal)
+    # Publish SSE strictly after releasing WorkflowEngine._lock and HarnessStore.lock.
+    if pub_proposal is not None:
+        _publish_proposal(runtime, pub_proposal)
+    if changed_flag and hasattr(runtime.workflows, "publish_run"):
+        runtime.workflows.publish_run(run_id)
+    return res
 
 
 def reject_proposal(runtime, proposal_id):
     store = runtime.harness_store
+    changed = False
     with store.transaction() as db:
         proposal = store.read_proposal(db, proposal_id)
         if not proposal:
@@ -796,11 +887,16 @@ def reject_proposal(runtime, proposal_id):
         if proposal["status"] != "pending" or proposal["expires_at"] <= time.time():
             raise _conflict(status="expired" if proposal["status"] == "pending" else proposal["status"])
         store.proposal_status(db, proposal, "rejected")
-        return store.public_proposal(proposal)
+        pub = store.public_proposal(proposal)
+        changed = True
+    if changed:
+        _publish_proposal(runtime, pub)
+    return pub
 
 
 def apply_composer(runtime, proposal_id, current: ComposerPrompt):
     store = runtime.harness_store
+    changed = False
     with store.transaction() as db:
         proposal = store.read_proposal(db, proposal_id)
         if not proposal or proposal["kind"] != "composer":
@@ -820,7 +916,11 @@ def apply_composer(runtime, proposal_id, current: ComposerPrompt):
                       VALUES (?, ?, '', '', ?, ?, ?)""", (undo_id, proposal["scope_key"],
                    dump({"workspace": workspace, "prompt": before}), dump({"workspace": workspace, "prompt": after}), int(time.time())))
         store.proposal_status(db, proposal, "applied", undo_id=undo_id)
-        return {"workspace": workspace, "prompt": after, "proposal": store.public_proposal(proposal)}
+        pub = store.public_proposal(proposal)
+        changed = True
+    if changed:
+        _publish_proposal(runtime, pub)
+    return {"workspace": workspace, "prompt": after, "proposal": pub}
 
 
 def undo_composer(runtime, undo_id, current: ComposerPrompt):
@@ -836,7 +936,10 @@ def undo_composer(runtime, undo_id, current: ComposerPrompt):
             raise _conflict()
         db.execute("UPDATE undo_records SET consumed=1 WHERE undo_id=?", (undo_id,))
         store.proposal_status(db, proposal, "undone", undo_id=undo_id)
-        return {**json.loads(record["inverse_json"]), "proposal": store.public_proposal(proposal)}
+        inv = json.loads(record["inverse_json"])
+        pub = store.public_proposal(proposal)
+    _publish_proposal(runtime, pub)
+    return {**inv, "proposal": pub}
 
 
 def undo_change(runtime, undo_id, *, scope=None):
@@ -846,6 +949,7 @@ def undo_change(runtime, undo_id, *, scope=None):
     if not record or (scope and record["scope_key"] != scope):
         raise HarnessError("not_found")
     run_id, step_id = record["run_id"], record["step_id"]
+    pub_proposal = None
     with runtime.workflows.shot_run(run_id, write=True) as run:
         rows = _rows(run, step_id)
         with store.transaction() as db:
@@ -862,5 +966,11 @@ def undo_change(runtime, undo_id, *, scope=None):
             proposal = store.decode_proposal(db.execute("SELECT * FROM proposals WHERE undo_id=?", (undo_id,)).fetchone())
             if proposal:
                 store.proposal_status(db, proposal, "undone", undo_id=undo_id)
+                pub_proposal = store.public_proposal(proposal)
         runtime.workflows.mirror_shot_write(run)
-        return _result(run, step_id, changes, proposal=store.public_proposal(proposal) if proposal else None)
+        res = _result(run, step_id, changes, proposal=pub_proposal)
+    if pub_proposal is not None:
+        _publish_proposal(runtime, pub_proposal)
+    if hasattr(runtime.workflows, "publish_run"):
+        runtime.workflows.publish_run(run_id)
+    return res

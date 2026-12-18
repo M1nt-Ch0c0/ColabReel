@@ -118,15 +118,15 @@ stateDiagram-v2
 
 ### 协议与事件
 
-| 接口或事件 | 当前契约 | 目标扩展 |
+| 接口或事件 | 当前生产契约（v1.4.0） | 恢复与一致性语义 |
 |---|---|---|
-| `POST /api/workflows/agent/turn` | 已登录，message、编辑器快照、selected_step、run_id 或 draft_id、turn_id。返回 application/x-ndjson。 | 持久草稿仅提交选择、对象版本与增量。上限及鉴权放在适配器，端到端不传主机 token。 |
-| `started / session / tool / heartbeat / done / error` | session 给出 new/reused/resumed 与 PID。done 携带 answer 对应的 message、editor、run_request 和 base_revision。 | 增加 seq、operation_id、proposal、approval_requested、operation_updated 和可续读游标。工具事件显示实际工具名称，模型自然语言只作说明。 |
-| `GET …/agent/conversations/{key}` | 返回可显示的最近交流，刷新时按交流 ID 合并。 | 支持游标分页、作用域隔离与确认后的采用状态。 |
-| `POST …/agent/conversations/{key}/stop` | `{turn_id} → {stopped}`。重复请求及过期 ID 不会停止新一轮。 | 在操作页单独显示已提交任务及其是否仍可取消。 |
-| 工具调用结果 | 分支五个工具返回 JSON 可渲染文本。 | 成功返回 data、resource_handles、revision、operation_id。失败返回 code、retryable、可见范围内的详情。 |
+| `GET /api/events` | 全站单一重负载 SSE 总线（`draw_studio/events.py` + `web/src/api/events.ts`），推送 `studio` / `round` / `run` / `operation` / `proposal` / `question` / `exchange` / `composer` / `host` 9 大域，带单调 `seq` 与 `Last-Event-ID`（`?since=`）环回。 | 环缓冲溢出或服务端重启发 `event: reset`，前端触发一次全量快照校准；彻底取代 7 路独立轮询。 |
+| `POST /api/workflows/agent/turn` | 发送消息、编辑器快照、选中步骤/镜头、持久化结构化 `command`、附件与上下文，返回 `application/x-ndjson`。 | 流式推送 `started`、`session_updated`、`thinking_delta`、`thinking`、`text_delta`、`assistant_segment`、`plan`、`host_approval`、`tool`（含 `summary`/`error`）、`question`、`question_resolved`、`done`（含 `blocks[]` 与完整 `proposals`）、`error`（含 `blocks[]`/`composer_patch`）。 |
+| `GET …/agent/conversations/{key}` | 返回有序交流历史（含 `blocks[]` 与 `command`）、`writing`、`revision` 与未回答的 `pending_question`。 | 首屏与 `reset` 一次校准；刷新或切标签自动恢复未完成提问与过程块顺序。 |
+| `POST …/agent/conversations/{key}/stop` | `{turn_id} → {stopped}`。重复请求及过期 ID 不会停止新一轮。 | 经 `DshBridge` 传播取消并复用统一终端对账逻辑；后台生成任务仍由操作账本独立取消。 |
+| 工具调用结果 | 26 个静态注册创作工具返回结构化数据、`operations`/`proposals`/`run_updated` 与 `summary`。 | 失败统一返回标准 `ErrorEnvelope`（20 个结构化错误码），严禁基于中文错误文本做分支控制。 |
 
-结构化错误码统一定义在 [harness_errors.py](../../draw_studio/workflows/harness_errors.py) 与 [agentCopy.ts](../../web/src/features/workflow/agentCopy.ts) 的 18 个码中（`invalid_argument`、`not_found`、`revision_conflict`、`shot_conflict`、`busy`、`running_locked`、`draft_already_saved`、`model_unconfigured`、`model_error`、`turn_stopped`、`turn_timeout`、`plugin_unavailable`、`approval_required`、`queue_full`、`colab_unauthed`、`media_invalid`、`tool_limit_reached`、`internal_error`）。例如版本冲突对应 HTTP 409，返回冲突字段、当前版本和重新建议的入口；敏感目标不可见时统一最小错误信息；断流只表明传输中断，客户端按 `operation_id` 查询真实结果。
+结构化错误码统一定义在 [harness_errors.py](../../draw_studio/workflows/harness_errors.py) 与 [agentCopy.ts](../../web/src/features/workflow/agentCopy.ts) 的 **20 个码**中（`invalid_argument`、`not_found`、`revision_conflict`、`shot_conflict`、`busy`、`session_busy`、`running_locked`、`draft_already_saved`、`model_unconfigured`、`model_error`、`turn_stopped`、`turn_timeout`、`host_disconnected`、`plugin_unavailable`、`approval_required`、`queue_full`、`colab_unauthed`、`media_invalid`、`tool_limit_reached`、`internal_error`）。版本冲突对应 HTTP 409，返回冲突字段与当前版本；断流只表明传输中断，客户端通过 `GET /api/events` 与 `operation_id` 对账真实结果。
 
 ## 5. 引擎执行、幂等与故障恢复
 
@@ -170,7 +170,7 @@ sequenceDiagram
 | 宿主文件与视觉输入 | 宿主先完成文件读取和 MIME/大小校验，上传为限域 upload_id，再导入作品或绑定运行。小型图片/关键帧可作为明确的视觉附件传给选定服务商。 | 禁止工具接受任意服务器路径。二进制不展开成模型对话里的大段文本。URL、字幕、画面内文字及第三方插件结果均作为数据处理。 |
 | 成片、时间线和预估 | 当前 FFmpeg 可拼片、切片、归一化尺寸/帧率并做指定转场。每镜估算示例使用 24 fps。 | 成片时长受重叠转场、裁段、音轨和变速影响。高级 EDL 应记录 timebase、in/out、轨道及转场，不以“镜数 × 时长”替代交付片长。 |
 
-主干还限制单次生成数量最多 4、LoRA 最多 4、图像上传 12 MB、队列上限 12、工作流步骤最多 16。工具 schema 可展示这些界限，以实际服务器目录和 normalize_job 的最终裁定为准。[生成目录](https://github.com/M1nt-Ch0c0/colab-playground/blob/61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa/draw_studio/generation/catalog.py) · [工作流连线校验](https://github.com/M1nt-Ch0c0/colab-playground/blob/61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa/draw_studio/workflows/definitions.py) · [媒体与参考视频语义](https://github.com/M1nt-Ch0c0/colab-playground/blob/61ccfcd3d1dd3c6a4fa9acc794f56cf87a1453fa/README.md)
+主干还限制单次生成数量最多 4、LoRA 最多 4、图像上传 12 MB、队列上限 12、工作流步骤最多 32（`STEPS_MAX = 32`，支持并行 DAG 拓扑执行）。工具 schema 与前端均由后端 `definitions.py` / `catalog.py` → `generatedCatalog.ts` 派生，以实际服务器目录和 `normalize_job` 的最终裁定为准。
 
 ### 每个节点的 AI 介入位置
 
@@ -192,7 +192,7 @@ sequenceDiagram
 | 工具桥 | 每进程 loopback 私有令牌，Python→原生停止通道与 JS→编辑器工具通道分开。每轮绑定最新草稿。 | 限制请求体、超时、调用次数、返回体和域。`tool_telemetry` 与 trace 只保留脱敏摘要。插件内部读上下文走专用只读路径，不污染用户工具事件和调用额度。针对后台插件以独立租约绑定最小能力。 |
 | 扩展边界 | 宿主机助手端自行管理插件、技能、命令与模型凭据，通过反向 WebSocket 上报只读摘要；服务端已移除本地插件安装逻辑（`agent_plugins.py` 与 `/api/workflows/agent/plugins*`）。 | 服务端仅维护 26 个受控创作工具与 `GET/PATCH /api/workflows/agent/settings` 行为开关，保持最小信任面。 |
 | 桥接协议演进 | 反向 WebSocket 帧协议（`hello`/`probe`/`hello_ack`/`ping`/`pong`/`status_update`/`stream`/`response`/`rpc_to_studio`/`rpc_from_studio`/`rpc_cancel`/`request`/`cancel`/`question`/`question_resolved`）保持向后兼容。 | 协议变更需同步更新集成模拟夹具 `tests/harness_fixture.py` 与真实/模拟契约检查 `verify_contracts.py`。 |
-| 模型凭据 | 模型密钥与服务商配置留在宿主机助手端或独立明文 SQLite 文件（`$QP_ROOT/private/llm.sqlite3`，不加密，依赖父目录 `0700` 与文件权限 `0600` 的 OS 权限隔离），API 响应、工具上下文与日志绝不回显密钥原文。 | 宿主机代理请求按请求传入显式 `RouteSnapshot`，严禁修改进程级 `os.environ`。 |
+| 模型凭据 | 模型密钥与服务商配置仅留在宿主机助手端（服务端已移除 `llm.py` 与 `/api/llm*`），API 响应、工具上下文与日志绝不回显密钥原文。 | 宿主机代理请求按请求传入显式 `RouteSnapshot`，严禁修改进程级 `os.environ`。 |
 | 成本、网络、管理 | provider 变更、代理切换、抢卡/释放和账号断开具有全局影响。 | 单次 provider 覆盖与全局 active 分开。禁止模型读回密钥、OAuth code 和 Cookie。 |
 | 部署 | `Dockerfile` 构建阶段用 Node 22 编译 `web/dist`，最终 Python 3.13 运行时镜像仅含 Python 依赖、FFmpeg/ffprobe 与静态前端产物（不含 Node 或包管理器）。Studio 为单 worker，独占 `.studio.lock`。 | 容器冒烟脚本 `image_smoke.py` 在断网隔离卷下校验 UID 1000、FFmpeg 存在、Node 工具链缺席、统一 `ErrorEnvelope` 与跨重启持久化。 |
 
