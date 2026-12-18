@@ -1,9 +1,9 @@
 # Workflow & Creative Harness 实施总纲（M1 → M2 → M3）
 
-- **当前状态（v1.4.0 已落地架构）**：助手端完全由外部宿主机反向 WebSocket 桥接（`DshBridge`，`WS /api/workflows/agent/dsh/bridge`）承接，全站统一由单通道重负载 SSE（`GET /api/events`，9 大域推送 + `Last-Event-ID` 环回 + `reset` 校准）取代 7 路独立轮询；回合流支持有序富过程块（`thinking_delta`/`thinking`/`assistant_segment`/`plan`/`host_approval`/`blocks[]`）、`pending_question` 刷新恢复、`remark-gfm` 安全 Markdown 与站内媒体白名单；`WorkflowEngine` 支持并行 DAG（`STEPS_MAX = 32`）；`HarnessStore.prune_expired()` 与读写解耦并由 `Runtime` 后台定时回收；A07 对整个 `web/src/features/workflow/**` 实现零豁免文案守卫。
+- **当前状态（v1.5.0 已落地架构）**：助手端完全由外部宿主机反向 WebSocket 桥接（`DshBridge`，`WS /api/workflows/agent/dsh/bridge`）承接，全站统一由单通道重负载 SSE（`GET /api/events`，9 大域推送 + `Last-Event-ID` 环回 + `reset` 校准）承载所有实时状态与对话流；`POST /api/workflows/agent/turn` 采用 CQRS `202 Accepted`（`AgentTurnAccepted`），工作台轮次、`/goal` 多轮自动续跑与宿主桌面端自发轮次（`host_turn`）经同一会话投影管线写入有序富过程块（`thinking_delta`/`thinking`/`assistant_segment`/`plan`/`host_approval`/`blocks[]`/`origin`）、支持 `pending_question` 刷新恢复、`remark-gfm` 安全 Markdown 与站内媒体白名单；`WorkflowEngine` 支持并行 DAG（`STEPS_MAX = 32`）；`HarnessStore.prune_expired()` 与读写解耦并由 `Runtime` 后台定时回收；A07 对整个 `web/src/features/workflow/**` 实现零豁免文案守卫。
 - **产品红线（硬边界）**：
   1. **Harness 只负责创作与界面操作，运维/基础设施工具全部不进 Harness**（不暴露 Colab 抢卡/释放/OAuth/HF Token、空闲超时、LLM 服务商密钥 CRUD/探测、代理线路 CRUD/切换、永久删除/批量空间清理）。
-  2. **静态注册 26 个创作域工具**（通过 `hello_ack.tools_payload()` 下发给宿主机，取消日常两跳发现），所有 NDJSON `tool` 事件透传 `op`、`summary`、`error` 字段以便前端通过 `toolLabel(name, op)` 渲染中文标签与可展开轻量详情。
+  2. **静态注册 26 个创作域工具**（通过 `hello_ack.tools_payload()` 下发给宿主机，取消日常两跳发现），所有 `tool` 事件透传 `op`、`summary`、`error` 字段以便前端通过 `toolLabel(name, op)` 渲染中文标签与可展开轻量详情。
   3. **UI 与文案由规格文件约束**：所有前端可见中文文案、按钮、状态、错误码提示、动效参数与 CSS Token 严格遵守 `docs/harness/ui-motion-spec.md` 与 `web/src/features/workflow/agentCopy.ts`（工作流 TS/TSX 零豁免，杜绝防御性免责话术与内部术语泄漏）。
   4. **精简运行时容器**：`Dockerfile` 仅在 `AS web` 构建阶段使用 Node 22 编译前端，最终 Python 3.13 运行时镜像不包含 Node 或任何前端包管理器。
 
@@ -15,11 +15,11 @@
 |---|---|---|
 | 统一错误契约 | `draw_studio/api/error_models.py`、`draw_studio/api/errors.py`、`draw_studio/workflows/harness_errors.py` | 全站统一 `ErrorEnvelope` (`{error, code, details}`)，20 个结构化错误码，不向 UI 拼防御性长句 |
 | 实时 SSE 事件总线 | `draw_studio/events.py`、`draw_studio/api/events.py`、`web/src/api/events.ts` | 单一 `GET /api/events` 通道，单调 `seq` 环缓冲、`Last-Event-ID` 续读与 `reset` 校准，锁外发布、前端单例 `EventSource` 分发 9 大域 |
-| 持久化状态层 | `draw_studio/workflows/harness_store.py`、`draw_studio/workflows/harness_paths.py` | `$QP_ROOT/private/workflow-harness/state.sqlite3`（WAL、`0o600`），承载 `shots`、`proposals`、`undo_records`、`masks`、`operations`、`operation_items`、`tool_telemetry`、`agent_sessions`、`agent_composers`，`prune_expired()` 与热路径读写解耦 |
-| 反向 WS 桥接 | `draw_studio/workflows/dsh_daemon.py`、`draw_studio/workflows/agent_bridge.py` | `DshBridge` 承接宿主机 `colabreel` 插件反向 WebSocket 隧道（配对码鉴权、`tools_payload()`、v1.4.0 富事件流式转发、宿主审批/提问等待与事件循环防死锁守卫）；`ToolBridge` 绑定本轮快照 |
-| 会话与回合控制 | `draw_studio/workflows/copilot.py` | `HarnessSessions`（`TurnLease`、`deletion_guard` 防止删除后复活）、`_TurnRecorder` 有序 `blocks[]` 与 `pending_question` 持久化、`asyncio.to_thread` 异步落库边界、保存结果显式持久化（`editor_saved` / `editor_conflict` / `editor_error_code`） |
+| 持久化状态层 | `draw_studio/workflows/harness_store.py`、`draw_studio/workflows/harness_paths.py` | `$QP_ROOT/private/workflow-harness/state.sqlite3`（WAL、`0o600`），承载 `shots`、`proposals`、`undo_records`、`masks`、`operations`、`operation_items`、`tool_telemetry`、`agent_sessions`（含双向 `dsh_session_id` 索引）、`agent_composers`，`prune_expired()` 与热路径读写解耦 |
+| 反向 WS 桥接 | `draw_studio/workflows/dsh_daemon.py`、`draw_studio/workflows/agent_bridge.py` | `DshBridge` 承接宿主机 `colabreel` 插件反向 WebSocket 隧道（配对码鉴权、`tools_payload()`、v1.5.0 双向富事件流与 `host_turn` 投影、重连重绑 `active_host_turns`、宿主审批/提问等待与事件循环防死锁守卫）；`ToolBridge` 绑定本轮快照 |
+| 会话与回合控制 | `draw_studio/workflows/copilot.py` | `HarnessSessions`（`TurnLease`、`wait_for_turn_slot` 跨轮交接定序、未保存草稿跨轮缓存、`deletion_guard` 防止删除后复活）、`start_studio_turn` 与 `run_projected_host_turn` 统一管线、`_TurnRecorder` 有序 `blocks[]`/`origin` 与 `pending_question` 持久化、`asyncio.to_thread` 异步落库边界 |
 | 静态创作工具集 | `draw_studio/workflows/agent_tools.py`、`tool_schema.py`、`editor_mutations.py`、`watch.py` | 26 个静态创作工具的 schema 定义、严格校验、两段式改写、上下文装配与领域服务调度 |
-| HTTP 控制面 | `draw_studio/api/workflows.py` + `draw_studio/api/requests/workflows.py` | 强类型对话流、停止、提问回答、会话历史、助手设置（`auto_confirm`）、逐镜查询/改写、提案采用/拒绝、撤销、蒙版句柄、操作账本审批/重试/取消、本地 Telemetry 摘要 |
+| HTTP 控制面 | `draw_studio/api/workflows.py` + `draw_studio/api/requests/workflows.py` | `202 Accepted` 对话提交、停止（含 `/goal` 轮次间隙暂停）、提问回答、会话历史、助手设置（`auto_confirm`）、逐镜查询/改写、提案采用/拒绝、撤销、蒙版句柄、操作账本审批/重试/取消、本地 Telemetry 摘要 |
 | 前端文案硬字典 | `web/src/features/workflow/agentCopy.ts` | 唯一用户可见中文文案与错误码映射来源（工作流全目录零豁免、零内部术语泄漏） |
 | 前端画布与助手 UI | `web/src/features/workflow/{WorkflowBoard,WorkflowAgent,AgentSettingsPanel,ProposalCard,ProposalGroup,OperationCard,ChatMarkdown}.tsx` + `agent/*` + `workspace/*` + `workbench.css` | 严格实现 `docs/harness/ui-motion-spec.md` 与 `agentCopy.ts`，接通并行 DAG 节点图、有序过程块（思考/计划/工具/宿主确认/追问/正文/提案组/内联产出操作卡）、`remark-gfm` 安全 Markdown 与受控 `RunCoordinator` |
 | 跨工作区联动 | `web/src/features/workflow/Workflow.tsx`、`web/src/store/store.ts`、`web/src/api/{client,types,schema.d.ts,generatedCatalog.ts}` | 深链、表单/草稿 SSE 实时同步、OpenAPI 完整 `paths` 类型与工作流/模型 SSOT 目录代码生成 |

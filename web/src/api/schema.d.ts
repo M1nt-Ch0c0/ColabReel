@@ -1943,6 +1943,8 @@ export interface components {
             command?: components["schemas"]["AgentCommandCall"] | null;
             /** Workspace */
             workspace?: ("workflow" | "image" | "video") | null;
+            /** Origin */
+            origin?: ("studio" | "host" | "goal" | "retry") | null;
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
             /** Proposal Ids */
@@ -2144,6 +2146,23 @@ export interface components {
             command?: components["schemas"]["AgentCommandCall"] | null;
             /** Turn Id */
             turn_id?: string | null;
+        };
+        /** AgentTurnAccepted */
+        AgentTurnAccepted: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok?: true;
+            /** Turn Id */
+            turn_id: string;
+            /** Session Key */
+            session_key: string;
+            /** Scope */
+            scope: string;
+            /** Model */
+            model: string;
         };
         /** AnswerAgentQuestion */
         AnswerAgentQuestion: {
@@ -5639,6 +5658,8 @@ export interface components {
             command?: components["schemas"]["AgentCommandCall"] | null;
             /** Workspace */
             workspace?: ("workflow" | "image" | "video") | null;
+            /** Origin */
+            origin?: ("studio" | "host" | "goal" | "retry") | null;
             /** Proposals */
             proposals?: components["schemas"]["Proposal"][];
             /** Proposal Ids */
@@ -10784,13 +10805,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 逐行 JSON 事件（started、session、session_updated、tool、text_delta、thinking_delta、thinking、assistant_segment、plan、host_approval、question、question_resolved、heartbeat、done 或 error） */
-            200: {
+            /** @description Successful Response */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/x-ndjson": string;
+                    "application/json": components["schemas"]["AgentTurnAccepted"];
                 };
             };
             /** @description 统一错误响应 */

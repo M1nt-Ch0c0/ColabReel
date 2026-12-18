@@ -297,30 +297,17 @@ def test_mobile_background_stream_drop_and_two_tab_live_sync():
         driver.get(f"{url}/?workflow={scope}&assistant=open")
         wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="sheet"]')))
 
-        # Simulate iOS Safari dropping the fetch NDJSON stream mid-turn when backgrounded.
+        # Simulate iOS Safari dropping the HTTP fetch response right after the server accepted the 202 turn.
         driver.execute_script("""
             const origFetch = window.fetch.bind(window);
             window.__dropNextTurnStream = true;
             window.fetch = async function(input, init) {
                 const res = await origFetch(input, init);
                 const reqUrl = typeof input === 'string' ? input : input?.url || '';
-                if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn') && res.body) {
+                if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn')) {
                     window.__dropNextTurnStream = false;
-                    const reader = res.body.getReader();
-                    const dec = new TextDecoder();
-                    const broken = new ReadableStream({
-                        async pull(controller) {
-                            const { done, value } = await reader.read();
-                            if (done) { controller.close(); return; }
-                            controller.enqueue(value);
-                            if (dec.decode(value, { stream: true }).includes('"started"')) {
-                                await reader.cancel().catch(() => {});
-                                window.__streamDropped = true;
-                                controller.error(new TypeError('Load failed'));
-                            }
-                        }
-                    });
-                    return new Response(broken, { status: res.status, statusText: res.statusText, headers: res.headers });
+                    window.__streamDropped = true;
+                    throw new TypeError('Load failed');
                 }
                 return res;
             };
@@ -427,23 +414,10 @@ def test_unsaved_workflow_edits_apply_after_stream_drop():
                 window.fetch = async function(input, init) {
                     const res = await window.__origFetchForDrop(input, init);
                     const reqUrl = typeof input === 'string' ? input : input?.url || '';
-                    if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn') && res.body) {
+                    if (window.__dropNextTurnStream && reqUrl.includes('api/workflows/agent/turn')) {
                         window.__dropNextTurnStream = false;
-                        const reader = res.body.getReader();
-                        const dec = new TextDecoder();
-                        const broken = new ReadableStream({
-                            async pull(controller) {
-                                const { done, value } = await reader.read();
-                                if (done) { controller.close(); return; }
-                                controller.enqueue(value);
-                                if (dec.decode(value, { stream: true }).includes('"started"')) {
-                                    await reader.cancel().catch(() => {});
-                                    window.__streamDropped = true;
-                                    controller.error(new TypeError('Load failed'));
-                                }
-                            }
-                        });
-                        return new Response(broken, { status: res.status, statusText: res.statusText, headers: res.headers });
+                        window.__streamDropped = true;
+                        throw new TypeError('Load failed');
                     }
                     return res;
                 };
@@ -540,4 +514,145 @@ def test_wash1_stop_reconciliation_autosave_flush_and_landscape_composer():
                 && tr.height > 16
                 && tr.bottom <= window.innerHeight + 1;
         """))
+
+
+def test_goal_round_live_stream_stop_and_direct_host_turn_sync():
+    round1_streaming = threading.Event()
+    release_round1 = threading.Event()
+    r1_id = "a" * 32
+    r2_id = "b" * 32
+    host_id = "c" * 32
+    worker_errors: list[BaseException] = []
+
+    async def reply(payload, _emit):
+        msg = str(payload.get("message") or "")
+        if msg.startswith("/goal "):
+            sid = payload["session_id"]
+
+            def push_round1() -> None:
+                try:
+                    host.emit_host_turn(sid, r1_id, 0, {
+                        "type": "started",
+                        "user": "继续执行目标（第 1 轮）",
+                        "origin": "goal",
+                        "model": "test",
+                    })
+                    host.emit_host_turn(sid, r1_id, 1, {
+                        "type": "thinking_delta",
+                        "text": "正在规划关键帧节点并检查连线…",
+                        "block_id": "think_goal_1",
+                    })
+                    host.tool(sid, "studio_edit_workflow", {
+                        "operations": [
+                            {
+                                "op": "add_step",
+                                "step_id": "s2",
+                                "step_type": "image_gen",
+                                "name": "关键帧生图",
+                                "config": {"scenes_from": "s1"},
+                            },
+                        ],
+                    })
+                    host.emit_host_turn(sid, r1_id, 2, {
+                        "type": "text_delta",
+                        "text": "正在执行第一轮：已添加关键帧生图步骤。",
+                        "block_id": "txt_goal_1",
+                    })
+                    round1_streaming.set()
+                    release_round1.wait(12)
+                    host.emit_host_turn(sid, r1_id, 3, {
+                        "type": "done",
+                        "message": "第一轮完成：关键帧生图步骤已就绪。",
+                    })
+                except BaseException as exc:
+                    worker_errors.append(exc)
+                    round1_streaming.set()
+
+            threading.Thread(target=push_round1, daemon=True).start()
+            return "Goal created: 深海列车工作流自动构建"
+        return "普通回复"
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply) as (_, host):
+        run = rt.workflows.create_run({
+            "topic": "深海列车",
+            "workflow": {
+                "name": "深海列车短片",
+                "steps": [{"id": "s1", "name": "分镜脚本", "type": "llm_script"}],
+            },
+        })
+        rid = run["id"]
+        wait = WebDriverWait(driver, 15)
+        driver.set_window_size(1440, 1000)
+        driver.get(f"{url}/?workflow={rid}&assistant=open")
+
+        # 1. Submit `/goal ...` -> sees Goal created complete AND Goal Round 1 stream live thinking/tool/answer with Stop active!
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("/goal 完成深海列车分镜与关键帧配置")
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.agent-send[type="submit"]'))).click()
+
+        try:
+            assert round1_streaming.wait(10), f"Round 1 did not start streaming: {worker_errors}"
+            assert not worker_errors, worker_errors
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "Goal created: 深海列车工作流自动构建"))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.agent-exchange[data-origin="goal"]'), "继续执行目标（第 1 轮）"))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.agent-exchange[data-origin="goal"] .agent-origin'), "目标续跑"))
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.agent-exchange[data-origin="goal"] .agent-thinking')))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.agent-exchange[data-origin="goal"] .agent-tools'), "修改工作流"))
+            wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.agent-exchange[data-origin="goal"] .agent-answer'), "正在执行第一轮：已添加关键帧生图步骤。"))
+            stop_btn = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "button[aria-label='停止']")))
+            assert stop_btn.is_enabled(), "Stop button must be visible and enabled during Goal Round 1"
+        finally:
+            release_round1.set()
+
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.agent-exchange[data-origin="goal"] .agent-answer'), "第一轮完成：关键帧生图步骤已就绪。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        wait.until(lambda d: any("关键帧生图" in el.text for el in d.find_elements(By.CSS_SELECTOR, ".workflow-step-details li")))
+
+        # 2. Clicking Stop during an active Goal Round 2 stops the projected host turn cleanly.
+        r2_cancel = threading.Event()
+        with host.cancel_lock:
+            host.active_cancels[rid] = r2_cancel
+        host.emit_host_turn(rid, r2_id, 0, {
+            "type": "started",
+            "user": "继续执行目标（第 2 轮）",
+            "origin": "goal",
+            "model": "test",
+        })
+        host.emit_host_turn(rid, r2_id, 1, {
+            "type": "text_delta",
+            "text": "正在执行第二轮…",
+            "block_id": "txt_goal_2",
+        })
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "继续执行目标（第 2 轮）"))
+        stop_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "button[aria-label='停止']")))
+        stop_btn.click()
+        assert r2_cancel.wait(8), "Clicking Stop in browser must signal host bridge stop"
+        host.emit_host_turn(rid, r2_id, 2, {"type": "error", "code": "turn_stopped", "message": "已停止"})
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-stopped")))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+
+        # 3. Direct host-initiated turn (`origin="host"`) streams live into browser chat and updates workflow state!
+        host.emit_host_turn(rid, host_id, 0, {
+            "type": "started",
+            "user": "把主题更新为：深海列车·荧光珊瑚站",
+            "origin": "host",
+            "model": "test",
+        })
+        host.tool(rid, "studio_edit_workflow", {
+            "operations": [{"op": "set_topic", "text": "深海列车·荧光珊瑚站"}],
+        })
+        host.emit_host_turn(rid, host_id, 1, {
+            "type": "text_delta",
+            "text": "已在助手端同步更新工作流创作主题。",
+            "block_id": "txt_host_1",
+        })
+        host.emit_host_turn(rid, host_id, 2, {
+            "type": "done",
+            "message": "已在助手端同步更新工作流创作主题。",
+        })
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.agent-exchange[data-origin="host"] .agent-origin'), "助手端同步"))
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.agent-exchange[data-origin="host"] .agent-answer'), "已在助手端同步更新工作流创作主题。"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
+        wait.until(lambda d: d.find_element(By.CSS_SELECTOR, ".run-head textarea").get_property("value") == "深海列车·荧光珊瑚站")
+
 

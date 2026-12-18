@@ -18,11 +18,11 @@ import { AgentHeader } from './agent/AgentHeader'
 import { agentReducer, INITIAL_AGENT_STATE } from './agent/agentReducer'
 import {
   isPendingRunActionVisible, selectBusy, selectCarriedRows, selectEmptyHeading, selectOperationLayout,
-  selectStopping, selectSuggestions, selectTrackingDetached, selectWritingExchange,
+  selectStopping, selectSuggestions,
 } from './agent/agentSelectors'
 import {
   captureEditorToken, editorTokenKey, sceneCountLabel, unwrapAppliedEditor,
-  type AgentBinding, type AgentTab, type Exchange,
+  type AgentBinding, type AgentTab, type DetachedTurn, type Exchange,
 } from './agent/agentTypes'
 import { useAgentCommands } from './agent/useAgentCommands'
 import { useAgentDock } from './agent/useAgentDock'
@@ -62,14 +62,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const latestBinding = useRef(binding)
   latestBinding.current = binding
   const handledRemoteEditors = useRef(new Set<string>())
-  const localTurnIdsRef = useRef(new Set<string>())
+  const turnHandoffsRef = useRef(new Map<string, DetachedTurn>())
+  const onTurnSettledRef = useRef<((turnId: string) => void) | null>(null)
 
   const dismissPopovers = useCallback(() => { setSlashOpen(false); setModelOpen(false) }, [])
   const host = useAgentHost(open, tab)
   const busy = selectBusy(state)
   const stopping = selectStopping(state)
-  const writing = selectWritingExchange(state)
-  const trackingDetached = selectTrackingDetached(state)
 
   const scope = useAgentSessionScope(scopeKey, host.connected, binding.workspace)
   const chatImages = useChatImages(scope.activeKey)
@@ -132,41 +131,37 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const scopeReadyRef = useRef(scopeReady)
   scopeReadyRef.current = scopeReady
 
-  const isLocallyOwnedTurn = useCallback(
-    (turnId: string) => !!turnId && localTurnIdsRef.current.has(turnId),
-    [],
-  )
-  const hasActiveLocalTurn = useCallback(
-    () => stateRef.current.turn.phase === 'preparing'
-      || stateRef.current.turn.phase === 'streaming'
-      || stateRef.current.turn.phase === 'stopping',
-    [],
-  )
+  const handleTurnSettled = useCallback((turnId: string) => {
+    onTurnSettledRef.current?.(turnId)
+  }, [])
 
   const timeline = useAgentTimeline({
     scopeKey, activeKey: scope.activeKey, activeKeyRef: scope.activeKeyRef,
-    resolvedScope: scope.resolvedScope, open, trackingDetached,
+    resolvedScope: scope.resolvedScope, open,
     latestBinding, stateRef, dispatch, operationRef: ops.operationRef,
-    isLocallyOwnedTurn, hasActiveLocalTurn, shownRef, handledRemoteEditors, setOpen, setTab,
+    turnHandoffsRef, rememberOperations: ops.rememberOperations,
+    shownRef, handledRemoteEditors, setOpen, setTab,
     setPreview: scope.setPreview, setDrawerOpen: scope.setDrawerOpen, setUnread,
     triggerOpsSync: ops.triggerSync, upsertSession: scope.sessionsHook.upsertSession,
     reloadSessions: scope.sessionsHook.reload,
+    onHostDisconnected: host.notifyHostDisconnected, onPromotedRun: scope.notePromotedRun,
+    onTurnSettled: handleTurnSettled,
   })
 
   const turn = useAgentTurn({
     scopeKey, activeKeyRef: scope.activeKeyRef, scopeReadyRef,
     sessionTransitioningRef: scope.sessionTransitioningRef,
     latestBinding, selected, selectedShot, stateRef, dispatch, busy,
-    preview: scope.preview, setPreview: scope.setPreview, setInput, setUnread, shownRef,
-    chatImages, rememberOperations: ops.rememberOperations, prunePinnedBottom: ops.prunePinnedBottom,
+    preview: scope.preview, setInput,
+    chatImages, prunePinnedBottom: ops.prunePinnedBottom,
     triggerOpsSync: ops.triggerSync, triggerTimelineSync: timeline.triggerTimelineSync,
-    upsertSession: scope.sessionsHook.upsertSession, reloadSessions: scope.sessionsHook.reload,
-    handledRemoteEditors, localTurnIdsRef, onHostDisconnected: host.notifyHostDisconnected, onPromotedRun: scope.notePromotedRun,
+    handledRemoteEditors, turnHandoffsRef, onHostDisconnected: host.notifyHostDisconnected,
   })
+  onTurnSettledRef.current = turn.clearStopForTurn
 
   const hasActiveTurn = useCallback(
-    () => turn.hasActiveLocalRequest() || !!writing,
-    [turn, writing],
+    () => turn.hasActiveLocalRequest() || selectBusy(stateRef.current),
+    [turn],
   )
 
   const sessionActions = useAgentSessionActions({
@@ -175,7 +170,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     dispatch, input, setInput, clearImages: chatImages.clear,
     resetOperations: ops.resetOperations, resetTimelineCursor: timeline.resetTimelineCursor,
     triggerTimelineSync: timeline.triggerTimelineSync, requestImmediateScroll: scroll.requestImmediateScroll,
-    handledRemoteEditors, setTab, onDismissPopovers: dismissPopovers,
+    handledRemoteEditors, turnHandoffsRef, setTab, onDismissPopovers: dismissPopovers,
   })
 
   const session = { ...scope, ...sessionActions }

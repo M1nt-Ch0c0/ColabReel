@@ -479,8 +479,8 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。返回 NDJSON；终态 `done` 事件与时间线记录显式返回 `editor_saved`、`editor_conflict`、`editor_error_code`。未连接宿主助手时返回 409 `host_disconnected`。 |
-| POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止。返回 `stopped`。 |
+| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。同步完成校验与租约登记后返回 `202 Accepted`（`{ok: true, turn_id, session_key, scope, model}`），完整生命周期（`started`、`delta`、`done`/`error`/`stopped`、`session_updated`）与宿主端自发轮次（DSH 桌面端及 `/goal` 自动续跑轮次，含 `origin` 字段）统一经 `GET /api/events`（`exchange` / `question` / `composer` 主题）实时推送并落盘至时间线。未连接宿主助手时返回 409 `host_disconnected`；同会话忙碌返回 409 `busy`。 |
+| POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止当前轮次，或在 `/goal` 轮次间隙暂停待续跑的目标。返回 `stopped`。 |
 | POST | `/agent/conversations/{key}/answer` | 提交 `turn_id`、`request_id` 和 `answers: [{id, selected, custom?}]`，回答正在等待的助手提问。返回 `accepted`；问题已结束、重复提交或不属于当前轮次时返回 409 `revision_conflict`，`details.reason` 为 `question_expired`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
 | POST | `/agent/conversations/{key}/composer` | 同步创作台草稿与客户端租约，拉取并确认服务端暂存的待投递参数补丁。 |
@@ -522,7 +522,7 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 
 宿主提供增量文本时，客户端依次拼接 `{"type":"text_delta","text":"…"}`。终态 `done.message` 是完整 Markdown，单次返回全文的宿主也使用该字段。
 
-`studio_generation` 的提交操作按会话范围、工具动作和 `idempotency_key` 去重。同键同参数返回已有候选，同键异参返回工具错误 `invalid_argument`（进程内 ToolBridge 为 400，对外 `/agent/turn` 仍为 200 NDJSON 流中的失败 `tool` 事件）。批准前状态为 `awaiting_approval`。恢复时以预留任务编号向队列和作品核对，结果无法核实时显示 `unknown`，由账本保留记录。`studio_jobs` 的 `retry` 打开相应操作卡，用户可以确认重试单项或全部失败项。
+`studio_generation` 的提交操作按会话范围、工具动作和 `idempotency_key` 去重。同键同参数返回已有候选，同键异参返回工具错误 `invalid_argument`（进程内 ToolBridge 为 400，对外 `/agent/turn` 返回 202 后在 `GET /api/events` `exchange` 流中推送失败 `tool` 事件）。批准前状态为 `awaiting_approval`。恢复时以预留任务编号向队列和作品核对，结果无法核实时显示 `unknown`，由账本保留记录。`studio_jobs` 的 `retry` 打开相应操作卡，用户可以确认重试单项或全部失败项。
 
 已有步骤输出接口 `PATCH / POST /api/workflows/runs/{run_id}/steps/{step_id}/output` 接受 `shot_edits` 进行字段级版本校验。
 

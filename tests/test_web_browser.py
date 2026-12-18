@@ -1326,15 +1326,13 @@ class BrowserTest(unittest.TestCase):
 
             seen_histories = []
 
-            async def fake_turn(editor, prompt, revision, key, turn_id, history, **kwargs):
-                seen_histories.append(list(history))
-                yield {"type": "started", "model": "demo"}
-                yield {"type": "done", "message": f"回复：{prompt}", "proposals": [], "operations": [],
-                       "composer_patch": None, "mask_editor": None, "run_updated": [], "refresh_run": False,
-                       "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
+            def fake_turn(editor, _session_id, _turn_id, prompt, prior, _publish, _cancel, **_kwargs):
+                seen_histories.append(list(prior))
+                return f"回复：{prompt}"
 
             with connected_fake_dsh(rt), \
-                 patch.object(workflow_api, "turn_events", side_effect=fake_turn):
+                 patch("draw_studio.workflows.copilot._remember"), \
+                 patch.object(rt.dsh, "run_turn", side_effect=fake_turn):
                 driver.get(f"{url}/?workflow={scope}")
                 wait = WebDriverWait(driver, 10)
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
@@ -1491,12 +1489,9 @@ class BrowserTest(unittest.TestCase):
 
             seen_composers = []
 
-            async def fake_turn(editor, prompt, revision, key, turn_id, history, **kwargs):
+            def fake_turn(editor, _session_id, _turn_id, prompt, _prior, _publish, _cancel, **_kwargs):
                 seen_composers.append(dict(editor.composer or {}))
-                yield {"type": "started", "model": "demo"}
-                yield {"type": "done", "message": f"收到：{prompt}", "proposals": [], "operations": [],
-                       "composer_patch": None, "mask_editor": None, "run_updated": [], "refresh_run": False,
-                       "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
+                return f"收到：{prompt}"
 
             dirty_draft = {
                 "engine": "diffusers", "model": "  qwen-2.1-q5  ",
@@ -1517,7 +1512,7 @@ class BrowserTest(unittest.TestCase):
                 "gpu": "A100",
             }
             with connected_fake_dsh(rt), \
-                 patch.object(workflow_api, "turn_events", side_effect=fake_turn):
+                 patch.object(rt.dsh, "run_turn", side_effect=fake_turn):
                 driver.get(url)
                 driver.execute_script(
                     "localStorage.setItem('colabreel.libopen', 'true');"
@@ -1575,19 +1570,19 @@ class BrowserTest(unittest.TestCase):
 
             seen_composers = []
 
-            async def fake_turn(editor, prompt, revision, key, turn_id, history, **kwargs):
+            def fake_turn(editor, _session_id, _turn_id, prompt, _prior, _publish, _cancel, **_kwargs):
                 seen_composers.append(dict(editor.composer or {}))
-                yield {"type": "started", "model": "demo"}
-                patch_obj = (
-                    {"workspace": "image", "base_revision": revision, "changes": {"mask_id": "mk_" + "e" * 24}}
-                    if editor.workspace == "image" else None
-                )
-                yield {"type": "done", "message": f"完成：{prompt}", "proposals": [], "operations": [],
-                       "composer_patch": patch_obj, "mask_editor": None, "run_updated": [], "refresh_run": False,
-                       "refresh_library": False, "editor": None, "run_request": None, "base_revision": revision}
+                if editor.workspace == "image":
+                    with editor.lock:
+                        editor.composer_patch = {
+                            "workspace": "image",
+                            "base_revision": editor.revision,
+                            "changes": {"mask_id": "mk_" + "e" * 24},
+                        }
+                return f"完成：{prompt}"
 
             with connected_fake_dsh(rt), \
-                 patch.object(workflow_api, "turn_events", side_effect=fake_turn):
+                 patch.object(rt.dsh, "run_turn", side_effect=fake_turn):
                 driver.get(url)
                 driver.execute_script(
                     "localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]));"
@@ -1639,21 +1634,24 @@ class BrowserTest(unittest.TestCase):
                 engine.start_run(rid)
                 WebDriverWait(driver, 10).until(lambda _: engine.get_run(rid)["status"] == "paused")
 
-            async def fail_after_commit(editor, prompt, revision, key, turn_id, history, **kwargs):
+            def fail_after_commit(editor, _session_id, _turn_id, _prompt, _prior, publish, _cancel, **_kwargs):
                 shot = read_shots(rt, rid, "script")[0]
                 res = apply_shot_edits(rt, run_id=rid, step_id="script", patches=[{
                     "shot_id": shot["shot_id"], "field": "keyframe_prompt",
                     "generation": shot["generation"], "expected_version": shot["field_versions"]["keyframe_prompt"],
                     "value": "agent committed",
                 }], scope=rid)
-                yield {"type": "started", "model": "demo"}
-                yield {"type": "tool", "name": "studio_apply_shot_edits", "call_id": "c1", "ok": True,
-                       "run_updated": [res["run_updated"]], "refresh_run": True}
-                yield {"type": "error", "code": "model_error", "message": "failed",
-                       "run_updated": [res["run_updated"]], "refresh_run": True}
+                with editor.lock:
+                    editor.run_updates.append(res["run_updated"])
+                    editor.refresh_run = True
+                publish({
+                    "type": "tool", "name": "studio_apply_shot_edits", "call_id": "c1", "ok": True,
+                    "run_updated": [res["run_updated"]], "refresh_run": True,
+                })
+                raise HarnessError("model_error")
 
             with connected_fake_dsh(rt), \
-                 patch.object(workflow_api, "turn_events", side_effect=fail_after_commit):
+                 patch.object(rt.dsh, "run_turn", side_effect=fail_after_commit):
                 driver.get(f"{url}/?workflow={rid}")
                 wait = WebDriverWait(driver, 12)
                 row = wait.until(EC.presence_of_element_located((By.XPATH, "//li[.//b[normalize-space(.)='分镜脚本']]")))

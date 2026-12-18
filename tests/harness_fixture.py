@@ -57,7 +57,7 @@ def stateful_model(
     runtime=None,
     url: str | None = None,
     turn_reply=None,
-    plugin_version: str = "1.4.0",
+    plugin_version: str = "1.5.0",
     capabilities: dict[str, bool] | None = None,
 ):
     """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""
@@ -69,6 +69,7 @@ def stateful_model(
             "assistant_segments": True,
             "plan_events": True,
             "host_approval": True,
+            "host_turn_stream": True,
         }
         if capabilities is None
         else dict(capabilities)
@@ -87,8 +88,11 @@ def stateful_model(
         sessions_seen=set(),
         session_history={},
         counter=0,
+        fork_counter=0,
         default_model={"provider": "openai", "model": "test"},
         active_cancels={},
+        armed_goals=set(),
+        paused_goals=[],
         question_requests=[],
         answers=[],
         pending_questions={},
@@ -383,17 +387,33 @@ def stateful_model(
                     await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": build_status()})
                 elif op == "stop":
                     sid = str(payload.get("session_id") or "")
+                    paused_goal = False
                     with state.cancel_lock:
                         ev = state.active_cancels.get(sid)
+                        if sid in state.armed_goals:
+                            state.armed_goals.discard(sid)
+                            state.paused_goals.append(sid)
+                            paused_goal = True
                     if ev is not None:
                         ev.set()
                         await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"state": "cancelled"}})
+                    elif paused_goal:
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"state": "cancelled"}})
                     else:
                         await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"state": "idle"}})
+                elif op == "fork":
+                    sid = str(payload.get("session_id") or "")
+                    state.fork_counter += 1
+                    child_id = f"dsh-fork-{state.fork_counter:03d}"
+                    state.sessions_seen.add(child_id)
+                    state.session_history[child_id] = list(state.session_history.get(sid, ()))
+                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"session_id": child_id}})
                 elif op == "forget":
                     sid = str(payload.get("session_id") or "")
                     state.sessions_seen.discard(sid)
                     state.session_history.pop(sid, None)
+                    with state.cancel_lock:
+                        state.armed_goals.discard(sid)
                     await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"ok": True}})
                 elif op == "llm":
                     model = str(payload.get("model") or (state.default_model or {}).get("model") or "test")
@@ -439,7 +459,37 @@ def stateful_model(
                                                          "turn_epoch": turn_epoch})
                     return asyncio.run_coroutine_threadsafe(call, loop).result(timeout=16)
 
+                def emit_host_turn(session_id: str, turn_id: str, seq: int, event: dict) -> None:
+                    coro = send_frame(sock, {
+                        "type": "host_turn",
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "seq": seq,
+                        "event": event,
+                    })
+                    asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=10)
+
+                def register_host_question(session_id: str, turn_id: str, request_id: str):
+                    done_ev = threading.Event()
+                    box: list = []
+
+                    async def _reg():
+                        fut = loop.create_future()
+                        state.pending_questions[request_id] = ({"session_id": session_id, "turn_id": turn_id}, fut)
+
+                        def _on_done(f):
+                            if not f.cancelled() and f.exception() is None:
+                                box.append(f.result())
+                            done_ev.set()
+
+                        fut.add_done_callback(_on_done)
+
+                    asyncio.run_coroutine_threadsafe(_reg(), loop).result(timeout=5)
+                    return done_ev, box
+
                 state.tool = tool
+                state.emit_host_turn = emit_host_turn
+                state.register_host_question = register_host_question
                 state.connected.set()
 
                 async def watchdog() -> None:

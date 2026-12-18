@@ -1,21 +1,26 @@
+import asyncio
 import hashlib
 import json
-import logging
 import math
 import re
-import sqlite3
 import uuid
 from contextlib import ExitStack
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Request, WebSocket
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
 from ..workflows.composer_sessions import sync_composer
-from ..workflows.copilot import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY, recent_exchanges, turn_events
+from ..workflows.copilot import (
+    AGENT_SESSION_KEY,
+    COMPOSER_KEY,
+    DRAFT_KEY,
+    hydrate_agent_session,
+    recent_exchanges,
+    start_studio_turn,
+)
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE, RunNotFound
@@ -65,7 +70,6 @@ from .requests.workflows import (
 
 router = APIRouter(prefix="/api/workflows", tags=["工作流"])
 re_composer = re.compile(r"cr_[a-f0-9]{32}").fullmatch
-_log = logging.getLogger(__name__)
 
 
 def _snapshot_revision(value: Any) -> str:
@@ -137,6 +141,14 @@ class AgentTurn(BaseModel):
         return value
 
 
+class AgentTurnAccepted(BaseModel):
+    ok: Literal[True] = True
+    turn_id: str
+    session_key: str
+    scope: str
+    model: str
+
+
 class TimelineTool(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -157,6 +169,7 @@ class ExchangeContent(BaseModel):
     blocks: list[dict[str, Any]] = Field(default_factory=list)
     command: AgentCommandCall | None = None
     workspace: Literal["workflow", "image", "video"] | None = None
+    origin: Literal["studio", "host", "goal", "retry"] | None = None
     proposals: list[Proposal] = Field(default_factory=list)
     proposal_ids: list[str] = Field(default_factory=list)
     operation_id: str | None = None
@@ -399,39 +412,8 @@ def _valid_conversation_key(key: str) -> bool:
     )
 
 
-def _resolve_workflow_name(s: State, row: dict, run_names: dict[str, str | None] | None = None) -> str | None:
-    if row.get("workspace") != "workflow":
-        return None
-    lookup_id = row.get("run_id") or (row["scope"] if RUN_ID_RE.fullmatch(str(row.get("scope") or "")) else None)
-    if not lookup_id:
-        return None
-    if run_names is not None and lookup_id in run_names:
-        return run_names[lookup_id]
-    try:
-        run = s.workflows.get_run(lookup_id)
-    except Exception:
-        run = None
-    wf = run.get("workflow") if isinstance(run, dict) else None
-    name = str(wf.get("name") or "").strip() or None if isinstance(wf, dict) else None
-    if run_names is not None:
-        run_names[lookup_id] = name
-    return name
-
-
 def _hydrate_session(s: State, row: dict, *, run_names: dict[str, str | None] | None = None) -> dict:
-    key = row["key"]
-    active_ops = 0
-    try:
-        ops = s.operations.list(key, 20)
-        active_ops = sum(1 for op in ops if op.get("state") in {"awaiting_approval", "queued", "running"})
-    except (sqlite3.Error, OSError, HarnessError):
-        _log.debug("Failed to count active operations for session %s", key, exc_info=True)
-    return {
-        **row,
-        "workflow_name": _resolve_workflow_name(s, row, run_names=run_names),
-        "running": s.harness_sessions.is_turn_active(key),
-        "active_operations": active_ops,
-    }
+    return hydrate_agent_session(s, row, run_names=run_names)
 
 
 class DshModelSelect(BaseModel):
@@ -709,9 +691,13 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
     stopped = s.harness_sessions.interrupt(key, body.turn_id)
-    if stopped and getattr(s, "dsh", None) is not None:
+    dsh = getattr(s, "dsh", None)
+    if stopped and dsh is not None:
         dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
-        s.dsh.stop_turn(dsh_session_id)
+        dsh.stop_turn(dsh_session_id)
+    elif not stopped and not s.harness_sessions.is_turn_active(key) and dsh is not None and dsh.connected:
+        dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
+        stopped = bool(dsh.stop_if_active(dsh_session_id))
     return {"stopped": stopped}
 
 
@@ -728,25 +714,9 @@ def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
     )
 
 
-@router.post(
-    "/agent/turn",
-    response_class=StreamingResponse,
-    responses={
-        200: {
-            "description": (
-                "逐行 JSON 事件（started、session、session_updated、tool、text_delta、thinking_delta、"
-                "thinking、assistant_segment、plan、host_approval、question、question_resolved、heartbeat、done 或 error）"
-            ),
-            "content": {
-                "application/x-ndjson": {
-                    "schema": {"type": "string"},
-                    "x-ndjson-item": {"$ref": "#/components/schemas/AgentEvent"},
-                }
-            },
-        }
-    },
-)
-def agent_turn(body: AgentTurn, s: State):
+def _prepare_agent_turn_input(
+    body: AgentTurn, s: State,
+) -> tuple[EditorTools, str, str | None, str | None, str | None, dict | None, list[tuple[ChatImageRef, bytes]]]:
     raw = body.workflow.model_dump(exclude_unset=True, by_alias=True)
     if (
         (not body.message.strip() and not body.images)
@@ -814,29 +784,28 @@ def agent_turn(body: AgentTurn, s: State):
         selected_shot=body.selected_shot,
         composer=body.composer.model_dump(exclude_none=True) if body.composer else None,
     )
-
     editor.composer_client = body.composer_client
     cmd = body.command.model_dump() if body.command else None
     images = resolve_images(s.root, key, body.images)
+    prompt = body.message.strip() or "请看一下这些图片。"
+    return editor, prompt, revision, key, scope_key or key, cmd, images
 
-    async def stream():
-        async for event in turn_events(
-            editor,
-            body.message.strip() or "请看一下这些图片。",
-            revision,
-            key,
-            body.turn_id,
-            [message.model_dump() for message in body.history],
-            session_scope=scope_key or key,
-            command=cmd,
-            images=images,
-        ):
-            yield json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n"
 
-    return StreamingResponse(
-        stream(),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache, no-store, no-transform", "X-Accel-Buffering": "no"},
+@router.post("/agent/turn", response_model=AgentTurnAccepted, status_code=202)
+async def agent_turn(body: AgentTurn, s: State):
+    editor, prompt, revision, key, session_scope, cmd, images = await asyncio.to_thread(
+        _prepare_agent_turn_input, body, s,
+    )
+    return await start_studio_turn(
+        editor,
+        prompt,
+        revision,
+        key,
+        body.turn_id,
+        [message.model_dump() for message in body.history],
+        session_scope=session_scope,
+        command=cmd,
+        images=images,
     )
 
 

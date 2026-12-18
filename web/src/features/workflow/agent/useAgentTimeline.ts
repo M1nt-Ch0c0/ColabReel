@@ -1,215 +1,22 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from 'react'
 import { api, registerPromptChatHandler } from '../../../api/client'
 import { useStudioEvent, useStudioReset } from '../../../api/events'
-import type { AgentSession, ErrorCode, Operation, SavedAgentExchange } from '../../../api/types'
+import type { AgentSession, Operation, SavedAgentExchange } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import { publishProposalStatus } from '../ProposalCard'
 import { exchangeOperationIds, savedProposals } from './agentHistory'
+import { reconcileDetachedOutcome, reconcileLiveSseTerminal, reconcileTerminalExchange } from './agentReconcile'
 import type { AgentAction, AgentConversationState } from './agentReducer'
 import {
-  captureEditorToken, editorTokenKey, isEditorUnchanged, resolveEditorOutcome, sceneCountLabel,
-  snapshotFingerprint, unwrapAppliedEditor, type AgentBinding, type AgentTab, type DetachedTurn,
+  captureEditorToken,
+  type AgentBinding,
+  type AgentTab,
+  type DetachedTurn,
   type PreviewState,
 } from './agentTypes'
-import type { EditorSnapshot } from '../../../api/types'
 
-export async function reconcileDetachedOutcome({
-  row, handoff, activeKeyRef, latestBinding, dispatch, handledRemoteEditors, preRefreshed,
-}: {
-  row: SavedAgentExchange
-  handoff: DetachedTurn
-  activeKeyRef: RefObject<string>
-  latestBinding: RefObject<AgentBinding>
-  dispatch: Dispatch<AgentAction>
-  handledRemoteEditors: RefObject<Set<string>>
-  preRefreshed?: EditorSnapshot
-}): Promise<void> {
-  if (row.state === 'working' || activeKeyRef.current !== handoff.key) return
-  if (handledRemoteEditors.current.has(row.id)) return
-
-  const isTerminalAbort = row.state !== 'done'
-  const outcome = resolveEditorOutcome({
-    runId: handoff.runId, workspace: handoff.workspace, attached: false,
-    outcome: row, editor: row.editor, baseRevision: row.base_revision ?? null,
-  })
-  const conflictPatch = isTerminalAbort ? { editor_conflict: true } : { state: 'stale' as const, editor_conflict: true }
-  const errorPatch = (code: ErrorCode) => isTerminalAbort
-    ? { editor: row.editor ?? undefined, base_revision: row.base_revision ?? undefined, editor_saved: false, editor_error_code: code }
-    : { state: 'error' as const, error: { code }, editor_error_code: code, editor: row.editor ?? undefined, base_revision: row.base_revision ?? undefined }
-
-  // Unsaved workflow draft path
-  if (!handoff.runId && !handoff.workspace) {
-    if (!isTerminalAbort && row.created_run_id) {
-      handledRemoteEditors.current.add(row.id)
-      const canAutoOpen = () => {
-        const live = latestBinding.current
-        if (activeKeyRef.current !== handoff.key || live.runId || live.workspace || useStore.getState().workspace !== 'workflow') return false
-        if (live.isLifecycleCurrent && !live.isLifecycleCurrent()) return false
-        if (handoff.navIntentSeq !== undefined && live.getNavIntentSeq?.() !== handoff.navIntentSeq) return false
-        if (live.hasDirtyInlineEdit?.() || live.hasPendingFiles?.()) return false
-        const liveTok = live.getEditorToken?.() ?? captureEditorToken(live)
-        return handoff.baseToken.localEditSequence === undefined || liveTok.localEditSequence === handoff.baseToken.localEditSequence
-      }
-      if (canAutoOpen()) {
-        await useStore.getState().loadWf()
-        if (canAutoOpen()) {
-          const pendingAction = row.run_request
-            ? {
-                exchangeId: row.id,
-                action: row.run_request,
-                fingerprint: snapshotFingerprint(row.editor ?? latestBinding.current.editor),
-                editorRevision: row.editor_revision ?? row.base_revision ?? null,
-              }
-            : null
-          latestBinding.current.openRun(row.created_run_id, { fromKey: handoff.key, exchanges: [row], pendingAction }, { auto: true, guard: canAutoOpen })
-        }
-      }
-      return
-    }
-    if (outcome.kind === 'none' && (isTerminalAbort || !row.run_request)) return
-    handledRemoteEditors.current.add(row.id)
-    const current = latestBinding.current
-    if (current.runId || current.workspace || activeKeyRef.current !== handoff.key) return
-    if (outcome.kind === 'conflict') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: conflictPatch }); return }
-    if (outcome.kind === 'error') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: errorPatch(outcome.code) }); return }
-    const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
-    if (current.locked || current.hasDirtyInlineEdit?.() || !isEditorUnchanged(handoff.baseToken, currentToken) || current.status !== handoff.status) {
-      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: isTerminalAbort ? { editor_conflict: true } : { state: 'stale' } })
-      return
-    }
-    const appliedResult = outcome.kind === 'apply_draft'
-      ? unwrapAppliedEditor(await current.apply(outcome.editor, outcome.baseRevision, isTerminalAbort ? undefined : { exchangeId: row.id, runRequest: row.run_request }))
-      : { editor: current.editor, token: currentToken }
-    const next = appliedResult.editor
-    const committedToken = appliedResult.token ?? latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current)
-    if (activeKeyRef.current === handoff.key) {
-      dispatch({
-        type: 'AMEND_EXCHANGE',
-        id: row.id,
-        patch: {
-          applied: outcome.kind === 'apply_draft' ? (sceneCountLabel(handoff.baseEditor, next) ?? C.agent.applied.workflow) : undefined,
-          ...(outcome.kind === 'apply_draft' ? { editor_saved: true, editor: null } : {}),
-          ...(isTerminalAbort ? {} : { action: row.run_request ?? undefined }),
-          editorToken: editorTokenKey({ editorRevision: committedToken.editorRevision, localEditSequence: committedToken.localEditSequence, fingerprint: snapshotFingerprint(next) }),
-        },
-      })
-    }
-    return
-  }
-
-  // Saved run path
-  if (!handoff.runId || (isTerminalAbort && outcome.kind === 'none')) return
-  handledRemoteEditors.current.add(row.id)
-  const refreshed = preRefreshed ?? (await latestBinding.current.refresh?.().catch(() => undefined))
-  if (activeKeyRef.current !== handoff.key) return
-
-  if (outcome.kind === 'conflict') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: conflictPatch }); return }
-  if (outcome.kind === 'error') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: errorPatch(outcome.code) }); return }
-  const current = latestBinding.current
-  const liveToken = current.getEditorToken?.() ?? captureEditorToken(current)
-  if (outcome.kind === 'saved') {
-    const applied = refreshed
-      ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? C.agent.applied.workflow)
-      : C.agent.applied.workflow
-    const canExposeRunAction = !isTerminalAbort
-      && !!row.run_request
-      && !current.locked
-      && current.status === handoff.status
-      && (!outcome.revision || !liveToken.editorRevision || liveToken.editorRevision === outcome.revision)
-    dispatch({
-      type: 'AMEND_EXCHANGE',
-      id: row.id,
-      patch: {
-        applied,
-        ...(canExposeRunAction ? { action: row.run_request } : {}),
-        editorToken: editorTokenKey({
-          editorRevision: outcome.revision ?? liveToken.editorRevision,
-          localEditSequence: liveToken.localEditSequence,
-          fingerprint: snapshotFingerprint(refreshed ?? current.editor),
-        }),
-      },
-    })
-    return
-  }
-  if (!isTerminalAbort && row.run_request) {
-    if (current.locked || !isEditorUnchanged(handoff.baseToken, liveToken) || current.status !== handoff.status) {
-      dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
-      return
-    }
-    dispatch({
-      type: 'AMEND_EXCHANGE',
-      id: row.id,
-      patch: {
-        action: row.run_request,
-        editorToken: editorTokenKey(liveToken),
-      },
-    })
-  }
-}
-
-/**
- * Shared terminal turn reconciliation helper used by both useAgentTurn (grace-abort / stop fallback)
- * and useAgentTimeline (SSE completion / timeline sync) to eliminate duplicate reconciliation paths.
- */
-export async function reconcileTerminalExchange({
-  key,
-  turnId,
-  serverRow,
-  visibleSaved,
-  writing,
-  revision,
-  handoff,
-  activeKeyRef,
-  latestBinding,
-  dispatch,
-  handledRemoteEditors,
-  triggerOpsSync,
-}: {
-  key: string
-  turnId: string
-  serverRow: SavedAgentExchange
-  visibleSaved?: SavedAgentExchange[]
-  writing?: boolean
-  revision?: string | null
-  handoff?: DetachedTurn
-  activeKeyRef: RefObject<string>
-  latestBinding: RefObject<AgentBinding>
-  dispatch: Dispatch<AgentAction>
-  handledRemoteEditors: RefObject<Set<string>>
-  triggerOpsSync: () => void
-}): Promise<void> {
-  if (visibleSaved) {
-    dispatch({
-      type: 'RECONCILE_TURN_TERMINAL',
-      key,
-      turnId,
-      saved: visibleSaved,
-      writing: !!writing,
-      revision: revision ?? null,
-    })
-  } else {
-    dispatch({ type: 'UPSERT_SSE_EXCHANGE', key, exchange: serverRow, terminal: true })
-  }
-  if (serverRow.state === 'done') {
-    void useStore.getState().loadWf()
-    void useStore.getState().loadRounds()
-    void useStore.getState().refresh()
-    triggerOpsSync()
-  }
-  if (handoff) {
-    await reconcileDetachedOutcome({
-      row: serverRow,
-      handoff,
-      activeKeyRef,
-      latestBinding,
-      dispatch,
-      handledRemoteEditors,
-    })
-  } else if (serverRow.state === 'done') {
-    await latestBinding.current.refresh?.().catch(() => undefined)
-  }
-}
+export { reconcileDetachedOutcome, reconcileTerminalExchange }
 
 interface UseAgentTimelineArgs {
   scopeKey: string
@@ -217,13 +24,12 @@ interface UseAgentTimelineArgs {
   activeKeyRef: RefObject<string>
   resolvedScope: string
   open: boolean
-  trackingDetached: boolean
   latestBinding: RefObject<AgentBinding>
   stateRef: RefObject<AgentConversationState>
   dispatch: Dispatch<AgentAction>
   operationRef: RefObject<Operation[]>
-  isLocallyOwnedTurn: (turnId: string) => boolean
-  hasActiveLocalTurn: () => boolean
+  turnHandoffsRef: RefObject<Map<string, DetachedTurn>>
+  rememberOperations: (incoming: Operation[], polled?: boolean) => void
   shownRef: RefObject<{ open: boolean; tab: string; drawerOpen: boolean; preview: boolean }>
   handledRemoteEditors: RefObject<Set<string>>
   setOpen: (open: boolean) => void
@@ -234,13 +40,50 @@ interface UseAgentTimelineArgs {
   triggerOpsSync: () => void
   upsertSession: (patch: Partial<AgentSession> & { key: string }) => void
   reloadSessions: () => Promise<void>
+  onHostDisconnected?: () => number
+  onPromotedRun?: (runId: string) => void
+  onTurnSettled?: (turnId: string) => void
+}
+
+function snapshotCurrentHandoff(id: string, key: string, base: AgentBinding): DetachedTurn {
+  return {
+    id,
+    key,
+    baseToken: base.getEditorToken?.() ?? captureEditorToken(base),
+    baseEditor: base.editor,
+    status: base.status,
+    runId: base.runId,
+    workspace: base.workspace,
+    navIntentSeq: base.getNavIntentSeq?.(),
+    serverStarted: true,
+  }
 }
 
 export function useAgentTimeline({
-  scopeKey, activeKey, activeKeyRef, resolvedScope, open, trackingDetached,
-  latestBinding, stateRef, dispatch, operationRef, isLocallyOwnedTurn, hasActiveLocalTurn,
-  shownRef, handledRemoteEditors, setOpen, setTab, setPreview, setDrawerOpen, setUnread,
-  triggerOpsSync, upsertSession, reloadSessions,
+  scopeKey,
+  activeKey,
+  activeKeyRef,
+  resolvedScope,
+  open,
+  latestBinding,
+  stateRef,
+  dispatch,
+  operationRef,
+  turnHandoffsRef,
+  rememberOperations,
+  shownRef,
+  handledRemoteEditors,
+  setOpen,
+  setTab,
+  setPreview,
+  setDrawerOpen,
+  setUnread,
+  triggerOpsSync,
+  upsertSession,
+  reloadSessions,
+  onHostDisconnected,
+  onPromotedRun,
+  onTurnSettled,
 }: UseAgentTimelineArgs) {
   const toast = useStore(s => s.toast)
   const [syncSeq, setSyncSeq] = useState(0)
@@ -248,14 +91,33 @@ export function useAgentTimeline({
   // Persistent refs keyed by activeKey so explicit syncs never reset initialized/seenDone/seenOperations.
   const lastRevisionRef = useRef<string | null>(null)
   const initializedForKeyRef = useRef('')
+  const lastSyncSeqRef = useRef(0)
   const seenOperationsRef = useRef(new Set<string>())
   const seenDoneRef = useRef(new Set<string>())
   const wasWritingRef = useRef(false)
   const failedRef = useRef(false)
   const inFlightRef = useRef(false)
-  const queuedRef = useRef(false)
+  const queuedRef = useRef<{ pending: boolean; fromReset: boolean }>({ pending: false, fromReset: false })
   const mountedKeyRef = useRef(activeKey)
   mountedKeyRef.current = activeKey
+
+  // Strict FIFO chain for async terminal side-effects and back-to-back round baseline snapshots.
+  const reconcileChainRef = useRef<Promise<void>>(Promise.resolve())
+  const chainDepthRef = useRef(0)
+
+  const enqueueReconcile = useCallback((task: () => Promise<void> | void) => {
+    chainDepthRef.current += 1
+    reconcileChainRef.current = reconcileChainRef.current
+      .then(async () => {
+        await task()
+      })
+      .catch(() => {
+        /* Isolate individual turn reconciliation errors so subsequent rounds never stall. */
+      })
+      .finally(() => {
+        chainDepthRef.current = Math.max(0, chainDepthRef.current - 1)
+      })
+  }, [])
 
   const resetTimelineCursor = useCallback(() => {
     lastRevisionRef.current = null
@@ -292,10 +154,10 @@ export function useAgentTimeline({
     })
   }, [activeKeyRef, resolvedScope, scopeKey, setDrawerOpen, setOpen, setPreview, setTab, triggerTimelineSync])
 
-  const loadOnce = useCallback(async () => {
-    if ((!open && !trackingDetached) || !activeKey || resolvedScope !== scopeKey) return
+  const loadOnce = useCallback(async (fromReset = false) => {
+    if (!activeKey || resolvedScope !== scopeKey) return
     if (inFlightRef.current) {
-      queuedRef.current = true
+      queuedRef.current = { pending: true, fromReset: queuedRef.current.fromReset || fromReset }
       return
     }
     inFlightRef.current = true
@@ -303,7 +165,7 @@ export function useAgentTimeline({
     const isStillActive = () => mountedKeyRef.current === targetKey
     try {
       const currentExchanges = stateRef.current.exchanges
-      const hadDetachedWorking = currentExchanges.some(row => row.state === 'working' && !row.fresh)
+      const hadWorking = currentExchanges.some(row => row.state === 'working')
       const alreadyDoneLocal = new Set(currentExchanges.filter(row => row.state === 'done').map(row => row.id))
       const timeline = await api.wf.conversation(targetKey)
       if (!isStillActive()) return
@@ -311,13 +173,15 @@ export function useAgentTimeline({
       const { exchanges: saved, writing, revision, pending_question: pendingQuestion } = timeline
       const initialized = initializedForKeyRef.current === targetKey
       const detachedMap = stateRef.current.detachedTurns
-      const hasDetachedForKey = Object.values(detachedMap).some(item => item.key === targetKey)
+      const hasHandoffForKey = [...turnHandoffsRef.current.values()].some(item => item.key === targetKey)
+        || Object.values(detachedMap).some(item => item.key === targetKey)
 
       if (
-        initialized
+        !fromReset
+        && initialized
         && revision
         && revision === lastRevisionRef.current
-        && !hasDetachedForKey
+        && !hasHandoffForKey
         && stateRef.current.conversationLoadedKey === targetKey
       ) {
         failedRef.current = false
@@ -331,13 +195,22 @@ export function useAgentTimeline({
       const resolvedDetached: Array<{ row: SavedAgentExchange; handoff: DetachedTurn }> = []
       const resolvedIds: string[] = []
       for (const row of visibleSaved) {
-        const handoff = detachedMap[row.id]
+        const handoff = turnHandoffsRef.current.get(row.id) ?? detachedMap[row.id]
         if (handoff && handoff.key === targetKey && row.state !== 'working') {
+          turnHandoffsRef.current.delete(row.id)
+          onTurnSettled?.(row.id)
           resolvedIds.push(row.id)
           resolvedDetached.push({ row, handoff })
         }
       }
-      if (!writing) {
+      if (!writing && stateRef.current.turn.phase !== 'preparing') {
+        for (const [turnId, handoff] of [...turnHandoffsRef.current.entries()]) {
+          if (handoff.key === targetKey && !visibleSaved.some(row => row.id === turnId)) {
+            turnHandoffsRef.current.delete(turnId)
+            onTurnSettled?.(turnId)
+            resolvedIds.push(turnId)
+          }
+        }
         for (const [turnId, handoff] of Object.entries(detachedMap)) {
           if (handoff.key === targetKey && !visibleSaved.some(row => row.id === turnId)) {
             resolvedIds.push(turnId)
@@ -347,6 +220,8 @@ export function useAgentTimeline({
 
       const resolvedIdSet = new Set(resolvedIds)
       const hasUnresolvedDetached = Object.values(detachedMap).some(
+        item => item.key === targetKey && !resolvedIdSet.has(item.id),
+      ) || [...turnHandoffsRef.current.values()].some(
         item => item.key === targetKey && !resolvedIdSet.has(item.id),
       )
       const pending = !!writing || visibleSaved.some(row => row.state === 'working') || hasUnresolvedDetached
@@ -362,19 +237,8 @@ export function useAgentTimeline({
         writing: !!writing,
         revision: revision ?? null,
         pendingQuestion: pendingQuestion ?? null,
+        fromReset,
       })
-
-      for (const { row, handoff } of resolvedDetached) {
-        if (handoff.runId || handoff.workspace) continue
-        await reconcileDetachedOutcome({
-          row,
-          handoff,
-          activeKeyRef,
-          latestBinding,
-          dispatch,
-          handledRemoteEditors,
-        })
-      }
 
       const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperationsRef.current.has(id))
       for (const id of newlyLinked) seenOperationsRef.current.add(id)
@@ -386,40 +250,55 @@ export function useAgentTimeline({
       for (const id of completedIds) seenDoneRef.current.add(id)
 
       const hasResolvedRunDetached = resolvedDetached.some(({ handoff }) => !!handoff.runId)
-      const remoteFinished = (hadDetachedWorking && !pending)
+      const remoteFinished = (hadWorking && !pending)
         || resolvedDetached.some(({ row }) => row.state === 'done')
         || (initialized && ((wasWritingRef.current && !pending) || newlyCompleted.length > 0))
       initializedForKeyRef.current = targetKey
       wasWritingRef.current = pending
 
-      const hasLocalReq = hasActiveLocalTurn()
-      if (needsOpsSync || (remoteFinished && !hasLocalReq)) {
+      if (needsOpsSync || remoteFinished) {
         triggerOpsSync()
       }
 
-      if ((remoteFinished || hasResolvedRunDetached) && !hasLocalReq) {
-        if (remoteFinished) {
-          void useStore.getState().loadWf()
-          void useStore.getState().loadRounds()
-          void useStore.getState().refresh()
-          if (!shownRef.current.open || shownRef.current.tab !== 'chat') setUnread(true)
-          if (shownRef.current.preview) setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
-          if (shownRef.current.drawerOpen) void reloadSessions()
-        }
-
-        const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
-        for (const { row, handoff } of resolvedDetached) {
-          if (!handoff.runId) continue
-          await reconcileDetachedOutcome({
-            row,
-            handoff,
-            activeKeyRef,
-            latestBinding,
-            dispatch,
-            handledRemoteEditors,
-            preRefreshed: refreshed ?? undefined,
-          })
-        }
+      if (resolvedDetached.length > 0 || remoteFinished || hasResolvedRunDetached) {
+        enqueueReconcile(async () => {
+          if (!isStillActive()) return
+          for (const { row, handoff } of resolvedDetached) {
+            if (handoff.runId || handoff.workspace) continue
+            await reconcileDetachedOutcome({
+              row,
+              handoff,
+              activeKeyRef,
+              latestBinding,
+              dispatch,
+              handledRemoteEditors,
+            })
+          }
+          if (!isStillActive()) return
+          if (remoteFinished) {
+            void useStore.getState().loadWf()
+            void useStore.getState().loadRounds()
+            void useStore.getState().refresh()
+            if (!shownRef.current.open || shownRef.current.tab !== 'chat') setUnread(true)
+            if (shownRef.current.preview) setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
+            if (shownRef.current.drawerOpen) void reloadSessions()
+          }
+          if (remoteFinished || hasResolvedRunDetached) {
+            const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
+            for (const { row, handoff } of resolvedDetached) {
+              if (!handoff.runId) continue
+              await reconcileDetachedOutcome({
+                row,
+                handoff,
+                activeKeyRef,
+                latestBinding,
+                dispatch,
+                handledRemoteEditors,
+                preRefreshed: refreshed ?? undefined,
+              })
+            }
+          }
+        })
       }
     } catch {
       if (isStillActive()) {
@@ -429,24 +308,44 @@ export function useAgentTimeline({
       failedRef.current = true
     } finally {
       inFlightRef.current = false
-      if (queuedRef.current && isStillActive()) {
-        queuedRef.current = false
-        void loadOnce()
+      if (queuedRef.current.pending && isStillActive()) {
+        const nextFromReset = queuedRef.current.fromReset
+        queuedRef.current = { pending: false, fromReset: false }
+        void loadOnce(nextFromReset)
       }
     }
   }, [
-    activeKey, activeKeyRef, dispatch, handledRemoteEditors, hasActiveLocalTurn, latestBinding,
-    open, operationRef, reloadSessions, resolvedScope, scopeKey, setPreview, setUnread,
-    shownRef, stateRef, toast, trackingDetached, triggerOpsSync,
+    activeKey, activeKeyRef, dispatch, enqueueReconcile, handledRemoteEditors, latestBinding,
+    onTurnSettled, operationRef, reloadSessions, resolvedScope, scopeKey, setPreview, setUnread,
+    shownRef, stateRef, toast, triggerOpsSync, turnHandoffsRef,
   ])
 
-  // Initial / explicit one-shot timeline load (no periodic timer).
+  // Initial timeline load when opened (if not yet initialized for activeKey) and explicit sync requests.
   useEffect(() => {
-    if ((!open && !trackingDetached) || !activeKey || resolvedScope !== scopeKey) return
-    void loadOnce()
-  }, [activeKey, loadOnce, open, resolvedScope, scopeKey, syncSeq, trackingDetached])
+    if (!activeKey || resolvedScope !== scopeKey) return
+    const explicitSync = syncSeq !== lastSyncSeqRef.current
+    if (explicitSync) {
+      lastSyncSeqRef.current = syncSeq
+    }
+    const hasPendingWork = [...turnHandoffsRef.current.values()].some(h => h.key === activeKey)
+      || Object.values(stateRef.current.detachedTurns).some(h => h.key === activeKey)
+    if (open) {
+      if (initializedForKeyRef.current !== activeKey || explicitSync || hasPendingWork) {
+        void loadOnce()
+      }
+    } else if (explicitSync) {
+      if (hasPendingWork || stateRef.current.turn.phase !== 'idle') {
+        void loadOnce()
+      } else {
+        initializedForKeyRef.current = ''
+        lastRevisionRef.current = null
+      }
+    }
+  }, [activeKey, loadOnce, open, resolvedScope, scopeKey, stateRef, syncSeq, turnHandoffsRef])
 
-  const sseEnabled = (open || trackingDetached) && !!activeKey && resolvedScope === scopeKey
+  // Single-stream SSE stays enabled for the resolved scope regardless of whether the panel is open,
+  // so collapsed panels apply live workflow/composer updates and set unread badges in real time.
+  const sseEnabled = !!activeKey && resolvedScope === scopeKey
 
   useStudioEvent('exchange', frame => {
     const payload = frame.data
@@ -459,78 +358,220 @@ export function useAgentTimeline({
       if (shownRef.current.drawerOpen) void reloadSessions()
       return
     }
-    if (payload.session_key !== activeKey) return
-    const isLocallyOwned = !!payload.turn_id && isLocallyOwnedTurn(payload.turn_id)
+
+    const currentKey = activeKeyRef.current
+    if (!currentKey || payload.session_key !== currentKey) return
 
     if (payload.phase === 'started') {
-      if (!isLocallyOwned && payload.exchange && !payload.exchange.background) {
-        wasWritingRef.current = true
-        dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: activeKey, exchange: payload.exchange })
+      if (payload.exchange?.background) return
+      const turnId = payload.turn_id
+      let handoff = turnHandoffsRef.current.get(turnId)
+      if (handoff) {
+        handoff.serverStarted = true
+      } else if (payload.exchange) {
+        const captured = snapshotCurrentHandoff(turnId, currentKey, latestBinding.current)
+        turnHandoffsRef.current.set(turnId, captured)
+        handoff = captured
+        if (chainDepthRef.current > 0) {
+          // Refresh baseline snapshot strictly after any in-flight prior round's apply/refresh finishes.
+          enqueueReconcile(() => {
+            if (activeKeyRef.current !== currentKey) return
+            const live = latestBinding.current
+            captured.baseToken = live.getEditorToken?.() ?? captureEditorToken(live)
+            captured.baseEditor = live.editor
+            captured.status = live.status
+            captured.runId = live.runId
+            captured.workspace = live.workspace
+            captured.navIntentSeq = live.getNavIntentSeq?.()
+          })
+        }
+      }
+      wasWritingRef.current = true
+      dispatch({ type: 'TURN_SERVER_STARTED', turnId })
+      if (payload.exchange) {
+        dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: currentKey, exchange: payload.exchange })
       }
       return
     }
 
     if (payload.phase === 'delta') {
-      if (isLocallyOwned) return
-      if (payload.exchange) {
-        if (!payload.exchange.background) {
-          dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: activeKey, exchange: payload.exchange })
+      if (payload.exchange?.background) return
+      const turnId = payload.turn_id
+      const ev = payload.event
+
+      // Always execute live delta side-effects even when payload.exchange snapshot is also included.
+      if (ev) {
+        if (ev.type === 'session_updated' && ev.key && ev.title) {
+          upsertSession({ key: ev.key, title: ev.title })
+        } else if (ev.type === 'tool') {
+          const handoff = turnHandoffsRef.current.get(turnId)
+          if (ev.operations?.length) rememberOperations(ev.operations)
+          if (ev.run_updated?.length) {
+            for (const update of ev.run_updated) latestBinding.current.onShotUpdate?.(update)
+          }
+          if (ev.promoted_run_id) {
+            if (handoff) handoff.promotedRunId = ev.promoted_run_id
+            onPromotedRun?.(ev.promoted_run_id)
+          }
+          if (ev.refresh_run) {
+            if (handoff) handoff.needsRunRefresh = true
+            void latestBinding.current.refresh?.().catch(() => {})
+          }
+          if (ev.refresh_library || ev.created_run_id) {
+            if (handoff) handoff.needsLibraryRefresh = true
+            void useStore.getState().loadWf()
+          }
         }
-      } else if (payload.event) {
-        const ev = payload.event
+      }
+
+      if (payload.exchange) {
+        dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: currentKey, exchange: payload.exchange })
+      } else if (ev) {
         if (ev.type === 'text_delta') {
-          dispatch({ type: 'APPEND_DELTA', id: payload.turn_id, text: ev.text, blockId: ev.block_id })
+          dispatch({ type: 'APPEND_DELTA', id: turnId, text: ev.text, blockId: ev.block_id })
         } else if (ev.type === 'thinking_delta') {
-          dispatch({ type: 'APPEND_THINKING', id: payload.turn_id, text: ev.text, blockId: ev.block_id })
+          dispatch({ type: 'APPEND_THINKING', id: turnId, text: ev.text, blockId: ev.block_id })
         } else if (ev.type === 'thinking') {
-          dispatch({ type: 'APPEND_THINKING', id: payload.turn_id, text: ev.text, blockId: ev.block_id, replace: true })
+          dispatch({ type: 'APPEND_THINKING', id: turnId, text: ev.text, blockId: ev.block_id, replace: true })
         } else if (ev.type === 'assistant_segment') {
-          dispatch({ type: 'UPSERT_TEXT_SEGMENT', id: payload.turn_id, text: ev.text, blockId: ev.block_id })
+          dispatch({ type: 'UPSERT_TEXT_SEGMENT', id: turnId, text: ev.text, blockId: ev.block_id })
         } else if (ev.type === 'plan') {
-          dispatch({ type: 'UPSERT_PLAN', id: payload.turn_id, items: ev.items })
+          dispatch({ type: 'UPSERT_PLAN', id: turnId, items: ev.items })
         } else if (ev.type === 'host_approval') {
-          dispatch({ type: 'UPSERT_HOST_APPROVAL', id: payload.turn_id, state: ev.state, kind: ev.kind, summary: ev.summary })
+          dispatch({ type: 'UPSERT_HOST_APPROVAL', id: turnId, state: ev.state, kind: ev.kind, summary: ev.summary })
+        } else if (ev.type === 'question') {
+          dispatch({ type: 'UPSERT_QUESTION', id: turnId, batch: ev })
+        } else if (ev.type === 'question_resolved') {
+          dispatch({
+            type: 'RESOLVE_QUESTION',
+            id: turnId,
+            requestId: ev.request_id,
+            outcome: ev.outcome,
+            answers: ev.answers,
+          })
+        } else if (ev.type === 'tool') {
+          const {
+            type: _type, operations: _ops, composer_patch: _patch,
+            run_updated: _runUpdated, refresh_run: _refreshRun, refresh_library: _refreshLibrary,
+            created_run_id: createdRunId, promoted_run_id: _promotedRunId, open_run_id: _openRunId,
+            ...tool
+          } = ev
+          const touched = ev.operations?.map(operation => operation.operation_id) ?? []
+          dispatch({ type: 'UPSERT_TOOL', id: turnId, tool, operationIds: touched, createdRunId })
         }
       }
       return
     }
 
     // Terminal phase: done / error / stopped
-    if (isLocallyOwned) return
     const rawRow = payload.exchange
     if (!rawRow || rawRow.background) return
-    const resultProposals = payload.result?.type === 'done' && Array.isArray(payload.result.proposals)
-      ? payload.result.proposals
-      : undefined
-    const row: SavedAgentExchange = resultProposals?.length
-      ? { ...rawRow, proposals: savedProposals(resultProposals, rawRow.proposals) }
-      : rawRow
-    if (resultProposals?.length) {
-      for (const proposal of resultProposals) publishProposalStatus(proposal)
+    const turnId = payload.turn_id || rawRow.id
+    onTurnSettled?.(turnId)
+
+    const handoff = turnHandoffsRef.current.get(turnId) ?? stateRef.current.detachedTurns[turnId]
+    turnHandoffsRef.current.delete(turnId)
+
+    const done = payload.result?.type === 'done' ? payload.result : undefined
+    const errEv = payload.result?.type === 'error' ? payload.result : undefined
+    const proposals = done?.proposals ?? rawRow.proposals ?? []
+    const updates = done?.run_updated ?? errEv?.run_updated ?? []
+    const touchedOpIds = done?.operations?.map(op => op.operation_id) ?? []
+
+    for (const proposal of proposals) {
+      dispatch({ type: 'UPDATE_PROPOSAL', proposal })
+      publishProposalStatus(proposal)
     }
+    for (const update of updates) latestBinding.current.onShotUpdate?.(update)
+    if (done?.operations?.length) {
+      rememberOperations(done.operations)
+    } else if (exchangeOperationIds(rawRow).some(id => !operationRef.current.some(op => op.operation_id === id))) {
+      triggerOpsSync()
+    }
+
+    const existingRow = stateRef.current.exchanges.find(r => r.id === turnId)
+    const createdRunId = done?.created_run_id ?? errEv?.created_run_id ?? handoff?.promotedRunId ?? rawRow.created_run_id
+    const mergedOpIds = [...new Set([
+      ...touchedOpIds,
+      ...exchangeOperationIds(rawRow),
+      ...(existingRow ? exchangeOperationIds(existingRow) : []),
+    ])]
+
+    const hydratedRow: SavedAgentExchange = {
+      ...rawRow,
+      ...(done ? { answer: done.message } : {}),
+      ...(done?.blocks?.length ? { blocks: done.blocks } : errEv?.blocks?.length ? { blocks: errEv.blocks } : {}),
+      ...(done?.attachments || errEv?.attachments
+        ? { attachments: (done?.attachments ?? errEv?.attachments) ?? undefined }
+        : {}),
+      ...(createdRunId ? { created_run_id: createdRunId } : {}),
+      ...(proposals.length ? { proposals: savedProposals(proposals, existingRow?.proposals ?? rawRow.proposals) } : {}),
+      ...(mergedOpIds.length ? { operation_ids: mergedOpIds } : {}),
+      ...(done?.editor !== undefined ? { editor: done.editor } : {}),
+      ...(done?.base_revision !== undefined ? { base_revision: done.base_revision } : {}),
+      ...(done?.editor_saved !== undefined ? { editor_saved: done.editor_saved } : {}),
+      ...(done?.editor_conflict !== undefined ? { editor_conflict: done.editor_conflict } : {}),
+      ...(done?.editor_revision !== undefined ? { editor_revision: done.editor_revision } : {}),
+      ...(done?.editor_error_code !== undefined ? { editor_error_code: done.editor_error_code } : {}),
+    }
+
     wasWritingRef.current = false
-    if (row.state === 'done') seenDoneRef.current.add(row.id)
-    const handoff = stateRef.current.detachedTurns[row.id]
+    if (hydratedRow.state === 'done') seenDoneRef.current.add(turnId)
+
+    dispatch({ type: 'UPSERT_SSE_EXCHANGE', key: currentKey, exchange: hydratedRow, terminal: true })
+    dispatch({ type: 'CANCEL_OPEN_QUESTIONS', id: turnId })
+
+    if (hydratedRow.state === 'error' || payload.phase === 'error') {
+      const effectiveCode = errEv?.code ?? hydratedRow.error_code ?? undefined
+      const rawReason = errEv?.reason ?? hydratedRow.error_reason ?? undefined
+      const hasImages = !!(hydratedRow.attachments?.length || existingRow?.attachments?.length)
+      const effectiveReason = rawReason
+        ?? (effectiveCode === 'plugin_unavailable' && hasImages ? 'chat_images_unsupported' : undefined)
+      const disconnectedAtSeq = effectiveCode === 'host_disconnected' ? onHostDisconnected?.() : undefined
+      if (effectiveCode === 'revision_conflict') {
+        dispatch({
+          type: 'AMEND_EXCHANGE',
+          id: turnId,
+          patch: { state: 'stale', fresh: false, editor_conflict: true },
+        })
+      } else {
+        dispatch({
+          type: 'AMEND_EXCHANGE',
+          id: turnId,
+          patch: {
+            state: 'error',
+            fresh: false,
+            error_reason: effectiveReason ?? null,
+            error: { code: effectiveCode, reason: effectiveReason, disconnectedAtSeq },
+          },
+        })
+      }
+    }
+
     if (!shownRef.current.open || shownRef.current.tab !== 'chat') setUnread(true)
     if (shownRef.current.preview) setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
     if (shownRef.current.drawerOpen) void reloadSessions()
-    void reconcileTerminalExchange({
-      key: activeKey,
-      turnId: row.id,
-      serverRow: row,
+
+    enqueueReconcile(() => reconcileLiveSseTerminal({
+      key: currentKey,
+      turnId,
+      row: hydratedRow,
+      result: payload.result,
+      proposals,
+      touchedOpIds,
       handoff,
       activeKeyRef,
       latestBinding,
+      stateRef,
       dispatch,
       handledRemoteEditors,
-      triggerOpsSync,
-    })
+      toast,
+    }))
   }, sseEnabled)
 
   useStudioEvent('question', frame => {
     const q = frame.data
-    if (q.session_key !== activeKey) return
-    if (q.turn_id && isLocallyOwnedTurn(q.turn_id)) return
+    if (q.session_key !== activeKeyRef.current) return
     if (q.outcome) {
       dispatch({
         type: 'RESOLVE_QUESTION',
@@ -562,7 +603,15 @@ export function useAgentTimeline({
 
   useStudioReset(() => {
     lastRevisionRef.current = null
-    void loadOnce()
+    const hasActiveWork = shownRef.current.open
+      || turnHandoffsRef.current.size > 0
+      || stateRef.current.turn.phase !== 'idle'
+      || stateRef.current.exchanges.some(row => row.state === 'working')
+    if (hasActiveWork) {
+      void loadOnce(true)
+    } else {
+      initializedForKeyRef.current = ''
+    }
   }, sseEnabled)
 
   return {

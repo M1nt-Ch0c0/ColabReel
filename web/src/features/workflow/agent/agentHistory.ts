@@ -326,6 +326,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.user === b.user
     && a.answer === b.answer
     && a.state === b.state
+    && (a.origin ?? null) === (b.origin ?? null)
     && a.fresh === b.fresh
     && a.staleDismissed === b.staleDismissed
     && a.error_code === b.error_code

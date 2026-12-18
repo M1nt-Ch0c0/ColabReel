@@ -13,6 +13,31 @@ from tests.harness_fixture import patch_env, stateful_model
 from tests.http_fixture import serving
 
 
+def _iter_sse_turn_events(sse_resp, turn_id: str):
+    data_lines: list[str] = []
+    for raw_line in sse_resp.iter_lines(decode_unicode=True):
+        if raw_line is None:
+            continue
+        if raw_line == "":
+            if data_lines:
+                frame = json.loads("\n".join(data_lines))
+                data_lines = []
+                body = frame.get("data") or {}
+                if frame.get("topic") != "exchange" or body.get("turn_id") != turn_id:
+                    continue
+                phase = body.get("phase")
+                if phase == "started":
+                    yield {"type": "started"}
+                elif phase == "delta" and isinstance(body.get("event"), dict):
+                    yield body["event"]
+                elif phase in ("done", "error", "stopped") and isinstance(body.get("result"), dict):
+                    yield body["result"]
+                    return
+            continue
+        if raw_line.startswith("data:"):
+            data_lines.append(raw_line[len("data:"):].strip())
+
+
 @pytest.mark.parametrize("outcome", ["done", "error", "stopped"])
 def test_operations_stay_linked_to_the_turn(tmp_path, outcome):
     key, turn_id = "cr_" + "a" * 32, "b" * 32
@@ -42,15 +67,18 @@ def test_operations_stay_linked_to_the_turn(tmp_path, outcome):
         base = url + "/api/workflows/agent/"
         conversation = base + "conversations/" + key
 
-        def read(url):
-            response = http.get(url, timeout=8)
+        def read(target):
+            response = http.get(target, timeout=8)
             response.raise_for_status()
             return response.json()
 
-        with http.post(base + "turn", json={"workspace": "image", "composer_scope": key, "turn_id": turn_id,
-                                            "message": "Prepare two variants"}, stream=True, timeout=8) as stream:
+        since = app.state.runtime.events.seq
+        accepted = http.post(base + "turn", json={"workspace": "image", "composer_scope": key, "turn_id": turn_id,
+                                                  "message": "Prepare two variants"}, timeout=8)
+        assert accepted.status_code == 202
+        with http.get(f"{url}/api/events?topics=exchange&since={since}", stream=True, timeout=8) as stream:
             stream.raise_for_status()
-            events = (json.loads(line) for line in stream.iter_lines())
+            events = _iter_sse_turn_events(stream, turn_id)
             touched = []
             try:
                 for event in events:
@@ -124,20 +152,22 @@ def test_persisted_turn_completes_in_background_after_client_disconnect(tmp_path
             response.raise_for_status()
             return response.json()
 
-        # Simulate mobile Safari dropping the HTTP stream right after receiving the first tool operation.
-        with http.post(base + "turn", json={
+        # Submit 202 turn, then drop the SSE stream mid-turn right after receiving text_delta.
+        since = app.state.runtime.events.seq
+        accepted = http.post(base + "turn", json={
             "workspace": "workflow", "run_id": key, "conversation_key": key, "turn_id": turn_id,
             "topic": run["topic"], "workflow": run["workflow"], "message": "切后台也要跑完",
-        }, stream=True, timeout=8) as stream:
+        }, timeout=8)
+        assert accepted.status_code == 202
+        with http.get(f"{url}/api/events?topics=exchange&since={since}", stream=True, timeout=8) as stream:
             stream.raise_for_status()
-            for line in stream.iter_lines():
-                event = json.loads(line)
+            for event in _iter_sse_turn_events(stream, turn_id):
                 if event["type"] == "text_delta":
                     break
             stream.raw.close()
 
-        # Give the ASGI generator a moment to observe the disconnect, then verify the turn is still running.
-        time.sleep(0.3)
+        # Give a moment after SSE client disconnect, then verify the turn is still running.
+        time.sleep(0.1)
         live = read(timeline_url)
         assert live["writing"]
         pending = live["exchanges"][-1]
@@ -199,18 +229,21 @@ def test_unsaved_workflow_edits_and_resolved_questions_persist_on_timeline(tmp_p
 
         draft_workflow = {"id": "", "builtin": False, "name": "未命名工作流", "description": "", "steps": []}
 
-        # 1. Unsaved workflow edit turn disconnects mid-stream; final editor snapshot and run_request persist on /timeline.
-        with http.post(base + "turn", json={
+        # 1. Unsaved workflow edit turn disconnects SSE mid-stream; final editor snapshot and run_request persist on /timeline.
+        since1 = app.state.runtime.events.seq
+        acc1 = http.post(base + "turn", json={
             "workspace": "workflow", "draft_id": draft_id, "conversation_key": key, "turn_id": edit_turn_id,
             "topic": "原始草稿", "workflow": draft_workflow, "message": "帮我搭一个三镜工作流",
-        }, stream=True, timeout=8) as stream:
+        }, timeout=8)
+        assert acc1.status_code == 202
+        with http.get(f"{url}/api/events?topics=exchange&since={since1}", stream=True, timeout=8) as stream:
             stream.raise_for_status()
-            for line in stream.iter_lines():
-                if json.loads(line)["type"] == "text_delta":
+            for event in _iter_sse_turn_events(stream, edit_turn_id):
+                if event["type"] == "text_delta":
                     break
             stream.raw.close()
 
-        time.sleep(0.2)
+        time.sleep(0.1)
         assert read(timeline_url)["writing"]
         release.set()
 
@@ -227,14 +260,17 @@ def test_unsaved_workflow_edits_and_resolved_questions_persist_on_timeline(tmp_p
         assert [s["id"] for s in edit_row["editor"]["workflow"]["steps"]] == ["script"]
         assert edit_row["run_request"] == {"step_id": "", "single_step": False}
 
-        # 2. Interactive question answered after disconnect persists resolved outcome + answers on the completed exchange.
-        with http.post(base + "turn", json={
+        # 2. Interactive question answered after SSE disconnect persists resolved outcome + answers on the completed exchange.
+        since2 = app.state.runtime.events.seq
+        acc2 = http.post(base + "turn", json={
             "workspace": "workflow", "draft_id": draft_id, "conversation_key": key, "turn_id": question_turn_id,
             "topic": "未保存草稿后台主题", "workflow": edit_row["editor"]["workflow"], "message": "ASK_QUESTION",
-        }, stream=True, timeout=8) as stream:
+        }, timeout=8)
+        assert acc2.status_code == 202
+        with http.get(f"{url}/api/events?topics=exchange&since={since2}", stream=True, timeout=8) as stream:
             stream.raise_for_status()
-            for line in stream.iter_lines():
-                if json.loads(line)["type"] == "question":
+            for event in _iter_sse_turn_events(stream, question_turn_id):
+                if event["type"] == "question":
                     break
             stream.raw.close()
 
