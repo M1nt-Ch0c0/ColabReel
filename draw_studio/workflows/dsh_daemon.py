@@ -43,6 +43,7 @@ HOST_DEADLINE_MARGIN_SECONDS = 30.0
 RECONNECT_GRACE_S = 15.0
 REATTACH_CONFIRM_S = 5.0
 MIN_PLUGIN_VERSION = "1.5.0"
+MAX_ACTIVE_HOST_TURNS = 64
 TURN_ID_HEX_RE = re.compile(r"^[a-f0-9]{32}$")
 _SEMVER_RE = re.compile(r"^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-([0-9A-Za-z.-]{1,32}))?(?:\+[0-9A-Za-z.-]{1,32})?$")
 
@@ -448,7 +449,7 @@ class DshBridge:
             self._publish_host_status()
 
     def wait_host_turn_ready(
-        self, session_id: str, *, cancel: threading.Event | None = None, timeout: float = 5.0,
+        self, session_id: str, *, cancel: threading.Event | None = None, timeout: float = 20.0,
     ) -> None:
         """Wait outside locks for any initializing projected host turn on `session_id` to bind EditorTools."""
         if not session_id:
@@ -1262,6 +1263,8 @@ class DshBridge:
                 if existing is not None:
                     if existing.ws is websocket and seq is not None and seq > existing.last_seq:
                         existing.last_seq = seq
+                    return
+                if len(self._host_turns) >= MAX_ACTIVE_HOST_TURNS:
                     return
                 user = str(event.get("user") or "").strip()[:4000] or "继续对话"
                 raw_origin = event.get("origin")

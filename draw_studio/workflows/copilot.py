@@ -445,12 +445,25 @@ class HarnessSessions:
         with self.lock:
             self._draft_contexts.pop(key, None)
 
+    def is_deleting(self, *keys: str | None) -> bool:
+        with self.lock:
+            return any(self._deleting.get(k, 0) > 0 for k in keys if isinstance(k, str) and k)
+
+    def is_deleted_key(self, key: str) -> bool:
+        if not key:
+            return False
+        with self.lock:
+            if self._deleting.get(key, 0) > 0:
+                return True
+            deleted_gen = self._deleted_generations.get(key, 0)
+            return deleted_gen > 0 and deleted_gen >= self._generations.get(key, 0)
+
     def wait_for_turn_slot(
         self,
         key: str,
         *,
         cancel: threading.Event | None = None,
-        timeout: float = 5.0,
+        timeout: float = 20.0,
     ) -> None:
         """Wait outside `self.lock` for any active or settling turn on `key` to complete handoff."""
         if not key:
@@ -1999,8 +2012,11 @@ def run_projected_host_turn(runtime, stream) -> None:
         return
 
     try:
-        runtime.harness_sessions.wait_for_turn_slot(conversation_key, cancel=cancel, timeout=5.0)
+        runtime.harness_sessions.wait_for_turn_slot(conversation_key, cancel=cancel, timeout=20.0)
     except HarnessError:
+        dsh.drop_host_turn(dsh_session_id, turn_id)
+        return
+    if stream.dropped.is_set():
         dsh.drop_host_turn(dsh_session_id, turn_id)
         return
 
@@ -2011,19 +2027,33 @@ def run_projected_host_turn(runtime, stream) -> None:
         eff_scope = session_row["scope"]
         bound_run_id = session_row["run_id"]
     else:
-        if AGENT_SESSION_KEY.fullmatch(conversation_key) and not recent_exchanges(runtime.root, conversation_key):
+        if runtime.harness_sessions.is_deleted_key(conversation_key):
             dsh.drop_host_turn(dsh_session_id, turn_id)
             return
-        if COMPOSER_KEY.fullmatch(conversation_key):
+        if AGENT_SESSION_KEY.fullmatch(conversation_key):
+            if not recent_exchanges(runtime.root, conversation_key):
+                dsh.drop_host_turn(dsh_session_id, turn_id)
+                return
+            workspace = "workflow"
+            eff_scope = conversation_key
+            bound_run_id = None
+        elif COMPOSER_KEY.fullmatch(conversation_key):
             comp_probe = read_composer(store, conversation_key)
+            if comp_probe is None and not recent_exchanges(runtime.root, conversation_key):
+                dsh.drop_host_turn(dsh_session_id, turn_id)
+                return
             workspace = comp_probe["mode"] if (isinstance(comp_probe, dict) and comp_probe.get("mode") in ("image", "video")) else "image"
             eff_scope = conversation_key
             bound_run_id = None
         else:
             saved_probe = runtime.workflows.get_run(conversation_key)
-            if saved_probe is None and not DRAFT_KEY.fullmatch(conversation_key):
-                dsh.drop_host_turn(dsh_session_id, turn_id)
-                return
+            if saved_probe is None:
+                if not DRAFT_KEY.fullmatch(conversation_key) or (
+                    runtime.harness_sessions.get_draft_context(conversation_key, runtime.root) is None
+                    and not recent_exchanges(runtime.root, conversation_key)
+                ):
+                    dsh.drop_host_turn(dsh_session_id, turn_id)
+                    return
             workspace = "workflow"
             eff_scope = conversation_key
             bound_run_id = saved_probe["id"] if saved_probe else None

@@ -804,3 +804,151 @@ def test_legacy_sqlite_migrates_agent_sessions_dsh_id_index_and_resolves_bijecti
         assert store.resolve_session_by_dsh_id("unknown-foreign-dsh") is None
     finally:
         store.close()
+
+
+def test_deleted_draft_or_composer_never_resurrects_and_deleting_session_blocks_ephemeral_tools(tmp_path: Path):
+    """#17.1 & #17.2: Deleted/ghost wr_* & cr_* sessions never resurrect from late host_turns, and active deletion_guard blocks ephemeral ToolBridge fallback."""
+    import pytest
+    from draw_studio.workflows.composer_sessions import read_composer
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=fixture\ntoken=fixture-token\n", encoding="utf-8")
+    headers = {"Authorization": "Bearer fixture-token"}
+
+    with patch_env({"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}):
+        app = create_app(root=tmp_path)
+        with serving(app) as base, stateful_model(tmp_path, runtime=app.state.runtime, url=base) as (_, host):
+            rt = app.state.runtime
+
+            # 1. Unsaved draft conversation created via Studio turn, then deleted via HTTP API -> late in-flight host_turn MUST NOT resurrect it.
+            draft_hex = "d" * 32
+            draft_key = f"wr_{draft_hex}"
+            since_d = rt.events.seq
+            r_draft = requests.post(
+                f"{base}/api/workflows/agent/turn",
+                headers=headers,
+                json={
+                    "message": "先记录一轮草稿对话",
+                    "draft_id": draft_hex,
+                    "topic": "待删草稿",
+                    "workflow": {"name": "待删", "steps": [{"id": "s1", "type": "llm_script"}]},
+                    "turn_id": "1" * 32,
+                },
+                timeout=5,
+            )
+            assert r_draft.status_code == 202
+            _collect_sse_frames(
+                base,
+                headers,
+                since=since_d,
+                topics="exchange",
+                stop_when=lambda fs: any(
+                    (f.get("data") or {}).get("turn_id") == "1" * 32
+                    and (f.get("data") or {}).get("phase") == "done"
+                    for f in fs
+                ),
+            )
+            _wait_idle(rt, draft_key)
+            assert rt.harness_store.get_session(draft_key) is not None
+
+            del_draft = requests.delete(
+                f"{base}/api/workflows/agent/conversations/{draft_key}",
+                headers=headers,
+                timeout=5,
+            )
+            assert del_draft.status_code == 200 and del_draft.json()["deleted"] is True
+
+            # Late in-flight host_turn arriving right after DELETE completes must drop without recreating recent.json or agent_sessions.
+            host.emit_host_turn(draft_key, "2" * 32, 0, {
+                "type": "started", "user": "迟到的自动续跑", "origin": "goal", "model": "test",
+            })
+            host.emit_host_turn(draft_key, "2" * 32, 1, {
+                "type": "text_delta", "text": "不应复活",
+            })
+            host.emit_host_turn(draft_key, "2" * 32, 2, {
+                "type": "done", "message": "不应复活",
+            })
+
+            # 2. Synced composer session deleted via HTTP API -> late in-flight host_turn MUST NOT resurrect it.
+            comp_key = "cr_" + "e" * 32
+            comp_rev = "f" * 32
+            sync_r = requests.post(
+                f"{base}/api/workflows/agent/conversations/{comp_key}/composer",
+                headers=headers,
+                json={
+                    "claim": True,
+                    "client": "a" * 32,
+                    "workspace": "image",
+                    "revision": comp_rev,
+                    "composer": {"mode": "image", "revision": comp_rev, "prompt": "待删创作台"},
+                },
+                timeout=5,
+            )
+            assert sync_r.status_code == 200
+            del_comp = requests.delete(
+                f"{base}/api/workflows/agent/conversations/{comp_key}",
+                headers=headers,
+                timeout=5,
+            )
+            assert del_comp.status_code == 200 and del_comp.json()["deleted"] is True
+
+            host.emit_host_turn(comp_key, "3" * 32, 0, {
+                "type": "started", "user": "迟到的桌面端消息", "origin": "host", "model": "test",
+            })
+            host.emit_host_turn(comp_key, "3" * 32, 1, {
+                "type": "done", "message": "不应复活创作台",
+            })
+
+            # Also verify brand-new ghost wr_<32hex> and cr_<32hex> that never existed in Studio are ignored.
+            ghost_wr = "wr_" + "9" * 32
+            ghost_cr = "cr_" + "8" * 32
+            for gk, tid in ((ghost_wr, "4" * 32), (ghost_cr, "5" * 32)):
+                host.emit_host_turn(gk, tid, 0, {"type": "started", "user": "幽灵会话", "origin": "host", "model": "test"})
+                host.emit_host_turn(gk, tid, 1, {"type": "done", "message": "忽略"})
+
+            deadline = time.monotonic() + 2.0
+            while rt.dsh._host_turns and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            for dead_key in (draft_key, comp_key, ghost_wr, ghost_cr):
+                assert not rt.harness_sessions.is_turn_active(dead_key)
+                assert rt.harness_store.get_session(dead_key) is None
+                assert read_composer(rt.harness_store, dead_key) is None
+                assert copilot.recent_exchanges(tmp_path, dead_key) == []
+
+            # 3. #17.2: While deletion_guard holds _deleting[active_comp] > 0, both an arriving host_turn + tool call
+            # AND direct ephemeral tool calls fail closed with 409 session_busy instead of writing orphaned state.
+            active_comp = "cr_" + "7" * 32
+            rev_active = "6" * 32
+            requests.post(
+                f"{base}/api/workflows/agent/conversations/{active_comp}/composer",
+                headers=headers,
+                json={
+                    "claim": True,
+                    "client": "b" * 32,
+                    "workspace": "image",
+                    "revision": rev_active,
+                    "composer": {"mode": "image", "revision": rev_active, "prompt": "删除保护中"},
+                },
+                timeout=5,
+            ).raise_for_status()
+
+            with rt.harness_sessions.deletion_guard([active_comp]):
+                host.emit_host_turn(active_comp, "6" * 32, 0, {
+                    "type": "started", "user": "删除中抢写", "origin": "host", "model": "test",
+                })
+                with pytest.raises(RuntimeError) as tool_exc:
+                    host.tool(active_comp, "studio_generation", {
+                        "op": "edit_composer", "spec": {"prompt": "越权写入"},
+                    })
+                assert '"code": "session_busy"' in str(tool_exc.value)
+
+                with pytest.raises(RuntimeError) as op_exc:
+                    host.tool(active_comp, "studio_generation", {
+                        "op": "submit_image", "idempotency_key": "during-delete", "spec": {"prompt": "孤儿操作"},
+                    })
+                assert '"code": "session_busy"' in str(op_exc.value)
+
+            assert read_composer(rt.harness_store, active_comp)["prompt"] == "删除保护中"
+            assert rt.operations.list(active_comp, 20) == []
+

@@ -203,7 +203,7 @@ class ToolBridge:
             dsh = getattr(self.runtime, "dsh", None)
             wait_ready = getattr(dsh, "wait_host_turn_ready", None)
             if callable(wait_ready):
-                wait_ready(session_id, cancel=cancel, timeout=5.0)
+                wait_ready(session_id, cancel=cancel, timeout=20.0)
             if cancel is not None and cancel.is_set():
                 raise HarnessError("turn_stopped")
         ephemeral = False
@@ -231,17 +231,25 @@ class ToolBridge:
                 ephemeral_epoch = None
                 snapshot_revision = None
                 session = None
+                sessions_mgr = getattr(self.runtime, "harness_sessions", None) if self.runtime is not None else None
+                is_deleting = getattr(sessions_mgr, "is_deleting", None)
                 if ephemeral:
                     if cancel is not None and cancel.is_set():
                         raise HarnessError("turn_stopped")
                     with self.lock:
                         if session_id and session_id in self.active_turns:
                             raise HarnessError("busy")
+                    if callable(is_deleting) and is_deleting(session_id):
+                        raise HarnessError("session_busy")
                     if session_id and self.runtime is not None:
                         session = (
                             self.runtime.harness_store.resolve_session_by_dsh_id(session_id)
                             or self.runtime.harness_store.get_session(session_id)
                         )
+                    if session is not None and callable(is_deleting) and is_deleting(
+                        session.get("key"), session.get("scope"), session.get("run_id"),
+                    ):
+                        raise HarnessError("session_busy")
                     editor, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id, session)
                     if editor is None:
                         raise HarnessError("busy")
@@ -254,6 +262,13 @@ class ToolBridge:
                 eff_composer_key = session["key"] if session else session_id
                 missing_composer = bool(getattr(editor, "missing_composer", False))
                 if ephemeral and eff_composer_key:
+                    if callable(is_deleting) and is_deleting(
+                        session_id,
+                        eff_composer_key,
+                        session.get("scope") if session else None,
+                        session.get("run_id") if session else None,
+                    ):
+                        raise HarnessError("session_busy")
                     with editor.lock:
                         has_run_id = bool(editor.run_id)
                     if not has_run_id:
@@ -285,6 +300,13 @@ class ToolBridge:
                 mut_ctx = getattr(editor, "_mutation_lock", None) if needs_mut else None
                 try:
                     with mut_ctx or nullcontext():
+                        if ephemeral and callable(is_deleting) and is_deleting(
+                            session_id,
+                            eff_composer_key,
+                            session.get("scope") if session else None,
+                            session.get("run_id") if session else None,
+                        ):
+                            raise HarnessError("session_busy")
                         with editor.lock:
                             prev_updates = len(editor.run_updates)
                             prev_refresh_run, prev_refresh_run_seq = editor.refresh_run, getattr(editor, "_refresh_run_seq", 0)
