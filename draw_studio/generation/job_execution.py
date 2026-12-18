@@ -395,6 +395,7 @@ def run_loop(studio) -> None:
                             if not studio._closing:
                                 studio._work.wait(timeout=5)
                     continue
+            grab_started = False
             with studio._work:
                 if studio._closing:
                     continue
@@ -407,57 +408,64 @@ def run_loop(studio) -> None:
                     elif not studio._running and not studio._releasing and studio.colab.has_credentials():
                         try:
                             allocation.start_grab_locked(studio, **studio._grab_plan)
+                            grab_started = True
                         except (RuntimeError, OSError) as exc:
                             studio.log(f"启动抢卡线程失败（将在稍后重试）：{redact_secrets(str(exc))}")
                             studio._work.wait(timeout=5)
-                        continue
-                available = {ep: session for ep, session in sessions.items() if ep not in occupied}
-                pinned = {j["payload"].get("runtime_endpoint") for j in jobs}
-                started = False
-                for job in jobs:
-                    endpoint = job["payload"].get("runtime_endpoint")
-                    if not endpoint:
-                        endpoint = next((ep for ep in available if ep not in pinned), next(iter(available), None))
-                    session = available.pop(endpoint, None)
-                    if not session and sessions and (not endpoint or endpoint in sessions):
-                        continue  # A matching card exists and is reserved by another job.
-                    if not session and job["payload"].get("wait_for_gpu"):
-                        continue
-                    reason = error or (f"指定端点 {endpoint} 不是已持有的 GPU" if endpoint else "当前没有已持有的 GPU")
-                    try:
-                        studio._start_job_locked(job, session, "" if session else reason)
-                        started = True
-                    except (RuntimeError, OSError):
-                        break
-                if not started:
-                    # A paused prestart must not block the next ordinary job from acquiring compute.
-                    next_job = next(
-                        (j for j in studio._queue if not j.get("cancel_pending") and not j["payload"].get("wait_for_gpu")),
-                        None,
-                    )
-                    if (
-                        next_job
-                        and not queue_state.held_only(next_job["payload"])
-                        and not studio._running
-                        and not studio._releasing
-                    ):
-                        next_op_id = queue_state.opt_str_id(next_job["payload"].get("operation_id"))
-                        if (
-                            next_op_id
-                            and callable(getattr(studio, "is_operation_job_active", None))
-                            and verified_ordinary_job_id != next_job["id"]
-                        ):
-                            check_ordinary = (next_op_id, str(next_job["id"]))
-                        else:
-                            verified_ordinary_job_id = None
-                            try:
-                                studio._start_job_locked(next_job)
-                            except (RuntimeError, OSError):
-                                studio._work.wait(timeout=5)
+                        if not grab_started:
                             continue
-                    if check_ordinary is None:
-                        # Woken immediately on enqueue/completion. Also notice new external assignments.
-                        studio._work.wait(timeout=15)
+                if not grab_started:
+                    available = {ep: session for ep, session in sessions.items() if ep not in occupied}
+                    pinned = {j["payload"].get("runtime_endpoint") for j in jobs}
+                    started = False
+                    for job in jobs:
+                        endpoint = job["payload"].get("runtime_endpoint")
+                        if not endpoint:
+                            endpoint = next((ep for ep in available if ep not in pinned), next(iter(available), None))
+                        session = available.pop(endpoint, None)
+                        if not session and sessions and (not endpoint or endpoint in sessions):
+                            continue  # A matching card exists and is reserved by another job.
+                        if not session and job["payload"].get("wait_for_gpu"):
+                            continue
+                        reason = error or (f"指定端点 {endpoint} 不是已持有的 GPU" if endpoint else "当前没有已持有的 GPU")
+                        try:
+                            studio._start_job_locked(job, session, "" if session else reason)
+                            started = True
+                        except (RuntimeError, OSError):
+                            break
+                    if not started:
+                        # A paused prestart must not block the next ordinary job from acquiring compute.
+                        next_job = next(
+                            (j for j in studio._queue if not j.get("cancel_pending") and not j["payload"].get("wait_for_gpu")),
+                            None,
+                        )
+                        if (
+                            next_job
+                            and not queue_state.held_only(next_job["payload"])
+                            and not studio._running
+                            and not studio._releasing
+                        ):
+                            next_op_id = queue_state.opt_str_id(next_job["payload"].get("operation_id"))
+                            if (
+                                next_op_id
+                                and callable(getattr(studio, "is_operation_job_active", None))
+                                and verified_ordinary_job_id != next_job["id"]
+                            ):
+                                check_ordinary = (next_op_id, str(next_job["id"]))
+                            else:
+                                verified_ordinary_job_id = None
+                                try:
+                                    studio._start_job_locked(next_job)
+                                except (RuntimeError, OSError):
+                                    studio._work.wait(timeout=5)
+                                continue
+                        if check_ordinary is None:
+                            # Woken immediately on enqueue/completion. Also notice new external assignments.
+                            studio._work.wait(timeout=15)
+            if grab_started:
+                if hasattr(studio, "notify_state_changed"):
+                    studio.notify_state_changed()
+                continue
             if check_ordinary is not None:
                 changed, had_err = _check_operation_jobs_unlocked(studio, [check_ordinary])
                 if had_err:
@@ -662,6 +670,7 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
 
         progress_seq: dict[str, int] = {}
         denoise_state: dict[str, float | None] = {"start_s": None}
+        last_tqdm_notify = [0.0]
 
         def on_progress(info: dict) -> None:
             if "h3_event" in info:
@@ -671,6 +680,7 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                 if event.get("event") != "progress":
                     record_memory(studio, job, event)
                 attempt = event["attempt"]
+                should_notify = False
                 with studio._lock:
                     # The kernel stream may replay output after reconnecting. Keep its
                     # journal, but never replace a new attempt's progress with old events.
@@ -682,7 +692,9 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                         job["h3_evaluations"] = 0
                         job.pop("h3_plan", None)
                         job.pop("h3_peak_gib", None)
-                        job["progress"] = None
+                        if job.get("progress") is not None:
+                            job["progress"] = None
+                            should_notify = True
                         denoise_state["start_s"] = None
                     progress_seq[attempt] = event["seq"]
                     if event["event"] == "plan":
@@ -691,13 +703,20 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                     if event["event"] == "stage_start" and event.get("stage") == "denoise.denoise":
                         denoise_state["start_s"] = event.get("elapsed_s")
                     progress = h3_progress(event, job.get("h3_evaluations"), denoise_state["start_s"])
-                    if progress:
+                    if progress and progress != job.get("progress"):
                         job["progress"] = progress
+                        should_notify = True
                     if event["event"] == "finish":
                         job["h3_peak_gib"] = event.get("gpu_peak")
                     if event["event"] in ("finish", "oom", "promotion_oom", "replan", "host_pressure"):
-                        job["progress"] = None
+                        if job.get("progress") is not None:
+                            job["progress"] = None
+                            should_notify = True
+                if should_notify and hasattr(studio, "notify_state_changed"):
+                    studio.notify_state_changed()
                 return
+            should_notify = False
+            immediate = False
             with studio._lock:
                 if not job.get("h3_attempt"):
                     cur = job.get("progress")
@@ -708,7 +727,21 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                         and not info.get("label")
                     ):
                         return
-                    job["progress"] = info
+                    if info != cur:
+                        prev_label = cur.get("label") if isinstance(cur, dict) else None
+                        prev_stage = cur.get("stage") if isinstance(cur, dict) else None
+                        job["progress"] = info
+                        should_notify = True
+                        immediate = (
+                            info.get("label") != prev_label
+                            or info.get("stage") != prev_stage
+                            or info.get("pct") in (None, 0, 100)
+                        )
+            if should_notify and hasattr(studio, "notify_state_changed"):
+                now_mono = time.monotonic()
+                if immediate or (now_mono - last_tqdm_notify[0]) >= 0.15:
+                    last_tqdm_notify[0] = now_mono
+                    studio.notify_state_changed()
 
         has_ref_inputs = bool((remote.get("has_image") and refs_to_upload) or (remote.get("has_last_image") and last))
         exec_fn = studio.colab.execute_code

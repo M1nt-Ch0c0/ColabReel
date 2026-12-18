@@ -244,6 +244,12 @@ export class StudioEventStream {
     return this.lastSeq
   }
 
+  seedSeq(seq: number | null | undefined): void {
+    if (this.lastSeq === null && !this.active && typeof seq === 'number' && Number.isInteger(seq) && seq >= 0) {
+      this.lastSeq = seq
+    }
+  }
+
   isConnected(): boolean {
     return this.connected
   }

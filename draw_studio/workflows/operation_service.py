@@ -1108,6 +1108,39 @@ class Operations:
             self._cleanup_frozen_binaries(operation_id)
         return op, items
 
+    def reconcile_job_id(self, job_id: str) -> None:
+        """Reconcile any active/unknown operation referencing ``job_id`` and publish SSE on change."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return
+        try:
+            with self.store.transaction() as db:
+                op_ids = [
+                    row["operation_id"]
+                    for row in db.execute(
+                        """SELECT DISTINCT operation_id FROM operation_items
+                           WHERE job_id=? AND state IN ('queued','running','unknown')""",
+                        (jid,),
+                    ).fetchall()
+                ]
+        except sqlite3.Error:
+            return
+        if not op_ids:
+            return
+        pending_retries: list[tuple[str, str, str, bool]] = []
+        for oid in op_ids:
+            try:
+                with self.store.transaction() as db:
+                    before_op, before_items = self._rows(db, oid)
+                before_sig = (before_op.get("state"), [(it.get("state"), it.get("round_id")) for it in before_items])
+                op, items = self._reconcile_operation(oid, retry_queue=pending_retries)
+                after_sig = (op.get("state"), [(it.get("state"), it.get("round_id")) for it in items])
+                if after_sig != before_sig and self.events is not None:
+                    self._publish_op(self._public(op, items))
+            except Exception:
+                continue
+        self._schedule_auto_retries(pending_retries)
+
     def record_terminal(self, job):
         state = JOB_STATES.get(job.get("status"))
         jid = job["id"]

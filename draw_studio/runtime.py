@@ -74,9 +74,19 @@ class Runtime:
         self.store.on_change = self._on_gallery_change
         self.studio.on_state_changed = self.publish_studio
         self.workflows.on_run_change = self._on_run_change
+        if hasattr(self.colab, "on_status_changed"):
+            self.colab.on_status_changed = self.publish_studio
 
     def _on_gallery_change(self, payload: dict) -> None:
         self.events.publish("round", payload, key=payload.get("round_id"))
+        if payload.get("action") == "upsert":
+            round_item = payload.get("round")
+            job_id = round_item.get("job_id") if isinstance(round_item, dict) else None
+            if job_id and hasattr(self.operations, "reconcile_job_id"):
+                try:
+                    self.operations.reconcile_job_id(str(job_id))
+                except Exception:
+                    pass
         self.publish_studio()
 
     def _on_run_change(self, run_id: str, payload: dict) -> None:
@@ -86,6 +96,14 @@ class Runtime:
             out = {**payload, "editor_revision": editor_revision(payload)}
             self.events.publish("run", out, key=run_id)
         self.publish_studio()
+
+    def _colab_status_for_sse(self) -> dict:
+        if not hasattr(self.colab, "cached_status_report") or "status_report" in getattr(self.colab, "__dict__", {}):
+            try:
+                return self.colab.status_report(blocking=False)
+            except TypeError:
+                return self.colab.status_report()
+        return self.colab.cached_status_report()
 
     def publish_studio(self) -> None:
         """Publish an unlocked studio status snapshot onto the SSE EventBus."""
@@ -99,12 +117,8 @@ class Runtime:
             snap["recent_loras"] = self.studio.recent_loras()
             snap["comfy_presets"] = self.studio.comfy_presets()
             snap["studio_presets"] = self.studio.studio_presets()
-            colab_report = (
-                self.colab.cached_status_report()
-                if hasattr(self.colab, "cached_status_report")
-                else self.colab.status_report(blocking=False)
-            )
-            snap["colab"] = colab_report
+            snap["proxy"] = self.studio.proxies.state()
+            snap["colab"] = self._colab_status_for_sse()
             snap["workflow_active"] = self.workflows.active_summary()
             snap["log_seq"] = self.log.since(0)[1]
             self.events.publish("studio", snap, key="studio")

@@ -4,7 +4,7 @@ import { useStudioEvent, useStudioReset } from '../../../api/events'
 import type { RunStatus, WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
-import { commitRemoteWorkflowRun } from './useRunSaveQueue'
+import { commitRemoteWorkflowRun, pickFresherWorkflowRun } from './useRunSaveQueue'
 
 export function useWorkflowRunPolling(runId: string | undefined, status: RunStatus | undefined) {
   const loadWf = useStore(s => s.loadWf)
@@ -14,6 +14,16 @@ export function useWorkflowRunPolling(runId: string | undefined, status: RunStat
   useEffect(() => {
     prevStatusRef.current = status
   }, [runId, status])
+
+  useEffect(() => {
+    if (!runId) return
+    const current = useStore.getState().wfRun
+    if (!current || current.id !== runId) return
+    const fresher = pickFresherWorkflowRun(current)
+    if (fresher !== current) {
+      commitRemoteWorkflowRun(fresher)
+    }
+  }, [runId])
 
   const applyIncomingRun = useCallback((remote: WfRun) => {
     const prev = prevStatusRef.current

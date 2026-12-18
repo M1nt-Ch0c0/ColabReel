@@ -270,8 +270,7 @@ class BrowserTest(unittest.TestCase):
             rid = run["id"]
             rt.workflows.update_step_output(rid, "script", {"scenes": [{"keyframe_prompt": "Dusk"}]})
             saving, release = threading.Event(), threading.Event()
-            save, read = rt.harness_store.save_proposal, workflow_api._conversation_rows
-            reads = 0
+            save = rt.harness_store.save_proposal
 
             def delayed_save(proposal):
                 saving.set()
@@ -279,25 +278,16 @@ class BrowserTest(unittest.TestCase):
                     raise TimeoutError("observer did not follow up")
                 save(proposal)
 
-            def timeline(key, state, *, timeline):
-                nonlocal reads
-                if timeline and key == rid:
-                    reads += 1
-                    if reads == 2:
-                        release.set()
-                        raise HarnessError("internal_error", status=503)
-                return read(key, state, timeline=timeline)
-
-            with patch.object(rt.harness_store, "save_proposal", side_effect=delayed_save), \
-                 patch.object(workflow_api, "_conversation_rows", side_effect=timeline):
+            with patch.object(rt.harness_store, "save_proposal", side_effect=delayed_save):
                 request = pool.submit(workflow_api.rewrite_shots, rid, "script", workflow_api.InlineRewrite(instruction="Warmer light"), rt)
                 try:
                     self.assertTrue(saving.wait(4))
                     driver.get(f"{url}/?workflow={rid}&assistant=open")
                     wait = WebDriverWait(driver, 8)
                     wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "camera tracks"))
+                    self.assertFalse(driver.find_elements(By.CSS_SELECTOR, ".agent-log .proposal[data-state='pending']"))
+                    release.set()
                     wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-log .proposal[data-state='pending']")))
-                    self.assertGreaterEqual(reads, 3)
                 finally:
                     release.set()
                 self.assertEqual(request.result(timeout=3)["status"], "pending")
@@ -795,11 +785,13 @@ class BrowserTest(unittest.TestCase):
                     run = engine.get_run(rid)
                     self.assertEqual(len(run["assets"]), 1)
                     self.assertEqual(run["workflow"]["steps"][0]["config"]["asset_files"], [run["assets"][0]["filename"]])
-                    if not driver.find_elements(By.CSS_SELECTOR, ".step img[src*='thumb=1']"):
+                    if not driver.find_elements(By.CSS_SELECTOR, ".step img[src*='thumb=']"):
                         click(".step-h")
-                    wait.until(lambda d: any(i.get_property("naturalWidth") == 480 for i in d.find_elements(By.CSS_SELECTOR, ".step img[src*='thumb=1']")))
-                    text_click("button", "继续")
-                    wait.until(lambda d: engine.get_run(rid)["status"] == "done")
+                    wait.until(lambda d: any(i.get_property("naturalWidth") == 480 for i in d.find_elements(By.CSS_SELECTOR, ".step img[src*='thumb=']")))
+                    with connected_fake_dsh(app.state.runtime), \
+                         patch.object(app.state.runtime.dsh, "run_turn", return_value="scene count 1"):
+                        text_click("button", "继续")
+                        wait.until(lambda d: engine.get_run(rid)["status"] == "done")
 
                     driver.get(url + "/")
                     click('button[title="退出登录"]')
@@ -932,7 +924,7 @@ class BrowserTest(unittest.TestCase):
             driver.refresh()
             trigger = (By.CSS_SELECTOR, 'button[title="清理旧作品"]')
             selector = '[role=dialog][aria-label="清理旧作品"] button.solid-danger'
-            age = (By.CSS_SELECTOR, '[role=dialog][aria-label="清理旧作品"] input[type=number]')
+            age = (By.CSS_SELECTOR, '[role=dialog][aria-label="清理旧作品"] input[data-numeric-input="true"]')
             kind = (By.CSS_SELECTOR, '[role=dialog][aria-label="清理旧作品"] select')
             wait.until(EC.element_to_be_clickable(trigger)).click()
             wait.until(EC.element_to_be_clickable(age)).send_keys(SHORTCUT, "a", Keys.NULL, "0")
@@ -1349,11 +1341,11 @@ class BrowserTest(unittest.TestCase):
 
                 card = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".op-card")))
                 self.assertEqual(card.get_attribute("data-state"), "partial")
-                self.assertTrue(card.find_elements(By.XPATH, ".//button[normalize-space(.)='查看作品']"))
+                self.assertTrue(card.find_elements(By.XPATH, ".//button[normalize-space(.)='上舞台预览']"))
                 cancel_btn = card.find_element(By.XPATH, ".//button[normalize-space(.)='取消']")
                 cancel_btn.click()
                 wait.until(lambda _: not card.find_elements(By.XPATH, ".//button[normalize-space(.)='取消']"))
-                self.assertTrue(card.find_elements(By.XPATH, ".//button[normalize-space(.)='查看作品']"))
+                self.assertTrue(card.find_elements(By.XPATH, ".//button[normalize-space(.)='上舞台预览']"))
                 self.assertEqual([i["state"] for i in rt.operations.get(oid)["items"]], ["done", "canceled"])
 
                 box = driver.find_element(By.CSS_SELECTOR, ".agent-compose textarea")
@@ -1414,6 +1406,7 @@ class BrowserTest(unittest.TestCase):
                 confirm = operation_card.find_element(By.CSS_SELECTOR, "footer button.primary")
                 self.assertFalse(confirm.is_enabled())
                 authed_state["ok"] = True
+                rt.publish_studio()
                 assistant = (By.XPATH, "//article[contains(@class,'op-card')]//button[normalize-space(.)='预提交并抢卡']")
                 try:
                     wait.until(EC.element_to_be_clickable(assistant)).click()

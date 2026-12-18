@@ -221,6 +221,13 @@ def test_sse_endpoint_auth_and_domain_delivery(tmp_path: Path):
             assert not err_holder, f"SSE reader error: {err_holder}"
             topics = {ev[0] for ev in collected}
             assert wanted_topics.issubset(topics), f"Missing SSE topics: {wanted_topics - topics}, got {topics}"
+            studio_frames = [payload for topic, _, payload in collected if topic == "studio"]
+            assert studio_frames and "proxy" in studio_frames[-1]["data"], "studio SSE snapshot must include proxy state"
+
+            status_resp = requests.get(f"{base}/api/status", headers=headers, timeout=5)
+            assert status_resp.status_code == 200
+            status_body = status_resp.json()
+            assert isinstance(status_body.get("event_seq"), int) and status_body["event_seq"] >= 1
 
             # Verify Last-Event-ID replay delivers buffered events strictly after first_round_id.
             first_round_id = next(eid for topic, eid, _ in collected if topic == "round" and eid)

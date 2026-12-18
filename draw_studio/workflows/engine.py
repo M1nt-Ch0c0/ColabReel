@@ -479,7 +479,8 @@ class WorkflowEngine:
             self._active_run_id = run_id
             self._cancel_event.clear()
             self._pending_checkpoints = []
-            t = threading.Thread(target=self._execute_run_loop, args=(run_id, graph, scope), daemon=True)
+            started_gate = threading.Event()
+            t = threading.Thread(target=self._execute_run_loop, args=(run_id, graph, scope, started_gate), daemon=True)
             self._active_thread = t
             try:
                 t.start()
@@ -493,7 +494,10 @@ class WorkflowEngine:
                 raise
             run["assets"] = self._repo.list_assets(run_id)
             snap = copy.deepcopy(run)
-        self._notify_run(run_id, snap)
+        try:
+            self._notify_run(run_id, snap)
+        finally:
+            started_gate.set()
         return snap
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
@@ -651,7 +655,15 @@ class WorkflowEngine:
             return
         self._append_log_locked(run, message)
 
-    def _execute_run_loop(self, run_id: str, graph: WorkflowGraph, scope: set[str]) -> None:
+    def _execute_run_loop(
+        self,
+        run_id: str,
+        graph: WorkflowGraph,
+        scope: set[str],
+        started_gate: threading.Event | None = None,
+    ) -> None:
+        if started_gate is not None:
+            started_gate.wait()
         in_flight: dict[Future, dict[str, Any]] = {}
         try:
             with ThreadPoolExecutor(max_workers=max(1, len(scope)), thread_name_prefix="workflow") as pool:

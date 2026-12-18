@@ -7,6 +7,7 @@ import { now as serverNow } from '../../lib/util'
 import { useStore } from '../../store/store'
 import './card-monitor.css'
 
+const POLL_MS = 5000
 const SAMPLE_GAP_SECONDS = 15
 const SSE_REFRESH_MIN_GAP_MS = 4000
 const WINDOW_SECONDS = 120
@@ -36,12 +37,20 @@ function useResources(endpoint: string) {
   const [tickNow, setTickNow] = useState(() => Date.now())
 
   const controllerRef = useRef<AbortController | null>(null)
+  const timerRef = useRef<number | undefined>(undefined)
   const disposedRef = useRef(false)
   const gapRef = useRef(false)
   const lastFetchAtRef = useRef(0)
 
+  const clearPollTimer = useCallback(() => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = undefined
+    }
+  }, [])
+
   const fetchOnce = useCallback(async (force = false) => {
-    if (disposedRef.current || (document.hidden && !force)) return
+    if (disposedRef.current || document.hidden) return
     const nowMs = Date.now()
     if (!force && nowMs - lastFetchAtRef.current < SSE_REFRESH_MIN_GAP_MS) return
     if (controllerRef.current) {
@@ -49,6 +58,7 @@ function useResources(endpoint: string) {
       controllerRef.current.abort()
       controllerRef.current = null
     }
+    clearPollTimer()
     const request = new AbortController()
     controllerRef.current = request
     lastFetchAtRef.current = nowMs
@@ -90,10 +100,18 @@ function useResources(endpoint: string) {
     } finally {
       if (controllerRef.current === request) {
         controllerRef.current = null
-        if (!disposedRef.current) setRefreshing(false)
+        if (!disposedRef.current) {
+          setRefreshing(false)
+          if (!document.hidden) {
+            timerRef.current = window.setTimeout(() => {
+              timerRef.current = undefined
+              void fetchOnce(true)
+            }, POLL_MS)
+          }
+        }
       }
     }
-  }, [endpoint])
+  }, [clearPollTimer, endpoint])
 
   useEffect(() => {
     disposedRef.current = false
@@ -104,24 +122,43 @@ function useResources(endpoint: string) {
     setSamples([])
     setLastOnline(null)
     void fetchOnce(true)
-    const onResume = () => {
-      if (!document.hidden) void fetchOnce(true)
-    }
-    document.addEventListener('visibilitychange', onResume)
-    window.addEventListener('pageshow', onResume)
-    return () => {
-      disposedRef.current = true
+    const suspend = () => {
+      clearPollTimer()
       controllerRef.current?.abort()
       controllerRef.current = null
-      document.removeEventListener('visibilitychange', onResume)
-      window.removeEventListener('pageshow', onResume)
+      if (!disposedRef.current) setRefreshing(false)
     }
-  }, [endpoint, fetchOnce])
+    const resume = () => {
+      clearPollTimer()
+      if (!document.hidden) {
+        setReport(undefined)
+        setFailed(false)
+        void fetchOnce(true)
+      }
+    }
+    const onVisibility = () => {
+      if (document.hidden) suspend()
+      else resume()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', suspend)
+    window.addEventListener('pageshow', resume)
+    return () => {
+      disposedRef.current = true
+      clearPollTimer()
+      controllerRef.current?.abort()
+      controllerRef.current = null
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', suspend)
+      window.removeEventListener('pageshow', resume)
+    }
+  }, [clearPollTimer, endpoint, fetchOnce])
 
   useStudioEvent('studio', frame => {
     const snap = frame.data
     const stillHeld = snap.colab.sessions.some(item => item.endpoint === endpoint)
     if (!stillHeld) {
+      clearPollTimer()
       setLastOnline(null)
       setReport(prev => (prev ? { ...prev, state: snap.colab.authed ? 'released' : 'not_connected', reading: null } : prev))
       return

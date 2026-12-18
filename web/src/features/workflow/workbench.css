@@ -326,6 +326,11 @@ fieldset.node-fields:empty { display: none; }
     right: calc(min(var(--library-w, 380px), calc(100vw - 120px)) + max(16px, env(safe-area-inset-right, 0px)));
   }
 }
+@media (min-width: 761px) {
+  body:has(.agent-launch:not([data-composer])) .step-inner {
+    padding-right: 112px;
+  }
+}
 .workflow-agent {
   position: fixed; z-index: 31; width: var(--agent-w); height: min(560px, calc(100dvh - var(--bar-bottom, var(--top)) - 48px));
   display: flex; flex-direction: column; overflow: hidden; color: var(--fg);

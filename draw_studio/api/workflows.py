@@ -158,6 +158,7 @@ class ExchangeContent(BaseModel):
     command: AgentCommandCall | None = None
     workspace: Literal["workflow", "image", "video"] | None = None
     proposals: list[Proposal] = Field(default_factory=list)
+    proposal_ids: list[str] = Field(default_factory=list)
     operation_id: str | None = None
     operation_ids: list[str] = Field(default_factory=list)
     attachments: list[ChatImageRef] = Field(default_factory=list)
