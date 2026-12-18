@@ -19,7 +19,7 @@ export function selectWritingExchange(state: AgentConversationState): Exchange |
 }
 
 export function selectBusy(state: AgentConversationState): boolean {
-  return selectActiveSending(state) || selectStopping(state) || !!selectWritingExchange(state)
+  return state.turn.phase !== 'idle' || !!selectWritingExchange(state)
 }
 
 export function selectTrackingDetached(state: AgentConversationState): boolean {

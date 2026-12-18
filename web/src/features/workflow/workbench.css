@@ -384,6 +384,11 @@ fieldset.node-fields:empty { display: none; }
 .agent-empty button:hover:not(:disabled) { background: var(--shade); color: var(--accent); }
 .agent-exchange { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; }
 .agent-exchange + .agent-exchange { margin-top: 16px; }
+.agent-origin {
+  align-self: flex-end; display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px; border-radius: var(--r-sm); background: var(--shade);
+  color: var(--fg-soft); font-size: 11.5px; font-weight: 500; line-height: 1.4;
+}
 .agent-user, .agent-answer { margin: 0; color: var(--fg); font-size: 13.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .agent-user {
   align-self: flex-end; max-width: 88%; min-width: 0; padding: 8px 12px; background: var(--accent-soft); border-radius: var(--r) var(--r) 2px var(--r);

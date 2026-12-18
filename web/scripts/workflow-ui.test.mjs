@@ -793,10 +793,124 @@ describe('#118 / #119 / #125 / #156 workflow UI pure helpers & copy hygiene', ()
       AGENT_COPY.board.sourceCount(2, 'video'),
       AGENT_COPY.board.sourceSelectedAria('角色图', 1, '3 张'),
       AGENT_COPY.board.sourceUnselectedAria('角色图', 2, '0 张'),
+      AGENT_COPY.agent.origin.goal,
+      AGENT_COPY.agent.origin.host,
       STEP_OUTPUT_COPY.previewRound('image', '#127'),
       STEP_OUTPUT_COPY.previewRound('video', '#128'),
       STEP_OUTPUT_COPY.previewAsset(1),
     ]
     for (const s of samples) assert.deepEqual(findBannedTerms(s, 'chrome'), [])
+  })
+
+  test('single-stream CQRS: fast-turn microtask guard, selectBusy on goal/host rounds, reset reconciliation, and reconcileLiveSseTerminal', async () => {
+    const reducerMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentReducer.ts')
+    const selectorsMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentSelectors.ts')
+    const reconcileMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentReconcile.ts')
+
+    // 1. Fast-turn microtask race: SSE done arrives BEFORE 202 response dispatches TURN_STREAMING
+    let st = reducerMod.INITIAL_AGENT_STATE
+    st = reducerMod.agentReducer(st, { type: 'TURN_START_PREPARING', scopeKey: 'wr_1', conversationKey: 'wr_1', turnId: 'fast_1' })
+    st = reducerMod.agentReducer(st, {
+      type: 'APPEND_EXCHANGE',
+      exchange: {
+        id: 'fast_1', user: '/goal build workflow', answer: '', state: 'working',
+        origin: 'studio', tools: [], blocks: [], fresh: true,
+        attachments: [{ name: 'local.png', data_url: 'data:image/png;base64,AA', size: 12 }],
+      },
+    })
+    assert.equal(selectorsMod.selectBusy(st), true)
+    // SSE terminal frame arrives before 202 HTTP promise resolves
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'wr_1',
+      terminal: true,
+      exchange: { id: 'fast_1', user: '/goal build workflow', answer: 'Goal created.', state: 'done', origin: 'studio', tools: [] },
+    })
+    assert.equal(st.turn.phase, 'idle')
+    assert.equal(st.exchanges[0].state, 'done')
+    assert.equal(st.exchanges[0].attachments?.length, 1, 'optimistic attachment preserved when incoming omits attachments')
+    // Late TURN_STREAMING from 202 microtask must be a strict no-op (never reopen turn.phase)
+    st = reducerMod.agentReducer(st, { type: 'TURN_STREAMING', turnId: 'fast_1' })
+    assert.equal(st.turn.phase, 'idle')
+    assert.equal(selectorsMod.selectBusy(st), false)
+
+    // 2. Goal Round 1 & Desktop host turn set selectBusy(st) === true so Stop button is active
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'wr_1',
+      exchange: { id: 'goal_r1', user: '继续执行目标（第 1 轮）', answer: '', state: 'working', origin: 'goal', tools: [] },
+    })
+    assert.equal(st.exchanges[1].origin, 'goal')
+    assert.equal(selectorsMod.selectBusy(st), true)
+    st = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE',
+      key: 'wr_1',
+      terminal: true,
+      exchange: { id: 'goal_r1', user: '继续执行目标（第 1 轮）', answer: 'Round 1 complete', state: 'done', origin: 'goal', tools: [] },
+    })
+    assert.equal(selectorsMod.selectBusy(st), false)
+
+    // 3. MERGE_TIMELINE settles streaming turn when completed on server, and cleans orphaned streaming turn on SSE reset
+    let streamSt = reducerMod.agentReducer(reducerMod.INITIAL_AGENT_STATE, {
+      type: 'TURN_START_PREPARING', scopeKey: 'wr_1', conversationKey: 'wr_1', turnId: 't_sse',
+    })
+    streamSt = reducerMod.agentReducer(streamSt, {
+      type: 'APPEND_EXCHANGE',
+      exchange: { id: 't_sse', user: 'hello', answer: '', state: 'working', origin: 'studio', tools: [], fresh: true },
+    })
+    streamSt = reducerMod.agentReducer(streamSt, { type: 'TURN_STREAMING', turnId: 't_sse' })
+    // Stale pre-send /timeline response (writing=false, saved=[]) must NOT kill an active streaming turn
+    const afterStaleTl = reducerMod.agentReducer(streamSt, {
+      type: 'MERGE_TIMELINE', key: 'wr_1', saved: [], writing: false,
+    })
+    assert.equal(afterStaleTl.exchanges[0].state, 'working')
+    assert.equal(afterStaleTl.turn.phase, 'streaming')
+    // Post-reset /timeline response (fromReset=true, writing=false, saved=[]) marks orphaned lost turn as error & settles turn
+    const afterResetTl = reducerMod.agentReducer(streamSt, {
+      type: 'MERGE_TIMELINE', key: 'wr_1', saved: [], writing: false, fromReset: true,
+    })
+    assert.equal(afterResetTl.exchanges[0].state, 'error')
+    assert.equal(afterResetTl.turn.phase, 'idle')
+
+    // 4. reconcileLiveSseTerminal applies unsaved draft edits on host/goal rounds and updates applied badge
+    const baseWf = makeWf()
+    const nextWf = makeWf({ steps: [{ ...makeStep('s1'), config: { scene_count: 5, style_prompt: '' } }] })
+    const baseEditor = { topic: '深海列车', workflow: baseWf }
+    const nextEditor = { topic: '深海列车', workflow: nextWf }
+    const baseToken = { localEditSequence: 0, fingerprint: snapshotFingerprint(baseEditor) }
+    const dispatched = []
+    let appliedDraft = null
+    await reconcileMod.reconcileLiveSseTerminal({
+      key: 'wr_draft',
+      turnId: 'goal_r1',
+      row: { id: 'goal_r1', user: '继续', answer: '已改成 5 镜', state: 'done', origin: 'goal', tools: [] },
+      result: { type: 'done', message: '已改成 5 镜', editor: nextEditor, base_revision: null, run_request: { step_id: 's1', single_step: true } },
+      proposals: [],
+      touchedOpIds: [],
+      handoff: { id: 'goal_r1', key: 'wr_draft', baseToken, baseEditor },
+      activeKeyRef: { current: 'wr_draft' },
+      latestBinding: {
+        current: {
+          editor: baseEditor,
+          localEditSequence: 0,
+          getEditorToken: () => baseToken,
+          apply: async ed => {
+            appliedDraft = ed
+            return { editor: ed, token: { localEditSequence: 1, fingerprint: snapshotFingerprint(ed) } }
+          },
+          openRun: () => {},
+          run: () => {},
+        },
+      },
+      stateRef: { current: st },
+      dispatch: action => dispatched.push(action),
+      handledRemoteEditors: { current: new Set() },
+      toast: () => {},
+    })
+    assert.equal(appliedDraft?.workflow.steps[0].config.scene_count, 5)
+    const donePatch = dispatched.find(a => a.type === 'AMEND_EXCHANGE')?.patch
+    assert.equal(donePatch?.state, 'done')
+    assert.equal(donePatch?.applied, AGENT_COPY.agent.applied.sceneCount(3, 5))
+    assert.deepEqual(donePatch?.action, { step_id: 's1', single_step: true })
   })
 })

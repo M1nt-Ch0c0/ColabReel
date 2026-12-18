@@ -100,19 +100,77 @@ async function checkClient() {
     await assert.rejects(api.wf.update(run.id, { topic: 'conflict', if_revision: 'outdated' }),
       error => assertErrorEnvelope(error, 409, 'revision_conflict') && !!error.details?.current_revision)
     assert.equal((await api.wf.run(run.id)).run.topic, payload.topic)
-    const events = []
+    async function collectTurnSse(expectedTurnId) {
+      const controller = new AbortController()
+      const res = await fetch('/api/events?topics=exchange&since=0', { signal: controller.signal })
+      assert.equal(res.status, 200)
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+      const frames = []
+      let buf = ''
+      let dataLines = []
+      try {
+        while (true) {
+          const { value, done } = await reader.read()
+          if (!done) buf += value
+          const lines = buf.split('\n')
+          buf = done ? '' : (lines.pop() ?? '')
+          for (const raw of lines) {
+            const line = raw.replace(/\r$/, '')
+            if (line === '') {
+              if (dataLines.length) {
+                const frame = JSON.parse(dataLines.join('\n'))
+                dataLines = []
+                if (frame.topic === 'exchange' && frame.data?.turn_id === expectedTurnId) {
+                  frames.push(frame)
+                  if (['done', 'error', 'stopped'].includes(frame.data.phase)) {
+                    return { frames, terminal: frame.data }
+                  }
+                }
+              }
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim())
+            }
+          }
+          if (done) break
+        }
+      } finally {
+        controller.abort()
+        await reader.cancel().catch(() => {})
+      }
+      throw new Error(`SSE ended before terminal frame for ${expectedTurnId}`)
+    }
+
+    async function runAcceptedTurn(body) {
+      const accepted = await api.wf.agentTurn(body, new AbortController().signal)
+      assert.equal(accepted.ok, true)
+      assert.match(accepted.turn_id, /^[a-f0-9]{32}$/)
+      assert.equal(accepted.session_key, body.conversation_key ?? body.run_id)
+      assert.equal(accepted.scope, body.run_id)
+      assert.ok(accepted.model.length > 0)
+      const { frames, terminal } = await collectTurnSse(accepted.turn_id)
+      return { accepted, frames, terminal, done: terminal.result }
+    }
+
     const turn_id = randomUUID().replaceAll('-', '')
-    const done = await api.wf.agentTurn({ message: 'Inspect the current workflow', topic: run.topic,
-      workflow: run.workflow, run_id: run.id, turn_id }, new AbortController().signal, event => events.push(event))
-    assert.equal(events[0].type, 'started')
-    assert.equal(events.at(-1).type, 'done')
+    const { accepted, frames, done } = await runAcceptedTurn({
+      message: 'Inspect the current workflow', topic: run.topic,
+      workflow: run.workflow, run_id: run.id, turn_id,
+    })
+    assert.equal(accepted.turn_id, turn_id)
+    assert.equal(frames[0].data.phase, 'started')
+    assert.equal(frames[0].data.exchange.origin, 'studio')
+    assert.equal(frames.at(-1).data.phase, 'done')
     assert.ok(done.message.length > 0)
-    assert.ok(events.some(event => event.type === 'tool' && event.ok === true))
+    assert.ok(frames.some(f => f.data.phase === 'delta' && f.data.event?.type === 'tool' && f.data.event.ok === true))
     assert.equal((await api.wf.stopTurn(run.id, turn_id)).stopped, false)
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP8zwACTGCSAQANHQEDgslx/wAAAABJRU5ErkJggg=='
     const image = { name: 'frame.png', data_url: 'data:image/png;base64,' + png }
-    const imageTurn = (images, extra = {}) => api.wf.agentTurn({ topic: run.topic, workflow: run.workflow,
-      run_id: run.id, message: '', images, ...extra }, new AbortController().signal, () => {})
+    const imageTurnPost = (images, extra = {}) => api.wf.agentTurn({
+      topic: run.topic, workflow: run.workflow, run_id: run.id, message: '', images, ...extra,
+    }, new AbortController().signal)
+    const imageTurn = async (images, extra = {}) => (await runAcceptedTurn({
+      topic: run.topic, workflow: run.workflow, run_id: run.id, message: '', images, ...extra,
+    })).done
     const pictured = await imageTurn([image])
     const [ref] = pictured.attachments
     assert.match(ref.id, /^[a-f0-9]{64}$/)
@@ -126,18 +184,20 @@ async function checkClient() {
     assert.equal(fetched.headers.get('content-type'), 'image/png')
     assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), Buffer.from(png, 'base64'))
     assert.deepEqual((await imageTurn([ref])).attachments, [ref])
-    await assert.rejects(imageTurn([ref], { conversation_key: 'as_' + request_id }), e => assertErrorEnvelope(e, 400, 'media_invalid'))
-    await assert.rejects(imageTurn([{ ...image, data_url: 'data:image/png;base64,AAAA' }]), e => assertErrorEnvelope(e, 400, 'media_invalid'))
-    await assert.rejects(imageTurn(Array(5).fill(image)), e => assertErrorEnvelope(e, 400, 'invalid_argument'))
+    await assert.rejects(imageTurnPost([ref], { conversation_key: 'as_' + request_id }), e => assertErrorEnvelope(e, 400, 'media_invalid'))
+    await assert.rejects(imageTurnPost([{ ...image, data_url: 'data:image/png;base64,AAAA' }]), e => assertErrorEnvelope(e, 400, 'media_invalid'))
+    await assert.rejects(imageTurnPost(Array(5).fill(image)), e => assertErrorEnvelope(e, 400, 'invalid_argument'))
     await assert.rejects(api.wf.answerQuestion(run.id, {
       turn_id, request_id: 'expired-question', answers: [{ id: 'style', selected: [] }],
     }), error => assertErrorEnvelope(error, 409, 'revision_conflict') && error.details?.reason === 'question_expired')
     await assert.rejects(api.wf.retryOperation('op_' + request_id.slice(0, 24)), error => assertErrorEnvelope(error, 404, 'not_found'))
     const stageOperation = async idempotency_key => {
-      const turn = await api.wf.agentTurn({ run_id: run.id, topic: run.topic, workflow: run.workflow,
+      const { done: turn } = await runAcceptedTurn({
+        run_id: run.id, topic: run.topic, workflow: run.workflow,
         message: 'USE_CREATIVE_TOOL ' + JSON.stringify(['studio_generation', {
           op: 'submit_image', idempotency_key, spec: { prompt: '生成一张港口的图片' },
-        }]) }, new AbortController().signal, () => {})
+        }]),
+      })
       assert.equal(turn.operations.length, 1)
       return turn.operations[0].operation_id
     }

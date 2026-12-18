@@ -580,6 +580,10 @@ export const AGENT_COPY = {
       close: '关闭',
       shortcutLine: 'Tab 补全 · Enter 执行或发送 · Esc 关闭',
     },
+    origin: {
+      goal: '目标续跑',
+      host: '助手端同步',
+    },
     status: {
       working: '处理中',
       waiting: '等待你回答',
