@@ -39,11 +39,58 @@ class DshQuestionTests(unittest.TestCase):
         return requests.post(self.url + "/api/workflows/agent/" + path, json=body,
                              headers=self.headers if auth else {}, timeout=8)
 
+    @staticmethod
+    def _iter_sse_exchange_events(resp, turn_id: str):
+        data_lines: list[str] = []
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if raw_line is None:
+                continue
+            if raw_line == "":
+                if data_lines:
+                    frame = json.loads("\n".join(data_lines))
+                    data_lines = []
+                    body = frame.get("data") or {}
+                    if frame.get("topic") != "exchange" or body.get("turn_id") != turn_id:
+                        continue
+                    phase = body.get("phase")
+                    if phase == "started":
+                        yield {"type": "started"}
+                    elif phase == "delta" and isinstance(body.get("event"), dict):
+                        yield body["event"]
+                    elif phase in ("done", "error", "stopped") and isinstance(body.get("result"), dict):
+                        yield body["result"]
+                        return
+                continue
+            if raw_line.startswith("data:"):
+                data_lines.append(raw_line[len("data:"):].strip())
+
+    def _submit_turn_and_collect(self, body: dict) -> list[dict]:
+        since = self.rt.events.seq
+        accepted_resp = self.request("turn", body)
+        self.assertEqual(accepted_resp.status_code, 202, accepted_resp.text)
+        turn_id = accepted_resp.json()["turn_id"]
+        with requests.get(
+            f"{self.url}/api/events?topics=exchange&since={since}",
+            headers=self.headers,
+            stream=True,
+            timeout=(5, 8),
+        ) as sse:
+            self.assertEqual(sse.status_code, 200)
+            return list(self._iter_sse_exchange_events(sse, turn_id))
+
     def test_http_answer_round_trip_rejects_wrong_turn_and_late_answers(self):
-        with requests.post(self.url + "/api/workflows/agent/turn", headers=self.headers, stream=True,
-                           json={"message": "ASK_QUESTION", "workspace": "image", "composer_scope": self.key,
-                                 "turn_id": self.turn_id}, timeout=8) as stream:
-            events = (json.loads(line) for line in stream.iter_lines())
+        since = self.rt.events.seq
+        accepted = self.request("turn", {
+            "message": "ASK_QUESTION", "workspace": "image", "composer_scope": self.key, "turn_id": self.turn_id,
+        })
+        self.assertEqual(accepted.status_code, 202)
+        with requests.get(
+            f"{self.url}/api/events?topics=exchange&since={since}",
+            headers=self.headers,
+            stream=True,
+            timeout=(5, 8),
+        ) as stream:
+            events = self._iter_sse_exchange_events(stream, self.turn_id)
             question = next(event for event in events if event["type"] == "question")
             body = {"turn_id": self.turn_id, "request_id": question["request_id"], "answers": [
                 {"id": "style", "selected": ["写实"]},
@@ -66,18 +113,27 @@ class DshQuestionTests(unittest.TestCase):
             self.assertFalse(self.rt.dsh._questions)
 
     def test_stop_while_waiting_clears_pending_question(self):
-        with requests.post(self.url + "/api/workflows/agent/turn", headers=self.headers, stream=True,
-                           json={"message": "ASK_QUESTION", "workspace": "image", "composer_scope": self.key,
-                                 "turn_id": self.turn_id}, timeout=8) as stream:
-            events = (json.loads(line) for line in stream.iter_lines())
+        since = self.rt.events.seq
+        accepted = self.request("turn", {
+            "message": "ASK_QUESTION", "workspace": "image", "composer_scope": self.key, "turn_id": self.turn_id,
+        })
+        self.assertEqual(accepted.status_code, 202)
+        with requests.get(
+            f"{self.url}/api/events?topics=exchange&since={since}",
+            headers=self.headers,
+            stream=True,
+            timeout=(5, 8),
+        ) as stream:
+            events = self._iter_sse_exchange_events(stream, self.turn_id)
             next(event for event in events if event["type"] == "question")
             self.assertTrue(self.request("conversations/" + self.key + "/stop", {"turn_id": self.turn_id}).json()["stopped"])
             self.assertEqual(list(events)[-1]["code"], "turn_stopped")
             self.assertFalse(self.rt.dsh._questions)
 
     def test_archived_session_preserves_reason_in_stream(self):
-        response = self.request("turn", {"message": "SESSION_ARCHIVED", "workspace": "image", "composer_scope": self.key})
-        final = [json.loads(line) for line in response.iter_lines()][-1]
+        final = self._submit_turn_and_collect(
+            {"message": "SESSION_ARCHIVED", "workspace": "image", "composer_scope": self.key},
+        )[-1]
         self.assertEqual(final["code"], "model_error")
         self.assertEqual(final["reason"], "session_archived")
         self.assertIn("归档", final["message"])
@@ -130,8 +186,9 @@ class DshQuestionTests(unittest.TestCase):
         from draw_studio.workflows.dsh_daemon import _turn_error
 
         # 1. Stream error event propagates actionable message (instead of generic "模型这次没有回应")
-        response = self.request("turn", {"message": "MODEL_FAIL", "workspace": "image", "composer_scope": self.key})
-        final = [json.loads(line) for line in response.iter_lines()][-1]
+        final = self._submit_turn_and_collect(
+            {"message": "MODEL_FAIL", "workspace": "image", "composer_scope": self.key},
+        )[-1]
         self.assertEqual(final["code"], "model_error")
         self.assertEqual(final["message"], "Model request failed")
 

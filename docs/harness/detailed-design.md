@@ -118,12 +118,12 @@ stateDiagram-v2
 
 ### 协议与事件
 
-| 接口或事件 | 当前生产契约（v1.4.0） | 恢复与一致性语义 |
+| 接口或事件 | 当前生产契约（v1.5.0） | 恢复与一致性语义 |
 |---|---|---|
-| `GET /api/events` | 全站单一重负载 SSE 总线（`draw_studio/events.py` + `web/src/api/events.ts`），推送 `studio` / `round` / `run` / `operation` / `proposal` / `question` / `exchange` / `composer` / `host` 9 大域，带单调 `seq` 与 `Last-Event-ID`（`?since=`）环回。 | 环缓冲溢出或服务端重启发 `event: reset`，前端触发一次全量快照校准；彻底取代 7 路独立轮询。 |
-| `POST /api/workflows/agent/turn` | 发送消息、编辑器快照、选中步骤/镜头、持久化结构化 `command`、附件与上下文，返回 `application/x-ndjson`。 | 流式推送 `started`、`session_updated`、`thinking_delta`、`thinking`、`text_delta`、`assistant_segment`、`plan`、`host_approval`、`tool`（含 `summary`/`error`）、`question`、`question_resolved`、`done`（含 `blocks[]` 与完整 `proposals`）、`error`（含 `blocks[]`/`composer_patch`）。 |
-| `GET …/agent/conversations/{key}` | 返回有序交流历史（含 `blocks[]` 与 `command`）、`writing`、`revision` 与未回答的 `pending_question`。 | 首屏与 `reset` 一次校准；刷新或切标签自动恢复未完成提问与过程块顺序。 |
-| `POST …/agent/conversations/{key}/stop` | `{turn_id} → {stopped}`。重复请求及过期 ID 不会停止新一轮。 | 经 `DshBridge` 传播取消并复用统一终端对账逻辑；后台生成任务仍由操作账本独立取消。 |
+| `GET /api/events` | 全站单一重负载 SSE 总线（`draw_studio/events.py` + `web/src/api/events.ts`），推送 `studio` / `round` / `run` / `operation` / `proposal` / `question` / `exchange` / `composer` / `host` 9 大域，带单调 `seq` 与 `Last-Event-ID`（`?since=`）环回。 | 唯一助手对话与状态流通道（覆盖工作台提问、`/goal` 多轮自动续跑与宿主桌面端双向同步）；环缓冲溢出或服务端重启发 `event: reset`，前端触发一次全量快照校准。 |
+| `POST /api/workflows/agent/turn` | 发送消息、编辑器快照、选中步骤/镜头、持久化结构化 `command`、附件与上下文，同步完成校验与租约登记后立即返回 `202 Accepted`（`AgentTurnAccepted`）。 | 所有轮次过程事件（`started`、`session`、`thinking_delta`、`thinking`、`text_delta`、`assistant_segment`、`plan`、`host_approval`、`tool`、`question`、`question_resolved`、`done`、`error`、`session_updated`）均经 `GET /api/events` `exchange` 主题统一推送，彻底消除双传输通道重放与闪烁。 |
+| `GET …/agent/conversations/{key}` | 返回有序交流历史（含 `origin`、`blocks[]` 与 `command`）、`writing`、`revision` 与未回答的 `pending_question`。 | 首屏与 `reset` 一次校准；刷新、切标签或跨端操作自动恢复未完成提问与过程块顺序。 |
+| `POST …/agent/conversations/{key}/stop` | `{turn_id} → {stopped}`。重复请求及过期 ID 不会误停其他活动轮次；在 `/goal` 轮次间隙也可暂停待续跑目标。 | 经 `DshBridge` 传播取消并复用统一终端对账逻辑；后台生成任务仍由操作账本独立取消。 |
 | 工具调用结果 | 26 个静态注册创作工具返回结构化数据、`operations`/`proposals`/`run_updated` 与 `summary`。 | 失败统一返回标准 `ErrorEnvelope`（20 个结构化错误码），严禁基于中文错误文本做分支控制。 |
 
 结构化错误码统一定义在 [harness_errors.py](../../draw_studio/workflows/harness_errors.py) 与 [agentCopy.ts](../../web/src/features/workflow/agentCopy.ts) 的 **20 个码**中（`invalid_argument`、`not_found`、`revision_conflict`、`shot_conflict`、`busy`、`session_busy`、`running_locked`、`draft_already_saved`、`model_unconfigured`、`model_error`、`turn_stopped`、`turn_timeout`、`host_disconnected`、`plugin_unavailable`、`approval_required`、`queue_full`、`colab_unauthed`、`media_invalid`、`tool_limit_reached`、`internal_error`）。版本冲突对应 HTTP 409，返回冲突字段与当前版本；断流只表明传输中断，客户端通过 `GET /api/events` 与 `operation_id` 对账真实结果。

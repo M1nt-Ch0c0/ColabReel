@@ -67,12 +67,14 @@ class ToolBridge:
             workspace = editor.workspace
             composer = copy.deepcopy(editor.composer) if isinstance(editor.composer, dict) else None
             composer_client, writing_only = editor.composer_client, editor.writing_only
-        if (session_id and not session_id.startswith("once-") and workspace in ("image", "video")
-                and composer and composer.get("revision") and not writing_only):
+            composer_from_store = bool(getattr(editor, "composer_from_store", False))
+            composer_key = editor.scope if isinstance(editor.scope, str) and editor.scope else session_id
+        if (composer_key and not composer_key.startswith("once-") and workspace in ("image", "video")
+                and composer and composer.get("revision") and not writing_only and not composer_from_store):
             snapshot = {**composer, "mode": workspace}
             synced = sync_composer(
                 editor.runtime.harness_store,
-                session_id,
+                composer_key,
                 composer_client,
                 snapshot["revision"],
                 workspace,
@@ -147,20 +149,21 @@ class ToolBridge:
                         self._ephemeral_promoted.pop(session_id, None)
                         self._ephemeral_editors.pop(session_id, None)
                 raise HarnessError("not_found")
+        eff_scope_key = session["key"] if session else session_id
         if run:
             if session_id:
                 with self.lock:
                     self._ephemeral_editors.pop(session_id, None)
             rev = editor_revision(run)
             snap = {"workflow": copy.deepcopy(run["workflow"]), "topic": run.get("topic", "")}
-            return EditorTools(self.runtime, snap, run_id=run["id"], scope=session_id, workspace="workflow", revision=rev), None, rev
+            return EditorTools(self.runtime, snap, run_id=run["id"], scope=eff_scope_key, workspace="workflow", revision=rev), None, rev
         blank = {"workflow": {"name": "工作流", "description": "", "default_topic": "", "variables": {}, "steps": []}, "topic": ""}
         if isinstance(session_id, str) and session_id:
             with self.lock:
                 if (cached := self._ephemeral_editors.get(session_id)) is not None:
                     self._ephemeral_editors.move_to_end(session_id)
                     return cached[0], cached[1], None
-                ed = EditorTools(self.runtime, blank, run_id=None, scope=session_id, workspace="workflow")
+                ed = EditorTools(self.runtime, blank, run_id=None, scope=eff_scope_key, workspace="workflow")
                 entry = (ed, [None])
                 self._ephemeral_editors[session_id] = entry
                 self._evict_ephemeral_locked()
@@ -196,6 +199,13 @@ class ToolBridge:
             raise HarnessError("not_found")
 
         session_id = body.get("session_id") if isinstance(body.get("session_id"), str) else ""
+        if session_id and self.runtime is not None:
+            dsh = getattr(self.runtime, "dsh", None)
+            wait_ready = getattr(dsh, "wait_host_turn_ready", None)
+            if callable(wait_ready):
+                wait_ready(session_id, cancel=cancel, timeout=5.0)
+            if cancel is not None and cancel.is_set():
+                raise HarnessError("turn_stopped")
         ephemeral = False
         ephemeral_gate = None
         tracked_ephemeral_key = ""
@@ -228,7 +238,10 @@ class ToolBridge:
                         if session_id and session_id in self.active_turns:
                             raise HarnessError("busy")
                     if session_id and self.runtime is not None:
-                        session = self.runtime.harness_store.get_session(session_id)
+                        session = (
+                            self.runtime.harness_store.resolve_session_by_dsh_id(session_id)
+                            or self.runtime.harness_store.get_session(session_id)
+                        )
                     editor, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id, session)
                     if editor is None:
                         raise HarnessError("busy")
@@ -238,19 +251,20 @@ class ToolBridge:
                         raise HarnessError("busy")
                     editor, emit, _ = active
 
-                missing_composer = False
-                if ephemeral and session_id:
+                eff_composer_key = session["key"] if session else session_id
+                missing_composer = bool(getattr(editor, "missing_composer", False))
+                if ephemeral and eff_composer_key:
                     with editor.lock:
                         has_run_id = bool(editor.run_id)
                     if not has_run_id:
-                        snapshot = read_composer(self.runtime.harness_store, session_id)
+                        snapshot = read_composer(self.runtime.harness_store, eff_composer_key)
                         with editor.lock:
                             if snapshot:
                                 editor.workspace, editor.composer = snapshot["mode"], snapshot
                             else:
                                 editor.workspace = session["workspace"] if session else "workflow"
                                 editor.composer = None
-                                missing_composer = session_id.startswith("cr_") or editor.workspace in ("image", "video")
+                                missing_composer = eff_composer_key.startswith("cr_") or editor.workspace in ("image", "video")
                             editor.composer_patch = None
                 if path == "/context":
                     return editor.context()
@@ -280,9 +294,9 @@ class ToolBridge:
                             prev_run_request = copy.deepcopy(editor.run_request)
                             prev_mask_editor = copy.deepcopy(editor.mask_editor)
                         if (
-                            ephemeral and name == "studio_generation"
+                            (ephemeral or missing_composer) and name == "studio_generation"
                             and isinstance(args, dict) and args.get("op") == "edit_composer"
-                            and (missing_composer or not session_id)
+                            and (missing_composer or not eff_composer_key)
                         ):
                             raise invalid_argument(
                                 "此会话尚未同步创作台草稿",
@@ -293,11 +307,11 @@ class ToolBridge:
                         value = editor.call(name, args, cancel=cancel)
                         if missing_composer and name == "studio_read_context":
                             value["hint"] = "在图片或视频创作台打开此会话以同步提示词"
-                            if not session:
+                            if ephemeral and not session:
                                 value["workspace"] = None
                         if ephemeral and tool_stages_composer(name, args) and isinstance(value, dict) and "composer_patch" in value:
                             try:
-                                staged_rev = stage_composer(self.runtime.harness_store, session_id, value["composer_patch"])
+                                staged_rev = stage_composer(self.runtime.harness_store, eff_composer_key, value["composer_patch"])
                             except HarnessError as exc:
                                 if name == "studio_references" and exc.code == "revision_conflict":
                                     sync_keys = sorted((value["composer_patch"].get("changes") or {}).keys())
@@ -324,12 +338,12 @@ class ToolBridge:
                                 events.publish(
                                     "composer",
                                     {
-                                        "session_key": session_id,
+                                        "session_key": eff_composer_key,
                                         "workspace": value["composer_patch"].get("workspace"),
                                         "revision": staged_rev,
                                         "patch": {**value["composer_patch"], "revision": staged_rev},
                                     },
-                                    key=session_id,
+                                    key=eff_composer_key,
                                 )
                         flushed_saved, flushed_conflict, flushed_err, flushed_rev, invalidated_steps = (False, False, None, None, [])
                         if tool_flushes_workflow_edits(name, args):

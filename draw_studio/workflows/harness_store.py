@@ -310,6 +310,10 @@ class HarnessStore:
                 "background": "INTEGER NOT NULL DEFAULT 0",
                 "dsh_session_id": "TEXT",
             })
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS agent_sessions_dsh_id "
+                "ON agent_sessions (dsh_session_id)"
+            )
             self._ensure_columns("operations", {
                 "cancel_reason": "TEXT",
                 "retry_once": "INTEGER NOT NULL DEFAULT 0",
@@ -967,6 +971,23 @@ class HarnessStore:
             row = db.execute("SELECT dsh_session_id FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         dsh_id = row["dsh_session_id"] if row is not None else None
         return dsh_id if isinstance(dsh_id, str) and dsh_id else key
+
+    def resolve_session_by_dsh_id(self, dsh_session_id: str) -> dict | None:
+        """Resolve the Studio session bound to host `dsh_session_id`, preferring explicit `dsh_session_id` over `key`."""
+        clean = str(dsh_session_id or "").strip()
+        if not clean:
+            return None
+        with self.transaction() as db:
+            row = db.execute(
+                """SELECT * FROM agent_sessions
+                   WHERE dsh_session_id = ?
+                      OR (key = ? AND (dsh_session_id IS NULL OR dsh_session_id = ''))
+                   ORDER BY CASE WHEN dsh_session_id = ? THEN 0 ELSE 1 END,
+                            active DESC, updated_at DESC
+                   LIMIT 1""",
+                (clean, clean, clean),
+            ).fetchone()
+        return self._session_dict(row) if row is not None else None
 
     def dsh_session_ids_for_scope(self, scope: str) -> list[str]:
         """Return every host DSH session ID bound to `scope` via `scope` or `run_id`."""
