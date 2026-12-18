@@ -637,8 +637,63 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
     assert.equal(mdMod.safeStudioMediaUrl('/api/rounds/001\x00.png'), undefined)
     assert.equal(mdMod.safeStudioMediaUrl('javascript:alert(1)'), undefined)
 
-    // Structured commandBubbleParts never misclassifies leading-slash file paths like /workspace/a.png
+    // UPDATE_PROPOSAL also attaches late proposals matched via proposal_ids[]
+    let stPid = {
+      ...reducerMod.INITIAL_AGENT_STATE,
+      exchanges: [{
+        id: 'turn-pid', user: 'rewrite', answer: 'camera tracks', tools: [], state: 'done',
+        proposal_ids: ['pr_late'], proposals: [],
+      }],
+    }
+    stPid = reducerMod.agentReducer(stPid, {
+      type: 'UPDATE_PROPOSAL',
+      proposal: {
+        proposal_id: 'pr_late', scope_key: 'wr_1', kind: 'shots', run_id: 'wr_1', step_id: 'script',
+        target: { shot_ids: ['sh_1'], field: 'keyframe_prompt', instruction: 'i', reference_round_ids: [], conflicts: [] },
+        readset: [], writeset: [], before: [], after: [], references_used: [], model: 'm',
+        status: 'pending', undo_id: null, created_at: 1, expires_at: 9999999999,
+      },
+    })
+    assert.equal(stPid.exchanges[0].proposals?.some(p => p.proposal_id === 'pr_late'), true, 'UPDATE_PROPOSAL must attach proposals referenced by proposal_ids[]')
+
+    // isStaleWorkflowRun / pickFresherWorkflowRun never regress strictly monotonic log_count across start/pause handoffs
+    queueMod.forgetSseWorkflowRun()
+    const startedRun = makeRun({ id: 'wr_race', status: 'running', log_count: 1, updated_at: 100, editor_revision: 'rev_a' })
+    const pausedRun = makeRun({ id: 'wr_race', status: 'paused', log_count: 4, updated_at: 100, editor_revision: 'rev_b' })
+    assert.equal(queueMod.isStaleWorkflowRun(startedRun, pausedRun), true)
+    assert.equal(queueMod.isStaleWorkflowRun(pausedRun, startedRun), false)
+    queueMod.rememberSseWorkflowRun(pausedRun)
+    assert.equal(queueMod.pickFresherWorkflowRun(startedRun).status, 'paused')
+    queueMod.forgetSseWorkflowRun('wr_race')
+
+    // preprocessMarkdownTables normalizes spaced separators, escapes pipes in code spans, and leaves fences intact
+    const preprocessed = mdMod.preprocessMarkdownTables([
+      '使用 ```inline``` 不影响：',
+      '| 段 | `mode | opt` |',
+      '| : --- : | ---: |',
+      '| seg1 | `fast | quality` |',
+      '',
+      '```md',
+      '| raw | `a | b` |',
+      '| : --- : | --- |',
+      '```',
+    ].join('\n'))
+    assert.match(preprocessed, /\| :---: \| ---: \|/)
+    assert.match(preprocessed, /`mode \\\| opt`/)
+    assert.match(preprocessed, /`fast \\\| quality`/)
+    assert.match(preprocessed, /\| raw \| `a \| b` \|/)
+
+    // mergeHistory preserves fresher SSE deltas when an older in-flight GET /timeline snapshot resolves after stream drop
     const histMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentHistory.ts')
+    const mergedWorking = histMod.mergeHistory(
+      [{ id: 't_drop', user: '先做 seg6', answer: '', tools: [], blocks: [], state: 'working' }],
+      [{ id: 't_drop', user: '先做 seg6', answer: '正在提交 seg6', tools: [], blocks: [{ type: 'text', text: '正在提交 seg6' }], state: 'working', fresh: false }],
+      true,
+    )
+    assert.equal(mergedWorking[0].answer, '正在提交 seg6')
+    assert.equal(mergedWorking[0].blocks?.[0]?.text, '正在提交 seg6')
+
+    // Structured commandBubbleParts never misclassifies leading-slash file paths like /workspace/a.png
     assert.equal(histMod.commandBubbleParts('/workspace/a.png', undefined), null)
     assert.equal(histMod.commandBubbleParts('/api/rounds/001', null), null)
     assert.deepEqual(

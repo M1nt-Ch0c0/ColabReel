@@ -487,6 +487,7 @@ def test_paused_auto_expand_live_progress_draft_auto_open_and_grab_status():
              patch.object(rt.studio, "snapshot", side_effect=snapshot_with_jobs), \
              patch.object(rt.workflows, "_run_step", side_effect=slow_video):
             try:
+                rt.publish_studio()
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".compute-state"), "正在抢卡 · A100 (1/3)"))
                 driver.find_element(By.XPATH, "//div[contains(@class,'run-head')]//button[contains(.,'继续')]").click()
                 assert entered.wait(8)
@@ -497,6 +498,7 @@ def test_paused_auto_expand_live_progress_draft_auto_open_and_grab_status():
                 assert "99%" not in driver.find_element(By.CSS_SELECTOR, '.graph-node[data-step-id="clips"]').text
                 # Once matching_job reports progress, UI surfaces its progress cleanly
                 matching_job["progress"] = {"label": "H3 去噪", "pct": 71, "detail": "17/24", "rate": "1.2s/it"}
+                rt.publish_studio()
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-title"), "H3 去噪 71% · 17/24 · 1.2s/it"))
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".step.s-running .step-live-progress"), "H3 去噪 71% · 17/24 · 1.2s/it"))
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, '.graph-node[data-step-id="clips"] .graph-progress'), "H3 去噪 71% · 17/24 · 1.2s/it"))

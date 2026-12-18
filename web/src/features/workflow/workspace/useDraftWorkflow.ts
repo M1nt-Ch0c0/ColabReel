@@ -10,7 +10,7 @@ import { snapshotFingerprint } from '../agent/agentTypes'
 import type { AgentBinding } from '../WorkflowAgent'
 import type { DraftFiles } from '../WorkflowAssets'
 import { newNode, removeNode } from '../workflowGraph'
-import { getRunCoordinator, notifyCoordinator } from './useRunSaveQueue'
+import { getRunCoordinator, notifyCoordinator, pickFresherWorkflowRun } from './useRunSaveQueue'
 import type { CarriedChat, OpenRunOptions, PendingRunAction, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
 
 function canonicalJson(value: unknown): string {
@@ -501,7 +501,7 @@ export function useDraftWorkflow(
       }
 
       await loadWf()
-      if (!commitDraftRun(draftGen, finalRun)) return
+      if (!commitDraftRun(draftGen, pickFresherWorkflowRun(finalRun))) return
       if (!execute) {
         toast(C.toast.saved, 'ok')
         return

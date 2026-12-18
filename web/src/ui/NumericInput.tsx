@@ -15,6 +15,7 @@ export interface NumericInputProps
   emptyValue?: number
   preserveOnEmpty?: boolean
   onCommit: (value: number | undefined) => void
+  onValidChange?: (value: number) => void
 }
 
 function formatCommitted(value: number | undefined): string {
@@ -152,6 +153,7 @@ export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(func
     emptyValue,
     preserveOnEmpty = false,
     onCommit,
+    onValidChange,
     onFocus,
     onBlur,
     onKeyDown,
@@ -236,6 +238,22 @@ export const NumericInput = forwardRef<HTMLInputElement, NumericInputProps>(func
         const nextText = e.target.value
         dirtyRef.current = nextText !== baseText
         setDraft(nextText)
+        if (onValidChange) {
+          const trimmed = nextText.trim()
+          if (trimmed) {
+            const parsed = Number(trimmed)
+            if (Number.isFinite(parsed)) {
+              const normalized = normalizeValue(parsed, {
+                min,
+                max,
+                snapStep: activeSnapStep,
+                precision,
+                integer,
+              })
+              if (normalized !== value) onValidChange(normalized)
+            }
+          }
+        }
       }}
       onFocus={e => {
         setFocused(true)

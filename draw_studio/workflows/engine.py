@@ -440,60 +440,67 @@ class WorkflowEngine:
         if_revision: str | None = None,
         clear_checkpoint: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
-            if self._closing:
-                raise StateConflict("服务正在关闭，无法启动工作流")
-            if self._active_run_id and self._active_thread and self._active_thread.is_alive():
-                if if_revision is not None and self._active_run_id == run_id:
-                    raise HarnessError("running_locked")
-                raise StateConflict(f"已有工作流正在执行（{self._active_run_id}），请等待或先终止")
-            run = self._read_run_locked(run_id)
-            if if_revision is not None:
-                self._check_revision_locked(run_id, run, if_revision)
-            if not run:
-                raise RunNotFound("运行记录不存在")
-            previous_run = copy.deepcopy(run)
-            graph, scope, action = plan_run_start(
-                run,
-                from_step_id=from_step_id,
-                single_step=single_step,
-                draft_only=draft_only,
-                clear_checkpoint=clear_checkpoint,
-            )
-            if clear_checkpoint:
-                find_job = getattr(self.studio, "find_job", None)
-                if callable(find_job):
-                    for sid in scope:
-                        prev_jobs = (previous_run.get("step_states", {}).get(sid) or {}).get("scene_jobs")
-                        if not isinstance(prev_jobs, dict):
-                            continue
-                        for entry in prev_jobs.values():
-                            jid = str((entry or {}).get("job_id") or "").strip() if isinstance(entry, dict) else ""
-                            if not jid:
+        started_gate = threading.Event()
+        started_thread = False
+        try:
+            with self._lock:
+                if self._closing:
+                    raise StateConflict("服务正在关闭，无法启动工作流")
+                if self._active_run_id and self._active_thread and self._active_thread.is_alive():
+                    if if_revision is not None and self._active_run_id == run_id:
+                        raise HarnessError("running_locked")
+                    raise StateConflict(f"已有工作流正在执行（{self._active_run_id}），请等待或先终止")
+                run = self._read_run_locked(run_id)
+                if if_revision is not None:
+                    self._check_revision_locked(run_id, run, if_revision)
+                if not run:
+                    raise RunNotFound("运行记录不存在")
+                previous_run = copy.deepcopy(run)
+                graph, scope, action = plan_run_start(
+                    run,
+                    from_step_id=from_step_id,
+                    single_step=single_step,
+                    draft_only=draft_only,
+                    clear_checkpoint=clear_checkpoint,
+                )
+                if clear_checkpoint:
+                    find_job = getattr(self.studio, "find_job", None)
+                    if callable(find_job):
+                        for sid in scope:
+                            prev_jobs = (previous_run.get("step_states", {}).get(sid) or {}).get("scene_jobs")
+                            if not isinstance(prev_jobs, dict):
                                 continue
-                            job = find_job(jid)
-                            if isinstance(job, dict) and job.get("status") in {"queued", "running"}:
-                                raise StateConflict("该步骤仍有排队或运行中的 GPU 任务，请先等待或取消后再重新生成全部")
-            self._append_log_locked(run, action)
-            self._write_run_locked(run)
-            self._active_run_id = run_id
-            self._cancel_event.clear()
-            self._pending_checkpoints = []
-            t = threading.Thread(target=self._execute_run_loop, args=(run_id, graph, scope), daemon=True)
-            self._active_thread = t
-            try:
-                t.start()
-            except BaseException:
-                self._active_run_id = None
-                self._active_thread = None
+                            for entry in prev_jobs.values():
+                                jid = str((entry or {}).get("job_id") or "").strip() if isinstance(entry, dict) else ""
+                                if not jid:
+                                    continue
+                                job = find_job(jid)
+                                if isinstance(job, dict) and job.get("status") in {"queued", "running"}:
+                                    raise StateConflict("该步骤仍有排队或运行中的 GPU 任务，请先等待或取消后再重新生成全部")
+                self._append_log_locked(run, action)
+                self._write_run_locked(run)
                 try:
-                    self._write_run_locked(previous_run)
-                except OSError:
-                    pass
-                raise
-            run["assets"] = self._repo.list_assets(run_id)
-            snap = copy.deepcopy(run)
-        self._notify_run(run_id, snap)
+                    run["assets"] = self._repo.list_assets(run_id)
+                    snap = copy.deepcopy(run)
+                    self._active_run_id = run_id
+                    self._cancel_event.clear()
+                    self._pending_checkpoints = []
+                    t = threading.Thread(target=self._execute_run_loop, args=(run_id, graph, scope, started_gate), daemon=True)
+                    self._active_thread = t
+                    t.start()
+                    started_thread = True
+                except BaseException:
+                    self._active_run_id = None
+                    self._active_thread = None
+                    try:
+                        self._write_run_locked(previous_run)
+                    except OSError:
+                        pass
+                    raise
+            self._notify_run(run_id, snap)
+        finally:
+            if started_thread:
+                started_gate.set()
         return snap
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
@@ -651,9 +658,17 @@ class WorkflowEngine:
             return
         self._append_log_locked(run, message)
 
-    def _execute_run_loop(self, run_id: str, graph: WorkflowGraph, scope: set[str]) -> None:
+    def _execute_run_loop(
+        self,
+        run_id: str,
+        graph: WorkflowGraph,
+        scope: set[str],
+        started_gate: threading.Event | None = None,
+    ) -> None:
         in_flight: dict[Future, dict[str, Any]] = {}
         try:
+            if started_gate is not None:
+                started_gate.wait()
             with ThreadPoolExecutor(max_workers=max(1, len(scope)), thread_name_prefix="workflow") as pool:
                 while True:
                     snap: dict[str, Any] | None = None

@@ -77,6 +77,8 @@ def record_grab_attempt(studio, gpu: str, round_number: int, route: str) -> None
             rounds = int(studio._grab_progress.get("rounds") or 0)
     if rounds and hasattr(studio.colab, "set_grab_state"):
         studio.colab.set_grab_state(grabbing=True, gpu=gpu, round=round_number, rounds=rounds, route=route)
+    if rounds and hasattr(studio, "notify_state_changed"):
+        studio.notify_state_changed()
 
 
 def grab_card(studio, gpu_pool: list[str], poll_rounds: int, poll_all_proxies: bool) -> None:

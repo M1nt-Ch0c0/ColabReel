@@ -8,6 +8,8 @@ import { operationActive, operationNeedsAttention, operationReconciling } from '
 import { exchangeOperationIds, reconcileOperations } from './agentHistory'
 import type { Exchange, PreviewState } from './agentTypes'
 
+const RECONCILE_BACKOFF = [1500, 3000, 6000, 12000] as const
+
 interface UseAgentOperationsArgs {
   activeKey: string
   scopeKey: string
@@ -101,7 +103,6 @@ export function useAgentOperations({
     if (!activeKey || resolvedScope !== scopeKey) return
     const req = ++fetchSeqRef.current
     const ver = operationVersion.current
-    setSyncStalled(false)
     try {
       const result = await api.wf.operations(activeKey)
       if (req !== fetchSeqRef.current) return
@@ -111,17 +112,52 @@ export function useAgentOperations({
         return
       }
       rememberOperations(result.operations, true, result.revision, true)
-      setSyncStalled(result.operations.some(operationReconciling))
+      if (!result.operations.some(operationReconciling)) setSyncStalled(false)
     } catch {
       if (req === fetchSeqRef.current) setSyncStalled(true)
     }
   }, [activeKey, rememberOperations, resolvedScope, scopeKey])
 
-  // One-shot initial load and explicit manual sync / auth transition calibration (no periodic polling).
+  // One-shot initial load and explicit manual sync / auth transition calibration (no steady-state polling).
   useEffect(() => {
     if (!activeKey || resolvedScope !== scopeKey) return
+    setSyncStalled(false)
     void loadOnce()
   }, [activeKey, scopeKey, resolvedScope, colabAuthed, syncNonce, loadOnce])
+
+  // Finite error-recovery backoff only when an 'unknown' operation is visible so the spinner shows while
+  // reconciling and transitions cleanly to the manual refresh button once bounded retries exhaust.
+  const hasReconciling = open && operations.some(operationReconciling)
+  useEffect(() => {
+    if (!hasReconciling || !activeKey || resolvedScope !== scopeKey) {
+      if (!hasReconciling) setSyncStalled(false)
+      return
+    }
+    let active = true
+    let timer = 0
+    let attempt = 0
+    setSyncStalled(false)
+    const schedule = () => {
+      const delay = RECONCILE_BACKOFF[attempt++]
+      if (delay === undefined) {
+        if (active) setSyncStalled(true)
+        return
+      }
+      timer = window.setTimeout(async () => {
+        if (!active) return
+        lastRevisionRef.current = null
+        await loadOnce()
+        if (!active) return
+        if (operationRef.current.some(operationReconciling)) schedule()
+        else setSyncStalled(false)
+      }, delay)
+    }
+    schedule()
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [activeKey, hasReconciling, loadOnce, resolvedScope, scopeKey, syncNonce])
 
   const sseEnabled = !!activeKey && resolvedScope === scopeKey
   useStudioEvent('operation', frame => {
@@ -133,8 +169,15 @@ export function useAgentOperations({
     rememberOperations([op], false, undefined, true)
   }, sseEnabled)
 
+  useStudioEvent('round', () => {
+    if (!operationRef.current.some(operationReconciling)) return
+    lastRevisionRef.current = null
+    void loadOnce()
+  }, sseEnabled && hasReconciling)
+
   useStudioReset(() => {
     lastRevisionRef.current = null
+    setSyncStalled(false)
     void loadOnce()
   }, sseEnabled)
 

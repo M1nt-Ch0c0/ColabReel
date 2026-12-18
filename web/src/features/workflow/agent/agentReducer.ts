@@ -253,8 +253,9 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
       const pid = action.proposal.proposal_id
       const exchanges = state.exchanges.map(row => {
         const hasProposal = row.proposals?.some(item => item.proposal_id === pid)
+        const hasProposalId = row.proposal_ids?.includes(pid)
         const hasBlockRef = row.blocks?.some(b => b.type === 'proposal' && b.proposal_id === pid)
-        if (!hasProposal && !hasBlockRef) return row
+        if (!hasProposal && !hasProposalId && !hasBlockRef) return row
         changed = true
         return { ...row, proposals: savedProposals([action.proposal], row.proposals) }
       })

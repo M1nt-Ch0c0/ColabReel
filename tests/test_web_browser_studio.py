@@ -195,6 +195,7 @@ def test_reduced_motion_disables_spinner_and_indeterminate_bar_loops():
             assert state["fillRatio"] >= 0.95
 
             running_job["progress"] = {"label": "采样", "pct": 64, "detail": "22/35", "rate": ""}
+            rt.publish_studio()
             wait.until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".progress .bar.indet"))
             pct_width = driver.execute_script("return document.querySelector('.progress .bar i').style.width")
             assert pct_width == "64%"
@@ -545,6 +546,7 @@ def test_studio_ui_wave2_polish():
         canceled_ids = []
         with patch.object(rt.studio, "snapshot", side_effect=bg_snapshot), \
              patch.object(rt.studio, "cancel_job", side_effect=lambda jid: canceled_ids.append(jid) or True):
+            rt.publish_studio()
             wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".stage-bg-jobs")))
             bg = driver.find_element(By.CSS_SELECTOR, ".stage-bg-jobs")
             assert "后台运行中的任务" in bg.text
@@ -559,6 +561,7 @@ def test_studio_ui_wave2_polish():
 
             # Standalone studio job in background strip requires confirmation before canceling
             active_job["job"] = studio_job
+            rt.publish_studio()
             wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".stage-bg-jobs .btn.danger")))
             driver.find_element(By.CSS_SELECTOR, ".stage-bg-jobs .btn.danger").click()
             wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".confirm-body")))
@@ -572,6 +575,7 @@ def test_studio_ui_wave2_polish():
 
             # Clicking 前往工作流 on a workflow job jumps to the workflow workspace
             active_job["job"] = wf_job
+            rt.publish_studio()
             go_wf = wait.until(EC.element_to_be_clickable((By.XPATH, "//section[contains(@class,'stage-bg-jobs')]//button[contains(., '前往工作流')]")))
             go_wf.click()
             wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".wf-main .run-head")))

@@ -8,7 +8,7 @@ import type { AgentBinding } from '../WorkflowAgent'
 import type { RunAction } from '../WorkflowAssets'
 import { LEGACY_PORTS, LEGACY_TEMPLATE_FIELDS, newNode, removeNode, validateWorkflowGraph } from '../workflowGraph'
 import {
-  applyRunCoordinatorOverlays, getRunCoordinator, notifyCoordinator, resumeCoordinatorQueue,
+  applyRunCoordinatorOverlays, getRunCoordinator, isStaleWorkflowRun, notifyCoordinator, resumeCoordinatorQueue,
   scheduleCoordinator, serializeCoordinatorWrite, subscribeRunCoordinator, useRunSaveQueue,
   type RunCoordinator,
 } from './useRunSaveQueue'
@@ -1198,10 +1198,13 @@ export function useRunEditor(
     try {
       if (!running && !(await queue.flush())) return
       const r = await fn()
-      const entry = getRunCoordinator(run.id)
-      if (r.run.editor_revision) entry.acknowledgedRevision = r.run.editor_revision
-      entry.baseSnapshot = { topic: r.run.topic, workflow: r.run.workflow }
-      if (useStore.getState().wfRun?.id === run.id) setRun(r.run)
+      const liveRun = useStore.getState().wfRun
+      if (liveRun?.id === run.id && !isStaleWorkflowRun(r.run, liveRun)) {
+        const entry = getRunCoordinator(run.id)
+        if (r.run.editor_revision) entry.acknowledgedRevision = r.run.editor_revision
+        entry.baseSnapshot = { topic: r.run.topic, workflow: r.run.workflow }
+        setRun(r.run)
+      }
       await loadWf()
       if (msg) toast(msg, 'ok')
     } catch (e) {
