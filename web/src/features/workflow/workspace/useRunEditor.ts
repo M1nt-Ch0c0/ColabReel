@@ -1198,11 +1198,13 @@ export function useRunEditor(
     try {
       if (!running && !(await queue.flush())) return
       const r = await fn()
-      const entry = getRunCoordinator(run.id)
-      if (r.run.editor_revision) entry.acknowledgedRevision = r.run.editor_revision
-      entry.baseSnapshot = { topic: r.run.topic, workflow: r.run.workflow }
       const liveRun = useStore.getState().wfRun
-      if (liveRun?.id === run.id && !isStaleWorkflowRun(r.run, liveRun)) setRun(r.run)
+      if (liveRun?.id === run.id && !isStaleWorkflowRun(r.run, liveRun)) {
+        const entry = getRunCoordinator(run.id)
+        if (r.run.editor_revision) entry.acknowledgedRevision = r.run.editor_revision
+        entry.baseSnapshot = { topic: r.run.topic, workflow: r.run.workflow }
+        setRun(r.run)
+      }
       await loadWf()
       if (msg) toast(msg, 'ok')
     } catch (e) {

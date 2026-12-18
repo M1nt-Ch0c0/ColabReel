@@ -315,3 +315,47 @@ def test_graceful_uvicorn_shutdown_with_active_sse_subscriber(tmp_path: Path):
                 server_thread.join(timeout=3.0)
                 client_thread.join(timeout=2.0)
 
+
+def test_start_run_started_gate_never_blocks_on_exception(tmp_path: Path):
+    import pytest
+    from draw_studio.runtime import Runtime
+
+    secret = tmp_path / "secret.env"
+    secret.write_text("password=gate-pass\ntoken=gate-token\n", encoding="utf-8")
+    with patch.dict("os.environ", {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}):
+        rt = Runtime.open(tmp_path)
+    try:
+        engine = rt.workflows
+        run = engine.create_run({"workflow": {"name": "gate-safety", "steps": [{"id": "s1", "type": "asset_input"}]}})
+        rid = run["id"]
+
+        # 1. Error in list_assets BEFORE thread start rolls back state cleanly with no leaked worker.
+        with patch.object(engine._repo, "list_assets", side_effect=OSError("disk error")):
+            with pytest.raises(OSError, match="disk error"):
+                engine.start_run(rid)
+        assert engine._active_run_id is None
+        assert engine._active_thread is None
+        assert engine.get_run(rid)["status"] == "draft"
+
+        # 2. Error in _notify_run AFTER thread start still releases started_gate in finally so worker completes.
+        orig_notify = engine._notify_run
+        called = [0]
+
+        def fail_first_notify(run_id, payload):
+            called[0] += 1
+            if called[0] == 1:
+                raise RuntimeError("boom on start notify")
+            orig_notify(run_id, payload)
+
+        with patch.object(engine, "_notify_run", side_effect=fail_first_notify):
+            with pytest.raises(RuntimeError, match="boom on start notify"):
+                engine.start_run(rid)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and engine.get_run(rid)["status"] == "running":
+            time.sleep(0.05)
+        assert engine.get_run(rid)["status"] == "done"
+        assert engine._active_thread is None or not engine._active_thread.is_alive()
+    finally:
+        rt.shutdown(drain_timeout=3.0)
+
+

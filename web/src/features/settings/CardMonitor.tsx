@@ -159,6 +159,9 @@ function useResources(endpoint: string) {
     const stillHeld = snap.colab.sessions.some(item => item.endpoint === endpoint)
     if (!stillHeld) {
       clearPollTimer()
+      controllerRef.current?.abort()
+      controllerRef.current = null
+      if (!disposedRef.current) setRefreshing(false)
       setLastOnline(null)
       setReport(prev => (prev ? { ...prev, state: snap.colab.authed ? 'released' : 'not_connected', reading: null } : prev))
       return
