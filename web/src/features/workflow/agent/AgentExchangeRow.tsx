@@ -159,7 +159,10 @@ export function AgentExchangeRow({
   const remainingOperations = ownedOperations.filter(op => !blockOperationIds.has(op.operation_id))
 
   return (
-    <div className="agent-exchange">
+    <div className="agent-exchange" data-origin={item.origin ?? undefined}>
+      {(item.origin === 'goal' || item.origin === 'host') && (
+        <span className="agent-origin">{chat.origin[item.origin]}</span>
+      )}
       <motion.div
         className="agent-user"
         data-user-content=""

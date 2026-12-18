@@ -9,18 +9,18 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 | 模块 | 负责的状态和操作 |
 |---|---|
 | `application.py`、`runtime.py` | 应用工厂装配路由与统一错误处理（`ErrorEnvelope`）。进入运行生命周期时取得数据卷锁、加载凭据、恢复队列并启动清理/GC 线程，退出时按顺序排空对话与执行器再关闭 SQLite。 |
-| `api/` | HTTP 层处理 Cookie / Bearer 鉴权、登录限流、请求大小、FD 安全媒体响应及强类型请求/响应模型（`api/error_models.py`、`api/errors.py`、`api/requests/{generation,library,workflows}.py`、`api/responses.py`）。提交生成任务和启动工作流均返回 202。 |
+| `api/` | HTTP 层处理 Cookie / Bearer 鉴权、登录限流、请求大小、FD 安全媒体响应及强类型请求/响应模型（`api/error_models.py`、`api/errors.py`、`api/requests/{generation,library,workflows}.py`、`api/responses.py`）。提交生成任务、启动工作流与提交助手对话（`POST /api/workflows/agent/turn`）均返回 202。 |
 | `network/` | `routes.py`、`transport.py` 与 `public_fetch.py` 提供无 `os.environ` 写入的逐请求代理路由和 DNS 固定防 SSRF 抓取。 |
 | `generation/` | `catalog.py`（派生自 `colab/model_registry.py`）提供模型、预设与限制，`hf_links.py` 与 `parameters.py` 负责唯一的 HF 链接解析与参数归一化，`studio.py` 作为薄门面协调 `preferences`、`references`、`queue_state`、`allocation`、`job_execution`、`prompt_service`、`worker_bundle` 协作模块。 |
 | `colab/` | `model_registry.py` 定义模型唯一事实源，`client.py`、`jupyter_transport.py`、`resources.py` 在宿主机通过显式代理通道申请 GPU、访问 Jupyter 和传输文件。`__init__.py:worker_modules_for()` 统一维护上传至远端的 `worker.py`、`worker_*.py`、H3 v2（`memory_planner`、`h3_execution`、`h3_runner`、`h3_telemetry`）与 `image_offload`/`qwen_image` 清单。 |
-| `workflows/` | `definitions.py` 与 `graph.py` 定义步骤目录、端口与模板；`engine.py` 委托 `run_repository.py` 与 `steps/*` 负责运行、人工审核与恢复；`agent_tools.py` 委托 `tool_schema.py`、`editor_mutations.py`、`watch.py` 暴露注册工具；`dsh_daemon.py`、`copilot.py`、`operation_service.py`、`harness_store.py` 承载反向 WebSocket 助手端桥接与操作账本。H3 提示词指南随包放在 `draw_studio/workflows/prompts/h3/references/`。 |
+| `workflows/` | `definitions.py` 与 `graph.py` 定义步骤目录、端口与模板；`engine.py` 委托 `run_repository.py` 与 `steps/*` 负责运行、人工审核与恢复；`agent_tools.py` 委托 `tool_schema.py`、`editor_mutations.py`、`watch.py` 暴露注册工具；`dsh_daemon.py`、`copilot.py`、`operation_service.py`、`harness_store.py` 承载反向 WebSocket 助手端桥接、双向会话事件投影（含 `/goal` 多轮自动续跑与桌面端直连会话）与操作账本。H3 提示词指南随包放在 `draw_studio/workflows/prompts/h3/references/`。 |
 | `gallery.py`、`events.py` | `Store` 管理作品文件、回收站与 `latest.*` 原子替换；`events.py`（`EventBus`）与 `api/events.py`（`GET /api/events`）提供带断点补发与越界重置的统一 SSE 推送通道。 |
 
 ### 核心运行架构要点
 
 | 项目 | 实现及验收入口 |
 |---|---|
-| G1 纯助手端模型路由 | 所有提示词改写（`POST /api/prompt`）、工作流 LLM 节点与对话助手统一经已连接的助手端（`DshBridge` 反向 WebSocket，`min_plugin_version = 1.4.0`）路由模型与能力，已永久移除 `draw_studio/llm.py` 及 `/api/llm*`。 |
+| G1 纯助手端模型路由 | 所有提示词改写（`POST /api/prompt`）、工作流 LLM 节点与对话助手统一经已连接的助手端（`DshBridge` 反向 WebSocket，`min_plugin_version = 1.5.0`）路由模型与能力，已永久移除 `draw_studio/llm.py` 及 `/api/llm*`。 |
 | G2 静态页面 | `GET /` 公开提供 `web/dist/index.html`，HTML 使用 `no-store`，`/assets/` 下的指纹资源可缓存一年。静态目录限定在构建产物内。旧兼容页面（`/legacy`、`/login`、`/logout`）与 `legacy_ui.py` 已永久移除，全部返回 404。 |
 | G3 JSON 会话与 SSE | 首页请求受保护配置得到 401 后显示 `#login`（保留 `?monitor=` 深链）。React 调用 `POST /api/login` 和 `POST /api/logout`，每 IP 10 分钟 8 次失败触发 429 限流；登录后通过单一 `GET /api/events` 接收实时状态推送。 |
 | G4 暂停可见 | `GET /api/status` 的 `workflow_active` 优先显示执行中的实例，然后显示最近更新的暂停实例。顶栏显示“待审核”和完成步数。`/healthz` 的 `busy` 覆盖运行中任务、队列、工作流、释放中的算力与活跃助手回合。 |

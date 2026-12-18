@@ -1,11 +1,11 @@
 // 唯一的网络出口。组件只调用 api.xxx()，不直接 fetch，全部走同源 /api/*。
 import type { components, paths } from './schema'
-import type {
-  AgentDoneEvent,
-  AgentEvent,
-  AgentSettingsPatch,
-  AgentTurnBody,
-  AnswerAgentQuestion,
+import {
+  toWorkflowDraftWire,
+  type AgentSettingsPatch,
+  type AgentTurnAccepted,
+  type AgentTurnBody,
+  type AnswerAgentQuestion,
   CleanupBody,
   ComfyPresetBody,
   ComposerPatch,
@@ -330,77 +330,6 @@ export function mediaUrl<P extends GetRoute>(
   return buildUrl(route, opts.path, opts.query)
 }
 
-function isAgentEventFrame(value: unknown): value is AgentEvent {
-  return !!value && typeof value === 'object' && !Array.isArray(value)
-    && typeof (value as { type?: unknown }).type === 'string'
-}
-
-async function ndjsonTurn(
-  body: AgentTurnBody,
-  signal: AbortSignal,
-  receive: (event: AgentEvent) => void,
-): Promise<AgentDoneEvent> {
-  const relPath = buildUrl('/api/workflows/agent/turn')
-  function consume(event: AgentEvent): AgentDoneEvent | undefined {
-    if (event.type === 'error') {
-      receive(event)
-      throw new ApiError(200, event.message, event.code, event.reason ? { reason: event.reason } : {})
-    }
-    receive(event)
-    if (event.type === 'done') return event
-    return undefined
-  }
-  let res: Response
-  try {
-    res = await fetch(BASE + relPath, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    })
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err
-    throw new TransportError(0, err instanceof Error ? err.message : '网络请求失败', err)
-  }
-  if (res.status === 401) redirectToLoginOn401(relPath)
-  if (!res.ok) {
-    const payload = await res.json().catch(() => null)
-    throw toApiError(res.status, payload)
-  }
-  if (!res.body || !res.headers.get('Content-Type')?.includes('application/x-ndjson')) {
-    throw new TransportError(res.status, 'Expected NDJSON')
-  }
-  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
-  let buffer = ''
-  try {
-    while (true) {
-      const chunk = await reader.read()
-      if (!chunk.done) buffer += chunk.value
-      const lines = buffer.split('\n')
-      buffer = chunk.done ? '' : (lines.pop() ?? '')
-      for (const line of lines) {
-        if (!line.trim()) continue
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(line)
-        } catch (err) {
-          throw new TransportError(res.status, 'Invalid NDJSON event', err)
-        }
-        if (!isAgentEventFrame(parsed)) {
-          throw new TransportError(res.status, 'Invalid NDJSON event payload')
-        }
-        const done = consume(parsed)
-        if (done) return done
-      }
-      if (chunk.done) break
-    }
-  } finally {
-    await reader.cancel().catch(() => {})
-  }
-  throw new TransportError(0, 'The stream ended before a result')
-}
-
 export type ComposerSyncResponse = Omit<S['ComposerSyncResult'], 'patch'> & {
   patch?: ComposerPatch & { revision: string }
 }
@@ -545,7 +474,14 @@ export const api = {
   },
 
   wf: {
-    agentTurn: ndjsonTurn,
+    agentTurn: (body: AgentTurnBody, signal?: AbortSignal) =>
+      json('post', '/api/workflows/agent/turn', {
+        body: {
+          ...body,
+          ...(body.workflow ? { workflow: toWorkflowDraftWire(body.workflow) } : {}),
+        } as S['AgentTurn'],
+        signal,
+      }) as Promise<AgentTurnAccepted>,
     syncComposer: (key: string, body: ComposerSync) =>
       json('post', '/api/workflows/agent/conversations/{key}/composer', {
         path: { key },

@@ -146,6 +146,8 @@ export type DshHostApproval = S['DshHostApproval']
 export type DshStatus = S['DshStatus']
 export type DshCommandItem = S['DshCommandItem']
 export type AgentCommandCall = S['AgentCommandCall']
+export type AgentExchangeOrigin = NonNullable<S['TimelineExchange']['origin']>
+export type AgentTurnAccepted = Omit<S['AgentTurnAccepted'], 'ok'> & { ok: true }
 export type AgentSession = S['AgentSession']
 export type CreateSessionBody = S['AgentSessionCreate']
 export type Shot = S['Shot']
@@ -398,11 +400,12 @@ export type AgentBlock =
   | { type: 'proposal'; proposal_id: string }
   | { type: 'operation'; operation_id: string }
 
-export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'blocks' | 'editor' | 'run_request'> & {
+export type SavedAgentExchange = Omit<S['TimelineExchange'], 'tools' | 'blocks' | 'editor' | 'run_request' | 'origin'> & {
   tools: AgentTool[]
   blocks?: AgentBlock[]
   editor?: EditorSnapshot | null
   run_request?: AgentRunRequest | null
+  origin?: AgentExchangeOrigin | null
 }
 
 export type AgentToolEvent = Omit<

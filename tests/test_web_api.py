@@ -130,6 +130,44 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, expected, (method, path, response.status_code, response.text[:160]))
         return response
 
+    def turn_sse(self, body: dict) -> list[dict]:
+        since = self.s.events.seq
+        accepted = self.req("POST", "/api/workflows/agent/turn", json=body, expected=202).json()
+        self.assertTrue(accepted["ok"])
+        turn_id = accepted["turn_id"]
+        out: list[dict] = []
+        with requests.Session() as http:
+            http.trust_env = False
+            with http.get(
+                f"{self.url}/api/events?topics=exchange&since={since}",
+                headers={"Authorization": "Bearer fixture-token"},
+                stream=True,
+                timeout=(5, 30),
+            ) as sse:
+                sse.raise_for_status()
+                data_lines: list[str] = []
+                for raw_line in sse.iter_lines(decode_unicode=True):
+                    if raw_line is None:
+                        continue
+                    if raw_line == "":
+                        if data_lines:
+                            frame = json.loads("\n".join(data_lines))
+                            data_lines = []
+                            payload = frame.get("data") or {}
+                            if frame.get("topic") == "exchange" and payload.get("turn_id") == turn_id:
+                                phase = payload.get("phase")
+                                if phase == "started":
+                                    out.append({"type": "started"})
+                                elif phase == "delta" and isinstance(payload.get("event"), dict):
+                                    out.append(payload["event"])
+                                elif phase in ("done", "error", "stopped") and isinstance(payload.get("result"), dict):
+                                    out.append(payload["result"])
+                                    break
+                        continue
+                    if raw_line.startswith("data:"):
+                        data_lines.append(raw_line[len("data:"):].strip())
+        return out
+
     def test_release_invalidates_an_inflight_held_assignment_list(self):
         lookup, resume = threading.Event(), threading.Event()
         releasing, unassign = threading.Event(), threading.Event()
@@ -205,7 +243,7 @@ class WebTests(unittest.TestCase):
         def upload(data, mime="image/png"):
             return {"name": "frame", "data_url": f"data:{mime};base64," + base64.b64encode(data).decode()}
 
-        def turn(images, message="look", expected=200):
+        def turn_err(images, message="look", expected=400):
             return self.req("POST", prefix + "/turn", expected=expected, json={
                 "workspace": "image", "composer_scope": scope, "message": message, "images": images,
             })
@@ -214,12 +252,14 @@ class WebTests(unittest.TestCase):
             before = self.s.studio.refs_report()
             for images in ([upload(raw, "image/jpeg")], [upload(b"broken")], [upload(raw, "image/svg+xml")],
                            [upload(png((4001, 4200)))], [upload(raw.ljust(3 * 1024 * 1024, b"x"))] * 3):
-                self.assertEqual(turn(images, expected=400).json()["code"], "media_invalid")
+                self.assertEqual(turn_err(images, expected=400).json()["code"], "media_invalid")
             self.assertEqual(self.req("GET", chat + "/timeline").json()["exchanges"], [])
             message = "USE_CREATIVE_TOOL " + json.dumps(["studio_generation", {
                 "op": "submit_image", "idempotency_key": "chat-frame", "spec": {"prompt": "Evening light"},
             }])
-            result = json.loads(turn([upload(raw)], message).content.splitlines()[-1])
+            result = self.turn_sse({
+                "workspace": "image", "composer_scope": scope, "message": message, "images": [upload(raw)],
+            })[-1]
             self.assertEqual(result["operations"][0]["state"], "awaiting_approval")
             self.assertIsNone(result["operations"][0]["items"][0]["job_id"])
             self.assertEqual(self.s.studio.refs_report(), before)
@@ -243,13 +283,16 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.req("GET", prefix + "/masks/" + mask["mask_id"]).json(), mask)
         self.assertEqual(self.req("POST", prefix + "/masks", json={**mask_body, "source_id": "999"}, expected=400).json()["code"], "media_invalid")
 
+        cur_rev = [revision]
+
         def turn(name, args):
-            response = self.req("POST", prefix + "/turn", json={
-                "workspace": "image", "composer_scope": scope, "composer": {"prompt": "Blue light", "revision": revision},
+            events = self.turn_sse({
+                "workspace": "image", "composer_scope": scope, "composer": {"prompt": "Blue light", "revision": cur_rev[0]},
                 "message": "USE_CREATIVE_TOOL " + json.dumps([name, args]),
             })
-            events = [json.loads(line) for line in response.iter_lines()]
             self.assertEqual(events[-1]["type"], "done", events)
+            if events[-1].get("composer_patch_revision"):
+                cur_rev[0] = events[-1]["composer_patch_revision"]
             tool = next(item for item in events if item["type"] == "tool" and item["ok"] is not None)
             self.assertTrue(tool["ok"], events)
             if "op" in args:
@@ -321,11 +364,10 @@ class WebTests(unittest.TestCase):
             return self.req("POST", route, json={"client": client, "workspace": "image", "revision": rev, **extra}).json()
 
         with stateful_model(self.root, runtime=self.s, url=self.url) as (_, host):
-            res = self.req("POST", "/api/workflows/agent/turn", json={
+            done = self.turn_sse({
                 "workspace": "image", "composer_scope": scope, "composer_client": client, "composer": context,
                 "message": 'USE_CREATIVE_TOOL ["studio_read_context",{}]',
-            })
-            done = json.loads(res.content.splitlines()[-1])
+            })[-1]
             self.assertEqual(json.loads(done["message"])["composer"]["prompt"], prompt)
             self.assertEqual(host.tool(scope, "studio_generation", {"op": "prepare"})["parameters"]["prompt"], prompt)
 
@@ -551,14 +593,7 @@ class WebTests(unittest.TestCase):
                 body.update(run_id=run["id"], workflow=run["workflow"], topic=run["topic"])
             else:
                 body.update(draft_id=key, workflow=wf, topic="模板草稿")
-            with requests.Session() as http:
-                http.trust_env = False
-                response = http.post(self.url + "/api/workflows/agent/turn", json=body,
-                                     headers={"Authorization": "Bearer fixture-token"}, timeout=30)
-                response.raise_for_status()
-                self.assertEqual(response.headers["Content-Type"], "application/x-ndjson")
-                self.assertEqual(response.headers["X-Accel-Buffering"], "no")
-                return [json.loads(line) for line in response.iter_lines() if line]
+            return self.turn_sse(body)
 
         def result(events, expected):
             self.assertEqual(events[-1]["type"], "done", events)
@@ -588,7 +623,12 @@ class WebTests(unittest.TestCase):
             with ThreadPoolExecutor(1) as pool:
                 wait = pool.submit(turn, "HOLD_ACTIVE_TURN", "two", run, pending)
                 self.assertTrue(backend.held.wait(12))
-                self.assertEqual(turn("overlap", run=run)[-1]["code"], "busy")
+                self.assert_error_envelope(
+                    self.req("POST", "/api/workflows/agent/turn", json={
+                        "message": "overlap", "run_id": run["id"], "workflow": run["workflow"], "topic": run["topic"],
+                    }, expected=409),
+                    "busy",
+                )
                 other = self.s.workflows.create_run({"workflow": wf, "topic": "另一部作品"})
                 independent = result(turn("other session", run=other), "new")
                 self.assertEqual(independent["pid"], first["pid"])
@@ -672,15 +712,26 @@ class WebTests(unittest.TestCase):
         self.assertEqual(conflict["details"], {"current_revision": editor_revision(saved)})
         self.assertEqual(self.req("GET", run_path).json()["run"]["topic"], "New")
 
-        async def fake_events(editor, *_args, **_kwargs):
-            yield {"type": "done", "workflow": editor.editor["workflow"]}
+        captured_workflows: list[dict] = []
 
-        with patch("draw_studio.api.workflows.turn_events", fake_events), \
+        async def fake_start_turn(editor, *_args, **_kwargs):
+            captured_workflows.append(editor.editor["workflow"])
+            return {
+                "ok": True,
+                "turn_id": "a" * 32,
+                "session_key": "once-" + "b" * 32,
+                "scope": "once-" + "b" * 32,
+                "model": "test",
+            }
+
+        with patch("draw_studio.api.workflows.start_studio_turn", fake_start_turn), \
              patch.object(type(self.s.dsh), "connected", new_callable=PropertyMock, return_value=True), \
              patch.object(self.s.dsh, "has_routable_model", return_value=True):
-            record = self.req("POST", prefix + "/turn", json={**turn, "workflow": {
+            accepted = self.req("POST", prefix + "/turn", json={**turn, "workflow": {
                 "name": "Empty", "steps": [], "default_topic": "Night", "variables": {"look": "film"},
-            }}).json()["workflow"]
+            }}, expected=202).json()
+            self.assertTrue(accepted["ok"])
+            record = captured_workflows[0]
             self.assertEqual((record["default_topic"], record["variables"]), ("Night", {"look": "film"}))
 
     def test_dsh_web_companion_mode_skills_global_plugins_and_rewrite(self):
@@ -692,11 +743,10 @@ class WebTests(unittest.TestCase):
         run = self.s.workflows.create_run({"workflow": wf})
 
         def turn(message):
-            response = self.req("POST", prefix + "/turn", json={
+            events = self.turn_sse({
                 "message": message, "workflow": run["workflow"],
                 "run_id": run["id"], "topic": run["topic"],
             })
-            events = [json.loads(line) for line in response.iter_lines()]
             self.assertEqual(events[-1]["type"], "done", events)
             return events
 
@@ -768,12 +818,11 @@ class WebTests(unittest.TestCase):
             self.assertIn("camera tracks low", routed_rewrite["prompt"])
 
             # Command metadata passthrough, sessions API, and token rotation.
-            cmd_res = self.req("POST", prefix + "/turn", json={
+            cmd_events = self.turn_sse({
                 "message": "PING_CMD", "workflow": run["workflow"], "run_id": run["id"], "topic": run["topic"],
                 "conversation_key": run["id"],
                 "command": {"name": "h3-prompt-writing", "args": "雨夜街口", "source": "skill:colabreel"},
             })
-            cmd_events = [json.loads(line) for line in cmd_res.iter_lines()]
             self.assertEqual(cmd_events[-1]["type"], "done")
             self.assertEqual(backend.commands[-1], {"name": "h3-prompt-writing", "args": "雨夜街口", "source": "skill:colabreel"})
 
@@ -785,11 +834,10 @@ class WebTests(unittest.TestCase):
             }).json()
             self.assertTrue(created_sess["key"].startswith("as_"))
             self.assertTrue(created_sess["active"])
-            extra_turn = self.req("POST", prefix + "/turn", json={
+            extra_events = self.turn_sse({
                 "message": "secondary session check", "workflow": run["workflow"], "run_id": run["id"],
                 "topic": run["topic"], "conversation_key": created_sess["key"],
             })
-            extra_events = [json.loads(line) for line in extra_turn.iter_lines()]
             self.assertEqual(extra_events[-1]["type"], "done", extra_events)
 
             draft_hex = uuid.uuid4().hex
@@ -891,10 +939,11 @@ class WebTests(unittest.TestCase):
         shot = self.req("GET", f"/api/workflows/runs/{run['id']}/shots").json()["shots"][0]
 
         def turn(name, args):
-            response = self.req("POST", prefix + "/turn", json={"message": "USE_CREATIVE_TOOL " + json.dumps([name, args]),
-                                "run_id": run["id"], "selected_step": "script", "selected_shot": shot["shot_id"],
-                                "workflow": run["workflow"], "topic": run["topic"]})
-            events = [json.loads(line) for line in response.iter_lines()]
+            events = self.turn_sse({
+                "message": "USE_CREATIVE_TOOL " + json.dumps([name, args]),
+                "run_id": run["id"], "selected_step": "script", "selected_shot": shot["shot_id"],
+                "workflow": run["workflow"], "topic": run["topic"],
+            })
             self.assertEqual(events[-1]["type"], "done", events)
             events_for_tool = [item for item in events if item["type"] == "tool"]
             calls = 2 if name == "studio_rewrite_prompt" else 1

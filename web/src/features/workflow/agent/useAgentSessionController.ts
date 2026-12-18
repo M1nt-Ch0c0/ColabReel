@@ -8,7 +8,7 @@ import { useAgentSessions } from '../useAgentSessions'
 import { useComposerBridge } from '../useComposerBridge'
 import { normalizeExchangeEditorOutcome } from './agentHistory'
 import type { AgentAction } from './agentReducer'
-import type { AgentBinding, AgentTab, PreviewState } from './agentTypes'
+import type { AgentBinding, AgentTab, DetachedTurn, PreviewState } from './agentTypes'
 
 export interface AgentSessionScopeState {
   sessionsHook: ReturnType<typeof useAgentSessions>
@@ -129,6 +129,7 @@ interface UseAgentSessionActionsArgs {
   triggerTimelineSync: () => void
   requestImmediateScroll: () => void
   handledRemoteEditors: RefObject<Set<string>>
+  turnHandoffsRef: RefObject<Map<string, DetachedTurn>>
   setTab: (tab: AgentTab) => void
   onDismissPopovers: () => void
 }
@@ -136,7 +137,7 @@ interface UseAgentSessionActionsArgs {
 export function useAgentSessionActions({
   scope, scopeKey, binding, open, busy, hasActiveTurn, abortLocalTurn, stop, dispatch,
   input, setInput, clearImages, resetOperations, resetTimelineCursor,
-  triggerTimelineSync, requestImmediateScroll, handledRemoteEditors,
+  triggerTimelineSync, requestImmediateScroll, handledRemoteEditors, turnHandoffsRef,
   setTab, onDismissPopovers,
 }: UseAgentSessionActionsArgs) {
   const toast = useStore(s => s.toast)
@@ -155,6 +156,7 @@ export function useAgentSessionActions({
     if (activeKeyRef.current && saveDraft) {
       drafts.current.set(activeKeyRef.current, inProgressInput)
     }
+    turnHandoffsRef.current.clear()
     dispatch({ type: 'RESET_SESSION' })
     resetOperations()
     resetTimelineCursor()
@@ -169,7 +171,7 @@ export function useAgentSessionActions({
     setInput(saved !== undefined && saved !== '' ? saved : (carryInput ? inProgressInput : (saved ?? '')))
   }, [
     activeKeyRef, dispatch, drafts, onDismissPopovers, requestImmediateScroll, resetOperations,
-    resetTimelineCursor, setActiveKey, setClearConfirm, setHelpNote, setInput, setPreview,
+    resetTimelineCursor, setActiveKey, setClearConfirm, setHelpNote, setInput, setPreview, turnHandoffsRef,
   ])
 
   // Resolve the active session whenever scopeKey changes, on initial mount, or on explicit retry.
@@ -181,6 +183,7 @@ export function useAgentSessionActions({
       sessionTransitioningRef.current = false
       setSessionTransitioning(false)
       abortLocalTurn()
+      turnHandoffsRef.current.clear()
       dispatch({ type: 'RESET_SESSION', clearDetached: true })
       resetOperations()
       resetTimelineCursor()
@@ -198,6 +201,7 @@ export function useAgentSessionActions({
     setScopeResolveError(false)
     if (!scopeKey) {
       setResolvedScope('')
+      turnHandoffsRef.current.clear()
       handledRemoteEditors.current.clear()
       return
     }

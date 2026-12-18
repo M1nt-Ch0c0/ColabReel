@@ -106,7 +106,13 @@ export interface DetachedTurn {
   runId?: string
   workspace?: 'image' | 'video'
   navIntentSeq?: number
+  serverStarted?: boolean
+  promotedRunId?: string
+  needsRunRefresh?: boolean
+  needsLibraryRefresh?: boolean
 }
+
+export type TurnHandoff = DetachedTurn
 
 export const isHostRecoveredAfterDisconnect = (p: {
   connected: boolean; hostHealthySeq: number; hostDisconnectWatermark: number; disconnectedAtSeq?: number

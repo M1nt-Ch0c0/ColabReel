@@ -87,11 +87,11 @@ def test_hello_ack_system_prompt_skills_capabilities_and_3tier_context_note(tmp_
     assert all(isinstance(s["content"], str) and len(s["content"]) > 40 for s in skills)
 
     with local_runtime(tmp_path) as rt:
-        # Modern v1.4.0 plugin with dynamic_system_prompt=True receives system_prompt + skills in hello_ack.
+        # Modern v1.5.0 plugin with dynamic_system_prompt=True receives system_prompt + skills in hello_ack.
         with stateful_model(tmp_path, runtime=rt) as (_, backend):
             ack = backend.hello_ack
             assert ack["ok"] is True
-            assert ack["min_plugin_version"] == "1.4.0"
+            assert ack["min_plugin_version"] == "1.5.0"
             assert ack["system_prompt"] == prompt_text
             assert {s["name"] for s in ack["skills"]} == skill_names
             st = rt.dsh.status(wait=False)
@@ -177,7 +177,7 @@ def test_rich_v140_turn_stream_host_approval_pause_blocks_command_and_unlimited_
                         "token": token,
                         "pid": 7777,
                         "host_profile": "web",
-                        "plugin_version": "1.4.0",
+                        "plugin_version": "1.5.0",
                         "capabilities": {"dynamic_system_prompt": True, "thinking_stream": True, "host_approval": True},
                         "status": {
                             "ready": True,
@@ -326,30 +326,20 @@ def test_pending_question_recovery_and_error_path_composer_patch_preservation(tm
                 "workflow": {"name": "Q", "steps": [{"id": "s1", "type": "llm_script"}]},
             })
             key = run["id"]
-            turn_done = threading.Event()
-
-            def run_question_turn():
-                try:
-                    resp = requests.post(
-                        f"{base}/api/workflows/agent/turn",
-                        headers=headers,
-                        json={
-                            "message": "ASK_QUESTION",
-                            "workflow": run["workflow"],
-                            "run_id": key,
-                            "topic": run["topic"],
-                            "turn_id": "e" * 32,
-                        },
-                        stream=True,
-                        timeout=(5, 10),
-                    )
-                    for _ in resp.iter_lines():
-                        pass
-                finally:
-                    turn_done.set()
-
-            t = threading.Thread(target=run_question_turn, daemon=True)
-            t.start()
+            resp = requests.post(
+                f"{base}/api/workflows/agent/turn",
+                headers=headers,
+                json={
+                    "message": "ASK_QUESTION",
+                    "workflow": run["workflow"],
+                    "run_id": key,
+                    "topic": run["topic"],
+                    "turn_id": "e" * 32,
+                },
+                timeout=5,
+            )
+            assert resp.status_code == 202
+            assert resp.json()["turn_id"] == "e" * 32
             try:
                 # Poll timeline until pending_question appears (simulating page reload / second tab).
                 pq = None
@@ -377,12 +367,15 @@ def test_pending_question_recovery_and_error_path_composer_patch_preservation(tm
                     timeout=5,
                 )
                 assert ans.status_code == 200
-                assert turn_done.wait(5.0)
+                deadline = time.monotonic() + 5.0
+                while rt.harness_sessions.is_turn_active(key) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert not rt.harness_sessions.is_turn_active(key)
                 tl_after = requests.get(f"{base}/api/workflows/agent/conversations/{key}/timeline", headers=headers, timeout=5).json()
                 assert tl_after.get("pending_question") is None
+                assert tl_after["exchanges"][-1]["state"] == "done"
             finally:
                 backend.release.set()
-                t.join(timeout=5.0)
 
 
 def test_copilot_blocks_cancelled_question_and_terminal_sse_after_clear_turn(tmp_path: Path):
