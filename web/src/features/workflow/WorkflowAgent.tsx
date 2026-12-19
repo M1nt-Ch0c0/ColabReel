@@ -32,6 +32,7 @@ import { useAgentScroll } from './agent/useAgentScroll'
 import { useAgentSessionActions, useAgentSessionScope } from './agent/useAgentSessionController'
 import { useAgentTimeline } from './agent/useAgentTimeline'
 import { useAgentTurn } from './agent/useAgentTurn'
+import './workbench.css'
 
 export type { AgentBinding } from './agent/agentTypes'
 
@@ -70,7 +71,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const busy = selectBusy(state)
   const stopping = selectStopping(state)
 
-  const scope = useAgentSessionScope(scopeKey, host.connected, binding.workspace)
+  const scope = useAgentSessionScope(scopeKey)
   const chatImages = useChatImages(scope.activeKey)
 
   const shownRef = useRef({ open, tab, drawerOpen: scope.drawerOpen, preview: !!scope.preview })
@@ -137,7 +138,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   const timeline = useAgentTimeline({
     scopeKey, activeKey: scope.activeKey, activeKeyRef: scope.activeKeyRef,
-    resolvedScope: scope.resolvedScope, open,
+    resolvedScope: scope.resolvedScope, open, tab, previewing: !!scope.preview,
     latestBinding, stateRef, dispatch, operationRef: ops.operationRef,
     turnHandoffsRef, rememberOperations: ops.rememberOperations,
     shownRef, handledRemoteEditors, setOpen, setTab,
@@ -178,6 +179,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   useEffect(() => {
     stashedSlashDraftRef.current = null
   }, [scope.activeKey])
+
+  useEffect(() => {
+    setUnread(false)
+    dismissPopovers()
+  }, [dismissPopovers, scopeKey])
 
   const selectTab = useCallback((next: AgentTab) => {
     scope.setDrawerOpen(false)

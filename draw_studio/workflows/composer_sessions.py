@@ -11,12 +11,39 @@ from .harness_store import dump
 
 
 CLIENT_LEASE_SECONDS = 15
+STAGE_COMPOSER_KEYS: frozenset[str] = frozenset({"composer:image", "composer:video"})
+
+
+def composer_stage_key(workspace: str) -> str:
+    """Return the singleton composer storage key for an image or video workspace."""
+    if workspace not in ("image", "video"):
+        raise ValueError(f"Unsupported composer workspace: {workspace!r}")
+    return f"composer:{workspace}"
 
 
 def read_composer(store, key):
     with store.lock:
         row = store.db.execute("SELECT context FROM agent_composers WHERE key = ?", (key,)).fetchone()
     return json.loads(row["context"]) if row else None
+
+
+def read_latest_stage_composer(store) -> tuple[str, dict] | None:
+    """Return ``(workspace, context)`` for the most recently synced stage composer, if any."""
+    with store.lock:
+        rows = store.db.execute(
+            "SELECT key, last_seen, context FROM agent_composers WHERE key IN ('composer:image', 'composer:video') "
+            "ORDER BY last_seen DESC",
+        ).fetchall()
+    for row in rows:
+        try:
+            ctx = json.loads(row["context"])
+        except ValueError:
+            continue
+        if isinstance(ctx, dict):
+            ws = row["key"].removeprefix("composer:")
+            if ws in ("image", "video"):
+                return ws, ctx
+    return None
 
 
 def sync_composer(store, key, client, revision, workspace, snapshot=None, *, bind=False, claim=False):

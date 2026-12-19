@@ -4,6 +4,8 @@ import type {
 } from '../../../api/types'
 import type { Exchange } from './agentTypes'
 
+export const RECENT_EXCHANGES_CAP = 60
+
 export interface MergeHistoryOptions {
   activeStreamingTurnId?: string | null
   reconcileTurnIds?: ReadonlySet<string>
@@ -319,6 +321,12 @@ function sameCommand(a: AgentCommandCall | undefined, b: AgentCommandCall | unde
   return a.name === b.name && a.args === b.args && a.source === b.source
 }
 
+function sameTarget(a: Exchange['target'], b: Exchange['target']): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.kind === b.kind && (a.run_id ?? null) === (b.run_id ?? null) && (a.draft_id ?? null) === (b.draft_id ?? null)
+}
+
 export function exchangeEqual(a: Exchange, b: Exchange): boolean {
   if (a === b) return true
   return (
@@ -327,6 +335,7 @@ export function exchangeEqual(a: Exchange, b: Exchange): boolean {
     && a.answer === b.answer
     && a.state === b.state
     && (a.origin ?? null) === (b.origin ?? null)
+    && sameTarget(a.target, b.target)
     && a.fresh === b.fresh
     && a.staleDismissed === b.staleDismissed
     && a.error_code === b.error_code
@@ -462,7 +471,7 @@ export function mergeHistory(
         questions: row.questions?.map(q => q.outcome ? q : { ...q, outcome: 'cancelled' as const }),
         blocks: cancelOpenQuestionBlocks(row.blocks),
       })
-    } else if (!(saved.length >= 24 && (firstSaved < 0 || index < firstSaved) && row.state === 'done')) {
+    } else if (!(saved.length >= RECENT_EXCHANGES_CAP && (firstSaved < 0 || index < firstSaved) && row.state === 'done')) {
       pending.push(row)
     }
   }
@@ -508,18 +517,32 @@ export function mergeHistory(
         (own.answer.length > row.answer.length && (!row.answer || own.answer.startsWith(row.answer)))
         || ((own.blocks?.length ?? 0) > (row.blocks?.length ?? 0))
       )
+    // Case-2 recovery: exempt generic `host_disconnected` stubs so synced `done`, `stopped`,
+    // real `model_error`, or partial `interrupted` output replaces the stub cleanly.
+    const ownIsHostDisconnectStub = !!own
+      && own.state === 'error'
+      && (own.error_code === 'host_disconnected' || own.error?.code === 'host_disconnected')
+    const rowStillHostDisconnect = row.state === 'error'
+      && (row.error_code === 'host_disconnected' || !row.error_code)
+    const upgradingHostDisconnectStub = ownIsHostDisconnectStub && !rowStillHostDisconnect
     const blocks = ownAheadWhileWorking && own?.blocks?.length
       ? own.blocks
       : row.blocks?.length
         ? row.blocks
-        : own?.blocks?.length
-          ? (serverIsTerminal ? cancelOpenQuestionBlocks(own.blocks) : own.blocks)
-          : undefined
+        : upgradingHostDisconnectStub
+          ? undefined
+          : own?.blocks?.length
+            ? (serverIsTerminal ? cancelOpenQuestionBlocks(own.blocks) : own.blocks)
+            : undefined
     let merged: Exchange
     if (
       own && !reconcileTurnIds?.has(row.id) && (
         own.state === 'stale'
-        || (own.state === 'error' && (row.state === 'error' || (row.state === 'done' && (row.editor_saved === false || !!row.editor_error_code))))
+        || (
+          own.state === 'error'
+          && !ownIsHostDisconnectStub
+          && (row.state === 'error' || (row.state === 'done' && (row.editor_saved === false || !!row.editor_error_code)))
+        )
         || (own.state === 'stopped' && row.state === 'stopped')
         || preserveActiveWorking
       )
@@ -530,6 +553,7 @@ export function mergeHistory(
         editor: locallyRecovered ? null : (row.editor ?? own.editor),
         base_revision: row.base_revision ?? own.base_revision,
         attachments: row.attachments?.length ? row.attachments : own.attachments,
+        images: row.images?.length ? row.images : own.images,
         proposals,
         proposal_ids,
         operation_ids,
@@ -548,6 +572,9 @@ export function mergeHistory(
     } else {
       merged = normalizeExchangeEditorOutcome({
         ...row,
+        origin: row.origin ?? own?.origin,
+        attachments: row.attachments?.length ? row.attachments : own?.attachments,
+        images: row.images?.length ? row.images : own?.images,
         ...(ownAheadWhileWorking ? { answer: own.answer.length >= row.answer.length ? own.answer : row.answer } : {}),
         ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
         tools: ownAheadWhileWorking && own.tools.length > row.tools.length
@@ -560,8 +587,14 @@ export function mergeHistory(
         applied: own?.applied,
         action: own?.action,
         editorToken: own?.editorToken,
-        error: own?.error?.disconnectedAtSeq !== undefined && row.state === 'error'
-          ? { ...own.error, code: own.error.code ?? row.error_code ?? undefined, reason: own.error.reason ?? row.error_reason ?? undefined }
+        error: own?.error?.disconnectedAtSeq !== undefined
+          && row.state === 'error'
+          && (!ownIsHostDisconnectStub || rowStillHostDisconnect)
+          ? {
+              ...own.error,
+              code: row.error_code ?? own.error.code ?? undefined,
+              reason: row.error_reason ?? own.error.reason ?? undefined,
+            }
           : undefined,
         proposals,
         proposal_ids,

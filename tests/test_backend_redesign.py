@@ -280,10 +280,11 @@ def test_pending_question_recovery_and_error_path_composer_patch_preservation(tm
 
     with patch.dict("os.environ", {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), serving(app) as base:
         rt = app.state.runtime
+        from draw_studio.workflows.composer_sessions import composer_stage_key
         scope = "cr_" + "b" * 32
         client_id = "c" * 32
         rev = "1" * 32
-        sync_composer(rt.harness_store, scope, client_id, rev, "image", {"mode": "image", "revision": rev, "prompt": "old"}, claim=True)
+        sync_composer(rt.harness_store, composer_stage_key("image"), client_id, rev, "image", {"mode": "image", "revision": rev, "prompt": "old"}, claim=True)
 
         # 1. Error-path composer_patch preservation: tool commits composer_patch, then turn fails with TimeoutError.
         ed = EditorTools(

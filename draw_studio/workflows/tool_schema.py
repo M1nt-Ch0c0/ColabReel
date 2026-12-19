@@ -299,7 +299,7 @@ OP_SCHEMA = obj(
 
 TOOLS = {
     "studio_read_context": (
-        "读取当前工作区、工作流概要（含步骤列表与变量名）、选择与参考槽。工作流的 held_gpus 提供可选的已持有 GPU endpoint。",
+        "读取当前工作区、工作目标（target）、已持有 GPU（held_gpus）、工作流概要（含步骤列表与变量名）、创作台草稿、选择与参考槽。",
         obj(),
     ),
     "studio_get_catalog": (
@@ -324,7 +324,10 @@ TOOLS = {
             "request_id": {**TEXT, "description": "可选 32 位十六进制幂等键；未保存草稿省略时自动复用当前 draft_id。"},
         }),
     ),
-    "studio_read_workflow": ("读取当前工作流的主题、变量、步骤、选择和运行状态。", obj()),
+    "studio_read_workflow": (
+        "读取当前工作流（或指定 run_id 已保存运行）的主题、变量、步骤、选择和运行状态；传 run_id 时可跨工作区只读查看。",
+        obj({"run_id": TEXT}),
+    ),
     "studio_list_nodes": (
         "列出可编排节点的默认配置、输入端口与合法选项。空参数 {} 一次返回全部节点完整定义；可传 step_type 或 step_types 筛选，传 detail='summary' 仅看摘要。",
         obj({
@@ -337,7 +340,10 @@ TOOLS = {
         "用 operations 编辑草稿（最多 64 项；已保存运行立即落盘）。支持 set_description/rename_workflow 同步副标题；remove_step 自动清理下游引用；name/enabled/pause_after/position 放在 operation 顶层，节点参数放在 config。",
         obj({"operations": array(OP_SCHEMA, EDIT_OPS_MAX, minimum=1)}, ["operations"]),
     ),
-    "studio_validate_workflow": ("检查当前草稿的连线、素材、变量引用与 MiniMax-H3 帧数对齐（17*n+5）。", obj()),
+    "studio_validate_workflow": (
+        "检查当前草稿（或指定 run_id 已保存运行）的连线、素材、变量引用与 MiniMax-H3 帧数对齐（17*n+5）；传 run_id 时可跨工作区只读预检。",
+        obj({"run_id": TEXT}),
+    ),
     "studio_manage_run_assets": (
         "查看运行素材、向 asset_input 或 image_gen 步骤绑定作品库图片，或移除该运行的素材和引用。",
         obj(

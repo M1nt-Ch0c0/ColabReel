@@ -372,8 +372,9 @@ def test_concurrent_prompt_steps_write_distinct_chat_histories(tmp_path, monkeyp
         engine.start_run(rid)
         try:
             writing.wait()
-            keys = runtime.harness_sessions.active_keys()
-            assert len(keys) == 2 and rid in keys
+            with runtime.harness_sessions.lock:
+                turn_keys = set(runtime.harness_sessions.active_turns)
+            assert len(turn_keys) == 2 and rid not in turn_keys
             assert runtime.harness_store.prompt_session(rid, "workflow", rid) == rid
         finally:
             release.set()
@@ -381,7 +382,8 @@ def test_concurrent_prompt_steps_write_distinct_chat_histories(tmp_path, monkeyp
         assert run["status"] == "done", run["error"]
         for sid in ("a", "b"):
             assert run["step_states"][sid]["output"]["text"] == sid
-        assert {recent_exchanges(tmp_path, k)[0]["answer"] for k in keys} == {"a", "b"}
+        assert {recent_exchanges(tmp_path, k)[0]["answer"] for k in turn_keys} == {"a", "b"}
+        assert recent_exchanges(tmp_path, rid) == []
 
 
 def test_enabled_ports_and_rewiring_invalidate_only_the_consumers(engine, monkeypatch):

@@ -1,4 +1,5 @@
 import type { GalleryFilter } from '../features/library/gallery'
+import type { PendingRunAction } from '../features/workflow/agent/agentTypes'
 import { workflowLink } from '../features/workflow/workspace/workflowNavigation'
 // 全局状态。服务端数据由统一 SSE 实时推送，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
@@ -11,10 +12,17 @@ import { supportsGgufModel } from '../lib/modelHint'
 import { normalizeWorkflowRun, videoOffloadMode } from '../api/types'
 import type {
   ComfyConfig, ComposerContext, ComposerPatch, ComposerPrompt, Config, DshStatus, EditMask, GeneratePayload,
-  GrabOptions, H3Precision, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfRun, WorkflowActive, WorkflowsResponse,
+  GrabOptions, H3Precision, Lora, References, Round, SavedModelLink, Status, Storage, StudioPreset, VideoTask, WfDef, WfRun, WorkflowActive, WorkflowsResponse,
 } from '../api/types'
 import { LS_KEYS, lsGet, lsSet, migrateLocalStorage, now, requestId, setClockSkew } from '../lib/util'
 import { flushActiveNumericInput } from '../ui/NumericInput'
+
+export interface WfDraftState {
+  draftId: string
+  workflow: WfDef
+  topic: string
+  pendingAction: PendingRunAction | null
+}
 
 export interface ToastItem { id: number; text: string; kind: 'ok' | 'err' | ''; undo?: { label: string; fn: () => void } }
 export type Workspace = 'image' | 'video' | 'workflow'
@@ -341,7 +349,7 @@ interface Store {
   promptHist: string[]
   toasts: ToastItem[]
   theme: 'light' | 'dark' | 'system'
-  wfData: WorkflowsResponse | null; wfRun: WfRun | null
+  wfData: WorkflowsResponse | null; wfRun: WfRun | null; wfDraft: WfDraftState | null
   dsh: DshStatus | null
   dshLoaded: boolean
   dshStatusError: string
@@ -383,6 +391,8 @@ interface Store {
   applyPreset: (p: StudioPreset) => void
   loadWf: () => Promise<void>
   setWfRun: (r: WfRun | null) => void
+  setWfDraft: (draft: WfDraftState | null) => void
+  updateWfDraft: (updater: (prev: WfDraftState | null) => WfDraftState | null) => void
 }
 
 let toastSeq = 1
@@ -576,7 +586,7 @@ export const useStore = create<Store>((set, get) => {
   promptHist: lsGet<string[]>(LS_KEYS.phist, []),
   toasts: [],
   theme: initialTheme === 'light' || initialTheme === 'dark' ? initialTheme : 'system',
-  wfData: null, wfRun: null,
+  wfData: null, wfRun: null, wfDraft: null,
   dsh: null,
   dshLoaded: false,
   dshStatusError: '',
@@ -747,7 +757,7 @@ export const useStore = create<Store>((set, get) => {
   },
   openWorkflowRun: (runId, stepId = '') => {
     workflowLink(runId, stepId)
-    set({ wfRun: null })
+    set({ wfRun: null, wfDraft: null })
     get().setWorkspace('workflow')
   },
   patchDraft: (p, revision) => {
@@ -1000,6 +1010,11 @@ export const useStore = create<Store>((set, get) => {
   setWfRun: r => set(s => {
     const wfData = r ? mergeRunSummary(s.wfData, toRunSummary(r)) : s.wfData
     return wfData !== s.wfData ? { wfRun: r, wfData } : { wfRun: r }
+  }),
+  setWfDraft: draft => set({ wfDraft: draft }),
+  updateWfDraft: updater => set(s => {
+    const next = updater(s.wfDraft)
+    return next === s.wfDraft ? s : { wfDraft: next }
   }),
   }
 })

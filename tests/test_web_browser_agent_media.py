@@ -13,7 +13,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from draw_studio.generation.parameters import normalize_job
-from draw_studio.workflows.copilot import _remember
+from draw_studio.workflows.copilot import RECENT_EXCHANGES_CAP, _remember
 from test_web_browser import signed_in_browser
 from tests.harness_fixture import stateful_model
 from tests.http_fixture import png
@@ -219,7 +219,7 @@ def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile()
         }))["operation_id"]
         rt.operations.cancel(old_canceled)
 
-        # Older turns owning these operations roll out of the 24-exchange recent.json window.
+        # Older turns owning these operations roll out of the RECENT_EXCHANGES_CAP recent.json window.
         _remember(rt.root, scope, {
             "id": "evicted-1", "user": "旧生图回合", "answer": "已生成两张图。", "state": "done",
             "tools": [], "operation_ids": [old_done_1, old_done_2], "operation_id": old_done_2,
@@ -228,7 +228,7 @@ def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile()
             "id": "evicted-2", "user": "取消回合", "answer": "已取消。", "state": "done",
             "tools": [], "operation_ids": [old_canceled], "operation_id": old_canceled,
         })
-        for n in range(1, 25):
+        for n in range(1, RECENT_EXCHANGES_CAP + 1):
             _remember(rt.root, scope, {
                 "id": f"recent-{n}", "user": f"第 {n} 轮问题", "answer": f"第 {n} 轮回复内容",
                 "state": "done", "tools": [],
@@ -249,7 +249,7 @@ def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile()
             """)
 
         expected_leading = [["", ["512×640"]], ["", ["768×960"]], ["", ["512×512"]]]
-        expected_recent = [[f"第 {n} 轮问题", []] for n in range(1, 25)]
+        expected_recent = [[f"第 {n} 轮问题", []] for n in range(1, RECENT_EXCHANGES_CAP + 1)]
         wait.until(lambda _: layout() == expected_leading + expected_recent)
         cancel_notes = [el.text.strip() for el in driver.find_elements(By.CSS_SELECTOR, ".op-card[data-state='canceled'] .op-cancel-note")]
         assert cancel_notes == ["已手动取消"]

@@ -482,14 +482,19 @@ export const api = {
         } as S['AgentTurn'],
         signal,
       }) as Promise<AgentTurnAccepted>,
+    syncStageComposer: (body: ComposerSync) =>
+      json('post', '/api/workflows/agent/composer', {
+        body,
+      }) as Promise<ComposerSyncResponse>,
     syncComposer: (key: string, body: ComposerSync) =>
       json('post', '/api/workflows/agent/conversations/{key}/composer', {
         path: { key },
         body,
       }) as Promise<ComposerSyncResponse>,
-    conversation: (key: string) =>
+    conversation: (key: string, opts?: { sync?: boolean }) =>
       json('get', '/api/workflows/agent/conversations/{key}/timeline', {
         path: { key },
+        query: opts?.sync !== undefined ? { sync: opts.sync } : undefined,
       }) as Promise<ConversationTimeline>,
     deleteConversation: (key: string) =>
       json('delete', '/api/workflows/agent/conversations/{key}', { path: { key } }),
@@ -507,6 +512,8 @@ export const api = {
       json('post', '/api/workflows/agent/sessions', { body: b }),
     activateSession: (key: string) =>
       json('post', '/api/workflows/agent/sessions/{key}/activate', { path: { key } }),
+    syncSession: (key: string) =>
+      json('post', '/api/workflows/agent/sessions/{key}/sync', { path: { key } }),
     agentSettings: () => json('get', '/api/workflows/agent/settings'),
     updateAgentSettings: (b: AgentSettingsPatch) =>
       json('patch', '/api/workflows/agent/settings', { body: b }),

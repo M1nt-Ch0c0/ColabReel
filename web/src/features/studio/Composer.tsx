@@ -22,10 +22,6 @@ import { AutoOffloadBadge, OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
 import { useDismissiblePopover } from '../../ui/useDismissiblePopover'
 import type { Draft } from '../../store/store'
-import { WorkflowAgent } from '../workflow/WorkflowAgent'
-import { commitRemoteWorkflowRun } from '../workflow/workspace/useRunSaveQueue'
-import { AGENT_COPY as C } from '../workflow/agentCopy'
-import '../workflow/workbench.css'
 import './composer.css'
 
 const REF_TASKS: [Draft['videoTask'], string][] = [
@@ -53,28 +49,6 @@ function PopoverPanel({ className, contentRef, children }: {
       {children}
     </motion.div>
   )
-}
-
-function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video'; scope: string }) {
-  const open = useStore(s => s.assistantOpen)
-  const setOpen = useStore(s => s.setAssistantOpen)
-  const locked = useStore(s => !!s.sheet)
-  const label = C.agent.workspace[workspace]
-  return <WorkflowAgent binding={{
-    editor: { topic: '', workflow: { id: '', name: label, description: '', steps: [] } },
-    workspace, composerScope: scope, locked,
-    apply: async next => next,
-    openRun: async id => {
-      try {
-        const { run } = await api.wf.run(id)
-        commitRemoteWorkflowRun(run, { force: true })
-        useStore.getState().setWorkspace('workflow')
-      } catch (e) {
-        useStore.getState().toast(e instanceof Error ? e.message : '打开工作流失败', 'err')
-      }
-    },
-    run: () => {},
-  }} selected="" clearSelection={() => {}} open={open} setOpen={setOpen} />
 }
 
 export function Composer() {
@@ -327,7 +301,6 @@ export function Composer() {
         </div>
       </footer>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
-      <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
       <ResizeHandle panel="composer" edge="right" label="调整创作参数侧边栏宽度" />
     </aside>
   )

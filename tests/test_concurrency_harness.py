@@ -85,7 +85,8 @@ def test_copilot_turn_events_offloads_stage_composer_to_worker_thread(tmp_path):
 
     with local_runtime(tmp_path) as rt, stateful_model(tmp_path, runtime=rt, turn_reply=reply) as (_, host):
         composer_sessions.sync_composer(
-            rt.harness_store, key, "tab-1", "a" * 32, "image", {"mode": "image", "prompt": "Base", "revision": "a" * 32}, claim=True,
+            rt.harness_store, composer_sessions.composer_stage_key("image"), "tab-1", "a" * 32, "image",
+            {"mode": "image", "prompt": "Base", "revision": "a" * 32}, claim=True,
         )
         ed = EditorTools(
             rt, {"workflow": {"name": "", "steps": []}, "topic": ""},

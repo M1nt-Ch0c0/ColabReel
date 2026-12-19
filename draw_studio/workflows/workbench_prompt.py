@@ -47,7 +47,8 @@ def workbench_system_prompt() -> str:
     composer_md = (folder / "composer.md").read_text(encoding="utf-8").strip()
     return (
         "本会话由 ColabReel 创作工作台发起。以下规则对整段会话持续有效；"
-        "每轮消息仅附带实时舞台快照与当区护栏，不再重复粘贴规则全文。\n\n"
+        "工作台网页端发出的回合会附带当前舞台快照与当区护栏，桌面端直接发消息或 /goal 自动续跑回合不会附带工作台快照，"
+        "需通过 studio_read_context({}) 核对最新工作目标与状态，不再重复粘贴规则全文。\n\n"
         f"{core}\n\n{workflow_md}\n\n{composer_md}"
     )
 
@@ -88,13 +89,15 @@ def build_context_note(
     editor,
     *,
     prior_workspace: str | None = None,
+    prior_run_id: str | None = None,
     dynamic_system_prompt: bool = True,
 ) -> str:
     """Build the per-turn context note.
 
     For v1.4.0+ plugins supporting ``dynamic_system_prompt``, emits a ~80-120 token
     live stage snapshot plus 2 workspace-tailored recency guardrail lines (and a
-    one-line transition reminder only on ``composer <-> workflow`` switch).
+    one-line transition reminder on ``composer <-> workflow``, ``image <-> video``,
+    or ``Run A <-> Run B`` transitions).
     For older plugins without ``dynamic_system_prompt``, falls back to embedding the
     legacy workbench skill document.
     """
@@ -182,6 +185,11 @@ def build_context_note(
             lines.append("工作区切换：已切至工作流画布，先调 studio_read_context({}) 同步当前节点与运行态。")
         else:
             lines.append("工作区切换：已切至创作台，用 studio_read_context({}) 读取草稿并通过 studio_generation / studio_references 操作。")
+    elif prior_workspace in ("image", "video") and workspace in ("image", "video") and prior_workspace != workspace:
+        dst_label = "视频创作台" if workspace == "video" else "图片创作台"
+        lines.append(f"工作区切换：已切至{dst_label}，先调 studio_read_context({{}}) 同步当前创作台草稿与参数。")
+    elif workspace == "workflow" and prior_run_id and run_id and prior_run_id != run_id:
+        lines.append(f"目标切换：已从运行 {prior_run_id} 切至运行 {run_id}，先调 studio_read_context({{}}) 同步当前工作流的节点与运行态。")
 
     if workspace == "workflow":
         lines.append(

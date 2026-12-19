@@ -12,12 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
-from ..workflows.composer_sessions import sync_composer
+from ..workflows.composer_sessions import composer_stage_key, read_composer, sync_composer
 from ..workflows.copilot import (
     AGENT_SESSION_KEY,
     COMPOSER_KEY,
     DRAFT_KEY,
     hydrate_agent_session,
+    public_exchange,
     recent_exchanges,
     start_studio_turn,
 )
@@ -25,6 +26,7 @@ from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE, RunNotFound
 from ..workflows.harness_errors import HarnessError, host_disconnected_error
+from ..workflows.harness_store import SessionTarget
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import (
     OPERATION_ID,
@@ -169,6 +171,7 @@ class ExchangeContent(BaseModel):
     blocks: list[dict[str, Any]] = Field(default_factory=list)
     command: AgentCommandCall | None = None
     workspace: Literal["workflow", "image", "video"] | None = None
+    target: SessionTarget | None = None
     origin: Literal["studio", "host", "goal", "retry"] | None = None
     proposals: list[Proposal] = Field(default_factory=list)
     proposal_ids: list[str] = Field(default_factory=list)
@@ -371,6 +374,7 @@ class AgentSession(BaseModel):
     scope: str
     title: str = ""
     workspace: Literal["workflow", "image", "video"] = "workflow"
+    target: SessionTarget | None = None
     updated_at: str
     message_count: int = 0
     preview: str = ""
@@ -380,6 +384,22 @@ class AgentSession(BaseModel):
     run_id: str | None = None
     workflow_name: str | None = None
     active_operations: int = 0
+
+
+class SessionSyncResult(BaseModel):
+    synced: bool
+    status: Literal[
+        "synced",
+        "up_to_date",
+        "skipped_busy",
+        "unsupported",
+        "disconnected",
+        "not_found",
+        "epoch_reset",
+    ]
+    added_count: int = 0
+    upgraded_count: int = 0
+    in_progress: bool = False
 
 
 class AgentSessionCreate(BaseModel):
@@ -537,14 +557,19 @@ def create_agent_session(body: AgentSessionCreate, s: State):
     if not _valid_conversation_key(body.scope):
         raise HarnessError("invalid_argument")
     _seed_scope_session_if_needed(s, body.scope)
-    with s.harness_sessions.reserve_scope(body.scope, body.run_id):
+    eff_run_id = (
+        body.scope
+        if (body.workspace == "workflow" and RUN_ID_RE.fullmatch(body.scope) and s.workflows.get_run(body.scope))
+        else body.run_id
+    )
+    with s.harness_sessions.reserve_scope(body.scope, eff_run_id):
         existing = s.harness_store.list_sessions(limit=50, scope=body.scope)
         if s.harness_sessions.is_turn_active(body.scope) or any(
             s.harness_sessions.is_turn_active(row["key"]) for row in existing
         ):
             raise HarnessError("session_busy")
         row = s.harness_store.create_session(
-            scope=body.scope, workspace=body.workspace, run_id=body.run_id, title=body.title, activate=True,
+            scope=body.scope, workspace=body.workspace, run_id=eff_run_id, title=body.title, activate=True,
         )
     hydrated = _hydrate_session(s, row)
     if getattr(s, "events", None) is not None:
@@ -582,6 +607,16 @@ def activate_agent_session(key: str, s: State):
     return hydrated
 
 
+@router.post("/agent/sessions/{key}/sync", response_model=SessionSyncResult)
+async def sync_agent_session(key: str, s: State):
+    if not _valid_conversation_key(key):
+        raise HarnessError("invalid_argument")
+    session_sync = getattr(s, "session_sync", None)
+    if session_sync is None:
+        return SessionSyncResult(synced=False, status="unsupported")
+    return await asyncio.to_thread(session_sync.sync_session, key, force=True)
+
+
 def _conversation_rows(key: str, s: State, *, timeline: bool):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
@@ -590,10 +625,10 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
     # so a poll across that handoff sees the pending exchange or its persisted reply.
     pending, writing = s.harness_sessions.timeline_activity(key) if timeline else (None, False)
     pending_question = s.harness_sessions.pending_question(key) if timeline else None
-    exchanges = recent_exchanges(s.root, key)
+    exchanges = [public_exchange(row) for row in recent_exchanges(s.root, key)]
     if timeline:
         if pending and all(row["id"] != pending["id"] for row in exchanges):
-            exchanges.append(dict(pending))
+            exchanges.append(public_exchange(dict(pending)))
     else:
         exchanges = [row for row in exchanges if row["state"] == "done"]
     for row in exchanges:
@@ -632,30 +667,57 @@ class ComposerSync(BaseModel):
     composer: ComposerContext | None = None
 
 
+def _sync_composer_stage(body: ComposerSync, s: State) -> dict[str, Any]:
+    stage_key = composer_stage_key(body.workspace)
+    snapshot = body.composer.model_dump(exclude_none=True) if body.composer else None
+    if snapshot is not None and (snapshot.get("mode") != body.workspace or snapshot.get("revision") != body.revision):
+        raise HarnessError("invalid_argument", details={"fields": ["composer"], "reason": "快照的工作区和版本须与请求一致"})
+    res = sync_composer(s.harness_store, stage_key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
+    if res.get("patch") and getattr(s, "events", None) is not None:
+        s.events.publish(
+            "composer",
+            {
+                "session_key": stage_key,
+                "workspace": body.workspace,
+                "revision": res["patch"].get("revision") or body.revision,
+                "patch": res["patch"],
+            },
+            key=stage_key,
+        )
+    return res
+
+
+@router.post("/agent/composer")
+def sync_stage_composer(body: ComposerSync, s: State) -> responses.ComposerSyncResult:
+    return _sync_composer_stage(body, s)
+
+
 @router.post("/agent/conversations/{key}/composer")
 def sync_agent_composer(key: str, body: ComposerSync, s: State) -> responses.ComposerSyncResult:
     if not (COMPOSER_KEY.fullmatch(key) or AGENT_SESSION_KEY.fullmatch(key)):
         raise HarnessError("invalid_argument", details={"fields": ["key"], "reason": "需要创作台会话编号"})
     if AGENT_SESSION_KEY.fullmatch(key):
         session = s.harness_store.get_session(key)
-        if not session or not COMPOSER_KEY.fullmatch(session["scope"]):
+        if not session or (
+            not COMPOSER_KEY.fullmatch(session["scope"])
+            and session.get("workspace") not in ("image", "video")
+        ):
             raise HarnessError("not_found")
-    snapshot = body.composer.model_dump(exclude_none=True) if body.composer else None
-    if snapshot is not None and (snapshot.get("mode") != body.workspace or snapshot.get("revision") != body.revision):
-        raise HarnessError("invalid_argument", details={"fields": ["composer"], "reason": "快照的工作区和版本须与请求一致"})
-    res = sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
-    if res.get("patch") and getattr(s, "events", None) is not None:
-        s.events.publish(
-            "composer",
-            {"session_key": key, "workspace": body.workspace, "revision": res["patch"].get("revision") or body.revision, "patch": res["patch"]},
-            key=key,
-        )
-    return res
+    return _sync_composer_stage(body, s)
 
 
 @readable(router, "/agent/conversations/{key}/timeline", response_model=ConversationTimeline)
-def conversation_timeline(key: str, s: State):
-    return _conversation_rows(key, s, timeline=True)
+def conversation_timeline(
+    key: str,
+    s: State,
+    sync: Annotated[bool, Query()] = True,
+):
+    data = _conversation_rows(key, s, timeline=True)
+    if sync:
+        session_sync = getattr(s, "session_sync", None)
+        if session_sync is not None and callable(getattr(session_sync, "maybe_kick", None)):
+            session_sync.maybe_kick(key, reason="timeline")
+    return data
 
 
 @media_route(router, "/agent/conversations/{key}/images/{image_id}", "image/png", "image/jpeg", "image/webp")
@@ -670,6 +732,9 @@ def conversation_image(key: str, image_id: ImageId, request: Request, s: State):
 def delete_agent_conversation(key: str, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
+    session_sync = getattr(s, "session_sync", None)
+    if session_sync is not None and callable(getattr(session_sync, "cancel_followup", None)):
+        session_sync.cancel_followup(key)
     with s.harness_sessions.deletion_guard((key,)):
         dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
         s.harness_sessions.forget(s.root, key)
@@ -773,6 +838,13 @@ def _prepare_agent_turn_input(
         raise HarnessError("model_unconfigured")
     if body.workspace != "workflow" and (body.run_id or body.selected_step or body.selected_shot):
         raise HarnessError("invalid_argument")
+    composer_payload = body.composer.model_dump(exclude_none=True) if body.composer else None
+    composer_from_store = False
+    if composer_payload is None and body.workspace in ("image", "video"):
+        stage_snap = read_composer(s.harness_store, composer_stage_key(body.workspace))
+        if isinstance(stage_snap, dict) and stage_snap.get("mode") == body.workspace:
+            composer_payload = stage_snap
+            composer_from_store = True
     editor = EditorTools(
         s,
         snapshot,
@@ -782,9 +854,11 @@ def _prepare_agent_turn_input(
         revision=revision,
         workspace=body.workspace,
         selected_shot=body.selected_shot,
-        composer=body.composer.model_dump(exclude_none=True) if body.composer else None,
+        composer=composer_payload,
     )
     editor.composer_client = body.composer_client
+    if composer_from_store:
+        editor.composer_from_store = True  # type: ignore[attr-defined]
     cmd = body.command.model_dump() if body.command else None
     images = resolve_images(s.root, key, body.images)
     prompt = body.message.strip() or "请看一下这些图片。"
@@ -1025,6 +1099,10 @@ def delete_run(run_id: str, s: State) -> responses.Ok:
             break
     else:
         raise HarnessError("session_busy")
+    session_sync = getattr(s, "session_sync", None)
+    if session_sync is not None and callable(getattr(session_sync, "cancel_followup", None)):
+        for key in forget_keys:
+            session_sync.cancel_followup(key)
     dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
     if dsh_forget is not None:
         for key in list(dict.fromkeys([*forget_keys, *dsh_forget_ids])):

@@ -90,14 +90,27 @@ export type ExchangeSsePayload =
     }
   | {
       session_key: string
+      phase: 'synced'
+      added_count: number
+      upgraded_ids: string[]
+      in_progress?: boolean
+    }
+  | {
+      session_key: string
       turn_id: string
       phase: 'done' | 'error' | 'stopped'
       exchange: SavedAgentExchange
       result?: AgentDoneEvent | AgentErrorEvent
     }
 
+export type ComposerStageKey = 'composer:image' | 'composer:video'
+
+export function composerStageKey(workspace: 'image' | 'video'): ComposerStageKey {
+  return workspace === 'video' ? 'composer:video' : 'composer:image'
+}
+
 export type ComposerSsePayload = {
-  session_key: string
+  session_key: ComposerStageKey | (string & {})
   workspace?: 'image' | 'video' | null
   revision: string
   patch: ComposerPatch & { revision: string }

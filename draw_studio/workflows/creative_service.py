@@ -437,15 +437,37 @@ def _fresh_comfy_spec(comfy: dict[str, Any]) -> dict[str, Any]:
     return {**defaults, **{k: v for k, v in comfy.items() if v is not None}}
 
 
+def _stage_composer_snapshot(editor, workspace: str | None) -> dict | None:
+    if workspace not in ("image", "video"):
+        return None
+    runtime = getattr(editor, "runtime", None)
+    store = getattr(runtime, "harness_store", None) if runtime is not None else None
+    if store is None:
+        return None
+    from .composer_sessions import composer_stage_key, read_composer
+
+    snap = read_composer(store, composer_stage_key(workspace))
+    return snap if isinstance(snap, dict) and snap.get("mode") == workspace else None
+
+
 def sync_references_composer(editor, data: ReferencesAction, result: dict) -> dict | None:
     if data.op == "read":
         return None
     with _editor_lock(editor):
         workspace = getattr(editor, "workspace", None)
         context = copy.deepcopy(getattr(editor, "composer", None))
-        prior_patch = copy.deepcopy(getattr(editor, "composer_patch", None))
-        if workspace not in ("image", "video") or not isinstance(context, dict) or not context.get("revision"):
+    if workspace not in ("image", "video"):
+        return None
+    if not isinstance(context, dict) or not context.get("revision"):
+        stage_snap = _stage_composer_snapshot(editor, workspace)
+        if not isinstance(stage_snap, dict) or not stage_snap.get("revision"):
             return None
+        context = copy.deepcopy(stage_snap)
+        with _editor_lock(editor):
+            if not isinstance(getattr(editor, "composer", None), dict):
+                editor.composer = copy.deepcopy(stage_snap)
+    with _editor_lock(editor):
+        prior_patch = copy.deepcopy(getattr(editor, "composer_patch", None))
         prev = (prior_patch or {}).get("changes") or {}
         effective = merge_spec(context, prev)
         has_mask = bool(prev.get("mask_id")) if "mask_id" in prev else bool(context.get("mask_id") or context.get("has_local_mask"))
@@ -491,6 +513,12 @@ def generation(editor, args):
     with _editor_lock(editor):
         context, workspace = copy.deepcopy(editor.composer or {}), editor.workspace
         prior_patch, scope = copy.deepcopy(editor.composer_patch), editor.scope
+    if workspace in ("image", "video") and not context:
+        if stage_snap := _stage_composer_snapshot(editor, workspace):
+            context = copy.deepcopy(stage_snap)
+            with _editor_lock(editor):
+                if not editor.composer:
+                    editor.composer = copy.deepcopy(stage_snap)
     base = {k: v for k, v in context.items() if k not in ("revision", "has_local_mask")}
     mode = changes.get("mode") or (workspace if workspace in ("image", "video") else "image")
     if op in ("submit_image", "submit_video"):

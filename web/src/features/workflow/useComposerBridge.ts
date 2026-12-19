@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { api } from '../../api/client'
-import { studioEvents } from '../../api/events'
+import { composerStageKey, studioEvents } from '../../api/events'
 import type { ComposerPatch } from '../../api/types'
 import { requestId } from '../../lib/util'
 import { applyAssistantComposerPatch, assistantComposerContext, useStore } from '../../store/store'
@@ -74,7 +74,8 @@ function referencesChanged(prev: StoreState, next: StoreState): boolean {
     || (a?.video?.id ?? '') !== (b?.video?.id ?? '')
 }
 
-export function startComposerBridge(key: string, workspace: 'image' | 'video'): () => void {
+export function startComposerBridge(workspace: 'image' | 'video'): () => void {
+  const stageKey = composerStageKey(workspace)
   let active = true
   let timer: number | undefined
   let inFlight = false
@@ -122,7 +123,7 @@ export function startComposerBridge(key: string, workspace: 'image' | 'video'): 
     let followUpDelay: number | undefined
     try {
       const encoded = JSON.stringify(snapshot)
-      const reply = await api.wf.syncComposer(key, {
+      const reply = await api.wf.syncStageComposer({
         client: composerClient,
         claim: snapshot.revision === state.draftRevision,
         workspace,
@@ -184,7 +185,10 @@ export function startComposerBridge(key: string, workspace: 'image' | 'video'): 
 
   const unsubscribeStore = useStore.subscribe((next, prev) => {
     if (!active) return
-    if (next.assistantOpen && !prev.assistantOpen) {
+    if (
+      (next.assistantOpen && !prev.assistantOpen)
+      || (!!next.dsh?.connected && !prev.dsh?.connected)
+    ) {
       wakeNow()
     }
     if (next.workspace === workspace && (
@@ -197,7 +201,8 @@ export function startComposerBridge(key: string, workspace: 'image' | 'video'): 
   const unsubscribeSse = studioEvents.subscribe('composer', frame => {
     if (!active || isPageHidden()) return
     const payload = frame.data
-    if (payload.session_key !== key || !payload.patch) return
+    if (!payload.patch) return
+    if (payload.session_key !== stageKey) return
     if (payload.workspace && payload.workspace !== workspace) return
     const gen = bridgeGeneration
     const isStillVisible = () => active && !isPageHidden() && bridgeGeneration === gen && useStore.getState().workspace === workspace
@@ -232,9 +237,9 @@ export function startComposerBridge(key: string, workspace: 'image' | 'video'): 
   }
 }
 
-export function useComposerBridge(key: string, workspace?: 'image' | 'video') {
+export function useComposerBridge(workspace?: 'image' | 'video') {
   useEffect(() => {
-    if (!key || !workspace) return
-    return startComposerBridge(key, workspace)
-  }, [key, workspace])
+    if (!workspace) return
+    return startComposerBridge(workspace)
+  }, [workspace])
 }
