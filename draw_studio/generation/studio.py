@@ -691,6 +691,9 @@ class Studio:
             self.notify_state_changed()
         return result
 
+    def confirm_publication(self, job_id: str, round_id: str) -> bool:
+        return queue_state.confirm_publication(self, job_id, round_id)
+
     def retry_job(self, job_id: str) -> str:
         new_id = queue_state.retry_job(self, job_id)
         self.notify_state_changed()

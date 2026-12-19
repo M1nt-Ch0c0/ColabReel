@@ -165,3 +165,58 @@ assert not worker_events.current().job_id
     parser.finish([])
     assert not parser.missing_completion
     assert events[0]["h3_event"]["attempt"] == "a1" and events[1]["pct"] == 45
+
+
+@pytest.mark.parametrize("arrival", ["live", "during_retry", "before_retry", "after_restart", "unrelated_error"])
+def test_late_product_finishes_an_uncertain_queue_attempt_without_repeating_it(tmp_path, arrival):
+    from unittest.mock import patch
+    from draw_studio.errors import StateConflict
+    from draw_studio.generation.parameters import normalize_job
+    from tests.harness_fixture import local_runtime
+    from tests.http_fixture import png
+
+    def check(studio):
+        item = studio.find_job(jid)
+        assert item["status"] == "done" and item["round_id"] == saved[0]
+        assert not item.get("outcome_unknown") and not item["retryable"] and not item.get("retried_as")
+        assert not studio.snapshot()["queue"]
+        with pytest.raises(StateConflict):
+            studio.retry_job(jid)
+
+    with local_runtime(tmp_path) as rt, patch.object(rt.colab, "has_credentials", return_value=True), \
+         patch.object(rt.studio, "_acquire_session", side_effect=jt.KernelOutcomeUnknown("offline")):
+        job, = rt.studio.enqueue(normalize_job({"prompt": "recover once"}))
+        jid = job["id"]
+        assert rt.studio.wait_for_job(jid, timeout=5)["outcome_unknown"]
+        saved = []
+
+        def publish(*_):
+            image = tmp_path / "late.png"
+            image.write_bytes(png())
+            saved.append(rt.store.save(image, "image", {"job_id": jid}))
+            return []
+
+        assert rt.studio.snapshot()["error_id"]
+        if arrival in {"after_restart", "before_retry"}:
+            with patch.object(rt.store, "on_change", None):
+                publish()
+            if arrival == "before_retry":
+                with pytest.raises(StateConflict):
+                    rt.studio.retry_job(jid)
+        elif arrival == "during_retry":
+            with patch.object(rt.studio, "prefetch_lora_checks", side_effect=publish), \
+                 patch.object(rt.studio, "_start_runner_locked"), pytest.raises(StateConflict):
+                rt.studio.retry_job(jid)
+        else:
+            if arrival == "unrelated_error":
+                rt.studio.set_phase("error", "another job")
+            publish()
+        if arrival != "after_restart":
+            check(rt.studio)
+            if arrival == "unrelated_error":
+                assert rt.studio.snapshot()["error"] == "another job"
+            else:
+                assert not rt.studio.snapshot()["error_id"] and rt.studio.snapshot()["phase"] != "error"
+    with local_runtime(tmp_path) as fresh:
+        fresh.recover()
+        check(fresh.studio)

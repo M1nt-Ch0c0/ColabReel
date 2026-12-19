@@ -220,6 +220,7 @@ def job_worker(studio, job: dict, session: SessionState | None, error: str) -> N
                     update_running_phase_locked(studio)
                 elif job["status"] == "error":
                     studio.set_phase("error", redact_secrets(job["error"]))
+                    job["phase_error_id"] = studio._error_id
                 else:
                     studio.set_phase("ready" if studio.active_gpu else "idle")
             studio._save_state_locked()

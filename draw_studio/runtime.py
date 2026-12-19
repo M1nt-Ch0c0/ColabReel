@@ -87,6 +87,8 @@ class Runtime:
         if payload.get("action") == "upsert":
             round_item = payload.get("round")
             job_id = round_item.get("job_id") if isinstance(round_item, dict) else None
+            if job_id and (rid := round_item.get("id")):
+                self.studio.confirm_publication(str(job_id), str(rid))
             if job_id and hasattr(self.operations, "reconcile_job_id"):
                 try:
                     self.operations.reconcile_job_id(str(job_id))

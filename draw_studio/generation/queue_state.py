@@ -146,6 +146,34 @@ def serialize_job(job: dict) -> dict:
     return out
 
 
+def _published(job: dict, round_id: str) -> None:
+    """A durable gallery receipt is stronger than a missing terminal reply."""
+    job.update(status="done", stage="done", round_id=round_id, error="", retryable=False,
+               progress=None, finished_at=int(job.get("finished_at") or time.time()))
+    job.pop("interrupted_restart", None)
+    job.pop("outcome_unknown", None)
+
+
+def confirm_publication(studio, job_id: str, round_id: str) -> bool:
+    """Resolve a late receipt without taking ownership of a running writer's commit."""
+    with studio._work:
+        job = next((j for j in studio._history if j["id"] == job_id), None)
+        if not outcome_unknown(job):
+            return False
+        _published(job, round_id)
+        error_id = job.pop("phase_error_id", None)
+        if error_id and studio.phase == "error" and studio._error_id == error_id:
+            studio.set_phase("ready" if studio.active_gpu else "idle")
+        saved = save_state_locked(studio)
+        cleanup = saved and job_id not in studio._retry_inflight
+        notification = (studio.on_job_finished, _job_callback_snapshot(job))
+        studio._work.notify_all()
+    if cleanup:
+        cleanup_job_refs_best_effort(studio, [job_id])
+    dispatch_job_finished(studio, [notification])
+    return True
+
+
 def _job_callback_snapshot(job: dict) -> dict:
     snap = dict(job)
     if isinstance(job.get("payload"), dict):
@@ -523,7 +551,7 @@ def recover(studio) -> dict:
 
     gallery_by_job: dict[str, str] = {}
     gallery_meta_incomplete = False
-    if raw_running or raw_queue:
+    if raw_running or raw_queue or any(outcome_unknown(row) for row in data.get("history") or []):
         if hasattr(studio.store, "job_round_map_checked"):
             gallery_by_job, gallery_meta_incomplete = studio.store.job_round_map_checked()
         elif hasattr(studio.store, "job_round_map"):
@@ -602,6 +630,10 @@ def recover(studio) -> dict:
         for item in reversed(data.get("history") or []):
             entry = copy.deepcopy(item)
             entry.setdefault("progress", None)
+            if outcome_unknown(entry) and (published := gallery_by_job.get(entry["id"])):
+                _published(entry, published)
+                to_clean.append(entry["id"])
+                pending_callbacks.append((studio.on_job_finished, _job_callback_snapshot(entry)))
             if entry.get("error"):
                 entry["error"] = redact_secrets(str(entry["error"]))
             studio._history.appendleft(entry)
@@ -619,14 +651,7 @@ def recover(studio) -> dict:
             matched_rid = existing_rid if (prev_status == "done" and existing_rid) else gallery_by_job.get(jid)
             payload = entry["payload"]
             if matched_rid:
-                entry["status"] = "done"
-                entry["round_id"] = matched_rid
-                entry["stage"] = "done"
-                entry["error"] = ""
-                entry.pop("interrupted_restart", None)
-                entry["retryable"] = False
-                entry["finished_at"] = int(entry.get("finished_at") or time.time())
-                entry["progress"] = None
+                _published(entry, matched_rid)
                 evicted, cb_item = remember_job_locked(studio, entry)
                 if evicted:
                     to_clean.append(evicted)
@@ -714,15 +739,8 @@ def recover(studio) -> dict:
             if matched_rid:
                 done_entry = copy.deepcopy(item)
                 done_entry["id"] = jid
-                done_entry["status"] = "done"
-                done_entry["round_id"] = matched_rid
-                done_entry["stage"] = "done"
-                done_entry["error"] = ""
-                done_entry.pop("interrupted_restart", None)
-                done_entry["retryable"] = False
                 done_entry["created_at"] = int(done_entry.get("created_at") or time.time())
-                done_entry["finished_at"] = int(done_entry.get("finished_at") or time.time())
-                done_entry["progress"] = None
+                _published(done_entry, matched_rid)
                 evicted, cb_item = remember_job_locked(studio, done_entry)
                 if evicted:
                     to_clean.append(evicted)
@@ -1046,7 +1064,7 @@ def enqueue_internal(
             if len(studio._queue) + count > QUEUE_MAX:
                 raise StateConflict(f"队列已满（最多 {QUEUE_MAX} 个任务），请稍后再提交")
             if retrying is not None:
-                if retrying not in studio._history or retrying.get("retried_as"):
+                if retrying not in studio._history or not can_retry(retrying):
                     raise StateConflict("这条历史记录状态已变化，无法重试")
             if pre_resolved_video_id:
                 current_vid = studio.video_ref_file(pre_resolved_video_id)
@@ -1205,6 +1223,7 @@ def retry_job(studio, job_id: str) -> str:
                     raise StateConflict("这条历史记录没有可重试的素材快照")
                 done_event = threading.Event()
                 studio._retry_inflight[job_id] = done_event
+                uncertain = outcome_unknown(job)
                 snapshot_payload = copy.deepcopy(job["payload"])
                 p = dict(snapshot_payload, retry_of=job_id, count=1)
                 slots = ["first", *(f"ref_{i}" for i in range(1, p.get("ref_count", 1)))] if p.get("has_image") else []
@@ -1216,6 +1235,11 @@ def retry_job(studio, job_id: str) -> str:
 
     # Phase 2: Read snapshot blobs, resolve LoRAs, and commit replacement job strictly OUTSIDE studio._lock.
     try:
+        if uncertain:
+            gallery, _ = studio.store.job_round_map_checked()
+            if published := gallery.get(job_id):
+                confirm_publication(studio, job_id, published)
+                raise StateConflict("原任务已生成作品，无需重试")
         checks = studio.prefetch_lora_checks([snapshot_payload])
         try:
             refs = [path.read_bytes() for path in ref_paths]
@@ -1236,8 +1260,13 @@ def retry_job(studio, job_id: str) -> str:
     finally:
         with studio._lock:
             ev = studio._retry_inflight.pop(job_id, None)
+            # A receipt can arrive while a retry is reading the same files.
+            # Only the reader can now safely finish their deferred cleanup.
+            cleanup = job.get("status") == "done" and save_state_locked(studio)
         if ev is not None:
             ev.set()
+        if cleanup:
+            cleanup_job_refs_best_effort(studio, [job_id])
 
 
 def delete_failed_job(studio, job_id: str) -> bool:
