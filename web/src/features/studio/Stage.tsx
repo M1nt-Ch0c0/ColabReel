@@ -1,3 +1,4 @@
+import { openRun } from '../workflow/workspace/workflowCommands'
 import scene from '../../assets/shot.svg'
 import { adjacentRound, galleryResults } from '../library/gallery'
 import { ImportMedia } from '../library/ImportMedia'
@@ -224,7 +225,6 @@ function Viewer({ round, visible, onStep, hasNav }: { round: Round; visible: Rou
 function Progress({ job, compact }: { job: Job; compact?: boolean }) {
   const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
-  const openWorkflowRun = useStore(s => s.openWorkflowRun)
   const ask = useConfirm(s => s.ask)
   const [canceling, setCanceling] = useState(false)
   const pr = job.progress
@@ -269,7 +269,7 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
             <button
               type="button"
               className="btn sm ghost"
-              onClick={() => openWorkflowRun(job.workflow_run_id!, job.workflow_step_id || '')}
+              onClick={() => void openRun(job.workflow_run_id!, { stepId: job.workflow_step_id ?? undefined })}
             >
               <Workflow size={13} />
               前往工作流

@@ -607,7 +607,7 @@ describe('#121 / #122 / #130 telemetry grace, grab-ready flash, and warm kernel 
 })
 
 describe('#140 / #150 non-modal logs toggle & openWorkflowRun navigation', () => {
-  test('toggles logs independently from modal sheets and routes openWorkflowRun cleanly', () => {
+  test('toggles logs independently from modal sheets and opens a selected job step', async t => {
     resetStore()
     const s = storeMod.useStore
     assert.equal(s.getState().logsOpen, false)
@@ -631,11 +631,16 @@ describe('#140 / #150 non-modal logs toggle & openWorkflowRun navigation', () =>
     assert.equal(s.getState().assistantOpen, true)
     assert.equal(s.getState().logsOpen, false)
 
-    // #150 openWorkflowRun switches to workflow workspace and clears stale wfRun
+    const { openRun, useWorkflowView } = await vite.ssrLoadModule('/src/features/workflow/workspace/workflowCommands.ts')
     s.setState({ workspace: 'video', wfRun: { id: 'wr_old' } })
-    s.getState().openWorkflowRun('wr_target', 'clips')
+    const step = { id: 'clips', type: 'video_stitch', config: { clips_from: [] } }
+    t.mock.method(clientMod.api.wf, 'run', async id => ({
+      run: { id, status: 'draft', workflow: { name: 'Test', steps: [step] }, step_states: {} },
+    }))
+    await openRun('wr_target', { stepId: 'clips' })
     assert.equal(s.getState().workspace, 'workflow')
-    assert.equal(s.getState().wfRun, null)
+    assert.equal(s.getState().wfRun.id, 'wr_target')
+    assert.equal(useWorkflowView.getState().selected, 'clips')
   })
 })
 

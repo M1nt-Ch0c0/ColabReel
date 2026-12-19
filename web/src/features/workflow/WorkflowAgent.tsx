@@ -285,7 +285,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     }
   }, [chat.applied.workflow, chat.context.mismatchAction, scope.activeSessionTargetRef, sessionActions, toast])
 
-  const handleRunAction = useCallback((action: AgentRunRequest, item: Exchange) => {
+  const handleRunAction = useCallback(async (action: AgentRunRequest, item: Exchange) => {
     const current = latestBinding.current
     const liveStage = deriveStageTarget(current)
     const itemTarget = normalizeSessionTarget(item.target ?? scope.activeSessionTargetRef.current)
@@ -293,8 +293,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       if (itemTarget.kind !== 'none') sessionActions.handleGoToTarget(itemTarget)
       return
     }
-    current.consumePendingAction?.()
-    current.run(action)
+    if (await current.run(action)) current.consumePendingAction?.()
   }, [scope.activeSessionTargetRef, sessionActions])
 
   const handleBeforeWrite = useCallback((runId?: string) => {

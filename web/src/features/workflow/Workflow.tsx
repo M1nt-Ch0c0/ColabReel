@@ -4,7 +4,6 @@ import { AGENT_COPY as C } from './agentCopy'
 import { DraftCanvas } from './workspace/DraftCanvas'
 import { RunCanvas } from './workspace/RunCanvas'
 import { useWorkflowNavigation } from './workspace/useWorkflowNavigation'
-import { useWorkflowRunPolling } from './workspace/useWorkflowRunPolling'
 import { WorkflowSidebar } from './workspace/WorkflowSidebar'
 import { WorkflowStart } from './workspace/WorkflowStart'
 import './workbench.css'
@@ -14,20 +13,19 @@ export function WorkflowWorkspace() {
   const run = useStore(s => s.wfRun)
   const nav = useWorkflowNavigation()
 
-  useWorkflowRunPolling(run?.id, run?.status)
 
   return (
     <div className="wf" data-library-open={nav.library}>
       <button
         className="wf-mobile-library btn sm ghost"
         aria-expanded={nav.library}
-        onClick={() => nav.setLibrary(value => !value)}
+        onClick={() => nav.setLibrary(!nav.library)}
       >
         <ChevronDown size={13} />
         {C.board.library}
       </button>
       <WorkflowSidebar
-        draft={nav.draft}
+        draft={nav.draft?.workflow ?? null}
         agentOpen={nav.selection.agentOpen}
         onToggleAgent={() => {
           nav.selection.setAgentOpen(!nav.selection.agentOpen)
@@ -36,42 +34,15 @@ export function WorkflowWorkspace() {
         onOpen={nav.openTpl}
         openRun={nav.openRun}
       />
-      <div className="wf-main" key={run?.id ?? nav.draftId ?? 'start'}>
+      <div className="wf-main" key={run?.id ?? nav.draft?.draftId ?? 'start'}>
         {!data || nav.loadingInitialRun ? (
           <div className="empty"><span className="spinner" /></div>
         ) : run ? (
-          <RunCanvas
-            key={run.id}
-            run={run}
-            openRun={nav.openRun}
-            openDraft={(wf, opts) => nav.openTpl(wf, false, opts)}
-            selection={nav.selection}
-          />
+          <RunCanvas run={run} selection={nav.selection} />
         ) : nav.draft ? (
-          <DraftCanvas
-            key={nav.draftKey}
-            tpl={nav.draft}
-            draftGen={nav.draftGen}
-            initialDraftId={nav.draftId}
-            pendingAction={nav.pendingAction}
-            consumePendingAction={nav.consumePendingAction}
-            isNavGenCurrent={nav.isNavGenCurrent}
-            getExplicitNavSeq={nav.getExplicitNavSeq}
-            openRun={nav.openRun}
-            openDraft={(wf, opts) => nav.openTpl(wf, false, opts)}
-            commitDraftRun={nav.commitDraftRun}
-            selection={nav.selection}
-          />
+          <DraftCanvas draft={nav.draft} selection={nav.selection} />
         ) : (
-          <WorkflowStart
-            builtin={data.builtin}
-            navGen={nav.navGen}
-            isNavGenCurrent={nav.isNavGenCurrent}
-            getExplicitNavSeq={nav.getExplicitNavSeq}
-            onOpen={nav.openTpl}
-            openRun={nav.openRun}
-            selection={nav.selection}
-          />
+          <WorkflowStart builtin={data.builtin} onOpen={nav.openTpl} />
         )}
       </div>
     </div>

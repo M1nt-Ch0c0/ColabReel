@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type RefObject } from 'react'
 import { ApiError } from '../../../api/client'
-import { normalizeWorkflowDef, type AgentSession, type SessionTarget } from '../../../api/types'
+import { type AgentSession, type SessionTarget } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import type { PendingAction } from '../SessionHistoryDrawer'
 import { useAgentSessions } from '../useAgentSessions'
-import { workflowLink } from '../workspace/workflowNavigation'
+import { openDraft } from '../workspace/workflowCommands'
 import type { AgentAction, AgentConversationState } from './agentReducer'
 import type { AgentBinding, AgentTab, DetachedTurn } from './agentTypes'
 import {
@@ -559,39 +559,13 @@ export function useAgentSessionActions({
     }
     if (target.kind === 'workflow_draft' && target.draft_id) {
       const canon = canonicalDraftId(target.draft_id)
-      const openDraft = latestBinding.current.openDraft
-      if (store.wfDraft && canonicalDraftId(store.wfDraft.draftId) === canon) {
-        if (store.workspace === 'workflow' && openDraft) {
-          void openDraft(store.wfDraft.workflow, {
-            draftId: store.wfDraft.draftId,
-            topic: store.wfDraft.topic,
-            pendingAction: store.wfDraft.pendingAction,
-          })
-          return
-        }
-        store.setWfRun(null)
-        store.setWorkspace('workflow')
-        workflowLink()
+      const existing = store.wfDraft
+      if (existing && canonicalDraftId(existing.draftId) === canon) {
+        void openDraft(existing.workflow, existing)
         return
       }
       const snap = findLatestDraftSnapshot(stateRef.current.exchanges, canon)
-      if (!snap) return
-      const workflow = normalizeWorkflowDef(snap.workflow)
-      const topic = snap.topic
-      const draftId = stripDraftPrefix(canon)
-      if (store.workspace === 'workflow' && openDraft) {
-        void openDraft(workflow, { draftId, topic })
-        return
-      }
-      store.setWfRun(null)
-      store.setWfDraft({
-        draftId,
-        workflow,
-        topic,
-        pendingAction: null,
-      })
-      store.setWorkspace('workflow')
-      workflowLink()
+      if (snap) void openDraft(snap.workflow, { draftId: stripDraftPrefix(canon), topic: snap.topic })
     }
   }, [latestBinding, stateRef])
 

@@ -7,7 +7,7 @@ import { useStore } from '../../../store/store'
 import { useConfirm } from '../../../ui/Overlay'
 import { ResizeHandle } from '../../../ui/ResizeHandle'
 import { AGENT_COPY as C } from '../agentCopy'
-import { discardRunSaves } from './useRunSaveQueue'
+import { discardRunSaves } from './runCoordinator'
 import { blankWorkflow, RUN_TAG, RUN_ZH } from './workflowTypes'
 
 function activateRow(event: KeyboardEvent<HTMLDivElement>) {

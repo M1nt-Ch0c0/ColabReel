@@ -106,6 +106,13 @@ def test_workflow_draft_and_local_file_survive_monitor_selection(tmp_path, has_c
         assert rt.workflows.list_runs() == []
         handles, original_url = driver.window_handles, driver.current_url
 
+        # A real unmount must not orphan the selected File or start a run.
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[@role='tab' and normalize-space(.)='生图']"))).click()
+        wait.until(EC.invisibility_of_element_located(preview))
+        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[@role='tab' and normalize-space(.)='工作流']"))).click()
+        wait.until(lambda d: d.find_element(*preview).get_property("naturalWidth") == 144)
+        assert not rt.workflows.list_runs()
+
         if has_card:
             Select(wait.until(EC.element_to_be_clickable(SELECT))).select_by_value("west")
             wait.until(EC.text_to_be_present_in_element(ACTIVITY, "内核运行中"))

@@ -485,6 +485,7 @@ def test_paused_auto_expand_live_progress_draft_auto_open_and_grab_status():
             }
 
         with patch.object(rt.colab, "status_report", return_value=fake_report), \
+             patch.object(rt.colab, "cached_status_report", return_value=fake_report), \
              patch.object(rt.studio, "snapshot", side_effect=snapshot_with_jobs), \
              patch.object(rt.workflows, "_run_step", side_effect=slow_video):
             try:

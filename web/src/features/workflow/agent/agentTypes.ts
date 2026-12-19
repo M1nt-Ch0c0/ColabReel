@@ -47,7 +47,7 @@ export interface AgentBinding {
   getNavIntentSeq?: () => number
   hasDirtyInlineEdit?: () => boolean
   hasPendingFiles?: () => boolean
-  run: (request: AgentRunRequest) => void
+  run: (request: AgentRunRequest) => Promise<boolean>
 }
 
 export interface EditorToken {

@@ -1,7 +1,7 @@
 import { ArrowUpToLine } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '../../../api/client'
-import { toWorkflowTemplateWire, type WfDef, type WfRun } from '../../../api/types'
+import { toWorkflowTemplateWire, type WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { NamePrompt } from '../../../ui/NamePrompt'
 import { AutoOffloadBadge, workflowUsesAutoOffload } from '../../../ui/OffloadField'
@@ -11,15 +11,9 @@ import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
 import { useRunEditor } from './useRunEditor'
-import type { OpenDraftOptions } from '../agent/agentTypes'
-import { isStaleStepOutput, jumpToSection, pausedReviewStepIds, type OpenRunOptions, type Selection } from './workflowTypes'
+import { isStaleStepOutput, jumpToSection, pausedReviewStepIds, type Selection } from './workflowTypes'
 
-export function RunCanvas({ run, openRun, openDraft, selection }: {
-  run: WfRun
-  openRun: (id: string, opts?: OpenRunOptions) => void
-  openDraft?: (workflow: WfDef, opts: OpenDraftOptions) => void | Promise<void>
-  selection: Selection
-}) {
+export function RunCanvas({ run, selection }: { run: WfRun; selection: Selection }) {
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
   const appStatus = useStore(s => s.status)
@@ -33,7 +27,7 @@ export function RunCanvas({ run, openRun, openDraft, selection }: {
     dismissOrphanedShotConflicts, resolveConflict, act,
     updateWorkflow, updateStep, remove, addStep, moveStep,
     agentBinding, outputEditor, getRevision,
-  } = useRunEditor(run, openRun, selection, openDraft)
+  } = useRunEditor(run, selection)
 
   const saveTpl = async (name: string) => {
     try {

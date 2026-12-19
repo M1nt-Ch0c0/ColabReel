@@ -136,7 +136,7 @@ function isImeComposing(event: KeyboardEvent<HTMLInputElement>): boolean {
 export function flushActiveNumericInput(): void {
   if (typeof document === 'undefined') return
   const active = document.activeElement
-  if (active instanceof HTMLInputElement && active.dataset.numericInput === 'true') {
+  if (typeof HTMLInputElement !== 'undefined' && active instanceof HTMLInputElement && active.dataset.numericInput === 'true') {
     active.blur()
   }
 }

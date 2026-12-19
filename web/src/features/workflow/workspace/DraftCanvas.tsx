@@ -1,5 +1,5 @@
 import { ArrowUpToLine, Play, Save } from 'lucide-react'
-import type { WfDef, WfRun } from '../../../api/types'
+import type { WfDraftState } from '../../../store/store'
 import { AutoOffloadBadge, workflowUsesAutoOffload } from '../../../ui/OffloadField'
 import { AGENT_COPY as C } from '../agentCopy'
 import { StepIcon } from '../NodeCanvas'
@@ -8,36 +8,13 @@ import { StepCard } from './StepCard'
 import { useDraftWorkflow } from './useDraftWorkflow'
 import { WorkflowDescription } from './WorkflowDescription'
 import { WorkflowTopic } from './WorkflowTopic'
-import type { OpenDraftOptions } from '../agent/agentTypes'
-import { jumpToSection, type OpenRunOptions, type PendingRunAction, type Selection } from './workflowTypes'
+import { jumpToSection, type Selection } from './workflowTypes'
 
-export function DraftCanvas({
-  tpl, draftGen, initialDraftId, pendingAction, consumePendingAction,
-  isNavGenCurrent, getExplicitNavSeq, openRun, openDraft, commitDraftRun, selection,
-}: {
-  tpl: WfDef
-  draftGen: number
-  initialDraftId?: string
-  pendingAction?: PendingRunAction | null
-  consumePendingAction?: () => void
-  isNavGenCurrent?: (gen: number) => boolean
-  getExplicitNavSeq?: () => number
-  openRun: (id: string, opts?: OpenRunOptions) => void
-  openDraft?: (workflow: WfDef, opts: OpenDraftOptions) => void | Promise<void>
-  commitDraftRun: (gen: number, run: WfRun) => boolean
-  selection: Selection
-}) {
+export function DraftCanvas({ draft, selection }: { draft: WfDraftState; selection: Selection }) {
   const {
     data, wf, topic, setTopic, pending, starting, local, setInlineDirty,
     updateWorkflow, updateStep, remove, addStep, moveStep, start, agentBinding,
-  } = useDraftWorkflow(tpl, draftGen, openRun, commitDraftRun, selection, {
-    initialDraftId,
-    pendingAction,
-    consumePendingAction,
-    isNavGenCurrent,
-    getExplicitNavSeq,
-    openDraft,
-  })
+  } = useDraftWorkflow(draft, selection)
 
   return (
     <div className="run" inert={starting}>

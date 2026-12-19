@@ -1,42 +1,6 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, test } from 'node:test'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createServer } from 'vite'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const webRoot = resolve(__dirname, '..')
-
-function createMemoryStorage() {
-  const map = new Map()
-  return {
-    getItem: k => (map.has(k) ? map.get(k) : null),
-    setItem: (k, v) => { map.set(String(k), String(v)) },
-    removeItem: k => { map.delete(k) },
-    clear: () => { map.clear() },
-    key: i => [...map.keys()][i] ?? null,
-    get length() { return map.size },
-  }
-}
-
-Object.defineProperty(globalThis, 'localStorage', { value: createMemoryStorage(), configurable: true, writable: true })
-globalThis.location ??= { search: '', pathname: '/', href: 'http://127.0.0.1/', hash: '' }
-globalThis.window ??= {
-  location: globalThis.location,
-  localStorage: globalThis.localStorage,
-  addEventListener: () => {},
-  removeEventListener: () => {},
-  setTimeout: globalThis.setTimeout,
-  clearTimeout: globalThis.clearTimeout,
-  matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
-}
-globalThis.document ??= {
-  visibilityState: 'visible',
-  hidden: false,
-  documentElement: { dataset: {}, style: { setProperty: () => {} } },
-  addEventListener: () => {},
-  removeEventListener: () => {},
-}
+import { workflowTestServer, makeRun, makeStep, makeWf } from './workflow-fixture.mjs'
 
 let vite
 let plainSnippet
@@ -58,25 +22,8 @@ let resolveNodeGpuLabel
 let dedupeImageModelOptions
 let sourceAssetCount
 
-const makeStep = (id, name = '分镜') => ({
-  id, name, type: 'llm_script', enabled: true, pause_after: false,
-  config: { scene_count: 3, style_prompt: '' },
-})
-
-const makeWf = (over = {}) => ({
-  id: 'wf1', name: '深夜拉面馆', description: '初始简介', steps: [makeStep('s1')], variables: {}, ...over,
-})
-
-const makeRun = (over = {}) => ({
-  id: 'run_1', status: 'draft', topic: '雨夜拉面', editor_revision: 'rev1',
-  workflow: makeWf(), step_states: {}, logs: [], assets: [], created_at: 1, updated_at: 1, ...over,
-})
-
 before(async () => {
-  vite = await createServer({
-    root: webRoot, configFile: false, appType: 'custom',
-    server: { middlewareMode: true, hmr: false, watch: null, ws: false },
-  })
+  vite = await workflowTestServer()
   ;({ plainSnippet } = await vite.ssrLoadModule('/src/features/workflow/agent/plainSnippet.ts'))
   ;({ AGENT_COPY, STEP_OUTPUT_COPY, errorCopy, findBannedTerms } = await vite.ssrLoadModule('/src/features/workflow/agentCopy.ts'))
   ;({ activeStepJob, formatStepLiveProgress, resolveNodeGpuLabel } = await vite.ssrLoadModule('/src/features/workflow/NodeCanvas.tsx'))
@@ -89,8 +36,9 @@ before(async () => {
   ;({ mergeHistory } = await vite.ssrLoadModule('/src/features/workflow/agent/agentHistory.ts'))
   ;({ reconcileDetachedOutcome } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts'))
   ;({ isDescriptionDirty, resolveDescriptionCommit } = await vite.ssrLoadModule('/src/features/workflow/workspace/WorkflowDescription.tsx'))
-  ;({ tryRebaseRunEdits, canCommitAgentRefresh } = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunEditor.ts'))
-  ;({ shouldConflictInitialDraftCreate } = await vite.ssrLoadModule('/src/features/workflow/workspace/useDraftWorkflow.ts'))
+  ;({ canCommitAgentRefresh } = await vite.ssrLoadModule('/src/features/workflow/workspace/runCommands.ts'))
+  ;({ tryRebaseRunEdits } = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunEditor.ts'))
+  ;({ shouldConflictInitialDraftCreate } = await vite.ssrLoadModule('/src/features/workflow/workspace/draftCommands.ts'))
   ;({ useStore, toRunSummary, mergeRunSummary } = await vite.ssrLoadModule('/src/store/store.ts'))
   ;({ dedupeImageModelOptions } = await vite.ssrLoadModule('/src/lib/modelHint.ts'))
   ;({ sourceAssetCount } = await vite.ssrLoadModule('/src/features/workflow/NodeFields.tsx'))
@@ -485,7 +433,7 @@ describe('#126/#132/#147/#151/#155 workflow progress, stale outputs, checkpoints
 
   test('ordered process blocks (thinking, plan, host_approval, assistant_segment, pendingQuestion) and coordinator conflict invariants', async () => {
     const reducerMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentReducer.ts')
-    const queueMod = await vite.ssrLoadModule('/src/features/workflow/workspace/useRunSaveQueue.ts')
+    const queueMod = await vite.ssrLoadModule('/src/features/workflow/workspace/runCoordinator.ts')
     const capsuleMod = await vite.ssrLoadModule('/src/features/workflow/AgentStatusCapsule.tsx')
 
     let st = reducerMod.INITIAL_AGENT_STATE
@@ -994,7 +942,7 @@ describe('#118 / #119 / #125 / #156 workflow UI pure helpers & copy hygiene', ()
   })
 })
 
-describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageBridge, and wfDraft', () => {
+describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap and wfDraft', () => {
   test('planSyncedExchangeReaction handles open/chat, closed, settings, and drawer states without re-trigger loop', async () => {
     const timelineMod = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts')
     const { planSyncedExchangeReaction } = timelineMod
@@ -1245,103 +1193,7 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.equal(merged60.length, 60)
   })
 
-  test('StageBridge tolerates ~120ms AnimatePresence unmount/remount gap, coalesces same-commit swaps, and isolates unregister tokens', async () => {
-    const bridgeMod = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
-    const { StageBridge, buildStageSnapshot } = bridgeMod
-
-    const microtasks = []
-    const timers = new Map()
-    let tSeq = 1
-    const bridge = new StageBridge({
-      setTimeoutFn: (fn, ms) => { const id = tSeq++; timers.set(id, { fn, ms }); return id },
-      clearTimeoutFn: id => { timers.delete(id) },
-      scheduleMicrotask: fn => { microtasks.push(fn) },
-    })
-
-    const makeAdapter = (kind, stageKey, name = '工作流', selected = '') => {
-      let currentName = name
-      let currentSelected = selected
-      const binding = () => ({
-        editor: { topic: '', workflow: makeWf({ name: currentName }) },
-        runId: kind === 'workflow_run' ? stageKey : undefined,
-        draftId: kind !== 'workflow_run' ? stageKey : undefined,
-        apply: async next => next,
-        openRun: () => {},
-        run: () => {},
-      })
-      return {
-        setName: next => { currentName = next },
-        setSelected: next => { currentSelected = next },
-        adapter: {
-          kind,
-          stageKey,
-          getBinding: binding,
-          getSelection: () => ({ selected: currentSelected, clearSelection: () => {} }),
-          getSnapshot: () => buildStageSnapshot({ kind, stageKey, binding: binding(), selected: currentSelected }),
-        },
-      }
-    }
-
-    let notifications = 0
-    const unsub = bridge.subscribe(() => { notifications += 1 })
-
-    // 1. Register + non-reactive read + snapshot dedup
-    const a = makeAdapter('workflow_run', 'wr_a', '流程 A')
-    const unregA = bridge.register(a.adapter)
-    assert.equal(bridge.get(), a.adapter)
-    assert.equal(bridge.get('wr_a'), a.adapter)
-    assert.equal(bridge.get('wr_b'), null)
-    assert.equal(notifications, 1)
-
-    // Unchanged snapshot notification is a strict no-op
-    bridge.notifySnapshotChange('workflow_run', 'wr_a')
-    assert.equal(notifications, 1)
-    // UI-visible change (selected step) notifies once
-    a.setSelected('s1')
-    bridge.notifySnapshotChange('workflow_run', 'wr_a')
-    assert.equal(notifications, 2)
-
-    // 2. Same-commit swap (unregister A then register B before microtask): zero transient null notification
-    const b = makeAdapter('workflow_run', 'wr_b', '流程 B')
-    unregA()
-    assert.equal(bridge.get(), null, 'get() never returns unmounted stage')
-    const unregB = bridge.register(b.adapter)
-    assert.equal(notifications, 3)
-    // Flush stale microtask queued by unregA: must be a no-op since B is active
-    while (microtasks.length) microtasks.shift()()
-    assert.equal(notifications, 3)
-    assert.equal(bridge.get('wr_b'), b.adapter)
-
-    // Re-invoking old unregA is isolated and cannot clear B
-    unregA()
-    assert.equal(bridge.get('wr_b'), b.adapter)
-
-    // 3. 120ms AnimatePresence unmount/remount gap: waitFor resolves as soon as target registers
-    unregB()
-    while (microtasks.length) microtasks.shift()()
-    assert.equal(bridge.get(), null)
-    assert.equal(notifications, 4)
-
-    const waitPromise = bridge.waitFor(item => item.kind === 'workflow_draft' && item.stageKey === 'draft_1', 350)
-    assert.equal(timers.size, 1)
-    const draft = makeAdapter('workflow_draft', 'draft_1', '草稿 1')
-    const unregDraft = bridge.register(draft.adapter)
-    const resolved = await waitPromise
-    assert.equal(resolved, draft.adapter)
-    assert.equal(timers.size, 0, 'waiter timer cleared immediately on match')
-
-    // 4. Timeout resolves cleanly to null without throwing
-    const missPromise = bridge.waitFor(item => item.stageKey === 'never_mounts', 200)
-    assert.equal(timers.size, 1)
-    for (const entry of [...timers.values()]) entry.fn()
-    assert.equal(await missPromise, null)
-
-    unregDraft()
-    unsub()
-    bridge.reset()
-  })
-
-  test('useStore.wfDraft persists serializable draft across workspace switches and clears on openWorkflowRun', () => {
+  test('a draft survives workspace switches and clears when a run actually opens', async t => {
     const wf = makeWf({ name: '草稿持久验证' })
     useStore.getState().setWorkspace('workflow')
     useStore.getState().setWfDraft({
@@ -1356,9 +1208,13 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     useStore.getState().setWorkspace('workflow')
     assert.equal(useStore.getState().wfDraft?.workflow.name, '草稿持久验证')
 
-    useStore.getState().openWorkflowRun('wr_target_1')
+    const { openRun } = await vite.ssrLoadModule('/src/features/workflow/workspace/workflowCommands.ts')
+    const { api } = await vite.ssrLoadModule('/src/api/client.ts')
+    t.mock.method(api.wf, 'run', async id => ({ run: makeRun({ id }) }))
+    await openRun('wr_target_1')
     assert.equal(useStore.getState().wfDraft, null)
-    assert.equal(useStore.getState().wfRun, null)
+    assert.equal(useStore.getState().wfRun.id, 'wr_target_1')
+    useStore.getState().setWfRun(null)
   })
 
   test('#63-1 TimelineLoadCoordinator avoids singleton deadlock and cross-key queued flag leak across scope switches', async () => {
@@ -1435,119 +1291,6 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
       wasConnected: true, nowConnected: false, sseEnabled: true,
       shown: { open: true, tab: 'chat' },
     }), 'none')
-  })
-
-  test('#63-3 StageBridge snapshot tracks pendingAction consumption on DraftCanvas', async () => {
-    const { StageBridge, buildStageSnapshot } = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
-    const bridge = new StageBridge()
-    let pendingAction = { exchangeId: 'ex_42', action: { step_id: 's1', single_step: true }, fingerprint: 'fp' }
-    const binding = () => ({
-      editor: { topic: 't', workflow: makeWf() },
-      draftId: 'd'.repeat(32),
-      pendingAction,
-      apply: async next => next,
-      openRun: () => {},
-      run: () => {},
-    })
-    const adapter = {
-      kind: 'workflow_draft',
-      stageKey: 'd'.repeat(32),
-      getBinding: binding,
-      getSelection: () => ({ selected: '', clearSelection: () => {} }),
-      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_draft', stageKey: 'd'.repeat(32), binding: binding(), selected: '' }),
-    }
-    let notifies = 0
-    const unsub = bridge.subscribe(() => { notifies += 1 })
-    const unreg = bridge.register(adapter)
-    assert.equal(adapter.getSnapshot().pendingActionId, 'ex_42')
-    assert.equal(notifies, 1)
-
-    // Consuming pendingAction MUST change pendingActionId and trigger a subscriber notification
-    pendingAction = null
-    bridge.notifySnapshotChange('workflow_draft', 'd'.repeat(32))
-    assert.equal(adapter.getSnapshot().pendingActionId, '')
-    assert.equal(notifies, 2)
-
-    unreg()
-    unsub()
-    bridge.reset()
-  })
-
-  test('#63-4 provisional apply() fails closed with ApiError(409, busy) and openRunFromRoot awaits StageBridge + honors guard', async () => {
-    const { StageBridge, buildStageSnapshot } = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
-    const { ApiError, api } = await vite.ssrLoadModule('/src/api/client.ts')
-    const rootMod = await vite.ssrLoadModule('/src/features/workflow/RootWorkflowAgent.tsx')
-
-    const timers = new Map()
-    let tSeq = 1
-    const bridge = new StageBridge({
-      setTimeoutFn: (fn, ms) => { const id = tSeq++; timers.set(id, { fn, ms }); return id },
-      clearTimeoutFn: id => { timers.delete(id) },
-    })
-
-    // 1. provisionalRunBinding.apply rejects with ApiError(409, 'busy') on waitFor timeout (never fakes save success)
-    const run = makeRun({ id: 'wr_timeout' })
-    const provRun = rootMod.createProvisionalRunBinding(run, () => {}, bridge, 100)
-    const runApplyPromise = provRun.apply({ topic: 'updated', workflow: makeWf() }, 'rev1')
-    for (const t of [...timers.values()]) t.fn()
-    timers.clear()
-    await assert.rejects(runApplyPromise, err => err instanceof ApiError && err.status === 409 && err.code === 'busy')
-
-    // 2. provisionalDraftBinding.apply rejects with ApiError(409, 'busy') when wfDraft was cleared or switched
-    const draft = { draftId: 'd'.repeat(32), workflow: makeWf(), topic: 'orig', pendingAction: null }
-    useStore.getState().setWfDraft(null)
-    const provDraft = rootMod.createProvisionalDraftBinding(draft, () => {}, bridge, 100)
-    const draftApplyMiss = provDraft.apply({ topic: 'new', workflow: makeWf() }, null)
-    for (const t of [...timers.values()]) t.fn()
-    timers.clear()
-    await assert.rejects(draftApplyMiss, err => err instanceof ApiError && err.status === 409 && err.code === 'busy')
-
-    // When wfDraft matches draftId, provisionalDraftBinding.apply updates useStore.wfDraft cleanly
-    useStore.getState().setWfDraft(draft)
-    const draftApplyHit = provDraft.apply({ topic: 'updated-draft', workflow: makeWf({ name: '新草稿' }) }, null)
-    for (const t of [...timers.values()]) t.fn()
-    timers.clear()
-    const applied = await draftApplyHit
-    assert.equal(applied.editor.topic, 'updated-draft')
-    assert.equal(useStore.getState().wfDraft?.topic, 'updated-draft')
-    useStore.getState().setWfDraft(null)
-
-    // 3. openRunFromRoot awaits StageBridge in workflow workspace during 120ms gap, preserving opts
-    useStore.getState().setWorkspace('workflow')
-    let forwarded = null
-    const openRunFromRoot = rootMod.createOpenRunFromRoot(bridge, 350)
-    const openPromise = openRunFromRoot('wr_new', { auto: true, guard: () => true })
-    const stageBinding = {
-      editor: { topic: '', workflow: makeWf() },
-      runId: 'wr_cur',
-      apply: async next => next,
-      openRun: (id, opts) => { forwarded = { id, opts } },
-      run: () => {},
-    }
-    const unreg = bridge.register({
-      kind: 'workflow_run',
-      stageKey: 'wr_cur',
-      getBinding: () => stageBinding,
-      getSelection: () => ({ selected: '', clearSelection: () => {} }),
-      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_run', stageKey: 'wr_cur', binding: stageBinding, selected: '' }),
-    })
-    await openPromise
-    assert.equal(forwarded?.id, 'wr_new')
-    assert.equal(forwarded?.opts?.auto, true)
-    unreg()
-
-    // 4. openRunFromRoot fallback honors opts.guard() so stale auto-open never fetches or commits
-    const origGetRun = api.wf.run
-    let fetchedRunCalls = 0
-    api.wf.run = async () => { fetchedRunCalls += 1; return { run: makeRun({ id: 'wr_guarded' }) } }
-    try {
-      useStore.getState().setWorkspace('image')
-      await openRunFromRoot('wr_guarded', { auto: true, guard: () => false })
-      assert.equal(fetchedRunCalls, 0)
-    } finally {
-      api.wf.run = origGetRun
-    }
-    bridge.reset()
   })
 
   test('#63-5 Case-2 host_disconnected upgrade drops stale pre-disconnect blocks and preserves images symmetrically', async () => {
@@ -2129,42 +1872,12 @@ describe('v0.14 PR 2: Global Sessions, SessionTarget, Working Target Pill, and T
     assert.equal(openedRun?.opts?.auto, true)
   })
 
-  test('Finding #2a & #5a: createOpenDraftFromRoot delegates to StageBridge openDraft on workflow workspace and WorkflowStart materialization triggers auto-pin', async () => {
-    const { StageBridge, buildStageSnapshot } = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
-    const rootMod = await vite.ssrLoadModule('/src/features/workflow/RootWorkflowAgent.tsx')
+  test('Opening a draft across workspaces and materializing one from a turn auto-pins its target', async () => {
+    const { openDraft } = await vite.ssrLoadModule('/src/features/workflow/workspace/workflowCommands.ts')
     const rec = await vite.ssrLoadModule('/src/features/workflow/agent/agentReconcile.ts')
-
-    // 1. On workflow workspace, createOpenDraftFromRoot routes through live StageBridge openDraft (flushing prevRunId & bumping draftGen)
-    const bridge = new StageBridge()
-    useStore.setState({ workspace: 'workflow', wfRun: makeRun({ id: 'wr_prev' }), wfDraft: null })
-    let delegated = null
-    const stageBinding = {
-      editor: { topic: '', workflow: makeWf() },
-      runId: 'wr_prev',
-      apply: async next => next,
-      openRun: () => {},
-      openDraft: (wf, opts) => { delegated = { wf, opts } },
-      run: () => {},
-    }
-    const unreg = bridge.register({
-      kind: 'workflow_run',
-      stageKey: 'wr_prev',
-      getBinding: () => stageBinding,
-      getSelection: () => ({ selected: '', clearSelection: () => {} }),
-      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_run', stageKey: 'wr_prev', binding: stageBinding, selected: '' }),
-    })
-    const openDraftFromRoot = rootMod.createOpenDraftFromRoot(bridge, 100)
     const draftHex = 'e'.repeat(32)
-    await openDraftFromRoot(makeWf({ name: '恢复草稿' }), { draftId: draftHex, topic: '雨夜主题' })
-    assert.equal(delegated?.wf.name, '恢复草稿')
-    assert.equal(delegated?.opts.draftId, draftHex)
-    assert.equal(delegated?.opts.topic, '雨夜主题')
-    unreg()
-    bridge.reset()
-
-    // 2. From image workspace, createOpenDraftFromRoot clears wfRun, sets wfDraft, and switches to workflow
     useStore.setState({ workspace: 'image', wfRun: makeRun({ id: 'wr_prev' }), wfDraft: null })
-    await openDraftFromRoot(makeWf({ name: '跨页恢复草稿' }), { draftId: draftHex, topic: '晴日主题' })
+    await openDraft(makeWf({ name: '跨页恢复草稿' }), { draftId: draftHex, topic: '晴日主题' })
     assert.equal(useStore.getState().workspace, 'workflow')
     assert.equal(useStore.getState().wfRun, null)
     assert.equal(useStore.getState().wfDraft?.draftId, draftHex)
@@ -2232,4 +1945,3 @@ describe('v0.14 PR 2: Global Sessions, SessionTarget, Working Target Pill, and T
     }
   })
 })
-

@@ -1,7 +1,6 @@
 import type { Dispatch, RefObject } from 'react'
 import { ApiError } from '../../../api/client'
 import {
-  normalizeWorkflowDef,
   type AgentDoneEvent,
   type AgentErrorEvent,
   type EditorSnapshot,
@@ -11,6 +10,7 @@ import {
   type SessionTarget,
 } from '../../../api/types'
 import { useStore } from '../../../store/store'
+import { applyDraftEditor } from '../workspace/draftCommands'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import { applySerializedComposerPatch } from '../useComposerBridge'
 import type { AgentAction } from './agentReducer'
@@ -60,19 +60,12 @@ function bindingMatchesDraftOrStart(binding: AgentBinding, target: SessionTarget
   return false
 }
 
-function updateBackgroundDraftInStore(target: SessionTarget, next: EditorSnapshot): EditorSnapshot | null {
+function updateBackgroundDraftInStore(target: SessionTarget, next: EditorSnapshot, base: DetachedTurn['baseToken']): EditorSnapshot | null {
   if (target.kind !== 'workflow_draft' || !target.draft_id) return null
   const canon = canonicalDraftId(target.draft_id)
   const cur = useStore.getState().wfDraft
   if (!cur || canonicalDraftId(cur.draftId) !== canon) return null
-  const normalizedWf = normalizeWorkflowDef(next.workflow)
-  let updated = false
-  useStore.getState().updateWfDraft(prev => {
-    if (!prev || canonicalDraftId(prev.draftId) !== canon) return prev
-    updated = true
-    return { ...prev, workflow: normalizedWf, topic: next.topic }
-  })
-  return updated ? { topic: next.topic, workflow: normalizedWf } : null
+  return applyDraftEditor(cur.draftId, next, base)
 }
 
 export async function reconcileDetachedOutcome({
@@ -149,7 +142,7 @@ export async function reconcileDetachedOutcome({
     if (!bindingMatchesDraftOrStart(current, effectiveTarget)) {
       // Do not mutate an unrelated mounted stage; update background wfDraft store only if exact draftId matches.
       if (outcome.kind === 'apply_draft') {
-        const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor)
+        const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor, handoff.baseToken)
         if (updatedBg && activeKeyRef.current === handoff.key) {
           dispatch({
             type: 'AMEND_EXCHANGE',
@@ -469,7 +462,7 @@ export async function reconcileLiveSseTerminal({
         ? bindingMatchesRun(cur, effectiveTarget)
         : bindingMatchesDraftOrStart(cur, effectiveTarget)
       if (!stageMatchesForApply) {
-        const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor)
+        const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor, baseToken)
         if (updatedBg) {
           resolvedPatch = {
             ...patch,
@@ -623,7 +616,7 @@ export async function reconcileLiveSseTerminal({
       ? bindingMatchesRun(current, effectiveTarget)
       : bindingMatchesDraftOrStart(current, effectiveTarget)
     if (!stageMatchesForApply) {
-      const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor)
+      const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor, baseToken)
       if (updatedBg) {
         nextEditor = updatedBg
         appliedWorkflow = sceneCountLabel(baseEditor, nextEditor) ?? chat.applied.workflow

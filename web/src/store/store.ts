@@ -1,6 +1,6 @@
 import type { GalleryFilter } from '../features/library/gallery'
+import type { DraftAttempt } from '../features/workflow/workspace/draftCommands'
 import type { PendingRunAction } from '../features/workflow/agent/agentTypes'
-import { workflowLink } from '../features/workflow/workspace/workflowNavigation'
 // 全局状态。服务端数据由统一 SSE 实时推送，本地只保留草稿、视图偏好和弹层。
 import { create } from 'zustand'
 import { api, ApiError, TransportError } from '../api/client'
@@ -22,6 +22,12 @@ export interface WfDraftState {
   workflow: WfDef
   topic: string
   pendingAction: PendingRunAction | null
+  // In-memory state belongs to this draft. Only topic and workflow go on the wire.
+  pending?: 'save' | 'run' | null
+  files?: Record<string, File[]>
+  attempt?: DraftAttempt
+  localEditSequence?: number
+  dirtyInline?: boolean
 }
 
 export interface ToastItem { id: number; text: string; kind: 'ok' | 'err' | ''; undo?: { label: string; fn: () => void } }
@@ -375,7 +381,6 @@ interface Store {
   refresh: () => Promise<void>
   loadRounds: () => Promise<void>
   setWorkspace: (w: Workspace) => void
-  openWorkflowRun: (runId: string, stepId?: string) => void
   patchDraft: (p: Partial<Draft>, revision?: string) => void
   openSheet: (s: SheetName, args?: Record<string, unknown>) => void
   closeSheet: () => void
@@ -760,11 +765,6 @@ export const useStore = create<Store>((set, get) => {
     }
     set({ workspace: w, draftMode: w, draft: nextDraft, draftRevision: s.modeRevisions[w] })
   },
-  openWorkflowRun: (runId, stepId = '') => {
-    workflowLink(runId, stepId)
-    set({ wfRun: null, wfDraft: null })
-    get().setWorkspace('workflow')
-  },
   patchDraft: (p, revision) => {
     const prev = get()
     const draft = { ...prev.draft, ...p }
@@ -1014,9 +1014,9 @@ export const useStore = create<Store>((set, get) => {
   },
   setWfRun: r => set(s => {
     const wfData = r ? mergeRunSummary(s.wfData, toRunSummary(r)) : s.wfData
-    return wfData !== s.wfData ? { wfRun: r, wfData } : { wfRun: r }
+    return { wfRun: r, wfData, ...(r ? { wfDraft: null } : {}) }
   }),
-  setWfDraft: draft => set({ wfDraft: draft }),
+  setWfDraft: draft => set({ wfDraft: draft, ...(draft ? { wfRun: null } : {}) }),
   updateWfDraft: updater => set(s => {
     const next = updater(s.wfDraft)
     return next === s.wfDraft ? s : { wfDraft: next }

@@ -9,21 +9,17 @@ import { expand, instant } from '../../ui/motion'
 import { AGENT_COPY as C } from './agentCopy'
 import { NodeCanvas, nodeName } from './NodeCanvas'
 import { NodeFields } from './NodeFields'
-import { useRegisterStageBridge } from './stageBridge'
+import { selectNode, selectShot, useWorkflowView } from './workspace/workflowCommands'
 import type { AgentBinding } from './WorkflowAgent'
 import type { DraftFiles, RunAction } from './WorkflowAssets'
 import { isStaleStepOutput, partialStepProgress, type StepUpdate, type WorkflowUpdate } from './workspace/workflowTypes'
 
 export function useWorkflowSelection() {
-  const [selected, setSelected] = useState(() => {
-    const params = new URLSearchParams(location.search)
-    return params.has('workflow') ? params.get('node') || '' : ''
-  })
-  const [shot, setShot] = useState<{ stepId: string; id: string; n: number }>()
+  const selected = useWorkflowView(s => s.selected)
+  const shot = useWorkflowView(s => s.shot)
   const agentOpen = useStore(s => s.assistantOpen)
   const setAgentOpen = useStore(s => s.setAssistantOpen)
-  const select = useCallback((id: string) => { setSelected(id); setShot(undefined) }, [])
-  const selectShot = useCallback((stepId: string, id: string, n: number) => { setSelected(stepId); setShot({ stepId, id, n }) }, [])
+  const select = selectNode
   const ask = useCallback((id: string) => {
     select(id)
     setAgentOpen(true)
@@ -196,20 +192,6 @@ export function WorkflowBoard({
   const { selected, select, ask } = selection
   const current = wf.steps.find(step => step.id === selected)
   useEffect(() => { if (selected && !current) select('') }, [current, selected, select])
-  const output = current && run?.step_states[current.id]?.output
-  const shots = output?.scenes ?? output?.items
-  const shot = selection.shot?.stepId === current?.id && Array.isArray(shots)
-    && shots.some(row => row?.shot_id === selection.shot?.id) ? selection.shot : undefined
-  const clearSelection = useCallback(() => select(''), [select])
-  useRegisterStageBridge({
-    kind: binding.runId ? 'workflow_run' : 'workflow_draft',
-    stageKey: binding.runId || binding.draftId || '',
-    binding,
-    selected: current?.id ?? '',
-    selectedShot: shot,
-    clearSelection,
-  })
-
   const [showVars, setShowVars] = useState(false)
   const [scale, setScale] = useState(1)
   const [fitSignal, setFitSignal] = useState(0)

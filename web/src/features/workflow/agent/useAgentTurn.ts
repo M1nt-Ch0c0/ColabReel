@@ -7,6 +7,7 @@ import { flushActiveNumericInput } from '../../../ui/NumericInput'
 import { AGENT_COPY as C } from '../agentCopy'
 import { composerClient } from '../useComposerBridge'
 import type { useChatImages } from '../useChatImages'
+import { draftToken } from '../workspace/draftCommands'
 import { turnHistory } from './agentHistory'
 import { reconcileTerminalExchange } from './agentReconcile'
 import type { AgentAction, AgentConversationState } from './agentReducer'
@@ -289,6 +290,8 @@ export function useAgentTurn({
         // If user edited this draft before switching tabs, keep sending the in-memory draft snapshot.
         const storeDraft = useStore.getState().wfDraft
         if (storeDraft && canonicalDraftId(storeDraft.draftId) === canonicalDraftId(sendTarget.draft_id)) {
+          handoff.baseToken = draftToken(storeDraft)
+          handoff.baseEditor = { workflow: storeDraft.workflow, topic: storeDraft.topic }
           turnBody.workflow = storeDraft.workflow
           turnBody.topic = storeDraft.topic
         }

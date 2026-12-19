@@ -9,7 +9,7 @@ import { AGENT_COPY as C, errorCopy, shotLabel, type ProposalField, type Proposa
 import { ConflictBar, type ConflictKind } from './ConflictBar'
 import { proposalDiff } from './proposalDiff'
 import { doesProposalMatchStage, proposalTarget, resolveTargetLabel } from './agent/sessionTarget'
-import { getRunSaveToastSeq } from './workspace/useRunSaveQueue'
+import { getRunSaveToastSeq } from './workspace/runCoordinator'
 
 const proposalUpdates = new EventTarget()
 const activeProposalLocks = new Set<string>()

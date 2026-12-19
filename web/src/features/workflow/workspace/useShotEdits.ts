@@ -1,7 +1,8 @@
+import { receiveShotUpdate } from './shotUpdates'
 import { useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api, ApiError } from '../../../api/client'
-import type { RunShotUpdate, ShotEdit, ShotField, ShotWriteResult, WfRun } from '../../../api/types'
+import type { ShotEdit, ShotWriteResult, WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import {
@@ -9,10 +10,10 @@ import {
   hasStepShotEditsState, notifyCoordinator, overlayShotCoordinatorState, recordShotConflict,
   recordShotEdit, resumeCoordinatorQueue, serializeCoordinatorWrite, subscribeRunCoordinator,
   type RunCoordinator,
-} from './useRunSaveQueue'
+} from './runCoordinator'
 import {
-  findStepShot, getStepShotRows, inferShotListKey, outputKey, shotListKeyForField,
-  type EditablePrompt, type OutputEditor, type OutputShot, type RunSaveQueue, type ShotEditConflict,
+  findStepShot, getStepShotRows, outputKey, shotListKeyForField,
+  type EditablePrompt, type OutputEditor, type RunSaveQueue, type ShotEditConflict,
 } from './workflowTypes'
 
 export function overlayRetainedShotEdits(run: WfRun, entry: RunCoordinator): WfRun {
@@ -59,57 +60,27 @@ export function useShotEdits(runId: string, queue: RunSaveQueue) {
     })
   }, [])
 
-  const receiveOutput = useCallback((update: RunShotUpdate, output?: Record<string, unknown>, animate = true) => {
-    const current = useStore.getState().wfRun
-    if (!current || current.id !== update.run_id) return
-    const state = current.step_states[update.step_id]
-    const list = inferShotListKey(output ?? state?.output, update.changes)
-    const rows = state?.output[list] as OutputShot[] | undefined
-    if (!state || !Array.isArray(rows)) return
-    const coord = getRunCoordinator(update.run_id)
-    const snapshot = Array.isArray(output?.[list]) ? (output[list] as OutputShot[]) : undefined
-    const rendered = snapshot?.length && (snapshot[0].generation > (rows[0]?.generation ?? 0)) ? snapshot : rows
-    const acknowledged = new Map(update.changes.map(change => [outputKey(change.shot_id, change.field), change.version]))
-    const highlight: Record<string, number> = {}
-    const next = rendered.map(row => {
-      let result = row
-      const remote = snapshot?.find(shot => shot.shot_id === row.shot_id && shot.generation === row.generation)
-      const changes = remote
-        ? (Object.entries(remote.field_versions) as [ShotField, number][])
-            .map(([field, version]) => ({ field, version, value: remote[field] ?? '' }))
-        : update.changes.filter(change => row.shot_id === change.shot_id && row.generation === change.generation)
-      for (const { field, version, value } of changes) {
-        if ((result.field_versions[field] ?? 0) >= version) continue
-        const shortKey = outputKey(row.shot_id, field)
-        const fullKey = `output:${update.step_id}:${shortKey}`
-        const committed = acknowledged.get(shortKey) === version
-        const dirty = coord.shotEdits.has(fullKey) || coord.shotConflicts.has(fullKey)
-        if (dirty && (animate || !committed)) continue
-        result = {
-          ...result,
-          ...(!dirty ? { [field]: value } : {}),
-          field_versions: { ...result.field_versions, [field]: version },
-        }
-        if (animate && committed && !reducedMotion) highlight[shortKey] = ++flashSeq.current
-      }
-      return result
-    })
-    if (next.length !== rows.length || next.some((item, i) => item !== rows[i])) {
-      setRun({
-        ...current,
-        step_states: {
-          ...current.step_states,
-          [update.step_id]: { ...state, output: { ...state.output, [list]: next } },
-        },
-      })
-    }
-    if (Object.keys(highlight).length) {
-      setFlashes(prior => ({ ...prior, ...highlight }))
-      window.setTimeout(() => {
-        for (const [key, version] of Object.entries(highlight)) clearFlash(key, version)
+  const receiveOutput = receiveShotUpdate
+
+  useEffect(() => {
+    if (reducedMotion) return
+    const observers = getRunCoordinator(runId).shotHighlights
+    const timers = new Set<number>()
+    const highlight = (keys: string[]) => {
+      const updates = Object.fromEntries(keys.map(key => [key, ++flashSeq.current]))
+      setFlashes(prior => ({ ...prior, ...updates }))
+      const timer = window.setTimeout(() => {
+        timers.delete(timer)
+        for (const [key, version] of Object.entries(updates)) clearFlash(key, version)
       }, 900)
+      timers.add(timer)
     }
-  }, [clearFlash, reducedMotion, setRun])
+    observers.add(highlight)
+    return () => {
+      observers.delete(highlight)
+      timers.forEach(timer => window.clearTimeout(timer))
+    }
+  }, [clearFlash, reducedMotion, runId])
 
   // Restore any retained unsaved/conflicted shot edits when returning to this run.
   useEffect(() => {
