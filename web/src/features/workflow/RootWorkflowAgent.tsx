@@ -1,15 +1,130 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
-import { api } from '../../api/client'
-import { normalizeWorkflowDef } from '../../api/types'
-import { assistantComposerScope, useStore } from '../../store/store'
+import { api, ApiError } from '../../api/client'
+import { normalizeWorkflowDef, type WfRun } from '../../api/types'
+import { assistantComposerScope, useStore, type WfDraftState } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
 import { snapshotFingerprint, type AgentBinding } from './agent/agentTypes'
-import { STAGE_BRIDGE_WAIT_MS, stageBridge } from './stageBridge'
+import { STAGE_BRIDGE_WAIT_MS, stageBridge, type StageBridge } from './stageBridge'
 import { WorkflowAgent } from './WorkflowAgent'
 import { commitRemoteWorkflowRun } from './workspace/useRunSaveQueue'
 import { blankWorkflow } from './workspace/workflowTypes'
 
 const NOOP = () => {}
+
+export function createOpenRunFromRoot(
+  bridge: StageBridge = stageBridge,
+  waitMs = STAGE_BRIDGE_WAIT_MS,
+): AgentBinding['openRun'] {
+  return async (id, handoff, opts) => {
+    if (useStore.getState().workspace === 'workflow') {
+      const live = bridge.get() ?? await bridge.waitFor(() => true, waitMs)
+      if (live && useStore.getState().workspace === 'workflow') {
+        live.getBinding().openRun(id, handoff, opts)
+        return
+      }
+    }
+    if (opts?.guard && !opts.guard()) return
+    try {
+      const { run } = await api.wf.run(id)
+      if (opts?.guard && !opts.guard()) return
+      commitRemoteWorkflowRun(run, { force: true })
+      useStore.getState().setWfDraft(null)
+      useStore.getState().setWorkspace('workflow')
+    } catch (e) {
+      useStore.getState().toast(e instanceof Error ? e.message : C.workspace.openRunFailed, 'err')
+    }
+  }
+}
+
+export function createProvisionalRunBinding(
+  wfRun: WfRun,
+  openRun: AgentBinding['openRun'],
+  bridge: StageBridge = stageBridge,
+  waitMs = STAGE_BRIDGE_WAIT_MS,
+): AgentBinding {
+  const runId = wfRun.id
+  return {
+    editor: { workflow: wfRun.workflow, topic: wfRun.topic },
+    editorRevision: wfRun.editor_revision,
+    runId,
+    status: wfRun.status,
+    locked: true,
+    apply: async (next, revision, meta) => {
+      const live = await bridge.waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, waitMs)
+      if (!live) throw new ApiError(409, '', 'busy')
+      return live.getBinding().apply(next, revision, meta)
+    },
+    refresh: async () => {
+      const live = await bridge.waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, waitMs)
+      return live?.getBinding().refresh?.()
+    },
+    onShotUpdate: (update, output) => {
+      const live = bridge.get(runId)
+      if (live) {
+        live.getBinding().onShotUpdate?.(update, output)
+        return
+      }
+      void bridge
+        .waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, waitMs)
+        .then(ready => ready?.getBinding().onShotUpdate?.(update, output))
+    },
+    openRun,
+    run: req => {
+      void bridge
+        .waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, waitMs)
+        .then(ready => ready?.getBinding().run(req))
+    },
+  }
+}
+
+export function createProvisionalDraftBinding(
+  wfDraft: WfDraftState,
+  openRun: AgentBinding['openRun'],
+  bridge: StageBridge = stageBridge,
+  waitMs = STAGE_BRIDGE_WAIT_MS,
+): AgentBinding {
+  const draftId = wfDraft.draftId
+  return {
+    editor: { workflow: wfDraft.workflow, topic: wfDraft.topic },
+    draftId,
+    locked: true,
+    pendingAction: wfDraft.pendingAction,
+    consumePendingAction: () => {
+      useStore.getState().updateWfDraft(prev => (
+        prev && prev.draftId === draftId && prev.pendingAction
+          ? { ...prev, pendingAction: null }
+          : prev
+      ))
+    },
+    apply: async (next, revision, meta) => {
+      const live = await bridge.waitFor(a => a.kind === 'workflow_draft' && a.stageKey === draftId, waitMs)
+      if (live) return live.getBinding().apply(next, revision, meta)
+      const cur = useStore.getState().wfDraft
+      if (!cur || cur.draftId !== draftId) {
+        throw new ApiError(409, '', 'busy')
+      }
+      const normalizedWf = normalizeWorkflowDef(next.workflow)
+      const normalizedEditor = { topic: next.topic, workflow: normalizedWf }
+      let committed = false
+      useStore.getState().updateWfDraft(prev => {
+        if (!prev || prev.draftId !== draftId) return prev
+        committed = true
+        return { ...prev, workflow: normalizedWf, topic: next.topic }
+      })
+      if (!committed) throw new ApiError(409, '', 'busy')
+      return {
+        editor: normalizedEditor,
+        token: { fingerprint: snapshotFingerprint(normalizedEditor) },
+      }
+    },
+    openRun,
+    run: req => {
+      void bridge
+        .waitFor(a => a.kind === 'workflow_draft' && a.stageKey === draftId, waitMs)
+        .then(ready => ready?.getBinding().run(req))
+    },
+  }
+}
 
 export function RootWorkflowAgent() {
   const ws = useStore(s => s.workspace)
@@ -23,21 +138,10 @@ export function RootWorkflowAgent() {
   // Subscribes to stage registration and UI-visible stage snapshot transitions only.
   useSyncExternalStore(stageBridge.subscribe, stageBridge.getVersion)
 
-  const openRunFromRoot = useCallback<AgentBinding['openRun']>(async (id, handoff, opts) => {
-    const live = stageBridge.get()
-    if (live && useStore.getState().workspace === 'workflow') {
-      live.getBinding().openRun(id, handoff, opts)
-      return
-    }
-    try {
-      const { run } = await api.wf.run(id)
-      commitRemoteWorkflowRun(run, { force: true })
-      useStore.getState().setWfDraft(null)
-      useStore.getState().setWorkspace('workflow')
-    } catch (e) {
-      useStore.getState().toast(e instanceof Error ? e.message : C.workspace.openRunFailed, 'err')
-    }
-  }, [])
+  const openRunFromRoot = useCallback<AgentBinding['openRun']>(
+    (id, handoff, opts) => createOpenRunFromRoot()(id, handoff, opts),
+    [],
+  )
 
   const blank = useMemo(() => blankWorkflow(), [])
 
@@ -85,42 +189,9 @@ export function RootWorkflowAgent() {
   }
 
   if (wfRun) {
-    const runId = wfRun.id
-    const provisionalRunBinding: AgentBinding = {
-      editor: { workflow: wfRun.workflow, topic: wfRun.topic },
-      editorRevision: wfRun.editor_revision,
-      runId,
-      status: wfRun.status,
-      locked: true,
-      apply: async (next, revision, meta) => {
-        const live = await stageBridge.waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, STAGE_BRIDGE_WAIT_MS)
-        if (live) return live.getBinding().apply(next, revision, meta)
-        return next
-      },
-      refresh: async () => {
-        const live = await stageBridge.waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, STAGE_BRIDGE_WAIT_MS)
-        return live?.getBinding().refresh?.()
-      },
-      onShotUpdate: (update, output) => {
-        const live = stageBridge.get(runId)
-        if (live) {
-          live.getBinding().onShotUpdate?.(update, output)
-          return
-        }
-        void stageBridge
-          .waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, STAGE_BRIDGE_WAIT_MS)
-          .then(ready => ready?.getBinding().onShotUpdate?.(update, output))
-      },
-      openRun: openRunFromRoot,
-      run: req => {
-        void stageBridge
-          .waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, STAGE_BRIDGE_WAIT_MS)
-          .then(ready => ready?.getBinding().run(req))
-      },
-    }
     return (
       <WorkflowAgent
-        binding={provisionalRunBinding}
+        binding={createProvisionalRunBinding(wfRun, openRunFromRoot)}
         selected=""
         clearSelection={NOOP}
         open={open}
@@ -130,44 +201,9 @@ export function RootWorkflowAgent() {
   }
 
   if (wfDraft) {
-    const draftId = wfDraft.draftId
-    const provisionalDraftBinding: AgentBinding = {
-      editor: { workflow: wfDraft.workflow, topic: wfDraft.topic },
-      draftId,
-      locked: true,
-      pendingAction: wfDraft.pendingAction,
-      consumePendingAction: () => {
-        useStore.getState().updateWfDraft(prev => (
-          prev && prev.draftId === draftId && prev.pendingAction
-            ? { ...prev, pendingAction: null }
-            : prev
-        ))
-      },
-      apply: async (next, revision, meta) => {
-        const live = await stageBridge.waitFor(a => a.kind === 'workflow_draft' && a.stageKey === draftId, STAGE_BRIDGE_WAIT_MS)
-        if (live) return live.getBinding().apply(next, revision, meta)
-        const normalizedWf = normalizeWorkflowDef(next.workflow)
-        const normalizedEditor = { topic: next.topic, workflow: normalizedWf }
-        useStore.getState().updateWfDraft(prev => (
-          prev && prev.draftId === draftId
-            ? { ...prev, workflow: normalizedWf, topic: next.topic }
-            : prev
-        ))
-        return {
-          editor: normalizedEditor,
-          token: { fingerprint: snapshotFingerprint(normalizedEditor) },
-        }
-      },
-      openRun: openRunFromRoot,
-      run: req => {
-        void stageBridge
-          .waitFor(a => a.kind === 'workflow_draft' && a.stageKey === draftId, STAGE_BRIDGE_WAIT_MS)
-          .then(ready => ready?.getBinding().run(req))
-      },
-    }
     return (
       <WorkflowAgent
-        binding={provisionalDraftBinding}
+        binding={createProvisionalDraftBinding(wfDraft, openRunFromRoot)}
         selected=""
         clearSelection={NOOP}
         open={open}

@@ -70,7 +70,7 @@ export function buildStageSnapshot(params: Pick<RegisterStageParams, 'kind' | 's
     hasCarriedChat: !!binding.carriedChat,
     carriedChatFromKey: binding.carriedChat?.fromKey ?? '',
     carriedChatLen: binding.carriedChat?.exchanges.length ?? 0,
-    pendingActionId: binding.pendingAction?.exchangeId ?? '',
+    pendingActionId: binding.pendingAction?.exchangeId ?? binding.carriedChat?.pendingAction?.exchangeId ?? '',
     stepKey,
   }
 }

@@ -1391,4 +1391,266 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.equal(useStore.getState().wfDraft, null)
     assert.equal(useStore.getState().wfRun, null)
   })
+
+  test('#63-1 TimelineLoadCoordinator avoids singleton deadlock and cross-key queued flag leak across scope switches', async () => {
+    const { TimelineLoadCoordinator } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts')
+    const coord = new TimelineLoadCoordinator()
+
+    // keyA starts a fromReset load
+    const reqA = coord.begin('keyA', { fromReset: true })
+    assert.ok(reqA)
+    assert.equal(coord.isCurrent(reqA.seq, 'keyA'), true)
+
+    // Switch to keyB while keyA is still in flight: keyB MUST start immediately (no deadlock!)
+    const reqB = coord.begin('keyB', {})
+    assert.ok(reqB && reqB.seq > reqA.seq)
+    assert.equal(coord.isCurrent(reqA.seq, 'keyA'), false)
+    assert.equal(coord.isCurrent(reqB.seq, 'keyB'), true)
+
+    // While keyB is in flight, phase:'synced' queues on keyB
+    assert.equal(coord.begin('keyB', { skipSyncKick: true, fromSynced: true }), null)
+
+    // Late keyA settlement MUST NOT release keyB or drain/corrupt keyB's queued synced reload
+    assert.equal(coord.finish(reqA.seq, 'keyA', 'keyB'), null)
+    assert.equal(coord.isCurrent(reqB.seq, 'keyB'), true)
+
+    // keyB finishes and drains ONLY keyB's clean synced options (zero fromReset leak from keyA!)
+    const drained = coord.finish(reqB.seq, 'keyB', 'keyB')
+    assert.deepEqual(drained, { fromReset: false, skipSyncKick: true, fromSynced: true })
+
+    // Coalescing same-key: synced + full sync => skipSyncKick becomes false
+    const reqB2 = coord.begin('keyB', { skipSyncKick: true, fromSynced: true })
+    assert.equal(coord.begin('keyB', { skipSyncKick: true, fromSynced: true }), null)
+    assert.equal(coord.begin('keyB', { fromReset: true }), null)
+    assert.deepEqual(coord.finish(reqB2.seq, 'keyB', 'keyB'), {
+      fromReset: true, skipSyncKick: false, fromSynced: true,
+    })
+
+    // reset() invalidates in-flight request & clears queued flags
+    const reqC = coord.begin('keyC', {})
+    assert.equal(coord.begin('keyC', { fromReset: true }), null)
+    coord.reset()
+    assert.equal(coord.isCurrent(reqC.seq, 'keyC'), false)
+    assert.equal(coord.finish(reqC.seq, 'keyC', 'keyC'), null)
+  })
+
+  test('#63-2 resolveHostReconnectAction tracks disconnect during sseEnabled=false and skips live sync during preview', async () => {
+    const { resolveHostReconnectAction } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts')
+
+    // Host reconnect while open on live chat triggers sync
+    assert.equal(resolveHostReconnectAction({
+      wasConnected: false, nowConnected: true, sseEnabled: true,
+      shown: { open: true, tab: 'chat', preview: false },
+    }), 'sync')
+
+    // Host reconnect while previewing invalidates live timeline instead of kicking behind preview
+    assert.equal(resolveHostReconnectAction({
+      wasConnected: false, nowConnected: true, sseEnabled: true,
+      shown: { open: true, tab: 'chat', preview: true },
+    }), 'invalidate')
+
+    // Host reconnect while closed or on settings invalidates
+    assert.equal(resolveHostReconnectAction({
+      wasConnected: false, nowConnected: true, sseEnabled: true,
+      shown: { open: false, tab: 'chat', preview: false },
+    }), 'invalidate')
+    assert.equal(resolveHostReconnectAction({
+      wasConnected: false, nowConnected: true, sseEnabled: true,
+      shown: { open: true, tab: 'settings', preview: false },
+    }), 'invalidate')
+
+    // No-op when sseEnabled is false or already connected or disconnecting
+    assert.equal(resolveHostReconnectAction({
+      wasConnected: false, nowConnected: true, sseEnabled: false,
+      shown: { open: true, tab: 'chat', preview: false },
+    }), 'none')
+    assert.equal(resolveHostReconnectAction({
+      wasConnected: true, nowConnected: true, sseEnabled: true,
+      shown: { open: true, tab: 'chat', preview: false },
+    }), 'none')
+    assert.equal(resolveHostReconnectAction({
+      wasConnected: true, nowConnected: false, sseEnabled: true,
+      shown: { open: true, tab: 'chat', preview: false },
+    }), 'none')
+  })
+
+  test('#63-3 StageBridge snapshot tracks carriedChat.pendingAction consumption on RunCanvas', async () => {
+    const { StageBridge, buildStageSnapshot } = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
+    const bridge = new StageBridge()
+    let pendingAction = { exchangeId: 'ex_42', action: { step_id: 's1', single_step: true }, fingerprint: 'fp' }
+    const binding = () => ({
+      editor: { topic: 't', workflow: makeWf() },
+      runId: 'wr_run_42',
+      carriedChat: { fromKey: 'as_1', exchanges: [], pendingAction },
+      apply: async next => next,
+      openRun: () => {},
+      run: () => {},
+    })
+    const adapter = {
+      kind: 'workflow_run',
+      stageKey: 'wr_run_42',
+      getBinding: binding,
+      getSelection: () => ({ selected: '', clearSelection: () => {} }),
+      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_run', stageKey: 'wr_run_42', binding: binding(), selected: '' }),
+    }
+    let notifies = 0
+    const unsub = bridge.subscribe(() => { notifies += 1 })
+    const unreg = bridge.register(adapter)
+    assert.equal(adapter.getSnapshot().pendingActionId, 'ex_42')
+    assert.equal(notifies, 1)
+
+    // Consuming carriedChat.pendingAction MUST change pendingActionId and trigger a subscriber notification
+    pendingAction = null
+    bridge.notifySnapshotChange('workflow_run', 'wr_run_42')
+    assert.equal(adapter.getSnapshot().pendingActionId, '')
+    assert.equal(notifies, 2)
+
+    unreg()
+    unsub()
+    bridge.reset()
+  })
+
+  test('#63-4 provisional apply() fails closed with ApiError(409, busy) and openRunFromRoot awaits StageBridge + honors guard', async () => {
+    const { StageBridge, buildStageSnapshot } = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
+    const { ApiError, api } = await vite.ssrLoadModule('/src/api/client.ts')
+    const rootMod = await vite.ssrLoadModule('/src/features/workflow/RootWorkflowAgent.tsx')
+
+    const timers = new Map()
+    let tSeq = 1
+    const bridge = new StageBridge({
+      setTimeoutFn: (fn, ms) => { const id = tSeq++; timers.set(id, { fn, ms }); return id },
+      clearTimeoutFn: id => { timers.delete(id) },
+    })
+
+    // 1. provisionalRunBinding.apply rejects with ApiError(409, 'busy') on waitFor timeout (never fakes save success)
+    const run = makeRun({ id: 'wr_timeout' })
+    const provRun = rootMod.createProvisionalRunBinding(run, () => {}, bridge, 100)
+    const runApplyPromise = provRun.apply({ topic: 'updated', workflow: makeWf() }, 'rev1')
+    for (const t of [...timers.values()]) t.fn()
+    timers.clear()
+    await assert.rejects(runApplyPromise, err => err instanceof ApiError && err.status === 409 && err.code === 'busy')
+
+    // 2. provisionalDraftBinding.apply rejects with ApiError(409, 'busy') when wfDraft was cleared or switched
+    const draft = { draftId: 'd'.repeat(32), workflow: makeWf(), topic: 'orig', pendingAction: null }
+    useStore.getState().setWfDraft(null)
+    const provDraft = rootMod.createProvisionalDraftBinding(draft, () => {}, bridge, 100)
+    const draftApplyMiss = provDraft.apply({ topic: 'new', workflow: makeWf() }, null)
+    for (const t of [...timers.values()]) t.fn()
+    timers.clear()
+    await assert.rejects(draftApplyMiss, err => err instanceof ApiError && err.status === 409 && err.code === 'busy')
+
+    // When wfDraft matches draftId, provisionalDraftBinding.apply updates useStore.wfDraft cleanly
+    useStore.getState().setWfDraft(draft)
+    const draftApplyHit = provDraft.apply({ topic: 'updated-draft', workflow: makeWf({ name: '新草稿' }) }, null)
+    for (const t of [...timers.values()]) t.fn()
+    timers.clear()
+    const applied = await draftApplyHit
+    assert.equal(applied.editor.topic, 'updated-draft')
+    assert.equal(useStore.getState().wfDraft?.topic, 'updated-draft')
+    useStore.getState().setWfDraft(null)
+
+    // 3. openRunFromRoot awaits StageBridge in workflow workspace during 120ms gap, preserving handoff + opts
+    useStore.getState().setWorkspace('workflow')
+    let forwarded = null
+    const openRunFromRoot = rootMod.createOpenRunFromRoot(bridge, 350)
+    const openPromise = openRunFromRoot('wr_new', { fromKey: 'as_1', exchanges: [] }, { auto: true, guard: () => true })
+    const stageBinding = {
+      editor: { topic: '', workflow: makeWf() },
+      runId: 'wr_cur',
+      apply: async next => next,
+      openRun: (id, handoff, opts) => { forwarded = { id, handoff, opts } },
+      run: () => {},
+    }
+    const unreg = bridge.register({
+      kind: 'workflow_run',
+      stageKey: 'wr_cur',
+      getBinding: () => stageBinding,
+      getSelection: () => ({ selected: '', clearSelection: () => {} }),
+      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_run', stageKey: 'wr_cur', binding: stageBinding, selected: '' }),
+    })
+    await openPromise
+    assert.equal(forwarded?.id, 'wr_new')
+    assert.equal(forwarded?.handoff?.fromKey, 'as_1')
+    assert.equal(forwarded?.opts?.auto, true)
+    unreg()
+
+    // 4. openRunFromRoot fallback honors opts.guard() so stale auto-open never fetches or commits
+    const origGetRun = api.wf.run
+    let fetchedRunCalls = 0
+    api.wf.run = async () => { fetchedRunCalls += 1; return { run: makeRun({ id: 'wr_guarded' }) } }
+    try {
+      useStore.getState().setWorkspace('image')
+      await openRunFromRoot('wr_guarded', undefined, { auto: true, guard: () => false })
+      assert.equal(fetchedRunCalls, 0)
+    } finally {
+      api.wf.run = origGetRun
+    }
+    bridge.reset()
+  })
+
+  test('#63-5 Case-2 host_disconnected upgrade drops stale pre-disconnect blocks and preserves images symmetrically', async () => {
+    const reducerMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentReducer.ts')
+    const stubWithStaleBlocks = {
+      id: 't_blocks',
+      user: '看图改词',
+      answer: '正在分析...',
+      tools: [],
+      blocks: [
+        { type: 'text', text: '正在分析...' },
+        { type: 'host_approval', state: 'waiting', summary: 'pending' },
+      ],
+      images: ['round_001.png'],
+      attachments: [{ id: 'b'.repeat(64), name: 'pic.png', size: 42 }],
+      state: 'error',
+      origin: 'studio',
+      error_code: 'host_disconnected',
+      error_reason: 'mid_turn_disconnect',
+      error: { code: 'host_disconnected', reason: 'mid_turn_disconnect', disconnectedAtSeq: 5 },
+    }
+    const upgradedEmptyBlocks = {
+      id: 't_blocks',
+      user: '看图改词',
+      answer: '已完成 2 项工具调用。',
+      tools: [{ name: 'studio_edit_workflow', ok: true, call_id: 'c1' }],
+      blocks: [],
+      state: 'done',
+      origin: 'studio',
+      error_code: null,
+      error_reason: null,
+    }
+
+    // mergeHistory drops stale pre-disconnect blocks when upgrading stub -> done (so answer renders) and keeps images + attachments
+    const merged = mergeHistory([upgradedEmptyBlocks], [stubWithStaleBlocks])
+    assert.equal(merged[0].state, 'done')
+    assert.equal(merged[0].answer, '已完成 2 项工具调用。')
+    assert.equal(merged[0].blocks, undefined, 'stale pre-disconnect text block must not mask upgraded answer')
+    assert.deepEqual(merged[0].images, ['round_001.png'])
+    assert.deepEqual(merged[0].attachments, [{ id: 'b'.repeat(64), name: 'pic.png', size: 42 }])
+
+    // UPSERT_SSE_EXCHANGE behaves identically
+    const st = { ...reducerMod.INITIAL_AGENT_STATE, exchanges: [stubWithStaleBlocks] }
+    const upserted = reducerMod.agentReducer(st, {
+      type: 'UPSERT_SSE_EXCHANGE', key: 'as_1', exchange: upgradedEmptyBlocks, terminal: true,
+    })
+    assert.equal(upserted.exchanges[0].state, 'done')
+    assert.equal(upserted.exchanges[0].blocks, undefined)
+    assert.deepEqual(upserted.exchanges[0].images, ['round_001.png'])
+    assert.deepEqual(upserted.exchanges[0].attachments, [{ id: 'b'.repeat(64), name: 'pic.png', size: 42 }])
+
+    // If incoming is STILL host_disconnected with empty blocks, existing streamed blocks are still preserved
+    const stillDisconnected = {
+      id: 't_blocks',
+      user: '看图改词',
+      answer: '正在分析...',
+      tools: [],
+      blocks: [],
+      state: 'error',
+      origin: 'studio',
+      error_code: 'host_disconnected',
+      error_reason: 'mid_turn_disconnect',
+    }
+    const kept = mergeHistory([stillDisconnected], [stubWithStaleBlocks])
+    assert.equal(kept[0].blocks?.length, 2)
+    assert.deepEqual(kept[0].images, ['round_001.png'])
+  })
 })

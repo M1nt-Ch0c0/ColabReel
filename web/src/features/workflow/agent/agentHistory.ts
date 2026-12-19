@@ -517,13 +517,6 @@ export function mergeHistory(
         (own.answer.length > row.answer.length && (!row.answer || own.answer.startsWith(row.answer)))
         || ((own.blocks?.length ?? 0) > (row.blocks?.length ?? 0))
       )
-    const blocks = ownAheadWhileWorking && own?.blocks?.length
-      ? own.blocks
-      : row.blocks?.length
-        ? row.blocks
-        : own?.blocks?.length
-          ? (serverIsTerminal ? cancelOpenQuestionBlocks(own.blocks) : own.blocks)
-          : undefined
     // Case-2 recovery: exempt generic `host_disconnected` stubs so synced `done`, `stopped`,
     // real `model_error`, or partial `interrupted` output replaces the stub cleanly.
     const ownIsHostDisconnectStub = !!own
@@ -531,6 +524,16 @@ export function mergeHistory(
       && (own.error_code === 'host_disconnected' || own.error?.code === 'host_disconnected')
     const rowStillHostDisconnect = row.state === 'error'
       && (row.error_code === 'host_disconnected' || !row.error_code)
+    const upgradingHostDisconnectStub = ownIsHostDisconnectStub && !rowStillHostDisconnect
+    const blocks = ownAheadWhileWorking && own?.blocks?.length
+      ? own.blocks
+      : row.blocks?.length
+        ? row.blocks
+        : upgradingHostDisconnectStub
+          ? undefined
+          : own?.blocks?.length
+            ? (serverIsTerminal ? cancelOpenQuestionBlocks(own.blocks) : own.blocks)
+            : undefined
     let merged: Exchange
     if (
       own && !reconcileTurnIds?.has(row.id) && (
@@ -550,6 +553,7 @@ export function mergeHistory(
         editor: locallyRecovered ? null : (row.editor ?? own.editor),
         base_revision: row.base_revision ?? own.base_revision,
         attachments: row.attachments?.length ? row.attachments : own.attachments,
+        images: row.images?.length ? row.images : own.images,
         proposals,
         proposal_ids,
         operation_ids,
@@ -570,6 +574,7 @@ export function mergeHistory(
         ...row,
         origin: row.origin ?? own?.origin,
         attachments: row.attachments?.length ? row.attachments : own?.attachments,
+        images: row.images?.length ? row.images : own?.images,
         ...(ownAheadWhileWorking ? { answer: own.answer.length >= row.answer.length ? own.answer : row.answer } : {}),
         ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
         tools: ownAheadWhileWorking && own.tools.length > row.tools.length

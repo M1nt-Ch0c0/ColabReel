@@ -299,14 +299,18 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         && (own.error_code === 'host_disconnected' || own.error?.code === 'host_disconnected')
       const incomingStillHostDisconnect = incoming.state === 'error'
         && (incoming.error_code === 'host_disconnected' || !incoming.error_code)
+      const upgradingHostDisconnectStub = ownIsHostDisconnectStub && !incomingStillHostDisconnect
       const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
       const baseMerged = normalizeExchangeEditorOutcome({
         ...incoming,
         origin: incoming.origin ?? own?.origin,
         attachments: incoming.attachments?.length ? incoming.attachments : own?.attachments,
+        images: incoming.images?.length ? incoming.images : own?.images,
         ...(locallyRecovered ? { editor: null, editor_saved: true, editor_conflict: false, editor_error_code: null } : {}),
         tools: (incoming.tools ?? []).filter(t => typeof t.name === 'string'),
-        blocks: incoming.blocks?.length ? incoming.blocks : own?.blocks,
+        blocks: incoming.blocks?.length
+          ? incoming.blocks
+          : (upgradingHostDisconnectStub ? undefined : own?.blocks),
         proposals: savedProposals(incoming.proposals, own?.proposals),
         operation_ids: [...new Set([
           ...(incoming.operation_ids ?? []),

@@ -24,6 +24,67 @@ export interface TimelineLoadOptions {
   fromSynced?: boolean
 }
 
+export interface QueuedTimelineLoad {
+  key: string
+  fromReset: boolean
+  skipSyncKick: boolean
+  fromSynced: boolean
+}
+
+/**
+ * Per-key single-flight coordinator for GET /timeline reloads.
+ * Lets a new activeKey start immediately if an older key is still in flight,
+ * preventing root-singleton deadlock and cross-key queued flag leaks.
+ */
+export class TimelineLoadCoordinator {
+  private inFlightKey = ''
+  private loadSeq = 0
+  private queued: QueuedTimelineLoad | null = null
+
+  begin(key: string, opts: TimelineLoadOptions = {}): { seq: number } | null {
+    const fromReset = !!opts.fromReset
+    const skipSyncKick = !!opts.skipSyncKick
+    const fromSynced = !!opts.fromSynced
+    if (this.inFlightKey === key) {
+      const prev = this.queued && this.queued.key === key ? this.queued : null
+      this.queued = {
+        key,
+        fromReset: (prev?.fromReset ?? false) || fromReset,
+        skipSyncKick: prev ? (prev.skipSyncKick && skipSyncKick) : skipSyncKick,
+        fromSynced: (prev?.fromSynced ?? false) || fromSynced,
+      }
+      return null
+    }
+    this.loadSeq += 1
+    this.inFlightKey = key
+    this.queued = null
+    return { seq: this.loadSeq }
+  }
+
+  isCurrent(seq: number, key: string): boolean {
+    return this.loadSeq === seq && this.inFlightKey === key
+  }
+
+  finish(seq: number, key: string, activeKey: string): TimelineLoadOptions | null {
+    if (this.loadSeq !== seq) return null
+    if (this.inFlightKey === key) this.inFlightKey = ''
+    const next = this.queued
+    this.queued = null
+    if (!next || next.key !== key || activeKey !== key) return null
+    return {
+      fromReset: next.fromReset,
+      skipSyncKick: next.skipSyncKick,
+      fromSynced: next.fromSynced,
+    }
+  }
+
+  reset(): void {
+    this.loadSeq += 1
+    this.inFlightKey = ''
+    this.queued = null
+  }
+}
+
 export interface SyncedExchangePlan {
   reloadTimeline: boolean
   skipSyncKick: boolean
@@ -51,6 +112,18 @@ export function planSyncedExchangeReaction(
   }
 }
 
+export function resolveHostReconnectAction(params: {
+  wasConnected: boolean
+  nowConnected: boolean
+  sseEnabled: boolean
+  shown: { open: boolean; tab: string; preview: boolean }
+}): 'sync' | 'invalidate' | 'none' {
+  if (!params.sseEnabled || !params.nowConnected || params.wasConnected) return 'none'
+  return params.shown.open && params.shown.tab === 'chat' && !params.shown.preview
+    ? 'sync'
+    : 'invalidate'
+}
+
 interface UseAgentTimelineArgs {
   scopeKey: string
   activeKey: string
@@ -58,6 +131,7 @@ interface UseAgentTimelineArgs {
   resolvedScope: string
   open: boolean
   tab: AgentTab
+  previewing: boolean
   latestBinding: RefObject<AgentBinding>
   stateRef: RefObject<AgentConversationState>
   dispatch: Dispatch<AgentAction>
@@ -100,6 +174,7 @@ export function useAgentTimeline({
   resolvedScope,
   open,
   tab,
+  previewing,
   latestBinding,
   stateRef,
   dispatch,
@@ -132,10 +207,8 @@ export function useAgentTimeline({
   const settledTurnIdsRef = useRef(new Set<string>())
   const wasWritingRef = useRef(false)
   const failedRef = useRef(false)
-  const inFlightRef = useRef(false)
-  const queuedRef = useRef<{ pending: boolean; fromReset: boolean; skipSyncKick: boolean; fromSynced: boolean }>({
-    pending: false, fromReset: false, skipSyncKick: false, fromSynced: false,
-  })
+  const loadCoordRef = useRef<TimelineLoadCoordinator | null>(null)
+  if (!loadCoordRef.current) loadCoordRef.current = new TimelineLoadCoordinator()
   const mountedKeyRef = useRef(activeKey)
   mountedKeyRef.current = activeKey
 
@@ -158,6 +231,7 @@ export function useAgentTimeline({
   }, [])
 
   const resetTimelineCursor = useCallback(() => {
+    loadCoordRef.current?.reset()
     lastRevisionRef.current = null
     initializedForKeyRef.current = ''
     seenOperationsRef.current.clear()
@@ -198,19 +272,12 @@ export function useAgentTimeline({
     const skipSyncKick = !!opts.skipSyncKick
     const fromSynced = !!opts.fromSynced
     if (!activeKey || resolvedScope !== scopeKey) return
-    if (inFlightRef.current) {
-      const prev = queuedRef.current
-      queuedRef.current = {
-        pending: true,
-        fromReset: prev.fromReset || fromReset,
-        skipSyncKick: prev.pending ? (prev.skipSyncKick && skipSyncKick) : skipSyncKick,
-        fromSynced: prev.fromSynced || fromSynced,
-      }
-      return
-    }
-    inFlightRef.current = true
     const targetKey = activeKey
-    const isStillActive = () => mountedKeyRef.current === targetKey
+    const coord = loadCoordRef.current!
+    const started = coord.begin(targetKey, opts)
+    if (!started) return
+    const { seq } = started
+    const isStillActive = () => mountedKeyRef.current === targetKey && coord.isCurrent(seq, targetKey)
     try {
       const timeline = await api.wf.conversation(targetKey, skipSyncKick ? { sync: false } : undefined)
       if (!isStillActive()) return
@@ -375,14 +442,8 @@ export function useAgentTimeline({
       }
       failedRef.current = true
     } finally {
-      inFlightRef.current = false
-      if (queuedRef.current.pending && isStillActive()) {
-        const nextOpts: TimelineLoadOptions = {
-          fromReset: queuedRef.current.fromReset,
-          skipSyncKick: queuedRef.current.skipSyncKick,
-          fromSynced: queuedRef.current.fromSynced,
-        }
-        queuedRef.current = { pending: false, fromReset: false, skipSyncKick: false, fromSynced: false }
+      const nextOpts = coord.finish(seq, targetKey, mountedKeyRef.current)
+      if (nextOpts) {
         void loadOnce(nextOpts)
       }
     }
@@ -401,7 +462,7 @@ export function useAgentTimeline({
     }
     const hasPendingWork = [...turnHandoffsRef.current.values()].some(h => h.key === activeKey)
       || Object.values(stateRef.current.detachedTurns).some(h => h.key === activeKey)
-    if (open && (tab === 'chat' || hasPendingWork)) {
+    if (open && ((tab === 'chat' && !previewing) || hasPendingWork)) {
       if (initializedForKeyRef.current !== activeKey || explicitSync || hasPendingWork) {
         void loadOnce()
       }
@@ -413,7 +474,7 @@ export function useAgentTimeline({
         lastRevisionRef.current = null
       }
     }
-  }, [activeKey, loadOnce, open, resolvedScope, scopeKey, stateRef, syncSeq, tab, turnHandoffsRef])
+  }, [activeKey, loadOnce, open, previewing, resolvedScope, scopeKey, stateRef, syncSeq, tab, turnHandoffsRef])
 
   // Single-stream SSE stays enabled for the resolved scope regardless of whether the panel is open,
   // so collapsed panels apply live workflow/composer updates and set unread badges in real time.
@@ -701,15 +762,19 @@ export function useAgentTimeline({
     const nowConnected = !!frame.data.connected
     const wasConnected = prevHostConnectedRef.current
     prevHostConnectedRef.current = nowConnected
-    if (nowConnected && !wasConnected) {
-      if (shownRef.current.open && shownRef.current.tab === 'chat') {
-        triggerTimelineSync()
-      } else {
-        lastRevisionRef.current = null
-        initializedForKeyRef.current = ''
-      }
+    const action = resolveHostReconnectAction({
+      wasConnected,
+      nowConnected,
+      sseEnabled,
+      shown: shownRef.current,
+    })
+    if (action === 'sync') {
+      triggerTimelineSync()
+    } else if (action === 'invalidate') {
+      lastRevisionRef.current = null
+      initializedForKeyRef.current = ''
     }
-  }, sseEnabled)
+  }, true)
 
   useStudioReset(() => {
     lastRevisionRef.current = null

@@ -138,7 +138,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
   const timeline = useAgentTimeline({
     scopeKey, activeKey: scope.activeKey, activeKeyRef: scope.activeKeyRef,
-    resolvedScope: scope.resolvedScope, open, tab,
+    resolvedScope: scope.resolvedScope, open, tab, previewing: !!scope.preview,
     latestBinding, stateRef, dispatch, operationRef: ops.operationRef,
     turnHandoffsRef, rememberOperations: ops.rememberOperations,
     shownRef, handledRemoteEditors, setOpen, setTab,
