@@ -820,7 +820,7 @@ def jobs(editor, args: JobAction, *, cancel=None):
     raise HarnessError("not_found", details={"reason": "job_not_found", "job_id": job_id})
 
 
-def prepare_mask(editor, args):
+def prepare_mask(editor, args, effects):
     rid = args["source_id"]
     if not editor.runtime.store.valid_id(rid):
         raise invalid_argument("需要有效的图片作品编号", "source_id")
@@ -828,8 +828,10 @@ def prepare_mask(editor, args):
         mask = editor.runtime.operations.create_mask(MaskInput.model_validate(args))
         with _editor_lock(editor):
             editor.mask_editor = {"source_id": rid, "mask_id": mask["mask_id"]}
+            effects.mask_editor = dict(editor.mask_editor)
         return mask
     round_media(editor.runtime.store, rid, "image")
     with _editor_lock(editor):
         editor.mask_editor = {"source_id": rid, "mask_id": None}
+        effects.mask_editor = dict(editor.mask_editor)
         return {"mask_editor": dict(editor.mask_editor)}

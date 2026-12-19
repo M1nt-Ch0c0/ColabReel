@@ -17,13 +17,14 @@ def call_identity(value: str) -> str:
 
 def merge_tool(base: dict, update: dict) -> dict:
     result = {**{k: v for k, v in base.items() if k in TOOL_FIELDS}, **update}
-    if base.get("ok") is not None and update.get("ok") is None:
+    if base.get("ok") is False and base.get("code") not in (None, "internal_error"):
+        # Transport success may have delivered a structured command conflict.
+        result.update(ok=False, code=base["code"])
+    elif base.get("ok") is not None and update.get("ok") is None:
         result["ok"] = base["ok"]
     if result.get("ok") is True:
         result.pop("code", None)
         result.pop("error", None)
-    elif base.get("ok") is False and base.get("code") and result.get("code") == "internal_error":
-        result["code"] = base["code"]
     return result
 
 

@@ -18,6 +18,7 @@ from ..generation.catalog import LIMITS, VIDEO_FPS, align_h3_frames, is_h3_frame
 from ..generation.parameters import normalize_loras, validate_video_model
 from ..logs import redact_secrets
 from . import creative_service as creative
+from .command_outcomes import ToolEffects
 from .asset_download import download_path
 from .definitions import (
     STEP_ID_RE,
@@ -473,7 +474,7 @@ def inspect_asset(runtime: Any, rid: Any) -> dict:
     return result
 
 
-def manage_run_assets(editor_tools: Any, args: dict) -> dict:
+def manage_run_assets(editor_tools: Any, args: dict, effects: ToolEffects) -> dict:
     engine = editor_tools.runtime.workflows
     op, rid = args["op"], editor_tools._target_run(args)
     if op in {"adopt", "clear_adoption"}:
@@ -494,7 +495,7 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
         with editor_tools.lock:
             if rid == editor_tools.run_id and revision == editor_tools.revision:
                 editor_tools.revision = editor_revision(saved)
-            editor_tools.mark_refresh_run()
+            effects.refresh_run = True
         state = saved["step_states"][sid]
         return {"step_id": sid, "shot_id": command.shot_id, "round_id": command.round_id,
                 "output_version": state["output_version"], "status": state["status"]}
@@ -570,7 +571,7 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
             if not engine.asset_path(rid, filename):
                 raise HarnessError("not_found", details={"reason": "asset_file_not_found", "filename": filename})
             assets = engine.delete_asset(rid, filename)
-            editor_tools._asset_snapshot(record, engine.get_run(rid), change_file)
+            editor_tools._asset_snapshot(record, engine.get_run(rid), change_file, effects)
         return {"assets": assets[:32]}
 
     if not isinstance(ids, list) or not 1 <= len(ids) <= 32 or not all(Store.valid_id(value) for value in ids):
@@ -635,13 +636,13 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
         if step["type"] == "asset_input":
             new_ids = merge_ids(list(step["config"].get("round_ids") or []))
             saved = engine.bind_step_rounds(rid, sid, new_ids)
-            editor_tools._asset_snapshot(record, saved, change_rounds, sid)
+            editor_tools._asset_snapshot(record, saved, change_rounds, effects, sid)
             return {"step_id": sid, "step_type": "asset_input", "round_ids": new_ids}
         out = (record.get("step_states") or {}).get(sid, {}).get("output") or {}
         new_ids = merge_ids(list(out.get("round_ids") or []))
         engine.bind_step_rounds(rid, sid, new_ids)
         with editor_tools.lock:
-            editor_tools.mark_refresh_run()
+            effects.refresh_run = True
         return {"step_id": sid, "step_type": "image_gen", "round_ids": new_ids}
 
 
@@ -707,7 +708,7 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
     return payload
 
 
-def manage_template(editor_tools: Any, args: dict) -> dict:
+def manage_template(editor_tools: Any, args: dict, effects: ToolEffects) -> dict:
     engine = editor_tools.runtime.workflows
     op = args["op"]
     identifier = _text(args["template_id"], "模板", 80) if "template_id" in args else None
@@ -719,7 +720,7 @@ def manage_template(editor_tools: Any, args: dict) -> dict:
         if not engine.delete_workflow(identifier)[0]:
             raise HarnessError("not_found", details={"reason": "template_not_found", "template_id": identifier})
         with editor_tools.lock:
-            editor_tools.mark_refresh_library()
+            effects.refresh_library = True
         return {"deleted": identifier}
     if op != "save":
         raise ValueError("模板操作无效")
@@ -732,7 +733,7 @@ def manage_template(editor_tools: Any, args: dict) -> dict:
         wf["description"] = _text(args["description"], "模板简介", 400, empty=True)
     saved, _ = engine.save_workflow({**wf, "id": identifier or ""})
     with editor_tools.lock:
-        editor_tools.mark_refresh_library()
+        effects.refresh_library = True
     return {
         "template_id": saved["id"],
         "name": saved["name"],
@@ -763,7 +764,7 @@ def _validate_existing_run_match(saved: dict, expected_payload: dict, *, explici
 
 def _promote_draft_run(
     editor_tools: Any, engine: Any, create_body: dict[str, Any],
-    *, expected_payload: dict[str, Any], old_draft_id: str | None, explicit_request_id: bool,
+    *, effects: ToolEffects, expected_payload: dict[str, Any], old_draft_id: str | None, explicit_request_id: bool,
 ) -> dict[str, Any]:
     with editor_tools.lock:
         lease, scope = getattr(editor_tools, "lease", None), editor_tools.scope
@@ -859,8 +860,9 @@ def _promote_draft_run(
     snap = {"topic": saved["topic"], "workflow": copy.deepcopy(saved["workflow"])}
     with editor_tools.lock:
         editor_tools.created_run_id = rid
-        editor_tools.mark_refresh_library()
-        if editor_tools.run_id is None and editor_tools.promoted_run_id is None:
+        promote = editor_tools.run_id is None and editor_tools.promoted_run_id is None
+        effects.created(rid, editor_tools.initial_run_id, promoted=promote)
+        if promote:
             editor_tools.run_id = editor_tools.promoted_run_id = rid
             editor_tools.target_kind = "workflow_run"
             editor_tools.target_id = rid
@@ -868,7 +870,6 @@ def _promote_draft_run(
             editor_tools.editor, editor_tools.original, editor_tools.revision = snap, copy.deepcopy(snap), new_rev
             editor_tools._editor_gen += 1
             editor_tools._persisted_gen = editor_tools._editor_gen
-            editor_tools.mark_refresh_run()
     # Emit SSE session_updated strictly outside all locks.
     if updated_sessions:
         from .copilot import _publish_session_updated
@@ -880,7 +881,7 @@ def _promote_draft_run(
     return saved
 
 
-def create_draft_run(editor_tools: Any, args: dict) -> dict:
+def create_draft_run(editor_tools: Any, args: dict, effects: ToolEffects) -> dict:
     engine = editor_tools.runtime.workflows
     if "template_id" in args and "definition" in args:
         raise ValueError("请选择一个草稿来源")
@@ -917,13 +918,13 @@ def create_draft_run(editor_tools: Any, args: dict) -> dict:
     if promoting_draft:
         saved = _promote_draft_run(
             editor_tools, engine, create_body,
-            expected_payload=expected_payload, old_draft_id=draft_id, explicit_request_id=explicit_request_id,
+            effects=effects, expected_payload=expected_payload, old_draft_id=draft_id, explicit_request_id=explicit_request_id,
         )
     else:
         saved = engine.create_run(create_body)
         _validate_existing_run_match(saved, expected_payload, explicit_request_id=True)
         with editor_tools.lock:
-            editor_tools.mark_refresh_library()
+            effects.created(saved["id"], editor_tools.initial_run_id)
             editor_tools.created_run_id = saved["id"]
     return {
         "run_id": saved["id"], "created_run_id": saved["id"], "open_run_id": saved["id"],
@@ -969,7 +970,7 @@ def find_assets_page(runtime: Any, args: dict) -> list[dict]:
     ]
 
 
-def handle_run_status(editor_tools: Any, args: dict) -> dict:
+def handle_run_status(editor_tools: Any, args: dict, effects: ToolEffects) -> dict:
     engine = editor_tools.runtime.workflows
     op, rid = args["op"], editor_tools._target_run(args)
     if op not in ("watch", "cancel") or (op == "cancel" and "run_id" not in args):
@@ -996,8 +997,8 @@ def handle_run_status(editor_tools: Any, args: dict) -> dict:
                     editor_tools.edit_save_outcome = {**editor_tools.edit_save_outcome, "editor_revision": editor_tools.revision}
                 editor_tools._managed_lifecycle = (rid, editor_value(current)) if current.get("status") == "running" else None
             if rid == editor_tools.run_id:
-                editor_tools.mark_refresh_run()
-            editor_tools.mark_refresh_library()
+                effects.refresh_run = True
+            effects.refresh_library = True
     return editor_tools._format_run_status(rid, current, offset)
 
 
@@ -1012,7 +1013,7 @@ def _held_gpu_check_failed(editor_tools: Any, run: dict | None, sid: str, single
     )
 
 
-def request_run_tool(editor_tools: Any, args: dict, run: dict | None) -> dict:
+def request_run_tool(editor_tools: Any, args: dict, run: dict | None, effects: ToolEffects) -> dict:
     sid = _text(args.get("step_id", ""), "步骤", 48, empty=True)
     with editor_tools.lock:
         target_rid, editor_snap = editor_tools.run_id, copy.deepcopy(editor_tools.editor)
@@ -1029,6 +1030,7 @@ def request_run_tool(editor_tools: Any, args: dict, run: dict | None) -> dict:
     def deny(reason: str | None = None) -> dict:
         with editor_tools.lock:
             editor_tools.run_request = request
+            effects.run_request = dict(request)
         if reason is None:
             return {"requested": True, "state": "awaiting_editor"}
         return {"requested": True, "state": "awaiting_editor", "auto_confirmed": False, "auto_confirm_denied": True, "auto_confirm_reason": reason}
@@ -1051,7 +1053,7 @@ def request_run_tool(editor_tools: Any, args: dict, run: dict | None) -> dict:
         request_id = draft_id if (draft_id and engine.get_run("wr_" + draft_id) is None) else uuid.uuid4().hex
         saved = _promote_draft_run(
             editor_tools, engine, {"workflow": clean_wf, "topic": topic, "request_id": request_id},
-            expected_payload=_canonical_run_payload(clean_wf, topic), old_draft_id=draft_id, explicit_request_id=False,
+            effects=effects, expected_payload=_canonical_run_payload(clean_wf, topic), old_draft_id=draft_id, explicit_request_id=False,
         )
         target_rid, saved_for_check = saved["id"], saved
     actual_steps = saved_for_check["workflow"]["steps"] if isinstance(saved_for_check, dict) and isinstance(saved_for_check.get("workflow"), dict) else editor_snap["workflow"]["steps"]
@@ -1071,8 +1073,8 @@ def request_run_tool(editor_tools: Any, args: dict, run: dict | None) -> dict:
                 editor_tools.edit_save_outcome = {**editor_tools.edit_save_outcome, "editor_revision": editor_tools.revision}
             editor_tools._managed_lifecycle = (target_rid, editor_value(started_rec)) if started_rec.get("status") == "running" else None
         editor_tools.run_request = None
-        editor_tools.mark_refresh_run()
-        editor_tools.mark_refresh_library()
+        effects.refresh_run = True
+        effects.refresh_library = True
     return {"requested": True, "started": True, "auto_confirmed": True, "state": "running", "run_id": target_rid}
 
 
@@ -1210,7 +1212,7 @@ def rewrite_prompt_tool(editor_tools: Any, args: dict) -> dict:
     }
 
 
-def apply_shots_tool(editor_tools: Any, args: dict) -> dict:
+def apply_shots_tool(editor_tools: Any, args: dict, effects: ToolEffects) -> dict:
     from .shot_service import ShotEdit, apply_shot_edits
 
     with editor_tools.lock:
@@ -1234,7 +1236,7 @@ def apply_shots_tool(editor_tools: Any, args: dict) -> dict:
             "step_id": editor_tools._target_step(args, required=True),
             "patches": [ShotEdit.model_validate(value).model_dump() for value in values],
         }
-    return editor_tools._track_write(apply_shot_edits(editor_tools.runtime, scope=scope, atomicity=atomicity, **kwargs))
+    return editor_tools._track_write(apply_shot_edits(editor_tools.runtime, scope=scope, atomicity=atomicity, **kwargs), effects)
 
 
 def watch_run_tool(editor_tools: Any, rid: str, offset: int, wait_until: str, timeout_ms: int, *, cancel=None) -> dict:

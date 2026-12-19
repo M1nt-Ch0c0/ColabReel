@@ -1085,7 +1085,7 @@ class AuditFindingRegressionTests(unittest.TestCase):
 
             # 6a. While ephemeral tool executes, run_deletion_guard(rid) is blocked with 409 session_busy.
             del_codes: list[str] = []
-            orig_call = EditorTools.call
+            orig_call = EditorTools.execute
 
             def spy_call(self_ed, name, args, **kw):
                 with self.assertRaises(HarnessError) as busy:
@@ -1094,7 +1094,7 @@ class AuditFindingRegressionTests(unittest.TestCase):
                 del_codes.append(busy.exception.code)
                 return orig_call(self_ed, name, args, **kw)
 
-            with patch.object(EditorTools, "call", spy_call):
+            with patch.object(EditorTools, "execute", spy_call):
                 res = bridge.handle("/tool", {"session_id": skey, "name": "studio_read_workflow", "args": {}})
             self.assertEqual(res["topic"], "原题")
             self.assertEqual(del_codes, ["session_busy"])

@@ -193,7 +193,7 @@ class HarnessRuntimeTests(unittest.TestCase):
                 bridge.handle("/tool", call)
             self.assertEqual(bad_arg.exception.code, "invalid_argument")
             self.assertEqual([(e["op"], e["ok"]) for e in events], [("inspect", None), ("inspect", False)])
-            with patch.object(tools, "call", side_effect=RuntimeError("fixture")), self.assertLogs(
+            with patch.object(tools, "execute", side_effect=RuntimeError("fixture")), self.assertLogs(
                 "draw_studio.workflows.agent_bridge", level="ERROR",
             ):
                 with self.assertRaises(HarnessError) as internal:

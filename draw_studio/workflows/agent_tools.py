@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from ..errors import LlmError, StateConflict
 from ..gallery import Store
 from . import creative_service as creative
+from .command_outcomes import ToolEffects, ToolOutcome
 from .definitions import STEP_CATALOG, STEP_ID_RE
 from .editor_mutations import (
     _apply,
@@ -93,7 +94,7 @@ class EditorTools:
         self.target_kind: str | None = None
         self.target_id: str | None = None
         self.deleted_run_id: str | None = None
-        self._editor_gen = self._persisted_gen = self._refresh_run_seq = self._refresh_library_seq = 0
+        self._editor_gen = self._persisted_gen = 0
         self.calls: list[str] = []
         self.proposal_ids: list[str] = []
         self.operation_ids: list[str] = []
@@ -126,16 +127,6 @@ class EditorTools:
         if draft_hex:
             return session_target_dict("workflow_draft", f"wr_{draft_hex}")
         return {"kind": "none"}
-
-    def mark_refresh_run(self) -> None:
-        with self.lock:
-            self.refresh_run = True
-            self._refresh_run_seq += 1
-
-    def mark_refresh_library(self) -> None:
-        with self.lock:
-            self.refresh_library = True
-            self._refresh_library_seq += 1
 
     def _rebase_managed_lifecycle(self, record: dict | None) -> None:
         with self.lock:
@@ -345,14 +336,40 @@ class EditorTools:
             with self.lock:
                 if self.run_id == run_id and gen > self._persisted_gen:
                     self._persisted_gen, self.original, self.revision = gen, expected_snapshot, new_rev
-                    self.mark_refresh_run()
-                    self.mark_refresh_library()
+                    self.refresh_run = self.refresh_library = True
                     self.edit_save_outcome = {"editor_saved": True, "editor_conflict": False, "editor_revision": new_rev, "editor_error_code": None}
                 return saved_run, (dict(self.edit_save_outcome) if isinstance(self.edit_save_outcome, dict) else None)
 
     def call(self, name: str, args: dict, *, cancel=None):
+        return self.execute(name, args, cancel=cancel).value
+
+    def execute(
+        self, name: str, args: dict, *, cancel=None, commit=False, ephemeral=False,
+        snapshot_revision: str | None = None,
+    ) -> ToolOutcome:
+        """A command owns its effects, even when a read and a write overlap."""
+        effects = ToolEffects()
+        with (self._mutation_lock if tool_needs_mutation_lock(name, args) else nullcontext()):
+            try:
+                value = self._validated_call(name, args, cancel, effects)
+                effects.apply_declared_outputs(name, args, value)
+                result = ToolOutcome(value, effects)
+                if commit and tool_flushes_workflow_edits(name, args):
+                    saved, receipt = self.flush_saved_edits(
+                        ephemeral=ephemeral, raise_on_error=ephemeral,
+                        require_revision=ephemeral, snapshot_revision=snapshot_revision,
+                    )
+                    result.apply_commit(saved, receipt, workflow_edit=name == "studio_edit_workflow")
+                return result
+            finally:
+                with self.lock:
+                    self.refresh_run |= effects.refresh_run
+                    self.refresh_library |= effects.refresh_library
+                    self.run_updates.extend(copy.deepcopy(effects.run_updated))
+
+    def _validated_call(self, name: str, args: dict, cancel, effects: ToolEffects):
         try:
-            return self._call(name, args, cancel)
+            return self._call(name, args, cancel, effects)
         except ValidationError as exc:
             meta = tool_meta(name)
             prefix = meta.validation_prefix if meta else ()
@@ -379,7 +396,7 @@ class EditorTools:
     def _watch_run(self, rid: str, offset: int, wait_until: str, timeout_ms: int, *, cancel=None) -> dict:
         return watch_run_tool(self, rid, offset, wait_until, timeout_ms, cancel=cancel)
 
-    def _call(self, name: str, args: dict, cancel):
+    def _call(self, name: str, args: dict, cancel, effects: ToolEffects):
         with self.lock:
             if is_canceled(cancel, self.cancel):
                 raise HarnessError("turn_stopped")
@@ -434,30 +451,25 @@ class EditorTools:
                 return [fmt(STEP_TYPES[k]) for k in dict.fromkeys(kinds)]
             return [fmt(s) for s in STEP_CATALOG]
 
-        needs_mutation_lock = tool_needs_mutation_lock(name, args)
-        with (self._mutation_lock if needs_mutation_lock else nullcontext()):
-            run = self._run()
-            self._rebase_managed_lifecycle(run)
-            if name not in ("studio_read_workflow", "studio_edit_workflow", "studio_request_run"):
-                return self._creative(name, args, run)
-            if name == "studio_read_workflow":
-                if "run_id" in args:
-                    rid = self._target_run(args)
-                    target_run = self.runtime.workflows.get_run(rid)
-                    if not target_run:
-                        raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
-                    return self._context(target_run, explicit_run=True)
-                self._require_workflow()
-                return self._context(run)
+        run = self._run()
+        self._rebase_managed_lifecycle(run)
+        if name not in ("studio_read_workflow", "studio_edit_workflow", "studio_request_run"):
+            return self._creative(name, args, run, effects)
+        if name == "studio_read_workflow":
+            if "run_id" in args:
+                rid = self._target_run(args)
+                target_run = self.runtime.workflows.get_run(rid)
+                if not target_run:
+                    raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
+                return self._context(target_run, explicit_run=True)
             self._require_workflow()
-            if run and run["status"] == "running":
-                raise HarnessError("running_locked")
-            if name == "studio_request_run":
-                return self._request_run(args, run)
-            return self._edit_workflow(args)
-
-    def _request_run(self, args: dict, run: dict | None) -> dict:
-        return request_run_tool(self, args, run)
+            return self._context(run)
+        self._require_workflow()
+        if run and run["status"] == "running":
+            raise HarnessError("running_locked")
+        if name == "studio_request_run":
+            return request_run_tool(self, args, run, effects)
+        return self._edit_workflow(args)
 
     def _edit_workflow(self, args: dict) -> dict:
         return edit_workflow_tool(self, args)
@@ -491,7 +503,7 @@ class EditorTools:
                 next_step="调用 studio_read_context({}) 或使用 studio_generation / studio_references 操作当前创作台",
             )
 
-    def _creative(self, name: str, args: dict, run: dict | None):
+    def _creative(self, name: str, args: dict, run: dict | None, effects: ToolEffects):
         runtime, engine = self.runtime, self.runtime.workflows
         if name == "studio_read_context":
             return read_context_payload(self, run)
@@ -520,14 +532,14 @@ class EditorTools:
                 for item in [*data["builtin"], *data["custom"]]
             ]
         if name == "studio_manage_template":
-            return manage_template(self, args)
+            return manage_template(self, args, effects)
         if name == "studio_list_runs":
             limit = _number(args.get("limit", 20), "数量", integer=True, bounds=(1, 40))
             keys = ("id", "workflow_name", "topic", "status", "pause_reason", "error",
                     "current_step_id", "done_steps", "total_steps", "final_round_id", "updated_at")
             return [{k: item[k] for k in keys if k in item} for item in engine.list_runs()[:limit]]
         if name == "studio_create_draft":
-            return create_draft_run(self, args)
+            return create_draft_run(self, args, effects)
         if name == "studio_validate_workflow":
             if "run_id" in args:
                 rid = self._target_run(args)
@@ -538,28 +550,28 @@ class EditorTools:
             self._require_workflow()
             return self._validate(self._view(run)["workflow"])
         if name == "studio_manage_run_assets":
-            return self._assets(args)
+            return manage_run_assets(self, args, effects)
         if name == "studio_read_shots":
             return {"shots": read_shots(runtime, self._target_run(args), self._target_step(args) if "step_id" in args else None)}
         if name == "studio_rewrite_prompt":
             return self._rewrite(args)
         if name == "studio_apply_shot_edits":
-            return self._apply_shots(args)
+            return apply_shots_tool(self, args, effects)
         if name == "studio_undo_change":
             undo_id = _text(args["undo_id"], "撤销", 48)
             if not re.fullmatch(r"un_[a-f0-9]{24}", undo_id):
                 raise ValueError("撤销记录无效")
-            return self._track_write(undo_change(runtime, undo_id, scope=self.scope))
+            return self._track_write(undo_change(runtime, undo_id, scope=self.scope), effects)
         if name == "studio_run_status":
-            return handle_run_status(self, args)
+            return handle_run_status(self, args, effects)
         if name == "studio_find_assets":
             return find_assets_page(runtime, args)
         if name == "studio_edit_media":
             result = creative.edit_media(runtime, creative.MediaEdit.model_validate(args))
-            self.mark_refresh_library()
+            effects.refresh_library = True
             return result
         if name == "studio_prepare_mask":
-            return creative.prepare_mask(self, args)
+            return creative.prepare_mask(self, args, effects)
         if name == "studio_references":
             data = creative.ReferencesAction.model_validate(args)
             result = creative.references(runtime, data)
@@ -570,19 +582,19 @@ class EditorTools:
                     if Store.valid_id(rid):
                         entry["round_id"] = rid
             if data.op != "read":
-                self.mark_refresh_library()
+                effects.refresh_library = True
                 if patch := creative.sync_references_composer(self, data, result):
                     result["composer_patch"] = patch
             return result
         if name == "studio_library_actions":
             result = creative.library_action(runtime.store, creative.LibraryAction.model_validate(args))
             if args["op"] != "list_trash":
-                self.mark_refresh_library()
+                effects.refresh_library = True
             return result
         if name == "studio_presets":
             result = creative.presets(runtime, args)
             if args.get("op") in ("save", "delete"):
-                self.mark_refresh_library()
+                effects.refresh_library = True
             return result
         if name == "studio_generation":
             return creative.generation(self, args)
@@ -597,10 +609,7 @@ class EditorTools:
             rid = self.run_id
         return validate_workflow(self.runtime, rid, workflow)
 
-    def _assets(self, args):
-        return manage_run_assets(self, args)
-
-    def _asset_snapshot(self, before, saved, change, step_id=None):
+    def _asset_snapshot(self, before, saved, change, effects: ToolEffects, step_id=None):
         with self.lock:
             if before["id"] != self.run_id:
                 return
@@ -612,20 +621,17 @@ class EditorTools:
                 for step in snapshot["workflow"]["steps"]:
                     if step["type"] == "asset_input" and (not step_id or step_id == step["id"]):
                         step["config"] = change(step["config"])
-            self.mark_refresh_run()
+            effects.refresh_run = True
 
     def _rewrite(self, args):
         return rewrite_prompt_tool(self, args)
 
-    def _apply_shots(self, args):
-        return apply_shots_tool(self, args)
-
-    def _track_write(self, result):
+    def _track_write(self, result, effects: ToolEffects):
         with self.lock:
             if result["run_updated"]["changes"]:
-                self.run_updates.append(result["run_updated"])
+                effects.run_updated.append(copy.deepcopy(result["run_updated"]))
                 if result["run_updated"]["run_id"] == self.run_id:
-                    self.mark_refresh_run()
+                    effects.refresh_run = True
             if result["proposal"]:
                 self.proposal_ids.append(result["proposal"]["proposal_id"])
         return {key: result[key] for key in ("applied", "conflicts", "undo_id")}
