@@ -84,7 +84,7 @@ def build_context_note(
         selected_shot = editor.selected_shot
         editor_snap = editor.editor
         composer = dict(editor.composer) if isinstance(editor.composer, dict) else None
-        patch = getattr(editor, "composer_patch", None)
+        patch = editor.composer_patch
         if isinstance(patch, dict) and isinstance(patch.get("changes"), dict):
             patch_ws = patch.get("workspace")
             if not patch_ws or patch_ws == workspace:
@@ -125,13 +125,7 @@ def build_context_note(
             if size_tag:
                 stage_parts.append(f"画幅={size_tag}")
 
-    held_gpus = []
-    held_fn = getattr(editor, "held_gpu_sessions", None)
-    if callable(held_fn):
-        try:
-            held_gpus = held_fn()
-        except Exception:
-            held_gpus = []
+    held_gpus = editor.held_gpu_sessions()
     if held_gpus:
         gpu_desc = ",".join(f"{item['gpu']}({item['endpoint'][:12]})" for item in held_gpus[:3])
     else:

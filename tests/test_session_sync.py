@@ -1383,6 +1383,8 @@ def test_real_call_id_propagation_and_lossless_studio_tool_deduplication(tmp_pat
     assert res_sync.upgraded_ids == ["9" * 32]
     assert [t["call_id"] for t in res_sync.rows[0]["tools"]] == ["call_dsh_001", "call_dsh_002", "call_dsh_003"]
     assert res_sync.rows[0]["tools"][0]["summary"] == "已保存 3 步"
+    assert res_sync.rows[0]["tools"][1]["code"] == "revision_conflict"
+    assert res_sync.rows[0]["tools"][1]["error"] == "版本冲突"
 
 
 

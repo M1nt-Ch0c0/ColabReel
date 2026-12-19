@@ -343,6 +343,14 @@ def _merge_tools_lossless(existing_tools: list[dict[str, Any]], synced_tools: li
         if isinstance(cid, str) and cid and cid in by_call_id:
             base = {k: v for k, v in by_call_id[cid].items() if k in _SAFE_TOOL_KEYS}
             combined = {**base, **tool}
+            if (
+                base.get("ok") is False
+                and isinstance(base.get("code"), str)
+                and base["code"]
+                and base["code"] != "internal_error"
+                and combined.get("code") == "internal_error"
+            ):
+                combined["code"] = base["code"]
             merged.append(combined)
             seen_call_ids.add(cid)
         else:
