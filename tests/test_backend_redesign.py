@@ -27,7 +27,6 @@ from draw_studio.workflows.agent_tools import EditorTools
 from draw_studio.workflows.harness_store import HarnessStore
 from draw_studio.workflows.workbench_prompt import (
     build_context_note,
-    legacy_workbench_skill,
     workbench_skills_payload,
     workbench_system_prompt,
 )
@@ -81,53 +80,68 @@ def test_hello_ack_system_prompt_skills_capabilities_and_3tier_context_note(tmp_
     prompt_text = workbench_system_prompt()
     assert "ColabReel" in prompt_text
     assert "studio_read_workflow" in prompt_text
+    assert "与当区护栏" not in prompt_text
     skills = workbench_skills_payload()
     skill_names = {s["name"] for s in skills}
-    assert {"image-prompt-writing", "h3-prompt-writing"}.issubset(skill_names)
+    assert skill_names == {"image-prompt-writing", "h3-prompt-writing"}
+    assert "colabreel-workbench" not in skill_names
     assert all(isinstance(s["content"], str) and len(s["content"]) > 40 for s in skills)
 
     with local_runtime(tmp_path) as rt:
-        # Modern v1.6.0 plugin with dynamic_system_prompt=True receives system_prompt + skills in hello_ack.
+        # Modern v1.7.0 plugin with native_context=True receives system_prompt + on-demand skills in hello_ack.
         with stateful_model(tmp_path, runtime=rt) as (_, backend):
             ack = backend.hello_ack
             assert ack["ok"] is True
-            assert ack["min_plugin_version"] == "1.6.0"
+            assert ack["min_plugin_version"] == "1.7.0"
             assert ack["system_prompt"] == prompt_text
             assert {s["name"] for s in ack["skills"]} == skill_names
             st = rt.dsh.status(wait=False)
             assert st["plugin_outdated"] is False
             assert st["capabilities"].get("dynamic_system_prompt") is True
-            assert rt.dsh.has_capability("dynamic_system_prompt") is True
+            assert st["capabilities"].get("native_context") is True
+            assert rt.dsh.has_capability("native_context") is True
 
-        # Advisory v1.5.0 plugin STILL connects cleanly without session_sync (graceful degradation).
+        # Advisory v1.6.0 plugin without native_context STILL connects cleanly.
         with stateful_model(
             tmp_path,
             runtime=rt,
-            plugin_version="1.5.0",
-            capabilities={"dynamic_system_prompt": True, "host_turn_stream": True, "session_sync": False},
+            plugin_version="1.6.0",
+            capabilities={"dynamic_system_prompt": True, "host_turn_stream": True, "session_sync": True},
         ) as (_, legacy_backend):
             assert legacy_backend.hello_ack["ok"] is True
-            assert legacy_backend.hello_ack["min_plugin_version"] == "1.6.0"
-            st15 = rt.dsh.status(wait=False)
-            assert st15["connected"] is True and st15["ready"] is True
-            assert st15["plugin_outdated"] is True
-            assert rt.dsh.has_capability("session_sync") is False
+            assert legacy_backend.hello_ack["min_plugin_version"] == "1.7.0"
+            st16 = rt.dsh.status(wait=False)
+            assert st16["connected"] is True and st16["ready"] is True
+            assert st16["plugin_outdated"] is True
+            assert rt.dsh.has_capability("native_context") is False
 
-        # Compact dynamic context_note vs legacy fallback context_note.
+        # Compact stage snapshot (no guardrails, merges composer_patch, uses public held_gpu_sessions()).
         ed_wf = EditorTools(rt, {"topic": "港湾", "workflow": {"name": "港湾", "steps": []}}, scope="wr_" + "1" * 32, workspace="workflow")
-        ed_img = EditorTools(rt, {"topic": "", "workflow": {"name": "", "steps": []}}, scope="cr_" + "1" * 32, workspace="image")
+        ed_img = EditorTools(
+            rt,
+            {"topic": "", "workflow": {"name": "", "steps": []}},
+            scope="cr_" + "1" * 32,
+            workspace="image",
+            composer={"prompt": "", "width": 768, "height": 1152},
+        )
+        assert callable(ed_wf.held_gpu_sessions)
 
-        note_dyn = build_context_note(ed_wf, prior_workspace="workflow", dynamic_system_prompt=True)
-        assert len(note_dyn) < 400
-        assert legacy_workbench_skill(True) not in note_dyn
-        assert "工作区已从" not in note_dyn
+        note_wf = build_context_note(ed_wf, prior_workspace="workflow")
+        assert len(note_wf) < 200
+        assert "\n" not in note_wf
+        assert "护栏1" not in note_wf and "护栏2" not in note_wf
+        assert "工作区切换" not in note_wf
 
-        note_switched = build_context_note(ed_img, prior_workspace="workflow", dynamic_system_prompt=True)
+        note_switched = build_context_note(ed_img, prior_workspace="workflow")
+        assert "提示词=空" in note_switched and "画幅=768x1152" in note_switched
         assert "工作区切换：已切至创作台" in note_switched
-        assert legacy_workbench_skill(False) not in note_switched
+        assert "护栏1" not in note_switched and "护栏2" not in note_switched
 
-        note_legacy = build_context_note(ed_wf, prior_workspace="workflow", dynamic_system_prompt=False)
-        assert legacy_workbench_skill(True) in note_legacy
+        # Staged composer_patch overrides prompt/width/height in snapshot.
+        ed_img.composer_patch = {"workspace": "image", "changes": {"prompt": "雨夜灯塔", "width": 1280, "height": 768}}
+        note_patched = build_context_note(ed_img, prior_workspace="image")
+        assert "提示词=有" in note_patched and "画幅=1280x768" in note_patched
+        assert "\n" not in note_patched
 
 
 def test_rich_v140_turn_stream_host_approval_pause_blocks_command_and_unlimited_proposals(tmp_path: Path):

@@ -96,9 +96,9 @@ def test_long_active_turn_completes_and_silent_turn_times_out(tmp_path):
         )
         assert answer == "finished"
         assert any(e["type"] == "text_delta" for e in events)
-        # Hosts get a backstop just past the absolute cap, plus the idle window for reference.
+        # Hosts receive only the hard backstop timeout_seconds; Studio TurnDeadline owns the idle clock.
         assert payloads[0]["timeout_seconds"] == TURN_MAX_SECONDS + HOST_DEADLINE_MARGIN_SECONDS
-        assert payloads[0]["idle_timeout_seconds"] == TURN_IDLE_SECONDS
+        assert "idle_timeout_seconds" not in payloads[0]
 
         try:
             rt.dsh.run_turn(

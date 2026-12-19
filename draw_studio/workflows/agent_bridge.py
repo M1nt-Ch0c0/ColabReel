@@ -301,7 +301,8 @@ class ToolBridge:
                 if not isinstance(name, str) or name not in TOOLS:
                     raise HarnessError("invalid_argument")
                 meta = tool_meta(name)
-                call_id = secrets.token_hex(8)
+                raw_call_id = body.get("call_id")
+                call_id = raw_call_id.strip()[:120] if isinstance(raw_call_id, str) and raw_call_id.strip() else secrets.token_hex(8)
                 emit(tool_event(name, args, call_id, None))
                 ok, code, err_summary, res_summary, proposal_id, updates = False, "internal_error", "", "", None, {}
                 needs_mut = tool_needs_mutation_lock(name, args)

@@ -1,4 +1,4 @@
-"""Fast structural architecture guard suite (A01–A09, A11, A13).
+"""Fast structural architecture guard suite (A01–A09, A11, A13, A14).
 
 Pure Python AST, FastAPI route introspection (no lifespan), and static TS/CSS
 scanners. Zero network, database, GPU, or browser startup.
@@ -9,6 +9,7 @@ import ast
 import json
 import re
 import sys
+import threading
 import types
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
@@ -804,7 +805,19 @@ def test_a04_no_process_environment_mutation(architecture):
 # ---------------------------------------------------------------------------
 def test_a05_no_localized_control_flow(architecture):
     violations: list[str] = []
-    py_markers = ("终止", "取消", "服务重启", "任务已取消", "图像去噪")
+    py_markers = (
+        "终止",
+        "取消",
+        "服务重启",
+        "任务已取消",
+        "图像去噪",
+        "已完成 ",
+        "护栏1",
+        "护栏2",
+        "[当前界面上下文]",
+        "请使用技能 ",
+        "请按技能 ",
+    )
 
     for path, nodes in architecture["py_nodes"].items():
         rel = path.relative_to(ROOT).as_posix()
@@ -1530,3 +1543,102 @@ def test_a13_module_layer_boundaries(architecture):
                     )
 
     assert not violations, "\n".join(violations)
+
+
+# ---------------------------------------------------------------------------
+# A14 — Prompt, Skills & Bridge Channel SSOT
+# ---------------------------------------------------------------------------
+def test_a14_prompt_and_bridge_ssot(architecture):
+    from draw_studio.workflows.workbench_prompt import (
+        build_context_note,
+        workbench_skills_payload,
+        workbench_system_prompt,
+    )
+
+    violations: list[str] = []
+
+    # 1. workbench_skills_payload excludes colabreel-workbench and matches sorted on-demand skill dirs.
+    skills_root = DRAW_STUDIO / "workflows" / "skills"
+    expected_skill_dirs = sorted(
+        folder.name
+        for folder in skills_root.iterdir()
+        if folder.is_dir() and folder.name != "colabreel-workbench" and (folder / "SKILL.md").is_file()
+    )
+    payload_names = [item["name"] for item in workbench_skills_payload()]
+    if "colabreel-workbench" in payload_names:
+        violations.append("A14 workbench_skills_payload() must exclude 'colabreel-workbench'")
+    if sorted(payload_names) != expected_skill_dirs:
+        violations.append(
+            f"A14 workbench_skills_payload() names {sorted(payload_names)} drifted from on-demand skill dirs {expected_skill_dirs}"
+        )
+
+    # 2. Guardrails & legacy workbench skill absent from workbench_prompt.py and build_context_note() output.
+    wb_path = DRAW_STUDIO / "workflows" / "workbench_prompt.py"
+    wb_src = architecture["py_sources"][wb_path]
+    for banned in ("护栏1", "护栏2", "与当区护栏", "legacy_workbench_skill"):
+        if banned in wb_src:
+            violations.append(f"A14 draw_studio/workflows/workbench_prompt.py retains retired {banned!r}")
+    if "与当区护栏" in workbench_system_prompt():
+        violations.append("A14 workbench_system_prompt() retains retired '与当区护栏' wording")
+
+    stub_lock = threading.Lock()
+    for ws in ("workflow", "image", "video"):
+        stub_editor = types.SimpleNamespace(
+            lock=stub_lock,
+            workspace=ws,
+            run_id=None,
+            selected="",
+            selected_shot="",
+            editor={"workflow": {"name": "", "steps": []}},
+            composer={"prompt": "test", "width": 1280, "height": 768} if ws != "workflow" else None,
+            composer_patch=None,
+            runtime=None,
+            held_gpu_sessions=lambda: [],
+        )
+        note = build_context_note(stub_editor)
+        for banned in ("护栏1", "护栏2"):
+            if banned in note:
+                violations.append(f"A14 build_context_note({ws!r}) emitted retired {banned!r}")
+
+    # 3. workbench_prompt.py has zero private attribute accesses (e.g. ._held_gpu_sessions).
+    for node in architecture["py_nodes"][wb_path]:
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not (
+            node.attr.startswith("__") and node.attr.endswith("__")
+        ):
+            violations.append(
+                f"A14 draw_studio/workflows/workbench_prompt.py:{node.lineno} accesses private attribute `.{node.attr}`"
+            )
+        elif isinstance(node, ast.Constant) and node.value == "_held_gpu_sessions":
+            violations.append(
+                f"A14 draw_studio/workflows/workbench_prompt.py:{node.lineno} references private '_held_gpu_sessions'"
+            )
+
+    # 4. Retired wrapper stripper absent from session_sync.py.
+    sync_path = DRAW_STUDIO / "workflows" / "session_sync.py"
+    if "strip_studio_prompt_wrappers" in architecture["py_sources"][sync_path]:
+        violations.append("A14 draw_studio/workflows/session_sync.py retains retired strip_studio_prompt_wrappers")
+
+    # 5. Studio TurnDeadline is sole idle clock: idle_timeout_seconds absent from dsh_daemon.py.
+    dsh_path = DRAW_STUDIO / "workflows" / "dsh_daemon.py"
+    if "idle_timeout_seconds" in architecture["py_sources"][dsh_path]:
+        violations.append("A14 draw_studio/workflows/dsh_daemon.py retains retired idle_timeout_seconds")
+
+    # 6. prompt_rules.py imports align_h3_frames and VIDEO_FPS from generation.catalog (no inline % 17 or / 24.0).
+    pr_path = DRAW_STUDIO / "workflows" / "prompt_rules.py"
+    imported_catalog: set[str] = set()
+    for node in architecture["py_nodes"][pr_path]:
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("generation.catalog"):
+            imported_catalog.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Mod) and isinstance(node.right, ast.Constant) and node.right.value == 17:
+                violations.append(f"A14 draw_studio/workflows/prompt_rules.py:{node.lineno} hardcodes inline `% 17`")
+            elif isinstance(node.op, ast.Div) and isinstance(node.right, ast.Constant) and node.right.value in (24, 24.0):
+                violations.append(
+                    f"A14 draw_studio/workflows/prompt_rules.py:{node.lineno} hardcodes inline `/ {node.right.value}`"
+                )
+    for req_name in ("align_h3_frames", "VIDEO_FPS"):
+        if req_name not in imported_catalog:
+            violations.append(f"A14 draw_studio/workflows/prompt_rules.py must import {req_name} from generation.catalog")
+
+    assert not violations, "\n".join(violations)
+
