@@ -299,3 +299,63 @@ def test_reuse_of_a_review_is_explicit_and_bound_to_both_content_and_new_inputs(
         assert final["step_states"]["script"]["output_source"] == "adopted"
         assert not final["step_states"]["script"].get("review_version")
         assert len(submitted) == 4 and list(submitted.values())[-1] == "a new sea"
+
+
+def test_interrupted_recompute_keeps_choices_and_single_step_invalidation(tmp_path):
+    from draw_studio.workflows.run_repository import plan_run_start
+
+    with local_runtime(tmp_path) as rt, generation(rt):
+        run = execute(rt, story(rt)["id"])
+        rid = run["id"]
+        shot_id = rows(run, "script")[1]["shot_id"]
+        pick = save_frame(rt, "retained on restart")
+        before = rt.workflows.adopt_scene(rid, "frames", shot_id, pick,
+                                           if_output_version=run["step_states"]["frames"]["output_version"])
+        plan_run_start(before, from_step_id="frames", single_step=True)
+        state = before["step_states"]["frames"]
+        state.update(status="running")
+        # Persist the actual admission state without finishing the computation.
+        rt.workflows._repo.write_run(before)
+    with local_runtime(tmp_path) as rt, generation(rt) as new_jobs:
+        restored = rt.workflows.get_run(rid)["step_states"]["frames"]
+        assert restored["adoptions"][shot_id]["round_id"] == pick
+        assert restored["replaces_output_version"] == state["replaces_output_version"]
+        assert rows(execute(rt, rid))[1]["round_id"] == pick
+        assert len(new_jobs) == 2
+
+
+def test_lost_adoption_can_be_cleared_after_partial_output_replaces_the_old_list(tmp_path):
+    from draw_studio.workflows.agent_tools import EditorTools, editor_revision
+
+    with local_runtime(tmp_path) as rt, generation(rt) as submitted:
+        run = execute(rt, story(rt)["id"])
+        rid = run["id"]
+        a, b, c = rows(run, "script")
+        pick = save_frame(rt, "later deleted")
+        before = rt.workflows.adopt_scene(rid, "frames", b["shot_id"], pick,
+                                           if_output_version=run["step_states"]["frames"]["output_version"])
+        old_version = before["step_states"]["frames"]["output_version"]
+        rt.store.delete([pick])
+        a["keyframe_prompt"] = "first scene changed"
+        rt.workflows.update_step_output(rid, "script", {"scenes": [a, b, c]})
+        rt.workflows.start_run(rid)
+        failed = end(rt.workflows, rid)
+        assert failed["status"] == "error"
+        state = failed["step_states"]["frames"]
+        assert state["output"]["partial"] and len(rows(failed)) == 1
+        assert state["pending_adoptions"] == [{"shot_id": b["shot_id"], "round_id": pick}]
+        assert state["output_version"] != old_version
+        tool = "studio_manage_run_assets"
+        editor = EditorTools(rt, failed, run_id=rid, selected="frames", revision=editor_revision(failed))
+        binding, = editor.call(tool, {"op": "list", "step_id": "frames"})["bindings"]
+        missing, = [s for s in binding["shots"] if s.get("pending")]
+        assert missing["round_id"] == pick and missing["adopted"]
+        clear = {"op": "clear_adoption", "step_id": "frames", "shot_id": missing["shot_id"]}
+        with pytest.raises(HarnessError) as err:
+            editor.call(tool, {**clear, "if_output_version": old_version})
+        assert err.value.code == "revision_conflict"
+        editor.call(tool, {**clear, "if_output_version": binding["output_version"]})
+        finished = execute(rt, rid)
+        assert "pending_adoptions" not in finished["step_states"]["frames"]
+        assert rows(finished)[1]["round_id"] == rows(run)[1]["round_id"]
+        assert len(submitted) == 4

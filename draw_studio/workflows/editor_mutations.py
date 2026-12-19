@@ -564,6 +564,9 @@ def manage_run_assets(editor_tools: Any, args: dict, effects: ToolEffects) -> di
                     "step_type": step["type"],
                     "output_version": state.get("output_version"),
                     "shots": [
+                        {**choice, "adopted": True, "pending": True}
+                        for choice in state.get("pending_adoptions") or []
+                    ] + [
                         {"shot_id": row["source_shot_id"], "scene_index": row.get("scene_index"),
                          "round_id": row.get("round_id"), "adopted": bool(row.get("adopted"))}
                         for row in (out.get("items") or [])[:32] if isinstance(row, dict) and row.get("source_shot_id")

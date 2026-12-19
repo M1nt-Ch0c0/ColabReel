@@ -50,6 +50,24 @@ def pending_step(previous: dict[str, Any] | None = None) -> dict[str, Any]:
     return state
 
 
+def resume_step(previous: dict[str, Any], *, clear_checkpoint: bool = False) -> dict[str, Any]:
+    """Rebuild execution state while keeping human choices outside the retry policy."""
+    state = pending_step(previous)
+    for key in ("adoptions", "replaces_output_version"):
+        if previous.get(key):
+            state[key] = previous[key]
+    if previous.get("stale") and previous.get("output"):
+        for key in ("output", "output_version", "input_version", "output_source", "input_reads", "invalidated_by", "stale"):
+            if key in previous:
+                state[key] = previous[key]
+    if not clear_checkpoint and previous.get("status") in {"pending", "running", "error", "canceled"}:
+        if isinstance(previous.get("scene_jobs"), dict) and previous["scene_jobs"]:
+            state["scene_jobs"] = copy.deepcopy(previous["scene_jobs"])
+        if isinstance(previous.get("output"), dict) and previous["output"].get("partial"):
+            state["output"] = copy.deepcopy(previous["output"])
+    return state
+
+
 def run_summary(run: dict[str, Any]) -> dict[str, Any]:
     steps = run.get("workflow", {}).get("steps") or []
     states = run.get("step_states") or {}
@@ -338,13 +356,35 @@ def review_version(run: dict, step: dict, graph: WorkflowGraph) -> str | None:
                     "output": content_version(output)})
 
 
+def refresh_adoptions(state: dict) -> None:
+    """Keep every active choice reachable even before its product can be displayed."""
+    state.pop("pending_adoptions", None)
+    if not (choices := state.get("adoptions")):
+        return
+    output = state.get("output") or {}
+    visible = {
+        row.get("source_shot_id"): row.get("round_id")
+        for row in output.get("items") or [] if isinstance(row, dict) and row.get("adopted")
+    }
+    missing = [
+        {"shot_id": sid, "round_id": entry["round_id"]} for sid, entry in sorted(choices.items())
+        if entry.get("round_id") != visible.get(sid)
+    ]
+    if missing:
+        state["pending_adoptions"] = missing
+        state["output_version"] = version({"output": content_version(output), "adoptions": missing})
+    else:
+        state["output_version"] = content_version(output)
+
+
 def refresh_reviews(run: dict) -> None:
-    """Only stale, complete shot lists with ready upstream products are adoptable."""
+    """Refresh the available human choices, including recovery from interrupted work."""
     graph = None
     for step in run["workflow"]["steps"]:
         state = run["step_states"].get(step["id"])
         if not state:
             continue
+        refresh_adoptions(state)
         state.pop("review_version", None)
         if state.get("stale") and step["type"] in SHOT_LISTS and run.get("status") != "running":
             if graph is None:
@@ -391,18 +431,19 @@ def apply_scene_choice(
     out = state.get("output") or {}
     items = out.get("items") or []
     matched = [row for row in items if isinstance(row, dict) and row.get("source_shot_id") == shot_id]
-    if len(matched) != 1:
-        raise HarnessError("revision_conflict", details={"reason": "shot_changed", "shot_id": shot_id})
-    row = matched[0]
     choices = state.setdefault("adoptions", {})
-    if asset is None:
-        if shot_id not in choices:
-            return
+    if asset is None and shot_id in choices:
         del choices[shot_id]
-        row.pop("adopted", None)
+        for item in matched:
+            item.pop("adopted", None)
         state["output_version"] = content_version(out)
         invalidate(run, WorkflowGraph(run["workflow"]["steps"]), {step_id})
         return
+    if len(matched) != 1:
+        raise HarnessError("revision_conflict", details={"reason": "shot_changed", "shot_id": shot_id})
+    if asset is None:
+        return
+    row = matched[0]
     if state.get("status") != "done" or state.get("stale"):
         raise HarnessError("revision_conflict", details={"reason": "output_changed", "step_id": step_id})
     expected = "image" if step["type"] == "image_gen" else "video"
@@ -514,27 +555,9 @@ def plan_run_start(
                 raise StateConflict(f"步骤 {sid} 需要先完成上游步骤：{'、'.join(sorted(missing))}")
     for sid in reset:
         prev = states[sid]
-        next_state = pending_step(prev)
+        next_state = resume_step(prev, clear_checkpoint=clear_checkpoint)
         if single and prev.get("status") == "done":
             next_state["replaces_output_version"] = content_version(prev.get("output") or {})
-        elif prev.get("replaces_output_version"):
-            next_state["replaces_output_version"] = prev["replaces_output_version"]
-        if prev.get("adoptions"):
-            next_state["adoptions"] = prev["adoptions"]
-        if prev.get("stale") and prev.get("output"):
-            for key in ("output", "output_version", "input_version", "output_source", "invalidated_by", "stale"):
-                if key in prev:
-                    next_state[key] = prev[key]
-        # Preserve persisted scene_jobs and partial output across error/cancel/crash resume unless clearing checkpoint.
-        if (
-            not clear_checkpoint
-            and prev.get("status") in {"pending", "error", "canceled"}
-            and isinstance(prev.get("scene_jobs"), dict)
-            and prev["scene_jobs"]
-        ):
-            next_state["scene_jobs"] = copy.deepcopy(prev["scene_jobs"])
-            if isinstance(prev.get("output"), dict) and prev["output"].get("partial"):
-                next_state["output"] = copy.deepcopy(prev["output"])
         states[sid] = next_state
     if target:
         run["execution_scope"] = {"from_step_id": target, "single_step": single}
@@ -969,13 +992,7 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
             run["pause_reason"] = "服务重启，工作流已暂停，可点击「继续」恢复执行"
             for sid, state in run.get("step_states", {}).items():
                 if state.get("status") == "running":
-                    preserved_jobs = state.get("scene_jobs")
-                    reset_state = pending_step(state)
-                    if isinstance(preserved_jobs, dict) and preserved_jobs:
-                        reset_state["scene_jobs"] = copy.deepcopy(preserved_jobs)
-                    if isinstance(state.get("output"), dict) and state["output"].get("partial"):
-                        reset_state["output"] = copy.deepcopy(state["output"])
-                    run["step_states"][sid] = reset_state
+                    run["step_states"][sid] = resume_step(state)
             write_fn(run)
         elif run.get("status") == "paused":
             paused[run["id"]] = (repo.run_file(run["id"]).stat().st_mtime_ns, run_summary(run))

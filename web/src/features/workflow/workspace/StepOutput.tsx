@@ -47,19 +47,23 @@ export function StepOutput({ run, step, state, disabled, editor, onAct, getRevis
     }
   }
 
-  function sceneActions(index: number) {
-    const row = out.items?.[index]
-    const shotId = row?.source_shot_id
+  function choose(shotId: string, round: string | null) {
     const version = state.output_version
-    if (!onAct || !version || typeof shotId !== 'string' || !shotId) return null
-    const shot = row.scene_index || index + 1
-    const choose = (round: string | null) => onAct(() => api.wf.adoptScene(run.id, step.id, {
+    if (!onAct || !version) return
+    return onAct(() => api.wf.adoptScene(run.id, step.id, {
       shot_id: shotId, round_id: round, if_output_version: version,
       if_revision: getRevision?.() ?? run.editor_revision,
     }), round ? STEP_OUTPUT_COPY.choiceSaved : STEP_OUTPUT_COPY.choiceCleared)
+  }
+
+  function sceneActions(index: number) {
+    const row = out.items?.[index]
+    const shotId = row?.source_shot_id
+    if (!onAct || !state.output_version || typeof shotId !== 'string' || !shotId) return null
+    const shot = row.scene_index || index + 1
     const pick = () => useStore.getState().openSheet('picker', {
       slot: step.type === 'video_gen' ? 'video' : 'image',
-      onPick: (selected: { id: string }) => choose(selected.id),
+      onPick: (selected: { id: string }) => choose(shotId, selected.id),
     })
     return (
       <div className="row wrap out-choices">
@@ -70,7 +74,7 @@ export function StepOutput({ run, step, state, disabled, editor, onAct, getRevis
         )}
         {row.adopted && (
           <button type="button" className="btn sm ghost" disabled={disabled} aria-label={STEP_OUTPUT_COPY.clearChoice(shot)}
-            onClick={() => choose(null)}>
+            onClick={() => choose(shotId, null)}>
             {STEP_OUTPUT_COPY.resetChoice}
           </button>
         )}
@@ -146,6 +150,18 @@ export function StepOutput({ run, step, state, disabled, editor, onAct, getRevis
             : STEP_OUTPUT_COPY.partialPaused(partial.completed, partial.total)}
         </div>
       )}
+      {state.pending_adoptions?.map(({ shot_id, round_id }) => (
+        <div key={shot_id} className="row wrap out-choices">
+          <span className="help">{STEP_OUTPUT_COPY.pendingChoice(rid(round_id))}</span>
+          {onAct && state.output_version && (
+            <button type="button" className="btn sm ghost" disabled={disabled}
+              aria-label={STEP_OUTPUT_COPY.cancelPendingChoice(rid(round_id))}
+              onClick={() => choose(shot_id, null)}>
+              {STEP_OUTPUT_COPY.resetChoice}
+            </button>
+          )}
+        </div>
+      ))}
       {webSummary && <p className="help" data-user-content="">{webSummary}</p>}
       {script && out.format === 'text' && <pre className="logbox sm" data-user-content="">{out.text}</pre>}
       {assetImages && assetItems && (

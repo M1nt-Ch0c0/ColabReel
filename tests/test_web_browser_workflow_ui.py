@@ -621,3 +621,37 @@ def test_queue_needs_deliberate_retry_whenever_remote_completion_is_uncertain():
             replacement = wait.until(lambda _: rt.studio.find_job(jid).get("retried_as"))
             saved = rt.studio.find_job(replacement)
             assert saved["task_id"] == jid and saved["attempt_number"] == 2
+
+
+def test_pending_choice_is_recoverable_even_before_the_first_frame_finishes():
+    from tests.test_scene_identity import execute, generation, rows, save_frame, story
+    from tests.test_workflow_graph import end
+
+    with signed_in_browser() as (rt, driver, url), generation(rt) as submitted:
+        run = execute(rt, story(rt)["id"])
+        rid = run["id"]
+        engine = rt.workflows
+        selected = save_frame(rt, "removed before retry")
+        shot_id = rows(run, "script")[0]["shot_id"]
+        engine.adopt_scene(rid, "frames", shot_id, selected,
+                           if_output_version=run["step_states"]["frames"]["output_version"])
+        rt.store.delete([selected])
+        engine.start_run(rid, from_step_id="frames", single_step=True)
+        failed = end(engine, rid)["step_states"]["frames"]
+        assert failed["status"] == "error" and not failed["output"]
+        driver.set_window_size(1440, 960)
+        driver.get(f"{url}/?workflow={rid}")
+        wait = WebDriverWait(driver, 8)
+        card = wait.until(EC.element_to_be_clickable((By.ID, "workflow-step-frames")))
+        if card.get_attribute("aria-expanded") != "true":
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", card)
+            card.click()
+        action = (By.CSS_SELECTOR, f'button[aria-label="取消采用作品 #{int(selected)}"]')
+        clear = wait.until(EC.element_to_be_clickable(action))
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", clear)
+        clear.click()
+        wait.until(lambda _: not engine.get_run(rid)["step_states"]["frames"].get("adoptions"))
+        driver.refresh()
+        wait.until(EC.visibility_of_element_located((By.ID, "workflow-step-frames")))
+        assert not driver.find_elements(*action)
+        assert len(submitted) == 3

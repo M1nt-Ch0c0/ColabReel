@@ -4358,6 +4358,15 @@ export interface components {
              */
             password: string;
         };
+        /** PendingAdoption */
+        PendingAdoption: {
+            /** Shot Id */
+            shot_id: string;
+            /** Round Id */
+            round_id: string;
+        } & {
+            [key: string]: unknown;
+        };
         /** PortEmptyCondition */
         PortEmptyCondition: {
             /** Field */
@@ -5401,6 +5410,8 @@ export interface components {
             input_reads?: string[];
             /** Output Version */
             output_version?: string;
+            /** Pending Adoptions */
+            pending_adoptions?: components["schemas"]["PendingAdoption"][];
             /** Review Version */
             review_version?: string;
             /**

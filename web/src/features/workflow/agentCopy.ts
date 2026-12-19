@@ -1115,6 +1115,8 @@ export const STEP_OUTPUT_COPY = {
   choose: '选用作品',
   adopted: '已采用',
   resetChoice: '取消采用',
+  pendingChoice: (round: string) => `已为分镜选择作品 ${round}，当前结果中还没有这一镜。`,
+  cancelPendingChoice: (round: string) => `取消采用作品 ${round}`,
   pickForShot: (n: number) => `为第 ${n} 镜选用作品`,
   clearChoice: (n: number) => `取消第 ${n} 镜的采用`,
   choiceSaved: '已采用所选作品',

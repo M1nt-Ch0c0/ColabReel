@@ -807,6 +807,11 @@ class SavedWorkflow(ChangedWorkflows):
     workflow: WorkflowDefinition
 
 
+class PendingAdoption(TypedDict):
+    shot_id: str
+    round_id: str
+
+
 class StepState(OpenRecord):
     status: StepStatus
     started_at: int | float | None
@@ -818,6 +823,7 @@ class StepState(OpenRecord):
     input_version: NotRequired[str]
     input_reads: NotRequired[list[str]]
     output_version: NotRequired[str]
+    pending_adoptions: NotRequired[list[PendingAdoption]]
     review_version: NotRequired[str]
     output_source: NotRequired[Literal["generated", "edited", "bound", "adopted"]]
     invalidated_by: NotRequired[list[str]]

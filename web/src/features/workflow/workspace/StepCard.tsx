@@ -41,7 +41,7 @@ export function StepCard({
   const st = state?.status || 'pending'
   const [open, setOpen] = useState(st === 'error' || st === 'running' || run?.current_step_id === step.id || !!pausedTarget)
   const running = run?.status === 'running'
-  const hasOut = state && Object.keys(state.output || {}).length > 0
+  const hasOut = state && (Object.keys(state.output || {}).length > 0 || Boolean(state.pending_adoptions?.length))
   const staleOut = isStaleStepOutput(state)
   const partialProgress = partialStepProgress(state)
   const hasPartialCheckpoint = (st === 'error' || st === 'canceled' || st === 'pending') && partialProgress !== null
