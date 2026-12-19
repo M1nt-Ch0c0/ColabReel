@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, ConfigDict, Field
 
-from ...workflows.shot_service import SceneChoice, ShotEdit
+from ...workflows.shot_service import ReviewChoice, SceneChoice, ShotEdit
 from . import StrictFloat, StrictInt, StrictRequest
 from .generation import ComfyConfigInput, LoraInput
 
@@ -16,6 +16,7 @@ def _normalize_legacy_scene_index(value: Any) -> Any:
     return value
 
 
+ReviewChoiceInput = ReviewChoice
 SceneChoiceInput = SceneChoice
 OptionalSceneIndex = Annotated[StrictInt | None, BeforeValidator(_normalize_legacy_scene_index)]
 

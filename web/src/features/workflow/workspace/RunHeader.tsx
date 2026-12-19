@@ -36,6 +36,7 @@ interface RunHeaderProps {
   onToggleLog: () => void
   onOpenSaveTpl: () => void
   onAct: RunAction
+  onExecute: () => void
   onReviewStep: (stepId: string) => void
   getRevision: () => string | undefined
 }
@@ -43,7 +44,7 @@ interface RunHeaderProps {
 export function RunHeader({
   run, topic, done, running, activeProgressText, configSave, conflict, orphanedShotConflicts,
   logOpen, reviewStepIds, finalRid, onTopicChange, onDescriptionChange, onDescriptionDirtyChange, onFlush, onResolveConflict,
-  onDismissOrphanedShots, onToggleLog, onOpenSaveTpl, onAct, onReviewStep, getRevision,
+  onDismissOrphanedShots, onToggleLog, onOpenSaveTpl, onAct, onExecute, onReviewStep, getRevision,
 }: RunHeaderProps) {
   const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
@@ -83,12 +84,12 @@ export function RunHeader({
               {C.workspace.cancelRun}
             </button>
           ) : run.status === 'paused' ? (
-            <button className="btn sm primary" onClick={() => onAct(() => api.wf.resume(run.id, getRevision()))}>
+            <button className="btn sm primary" onClick={onExecute}>
               <Play size={13} />
               {C.workspace.resumeRun}
             </button>
           ) : (
-            <button className="btn sm primary" onClick={() => onAct(() => api.wf.start(run.id, undefined, false, getRevision()), C.workspace.startToast)}>
+            <button className="btn sm primary" onClick={onExecute}>
               <Play size={13} />
               {run.status === 'done' ? C.workspace.rerun : hasPartialResume ? C.board.resumeRun : C.workspace.run}
             </button>

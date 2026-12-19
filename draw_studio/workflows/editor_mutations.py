@@ -477,6 +477,24 @@ def inspect_asset(runtime: Any, rid: Any) -> dict:
 def manage_run_assets(editor_tools: Any, args: dict, effects: ToolEffects) -> dict:
     engine = editor_tools.runtime.workflows
     op, rid = args["op"], editor_tools._target_run(args)
+    if op == "accept_review":
+        from .shot_service import ReviewChoice
+
+        if args.keys() - {"op", "step_id", "run_id", "if_review_version"}:
+            raise invalid_argument("采用分镜只需指定步骤和审核版本", "op")
+        sid = editor_tools._target_step(args, required=True)
+        choice = ReviewChoice.model_validate({"if_review_version": args.get("if_review_version")})
+        with editor_tools.lock:
+            revision = editor_tools.revision
+        saved = engine.accept_review(rid, sid, **choice.model_dump())
+        with editor_tools.lock:
+            if rid == editor_tools.run_id and revision == editor_tools.revision:
+                editor_tools.revision = editor_revision(saved)
+            effects.refresh_run = True
+        state = saved["step_states"][sid]
+        return {"step_id": sid, "output_version": state["output_version"], "status": state["status"]}
+    if "if_review_version" in args:
+        raise invalid_argument("审核版本只能用于采用分镜", "if_review_version")
     if op in {"adopt", "clear_adoption"}:
         from .shot_service import SceneChoice
 
@@ -533,6 +551,8 @@ def manage_run_assets(editor_tools: Any, args: dict, effects: ToolEffects) -> di
                     "round_ids": step["config"].get("round_ids", [])[:32],
                     "asset_files": step["config"].get("asset_files", [])[:32],
                 })
+            elif (token := (states.get(step["id"]) or {}).get("review_version")):
+                bindings.append({"step_id": step["id"], "step_type": step["type"], "review_version": token})
             elif step["type"] in {"image_gen", "video_gen"}:
                 state = states.get(step["id"]) or {}
                 out = state.get("output") or {}

@@ -27,6 +27,11 @@ ProposalField = Literal["keyframe_prompt", "video_prompt", "prompt"]
 TextField = Literal["keyframe_prompt", "video_prompt", "prompt", "audio_notes", "search_query"]
 
 
+class ReviewChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    if_review_version: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class SceneChoice(BaseModel):
     """Shared HTTP and assistant command. A null round explicitly clears the choice."""
 

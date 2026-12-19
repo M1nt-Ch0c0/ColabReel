@@ -260,3 +260,42 @@ def test_replacing_a_clip_recomputes_only_the_successor_using_its_last_frame(tmp
             before, after = rows(generated, "chain"), rows(resumed, "chain")
             assert before[:2] == after[:2]
             assert before[2]["keyframe_round_id"] != after[2]["keyframe_round_id"]
+
+
+def test_reuse_of_a_review_is_explicit_and_bound_to_both_content_and_new_inputs(tmp_path):
+    from draw_studio.workflows.shot_service import apply_shot_edits
+    from draw_studio.workflows.agent_tools import EditorTools, editor_revision
+
+    with local_runtime(tmp_path) as rt, generation(rt) as submitted:
+        run = execute(rt, story(rt)["id"])
+        rid = run["id"]
+        engine = rt.workflows
+        old = engine.update_run_config(rid, {"topic": "sunrise"})["step_states"]["script"]
+        assert old["stale"] and old["review_version"]
+        changed = engine.update_run_config(rid, {"topic": "midday"})["step_states"]["script"]
+        assert changed["review_version"] != old["review_version"]
+        with pytest.raises(HarnessError) as conflict:
+            engine.accept_review(rid, "script", if_review_version=old["review_version"])
+        assert conflict.value.code == "revision_conflict"
+
+        first = changed["output"]["scenes"][0]
+        apply_shot_edits(rt, run_id=rid, step_id="script", patches=[{
+            "shot_id": first["shot_id"], "generation": first["generation"], "field": "keyframe_prompt",
+            "expected_version": first["field_versions"]["keyframe_prompt"], "value": "a new sea",
+        }], record_undo=True)
+        with pytest.raises(HarnessError) as conflict:
+            engine.accept_review(rid, "script", if_review_version=changed["review_version"])
+        assert conflict.value.code == "revision_conflict"
+
+        reviewed = engine.get_run(rid)
+        assert reviewed["step_states"]["script"]["stale"]
+        editor = EditorTools(rt, reviewed, run_id=rid, selected="script", revision=editor_revision(reviewed))
+        binding, = editor.call("studio_manage_run_assets", {"op": "list", "step_id": "script"})["bindings"]
+        result = editor.call("studio_manage_run_assets", {
+            "op": "accept_review", "step_id": "script", "if_review_version": binding["review_version"],
+        })
+        assert result["status"] == "done"
+        final = execute(rt, rid)
+        assert final["step_states"]["script"]["output_source"] == "adopted"
+        assert not final["step_states"]["script"].get("review_version")
+        assert len(submitted) == 4 and list(submitted.values())[-1] == "a new sea"

@@ -792,7 +792,7 @@ export function useRunEditor(run: WfRun, selection: Selection) {
 
   const coord = getRunCoordinator(run.id)
   const topic = coord.conflict?.local.topic ?? coord.retainedDraft?.topic ?? run.topic
-  const { binding: agentBinding, act, setInlineDirty, getRevision } = runCommands(run)
+  const { binding: agentBinding, act, execute, setInlineDirty, getRevision } = runCommands(run)
 
   const queue = useRunSaveQueue(run.id)
   const shots = useShotEdits(run.id, queue)
@@ -1172,6 +1172,7 @@ export function useRunEditor(run: WfRun, selection: Selection) {
     dismissOrphanedShotConflicts: shots.dismissOrphanedConflicts,
     resolveConflict,
     act,
+    execute,
     updateWorkflow,
     updateStep,
     remove,

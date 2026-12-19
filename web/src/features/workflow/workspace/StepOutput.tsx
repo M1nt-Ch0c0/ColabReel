@@ -106,8 +106,13 @@ export function StepOutput({ run, step, state, disabled, editor, onAct, getRevis
   )
 
   if (Array.isArray(entries)) {
+    const version = state.review_version
+    const accept = version && onAct
+      ? () => onAct(() => api.wf.acceptReview(run.id, step.id, { if_review_version: version }), STEP_OUTPUT_COPY.acceptedReview)
+      : undefined
     return (
       <ShotOutputs
+        onAcceptReview={accept}
         runId={run.id}
         stepId={step.id}
         shots={entries}

@@ -12,7 +12,8 @@ import { WorkflowProposal } from '../ProposalCard'
 import { ShotPrompt } from './ShotPrompt'
 import type { EditablePrompt, OutputEditor, OutputShot } from './workflowTypes'
 
-export function ShotOutputs({ runId, stepId, shots, field, styleBible, stale, disabled, editor }: {
+export function ShotOutputs({ runId, stepId, shots, field, styleBible, stale, disabled, editor, onAcceptReview }: {
+  onAcceptReview?: () => void
   runId: string
   stepId: string
   shots: OutputShot[]
@@ -179,7 +180,16 @@ export function ShotOutputs({ runId, stepId, shots, field, styleBible, stale, di
         <span className="lbl">{STEP_OUTPUT_COPY.label}</span>
         {shots.length >= 2 && rewriteButton(batch)}
       </div>
-      {stale && <div className="warnbox">{STEP_OUTPUT_COPY.staleWarning}</div>}
+      {stale && (
+        <div className="warnbox row wrap">
+          <span>{STEP_OUTPUT_COPY.staleWarning}</span>
+          {onAcceptReview && (
+            <button type="button" className="btn sm" disabled={disabled} onClick={onAcceptReview}>
+              {STEP_OUTPUT_COPY.acceptReview}
+            </button>
+          )}
+        </div>
+      )}
       {orphanedConflicts.length > 0 && !disabled && (
         <ConflictNotice
           message={C.conflict.orphanedShotTitle}

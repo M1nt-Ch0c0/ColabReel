@@ -442,7 +442,7 @@ def test_workflow_ui_wave2_polish():
 
             # #156: multi-source chips show unambiguous order + asset counts instead of bare · 1 / · 2
             ref_fieldset = kf_card.find_element(By.CSS_SELECTOR, 'fieldset[aria-label="节点输入"]')
-            assert "按选中顺序传入" in ref_fieldset.text
+            wait.until(lambda _: "按选中顺序传入" in ref_fieldset.text, "source order hint did not become visible")
             chips = {c.text: c.get_attribute("aria-label") for c in ref_fieldset.find_elements(By.CSS_SELECTOR, ".chip")}
             assert any("顺序 1" in txt and "网页找图参考" in txt and "(2 张)" in txt for txt in chips), chips
             assert any("顺序 2" in txt and "角色人设图资产" in txt and "(0 张)" in txt for txt in chips), chips

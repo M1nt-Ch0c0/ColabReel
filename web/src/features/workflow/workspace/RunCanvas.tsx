@@ -24,7 +24,7 @@ export function RunCanvas({ run, selection }: { run: WfRun; selection: Selection
 
   const {
     data, topic, updateTopic, updateDescription, setInlineDirty, acting, running, queue, conflict, orphanedShotConflicts,
-    dismissOrphanedShotConflicts, resolveConflict, act,
+    dismissOrphanedShotConflicts, resolveConflict, act, execute,
     updateWorkflow, updateStep, remove, addStep, moveStep,
     agentBinding, outputEditor, getRevision,
   } = useRunEditor(run, selection)
@@ -87,6 +87,7 @@ export function RunCanvas({ run, selection }: { run: WfRun; selection: Selection
         onToggleLog={() => setLogOpen(v => !v)}
         onOpenSaveTpl={() => setSavingTpl(true)}
         onAct={act}
+        onExecute={() => void execute()}
         getRevision={getRevision}
         onReviewStep={stepId => {
           selection.select(stepId)

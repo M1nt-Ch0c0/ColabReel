@@ -182,14 +182,18 @@ def invalidate(run: dict, graph: WorkflowGraph, roots: set[str], *, consumers_on
     norm = run["workflow"]
     new_states = run["step_states"]
     old_states = dict(new_states)
-    affected = graph.descendants(roots)
+    causes: dict[str, set[str]] = {}
+    for root in roots:
+        for sid in graph.descendants({root}):
+            causes.setdefault(sid, set()).add(root)
+    affected = set(causes)
     if consumers_only:
         affected -= roots
     for sid in affected:
         state = old_states[sid]
         prev_output = state.get("output") or {}
-        if isinstance(prev_output, dict) and prev_output.get("partial"):
-            prev_output = {k: v for k, v in prev_output.items() if k not in {"partial", "completed", "total"}}
+        # Keep partial provenance even when a stale checkpoint no longer
+        # contributes progress. A fragment cannot be accepted as a complete review.
         next_state = {**pending_step(state), "output": prev_output}
         for key in ("scene_jobs", "input_version", "output_version", "output_source", "input_reads"):
             if key in state:
@@ -202,7 +206,9 @@ def invalidate(run: dict, graph: WorkflowGraph, roots: set[str], *, consumers_on
             next_state["adoptions"] = state["adoptions"]
         if prev_output and (state.get("status") != "pending" or state.get("stale")):
             next_state["stale"] = True
-            next_state["invalidated_by"] = sorted(roots)
+            prior = state.get("invalidated_by") or []
+            still_upstream = {root for root in prior if root in graph.parents and sid in graph.descendants({root})}
+            next_state["invalidated_by"] = sorted(causes[sid] | still_upstream)
         new_states[sid] = next_state
     if affected or removed:
         if not consumers_only:
@@ -311,6 +317,64 @@ def apply_bind_rounds(run: dict[str, Any], step_id: str, round_ids: list[str], s
         commit_manual_output(run, step, previous_version, source="bound")
     elif previous.get("output"):
         invalidate(run, WorkflowGraph(run["workflow"]["steps"]), {step_id})
+
+
+def review_version(run: dict, step: dict, graph: WorkflowGraph) -> str | None:
+    """A review refers to both the visible product and the inputs it will replace."""
+    sid = step["id"]
+    states = run["step_states"]
+    state = states.get(sid, {})
+    field = SHOT_LISTS.get(step["type"])
+    if not field or not step.get("enabled", True) or not state.get("stale"):
+        return None
+    output = state.get("output") or {}
+    if (not isinstance(output.get(field), list) or not output[field] or output.get("partial")
+            or state.get("status") not in {"pending", "error", "canceled"}
+            or (step["type"] == "llm_script" and step["config"].get("output_format") == "text")):
+        return None
+    if any(states.get(pid, {}).get("status") != "done" or states[pid].get("stale") for pid in graph.parents[sid]):
+        return None
+    return version({"run": run["id"], "step": sid, "input": input_version(run, step, graph),
+                    "output": content_version(output)})
+
+
+def refresh_reviews(run: dict) -> None:
+    """Only stale, complete shot lists with ready upstream products are adoptable."""
+    graph = None
+    for step in run["workflow"]["steps"]:
+        state = run["step_states"].get(step["id"])
+        if not state:
+            continue
+        state.pop("review_version", None)
+        if state.get("stale") and step["type"] in SHOT_LISTS and run.get("status") != "running":
+            if graph is None:
+                graph = WorkflowGraph(run["workflow"]["steps"])
+            token = review_version(run, step, graph)
+            if token:
+                state["review_version"] = token
+
+
+def apply_review_choice(run: dict, step_id: str, *, if_review_version: str) -> None:
+    step = next((s for s in run["workflow"]["steps"] if s["id"] == step_id), None)
+    if step is None:
+        raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": step_id})
+    graph = WorkflowGraph(run["workflow"]["steps"])
+    expected = review_version(run, step, graph)
+    if not expected or expected != if_review_version:
+        raise HarnessError("revision_conflict", details={"current_review_version": expected})
+    state = run["step_states"][step_id]
+    state.update(status="done", finished_at=int(time.time()), error="", progress="已采用")
+    for key in ("error_code", "scene_jobs", "review_version", "replaces_output_version"):
+        state.pop(key, None)
+    stamp_result(run, step, "adopted", graph)
+    states = run["step_states"]
+    if all(s["status"] in {"done", "skipped"} for s in states.values()):
+        run.update(status="done", error="", pause_reason="", paused_step_id="", paused_step_ids=[])
+    elif not any(s["status"] == "error" for s in states.values()):
+        paused = normalize_paused_step_ids(run["workflow"]["steps"], run.get("paused_step_ids") or [], states=states)
+        reason = format_pause_reason(run["workflow"]["steps"], paused) if paused else "已采用当前分镜，继续执行后续步骤"
+        run.update(status="paused", paused_step_ids=paused, paused_step_id=paused[0] if paused else "",
+                   error="", pause_reason=reason)
 
 
 def apply_scene_choice(

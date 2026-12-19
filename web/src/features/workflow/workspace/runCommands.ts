@@ -1,7 +1,7 @@
 import { api, ApiError } from '../../../api/client'
 import { normalizeWorkflowRun, toWorkflowDraftWire, type WfRun } from '../../../api/types'
 import { useStore } from '../../../store/store'
-import { AGENT_COPY as C } from '../agentCopy'
+import { AGENT_COPY as C, STEP_OUTPUT_COPY } from '../agentCopy'
 import { snapshotFingerprint, type AgentBinding } from '../agent/agentTypes'
 import { getNavIntentSeq, openAgentDraft, openRun } from './workflowCommands'
 import {
@@ -153,6 +153,23 @@ export function runCommands(run: WfRun) {
     }
   }
 
+  function execute(action?: Parameters<AgentBinding['run']>[0]) {
+    const shown = run.step_states
+    return act(() => {
+      const live = active(id)!
+      const rev = getRevision()
+      if (action?.step_id) return api.wf.retry(id, action.step_id, action.single_step, rev)
+      // A save during this click can invalidate the very edits being reviewed.
+      // Give the user a chance to adopt them before a second, deliberate run.
+      if (Object.entries(live.step_states).some(([sid, state]) =>
+        state.review_version && !shown[sid]?.review_version)) {
+        throw new Error(STEP_OUTPUT_COPY.reviewInputChanged)
+      }
+      if (live.status === 'paused') return api.wf.resume(id, rev)
+      return api.wf.start(id, undefined, false, rev)
+    }, !action && run.status !== 'paused' ? C.workspace.startToast : undefined)
+  }
+
   const binding: AgentBinding = {
     editor: { workflow: run.workflow, topic: run.topic }, editorRevision: getRevision(),
     localEditSequence: entry.localEditSequence, runId: id, status: run.status,
@@ -164,13 +181,8 @@ export function runCommands(run: WfRun) {
       const { topic, workflow } = active(id) ?? run
       return { editorRevision: getRevision(), localEditSequence: entry.localEditSequence, fingerprint: snapshotFingerprint({ topic, workflow }) }
     },
-    run: action => act(() => {
-      const rev = getRevision()
-      if (action.step_id) return api.wf.retry(id, action.step_id, action.single_step, rev)
-      if (active(id)?.status === 'paused') return api.wf.resume(id, rev)
-      return api.wf.start(id, undefined, false, rev)
-    }),
+    run: execute,
     onShotUpdate: (update, output) => { if (update.run_id === id) receiveShotUpdate(update, output) },
   }
-  return { binding, act, setInlineDirty, getRevision }
+  return { binding, act, execute, setInlineDirty, getRevision }
 }

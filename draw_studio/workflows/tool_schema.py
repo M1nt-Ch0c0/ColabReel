@@ -345,12 +345,13 @@ TOOLS = {
         obj({"run_id": TEXT}),
     ),
     "studio_manage_run_assets": (
-        "查看和绑定运行素材。先 list 读取镜头身份和 output_version，再用 adopt 选定一件同类作品或 clear_adoption 取消采用。",
+        "查看和绑定运行素材。先 list 读取镜头身份和 output_version，再用 adopt 选定一件同类作品或 clear_adoption 取消采用。仅在用户明确要求保留旧分镜时用 accept_review 和 list 返回的 review_version。",
         obj(
             {
-                "op": enum("list", "bind_rounds", "remove", "adopt", "clear_adoption"),
+                "op": enum("list", "bind_rounds", "remove", "adopt", "clear_adoption", "accept_review"),
                 "shot_id": SHOT_ID,
                 "round_id": ROUND_ID,
+                "if_review_version": {"type": "string", "pattern": r"^[a-f0-9]{32}$"},
                 "if_output_version": {"type": "string", "pattern": r"^[a-f0-9]{32}$"},
                 "run_id": TEXT,
                 "step_id": TEXT,
@@ -613,9 +614,9 @@ TOOL_META: dict[str, ToolMeta] = {
         "整理素材",
         mutates_editor=True,
         needs_mutation_lock=True,
-        mutation_lock_ops=frozenset({"bind_rounds", "remove", "adopt", "clear_adoption"}),
+        mutation_lock_ops=frozenset({"bind_rounds", "remove", "adopt", "clear_adoption", "accept_review"}),
         flush_workflow_edits=True,
-        flush_workflow_ops=frozenset({"bind_rounds", "remove", "adopt", "clear_adoption"}),
+        flush_workflow_ops=frozenset({"bind_rounds", "remove", "adopt", "clear_adoption", "accept_review"}),
         refresh_run=True,
     ),
     "studio_read_shots": ToolMeta("读取分镜"),

@@ -273,7 +273,7 @@ export const TOOL_LABELS: Readonly<Record<ToolName, string>> = {
 /** 带 op 的工具按 op 显示更具体的标签；缺省回落到 TOOL_LABELS。 */
 export const TOOL_OP_LABELS = {
   studio_manage_template: { save: '保存模板', delete: '删除模板' },
-  studio_manage_run_assets: { list: '查看素材', bind_rounds: '绑定素材', remove: '移除素材', adopt: '采用作品', clear_adoption: '取消采用' },
+  studio_manage_run_assets: { list: '查看素材', bind_rounds: '绑定素材', remove: '移除素材', adopt: '采用作品', clear_adoption: '取消采用', accept_review: '采用现有分镜' },
   studio_run_status: { watch: '查看进度', cancel: '停止运行' },
   studio_edit_media: { crop: '裁剪图片', extract_frame: '截取画面', clip_video: '剪辑片段' },
   studio_references: { read: '查看参考图', use_round: '设为参考', remove: '移除参考', clear: '清空参考' },
@@ -1120,6 +1120,9 @@ export const STEP_OUTPUT_COPY = {
   choiceSaved: '已采用所选作品',
   choiceCleared: '已取消采用，继续运行时将恢复或生成这一镜',
   label: '产出',
+  acceptReview: '采用这版分镜',
+  acceptedReview: '已采用这版分镜，继续时将保留你的编辑',
+  reviewInputChanged: '刚保存的修改会让分镜重新生成。可先采用这版分镜，也可以再次继续来重新生成。',
   staleTag: '旧产出待重跑',
   staleWarning: '配置已变更，下方为旧产出；继续运行将重跑并覆盖',
   partialRunning: (completed: number, total: number) => `已完成 ${completed}/${total} 镜`,

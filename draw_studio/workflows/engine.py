@@ -24,6 +24,7 @@ from .run_repository import (
     RunRepository,
     apply_bind_rounds,
     apply_run_config_patch,
+    apply_review_choice,
     apply_scene_choice,
     apply_step_output_patch,
     build_new_run,
@@ -36,6 +37,7 @@ from .run_repository import (
     plan_run_start,
     publish_uploaded_asset,
     recover_interrupted_runs,
+    refresh_reviews,
     run_summary,
     stage_uploaded_asset,
 )
@@ -157,9 +159,11 @@ class WorkflowEngine:
         data = self._repo.read_run(run_id)
         if data is not None and sync_shots and isinstance(data.get("workflow"), dict):
             self._sync_shots_locked(data)
+            refresh_reviews(data)
         return data
 
     def _write_run_locked(self, run: dict[str, Any], *, touch: bool = True, create: bool = False) -> None:
+        refresh_reviews(run)
         p = self._repo.write_run(run, touch=touch, create=create)
         if run["status"] == "paused":
             self._paused[run["id"]] = (p.stat().st_mtime_ns, self._run_summary(run))
@@ -415,6 +419,21 @@ class WorkflowEngine:
         return assets
 
     # ── step control & execution loop ─────────────────────────────────
+
+    def accept_review(self, run_id: str, step_id: str, *, if_review_version: str) -> dict[str, Any]:
+        with self._lock:
+            if self._active_run_id == run_id:
+                raise HarnessError("running_locked")
+            run = self._read_run_locked(run_id)
+            if not run:
+                raise HarnessError("not_found")
+            apply_review_choice(run, step_id, if_review_version=if_review_version)
+            self._append_log_locked(run, f"已采用步骤「{step_id}」的现有分镜")
+            self._write_run_locked(run)
+            snap = copy.deepcopy(run)
+        snap["assets"] = self._repo.list_assets(run_id)
+        self._notify_run(run_id, snap)
+        return snap
 
     def adopt_scene(
         self, run_id: str, step_id: str, shot_id: str, round_id: str | None, *,

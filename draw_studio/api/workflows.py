@@ -61,6 +61,7 @@ from .error_models import ErrorCode
 from .requests.workflows import (
     CreateRunInput,
     RetryStepInput,
+    ReviewChoiceInput,
     SceneChoiceInput,
     ShotEditsInput,
     StartRunInput,
@@ -1325,6 +1326,12 @@ def retry(
         )
     except RunNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "run": _public_run(run)}
+
+
+@router.post("/runs/{run_id}/steps/{step_id}/review")
+def accept_review(run_id: str, step_id: str, body: ReviewChoiceInput, s: State) -> responses.UpdatedRun:
+    run = s.workflows.accept_review(run_id, step_id, **body.model_dump())
     return {"ok": True, "run": _public_run(run)}
 
 

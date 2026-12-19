@@ -280,3 +280,33 @@ def test_new_node_declares_one_executor_and_records_actual_topic_reads(tmp_path,
     resumed = end(engine, rid)
     assert resumed["step_states"]["fixed"] == run["step_states"]["fixed"]
     assert resumed["step_states"]["derived"]["output"] == {"text": "sky"}
+
+
+def test_disconnected_edits_report_only_the_causes_reaching_each_step():
+    run = completed(
+        node("a", "llm_script", instruction="one"),
+        node("b", "llm_script", instruction="{{a.text}}"),
+        node("c", "llm_script", instruction="two"),
+        node("d", "llm_script", instruction="{{c.text}}"),
+        node("both", "llm_script", instruction="{{b.text}} {{d.text}}"),
+    )
+    wf = copy.deepcopy(run["workflow"])
+    for step in wf["steps"][::2][:2]:
+        step["config"]["instruction"] += " changed"
+    apply_run_config_patch(run, {"workflow": wf})
+    states = run["step_states"]
+    assert states["b"]["invalidated_by"] == ["a"]
+    assert states["d"]["invalidated_by"] == ["c"]
+    assert states["both"]["invalidated_by"] == ["a", "c"]
+
+
+def test_incomplete_shot_list_never_becomes_an_adoptable_review():
+    from draw_studio.workflows.run_repository import refresh_reviews
+
+    run = completed(node("script", "llm_script"))
+    state = run["step_states"]["script"]
+    state.update(status="error", output={"partial": True, "completed": 1, "total": 3, "scenes": [{"title": "one"}]})
+    apply_run_config_patch(run, {"topic": "new topic"})
+    refresh_reviews(run)
+    assert run["step_states"]["script"]["stale"]
+    assert not run["step_states"]["script"].get("review_version")

@@ -1259,6 +1259,21 @@ class BrowserTest(unittest.TestCase):
                         self.assertEqual(engine.get_run(rid)["status"], "paused")
                         self.assertEqual([box.get_property("value") for box in fields], ["edited 1", "edited 2"])
                         go.click()  # retry the save and execution without having to retype either edit
+                    else:
+                        # Topic really is an input to this script. The config flush
+                        # invalidated its output during the first click, so preserve
+                        # the edited shots until the user decides what to use.
+                        accept = wait.until(EC.element_to_be_clickable(
+                            (By.XPATH, "//button[normalize-space(.)='采用这版分镜']")
+                        ))
+                        wait.until(lambda d: not d.find_element(By.CSS_SELECTOR, ".run").get_property("inert"))
+                        self.assertFalse(start.called)
+                        self.assertFalse(enqueue.called)
+                        self.assertTrue(engine.get_run(rid)["step_states"]["review"]["stale"])
+                        accept.click()
+                        wait.until(lambda _: engine.get_run(rid)["step_states"]["review"].get("output_source") == "adopted")
+                        wait.until(lambda d: not d.find_element(By.CSS_SELECTOR, ".run").get_property("inert"))
+                        wait.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space(.)='继续']"))).click()
                     wait.until(lambda _: engine.get_run(rid)["status"] == "done")
                     self.assertEqual(start.call_count, 1)
                     self.assertEqual([call.args[0]["prompt"] for call in enqueue.call_args_list], ["edited 1", "edited 2"])

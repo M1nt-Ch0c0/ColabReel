@@ -1758,6 +1758,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workflows/runs/{run_id}/steps/{step_id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accept Review */
+        post: operations["accept_review_api_workflows_runs__run_id__steps__step_id__review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workflows/runs/{run_id}/steps/{step_id}/adoption": {
         parameters: {
             query?: never;
@@ -4906,6 +4923,11 @@ export interface components {
              */
             clear_checkpoint?: boolean;
         };
+        /** ReviewChoice */
+        ReviewChoice: {
+            /** If Review Version */
+            if_review_version: string;
+        };
         /** Rewrite */
         Rewrite: {
             /** Conversation Key */
@@ -5368,6 +5390,8 @@ export interface components {
             input_reads?: string[];
             /** Output Version */
             output_version?: string;
+            /** Review Version */
+            review_version?: string;
             /**
              * Output Source
              * @enum {string}
@@ -12096,6 +12120,51 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatedRun"];
+                };
+            };
+            /** @description 统一错误响应 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 统一错误响应 */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    accept_review_api_workflows_runs__run_id__steps__step_id__review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+                step_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };

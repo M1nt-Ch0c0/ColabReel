@@ -605,6 +605,10 @@ export const api = {
         path: { run_id: id, step_id: step },
         body: { single_step, if_revision, ...(clear_checkpoint ? { clear_checkpoint: true } : {}) },
       }) as Promise<{ ok: boolean; run: WfRun }>,
+    acceptReview: (id: string, step: string, body: components['schemas']['ReviewChoice']) =>
+      json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/review', {
+        path: { run_id: id, step_id: step }, body,
+      }) as Promise<{ ok: boolean; run: WfRun }>,
     adoptScene: (id: string, step: string, body: components['schemas']['SceneChoice']) =>
       json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/adoption', {
         path: { run_id: id, step_id: step }, body,
