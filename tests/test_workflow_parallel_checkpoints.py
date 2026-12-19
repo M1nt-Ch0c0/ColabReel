@@ -24,7 +24,8 @@ def test_parallel_checkpoints_wait_for_and_preserve_both_steps(tmp_path, action)
     release_slow = threading.Event()
     executed = []
 
-    def run_step(_run, step):
+    def run_step(task):
+        step = task.step
         executed.append(step["id"])
         if step["id"] == "slow":
             assert release_slow.wait(3)
@@ -107,7 +108,8 @@ def test_editing_paused_run_prunes_stale_checkpoints(tmp_path):
         })
         run_id = run["id"]
 
-        def run_step(_run, step):
+        def run_step(task):
+            step = task.step
             if step["id"] == "fast":
                 return {"scenes": [{"index": 1, "keyframe_prompt": "frame"}], "count": 1}
             return {"count": 0}
@@ -146,7 +148,8 @@ def test_editing_paused_run_prunes_stale_checkpoints(tmp_path):
 def test_parallel_checkpoint_cleared_when_sibling_errors(tmp_path):
     fast_done = threading.Event()
 
-    def run_step(_run, step):
+    def run_step(task):
+        step = task.step
         if step["id"] == "slow":
             assert fast_done.wait(3)
             raise RuntimeError("sibling failure")
@@ -230,7 +233,8 @@ def test_issue_151_editing_script_instruction_marks_stale_and_updates_pause_bann
         })
         run_id = run["id"]
 
-        def run_step(_run, step):
+        def run_step(task):
+            step = task.step
             if step["id"] == "script":
                 return {"scenes": [{"index": 1, "title": "S1", "keyframe_prompt": "p1"}], "count": 1}
             if step["id"] == "web_refs":

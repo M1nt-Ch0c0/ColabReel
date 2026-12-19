@@ -5308,6 +5308,8 @@ export interface components {
             stale?: boolean;
             /** Input Version */
             input_version?: string;
+            /** Input Reads */
+            input_reads?: string[];
             /** Output Version */
             output_version?: string;
             /**

@@ -8,6 +8,7 @@ from ...generation.catalog import DEFAULTS, VIDEO_WORKFLOWS
 from ...generation.masked_edit import source_image
 from ...generation.video_reference import VIDEO_TASKS, probe_reference_video
 from ..definitions import normalize_scene_index, render_template
+from ..execution_inputs import StepExecution
 from ..graph import active_port
 from ..prompt_rules import PromptConversation, normalize_h3_prompt
 from . import (
@@ -24,7 +25,8 @@ from . import (
 )
 
 
-def exec_h3_prompt(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def exec_h3_prompt(engine: Any, execution: StepExecution) -> dict[str, Any]:
+    run, step = execution.run, execution.step
     cfg = step["config"]
     wf = str(cfg.get("workflow") or "fl2va")
     if wf not in {w["id"] for w in VIDEO_WORKFLOWS}:
@@ -90,7 +92,7 @@ def exec_h3_prompt(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
 
         brief_parts = [
             f"Shot title: {sc.get('title') or f'Shot {sc_idx}'}",
-            f"Action & camera: {sc.get('video_prompt') or sc.get('keyframe_prompt') or run.get('topic') or ''}",
+            f"Action & camera: {sc.get('video_prompt') or sc.get('keyframe_prompt') or execution.topic}",
         ]
         if sc.get("audio_notes"):
             brief_parts.append(f"Audio & dialogue notes: {sc['audio_notes']}")

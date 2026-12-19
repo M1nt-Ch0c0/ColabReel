@@ -5,8 +5,8 @@ import threading
 import time
 from typing import Any
 
-from ..execution_inputs import SCRIPT_DEFAULT
 from ..definitions import render_template
+from ..execution_inputs import SCRIPT_DEFAULT, StepExecution
 from ..prompt_rules import PromptConversation
 from . import extract_json_object, safe_int, template_ctx
 
@@ -20,7 +20,8 @@ def _format_elapsed(seconds: float) -> str:
     return f"{mins}m {secs:02d}s" if mins else f"{secs}s"
 
 
-def exec_llm_script(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def exec_llm_script(engine: Any, execution: StepExecution) -> dict[str, Any]:
+    run, step = execution.run, execution.step
     cfg = step["config"]
     scene_count = safe_int(cfg.get("scene_count"), 3, low=1, high=8)
     out_fmt = "text" if cfg.get("output_format") == "text" else "storyboard"
@@ -134,7 +135,7 @@ def exec_llm_script(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> d
     return {
         "format": "storyboard",
         "model": model,
-        "title": str(parsed.get("title") or run.get("topic") or "未命名短片").strip()[:120],
+        "title": str(parsed.get("title") or execution.topic or "未命名短片").strip()[:120],
         "style_bible": str(parsed.get("style_bible") or "").strip()[:1000],
         "scenes": scenes,
         "text": raw[:4000],

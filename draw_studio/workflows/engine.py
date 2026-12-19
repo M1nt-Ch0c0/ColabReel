@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -10,13 +9,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
-from .. import media as media
 from ..errors import JobCanceled, StateConflict, StepCanceled
 from ..gallery import Store
 from ..logs import redact_secrets
-from . import video as video, web_assets as web_assets
+from . import video
 from .definitions import BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, without_run_assets
-from .execution_inputs import stamp_result
+from .execution_inputs import StepExecution, stamp_result
 from .graph import WorkflowGraph
 from .harness_errors import HarnessError
 from .harness_store import SHOT_LISTS, HarnessStore, stamp_shots
@@ -39,13 +37,8 @@ from .run_repository import (
     run_summary,
     stage_uploaded_asset,
 )
-from .steps import exec_asset_input, extract_json_object
-from .steps.image import exec_image_gen
-from .steps.prompt import exec_h3_prompt
-from .steps.script import exec_llm_script
-from .steps.stitch import exec_video_stitch
-from .steps.video import exec_video_gen
-from .steps.web import exec_web_asset_fetch
+from .steps import extract_json_object
+from .steps.registry import EXECUTORS
 
 _extract_json_object = extract_json_object
 _pending_step = pending_step
@@ -625,7 +618,8 @@ class WorkflowEngine:
             self._notify_run(run_id, snap)
         return True
 
-    def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future, graph: WorkflowGraph) -> None:
+    def _record_step_result(self, run: dict[str, Any], execution: StepExecution, task: Future, graph: WorkflowGraph) -> None:
+        step = execution.step
         state = run["step_states"][step["id"]]
         state["finished_at"] = int(time.time())
         state.pop("active_job_id", None)
@@ -648,6 +642,7 @@ class WorkflowEngine:
         state.pop("stale", None)
         if self.harness_store and step["type"] in SHOT_LISTS:
             stamp_shots(state, step["type"], replace=True)
+        state["input_reads"] = sorted(execution.reads)
         stamp_result(run, step, "generated", graph)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
         if step.get("pause_after") and step["id"] not in self._pending_checkpoints:
@@ -675,7 +670,7 @@ class WorkflowEngine:
         scope: set[str],
         started_gate: threading.Event | None = None,
     ) -> None:
-        in_flight: dict[Future, dict[str, Any]] = {}
+        in_flight: dict[Future, StepExecution] = {}
         try:
             if started_gate is not None:
                 started_gate.wait()
@@ -729,7 +724,8 @@ class WorkflowEngine:
                             finished_now = True
                         else:
                             for step in ready:
-                                in_flight[pool.submit(self._run_step, copy.deepcopy(run), step)] = step
+                                execution = StepExecution(copy.deepcopy(run), copy.deepcopy(step))
+                                in_flight[pool.submit(self._run_step, execution)] = execution
                     if snap is not None:
                         self._notify_run(run_id, snap)
                     if finished_now:
@@ -761,34 +757,9 @@ class WorkflowEngine:
                     self._active_run_id = self._active_thread = None
                     self._pending_checkpoints = []
 
-    # ── step dispatch delegates ───────────────────────────────────────
-
-    def _run_step(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        handlers = {
-            "asset_input": self._exec_asset_input,
-            "llm_script": self._exec_llm_script,
-            "web_asset_fetch": self._exec_web_asset_fetch,
-            "image_gen": self._exec_image_gen,
-            "h3_prompt": self._exec_h3_prompt,
-            "video_gen": self._exec_video_gen,
-            "video_stitch": self._exec_video_stitch,
-        }
-        handler = handlers.get(step["type"])
+    def _run_step(self, execution: StepExecution) -> dict[str, Any]:
+        kind = execution.step["type"]
+        handler = EXECUTORS.get(kind)
         if handler is None:
-            raise ValueError(f"未知步骤类型：{step['type']}")
-        return handler(run, step)
-
-    def _exec_asset_input(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        return exec_asset_input(self, run, step)
-    def _exec_llm_script(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        return exec_llm_script(self, run, step)
-    def _exec_web_asset_fetch(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        return exec_web_asset_fetch(self, sys.modules[__name__], run, step)
-    def _exec_image_gen(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        return exec_image_gen(self, run, step)
-    def _exec_h3_prompt(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        return exec_h3_prompt(self, run, step)
-    def _exec_video_gen(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        return exec_video_gen(self, sys.modules[__name__], run, step)
-    def _exec_video_stitch(self, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-        return exec_video_stitch(self, sys.modules[__name__], run, step)
+            raise ValueError(f"未知步骤类型：{kind}")
+        return handler(self, execution)

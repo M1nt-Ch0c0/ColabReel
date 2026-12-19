@@ -6,12 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from ...errors import StepCanceled
+from .. import video as default_video
+from ..execution_inputs import StepExecution
 from ..graph import active_port, clips_from_list
 from . import safe_int
 
 
-def exec_video_stitch(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-    video = engine_mod.video
+def exec_video_stitch(engine: Any, execution: StepExecution, *, video=default_video) -> dict[str, Any]:
+    run, step = execution.run, execution.step
     cfg = step["config"]
     if active_port("clips_from", cfg):
         src_ids = clips_from_list(cfg.get("clips_from"))

@@ -801,6 +801,7 @@ class StepState(OpenRecord):
     error: str
     stale: NotRequired[bool]
     input_version: NotRequired[str]
+    input_reads: NotRequired[list[str]]
     output_version: NotRequired[str]
     output_source: NotRequired[Literal["generated", "edited", "bound"]]
     invalidated_by: NotRequired[list[str]]

@@ -14,6 +14,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from draw_studio.workflows.execution_inputs import StepExecution
 from draw_studio.application import create_app
 from draw_studio.colab import h3_runner, worker
 from draw_studio.generation.parameters import _detect_weight_format, normalize_job, validate_video_model
@@ -206,11 +207,8 @@ class ToolUpgradeTests(unittest.TestCase):
                     "transition": "fade",
                 }
 
-            with patch("draw_studio.workflows.engine.video.stitch_videos", side_effect=fake_stitch):
-                out = runtime.workflows._exec_video_stitch(
-                    runtime.workflows.get_run(rid),
-                    norm["steps"][-1],
-                )
+            with patch("draw_studio.workflows.video.stitch_videos", side_effect=fake_stitch):
+                out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(rid), norm["steps"][-1]))
             self.assertEqual(collected, [v1, v2])
             self.assertEqual(out["source_rounds"], [v1, v2])
 
@@ -259,7 +257,7 @@ class ToolUpgradeTests(unittest.TestCase):
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
                  patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": v1, "seed": 7}):
-                result = runtime.workflows._exec_video_gen(runtime.workflows.get_run(run["id"]), wf["steps"][2])
+                result = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(run["id"]), wf["steps"][2]))
 
             self.assertEqual(len(captured_jobs), 1)
             self.assertEqual(captured_jobs[0][0]["prompt"], "Prompt 2")
@@ -618,10 +616,7 @@ class ToolUpgradeTests(unittest.TestCase):
                 "format": "structured",
                 "images_used": 1,
             }) as mock_write:
-                prompt_out = runtime.workflows._exec_h3_prompt(
-                    runtime.workflows.get_run(run["id"]),
-                    wf["steps"][1],
-                )
+                prompt_out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(run["id"]), wf["steps"][1]))
             self.assertEqual(len(prompt_out["items"]), 1)
             self.assertEqual(prompt_out["items"][0]["keyframe_round_id"], "")
             self.assertEqual(prompt_out["items"][0]["keyframe_asset_file"], "hero.png")
@@ -640,10 +635,7 @@ class ToolUpgradeTests(unittest.TestCase):
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
                  patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "077"}):
-                vid_out = runtime.workflows._exec_video_gen(
-                    runtime.workflows.get_run(run["id"]),
-                    wf["steps"][2],
-                )
+                vid_out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(run["id"]), wf["steps"][2]))
             self.assertEqual(vid_out["round_ids"], ["077"])
             self.assertEqual(captured_refs, [[hero_bytes]])
 
@@ -752,7 +744,7 @@ class ToolUpgradeTests(unittest.TestCase):
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
                  patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "032"}):
-                out = runtime.workflows._exec_video_gen(runtime.workflows.get_run(run["id"]), wf["steps"][1])
+                out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(run["id"]), wf["steps"][1]))
 
             self.assertEqual(out["round_ids"], ["032"])
             self.assertEqual(out["items"][0]["scene_index"], 2)
@@ -782,7 +774,7 @@ class ToolUpgradeTests(unittest.TestCase):
                 "format": "structured",
                 "images_used": 1,
             }) as mock_write:
-                p_out = runtime.workflows._exec_h3_prompt(runtime.workflows.get_run(run["id"]), wf["steps"][1])
+                p_out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(run["id"]), wf["steps"][1]))
             self.assertEqual(p_out["items"][0]["scene_index"], 2)
             self.assertEqual(p_out["items"][0]["keyframe_round_id"], r1)
             self.assertEqual(len(mock_write.call_args.kwargs["override_images"]), 1)
@@ -796,7 +788,7 @@ class ToolUpgradeTests(unittest.TestCase):
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
                  patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "041"}):
-                v_out = runtime.workflows._exec_video_gen(runtime.workflows.get_run(run["id"]), wf["steps"][2])
+                v_out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(run["id"]), wf["steps"][2]))
             self.assertEqual(v_out["items"][0]["scene_index"], 2)
             self.assertEqual(v_out["round_ids"], ["041"])
             self.assertEqual(captured, [("Camera glides forward along the corridor", 1)])
@@ -870,7 +862,7 @@ class ToolUpgradeTests(unittest.TestCase):
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
                  patch.object(runtime.studio, "wait_for_job", return_value={"status": "done", "round_id": "051"}):
-                out = runtime.workflows._exec_image_gen(runtime.workflows.get_run(run["id"]), wf["steps"][0])
+                out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(run["id"]), wf["steps"][0]))
 
             self.assertEqual(out["round_ids"], ["051"])
             self.assertEqual(out["items"][0]["scene_index"], 2)
@@ -980,9 +972,9 @@ class ToolUpgradeTests(unittest.TestCase):
                 return {"prompt": "Static medium shot of the warm-lit room.", "format": "plain", "images_used": 1}
 
             with patch.object(runtime.studio, "write_prompt_rich", side_effect=fake_write_prompt_rich):
-                asset_out = runtime.workflows._exec_asset_input(runtime.workflows.get_run(rid), wf["steps"][0])
+                asset_out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(rid), wf["steps"][0]))
                 runtime.workflows.update_step_output(rid, "assets", asset_out)
-                prompt_out = runtime.workflows._exec_h3_prompt(runtime.workflows.get_run(rid), wf["steps"][1])
+                prompt_out = runtime.workflows._run_step(StepExecution(runtime.workflows.get_run(rid), wf["steps"][1]))
                 runtime.workflows.update_step_output(rid, "prompt", prompt_out)
 
             shots = read_shots(runtime, rid, "prompt")
@@ -1103,7 +1095,7 @@ class ToolUpgradeTests(unittest.TestCase):
             with patch.object(script_mod, "LLM_SCRIPT_PROGRESS_INTERVAL_SECONDS", 0.04), \
                  patch.object(runtime.workflows, "_set_step_progress", side_effect=record_progress), \
                  patch.object(runtime.studio, "call_llm", side_effect=slow_call_llm):
-                out = script_mod.exec_llm_script(runtime.workflows, run, wf["steps"][0])
+                out = script_mod.exec_llm_script(runtime.workflows, StepExecution(run, wf["steps"][0]))
 
             self.assertEqual(out["model"], "kimi-k3.1-pro")
             self.assertEqual(seen["timeouts"], [script_mod.LLM_SCRIPT_TIMEOUT_SECONDS])

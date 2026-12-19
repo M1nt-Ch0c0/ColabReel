@@ -287,13 +287,14 @@ def test_workflow_engine_ui_progress_partial_stale_truncation_and_web_priority()
         }
         orig_run_step = rt.workflows._run_step
 
-        def slow_kf(run_obj, step_obj, *args, **kwargs):
+        def slow_kf(task):
+            step_obj = task.step
             if step_obj["id"] == "keyframes":
                 rt.workflows._set_step_progress(rid, "keyframes", "正在生成关键帧 1/6：雨夜进店", active_job_id="j_img_126")
                 entered.set()
                 assert release.wait(15)
                 return {"items": [], "round_ids": [], "count": 0}
-            return orig_run_step(run_obj, step_obj, *args, **kwargs)
+            return orig_run_step(task)
 
         def fake_snap():
             return {
@@ -386,7 +387,9 @@ def test_workflow_ui_wave2_polish():
 
         entered, release = threading.Event(), threading.Event()
 
-        def fake_step(run_obj, step_obj, *args, **kwargs):
+        def fake_step(task):
+            run_obj = task.run
+            step_obj = task.step
             if step_obj["id"] == "clips":
                 entered.set()
                 assert release.wait(20)

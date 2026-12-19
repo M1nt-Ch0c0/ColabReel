@@ -7,13 +7,15 @@ from typing import Any
 from ...errors import StepCanceled
 from ...gallery import probe_image_dimensions
 from ...logs import redact_secrets
+from .. import web_assets as default_web_assets
 from ..definitions import render_template
+from ..execution_inputs import StepExecution
 from ..prompt_rules import PromptConversation
 from . import extract_json_object, get_scenes, safe_int, template_ctx
 
 
-def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-    web_assets = engine_mod.web_assets
+def exec_web_asset_fetch(engine: Any, execution: StepExecution, *, web_assets=default_web_assets) -> dict[str, Any]:
+    run, step = execution.run, execution.step
     cfg = step["config"]
     ctx = template_ctx(run)
     direct_url = render_template(cfg.get("url") or "", ctx).strip()
@@ -75,7 +77,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 summary_q = " / ".join(q[:40] for q in used_queries[:3]) + (" 等" if len(used_queries) > 3 else "")
                 fallback_note = "（节点搜索词作为兜底）" if search_query else ""
                 engine._append_run_log(run, f"按分镜逐镜检索图库（{len(used_queries)} 个词：{summary_q}）{fallback_note}")
-            fallback_q = search_query or str(run.get("topic") or "architecture studio reference")
+            fallback_q = search_query or str(execution.topic or "architecture studio reference")
             if not candidates and fallback_q and fallback_q not in query_cache:
                 query_mode = "fallback_query"
                 used_queries.append(redact_secrets(fallback_q))
@@ -89,7 +91,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                     search_failures.append(detail)
                     engine._append_run_log(run, detail)
         else:
-            queries: list[str] = [search_query] if search_query else [str(run.get("topic") or "architecture studio reference")]
+            queries: list[str] = [search_query] if search_query else [str(execution.topic or "architecture studio reference")]
             for q in queries[:3]:
                 if engine._cancel_event.is_set():
                     raise StepCanceled()
@@ -127,7 +129,7 @@ def exec_web_asset_fetch(engine: Any, engine_mod: Any, run: dict[str, Any], step
                 cand_lines.append(f"{i}. {prefix}path={safe_loc or c.get('source', 'image')} | alt={alt_text}")
             safe_summary = redact_secrets(web_assets.sanitize_text_urls(page_summary))[:600] if page_summary else ""
             prompt = (
-                f"主题：{run.get('topic') or ''}\n"
+                f"主题：{execution.topic}\n"
                 f"筛选要求：{instruction}\n"
                 + (f"页面摘要：{safe_summary}\n" if safe_summary else "")
                 + "候选图片列表：\n"

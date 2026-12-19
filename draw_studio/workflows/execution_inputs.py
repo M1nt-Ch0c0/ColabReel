@@ -3,11 +3,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
+from dataclasses import field as data_field
 from typing import Any
 
 from ..generation.parameters import image_engine
 from .definitions import LEGACY_ROLLBACK_CONFIG_KEYS, render_template
-from .graph import INFRA_CONFIG_FIELDS, TEMPLATE_FIELDS, VAR_RE, WorkflowGraph, active_port
+from .graph import (
+    INFRA_CONFIG_FIELDS,
+    TEMPLATE_FIELDS,
+    VAR_RE,
+    WorkflowGraph,
+    active_port,
+)
 
 # A new option affects the product by default. Only genuinely operational
 # settings and editor annotations can change without invalidating a result.
@@ -49,27 +57,28 @@ def _globals(run: dict) -> dict:
     return ctx
 
 
-def _uses_fallback(kind: str, cfg: dict, run: dict) -> bool:
-    """Unquoted topic inputs the executor can use outside a template."""
-    if kind == "web_asset_fetch":
-        return True  # candidate selection and search fallback
-    if kind not in {"image_gen", "h3_prompt", "video_gen"}:
-        return False
+@dataclass
+class StepExecution:
+    """An isolated run snapshot and its actual non-template input reads."""
 
-    def rows(port, field):
-        state = run["step_states"].get(cfg.get(port) or "") or {}
-        return (state.get("output") or {}).get(field) or []
+    run: dict
+    step: dict
+    reads: set[str] = data_field(default_factory=set, init=False)
 
-    scenes = rows("scenes_from", "scenes")
-    if kind == "image_gen":
-        template = cfg.get("prompt_template") or IMAGE_DEFAULT
-        if not scenes:
-            return any(token in {"scene", "scene.keyframe_prompt"} for token in VAR_RE.findall(str(template)))
-        return any(not sc.get("keyframe_prompt") for sc in scenes if isinstance(sc, dict)) and bool(VAR_RE.search(str(template)))
-    prompts = rows("prompts_from", "items")
-    if prompts and all(isinstance(p, dict) and p.get("video_prompt") for p in prompts) and len(prompts) >= len(scenes):
-        return False
-    return not scenes or any(not (sc.get("video_prompt") or sc.get("keyframe_prompt")) for sc in scenes if isinstance(sc, dict))
+    @property
+    def topic(self) -> str:
+        self.reads.add("topic")
+        return self.run.get("topic") or ""
+
+
+def _legacy_reads(kind: str, config: dict) -> tuple[str, ...]:
+    # Unversioned checkpoints predate read tracking. Be conservative about
+    # potential fallbacks, without invalidating a fixed, standalone image.
+    if kind in {"web_asset_fetch", "h3_prompt", "video_gen"}:
+        return ("topic",)
+    if kind == "image_gen" and VAR_RE.search(str(config.get("prompt_template") or IMAGE_DEFAULT)):
+        return ("topic",)
+    return ()
 
 
 def effective_inputs(run: dict, step: dict) -> dict:
@@ -86,7 +95,11 @@ def effective_inputs(run: dict, step: dict) -> dict:
         template = str(config.get(field) or "")
         if VAR_RE.search(template):
             result[field] = render_template(template, ctx)
-    if _uses_fallback(kind, cfg, run):
+    state = run["step_states"].get(step["id"]) or {}
+    reads = state.get("input_reads")
+    if reads is None:
+        reads = _legacy_reads(kind, config)
+    if "topic" in reads:
         result["topic"] = run.get("topic") or ""
     return result
 

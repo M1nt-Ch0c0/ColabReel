@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
+from draw_studio.workflows.execution_inputs import StepExecution
 from draw_studio.api.errors import _sanitize_details
 from draw_studio.application import create_app
 from draw_studio.colab import h3_telemetry, worker_comfy
@@ -590,7 +591,7 @@ def test_web_step_caps_downloads_and_propagates_llm_cancellation(tmp_path):
         studio=SimpleNamespace(call_llm=ok_llm),
     )
     with pytest.raises(RuntimeError):
-        exec_web_asset_fetch(engine, engine_mod, run, step)
+        exec_web_asset_fetch(engine, StepExecution(run, step), web_assets=engine_mod.web_assets)
     assert len(downloaded) == 4, f"Expected cap max_images*2=4 downloads, got {len(downloaded)}"
     assert len(seen_conversations) == 1 and getattr(seen_conversations[0], "cancel", None) is cancel_ev
 
@@ -601,7 +602,7 @@ def test_web_step_caps_downloads_and_propagates_llm_cancellation(tmp_path):
 
     engine.studio.call_llm = cancel_llm
     with pytest.raises(StepCanceled):
-        exec_web_asset_fetch(engine, engine_mod, run, step)
+        exec_web_asset_fetch(engine, StepExecution(run, step), web_assets=engine_mod.web_assets)
 
 
 # ---------------------------------------------------------------------------
@@ -725,7 +726,7 @@ def test_stitch_preserves_zero_fade_as_cut_and_clamps_dimensions(tmp_path):
             "fps": 24,
         },
     }
-    exec_video_stitch(engine, engine_mod, run, step)
+    exec_video_stitch(engine, StepExecution(run, step), video=engine_mod.video)
     assert captured["fade_s"] == 0.0
     assert captured["transition"] == "cut"
     assert captured["target_width"] == 4096

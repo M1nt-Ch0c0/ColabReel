@@ -191,8 +191,8 @@ def invalidate(run: dict, graph: WorkflowGraph, roots: set[str], *, consumers_on
         if isinstance(prev_output, dict) and prev_output.get("partial"):
             prev_output = {k: v for k, v in prev_output.items() if k not in {"partial", "completed", "total"}}
         next_state = {**pending_step(state), "output": prev_output}
-        for key in ("scene_jobs", "input_version", "output_version", "output_source"):
-            if state.get(key):
+        for key in ("scene_jobs", "input_version", "output_version", "output_source", "input_reads"):
+            if key in state:
                 next_state[key] = state[key]
         if prev_output and (state.get("status") != "pending" or state.get("stale")):
             next_state["stale"] = True

@@ -246,13 +246,13 @@ def test_run_locks_graph_and_displays_step_status():
         driver.get(url + "/?workflow=" + run["id"])
         wait = WebDriverWait(driver, 10)
         done = threading.Event()
-        execute = engine._exec_asset_input
+        execute = engine._run_step
 
         def delayed(*args, **kwargs):
             assert done.wait(12)
             return execute(*args, **kwargs)
 
-        with patch.object(engine, "_exec_asset_input", side_effect=delayed):
+        with patch.object(engine, "_run_step", side_effect=delayed):
             wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".run-head button.primary"))).click()
             try:
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".graph-state"), "执行中"))
@@ -468,13 +468,14 @@ def test_paused_auto_expand_live_progress_draft_auto_open_and_grab_status():
         entered, release = threading.Event(), threading.Event()
         orig_run_step = rt.workflows._run_step
 
-        def slow_video(run_obj, step_obj, *args, **kwargs):
+        def slow_video(task):
+            step_obj = task.step
             if step_obj["id"] == "clips":
                 rt.workflows._set_step_progress(rid, "clips", "正在生成视频片段 1/2")
                 entered.set()
                 assert release.wait(15)
                 return {"items": [], "round_ids": []}
-            return orig_run_step(run_obj, step_obj, *args, **kwargs)
+            return orig_run_step(task)
 
         def snapshot_with_jobs():
             return {

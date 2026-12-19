@@ -234,7 +234,7 @@ def test_workflow_engine_no_resurrect_deleted_run_and_detach_joins_worker(tmp_pa
         entered = threading.Event()
         exited = threading.Event()
 
-        def blocking_step(_r, _s):
+        def blocking_step(execution):
             entered.set()
             assert engine._cancel_event.wait(5.0)
             exited.set()
@@ -1024,7 +1024,7 @@ def test_engine_typed_cancel_disabled_upstream_single_step_and_parsers(tmp_path)
             ],
         }})
         executed: list[str] = []
-        with patch.object(engine, "_run_step", side_effect=lambda _r, st: (executed.append(st["id"]), {"count": 0})[1]):
+        with patch.object(engine, "_run_step", side_effect=lambda task: (executed.append(task.step["id"]), {"count": 0})[1]):
             engine.start_run(run4["id"], single_step=True)
             deadline = time.monotonic() + 5
             while engine.get_run(run4["id"])["status"] == "running" and time.monotonic() < deadline:
@@ -1533,7 +1533,7 @@ def test_w2a_p0_05_detach_harness_does_not_close_sqlite_while_worker_alive(tmp_p
         entered = threading.Event()
         release = threading.Event()
 
-        def slow_step(_r, _s):
+        def slow_step(execution):
             entered.set()
             assert release.wait(5.0)
             raise StepCanceled()

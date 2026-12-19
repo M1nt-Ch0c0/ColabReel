@@ -53,6 +53,8 @@ from draw_studio.generation.studio import Studio
 from draw_studio.logs import LogBuffer
 from draw_studio.workflows import video, web_assets
 from draw_studio.workflows.engine import WorkflowEngine
+from draw_studio.workflows.execution_inputs import StepExecution
+from draw_studio.workflows.steps.registry import EXECUTORS
 
 
 def make_png(width: int = 256, height: int = 256, color: tuple[int, int, int] = (80, 140, 220)) -> bytes:
@@ -483,7 +485,7 @@ class StudioV3Tests(unittest.TestCase):
             {"id": "next", "type": "video_gen", "config": {"workflow": "ref2va", "video_from": "edited", "video_task": "continue"}},
         ]
         run = self.wf.create_run({"topic": "follow her", "workflow": {"name": "逐镜续拍", "steps": steps[::-1]}})
-        with mock.patch.object(self.wf, "_exec_llm_script", side_effect=lambda run, st: {"scenes": scenes if st["id"] == "outline" else scenes[::-1]}), \
+        with mock.patch.dict(EXECUTORS, llm_script=lambda engine, task: {"scenes": scenes if task.step["id"] == "outline" else scenes[::-1]}), \
              mock.patch.object(self.studio, "write_prompt_rich", return_value={"prompt": "change the coat"}):
             self.wf.start_run(run["id"])
             done = self._wait_run_not_running(run["id"])
@@ -526,7 +528,7 @@ class StudioV3Tests(unittest.TestCase):
 
     def test_failed_stitch_cleans_partial_files(self) -> None:
         run = self.wf.create_run({"workflow_id": "builtin:agent-long-video"})
-        step = {"id": "final_cut", "config": {"clip_round_ids": ["001"]}}
+        step = {"id": "final_cut", "type": "video_stitch", "config": {"clip_round_ids": ["001"]}}
         staged = []
 
         def fail(_clips, output, thumb, **_kwargs):
@@ -537,7 +539,7 @@ class StudioV3Tests(unittest.TestCase):
 
         with mock.patch.object(self.wf.store, "media_path", return_value=("video", self.tmp / "clip.mp4")), \
              mock.patch.object(video, "stitch_videos", side_effect=fail), self.assertRaisesRegex(RuntimeError, "interrupted stitch"):
-            self.wf._exec_video_stitch(run, step)
+            self.wf._run_step(StepExecution(run, step))
         self.assertFalse(any(path.exists() for path in staged))
         self.assertEqual(self.wf.get_run(run["id"])["assets"], [])
 
@@ -1669,9 +1671,9 @@ class StudioV3Tests(unittest.TestCase):
         with mock.patch.object(self.studio, "_start_runner_locked", return_value=None), \
              mock.patch.object(self.wf, "_record_step_scene_job", side_effect=OSError(errno.ENOSPC, "No space left")):
             with self.assertRaises(OSError):
-                self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+                self.wf._run_step(StepExecution(self.wf.get_run(run["id"]), run["workflow"]["steps"][1]))
             with self.assertRaises(OSError):
-                self.wf._exec_video_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][2])
+                self.wf._run_step(StepExecution(self.wf.get_run(run["id"]), run["workflow"]["steps"][2]))
         with self.studio._lock:
             self.assertEqual(len(self.studio._queue), 0)
 
@@ -1703,7 +1705,7 @@ class StudioV3Tests(unittest.TestCase):
              mock.patch.object(self.studio, "wait_for_job", side_effect=fake_wait), \
              mock.patch.object(self.wf, "_record_step_scene_job", side_effect=fail_second_record):
             with self.assertRaises(OSError):
-                self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+                self.wf._run_step(StepExecution(self.wf.get_run(run["id"]), run["workflow"]["steps"][1]))
 
             # Preallocated reservation is already durable on disk with the exact Studio job_id!
             persisted_jobs = self.wf._get_step_scene_jobs(run["id"], "keyframes")
@@ -1711,7 +1713,7 @@ class StudioV3Tests(unittest.TestCase):
             self.assertEqual(persisted_jobs["1:1"]["job_id"], submitted_image_jids[0])
 
             # Repeat the step: reconciles completed round via persisted job_id -> ZERO duplicate submissions!
-            out = self.wf._exec_image_gen(self.wf.get_run(run["id"]), run["workflow"]["steps"][1])
+            out = self.wf._run_step(StepExecution(self.wf.get_run(run["id"]), run["workflow"]["steps"][1]))
             self.assertEqual(out["count"], 1)
             self.assertEqual(len(submitted_image_jids), 1)
 
@@ -1735,7 +1737,7 @@ class StudioV3Tests(unittest.TestCase):
             rec["step_states"]["seg2"] = {"status": "done", "output": {"items": [], "round_ids": []}}
             self.wf._write_run_locked(rec)
 
-        with mock.patch("draw_studio.workflows.engine.video.stitch_videos", side_effect=AssertionError("must not stitch")):
+        with mock.patch("draw_studio.workflows.video.stitch_videos", side_effect=AssertionError("must not stitch")):
             self.wf.start_run(run["id"], from_step_id="stitch", single_step=True)
             after = self._wait_run_not_running(run["id"])
 
@@ -2173,7 +2175,8 @@ class StudioV3Tests(unittest.TestCase):
         })
         fail_a = {"v": True}
 
-        def run_sib(_run, step):
+        def run_sib(task):
+            step = task.step
             if step["id"] == "b" or (step["id"] == "a" and fail_a["v"]):
                 raise RuntimeError(f"{step['id']} boom")
             return {"count": 0}

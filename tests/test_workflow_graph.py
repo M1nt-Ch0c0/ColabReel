@@ -106,7 +106,9 @@ def test_overlapping_branches_join_only_after_committed_outputs(engine, monkeypa
     releases = {sid: threading.Event() for sid in ("fast", "slow")}
     child = threading.Event()
 
-    def execute(run, step):
+    def execute(task):
+        run = task.run
+        step = task.step
         sid = step["id"]
         if sid in releases:
             roots.wait()
@@ -141,7 +143,8 @@ def test_failed_branch_blocks_its_consumers_and_resume_preserves_siblings(engine
     release = threading.Event()
     calls = Counter()
 
-    def execute(run, step):
+    def execute(task):
+        step = task.step
         sid = step["id"]
         calls[sid] += 1
         if sid in {"bad", "ok"} and calls[sid] == 1:
@@ -177,7 +180,9 @@ def test_checkpoint_drains_workers_and_partial_resume_stays_on_branch(engine, mo
     release = threading.Event()
     calls = Counter()
 
-    def execute(run, step):
+    def execute(task):
+        run = task.run
+        step = task.step
         sid = step["id"]
         calls[sid] += 1
         if calls[sid] == 1 and sid in {"gate", "other"}:
@@ -227,7 +232,7 @@ def test_cancel_and_retry_have_no_stale_workers(engine, monkeypatch):
     roots = threading.Barrier(3, timeout=5)
     release = threading.Event()
 
-    def execute(run, step):
+    def execute(task):
         roots.wait()
         assert release.wait(5)
         return {"value": "discard canceled output"}
@@ -247,7 +252,7 @@ def test_cancel_and_retry_have_no_stale_workers(engine, monkeypatch):
         assert run["step_states"][sid]["status"] == "canceled"
         assert not run["step_states"][sid]["output"]
     assert run["step_states"]["join"]["status"] == "pending"
-    monkeypatch.setattr(engine, "_run_step", lambda run, step: {"value": step["id"]})
+    monkeypatch.setattr(engine, "_run_step", lambda task: {"value": task.step["id"]})
     engine.start_run(rid)
     run = end(engine, rid)
     assert run["status"] == "done" and run["step_states"]["saved"]["output"] == {"value": "kept"}
@@ -279,7 +284,8 @@ def test_legacy_defaults_and_interrupted_runs(engine, tmp_path, monkeypatch):
         assert wf["steps"][0]["config"]["scenes_from"] == "script"
         assert wf["steps"][0]["config"]["runtime_endpoint"] == ""
     calls = []
-    def execute(run, step):
+    def execute(task):
+        step = task.step
         calls.append(step["id"])
         return {"ok": True}
     monkeypatch.setattr(recovered, "_run_step", execute)
@@ -396,7 +402,8 @@ def test_enabled_ports_and_rewiring_invalidate_only_the_consumers(engine, monkey
     assert not WorkflowGraph(run["workflow"]["steps"]).parents["edit"]
     assert not WorkflowGraph(run["workflow"]["steps"]).parents["cut"]
     calls = Counter()
-    def execute(run, step):
+    def execute(task):
+        step = task.step
         calls[step["id"]] += 1
         return {"value": calls[step["id"]]}
     monkeypatch.setattr(engine, "_run_step", execute)
@@ -421,7 +428,7 @@ def test_enabled_ports_and_rewiring_invalidate_only_the_consumers(engine, monkey
 
 def test_disabled_producer_does_not_feed_a_consumer(engine, monkeypatch):
     rid = create(engine, node("unrelated"), consumer("consumer", "source"), {**node("source"), "enabled": False})
-    monkeypatch.setattr(engine, "_run_step", lambda run, step: {"value": step["id"]})
+    monkeypatch.setattr(engine, "_run_step", lambda task: {"value": task.step["id"]})
     engine.start_run(rid)
     run = end(engine, rid)
     assert run["status"] == "error" and "source" in run["error"]

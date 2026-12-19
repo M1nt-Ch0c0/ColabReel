@@ -248,3 +248,35 @@ def test_only_active_engine_configuration_affects_the_image(engine):
     wf["steps"][0]["config"]["comfy"] = {"steps": 37}
     apply_run_config_patch(run, {"workflow": wf})
     assert affected(run) == ({"a"} if engine == "comfyui" else set())
+
+
+def test_new_node_declares_one_executor_and_records_actual_topic_reads(tmp_path, monkeypatch):
+    from draw_studio.workflows import definitions
+    from draw_studio.workflows.steps.registry import EXECUTORS
+
+    assert set(EXECUTORS) == {s["type"] for s in definitions.STEP_CATALOG}
+
+    def caption(engine, task):
+        return {"text": task.step["config"]["title"] or task.topic}
+
+    kind = "test_caption"
+    monkeypatch.setitem(definitions._STEP_BY_TYPE, kind, {
+        "type": kind, "label": "Caption", "default_config": {"title": ""},
+    })
+    monkeypatch.setitem(EXECUTORS, kind, caption)
+    engine = WorkflowEngine(tmp_path, None, None, lambda line: None)
+    rid = engine.create_run({"topic": "sea", "workflow": {"name": "Titles", "steps": [
+        node("fixed", kind, title="rain"), node("derived", kind),
+    ]}})["id"]
+    engine.start_run(rid)
+    run = end(engine, rid)
+    assert run["status"] == "done"
+    assert run["step_states"]["derived"]["output"] == {"text": "sea"}
+    assert run["step_states"]["fixed"]["output"] == {"text": "rain"}
+    changed = engine.update_run_config(rid, {"topic": "sky"})
+    assert affected(changed) == {"derived"}
+    engine = WorkflowEngine(tmp_path, None, None, lambda line: None)
+    engine.start_run(rid)
+    resumed = end(engine, rid)
+    assert resumed["step_states"]["fixed"] == run["step_states"]["fixed"]
+    assert resumed["step_states"]["derived"]["output"] == {"text": "sky"}

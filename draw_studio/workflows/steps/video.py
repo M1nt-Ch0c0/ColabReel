@@ -5,12 +5,14 @@ import random
 import secrets
 from typing import Any
 
+from ... import media as default_media
 from ...errors import JobCanceled, StepCanceled
 from ...generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
 from ...generation.masked_edit import source_image
 from ...generation.parameters import normalize_job
 from ...generation.studio import Studio
 from ..definitions import normalize_auto_chain, normalize_scene_index
+from ..execution_inputs import StepExecution
 from ..graph import active_port
 from . import (
     get_scenes,
@@ -73,8 +75,8 @@ def _enqueue_preallocated_video(
     return str(created[0]["id"])
 
 
-def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-    media = engine_mod.media
+def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media) -> dict[str, Any]:
+    run, step = execution.run, execution.step
     if not engine.studio.colab.has_credentials():
         raise RuntimeError("尚未完成 Google Colab 授权，无法执行生视频步骤")
     cfg = step["config"]
@@ -122,7 +124,7 @@ def exec_video_gen(engine: Any, engine_mod: Any, run: dict[str, Any], step: dict
         kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
         title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
 
-        prompt = str(pr.get("video_prompt") or sc.get("video_prompt") or sc.get("keyframe_prompt") or run.get("topic") or "").strip()
+        prompt = str(pr.get("video_prompt") or sc.get("video_prompt") or sc.get("keyframe_prompt") or execution.topic).strip()
         if not prompt:
             raise RuntimeError(f"第 {idx + 1} 镜缺少视频提示词")
 

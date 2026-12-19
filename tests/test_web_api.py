@@ -1577,7 +1577,7 @@ class WebTests(unittest.TestCase):
         wait_paused(first)
         second = engine.create_run(body)["id"]
         entered, finish = threading.Event(), threading.Event()
-        def step(run, task):
+        def step(execution):
             entered.set()
             if not finish.wait(4):
                 raise RuntimeError("timed out")

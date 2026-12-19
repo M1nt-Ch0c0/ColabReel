@@ -5,12 +5,13 @@ import random
 import secrets
 from typing import Any
 
-from ..execution_inputs import IMAGE_DEFAULT
 from ...errors import JobCanceled, StepCanceled
 from ...generation.catalog import DEFAULTS, LIMITS
 from ...generation.parameters import normalize_job
 from ...generation.studio import Studio
 from ..definitions import normalize_scene_index, render_template
+from ..execution_inputs import IMAGE_DEFAULT, StepExecution
+from ..graph import VAR_RE
 from . import (
     collect_ref_blobs_from_sources,
     get_scenes,
@@ -56,10 +57,19 @@ def _enqueue_preallocated_image(studio: Any, reserved_job_id: str, payload: dict
     return str(created[0]["id"])
 
 
-def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
+    run, step = execution.run, execution.step
     if not engine.studio.colab.has_credentials():
         raise RuntimeError("尚未完成 Google Colab 授权，无法执行生图步骤")
     cfg = step["config"]
+    prompt_tpl = str(cfg.get("prompt_template") or IMAGE_DEFAULT)
+
+    def standalone_scene(index, title):
+        scene = {"index": index, "title": title}
+        if any(t in {"scene", "scene.keyframe_prompt"} for t in VAR_RE.findall(prompt_tpl)):
+            scene["keyframe_prompt"] = execution.topic
+        return scene
+
     scenes_from = str(cfg.get("scenes_from") or "").strip()
     scenes = get_scenes(run, scenes_from)
     target_scene = normalize_scene_index(cfg.get("scene_index"))
@@ -68,7 +78,7 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
         if scenes:
             scenes = select_scenes(scenes, target_scene)
         else:
-            scenes = [{"index": target_scene, "title": f"镜头 {target_scene}", "keyframe_prompt": run.get("topic") or ""}]
+            scenes = [standalone_scene(target_scene, f"镜头 {target_scene}")]
     elif scenes:
         if len(scenes) > max_scenes:
             engine._append_run_log(
@@ -77,10 +87,9 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
             )
         scenes = scenes[:max_scenes]
     else:
-        scenes = [{"index": 1, "title": "单张关键帧", "keyframe_prompt": run.get("topic") or ""}]
+        scenes = [standalone_scene(1, "单张关键帧")]
 
     ref_sources = cfg.get("ref_sources") or []
-    prompt_tpl = str(cfg.get("prompt_template") or IMAGE_DEFAULT)
     prefix = str(cfg.get("prompt_prefix") or "").strip()
     existing_jobs = engine._get_step_scene_jobs(run["id"], step["id"]) if hasattr(engine, "_get_step_scene_jobs") else {}
     items: list[dict[str, Any]] = []
@@ -96,7 +105,7 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
         if prefix:
             prompt = f"{prefix}, {prompt}" if prompt else prefix
         if not prompt:
-            prompt = str(sc.get("keyframe_prompt") or run.get("topic") or "").strip()
+            prompt = str(sc.get("keyframe_prompt") or execution.topic).strip()
         width = safe_int(cfg.get("width"), 1280, low=64)
         height = safe_int(cfg.get("height"), 768, low=64)
         ref_blobs = collect_ref_blobs_from_sources(engine, run, ref_sources, scene_index=sc_idx)

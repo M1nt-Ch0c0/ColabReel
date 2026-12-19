@@ -11,8 +11,8 @@ from typing import Any
 from ...gallery import probe_image_dimensions
 from ...generation.catalog import LIMITS, VIDEO_H3_PRECISIONS, VIDEO_OFFLOAD_MODES
 from ...generation.masked_edit import source_image
+from ..execution_inputs import MEMORY_FIELDS, RUNTIME_FIELDS, StepExecution
 from ..graph import active_port
-from ..execution_inputs import MEMORY_FIELDS, RUNTIME_FIELDS
 
 _FENCE_OPEN_RE = re.compile(r"```(?:json)?\s*\r?\n", re.IGNORECASE)
 _FENCE_CLOSE_RE = re.compile(r"\r?\n\s*```(?:\s*$|\r?\n)")
@@ -420,7 +420,8 @@ def reconcile_scene_job(
     return None, None, None
 
 
-def exec_asset_input(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def exec_asset_input(engine: Any, execution: StepExecution) -> dict[str, Any]:
+    run, step = execution.run, execution.step
     cfg = step["config"]
     files: list[str] = []
     assets_meta: list[dict[str, Any]] = []
