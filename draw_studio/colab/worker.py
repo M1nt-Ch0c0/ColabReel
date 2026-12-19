@@ -215,7 +215,9 @@ def dispatch_job(job: dict, hf_token: str) -> None:
 
 
 def _write_job_status(job_id: str, state: str, **extra: Any) -> None:
+    reporter = _worker_module("worker_events").current()
     if not job_id:
+        reporter.emit("status", {"state": state, **extra})
         return
     payload: dict[str, Any] = {
         "job_id": job_id,
@@ -230,6 +232,7 @@ def _write_job_status(job_id: str, state: str, **extra: Any) -> None:
         os.replace(tmp, JOB_STATUS_PATH)
     except OSError:
         pass
+    reporter.emit("status", {"state": state, **extra})
 
 
 def run_job(job_path: str = "/content/job.json") -> None:
@@ -237,6 +240,11 @@ def run_job(job_path: str = "/content/job.json") -> None:
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     hf_token = os.environ.get("HF_TOKEN") or ""
     job_id = str(job.get("job_id") or "").strip()
+    with _worker_module("worker_events").reporting(job_id):
+        _execute(job, job_id, hf_token)
+
+
+def _execute(job: dict, job_id: str, hf_token: str) -> None:
     mode = str(job.get("mode") or "image")
     engine = str(job.get("engine") or "diffusers")
     for stale in STALE_OUTPUT_PATHS:
@@ -262,7 +270,9 @@ def run_job(job_path: str = "/content/job.json") -> None:
         err_text = f"{type(exc).__name__}: {exc}"
         if hf_token:
             err_text = err_text.replace(hf_token, "[REDACTED]")
-        _write_job_status(job_id, "error", error=err_text[:500])
+        events = _worker_module("worker_events")
+        code = exc.code if isinstance(exc, events.WorkerFailure) else events.INFERENCE_ERROR
+        _write_job_status(job_id, "error", code=code, error=err_text[:500])
         raise
 
     _write_job_status(

@@ -13,9 +13,14 @@ import threading
 import time
 import weakref
 
+if __package__:
+    from . import worker_events
+else:
+    import worker_events
+
+
 
 GIB = 1024 ** 3
-PREFIX = "H3METRIC "
 
 
 class HostPressure(RuntimeError):
@@ -159,6 +164,7 @@ class Trace:
     def __init__(self, torch, attempt, *, interval=.75):
         self.torch = torch
         self.attempt = attempt
+        self.reporter = worker_events.current()
         self.interval = interval
         self.start = time.monotonic()
         self.stop = threading.Event()
@@ -211,7 +217,7 @@ class Trace:
             self.seq += 1
             payload = dict(v=2, attempt=self.attempt, seq=self.seq, event=event,
                            elapsed_s=round(time.monotonic() - self.start, 3), **fields)
-            print(PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False), flush=True)
+            self.reporter.emit("telemetry", payload)
             if event == "steps":
                 self.step_times = step_statistics(fields["device_ms"])
                 self.step_total_s = sum(fields["device_ms"]) / 1000

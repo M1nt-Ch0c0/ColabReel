@@ -25,7 +25,6 @@ import requests
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
-from oauthlib.oauth2 import OAuth2Error
 
 from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI
 from colab_cli.client import (
@@ -49,7 +48,6 @@ from ..network.transport import (
     RoutedSessionMixin,
     default_ca_bundle,
     ensure_route_allowed,
-    is_socks_ruleset_error,
 )
 from .jupyter_transport import (
     KernelConnectionLostError,
@@ -63,15 +61,16 @@ from .jupyter_transport import (
     is_ws_connection_lost,
     reconcile_lost_execution,
 )
+from .client_errors import (
+    _classify_oauth_error, _format_network_error, _is_socks_ruleset_error, _is_transient_network_error,
+    _iter_exceptions, _short_error_body,
+)
 from .resources import ResourceMonitor, ResourceReport
+from .kernel_output import KernelOutput, parse_tqdm_line as parse_tqdm_line
 
 TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 STATUS_TTL_SECONDS = 15.0
 OAUTH_HTTP_TIMEOUT: tuple[float, float] = (10.0, 30.0)
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-TQDM_RE = re.compile(
-    r"^(?:(?P<label>[^|\r\n]*?)\s*:?\s*)?(?P<pct>\d{1,3})%\|[^|\r\n]*\|\s*(?P<detail>[^\[\r\n]*?)\s*(?P<rate>\[[^\]\r\n]*\])?\s*$"
-)
 
 GPU_MAP: dict[str, Accelerator] = {
     "A100": Accelerator.A100,
@@ -83,42 +82,6 @@ GPU_MAP: dict[str, Accelerator] = {
 # Google Colab rejects shape=hm (HTTP 400) for single-shape GPUs.
 # colab_cli 0.8.0 only lists L4/TPUs in HIGH_MEM_ONLY_ACCELERATORS, missing H100 and G4.
 SINGLE_SHAPE_GPUS: frozenset[str] = frozenset({"H100", "G4", "L4"})
-
-
-def strip_ansi(text: str) -> str:
-    return ANSI_RE.sub("", text)
-
-
-def parse_tqdm_line(raw: str) -> Optional[dict[str, Any]]:
-    """Parse a single tqdm progress bar line (diffusers / huggingface_hub / hf_xet)."""
-    clean = strip_ansi(raw).strip()
-    if not clean or "%|" not in clean:
-        return None
-    m = TQDM_RE.match(clean)
-    if not m:
-        return None
-    pct = max(0, min(100, int(m.group("pct"))))
-    label = (m.group("label") or "").strip(" :\t")[:80]
-    detail = (m.group("detail") or "").strip()[:80]
-    rate = (m.group("rate") or "").strip("[] ")[:60]
-    return {"label": label, "pct": pct, "detail": detail, "rate": rate}
-
-
-def _short_error_body(exc: Exception, limit: int = 160) -> str:
-    """Extract a concise, secret-redacted text snippet from a ColabRequestError response."""
-    raw = getattr(exc, "response_body", None)
-    if not raw:
-        resp = getattr(exc, "response", None)
-        raw = getattr(resp, "text", None) if resp is not None else None
-    if not raw:
-        return ""
-    s = re.sub(r"<style[^>]*>.*?</style>", " ", str(raw), flags=re.S | re.I)
-    s = re.sub(r"<script[^>]*>.*?</script>", " ", s, flags=re.S | re.I)
-    s = re.sub(r"<[^>]+>", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    if not s:
-        return ""
-    return redact_secrets(s)[:limit]
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -142,17 +105,6 @@ def _load_bundled_oauth_config() -> dict:
 
 class ColabOAuthError(RuntimeError):
     """User-facing OAuth failure with a safe message."""
-
-
-def _iter_exceptions(exc: BaseException) -> list[BaseException]:
-    seen: set[int] = set()
-    chain: list[BaseException] = []
-    cur: Optional[BaseException] = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        chain.append(cur)
-        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
-    return chain
 
 
 def _close_client(client: Any) -> None:
@@ -204,60 +156,6 @@ class _RoutedAuthorizedSession(RoutedSessionMixin, AuthorizedSession):
                 except OSError:
                     pass
                 self._owned_refresh_session = None
-
-
-def _is_socks_ruleset_error(exc: BaseException) -> bool:
-    return is_socks_ruleset_error(exc)
-
-
-def _is_transient_network_error(exc: BaseException) -> bool:
-    if is_ws_connection_lost(exc):
-        return True
-    types: list[type[BaseException]] = [
-        requests.exceptions.ConnectionError,
-        requests.exceptions.Timeout,
-    ]
-    try:
-        import socks
-
-        types.append(socks.ProxyError)
-    except ImportError:
-        pass
-    try:
-        import websocket
-
-        types.append(websocket.WebSocketException)
-    except ImportError:
-        pass
-    err_tuple = tuple(types)
-    return any(isinstance(err, err_tuple) for err in _iter_exceptions(exc))
-
-
-def _format_network_error(action: str, exc: Exception) -> str:
-    detail = redact_secrets(str(exc))
-    if _is_socks_ruleset_error(exc):
-        return (
-            f"{action}失败：当前 SOCKS5 代理拒绝建立连接（0x02: Connection not allowed by ruleset，"
-            f"常见原因为代理并发连接数达上限或规则限制），已重试仍未成功。可稍后重试、切换其他出口线路或改用 HTTP 代理。"
-            f"（{detail[:220]}）"
-        )
-    return detail
-
-
-def _classify_oauth_error(exc: Exception) -> str:
-    chain = _iter_exceptions(exc)
-    if any(isinstance(err, requests.exceptions.ProxyError) for err in chain):
-        return "无法通过当前代理连接 Google 授权服务器，请检查「出口线路」配置与连通性后重试"
-    if any(isinstance(err, requests.exceptions.Timeout) for err in chain):
-        return "连接 Google 授权服务器超时，请检查网络或先在下方「出口线路」配置代理后重试"
-    if any(isinstance(err, (requests.exceptions.SSLError, requests.exceptions.ConnectionError, OSError)) for err in chain):
-        return "无法连接 Google 授权服务器，请检查网络或先在下方「出口线路」配置代理后重试"
-    for err in chain:
-        if isinstance(err, OAuth2Error):
-            if getattr(err, "error", "") == "invalid_grant":
-                return "授权码无效、已使用或已过期，请重新获取授权链接并粘贴新的授权码"
-            return "Google 拒绝了本次授权请求，请重新获取授权链接后重试"
-    return "Colab 授权失败，请重新获取授权链接后重试"
 
 
 class ColabBackend:
@@ -1804,8 +1702,6 @@ class ColabBackend:
     ) -> list[dict]:
         effective_cancel = self._effective_cancel(cancel_check)
         max_runs = 3 if job_id else 1
-        outputs: list[dict] = []
-        errors: list[str] = []
 
         for run_idx in range(1, max_runs + 1):
             session = self.refresh_session(session)
@@ -1869,99 +1765,14 @@ class ColabBackend:
 
             assert runtime is not None
 
-            stream_buf = {"line": ""}
-            errors = []
-            last_completed_tqdm = {"key": ""}
-
-            def handle_line(raw_line: str) -> None:
-                clean = strip_ansi(raw_line).strip()
-                if not clean:
-                    return
-                if clean.startswith("H3METRIC ") and len(clean) <= 32768:
-                    try:
-                        event = json.loads(clean[9:])
-                        if (event.get("v") == 2 and isinstance(event.get("seq"), int)
-                                and isinstance(event.get("attempt"), str) and isinstance(event.get("event"), str)):
-                            if progress_cb:
-                                progress_cb({"h3_event": event})
-                            if event["event"] in ("plan", "oom", "finish"):
-                                self.log(f"H3 {event['event']} · {event.get('signature') or event.get('status') or event.get('stage')}")
-                            return
-                    except (ValueError, TypeError, AttributeError):
-                        pass
-                if clean.startswith("IMGPROGRESS ") and len(clean) <= 4096:
-                    try:
-                        pinfo = json.loads(clean[12:])
-                        if isinstance(pinfo, dict) and "pct" in pinfo:
-                            if progress_cb:
-                                try:
-                                    payload = {
-                                        "label": str(pinfo.get("label") or "")[:80],
-                                        "pct": pinfo.get("pct"),
-                                        "detail": str(pinfo.get("detail") or "")[:80],
-                                        "rate": str(pinfo.get("rate") or "")[:60],
-                                    }
-                                    stage = str(pinfo.get("stage") or "").strip()[:40]
-                                    if stage:
-                                        payload["stage"] = stage
-                                    progress_cb(payload)
-                                except (TypeError, ValueError, RuntimeError):
-                                    pass
-                            return
-                    except (ValueError, TypeError, AttributeError):
-                        pass
-                if "hf_" in clean.lower() and "token" in clean.lower():
-                    return
-                info = parse_tqdm_line(clean)
-                if info is not None:
-                    if progress_cb:
-                        try:
-                            progress_cb(info)
-                        except (TypeError, ValueError, RuntimeError):
-                            pass
-                    if info["pct"] >= 100:
-                        key = f"{info['label']}|{info['detail']}"
-                        if key != last_completed_tqdm["key"]:
-                            last_completed_tqdm["key"] = key
-                            self.log(redact_secrets(clean)[-300:])
-                    return
-                self.log(redact_secrets(clean)[-400:])
-
-            def emit_text(chunk: str) -> None:
-                if not chunk:
-                    return
-                text = chunk.replace("\r\n", "\n").replace("\r", "\n")
-                lines = (stream_buf["line"] + text).split("\n")
-                stream_buf["line"] = lines.pop()
-                for ln in lines:
-                    handle_line(ln)
-                # tqdm often writes a full progress bar without trailing \r/\n until next tick.
-                tail = stream_buf["line"]
-                if tail and "%|" in tail:
-                    info = parse_tqdm_line(tail)
-                    if info is not None:
-                        handle_line(tail)
-                        stream_buf["line"] = ""
+            stream = KernelOutput(job_id, self.log, progress_cb)
 
             def hook(out: dict) -> None:
                 if effective_cancel():
                     self._interrupt_kernel(session)
                     runtime.stop(shutdown_kernel=False)
                     raise JobCanceled("任务已取消")
-                otype = out.get("output_type")
-                if otype == "stream":
-                    emit_text(str(out.get("text") or ""))
-                elif otype == "error":
-                    ename = out.get("ename", "Error")
-                    evalue = redact_secrets(str(out.get("evalue", "")))
-                    tb = out.get("traceback") or []
-                    summary = f"{ename}: {evalue}"
-                    errors.append(summary)
-                    self.log("ERR " + summary[:350])
-                    for tb_line in tb[-4:]:
-                        for sub in strip_ansi(str(tb_line)).splitlines():
-                            if sub.strip():
-                                self.log("  " + redact_secrets(sub.strip())[-350:])
+                stream.accept(out)
 
             try:
                 try:
@@ -1972,13 +1783,14 @@ class ColabBackend:
                         output_hook=hook,
                         timeout=None if idle_timeout <= 0 else idle_timeout,
                     )
-                    if stream_buf["line"].strip():
-                        handle_line(stream_buf["line"])
                 finally:
                     with self._runtime_lock:
                         self._runtimes.pop(session.endpoint, None)
                     runtime.stop(shutdown_kernel=False)
-                break
+                stream.finish(outputs)
+                if stream.missing_completion:
+                    raise KernelConnectionLostError("未收到当前任务的完成事件")
+                return outputs
             except Exception as exc:
                 if effective_cancel():
                     raise JobCanceled("任务已取消") from exc
@@ -1990,8 +1802,10 @@ class ColabBackend:
                     session = self.refresh_session(session, force=force) if force else self.refresh_session(session)
                     return session
 
+                stream.finish([])
                 outcome = reconcile_lost_execution(
                     job_id=job_id,
+                    observed_start=stream.observed_start,
                     refresh_session=_refresh_in_place,
                     kernel_state=lambda: self._probe_kernel_state(session),
                     read_status=lambda: self._contents_client(session).read_json(REMOTE_JOB_STATUS_PATH, timeout=(5, 10)),
@@ -2010,14 +1824,7 @@ class ColabBackend:
                 self.log(f"远端 Kernel 空闲且任务尚未启动，{delay:.0f} 秒后第 {run_idx + 1}/{max_runs} 次自动重连执行…")
                 self._sleep_with_cancel(delay, effective_cancel)
 
-        for out in outputs:
-            if out.get("output_type") == "error":
-                ename = out.get("ename", "Error")
-                evalue = redact_secrets(str(out.get("evalue", "")))
-                raise RuntimeError(f"Colab 执行报错：{ename}: {evalue}")
-        if errors:
-            raise RuntimeError(f"Colab 执行报错：{errors[-1]}")
-        return outputs
+        raise KernelConnectionLostError("远端执行连接重试耗尽")
 
     def interrupt_active(self, endpoint: str | None = None) -> None:
         with self._runtime_lock:

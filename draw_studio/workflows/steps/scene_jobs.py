@@ -4,13 +4,14 @@ from __future__ import annotations
 from typing import Any
 
 from ...errors import JobCanceled, StateConflict, StepCanceled
-from ...generation.job_identity import JobAttempt
+from ...generation.job_identity import JobAttempt, outcome_unknown
 from ..execution_inputs import StepExecution
 from ..scene_identity import Scene
 from . import (
     legacy_video_scene_fingerprints,
     reconcile_scene_job,
     scene_job_fingerprint,
+    unknown_scene_outcome,
 )
 
 
@@ -114,6 +115,8 @@ class SceneBatch:
                 if len(created) != 1 or created[0]["id"] != job_id:
                     raise StateConflict("队列未确认预留任务，请先核对任务记录")
             done = self.engine.studio.wait_for_job(job_id, cancel_check=self.engine._cancel_event.is_set)
+            if outcome_unknown(done):
+                raise unknown_scene_outcome(job_id)
             if done.get("status") == "canceled":
                 raise JobCanceled()
             if done.get("status") != "done" or not done.get("round_id"):

@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..colab.h3_telemetry import append_event as _default_append_event, calibration, eta_rate, summarize
+from ..colab.jupyter_transport import KernelOutcomeUnknown
 from ..colab.model_registry import resolve_video_repo, runtime_profile
+from ..colab.worker_events import REF_MISMATCH, WorkerFailure
 from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..media import image_thumbnail
@@ -747,13 +749,13 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                     progress_cb=on_progress, job_id=job["id"],
                 )
                 break
-            except Exception as exc:
+            except WorkerFailure as exc:
                 if (
                     ref_attempt == 0
                     and has_ref_inputs
                     and not canceled()
                     and not studio._closing
-                    and "REF_HASH_MISMATCH" in str(exc)
+                    and exc.code == REF_MISMATCH
                 ):
                     with studio._lock:
                         studio._remote_ref_cache.pop(runtime_key, None)
@@ -903,6 +905,8 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         with studio._lock:
             job["status"] = "canceled" if was_canceled else "error"
             job["error"] = safe_err[:800]
+            if isinstance(exc, KernelOutcomeUnknown) and not was_canceled:
+                job["outcome_unknown"] = True
         studio.log(f"任务 {job['id']} " + ("已取消：" if was_canceled else "失败：") + safe_err)
         if not was_canceled:
             tb_lines = [line for line in traceback.format_exc().splitlines() if line.strip()]

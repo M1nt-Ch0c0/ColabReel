@@ -97,6 +97,7 @@ class QueueJob(OpenRecord):
     task_id: NotRequired[str]
     attempt_number: NotRequired[int]
     retry_of: NotRequired[str]
+    outcome_unknown: NotRequired[bool]
     workflow_run_id: NotRequired[str | None]
     workflow_step_id: NotRequired[str | None]
 

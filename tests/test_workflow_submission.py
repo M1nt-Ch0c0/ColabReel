@@ -62,11 +62,14 @@ def test_concurrent_delivery_cannot_duplicate_a_job_or_replace_its_input(tmp_pat
         assert [row["id"] for row in stored["queue"]] == [reservation]
 
 
-@pytest.mark.parametrize("kind", ["missing", "interrupted", "unreadable"])
+@pytest.mark.parametrize("kind", ["missing", "interrupted", "connection_lost", "unreadable"])
 def test_uncertain_outcome_never_silently_enqueues_a_replacement(tmp_path, kind):
     from draw_studio.workflows.steps import reconcile_scene_job
     previous = {"job_id": "j" + "e" * 24, "fingerprint": "same"}
-    found = {"status": "error", "interrupted_restart": True} if kind == "interrupted" else None
+    found = {
+        "interrupted": {"status": "error", "interrupted_restart": True},
+        "connection_lost": {"status": "error", "outcome_unknown": True},
+    }.get(kind)
     with local_runtime(tmp_path) as rt, patch.object(rt.studio, "find_job", return_value=found), \
          patch.object(rt.store, "job_round_map_checked", return_value=({}, kind == "unreadable")):
         with pytest.raises(StateConflict) as conflict:

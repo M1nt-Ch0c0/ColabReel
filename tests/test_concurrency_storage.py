@@ -1013,10 +1013,12 @@ def test_remote_ref_hash_mismatch_invalidates_cache_and_retries_bounded(tmp_path
 
     attempts = {"n": 0}
 
+    from draw_studio.colab.worker_events import ReferenceMismatch
+
     def exec_once_mismatch(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None, job_id=None):
         attempts["n"] += 1
         if attempts["n"] == 1:
-            raise RuntimeError("Colab 执行报错：RuntimeError: REF_HASH_MISMATCH: stale cache")
+            raise ReferenceMismatch("stale cache")
 
     colab.execute_code = exec_once_mismatch  # type: ignore[method-assign]
     jid = studio.enqueue(
@@ -1033,7 +1035,7 @@ def test_remote_ref_hash_mismatch_invalidates_cache_and_retries_bounded(tmp_path
 
     # Bounded retry: if mismatch persists on retry attempt, fails cleanly after 2 total executions.
     attempts["n"] = 0
-    colab.execute_code = lambda *a, **k: (attempts.__setitem__("n", attempts["n"] + 1), (_ for _ in ()).throw(RuntimeError("REF_HASH_MISMATCH: persistent")))  # type: ignore[method-assign]
+    colab.execute_code = lambda *a, **k: (attempts.__setitem__("n", attempts["n"] + 1), (_ for _ in ()).throw(ReferenceMismatch("persistent")))  # type: ignore[method-assign]
     jid2 = studio.enqueue(normalize_job({"prompt": "bounded mismatch", "has_image": True}))[0]["id"]
     failed = studio.wait_for_job(jid2, timeout=5.0)
     assert failed["status"] == "error"

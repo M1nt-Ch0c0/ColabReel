@@ -21,7 +21,7 @@ from ..errors import StateConflict
 from ..logs import redact_secrets
 from . import preferences, references
 from .catalog import COMFY_PRESETS_MAX, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX
-from .job_identity import JOB_ID_RE, JobAttempt, input_digest
+from .job_identity import JOB_ID_RE, JobAttempt, input_digest, outcome_unknown
 from .masked_edit import source_image
 from .parameters import (
     clamp,
@@ -141,6 +141,8 @@ def serialize_job(job: dict) -> dict:
         out["submission_digest"] = job["submission_digest"]
     if job.get("interrupted_restart"):
         out["interrupted_restart"] = True
+    if outcome_unknown(job):
+        out["outcome_unknown"] = True
     return out
 
 
@@ -250,7 +252,7 @@ def _validate_job_entry(item: Any, *, section: str) -> None:
         ref_count = item["ref_blob_count"]
         if not _is_int(ref_count) or ref_count < 0:
             raise ValueError(f"{section} entry has invalid ref_blob_count")
-    for bool_field in ("has_first_blob", "has_last_blob", "retryable", "interrupted_restart"):
+    for bool_field in ("has_first_blob", "has_last_blob", "retryable", "interrupted_restart", "outcome_unknown"):
         if bool_field in item and not isinstance(item[bool_field], bool):
             raise ValueError(f"{section} entry has invalid {bool_field}")
     for str_field in ("error", "stage", "round_id", "retried_as", "runtime_endpoint", "runtime_gpu"):
@@ -431,6 +433,8 @@ def job_public(job: dict | None) -> dict | None:
     }
     if job.get("interrupted_restart"):
         out["interrupted_restart"] = True
+    if outcome_unknown(job):
+        out["outcome_unknown"] = True
     return out
 
 

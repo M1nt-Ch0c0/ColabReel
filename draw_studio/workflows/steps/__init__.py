@@ -10,7 +10,7 @@ from typing import Any
 from ...errors import StateConflict
 from ...gallery import probe_image_dimensions
 from ...generation.catalog import LIMITS, VIDEO_H3_PRECISIONS, VIDEO_OFFLOAD_MODES
-from ...generation.job_identity import input_digest
+from ...generation.job_identity import input_digest, outcome_unknown
 from ...generation.masked_edit import source_image
 from ..execution_inputs import MEMORY_FIELDS, RUNTIME_FIELDS, StepExecution
 from ..graph import active_port
@@ -422,13 +422,17 @@ def reconcile_scene_job(
                 return rid, job.get("seed"), None
         if status in {"queued", "running"}:
             return None, None, prev_jid
-        if status in {"error", "canceled"} and not job.get("interrupted_restart") and not incomplete:
+        if status in {"error", "canceled"} and not outcome_unknown(job) and not incomplete:
             return None, None, None
 
-    raise StateConflict(
+    raise unknown_scene_outcome(prev_jid, incomplete=incomplete)
+
+
+def unknown_scene_outcome(job_id: str, *, incomplete: bool = False) -> StateConflict:
+    return StateConflict(
         "无法确认上次生成结果，已暂停自动重试。请检查队列和作品库，确认后可清除断点并重新生成。",
         code="job_outcome_unknown",
-        details={"job_id": prev_jid, "gallery_incomplete": incomplete},
+        details={"job_id": job_id, "gallery_incomplete": incomplete},
     )
 
 

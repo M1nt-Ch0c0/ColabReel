@@ -23,6 +23,12 @@ from pathlib import Path
 from typing import Any
 
 
+if __package__:
+    from . import worker_events
+else:
+    import worker_events
+
+
 _RESERVED_STATIC_NODE_IDS: frozenset[str] = frozenset(
     {"1", "2", "3", "20", "21", "22", "23", "24", "25", "26", "27", "28"}
 )
@@ -957,7 +963,6 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
             if not prompt_id:
                 raise RuntimeError(f"ComfyUI 未返回 prompt_id：{resp}")
 
-            step_t0 = 0.0
             last_node = ""
             prog_last_val = 0
             prog_last_t = 0.0
@@ -983,7 +988,6 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
                         break
                     if node != last_node:
                         last_node = str(node)
-                        step_t0 = time.monotonic()
                         prog_last_val = 0
                         prog_last_t = 0.0
                         prog_dts.clear()
@@ -998,18 +1002,14 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
                     elif val < prog_last_val:
                         prog_dts.clear()
                     prog_last_val, prog_last_t = val, now
+                    rate = ""
                     if prog_dts:
                         step_s = statistics.median(prog_dts[-6:])
-                        rem = int(max(0, mx - val) * step_s)
-                        elap = int(max(0.0, now - (step_t0 or now)))
-                        rate_txt = f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}it/s"
-                        tail = f" [{elap // 60:02d}:{elap % 60:02d}<{rem // 60:02d}:{rem % 60:02d}, {rate_txt}]"
-                    else:
-                        tail = ""
-                    print(
-                        f"ComfyUI 采样: {pct:3d}%|{'█' * (pct // 10)}{' ' * (10 - pct // 10)}| {val}/{mx}{tail}",
-                        flush=True,
-                    )
+                        rate = f"{step_s:.1f}s/step" if step_s >= 1.0 else f"{1.0 / max(0.001, step_s):.2f}step/s"
+                    worker_events.current().emit("progress", {
+                        "stage": "comfy_sample", "label": "ComfyUI 采样",
+                        "pct": max(0, min(100, pct)), "detail": f"{val}/{mx}", "rate": rate,
+                    })
                 elif mtype == "execution_error":
                     ntype = mdata.get("node_type") or mdata.get("node_id") or "unknown"
                     emsg = mdata.get("exception_message") or str(mdata)

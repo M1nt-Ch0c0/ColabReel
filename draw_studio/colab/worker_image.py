@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import inspect
-import json
 import statistics
 import time
 import traceback
 from typing import Any
+
+if __package__:
+    from . import worker_events
+else:
+    import worker_events
+
 
 
 def read_pipeline(worker: Any, model_key: str, job: dict, hf_token: str | None) -> Any:
@@ -119,6 +124,8 @@ def run(worker: Any, job: dict, hf_token: str | None) -> None:
     prompt = str(job["prompt"])
     negative = str(job.get("negative") or " ")
 
+    reporter = worker_events.current()
+
     def call_once(pipe, w: int, h: int, variant: str, adapter):
         sig = inspect.signature(pipe.__call__)
         params = set(sig.parameters.keys())
@@ -160,7 +167,7 @@ def run(worker: Any, job: dict, hf_token: str | None) -> None:
                 "detail": f"{done}/{steps}",
                 "rate": rate_str,
             }
-            print("IMGPROGRESS " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
+            reporter.emit("progress", payload)
             return ret if isinstance(ret, dict) else {}
 
         if "callback_on_step_end" in params or has_var_kw:

@@ -672,3 +672,39 @@ def test_auto_grab_plan_still_reuses_held_gpu_via_prefer_held(tmp_path):
     cloud._post_assignment.assert_not_called()
     cloud.unassign.assert_not_called()
 
+
+
+@pytest.mark.parametrize("drop", [True, False], ids=["ws-dropped", "terminal-event-lost"])
+def test_observed_inference_cannot_be_repeated_or_treated_as_done_when_status_disappears(tmp_path, drop):
+    from draw_studio.colab.worker_events import PREFIX
+
+    backend = cb.ColabBackend(tmp_path, lambda _s: None)
+    calls = []
+
+    class Incomplete:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def execute_code(self, code, output_hook=None, timeout=None):
+            if output_hook is None:
+                return []
+            calls.append(code)
+            event = {"v": 1, "job_id": "j-primary", "seq": 1, "kind": "status", "data": {"state": "running"}}
+            output_hook({"output_type": "stream", "text": PREFIX + json.dumps(event) + "\n"})
+            if drop:
+                raise RuntimeError("Connection was lost.")
+            return []
+
+        def stop(self, shutdown_kernel=False):
+            pass
+
+    with patch.object(cb, "ColabRuntime", Incomplete), \
+         patch.object(backend, "refresh_session", side_effect=lambda s, **_kw: s), \
+         patch.object(backend, "_ensure_kernel_idle"), \
+         patch.object(backend, "_probe_kernel_state", return_value="idle"), \
+         patch.object(backend, "_contents_client") as content, patch.object(backend, "_sleep_with_cancel"):
+        content.return_value.read_json.return_value = None
+        with pytest.raises(jt.KernelOutcomeUnknown):
+            backend.execute_code(_session(), "run()", job_id="j-primary")
+        assert len(calls) == 1
+        content.return_value.read_json.assert_called_once()

@@ -11,6 +11,7 @@ COMMON_WORKER_MODULES: tuple[str, ...] = (
     "model_registry",
     "worker_cache",
     "worker_weights",
+    "worker_events",
     "worker_loras",
     "worker_media",
     "worker_comfy",

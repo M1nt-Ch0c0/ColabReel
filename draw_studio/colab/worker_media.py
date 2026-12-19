@@ -14,8 +14,10 @@ from typing import Any
 
 if __package__:
     from .model_registry import H3_TIMING
+    from .worker_events import ReferenceMismatch
 else:
     from model_registry import H3_TIMING
+    from worker_events import ReferenceMismatch
 
 
 def valid_sha256_hex(value: Any) -> str:
@@ -84,14 +86,14 @@ def load_ref_paths(worker: Any, job: dict) -> list[Path]:
                     p = legacy
             if not p.is_file():
                 if h:
-                    raise RuntimeError(
+                    raise ReferenceMismatch(
                         f"REF_HASH_MISMATCH: 缺少任务指定的参考图 #{idx + 1}（expected={h[:12]}）"
                     )
                 raise RuntimeError(f"缺少任务指定的参考图 #{idx + 1}，请重新提交素材")
             if h:
                 actual = hashlib.sha256(p.read_bytes()).hexdigest()
                 if actual != h:
-                    raise RuntimeError(
+                    raise ReferenceMismatch(
                         f"REF_HASH_MISMATCH: 参考图 #{idx + 1} 内容校验不一致"
                         f"（expected={h[:12]}, actual={actual[:12]}）"
                     )
@@ -114,10 +116,10 @@ def load_last_ref_path(worker: Any, job: dict) -> Path:
     last_path = worker.Path("/content/last_frame.bin")
     if h:
         if not last_path.is_file():
-            raise RuntimeError(f"REF_HASH_MISMATCH: 缺少任务指定的尾帧图（expected={h[:12]}）")
+            raise ReferenceMismatch(f"REF_HASH_MISMATCH: 缺少任务指定的尾帧图（expected={h[:12]}）")
         actual = hashlib.sha256(last_path.read_bytes()).hexdigest()
         if actual != h:
-            raise RuntimeError(
+            raise ReferenceMismatch(
                 f"REF_HASH_MISMATCH: 尾帧图内容校验不一致"
                 f"（expected={h[:12]}, actual={actual[:12]}）"
             )

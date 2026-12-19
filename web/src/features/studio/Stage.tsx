@@ -590,6 +590,11 @@ function FailedJobRow({ job }: { job: Job }) {
   const act = async (action: 'retry' | 'delete') => {
     if (pending) return
     const deleting = action === 'delete'
+    if (!deleting && job.outcome_unknown && !await ask({
+      title: '要重新生成这项任务吗？',
+      body: '上次生成的结果尚未确认，重试可能重复使用算力。请先检查作品库和任务记录。',
+      ok: '重新生成', danger: true,
+    })) return
     if (deleting) {
       const confirmed = await ask({
         title: '删除这条失败任务？', body: '任务记录和重试用的素材快照会一起删除。', ok: '删除', danger: true,

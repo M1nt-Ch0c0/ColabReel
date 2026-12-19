@@ -4764,6 +4764,8 @@ export interface components {
             attempt_number?: number;
             /** Retry Of */
             retry_of?: string;
+            /** Outcome Unknown */
+            outcome_unknown?: boolean;
             /** Workflow Run Id */
             workflow_run_id?: string | null;
             /** Workflow Step Id */

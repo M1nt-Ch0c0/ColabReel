@@ -22,7 +22,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
 from .writer_pool import WriterPool
-from ..generation.job_identity import reserve_job_id
+from ..generation.job_identity import outcome_unknown, reserve_job_id
 from ..errors import StateConflict
 from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS, VIDEO_MODELS
 from ..generation.lora_compat import LoraMismatch
@@ -1025,7 +1025,7 @@ class Operations:
             if recovered_rid:
                 state, rid, err_text = "done", recovered_rid, ""
             else:
-                state = JOB_STATES.get(job["status"], "unknown") if job else "unknown"
+                state = JOB_STATES.get(job["status"], "unknown") if job and not outcome_unknown(job) else "unknown"
                 rid = job.get("round_id") if job else None
                 err_text = (job.get("error") or "") if job else ""
             detail = _clean_error_detail(err_text) if state == "failed" else None
@@ -1129,6 +1129,8 @@ class Operations:
             if state == "failed" and not rid:
                 if asset := self._gallery_result(jid):
                     state, rid, err_text = "done", asset["id"], ""
+                elif outcome_unknown(job):
+                    state = "unknown"
             with self.store.transaction() as db:
                 if row := self._item_update(db, jid, state, rid, error_detail=err_text):
                     op, items = self._rows(db, row["operation_id"])

@@ -594,3 +594,30 @@ def test_scene_adoption_picker_persists_after_reload_and_can_be_cleared():
         restored = execute(rt, rid)
         assert [r["round_id"] for r in rows(restored)] == original_ids
         assert len(submitted) == 3
+
+
+def test_queue_needs_deliberate_retry_whenever_remote_completion_is_uncertain():
+    from draw_studio.colab.jupyter_transport import KernelOutcomeUnknown
+    from draw_studio.generation.parameters import normalize_job
+
+    with signed_in_browser() as (rt, driver, url), \
+         patch.object(rt.colab, "has_credentials", return_value=True), \
+         patch.object(rt.studio, "_acquire_session", side_effect=KernelOutcomeUnknown("fixture")):
+        job, = rt.studio.enqueue(normalize_job({"prompt": "uncertain"}))
+        jid = job["id"]
+        assert rt.studio.wait_for_job(jid, timeout=5)["outcome_unknown"]
+        driver.get(url)
+        wait = WebDriverWait(driver, 10)
+        retry = (By.CSS_SELECTOR, ".failed-job button:not(.danger)")
+        dialog = (By.CSS_SELECTOR, ".confirm-body")
+        with patch.object(rt.studio, "_start_runner_locked"):
+            wait.until(EC.element_to_be_clickable(retry)).click()
+            assert "重复使用算力" in wait.until(EC.visibility_of_element_located(dialog)).text
+            driver.find_element(By.CSS_SELECTOR, '[role="dialog"] [data-autofocus]').click()
+            wait.until(EC.invisibility_of_element_located(dialog))
+            assert not rt.studio.find_job(jid).get("retried_as")
+            wait.until(EC.element_to_be_clickable(retry)).click()
+            wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '[role="dialog"] .solid-danger'))).click()
+            replacement = wait.until(lambda _: rt.studio.find_job(jid).get("retried_as"))
+            saved = rt.studio.find_job(replacement)
+            assert saved["task_id"] == jid and saved["attempt_number"] == 2

@@ -5,7 +5,7 @@ import pytest
 import torch
 from PIL import Image
 
-from draw_studio.colab import image_offload as planner, worker
+from draw_studio.colab import image_offload as planner, worker, worker_events
 from draw_studio.colab.memory_planner import Resources
 
 
@@ -387,7 +387,7 @@ def test_image_job_emits_step_progress_via_callback(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: StepPipe())
     worker._run_image_job(dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=4, cfg=5.0, prompt="test"), None)
     out = capsys.readouterr().out
-    events = [_json.loads(line[12:]) for line in out.splitlines() if line.startswith("IMGPROGRESS ")]
+    events = [_json.loads(line.removeprefix(worker_events.PREFIX))["data"] for line in out.splitlines() if line.startswith(worker_events.PREFIX)]
     assert len(events) == 4
     assert [e["pct"] for e in events] == [25, 50, 75, 100]
     assert [e["detail"] for e in events] == ["1/4", "2/4", "3/4", "4/4"]
@@ -447,7 +447,7 @@ def test_image_step_rate_skips_step1_encoding_and_uses_rolling_median(tmp_path, 
     worker._run_image_job(
         dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=len(deltas), cfg=5.0, prompt="test"), None
     )
-    events = [_json.loads(line[12:]) for line in capsys.readouterr().out.splitlines() if line.startswith("IMGPROGRESS ")]
+    events = [_json.loads(line.removeprefix(worker_events.PREFIX))["data"] for line in capsys.readouterr().out.splitlines() if line.startswith(worker_events.PREFIX)]
     assert len(events) == len(deltas)
     assert all(e["stage"] == "image_denoise" and e["label"] == "图像去噪" for e in events)
     assert events[0]["rate"] == ""

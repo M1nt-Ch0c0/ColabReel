@@ -15,6 +15,12 @@ def reserve_job_id() -> str:
     return "j" + secrets.token_hex(12)
 
 
+def outcome_unknown(job: dict | None) -> bool:
+    """An interrupted worker or kernel may already have published the product."""
+    return bool(job and job.get("status") == "error" and not job.get("round_id")
+                and (job.get("outcome_unknown") or job.get("interrupted_restart")))
+
+
 def input_digest(payload: dict, ref_blobs: Iterable[bytes], last_ref: bytes | None) -> str:
     """Hash the original request, before random seed and wildcard resolution."""
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))

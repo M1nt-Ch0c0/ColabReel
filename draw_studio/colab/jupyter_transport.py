@@ -41,6 +41,7 @@ from traitlets import Type, default
 from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..network.routes import ProxyTransport, RouteSnapshot
+from .kernel_output import remote_failure
 from ..network.transport import (
     bind_routed_session,
     build_session,
@@ -60,6 +61,10 @@ REMOTE_JOB_STATUS_PATH = "content/.job_status.json"
 
 class KernelConnectionLostError(RuntimeError):
     """Raised when the Jupyter kernel WebSocket fails to establish or drops mid-stream."""
+
+
+class KernelOutcomeUnknown(KernelConnectionLostError):
+    """An execution may have started and must not be repeated automatically."""
 
 
 class RuntimeGoneError(RuntimeError):
@@ -1086,11 +1091,12 @@ def reconcile_lost_execution(
     poll_interval: float = 3.0,
     start_grace: float = 10.0,
     max_probe_errors: int = 5,
+    observed_start: bool = False,
 ) -> t.Literal["done", "retry"]:
     """Reconcile a dropped kernel WebSocket against remote REST state without fake WS resume.
 
     Returns ``"done"`` when the remote marker confirms ``job_id`` finished, or ``"retry"``
-    when the remote kernel is confirmed idle/absent and never started ``job_id``.
+    when the remote kernel is confirmed idle with no evidence it started ``job_id``.
     Raises on remote job error, cancellation, VM reclamation, kernel crash, or persistent outage.
     """
     start_deadline = time.monotonic() + max(0.0, start_grace)
@@ -1121,7 +1127,7 @@ def reconcile_lost_execution(
             probe_errors += 1
             force_refresh = True
             if probe_errors >= max_probe_errors:
-                raise KernelConnectionLostError(
+                raise KernelOutcomeUnknown(
                     f"Colab WebSocket 断开且连续 {probe_errors} 次探测远端状态失败："
                     f"{redact_secrets(str(exc))[:180]}"
                 ) from exc
@@ -1135,12 +1141,12 @@ def reconcile_lost_execution(
             log("远端任务已在 Colab 完成，跳过重算并直接拉回结果")
             return "done"
         if matched and state == "error":
-            err_msg = redact_secrets(str(status.get("error") or "远端执行失败"))
-            raise RuntimeError(f"Colab 执行报错：{err_msg}")
+            raise remote_failure(status)
         if matched and state == "canceled":
             raise JobCanceled("任务已取消")
 
         if matched and state == "running":
+            observed_start = True
             if kstate in {"busy", "starting"}:
                 if not logged_waiting:
                     log("与 Colab 的日志连接暂时断开，远端任务仍在 GPU 上运行，正在等待完成并回收结果…")
@@ -1158,11 +1164,10 @@ def reconcile_lost_execution(
                     log("远端任务已在 Colab 完成，跳过重算并直接拉回结果")
                     return "done"
                 if rstate == "error":
-                    err_msg = redact_secrets(str(recheck.get("error") or "远端执行失败"))
-                    raise RuntimeError(f"Colab 执行报错：{err_msg}")
+                    raise remote_failure(recheck)
                 if rstate == "canceled":
                     raise JobCanceled("任务已取消")
-            raise RuntimeError(
+            raise KernelOutcomeUnknown(
                 f"Colab Kernel 在断连期间异常中止（状态：{kstate or 'unknown'}），未生成完整结果"
             )
 
@@ -1171,15 +1176,18 @@ def reconcile_lost_execution(
             if time.monotonic() < start_deadline:
                 _wait(min(poll_interval, 2.0))
                 continue
-            raise KernelConnectionLostError(
+            raise KernelOutcomeUnknown(
                 "Colab WebSocket 断开且远端 Kernel 持续忙碌但未检测到当前任务状态，为避免重复执行已中止"
             )
+        if kstate != "idle" or observed_start or matched:
+            raise KernelOutcomeUnknown("无法确认远端任务结果，为避免重复执行已中止。请核对任务记录后重试。")
         return "retry"
 
 
 __all__ = [
     "HTTP_PROTOCOL_REGEXP",
     "KernelConnectionLostError",
+    "KernelOutcomeUnknown",
     "REMOTE_JOB_STATUS_PATH",
     "RoutedColabRuntime",
     "RoutedContentsClient",
