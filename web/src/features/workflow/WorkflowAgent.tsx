@@ -68,6 +68,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const turnHandoffsRef = useRef(new Map<string, DetachedTurn>())
   const onTurnSettledRef = useRef<((turnId: string) => void) | null>(null)
   const onSessionDeletedRef = useRef<((key: string, nextActive: import('../../api/types').AgentSession | null) => void) | null>(null)
+  const onMaterializedDraftRef = useRef<((sessionKey: string, draftId: string) => void) | null>(null)
 
   const dismissPopovers = useCallback(() => { setSlashOpen(false); setModelOpen(false) }, [])
   const host = useAgentHost(open, tab)
@@ -149,6 +150,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     sessionReady: scope.sessionReady,
     sessionReadyRef: scope.sessionReadyRef,
     activeSessionTargetRef: scope.activeSessionTargetRef,
+    activeSessionMessageCountRef: scope.activeSessionMessageCountRef,
     open,
     tab,
     latestBinding,
@@ -166,6 +168,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     triggerOpsSync: ops.triggerSync,
     onSessionUpdated: scope.applySessionPatch,
     onSessionDeleted: handleSessionDeleted,
+    onMaterializedDraft: (k, did) => onMaterializedDraftRef.current?.(k, did),
     reloadSessions: scope.sessionsHook.reload,
     onHostDisconnected: host.notifyHostDisconnected,
     onTurnSettled: handleTurnSettled,
@@ -175,6 +178,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     activeKeyRef: scope.activeKeyRef,
     sessionReadyRef: scope.sessionReadyRef,
     sessionTransitioningRef: scope.sessionTransitioningRef,
+    isSessionRebinding: scope.isSessionRebinding,
     activeSessionTargetRef: scope.activeSessionTargetRef,
     ensureSessionKey: scope.ensureSessionKey,
     latestBinding,
@@ -221,8 +225,10 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     onDismissPopovers: dismissPopovers,
   })
   onSessionDeletedRef.current = sessionActions.handleRemoteSessionDeleted
+  onMaterializedDraftRef.current = sessionActions.handleMaterializedDraft
 
   const session = { ...scope, ...sessionActions }
+  const isRebindingActive = scope.rebindingKeys.has(scope.activeKey)
 
   useEffect(() => {
     stashedSlashDraftRef.current = null
@@ -311,7 +317,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   }, [stageMatches])
 
   const { commands, handleCommand, handleErrorAction } = useAgentCommands({
-    dsh: host.dsh, busy, sessionReady: scope.sessionReady && !scope.sessionTransitioning,
+    dsh: host.dsh, busy, sessionReady: scope.sessionReady && !scope.sessionTransitioning && !isRebindingActive,
     setInput, fill, restoreImages: chatImages.restore, send: turn.send, stop: turn.stop,
     selectTab, setDrawerOpen: scope.setDrawerOpen, setPending: scope.setPending,
     setClearConfirm: scope.setClearConfirm, setHelpNote: scope.setHelpNote,
@@ -449,19 +455,20 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 hostHealthySeq={host.hostHealthySeq} hostDisconnectWatermark={host.hostDisconnectWatermark}
                 retryingConnect={host.retryingConnect}
                 autoConfirmEnabled={!!host.agentSettings?.auto_confirm}
-                rebindingTarget={session.rebindingTarget}
+                rebindingTarget={isRebindingActive}
+                detachedFromRun={scope.detachedKeys.has(scope.activeKey)}
                 conversationReady={conversationReady}
                 displayExchanges={displayExchanges} displayOperations={ops.operations} opLayout={opLayout}
                 emptyHeading={selectEmptyHeading(effectiveWorkspace, step)}
                 choices={selectSuggestions(effectiveWorkspace, step)} helpNote={session.helpNote} commands={commands}
-                commandState={{ busy, locked, connected: host.connected, empty: !state.exchanges.length && !ops.operations.length, resolving: !session.sessionReady || session.sessionTransitioning }}
+                commandState={{ busy, locked, connected: host.connected, empty: !state.exchanges.length && !ops.operations.length, resolving: !session.sessionReady || session.sessionTransitioning || isRebindingActive }}
                 locked={locked} busy={busy} stopping={stopping} syncStalled={ops.syncStalled}
                 pending={session.pending} drawerOpen={session.drawerOpen} clearConfirm={session.clearConfirm}
                 sessionLoadError={session.sessionLoadError}
                 composer={{
                   ref: composerRef, value: input, images: chatImages, slashOpen, modelOpen, modelQuery,
                   disabled: locked || !host.connected,
-                  submitDisabled: !session.sessionReady || session.sessionTransitioning,
+                  submitDisabled: !session.sessionReady || session.sessionTransitioning || isRebindingActive,
                   placeholder: !host.connected ? chat.composer.placeholderOffline : step ? chat.composer.placeholderStep : chat.composer.placeholder,
                   onChange: setInput, onSubmit: text => void turn.send(text, true, undefined, chatImages.entries.flatMap(e => (e.image ? [e.image] : []))),
                   onCommand: (cmd, args) => void handleCommand(cmd, args), onStop: () => void turn.stop(),

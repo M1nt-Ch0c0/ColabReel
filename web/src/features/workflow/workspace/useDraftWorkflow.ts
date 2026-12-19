@@ -173,6 +173,7 @@ export function useDraftWorkflow(
     consumePendingAction?: () => void
     isNavGenCurrent?: (gen: number) => boolean
     getExplicitNavSeq?: () => number
+    openDraft?: AgentBinding['openDraft']
   },
 ) {
   const data = useStore(s => s.wfData)!
@@ -558,6 +559,7 @@ export function useDraftWorkflow(
     draftId: requestId,
     locked: starting,
     openRun,
+    openDraft: opts?.openDraft,
     pendingAction: opts?.pendingAction ?? null,
     consumePendingAction: opts?.consumePendingAction,
     isLifecycleCurrent: () => mountedRef.current && (opts?.isNavGenCurrent ? opts.isNavGenCurrent(draftGen) : true),

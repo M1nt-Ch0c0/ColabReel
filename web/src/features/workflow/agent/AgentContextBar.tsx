@@ -15,6 +15,7 @@ interface AgentContextBarProps {
   activeSession: AgentSession | null
   sessionTarget: SessionTarget
   exchanges: readonly Exchange[]
+  detachedFromRun?: boolean
   step?: WfStep
   selectedShot?: { id: string; n: number }
   autoConfirmEnabled: boolean
@@ -26,7 +27,7 @@ interface AgentContextBarProps {
 }
 
 export function AgentContextBar({
-  binding, stageTarget, activeSession, sessionTarget, exchanges,
+  binding, stageTarget, activeSession, sessionTarget, exchanges, detachedFromRun,
   step, selectedShot, autoConfirmEnabled, rebindingTarget,
   onClearSelection, onOpenSettings, onGoToTarget, onRebindToCurrentPage,
 }: AgentContextBarProps) {
@@ -35,12 +36,15 @@ export function AgentContextBar({
   const wfDraft = useStore(s => s.wfDraft)
 
   const hasMessages = (activeSession?.message_count ?? 0) > 0 || exchanges.length > 0
+  const wasDetached = !!detachedFromRun
+    || exchanges.some(row => row.target?.kind === 'workflow_run' || row.target?.kind === 'workflow_draft')
   const draftId = sessionTarget.kind === 'workflow_draft' ? sessionTarget.draft_id : null
   const hasDraftSnapshot = !!draftId && !!findLatestDraftSnapshot(exchanges, draftId)
   const barState = resolveTargetBarState({
     sessionTarget,
     stageTarget,
     hasMessages,
+    wasDetached,
     wfDraft,
     hasDraftSnapshot,
   })
@@ -54,6 +58,7 @@ export function AgentContextBar({
       exchanges,
     }, { withWorkflowPrefix: barState.target.kind === 'workflow_run' || barState.target.kind === 'workflow_draft' })
     const isUserTitle = barState.target.kind === 'workflow_run' || barState.target.kind === 'workflow_draft'
+    const showNavigate = !barState.draftNeedsRestore || barState.canRestoreDraft
     return (
       <div className="agent-context" data-target-state="mismatch" aria-label={chat.context.aria}>
         <Workflow size={14} />
@@ -63,15 +68,17 @@ export function AgentContextBar({
         </span>
         <span className="grow" />
         <div className="agent-target-actions">
-          <button
-            type="button"
-            className="agent-target-btn primary"
-            disabled={rebindingTarget}
-            onClick={() => onGoToTarget(barState.target)}
-          >
-            {barState.draftNeedsRestore ? <RotateCcw size={12} /> : <ArrowUpRight size={12} />}
-            {barState.draftNeedsRestore ? chat.context.restoreDraft : chat.context.goToTarget}
-          </button>
+          {showNavigate && (
+            <button
+              type="button"
+              className="agent-target-btn primary"
+              disabled={rebindingTarget}
+              onClick={() => onGoToTarget(barState.target)}
+            >
+              {barState.draftNeedsRestore ? <RotateCcw size={12} /> : <ArrowUpRight size={12} />}
+              {barState.draftNeedsRestore ? chat.context.restoreDraft : chat.context.goToTarget}
+            </button>
+          )}
           {barState.canRebind && (
             <button
               type="button"
@@ -94,11 +101,12 @@ export function AgentContextBar({
   }
 
   if (barState.kind === 'detached') {
+    const label = barState.reason === 'unbound' ? chat.context.unboundHint : chat.context.detached
     return (
-      <div className="agent-context" data-target-state="detached" aria-label={chat.context.aria}>
+      <div className="agent-context" data-target-state="detached" data-detach-reason={barState.reason} aria-label={chat.context.aria}>
         <Unlink size={14} />
         <span className="agent-target-label">
-          <b>{chat.context.detached}</b>
+          <b>{label}</b>
         </span>
         <span className="grow" />
         {barState.canBind && (

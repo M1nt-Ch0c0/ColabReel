@@ -8,11 +8,12 @@ import { StepCard } from './StepCard'
 import { useDraftWorkflow } from './useDraftWorkflow'
 import { WorkflowDescription } from './WorkflowDescription'
 import { WorkflowTopic } from './WorkflowTopic'
+import type { OpenDraftOptions } from '../agent/agentTypes'
 import { jumpToSection, type OpenRunOptions, type PendingRunAction, type Selection } from './workflowTypes'
 
 export function DraftCanvas({
   tpl, draftGen, initialDraftId, pendingAction, consumePendingAction,
-  isNavGenCurrent, getExplicitNavSeq, openRun, commitDraftRun, selection,
+  isNavGenCurrent, getExplicitNavSeq, openRun, openDraft, commitDraftRun, selection,
 }: {
   tpl: WfDef
   draftGen: number
@@ -22,6 +23,7 @@ export function DraftCanvas({
   isNavGenCurrent?: (gen: number) => boolean
   getExplicitNavSeq?: () => number
   openRun: (id: string, opts?: OpenRunOptions) => void
+  openDraft?: (workflow: WfDef, opts: OpenDraftOptions) => void | Promise<void>
   commitDraftRun: (gen: number, run: WfRun) => boolean
   selection: Selection
 }) {
@@ -34,6 +36,7 @@ export function DraftCanvas({
     consumePendingAction,
     isNavGenCurrent,
     getExplicitNavSeq,
+    openDraft,
   })
 
   return (

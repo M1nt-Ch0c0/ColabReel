@@ -41,6 +41,7 @@ interface UseAgentTurnArgs {
   activeKeyRef: RefObject<string>
   sessionReadyRef: RefObject<boolean>
   sessionTransitioningRef: RefObject<boolean>
+  isSessionRebinding: (key: string) => boolean
   activeSessionTargetRef: RefObject<SessionTarget>
   ensureSessionKey: () => string
   latestBinding: RefObject<AgentBinding>
@@ -78,6 +79,7 @@ export function useAgentTurn({
   activeKeyRef,
   sessionReadyRef,
   sessionTransitioningRef,
+  isSessionRebinding,
   activeSessionTargetRef,
   ensureSessionKey,
   latestBinding,
@@ -154,6 +156,7 @@ export function useAgentTurn({
       || stageLocked
       || !sessionReadyRef.current
       || sessionTransitioningRef.current
+      || isSessionRebinding(activeKeyRef.current)
     ) {
       return
     }
@@ -439,7 +442,7 @@ export function useAgentTurn({
     }
   }, [
     activeKeyRef, activeSessionTargetRef, busy, chatImages, clearStopForTurn, dispatch, ensureSessionKey,
-    handledRemoteEditors, latestBinding, onHostDisconnected, prunePinnedBottom, selected, selectedShot,
+    handledRemoteEditors, isSessionRebinding, latestBinding, onHostDisconnected, prunePinnedBottom, selected, selectedShot,
     sessionReadyRef, sessionTransitioningRef, setInput, stateRef, triggerOpsSync, triggerTimelineSync,
     turnHandoffsRef,
   ])

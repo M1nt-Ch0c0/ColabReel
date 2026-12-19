@@ -38,11 +38,38 @@ export function createOpenRunFromRoot(
   }
 }
 
+export function createOpenDraftFromRoot(
+  bridge: StageBridge = stageBridge,
+  waitMs = STAGE_BRIDGE_WAIT_MS,
+): NonNullable<AgentBinding['openDraft']> {
+  return async (workflow, opts) => {
+    if (useStore.getState().workspace === 'workflow') {
+      const live = bridge.get() ?? await bridge.waitFor(() => true, waitMs)
+      const openDraft = live?.getBinding().openDraft
+      if (openDraft && useStore.getState().workspace === 'workflow') {
+        await openDraft(workflow, opts)
+        return
+      }
+    }
+    const normalized = normalizeWorkflowDef(workflow)
+    useStore.getState().setWfRun(null)
+    useStore.getState().setWfDraft({
+      draftId: opts.draftId,
+      workflow: normalized,
+      topic: opts.topic ?? normalized.default_topic ?? '',
+      pendingAction: opts.pendingAction ?? null,
+    })
+    useStore.getState().setWorkspace('workflow')
+    workflowLink()
+  }
+}
+
 export function createProvisionalRunBinding(
   wfRun: WfRun,
   openRun: AgentBinding['openRun'],
   bridge: StageBridge = stageBridge,
   waitMs = STAGE_BRIDGE_WAIT_MS,
+  openDraft?: AgentBinding['openDraft'],
 ): AgentBinding {
   const runId = wfRun.id
   return {
@@ -72,6 +99,7 @@ export function createProvisionalRunBinding(
         .then(ready => ready?.getBinding().onShotUpdate?.(update, output))
     },
     openRun,
+    openDraft,
     run: req => {
       void bridge
         .waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, waitMs)
@@ -85,6 +113,7 @@ export function createProvisionalDraftBinding(
   openRun: AgentBinding['openRun'],
   bridge: StageBridge = stageBridge,
   waitMs = STAGE_BRIDGE_WAIT_MS,
+  openDraft?: AgentBinding['openDraft'],
 ): AgentBinding {
   const draftId = wfDraft.draftId
   return {
@@ -121,6 +150,7 @@ export function createProvisionalDraftBinding(
       }
     },
     openRun,
+    openDraft,
     run: req => {
       void bridge
         .waitFor(a => a.kind === 'workflow_draft' && a.stageKey === draftId, waitMs)
@@ -144,6 +174,10 @@ export function RootWorkflowAgent() {
     (id, opts) => createOpenRunFromRoot()(id, opts),
     [],
   )
+  const openDraftFromRoot = useCallback<NonNullable<AgentBinding['openDraft']>>(
+    (workflow, opts) => createOpenDraftFromRoot()(workflow, opts),
+    [],
+  )
 
   const blank = useMemo(() => blankWorkflow(), [])
 
@@ -155,6 +189,7 @@ export function RootWorkflowAgent() {
       locked: lockedBySheet,
       apply: async next => next,
       openRun: openRunFromRoot,
+      openDraft: openDraftFromRoot,
       run: NOOP,
     }
     return (
@@ -192,7 +227,7 @@ export function RootWorkflowAgent() {
   if (wfRun) {
     return (
       <WorkflowAgent
-        binding={createProvisionalRunBinding(wfRun, openRunFromRoot)}
+        binding={createProvisionalRunBinding(wfRun, openRunFromRoot, stageBridge, STAGE_BRIDGE_WAIT_MS, openDraftFromRoot)}
         selected=""
         clearSelection={NOOP}
         open={open}
@@ -204,7 +239,7 @@ export function RootWorkflowAgent() {
   if (wfDraft) {
     return (
       <WorkflowAgent
-        binding={createProvisionalDraftBinding(wfDraft, openRunFromRoot)}
+        binding={createProvisionalDraftBinding(wfDraft, openRunFromRoot, stageBridge, STAGE_BRIDGE_WAIT_MS, openDraftFromRoot)}
         selected=""
         clearSelection={NOOP}
         open={open}
@@ -218,6 +253,7 @@ export function RootWorkflowAgent() {
     locked: true,
     apply: async next => next,
     openRun: openRunFromRoot,
+    openDraft: openDraftFromRoot,
     run: NOOP,
   }
   return (

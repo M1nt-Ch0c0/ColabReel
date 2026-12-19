@@ -17,6 +17,8 @@ function isFullAgentSession(patch: Partial<AgentSession> & { key: string }): pat
 export function useAgentSessions() {
   const [sessions, setSessions] = useState<AgentSession[] | null>(null)
   const [failed, setFailed] = useState(false)
+  const [reloadSeq, setReloadSeq] = useState(0)
+  const reloadSeqRef = useRef(0)
   const reqSeq = useRef(0)
 
   const reload = useCallback(async (limit = 50): Promise<AgentSession[] | null> => {
@@ -26,6 +28,8 @@ export function useAgentSessions() {
       const res = await api.wf.sessions({ limit })
       const interactive = res.sessions.filter(s => !s.background)
       if (seq === reqSeq.current) {
+        reloadSeqRef.current += 1
+        setReloadSeq(reloadSeqRef.current)
         setSessions(interactive)
         return interactive
       }
@@ -38,6 +42,7 @@ export function useAgentSessions() {
 
   const create = useCallback(async (body: CreateSessionBody = {}): Promise<AgentSession> => {
     const created = await api.wf.createSession(body)
+    ++reqSeq.current
     setSessions(prev => {
       const list = prev ?? []
       return sortByUpdatedDesc([created, ...list.filter(s => s.key !== created.key)])
@@ -47,6 +52,7 @@ export function useAgentSessions() {
 
   const updateTarget = useCallback(async (key: string, target: SessionTarget): Promise<AgentSession> => {
     const updated = await api.wf.updateSessionTarget(key, target)
+    ++reqSeq.current
     setSessions(prev => {
       if (!prev) return [updated]
       return sortByUpdatedDesc([updated, ...prev.filter(s => s.key !== updated.key)])
@@ -79,5 +85,5 @@ export function useAgentSessions() {
     })
   }, [])
 
-  return { sessions, failed, reload, create, updateTarget, remove, removeLocal, upsertSession }
+  return { sessions, failed, reloadSeq, reloadSeqRef, reload, create, updateTarget, remove, removeLocal, upsertSession }
 }

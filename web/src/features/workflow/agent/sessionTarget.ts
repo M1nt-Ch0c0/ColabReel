@@ -112,8 +112,6 @@ export function doesExchangeTargetMatchStage(params: {
     : normalizeSessionTarget(params.sessionTarget)
   if (effective.kind === 'none') {
     return params.stageTarget.kind === 'none'
-      || params.stageTarget.kind === 'workflow_draft'
-      || params.stageTarget.kind === 'workflow_run'
   }
   return sameSessionTarget(effective, params.stageTarget)
     || isDraftPromotedToRun(effective, params.stageTarget)
@@ -143,13 +141,12 @@ export function findLatestDraftSnapshot(
   for (let i = exchanges.length - 1; i >= 0; i--) {
     const row = exchanges[i]
     if (!row.editor) continue
-    if (canon && row.target?.kind === 'workflow_draft' && row.target.draft_id) {
-      if (canonicalDraftId(row.target.draft_id) !== canon) continue
+    const target = row.target
+    if (target && target.kind !== 'none') {
+      if (target.kind !== 'workflow_draft') continue
+      if (canon && (!target.draft_id || canonicalDraftId(target.draft_id) !== canon)) continue
     }
     return row.editor
-  }
-  for (let i = exchanges.length - 1; i >= 0; i--) {
-    if (exchanges[i].editor) return exchanges[i].editor!
   }
   return null
 }
@@ -208,6 +205,7 @@ export type TargetBarState =
     }
   | {
       kind: 'detached'
+      reason: 'removed' | 'unbound'
       canBind: boolean
     }
 
@@ -215,6 +213,7 @@ export function resolveTargetBarState(params: {
   sessionTarget: SessionTarget | null | undefined
   stageTarget: SessionTarget
   hasMessages: boolean
+  wasDetached?: boolean
   wfDraft: Pick<WfDraftState, 'draftId'> | null | undefined
   hasDraftSnapshot: boolean
 }): TargetBarState {
@@ -222,7 +221,13 @@ export function resolveTargetBarState(params: {
   const stage = normalizeSessionTarget(params.stageTarget)
   if (pinned.kind === 'none') {
     if (params.hasMessages) {
-      return { kind: 'detached', canBind: stage.kind !== 'none' }
+      if (params.wasDetached !== false) {
+        return { kind: 'detached', reason: 'removed', canBind: stage.kind !== 'none' }
+      }
+      if (stage.kind === 'none') {
+        return { kind: 'following', stageTarget: stage }
+      }
+      return { kind: 'detached', reason: 'unbound', canBind: true }
     }
     return { kind: 'following', stageTarget: stage }
   }
@@ -240,7 +245,7 @@ export function resolveTargetBarState(params: {
     target: pinned,
     draftNeedsRestore,
     canRestoreDraft: draftNeedsRestore && params.hasDraftSnapshot,
-    canRebind: true,
+    canRebind: stage.kind !== 'none',
   }
 }
 

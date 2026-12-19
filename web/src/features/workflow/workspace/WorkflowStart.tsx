@@ -45,13 +45,15 @@ export function WorkflowStart({ builtin, navGen, isNavGenCurrent, getExplicitNav
       const pendingAction = meta?.runRequest && meta.exchangeId
         ? { exchangeId: meta.exchangeId, action: meta.runRequest, fingerprint: snapshotFingerprint(draftEditor) }
         : null
-      onOpen(draftWorkflow, true, { draftId, pendingAction })
+      onOpen(draftWorkflow, true, { draftId, topic: next.topic, pendingAction })
       return {
         editor: draftEditor,
+        draftId,
         token: { localEditSequence: 0, fingerprint: snapshotFingerprint(draftEditor) },
       }
     },
     openRun,
+    openDraft: (workflow, opts) => onOpen(workflow, false, opts),
     run: NOOP,
   }), [blank, getExplicitNavSeq, isNavGenCurrent, locked, mountNavGen, onOpen, openRun])
 

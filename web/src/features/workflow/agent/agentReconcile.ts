@@ -76,7 +76,7 @@ function updateBackgroundDraftInStore(target: SessionTarget, next: EditorSnapsho
 }
 
 export async function reconcileDetachedOutcome({
-  row, handoff, activeKeyRef, latestBinding, activeSessionTargetRef, dispatch, handledRemoteEditors, preRefreshed,
+  row, handoff, activeKeyRef, latestBinding, activeSessionTargetRef, dispatch, handledRemoteEditors, preRefreshed, onMaterializedDraft,
 }: {
   row: SavedAgentExchange
   handoff: DetachedTurn
@@ -86,6 +86,7 @@ export async function reconcileDetachedOutcome({
   dispatch: Dispatch<AgentAction>
   handledRemoteEditors: RefObject<Set<string>>
   preRefreshed?: EditorSnapshot
+  onMaterializedDraft?: (sessionKey: string, draftId: string) => void
 }): Promise<void> {
   if (row.state === 'working' || activeKeyRef.current !== handoff.key) return
   if (handledRemoteEditors.current.has(row.id)) return
@@ -171,6 +172,9 @@ export async function reconcileDetachedOutcome({
     const appliedResult = outcome.kind === 'apply_draft'
       ? unwrapAppliedEditor(await current.apply(outcome.editor, outcome.baseRevision, isTerminalAbort ? undefined : { exchangeId: row.id, runRequest: row.run_request }))
       : { editor: current.editor, token: currentToken }
+    if (appliedResult.draftId && effectiveTarget.kind === 'none') {
+      onMaterializedDraft?.(handoff.key, canonicalDraftId(appliedResult.draftId))
+    }
     const next = appliedResult.editor
     const committedToken = appliedResult.token ?? latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current)
     if (activeKeyRef.current === handoff.key) {
@@ -325,6 +329,7 @@ export async function reconcileLiveSseTerminal({
   dispatch,
   handledRemoteEditors,
   toast,
+  onMaterializedDraft,
 }: {
   key: string
   turnId: string
@@ -339,6 +344,7 @@ export async function reconcileLiveSseTerminal({
   dispatch: Dispatch<AgentAction>
   handledRemoteEditors: RefObject<Set<string>>
   toast: (text: string, kind?: 'ok' | 'err') => void
+  onMaterializedDraft?: (sessionKey: string, draftId: string) => void
 }): Promise<void> {
   const isCurrentSession = () => activeKeyRef.current === key
   if (!isCurrentSession()) return
@@ -351,17 +357,17 @@ export async function reconcileLiveSseTerminal({
     row.target,
     handoff?.target,
     activeSessionTargetRef?.current,
-    handoff?.runId ?? latestBinding.current.runId,
-    handoff?.workspace ?? latestBinding.current.workspace,
+    handoff?.runId,
+    handoff?.workspace,
   )
   const baseRunId = effectiveTarget.kind === 'workflow_run' ? (effectiveTarget.run_id ?? undefined) : undefined
   const baseWorkspace = effectiveTarget.kind === 'image' || effectiveTarget.kind === 'video'
     ? effectiveTarget.kind
     : undefined
-  const matchedAtStart = handoff ? (handoff.matchedStageAtStart !== false) : true
+  const matchedAtStart = handoff ? (handoff.matchedStageAtStart !== false) : false
   const baseEditor = handoff?.baseEditor ?? latestBinding.current.editor
   const baseToken = handoff?.baseToken ?? (latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current))
-  const baseStatus = handoff ? handoff.status : latestBinding.current.status
+  const baseStatus = handoff?.status
   const startNavSeq = handoff?.navIntentSeq
 
   const refreshMatchedRun = async (): Promise<EditorSnapshot | undefined> => {
@@ -482,7 +488,12 @@ export async function reconcileLiveSseTerminal({
           && revOk
         ) {
           try {
-            const { editor } = unwrapAppliedEditor(await cur.apply(outcome.editor, outcome.baseRevision))
+            const { editor, draftId: materializedDraftId } = unwrapAppliedEditor(
+              await cur.apply(outcome.editor, outcome.baseRevision),
+            )
+            if (materializedDraftId && effectiveTarget.kind === 'none') {
+              onMaterializedDraft?.(key, canonicalDraftId(materializedDraftId))
+            }
             resolvedPatch = {
               ...patch,
               applied: sceneCountLabel(baseEditor, editor) ?? chat.applied.workflow,
@@ -511,10 +522,10 @@ export async function reconcileLiveSseTerminal({
 
   const startedRunId = handoff
     ? (handoff.target?.kind === 'workflow_run' ? (handoff.target.run_id ?? undefined) : handoff.runId)
-    : latestBinding.current.runId
+    : baseRunId
   const startedWorkspace = handoff
     ? (handoff.target?.kind === 'image' || handoff.target?.kind === 'video' ? handoff.target.kind : handoff.workspace)
-    : latestBinding.current.workspace
+    : baseWorkspace
 
   // 2. Completed (`state === 'done'`) outcome reconciliation
   const createdRunId = done?.created_run_id ?? handoff?.promotedRunId ?? row.created_run_id ?? undefined
@@ -634,6 +645,9 @@ export async function reconcileLiveSseTerminal({
         await current.apply(outcome.editor, outcome.baseRevision, { exchangeId: turnId, runRequest }),
       )
       if (!isCurrentSession()) return
+      if (appliedResult.draftId && effectiveTarget.kind === 'none') {
+        onMaterializedDraft?.(key, canonicalDraftId(appliedResult.draftId))
+      }
       nextEditor = appliedResult.editor
       committedToken = appliedResult.token
       appliedWorkflow = sceneCountLabel(baseEditor, nextEditor) ?? chat.applied.workflow

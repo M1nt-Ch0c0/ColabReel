@@ -445,6 +445,7 @@ export const AGENT_COPY = {
       bindCurrent: '绑定当前页',
       restoreDraft: '恢复草稿到画布',
       detached: '原目标已移除',
+      unboundHint: '未绑定工作目标',
       rebinding: '切换中…',
       rebound: (name: string) => `已绑定到「${name}」`,
       rebindBusy: '这段对话正在回复，等完成后再改绑',

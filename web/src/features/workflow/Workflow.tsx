@@ -44,6 +44,7 @@ export function WorkflowWorkspace() {
             key={run.id}
             run={run}
             openRun={nav.openRun}
+            openDraft={(wf, opts) => nav.openTpl(wf, false, opts)}
             selection={nav.selection}
           />
         ) : nav.draft ? (
@@ -57,6 +58,7 @@ export function WorkflowWorkspace() {
             isNavGenCurrent={nav.isNavGenCurrent}
             getExplicitNavSeq={nav.getExplicitNavSeq}
             openRun={nav.openRun}
+            openDraft={(wf, opts) => nav.openTpl(wf, false, opts)}
             commitDraftRun={nav.commitDraftRun}
             selection={nav.selection}
           />

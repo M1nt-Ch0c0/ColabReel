@@ -31,6 +31,7 @@ export interface AgentConversationProps {
   retryingConnect: boolean
   autoConfirmEnabled: boolean
   rebindingTarget: boolean
+  detachedFromRun?: boolean
   conversationReady: boolean
   displayExchanges: readonly Exchange[]
   displayOperations: readonly Operation[]
@@ -112,7 +113,7 @@ export function AgentConversation({
   binding, stageTarget, activeSession, sessionTarget, step, selectedShot,
   activeKey, activeToken, dsh, connected,
   hostHealthySeq, hostDisconnectWatermark,
-  retryingConnect, autoConfirmEnabled, rebindingTarget, conversationReady,
+  retryingConnect, autoConfirmEnabled, rebindingTarget, detachedFromRun, conversationReady,
   displayExchanges, displayOperations, opLayout, emptyHeading, choices, helpNote,
   commands, commandState, locked, busy, stopping, syncStalled, pending, drawerOpen,
   clearConfirm, sessionLoadError, composer, scroll, actions,
@@ -132,6 +133,7 @@ export function AgentConversation({
         activeSession={activeSession}
         sessionTarget={sessionTarget}
         exchanges={displayExchanges}
+        detachedFromRun={detachedFromRun}
         step={step}
         selectedShot={selectedShot}
         autoConfirmEnabled={autoConfirmEnabled}

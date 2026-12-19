@@ -6,9 +6,9 @@ import { AGENT_COPY as C, type HarnessErrorCode } from '../agentCopy'
 
 export type AppliedEditorResult =
   | EditorSnapshot
-  | { editor: EditorSnapshot; token?: EditorToken }
+  | { editor: EditorSnapshot; token?: EditorToken; draftId?: string }
 
-export function unwrapAppliedEditor(result: AppliedEditorResult): { editor: EditorSnapshot; token?: EditorToken } {
+export function unwrapAppliedEditor(result: AppliedEditorResult): { editor: EditorSnapshot; token?: EditorToken; draftId?: string } {
   return 'editor' in result ? result : { editor: result }
 }
 
@@ -19,6 +19,7 @@ export type PendingRunAction = {
   editorRevision?: string | null
 }
 export type OpenRunOptions = { auto?: boolean; guard?: () => boolean }
+export type OpenDraftOptions = { draftId: string; topic?: string; pendingAction?: PendingRunAction | null }
 export type ApplyEditorMeta = { exchangeId?: string; runRequest?: AgentRunRequest | null; forceOverwrite?: boolean }
 
 export interface AgentBinding {
@@ -39,6 +40,7 @@ export interface AgentBinding {
   getEditorToken?: () => EditorToken
   onShotUpdate?: (update: RunShotUpdate, output?: Record<string, unknown>) => void
   openRun: (id: string, opts?: OpenRunOptions) => void
+  openDraft?: (workflow: EditorSnapshot['workflow'], opts: OpenDraftOptions) => void | Promise<void>
   pendingAction?: PendingRunAction | null
   consumePendingAction?: () => void
   isLifecycleCurrent?: () => boolean

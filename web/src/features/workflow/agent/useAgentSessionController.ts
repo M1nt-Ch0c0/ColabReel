@@ -5,7 +5,7 @@ import { useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import type { PendingAction } from '../SessionHistoryDrawer'
 import { useAgentSessions } from '../useAgentSessions'
-import { blankWorkflow } from '../workspace/workflowTypes'
+import { workflowLink } from '../workspace/workflowNavigation'
 import type { AgentAction, AgentConversationState } from './agentReducer'
 import type { AgentBinding, AgentTab, DetachedTurn } from './agentTypes'
 import {
@@ -21,24 +21,54 @@ import {
   writeStoredActiveSessionKey,
 } from './sessionTarget'
 
+export interface ActiveSessionOverride {
+  session: AgentSession
+  afterReloadSeq: number
+}
+
+/**
+ * Pure selector resolving the active session from the reloaded session list vs an in-flight
+ * SSE/mutation override. Uses monotonic `reloadSeq` instead of `updated_at` timestamps so
+ * timestamp-preserving updates (e.g. DELETE /runs/{id} detach or workflow renames) are never shadowed.
+ */
+export function resolveActiveSessionRecord(params: {
+  activeKey: string
+  sessions: readonly AgentSession[] | null
+  reloadSeq: number
+  override: ActiveSessionOverride | null
+}): AgentSession | null {
+  const { activeKey, sessions, reloadSeq, override } = params
+  if (!activeKey) return null
+  const fromList = sessions?.find(s => s.key === activeKey) ?? null
+  if (override && override.session.key === activeKey && override.afterReloadSeq >= reloadSeq) {
+    return override.session
+  }
+  return fromList
+}
+
 export interface AgentSessionScopeState {
   sessionsHook: ReturnType<typeof useAgentSessions>
   activeKey: string
-  setActiveKey: (key: string) => void
+  setActiveKey: (key: string, opts?: { explicit?: boolean }) => void
   activeKeyRef: MutableRefObject<string>
   activeSession: AgentSession | null
   activeSessionTarget: SessionTarget
   activeSessionTargetRef: MutableRefObject<SessionTarget>
+  activeSessionMessageCountRef: MutableRefObject<number>
+  detachedKeys: ReadonlySet<string>
   sessionReady: boolean
   sessionReadyRef: MutableRefObject<boolean>
   sessionLoadError: boolean
   retryLoadSessions: () => void
   bootRetrySeq: number
+  explicitSessionChangeRef: MutableRefObject<number>
   sessionTransitioning: boolean
   setSessionTransitioning: Dispatch<React.SetStateAction<boolean>>
   sessionTransitioningRef: MutableRefObject<boolean>
-  rebindingTarget: boolean
-  setRebindingTarget: Dispatch<React.SetStateAction<boolean>>
+  rebindingKeys: ReadonlySet<string>
+  rebindingKeysRef: MutableRefObject<Set<string>>
+  isSessionRebinding: (key: string) => boolean
+  setSessionRebinding: (key: string, active: boolean) => void
   pending: PendingAction | null
   setPending: Dispatch<React.SetStateAction<PendingAction | null>>
   drawerOpen: boolean
@@ -63,12 +93,15 @@ export interface AgentSessionScopeState {
 export function useAgentSessionScope(): AgentSessionScopeState {
   const sessionsHook = useAgentSessions()
   const [activeKey, setActiveKeyRaw] = useState<string>(() => readStoredActiveSessionKey())
-  const [activeSessionOverride, setActiveSessionOverride] = useState<AgentSession | null>(null)
-  const [sessionReady, setSessionReady] = useState<boolean>(() => isValidSessionKey(readStoredActiveSessionKey()))
+  const [activeSessionOverride, setActiveSessionOverride] = useState<ActiveSessionOverride | null>(null)
+  // Stay not-ready until initial global session bootstrap resolves so activeSession.target is hydrated
+  // before first Send or prompt-chat hook runs.
+  const [sessionReady, setSessionReady] = useState<boolean>(false)
   const [sessionLoadError, setSessionLoadError] = useState(false)
   const [bootRetrySeq, setBootRetrySeq] = useState(0)
   const [sessionTransitioning, setSessionTransitioning] = useState(false)
-  const [rebindingTarget, setRebindingTarget] = useState(false)
+  const [rebindingKeys, setRebindingKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [detachedKeys, setDetachedKeys] = useState<ReadonlySet<string>>(() => new Set())
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [clearConfirm, setClearConfirm] = useState(false)
@@ -76,23 +109,27 @@ export function useAgentSessionScope(): AgentSessionScopeState {
 
   const drafts = useRef(new Map<string, string>())
   const pendingConfirmed = useRef(false)
+  const explicitSessionChangeRef = useRef(0)
+  const rebindingKeysRef = useRef(new Set<string>())
+  const lastKnownTargetByKeyRef = useRef(new Map<string, SessionTarget['kind']>())
   const activeKeyRef = useRef(activeKey)
   activeKeyRef.current = activeKey
   const sessionReadyRef = useRef(sessionReady)
   sessionReadyRef.current = sessionReady
   const sessionTransitioningRef = useRef(false)
 
-  const setActiveKey = useCallback((nextKey: string) => {
+  const setActiveKey = useCallback((nextKey: string, opts?: { explicit?: boolean }) => {
+    if (opts?.explicit) explicitSessionChangeRef.current += 1
     activeKeyRef.current = nextKey
     writeStoredActiveSessionKey(nextKey)
     setActiveKeyRaw(nextKey)
-    setActiveSessionOverride(prev => (prev && prev.key === nextKey ? prev : null))
+    setActiveSessionOverride(prev => (prev && prev.session.key === nextKey ? prev : null))
   }, [])
 
   const ensureSessionKey = useCallback(() => {
     if (isValidSessionKey(activeKeyRef.current)) return activeKeyRef.current
     const fresh = mintAgentSessionKey()
-    setActiveKey(fresh)
+    setActiveKey(fresh, { explicit: true })
     return fresh
   }, [setActiveKey])
 
@@ -101,29 +138,82 @@ export function useAgentSessionScope(): AgentSessionScopeState {
     setBootRetrySeq(v => v + 1)
   }, [])
 
+  const isSessionRebinding = useCallback((key: string) => {
+    return !!key && rebindingKeysRef.current.has(key)
+  }, [])
+
+  const setSessionRebinding = useCallback((key: string, active: boolean) => {
+    if (!key) return
+    if (active) rebindingKeysRef.current.add(key)
+    else rebindingKeysRef.current.delete(key)
+    setRebindingKeys(new Set(rebindingKeysRef.current))
+  }, [])
+
+  // Track previous target kinds across reloads to distinguish removed-run detach from unbound WorkflowStart chats.
+  useEffect(() => {
+    if (!sessionsHook.sessions) return
+    const nextDetached = new Set(detachedKeys)
+    let detachedChanged = false
+    for (const s of sessionsHook.sessions) {
+      const prevKind = lastKnownTargetByKeyRef.current.get(s.key)
+      const curKind = s.target?.kind ?? 'none'
+      if ((prevKind === 'workflow_run' || prevKind === 'workflow_draft') && curKind === 'none') {
+        if (!nextDetached.has(s.key)) {
+          nextDetached.add(s.key)
+          detachedChanged = true
+        }
+      } else if (curKind !== 'none' && nextDetached.has(s.key)) {
+        nextDetached.delete(s.key)
+        detachedChanged = true
+      }
+      lastKnownTargetByKeyRef.current.set(s.key, curKind)
+    }
+    if (detachedChanged) setDetachedKeys(nextDetached)
+    // Clear any stale override superseded by a newer reloadSeq.
+    setActiveSessionOverride(prev => (prev && prev.afterReloadSeq < sessionsHook.reloadSeq ? null : prev))
+  }, [sessionsHook.reloadSeq, sessionsHook.sessions]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const applySessionPatch = useCallback((patch: Partial<AgentSession> & { key: string }) => {
+    if (patch.target) {
+      const prevKind = lastKnownTargetByKeyRef.current.get(patch.key)
+      const curKind = patch.target.kind
+      if ((prevKind === 'workflow_run' || prevKind === 'workflow_draft') && curKind === 'none') {
+        setDetachedKeys(prev => (prev.has(patch.key) ? prev : new Set([...prev, patch.key])))
+      } else if (curKind !== 'none') {
+        setDetachedKeys(prev => {
+          if (!prev.has(patch.key)) return prev
+          const next = new Set(prev)
+          next.delete(patch.key)
+          return next
+        })
+      }
+      lastKnownTargetByKeyRef.current.set(patch.key, curKind)
+    }
     sessionsHook.upsertSession(patch)
     if (patch.key === activeKeyRef.current) {
+      const curReloadSeq = sessionsHook.reloadSeqRef.current
       setActiveSessionOverride(prev => {
         if (patch.target && typeof patch.updated_at === 'string') {
-          return patch as AgentSession
+          return { session: patch as AgentSession, afterReloadSeq: curReloadSeq }
         }
-        return prev && prev.key === patch.key ? { ...prev, ...patch } : prev
+        const base = (prev && prev.session.key === patch.key ? prev.session : null)
+          ?? sessionsHook.sessions?.find(s => s.key === patch.key)
+          ?? null
+        if (!base) return prev
+        return { session: { ...base, ...patch }, afterReloadSeq: curReloadSeq }
       })
     }
-  }, [sessionsHook.upsertSession])
+  }, [sessionsHook.reloadSeqRef, sessionsHook.sessions, sessionsHook.upsertSession])
 
-  const activeSession = useMemo(() => {
-    if (!activeKey) return null
-    const fromList = sessionsHook.sessions?.find(s => s.key === activeKey) ?? null
-    if (activeSessionOverride && activeSessionOverride.key === activeKey) {
-      if (!fromList) return activeSessionOverride
-      const ovTs = Date.parse(activeSessionOverride.updated_at) || 0
-      const listTs = Date.parse(fromList.updated_at) || 0
-      return ovTs >= listTs ? activeSessionOverride : fromList
-    }
-    return fromList
-  }, [activeKey, activeSessionOverride, sessionsHook.sessions])
+  const activeSession = useMemo(
+    () => resolveActiveSessionRecord({
+      activeKey,
+      sessions: sessionsHook.sessions,
+      reloadSeq: sessionsHook.reloadSeq,
+      override: activeSessionOverride,
+    }),
+    [activeKey, activeSessionOverride, sessionsHook.reloadSeq, sessionsHook.sessions],
+  )
 
   const activeSessionTarget = useMemo(
     () => normalizeSessionTarget(activeSession?.target),
@@ -131,6 +221,9 @@ export function useAgentSessionScope(): AgentSessionScopeState {
   )
   const activeSessionTargetRef = useRef<SessionTarget>(activeSessionTarget)
   activeSessionTargetRef.current = activeSessionTarget
+
+  const activeSessionMessageCountRef = useRef<number>(activeSession?.message_count ?? 0)
+  activeSessionMessageCountRef.current = activeSession?.message_count ?? 0
 
   return {
     sessionsHook,
@@ -140,16 +233,21 @@ export function useAgentSessionScope(): AgentSessionScopeState {
     activeSession,
     activeSessionTarget,
     activeSessionTargetRef,
+    activeSessionMessageCountRef,
+    detachedKeys,
     sessionReady,
     sessionReadyRef,
     sessionLoadError,
     retryLoadSessions,
     bootRetrySeq,
+    explicitSessionChangeRef,
     sessionTransitioning,
     setSessionTransitioning,
     sessionTransitioningRef,
-    rebindingTarget,
-    setRebindingTarget,
+    rebindingKeys,
+    rebindingKeysRef,
+    isSessionRebinding,
+    setSessionRebinding,
     pending,
     setPending,
     drawerOpen,
@@ -198,16 +296,22 @@ export function useAgentSessionActions({
   const toast = useStore(s => s.toast)
   const {
     sessionsHook, activeKeyRef, setActiveKey, setSessionReady, setSessionLoadError, bootRetrySeq,
-    setSessionTransitioning, sessionTransitioningRef, setRebindingTarget, pending, setPending,
+    explicitSessionChangeRef, setSessionTransitioning, sessionTransitioningRef,
+    isSessionRebinding, setSessionRebinding, pending, setPending,
     drawerOpen, setDrawerOpen, setClearConfirm, setHelpNote, drafts, pendingConfirmed,
     applySessionPatch,
   } = scope
 
   const inputRef = useRef(input)
   inputRef.current = input
-  const rebindingRef = useRef(false)
+  const clearingKeysRef = useRef(new Set<string>())
 
-  const switchActiveSession = useCallback((nextKey: string, saveDraft = true, carryInput = false) => {
+  const switchActiveSession = useCallback((
+    nextKey: string,
+    saveDraft = true,
+    carryInput = false,
+    explicit = true,
+  ) => {
     const inProgressInput = inputRef.current
     if (activeKeyRef.current && saveDraft) {
       drafts.current.set(activeKeyRef.current, inProgressInput)
@@ -224,7 +328,7 @@ export function useAgentSessionActions({
     setHelpNote(false)
     onDismissPopovers()
     requestImmediateScroll()
-    setActiveKey(nextKey)
+    setActiveKey(nextKey, { explicit })
     const saved = drafts.current.get(nextKey)
     setInput(saved !== undefined && saved !== '' ? saved : (carryInput ? inProgressInput : (saved ?? '')))
   }, [
@@ -233,20 +337,29 @@ export function useAgentSessionActions({
     setClearConfirm, setHelpNote, setInput, setPending, turnHandoffsRef,
   ])
 
-  // Initial global session bootstrap: loads the global interactive session list once on mount
-  // (or on explicit retry) and falls back cleanly to sessionStorage -> most recent -> fresh `as_*`.
-  // Never re-runs on workspace or workflow run navigation!
+  // Initial global session bootstrap: loads global interactive sessions once on mount (or retry),
+  // hydrating activeSession.target before enabling Send, and skipping auto-switch if user explicitly
+  // switched or created a session while bootstrap was in flight.
   useEffect(() => {
     let alive = true
+    const startExplicit = explicitSessionChangeRef.current
     setSessionLoadError(false)
     void sessionsHook.reload().then(list => {
       if (!alive) return
       if (list === null) {
-        if (!isValidSessionKey(activeKeyRef.current)) {
+        if (explicitSessionChangeRef.current !== startExplicit) {
+          setSessionReady(true)
+          setSessionLoadError(false)
+        } else if (!isValidSessionKey(activeKeyRef.current)) {
           setSessionLoadError(true)
         } else {
           setSessionReady(true)
         }
+        return
+      }
+      if (explicitSessionChangeRef.current !== startExplicit) {
+        setSessionReady(true)
+        setSessionLoadError(false)
         return
       }
       const stored = activeKeyRef.current
@@ -258,7 +371,7 @@ export function useAgentSessionActions({
       if (list.length > 0) {
         const newestKey = list[0].key
         if (newestKey !== activeKeyRef.current && !hasActiveTurn()) {
-          switchActiveSession(newestKey, false, true)
+          switchActiveSession(newestKey, false, true, false)
         } else if (!activeKeyRef.current) {
           setActiveKey(newestKey)
         }
@@ -299,8 +412,9 @@ export function useAgentSessionActions({
     void runSessionTransition(async () => {
       try {
         const created = await sessionsHook.create({ target: { kind: 'none' } })
-        applySessionPatch(created)
         switchActiveSession(created.key, true)
+        applySessionPatch(created)
+        setSessionReady(true)
         setDrawerOpen(false)
         setTab('chat')
       } catch (err) {
@@ -309,7 +423,7 @@ export function useAgentSessionActions({
     })
   }, [
     applySessionPatch, runSessionTransition, sessionTransitioningRef, sessionsHook,
-    setDrawerOpen, setTab, switchActiveSession, toast,
+    setDrawerOpen, setSessionReady, setTab, switchActiveSession, toast,
   ])
 
   // Instant, non-blocking session switch: switches active chat immediately without
@@ -321,8 +435,8 @@ export function useAgentSessionActions({
       setTab('chat')
       return
     }
-    applySessionPatch(s)
     switchActiveSession(s.key, true)
+    applySessionPatch(s)
     setDrawerOpen(false)
     setTab('chat')
   }, [activeKeyRef, applySessionPatch, sessionTransitioningRef, setDrawerOpen, setTab, switchActiveSession])
@@ -331,25 +445,32 @@ export function useAgentSessionActions({
     sessionsHook.removeLocal(deletedKey)
     drafts.current.delete(deletedKey)
     clearImages(deletedKey)
+    // Ignore backend next_active redirect while a local `/clear` (forceFreshEmpty) is in flight for this key.
+    if (clearingKeysRef.current.has(deletedKey)) return
     if (deletedKey === activeKeyRef.current) {
       const nextKey = nextActive?.key || mintAgentSessionKey()
-      if (nextActive) applySessionPatch(nextActive)
       switchActiveSession(nextKey, false)
+      if (nextActive) applySessionPatch(nextActive)
     }
   }, [activeKeyRef, applySessionPatch, clearImages, drafts, sessionsHook, switchActiveSession])
 
   const removeSessionUnchecked = useCallback(async (targetKey: string, forceFreshEmpty = false) => {
-    const { next_active } = await sessionsHook.remove(targetKey)
-    drafts.current.delete(targetKey)
-    clearImages(targetKey)
-    if (targetKey === activeKeyRef.current) {
-      const nextKey = forceFreshEmpty
-        ? mintAgentSessionKey()
-        : (next_active?.key || mintAgentSessionKey())
-      if (!forceFreshEmpty && next_active) applySessionPatch(next_active)
-      switchActiveSession(nextKey, false)
+    if (forceFreshEmpty) clearingKeysRef.current.add(targetKey)
+    try {
+      const { next_active } = await sessionsHook.remove(targetKey)
+      drafts.current.delete(targetKey)
+      clearImages(targetKey)
+      if (targetKey === activeKeyRef.current) {
+        const nextKey = forceFreshEmpty
+          ? mintAgentSessionKey()
+          : (next_active?.key || mintAgentSessionKey())
+        switchActiveSession(nextKey, false)
+        if (!forceFreshEmpty && next_active) applySessionPatch(next_active)
+      }
+      return next_active
+    } finally {
+      if (forceFreshEmpty) clearingKeysRef.current.delete(targetKey)
     }
-    return next_active
   }, [activeKeyRef, applySessionPatch, clearImages, drafts, sessionsHook, switchActiveSession])
 
   const executeClearSession = useCallback(async () => {
@@ -438,44 +559,74 @@ export function useAgentSessionActions({
     }
     if (target.kind === 'workflow_draft' && target.draft_id) {
       const canon = canonicalDraftId(target.draft_id)
+      const openDraft = latestBinding.current.openDraft
       if (store.wfDraft && canonicalDraftId(store.wfDraft.draftId) === canon) {
+        if (store.workspace === 'workflow' && openDraft) {
+          void openDraft(store.wfDraft.workflow, {
+            draftId: store.wfDraft.draftId,
+            topic: store.wfDraft.topic,
+            pendingAction: store.wfDraft.pendingAction,
+          })
+          return
+        }
         store.setWfRun(null)
         store.setWorkspace('workflow')
+        workflowLink()
         return
       }
       const snap = findLatestDraftSnapshot(stateRef.current.exchanges, canon)
-      const workflow = snap ? normalizeWorkflowDef(snap.workflow) : blankWorkflow()
-      const topic = snap ? snap.topic : ''
+      if (!snap) return
+      const workflow = normalizeWorkflowDef(snap.workflow)
+      const topic = snap.topic
+      const draftId = stripDraftPrefix(canon)
+      if (store.workspace === 'workflow' && openDraft) {
+        void openDraft(workflow, { draftId, topic })
+        return
+      }
       store.setWfRun(null)
       store.setWfDraft({
-        draftId: stripDraftPrefix(canon),
+        draftId,
         workflow,
         topic,
         pendingAction: null,
       })
       store.setWorkspace('workflow')
+      workflowLink()
     }
   }, [latestBinding, stateRef])
 
+  const handleMaterializedDraft = useCallback((sessionKey: string, draftId: string) => {
+    if (!sessionKey || !draftId || isSessionRebinding(sessionKey)) return
+    const nextTarget: SessionTarget = { kind: 'workflow_draft', draft_id: canonicalDraftId(draftId) }
+    setSessionRebinding(sessionKey, true)
+    void sessionsHook.updateTarget(sessionKey, nextTarget)
+      .then(updated => { applySessionPatch(updated) })
+      .catch(() => { /* Best-effort auto-pin after WorkflowStart materializes a draft. */ })
+      .finally(() => { setSessionRebinding(sessionKey, false) })
+  }, [applySessionPatch, isSessionRebinding, sessionsHook, setSessionRebinding])
+
   const handleRebindToCurrentPage = useCallback(async () => {
     const key = activeKeyRef.current
-    if (!key || rebindingRef.current) return
+    if (!key || isSessionRebinding(key)) return
     const nextTarget = deriveStageTarget(latestBinding.current)
-    rebindingRef.current = true
-    setRebindingTarget(true)
+    if (nextTarget.kind === 'none') return
+    setSessionRebinding(key, true)
     try {
       const updated = await sessionsHook.updateTarget(key, nextTarget)
       applySessionPatch(updated)
-      const store = useStore.getState()
-      const label = resolveTargetLabel(updated.target, {
-        session: updated,
-        wfRuns: store.wfData?.runs,
-        wfDraft: store.wfDraft,
-        binding: latestBinding.current,
-        exchanges: stateRef.current.exchanges,
-      })
-      toast(C.agent.context.rebound(label), 'ok')
+      if (activeKeyRef.current === key) {
+        const store = useStore.getState()
+        const label = resolveTargetLabel(updated.target, {
+          session: updated,
+          wfRuns: store.wfData?.runs,
+          wfDraft: store.wfDraft,
+          binding: latestBinding.current,
+          exchanges: stateRef.current.exchanges,
+        })
+        toast(C.agent.context.rebound(label), 'ok')
+      }
     } catch (err) {
+      if (activeKeyRef.current !== key) return
       if (err instanceof ApiError && err.code === 'session_busy') {
         toast(C.agent.context.rebindBusy, 'err')
       } else if (err instanceof ApiError && err.code === 'host_disconnected') {
@@ -484,10 +635,12 @@ export function useAgentSessionActions({
         toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
       }
     } finally {
-      rebindingRef.current = false
-      setRebindingTarget(false)
+      setSessionRebinding(key, false)
     }
-  }, [activeKeyRef, applySessionPatch, latestBinding, sessionsHook, setRebindingTarget, stateRef, toast])
+  }, [
+    activeKeyRef, applySessionPatch, isSessionRebinding, latestBinding,
+    sessionsHook, setSessionRebinding, stateRef, toast,
+  ])
 
   return {
     handleNewSessionClick,
@@ -497,6 +650,7 @@ export function useAgentSessionActions({
     handleConfirmPending,
     handleCancelPending,
     handleGoToTarget,
+    handleMaterializedDraft,
     handleRebindToCurrentPage,
     executeClearSession,
   }

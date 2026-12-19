@@ -1744,20 +1744,238 @@ describe('v0.14 PR 2: Global Sessions, SessionTarget, Working Target Pill, and T
         sessionTarget: { kind: 'none' },
         stageTarget: { kind: 'video' },
         hasMessages: true,
+        wasDetached: true,
         wfDraft: null,
         hasDraftSnapshot: false,
       }),
-      { kind: 'detached', canBind: true },
+      { kind: 'detached', reason: 'removed', canBind: true },
     )
     assert.deepEqual(
       st.resolveTargetBarState({
         sessionTarget: { kind: 'none' },
         stageTarget: { kind: 'none' },
         hasMessages: true,
+        wasDetached: true,
         wfDraft: null,
         hasDraftSnapshot: false,
       }),
-      { kind: 'detached', canBind: false },
+      { kind: 'detached', reason: 'removed', canBind: false },
+    )
+    // 5b. Unbound WorkflowStart chat with messages: stays calm 'following' on WorkflowStart and shows 'unbound' (not 'removed') elsewhere
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'none' },
+        hasMessages: true,
+        wasDetached: false,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      { kind: 'following', stageTarget: { kind: 'none' } },
+    )
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'video' },
+        hasMessages: true,
+        wasDetached: false,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      { kind: 'detached', reason: 'unbound', canBind: true },
+    )
+    // 5c. Pinned mismatch on WorkflowStart (stageTarget=none) disables [改绑当前页]
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'image' },
+        stageTarget: { kind: 'none' },
+        hasMessages: true,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      {
+        kind: 'mismatch',
+        target: { kind: 'image' },
+        draftNeedsRestore: false,
+        canRestoreDraft: false,
+        canRebind: false,
+      },
+    )
+  })
+
+  test('Finding #1: unbound/detached none exchanges and handoff-less none turns never mutate unrelated Run B canvas', async () => {
+    const st = await vite.ssrLoadModule('/src/features/workflow/agent/sessionTarget.ts')
+    const rec = await vite.ssrLoadModule('/src/features/workflow/agent/agentReconcile.ts')
+    useStore.setState({ workspace: 'workflow', loadWf: async () => {}, loadRounds: async () => {}, refresh: async () => {} })
+
+    // 1b: doesExchangeTargetMatchStage returns false for none target when mounted stage is Run B or Draft D
+    assert.equal(
+      st.doesExchangeTargetMatchStage({
+        exchangeTarget: { kind: 'none' },
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'workflow_run', run_id: 'wr_run_b' },
+      }),
+      false,
+    )
+    assert.equal(
+      st.doesExchangeTargetMatchStage({
+        exchangeTarget: null,
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'workflow_draft', draft_id: 'wr_' + 'c'.repeat(32) },
+      }),
+      false,
+    )
+    assert.equal(
+      st.doesExchangeTargetMatchStage({
+        exchangeTarget: { kind: 'none' },
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'none' },
+      }),
+      true,
+    )
+
+    // 1a: reconcileLiveSseTerminal with NO handoff and target=none while viewing Run B MUST NOT apply or refresh Run B
+    let runBApplied = false
+    let runBRefreshed = false
+    const runBEditor = { topic: 'Run B', workflow: makeWf({ name: 'Run B 工作流' }) }
+    const detachedEditor = { topic: 'Detached', workflow: makeWf({ name: '孤立编辑' }) }
+    await rec.reconcileLiveSseTerminal({
+      key: 'as_' + '9'.repeat(32),
+      turnId: 'turn_unbound',
+      row: {
+        id: 'turn_unbound',
+        user: '离线修改',
+        answer: '已生成修改',
+        tools: [],
+        state: 'done',
+        target: { kind: 'none' },
+        editor: detachedEditor,
+      },
+      result: {
+        type: 'done',
+        message: '已生成修改',
+        editor: detachedEditor,
+        refresh_run: true,
+      },
+      activeKeyRef: { current: 'as_' + '9'.repeat(32) },
+      activeSessionTargetRef: { current: { kind: 'none' } },
+      latestBinding: {
+        current: {
+          runId: 'wr_run_b',
+          editor: runBEditor,
+          editorRevision: 'rev_b1',
+          apply: async next => { runBApplied = true; return next },
+          refresh: async () => { runBRefreshed = true; return runBEditor },
+          openRun: () => {},
+          run: () => {},
+        },
+      },
+      dispatch: () => {},
+      handledRemoteEditors: { current: new Set() },
+      toast: () => {},
+    })
+    assert.equal(runBApplied, false, 'handoff-less none turn must NEVER call apply() on unrelated Run B')
+    assert.equal(runBRefreshed, false, 'handoff-less none turn must NEVER call refresh() on unrelated Run B')
+  })
+
+  test('Finding #2b: findLatestDraftSnapshot rejects workflow_run and mismatched draft snapshots without cross-target fallback', async () => {
+    const st = await vite.ssrLoadModule('/src/features/workflow/agent/sessionTarget.ts')
+    const d1 = 'wr_' + '1'.repeat(32)
+    const d2 = 'wr_' + '2'.repeat(32)
+    const runSnap = { topic: 'Run A', workflow: makeWf({ name: 'Run A' }) }
+    const d1Snap = { topic: 'Draft 1', workflow: makeWf({ name: 'Draft 1' }) }
+    const d2Snap = { topic: 'Draft 2', workflow: makeWf({ name: 'Draft 2' }) }
+
+    // Only Run A and Draft 1 snapshots exist -> searching for Draft 2 MUST return null (never fall back!)
+    assert.equal(
+      st.findLatestDraftSnapshot(
+        [
+          { target: { kind: 'workflow_run', run_id: 'wr_run_a' }, editor: runSnap },
+          { target: { kind: 'workflow_draft', draft_id: d1 }, editor: d1Snap },
+        ],
+        d2,
+      ),
+      null,
+    )
+    // Matching Draft 2 snapshot is returned even when newer Run A snapshot follows it
+    assert.equal(
+      st.findLatestDraftSnapshot(
+        [
+          { target: { kind: 'workflow_draft', draft_id: d2 }, editor: d2Snap },
+          { target: { kind: 'workflow_run', run_id: 'wr_run_a' }, editor: runSnap },
+        ],
+        d2,
+      ),
+      d2Snap,
+    )
+  })
+
+  test('Finding #4a & #5b: reloadSeq supersedes stale override regardless of updated_at & prompt-chat never hijacks non-empty detached sessions', async () => {
+    const ctrl = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentSessionController.ts')
+    const timelineMod = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts')
+
+    // 4a: Same updated_at timestamp (as after DELETE /runs/{id} detach), higher reloadSeq wins over stale override
+    const stalePinned = { key: 'as_1', updated_at: '2026-12-19T00:00:00Z', target: { kind: 'workflow_run', run_id: 'wr_a' } }
+    const freshDetached = { key: 'as_1', updated_at: '2026-12-19T00:00:00Z', target: { kind: 'none' } }
+    assert.deepEqual(
+      ctrl.resolveActiveSessionRecord({
+        activeKey: 'as_1',
+        sessions: [freshDetached],
+        reloadSeq: 1,
+        override: { session: stalePinned, afterReloadSeq: 1 },
+      })?.target,
+      stalePinned.target,
+    )
+    assert.deepEqual(
+      ctrl.resolveActiveSessionRecord({
+        activeKey: 'as_1',
+        sessions: [freshDetached],
+        reloadSeq: 2,
+        override: { session: stalePinned, afterReloadSeq: 1 },
+      })?.target,
+      freshDetached.target,
+    )
+
+    // 5b: registerPromptChatHandler helper only reuses none session when empty (0 exchanges AND 0 message_count)
+    assert.equal(
+      timelineMod.shouldReuseSessionForPromptChat({
+        sessionReady: true, activeKey: 'as_1', busy: false,
+        sessionTarget: { kind: 'none' }, requestedTarget: { kind: 'image' },
+        exchangeCount: 0, messageCount: 0,
+      }),
+      true,
+    )
+    assert.equal(
+      timelineMod.shouldReuseSessionForPromptChat({
+        sessionReady: true, activeKey: 'as_1', busy: false,
+        sessionTarget: { kind: 'none' }, requestedTarget: { kind: 'image' },
+        exchangeCount: 1, messageCount: 0,
+      }),
+      false,
+    )
+    assert.equal(
+      timelineMod.shouldReuseSessionForPromptChat({
+        sessionReady: true, activeKey: 'as_1', busy: false,
+        sessionTarget: { kind: 'none' }, requestedTarget: { kind: 'image' },
+        exchangeCount: 0, messageCount: 2,
+      }),
+      false,
+    )
+    assert.equal(
+      timelineMod.shouldReuseSessionForPromptChat({
+        sessionReady: true, activeKey: 'as_1', busy: false,
+        sessionTarget: { kind: 'image' }, requestedTarget: { kind: 'image' },
+        exchangeCount: 2, messageCount: 2,
+      }),
+      true,
+    )
+    assert.equal(
+      timelineMod.shouldReuseSessionForPromptChat({
+        sessionReady: false, activeKey: 'as_1', busy: false,
+        sessionTarget: { kind: 'none' }, requestedTarget: { kind: 'image' },
+        exchangeCount: 0, messageCount: 0,
+      }),
+      false,
     )
   })
 
@@ -1911,6 +2129,84 @@ describe('v0.14 PR 2: Global Sessions, SessionTarget, Working Target Pill, and T
     assert.equal(openedRun?.opts?.auto, true)
   })
 
+  test('Finding #2a & #5a: createOpenDraftFromRoot delegates to StageBridge openDraft on workflow workspace and WorkflowStart materialization triggers auto-pin', async () => {
+    const { StageBridge, buildStageSnapshot } = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
+    const rootMod = await vite.ssrLoadModule('/src/features/workflow/RootWorkflowAgent.tsx')
+    const rec = await vite.ssrLoadModule('/src/features/workflow/agent/agentReconcile.ts')
+
+    // 1. On workflow workspace, createOpenDraftFromRoot routes through live StageBridge openDraft (flushing prevRunId & bumping draftGen)
+    const bridge = new StageBridge()
+    useStore.setState({ workspace: 'workflow', wfRun: makeRun({ id: 'wr_prev' }), wfDraft: null })
+    let delegated = null
+    const stageBinding = {
+      editor: { topic: '', workflow: makeWf() },
+      runId: 'wr_prev',
+      apply: async next => next,
+      openRun: () => {},
+      openDraft: (wf, opts) => { delegated = { wf, opts } },
+      run: () => {},
+    }
+    const unreg = bridge.register({
+      kind: 'workflow_run',
+      stageKey: 'wr_prev',
+      getBinding: () => stageBinding,
+      getSelection: () => ({ selected: '', clearSelection: () => {} }),
+      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_run', stageKey: 'wr_prev', binding: stageBinding, selected: '' }),
+    })
+    const openDraftFromRoot = rootMod.createOpenDraftFromRoot(bridge, 100)
+    const draftHex = 'e'.repeat(32)
+    await openDraftFromRoot(makeWf({ name: '恢复草稿' }), { draftId: draftHex, topic: '雨夜主题' })
+    assert.equal(delegated?.wf.name, '恢复草稿')
+    assert.equal(delegated?.opts.draftId, draftHex)
+    assert.equal(delegated?.opts.topic, '雨夜主题')
+    unreg()
+    bridge.reset()
+
+    // 2. From image workspace, createOpenDraftFromRoot clears wfRun, sets wfDraft, and switches to workflow
+    useStore.setState({ workspace: 'image', wfRun: makeRun({ id: 'wr_prev' }), wfDraft: null })
+    await openDraftFromRoot(makeWf({ name: '跨页恢复草稿' }), { draftId: draftHex, topic: '晴日主题' })
+    assert.equal(useStore.getState().workspace, 'workflow')
+    assert.equal(useStore.getState().wfRun, null)
+    assert.equal(useStore.getState().wfDraft?.draftId, draftHex)
+    assert.equal(useStore.getState().wfDraft?.topic, '晴日主题')
+    useStore.getState().setWfDraft(null)
+
+    // 3. Materializing a draft from WorkflowStart (target=none) triggers onMaterializedDraft auto-pin with canonical wr_<hex>
+    const blankEditor = { topic: '', workflow: makeWf({ name: '空白' }) }
+    const nextEditor = { topic: '新主题', workflow: makeWf({ name: '新生成草稿' }) }
+    let pinnedDraft = null
+    await rec.reconcileLiveSseTerminal({
+      key: 'as_' + '3'.repeat(32),
+      turnId: 'turn_mat',
+      row: { id: 'turn_mat', user: '建流程', answer: '好了', tools: [], state: 'done', target: { kind: 'none' }, editor: nextEditor },
+      result: { type: 'done', message: '好了', editor: nextEditor },
+      handoff: {
+        id: 'turn_mat',
+        key: 'as_' + '3'.repeat(32),
+        baseToken: { localEditSequence: 0, fingerprint: snapshotFingerprint(blankEditor) },
+        baseEditor: blankEditor,
+        target: { kind: 'none' },
+        matchedStageAtStart: true,
+      },
+      activeKeyRef: { current: 'as_' + '3'.repeat(32) },
+      activeSessionTargetRef: { current: { kind: 'none' } },
+      latestBinding: {
+        current: {
+          editor: blankEditor,
+          localEditSequence: 0,
+          apply: async next => ({ editor: next, draftId: draftHex, token: { localEditSequence: 0, fingerprint: snapshotFingerprint(next) } }),
+          openRun: () => {},
+          run: () => {},
+        },
+      },
+      dispatch: () => {},
+      handledRemoteEditors: { current: new Set() },
+      toast: () => {},
+      onMaterializedDraft: (k, did) => { pinnedDraft = { k, did } },
+    })
+    assert.deepEqual(pinnedDraft, { k: 'as_' + '3'.repeat(32), did: `wr_${draftHex}` })
+  })
+
   test('new PR 2 Working Target Pill & proposal mismatch copy contains zero banned terms', () => {
     const samples = [
       AGENT_COPY.agent.context.targetPrefix,
@@ -1919,6 +2215,7 @@ describe('v0.14 PR 2: Global Sessions, SessionTarget, Working Target Pill, and T
       AGENT_COPY.agent.context.bindCurrent,
       AGENT_COPY.agent.context.restoreDraft,
       AGENT_COPY.agent.context.detached,
+      AGENT_COPY.agent.context.unboundHint,
       AGENT_COPY.agent.context.rebinding,
       AGENT_COPY.agent.context.rebound('深夜拉面馆'),
       AGENT_COPY.agent.context.rebindBusy,

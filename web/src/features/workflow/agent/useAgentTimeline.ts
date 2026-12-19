@@ -143,6 +143,7 @@ interface UseAgentTimelineArgs {
   sessionReady: boolean
   sessionReadyRef: RefObject<boolean>
   activeSessionTargetRef: RefObject<SessionTarget>
+  activeSessionMessageCountRef: RefObject<number>
   open: boolean
   tab: AgentTab
   latestBinding: RefObject<AgentBinding>
@@ -160,6 +161,7 @@ interface UseAgentTimelineArgs {
   triggerOpsSync: () => void
   onSessionUpdated: (session: Partial<AgentSession> & { key: string }) => void
   onSessionDeleted: (key: string, nextActive: AgentSession | null) => void
+  onMaterializedDraft?: (sessionKey: string, draftId: string) => void
   reloadSessions: () => Promise<AgentSession[] | null>
   onHostDisconnected?: () => number
   onTurnSettled?: (turnId: string) => void
@@ -189,12 +191,28 @@ function snapshotCurrentHandoff(
   }
 }
 
+export function shouldReuseSessionForPromptChat(params: {
+  sessionReady: boolean
+  activeKey: string
+  busy: boolean
+  sessionTarget: SessionTarget
+  requestedTarget: SessionTarget
+  exchangeCount: number
+  messageCount: number
+}): boolean {
+  if (!params.sessionReady || !params.activeKey || params.busy) return false
+  const curTarget = normalizeSessionTarget(params.sessionTarget)
+  if (sameSessionTarget(curTarget, params.requestedTarget)) return true
+  return curTarget.kind === 'none' && params.exchangeCount === 0 && params.messageCount === 0
+}
+
 export function useAgentTimeline({
   activeKey,
   activeKeyRef,
   sessionReady,
   sessionReadyRef,
   activeSessionTargetRef,
+  activeSessionMessageCountRef,
   open,
   tab,
   latestBinding,
@@ -212,6 +230,7 @@ export function useAgentTimeline({
   triggerOpsSync,
   onSessionUpdated,
   onSessionDeleted,
+  onMaterializedDraft,
   reloadSessions,
   onHostDisconnected,
   onTurnSettled,
@@ -272,16 +291,20 @@ export function useAgentTimeline({
   }, [activeKey, resetTimelineCursor])
 
   // Single global prompt-chat hook for Composer rewrite (/api/prompt) and inline shot rewrite.
-  // Injects into the active session iff idle and either unpinned or already pinned to the exact target;
+  // Injects into the active session iff idle AND (already attached to the exact target OR empty unpinned);
   // otherwise omits conversation_key so the backend creates/reuses a clean session without hijacking chat.
   useEffect(() => {
     return registerPromptChatHandler((target, finished) => {
       if (!finished) {
-        if (!sessionReadyRef.current || !activeKeyRef.current || selectBusy(stateRef.current)) {
-          return undefined
-        }
-        const curTarget = normalizeSessionTarget(activeSessionTargetRef.current)
-        if (curTarget.kind === 'none' || sameSessionTarget(curTarget, target)) {
+        if (shouldReuseSessionForPromptChat({
+          sessionReady: sessionReadyRef.current,
+          activeKey: activeKeyRef.current,
+          busy: selectBusy(stateRef.current),
+          sessionTarget: activeSessionTargetRef.current,
+          requestedTarget: target,
+          exchangeCount: stateRef.current.exchanges.length,
+          messageCount: activeSessionMessageCountRef.current ?? 0,
+        })) {
           setOpen(true)
           setTab('chat')
           setDrawerOpen(false)
@@ -295,7 +318,7 @@ export function useAgentTimeline({
       return undefined
     })
   }, [
-    activeKeyRef, activeSessionTargetRef, reloadSessions, sessionReadyRef,
+    activeKeyRef, activeSessionMessageCountRef, activeSessionTargetRef, reloadSessions, sessionReadyRef,
     setDrawerOpen, setOpen, setTab, stateRef, triggerTimelineSync,
   ])
 
@@ -444,6 +467,7 @@ export function useAgentTimeline({
               activeSessionTargetRef,
               dispatch,
               handledRemoteEditors,
+              onMaterializedDraft,
             })
           }
           if (!isKeyMounted()) return
@@ -475,6 +499,7 @@ export function useAgentTimeline({
                 dispatch,
                 handledRemoteEditors,
                 preRefreshed: handoff.runId === curRunId ? (refreshed ?? undefined) : undefined,
+                onMaterializedDraft,
               })
             }
           }
@@ -494,7 +519,7 @@ export function useAgentTimeline({
     }
   }, [
     activeKey, activeKeyRef, activeSessionTargetRef, dispatch, enqueueReconcile,
-    handledRemoteEditors, latestBinding, onTurnSettled, operationRef, reloadSessions,
+    handledRemoteEditors, latestBinding, onMaterializedDraft, onTurnSettled, operationRef, reloadSessions,
     sessionReady, setUnread, shownRef, stateRef, toast, triggerOpsSync, turnHandoffsRef,
   ])
 
@@ -522,8 +547,8 @@ export function useAgentTimeline({
 
   const sseEnabled = !!activeKey && sessionReady
 
-  // Always subscribe to global exchange SSE so `session_updated` & `session_deleted` keep
-  // the session list and active target synchronized in real time across tabs and runs.
+  // Always subscribe to global exchange SSE so `session_updated`, `session_deleted`, and
+  // non-active session `running` transitions keep the session drawer accurate in real time.
   useStudioEvent('exchange', frame => {
     const payload = frame.data
     if (payload.phase === 'session_updated') {
@@ -533,6 +558,15 @@ export function useAgentTimeline({
     if (payload.phase === 'session_deleted') {
       onSessionDeleted(payload.session_key, payload.next_active ?? null)
       return
+    }
+
+    if (payload.phase === 'started' && !payload.exchange?.background) {
+      onSessionUpdated({ key: payload.session_key, running: true })
+    } else if (
+      (payload.phase === 'done' || payload.phase === 'error' || payload.phase === 'stopped')
+      && !payload.exchange?.background
+    ) {
+      onSessionUpdated({ key: payload.session_key, running: false })
     }
 
     if (!sessionReadyRef.current) return
@@ -780,6 +814,7 @@ export function useAgentTimeline({
       dispatch,
       handledRemoteEditors,
       toast,
+      onMaterializedDraft,
     }))
   }, true)
 

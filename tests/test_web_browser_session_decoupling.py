@@ -278,3 +278,100 @@ def test_cross_run_safety_session_a_never_mutates_run_b_canvas():
             wait.until(EC.visibility_of_element_located(
                 (By.CSS_SELECTOR, ".agent-log .proposal footer[data-controls='pending'] button.primary"),
             ))
+
+
+def test_synced_catchup_and_case2_host_disconnected_inplace_upgrade():
+    """Verifies seq-based `phase: 'synced'` SSE catch-up reloads timeline cleanly without
+    clobbering live UI draft input, and upgrades a Case-2 `host_disconnected` stub in-place to `done`."""
+    from draw_studio.workflows import copilot
+
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+        sess = rt.harness_store.create_session(target_kind="image")
+        session_key = sess["key"]
+        copilot._remember(rt.root, session_key, {
+            "id": "turn_keep_1",
+            "user": "保留在界面上的旧消息",
+            "answer": "旧回复还在",
+            "tools": [],
+            "state": "done",
+            "origin": "studio",
+            "target": {"kind": "image", "run_id": None, "draft_id": None},
+        })
+        copilot._remember(rt.root, session_key, {
+            "id": "turn_case2_drop",
+            "user": "离线续传问题",
+            "answer": "",
+            "tools": [{"name": "studio_read_context", "ok": True}],
+            "state": "error",
+            "origin": "studio",
+            "error_code": "host_disconnected",
+            "error_reason": "mid_turn_disconnect",
+            "target": {"kind": "image", "run_id": None, "draft_id": None},
+        })
+
+        driver.set_window_size(1440, 900)
+        driver.get(url)
+        driver.execute_script("sessionStorage.setItem('colabreel.activeSession', arguments[0])", session_key)
+        driver.get(url + "/?assistant=open")
+        wait = WebDriverWait(driver, 15)
+
+        # 1. Verify initial persisted history & Case-2 disconnect recovery notice render cleanly
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "保留在界面上的旧消息"))
+        err_el = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-exchange .agent-error")))
+        assert "回复中途连接中断，助手端已恢复" in err_el.text
+
+        # 2. Type unsent composer draft so we prove `phase: synced` does not clobber live input
+        box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        box.send_keys("我还没发完的草稿")
+        assert box.get_attribute("value") == "我还没发完的草稿"
+
+        # 3. Upgrade Case-2 stub in-place to `done`, append newly synced offline turn, and emit `phase: synced` SSE
+        copilot._write_recent_exchanges(rt.root, session_key, [
+            {
+                "id": "turn_keep_1",
+                "user": "保留在界面上的旧消息",
+                "answer": "旧回复还在",
+                "tools": [],
+                "state": "done",
+                "origin": "studio",
+                "target": {"kind": "image", "run_id": None, "draft_id": None},
+            },
+            {
+                "id": "turn_case2_drop",
+                "user": "离线续传问题",
+                "answer": "断线后在宿主机完成的完整回复",
+                "tools": [{"name": "studio_read_context", "ok": True}],
+                "state": "done",
+                "origin": "studio",
+                "target": {"kind": "image", "run_id": None, "draft_id": None},
+            },
+            {
+                "id": "turn_synced_new",
+                "user": "离线新增回合",
+                "answer": "离线新增结果",
+                "tools": [],
+                "state": "done",
+                "origin": "goal",
+                "target": {"kind": "image", "run_id": None, "draft_id": None},
+            },
+        ])
+        rt.events.publish(
+            "exchange",
+            {
+                "session_key": session_key,
+                "phase": "synced",
+                "added_count": 1,
+                "upgraded_ids": ["turn_case2_drop"],
+                "in_progress": False,
+            },
+            key=session_key,
+        )
+
+        # 4. Assert Case-2 stub upgraded in-place, new synced turn rendered, and live composer draft preserved!
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "断线后在宿主机完成的完整回复"))
+        wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "离线新增结果"))
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-exchange .agent-error")))
+        assert "保留在界面上的旧消息" in driver.find_element(By.CSS_SELECTOR, ".agent-log").text
+        assert driver.find_element(By.CSS_SELECTOR, ".agent-compose textarea").get_attribute("value") == "我还没发完的草稿"
+        assert len(driver.find_elements(By.CSS_SELECTOR, ".agent-exchange")) == 3
+

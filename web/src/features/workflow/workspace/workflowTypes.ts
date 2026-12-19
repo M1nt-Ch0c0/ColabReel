@@ -7,6 +7,7 @@ export type Selection = ReturnType<typeof useWorkflowSelection>
 export type { OpenRunOptions, PendingRunAction }
 export interface OpenTplOptions {
   draftId?: string
+  topic?: string
   pendingAction?: PendingRunAction | null
 }
 export type EditablePrompt = 'keyframe_prompt' | 'video_prompt'

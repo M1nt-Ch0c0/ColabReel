@@ -818,6 +818,7 @@ export function useRunEditor(
   run: WfRun,
   openRun: (id: string, opts?: OpenRunOptions) => void,
   selection: Selection,
+  openDraft?: AgentBinding['openDraft'],
 ) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
@@ -1347,6 +1348,7 @@ export function useRunEditor(
     getRevision,
     getEditorToken,
     openRun,
+    openDraft,
     hasDirtyInlineEdit: () => dirtyInlineRef.current,
     run: runAgent,
     onShotUpdate: shots.receiveOutput,

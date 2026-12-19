@@ -32,12 +32,26 @@ export function useWorkflowNavigation() {
   const committedGen = useRef(0)
   const explicitNavSeq = useRef(0)
   const activeFetchRef = useRef<AbortController | null>(null)
+  const lastLocalDraftIdRef = useRef<string | null>(wfDraft?.draftId ?? null)
 
   const isNavGenCurrent = useCallback((gen: number) => committedGen.current === gen, [])
   const getExplicitNavSeq = useCallback(() => explicitNavSeq.current, [])
   const consumePendingAction = useCallback(() => {
     updateWfDraft(prev => (prev?.pendingAction ? { ...prev, pendingAction: null } : prev))
   }, [updateWfDraft])
+
+  useEffect(() => {
+    if (!wfDraft) {
+      lastLocalDraftIdRef.current = null
+      return
+    }
+    if (wfDraft.draftId !== lastLocalDraftIdRef.current) {
+      lastLocalDraftIdRef.current = wfDraft.draftId
+      const gen = ++committedGen.current
+      setDraftGen(gen)
+      workflowLink()
+    }
+  }, [wfDraft])
 
   const openTpl = useCallback(async (d: WfDef, withAgent = false, opts?: OpenTplOptions) => {
     if (!opts?.draftId) explicitNavSeq.current++
@@ -50,6 +64,7 @@ export function useWorkflowNavigation() {
     const gen = ++committedGen.current
     const normalized = normalizeWorkflowDef(d)
     const draftId = opts?.draftId || requestId()
+    lastLocalDraftIdRef.current = draftId
     selection.select('')
     if (withAgent) selection.setAgentOpen(true)
     setRun(null)
@@ -57,7 +72,7 @@ export function useWorkflowNavigation() {
     setWfDraft({
       draftId,
       workflow: normalized,
-      topic: normalized.default_topic || '',
+      topic: opts?.topic ?? normalized.default_topic ?? '',
       pendingAction: opts?.pendingAction ?? null,
     })
     setLibrary(false)
