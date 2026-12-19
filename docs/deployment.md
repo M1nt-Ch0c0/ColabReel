@@ -77,7 +77,7 @@ dsh web
 | `QP_PORT` | `8787` | 监听端口 |
 | `QP_DSH_ENABLED` | `1` | 是否启用宿主机助手端反向 WebSocket 桥接 |
 | `QP_DSH_BRIDGE_TOKEN` | 自动生成 | 可选；覆盖 `$QP_ROOT/private/dsh-bridge.json` 中的配对码 |
-| `QP_IDLE_SECONDS` | `600` | 默认空闲自动释放秒数（页面可调 5–60 分钟，或设为永不超期） |
+| `QP_IDLE_SECONDS` | `600` | 本次进程和登录新申请实例的空闲释放秒数。可调 5–60 分钟或关闭。重启前及借用的实例需手动释放 |
 | `QP_TRASH_DAYS` | `7` | 回收站自动清理保留天数 |
 
 ## GitHub 自动发布（维护者）

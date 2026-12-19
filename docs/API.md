@@ -85,6 +85,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | `current` | 最早开始且仍在运行的任务，空闲时为 `null` |
 | `running` | 所有运行任务，分别报告 `runtime_endpoint`、阶段和进度 |
 | `releasing_endpoints` | 正在单独释放的端点列表 |
+| `managed_endpoints` | 工作台在当前进程、当前登录下获得分配凭据的端点。只有这些实例有空闲自动释放权限 |
 | `queue` | 排队中的任务数组（持久化在 `out/queue.json`，服务重启后自动恢复） |
 | `history` | 最近 10 个已结束的任务（持久化在 `out/queue.json`） |
 | `logs`, `log_seq` | 新增日志行、最新日志序号 |
@@ -263,7 +264,8 @@ H="Authorization: Bearer $QP_TOKEN"
 
 ```json
 {
-  "id": "j12345007", "status": "queued|running|done|error|canceled",
+  "id": "j12345007", "task_id": "j12345007", "attempt_number": 1,
+  "status": "queued|running|done|error|canceled",
   "mode": "image", "model": "qwen-2.1-bf16", "workflow": null, "gpu": "A100",
   "width": 1024, "height": 1024, "steps": 30, "seed": 1234567,
   "prompt": "前 160 字…", "created_at": 0, "started_at": 0, "finished_at": 0,
@@ -272,7 +274,9 @@ H="Authorization: Bearer $QP_TOKEN"
   "round_id": "007", "error": ""
 }
 ```
-`progress` 来自 Colab 端 tqdm 进度条（已处理 ANSI 转义与 `\r` 实时刷新），可能是 `null`。
+`progress` 来自当前任务的进度事件，也兼容旧版 tqdm 文本。无进度时为 `null`。绑定设备后，`runtime_ownership` 为 `managed` 或 `borrowed`，前者还记录 `allocation_id`。历史记录中的归属不授予释放权限。
+
+`task_id` 标识一次创作意图，`id` 标识一次尝试。重试生成新 `id`，保留原 `task_id`，设置 `retry_of` 并增加 `attempt_number`。若错误带有 `outcome_unknown=true`，先按原任务编号检查队列与作品库。要求用户明确确认后再重试。晚到的作品可以把原记录恢复为完成。
 
 ### 队列和运行时
 
@@ -444,9 +448,14 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/workflows/runs/{run_id}/cancel` | 取消运行中的工作流 |
 | POST | `/api/workflows/runs/{run_id}/steps/{step_id}/retry` | 重试指定步骤及其下游（`single_step: true` 仅重跑该步） |
 | POST | `/api/workflows/runs/{run_id}/steps/{step_id}/adoption` | 按 `shot_id` 采用同类历史作品，传 `round_id`、`if_output_version` 与可选的 `if_revision`。显式 `round_id=null` 取消采用。版本冲突返回 409 |
-| PATCH / POST | `/api/workflows/runs/{run_id}/steps/{step_id}/output` | 人工编辑步骤输出（支持 `output` 补丁或带字段版本校验的 `shot_edits`，两者互斥） |
+| POST | `/api/workflows/runs/{run_id}/steps/{step_id}/review` | 传 `if_review_version` 明确将完整旧分镜用于新输入。采用本身不会启动生成，过期请求返回 409 |
+| PATCH / POST | `/api/workflows/runs/{run_id}/steps/{step_id}/output` | 提交非空 `output` 补丁，建议同时传 `if_revision` 和 `if_output_version`。单独提交 `shot_edits` 时按镜头代次和字段版本核对。两种请求互斥 |
 | POST | `/api/workflows/runs/{run_id}/assets` | 上传运行内图片素材（PNG/JPEG/WebP，≤12 MiB；12–16 MiB 返回 `400 invalid_argument`，超过 16 MiB 返回 `413 payload_too_large`） |
 | GET / DELETE | `/api/workflows/runs/{run_id}/assets/{filename}` | 读取原图或 `?thumb=1` 缩略图，或删除素材 |
+
+`step_states` 中的 `input_version`、`output_version` 对应上次提交的有效输入与产出。`stale=true` 表示旧产出仅供参考，`invalidated_by` 标识原因。完整且上游已就绪的旧分镜会带 `review_version`。带 `source_shot_id` 的产出按原镜头关联，重排时不要按位置覆盖。用 `pending_adoptions` 查找当前部分结果中尚未显示的选择。
+
+`/start`、`/resume`、`/retry` 均支持 `if_revision` 和 `clear_checkpoint`。步骤的 `error_code=job_outcome_unknown` 时，先用 `unconfirmed_job_id` 查原任务。普通继续会重新核对，`clear_checkpoint=true` 可丢弃生成断点并重新生成，可能产生额外消耗。仍有任务执行或排队时不能清除断点。
 
 `GET /api/workflows` 的 `step_catalog` 为每种节点返回 `input_ports` 和 `template_fields`。`input_ports` 以配置字段名为键，值包含允许的 `source_types`、表示多输入的 `multiple` 和端口生效条件 `active_when`。`null` 表示始终生效，`{field, equals}` 判断配置字段是否匹配，`{field, empty: true}` 判断配置字段是否为空。连线写在消费节点的 `config` 中。单输入填来源节点 ID，断开时写 `""`。多输入（`ref_sources`、`extra_ref_sources`、`clips_from`）填有序的 ID 数组，断开时写 `[]`（旧记录中的标量 `clips_from` 读取时仍兼容）。数组中的顺序决定参考图/片段顺序。画布位置与步骤列表顺序均可自由调整。
 
@@ -468,7 +477,7 @@ H="Authorization: Bearer $QP_TOKEN"
 
 就绪节点并行执行，消费者等待所有上游写入输出。各节点的实时状态在 `run.step_states`，多个节点同时运行时，兼容字段 `current_step_id` 返回其中一个节点。某个节点失败时，其下游保持等待，其他可执行分支可以完成。禁用的节点记为 `skipped`，仍依赖其输出的步骤需要先断开输入或重新启用来源。触发 `pause_after` 后，已开始的分支会先完成，再进入可编辑的暂停状态。继续会使用已提交的输出。重试指定节点会重跑该节点及其传递下游，`single_step=true` 只重跑指定节点。局部重跑要求所选范围以外的上游已完成。单独分支的执行遇到检查点或服务重启时，继续仍遵循原有范围。
 
-`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`ref_sources` 与 `extra_ref_sources` 收集参考图时：`asset_input` 广播全部已绑定素材；`web_asset_fetch` 带 `scene_index` 时按镜头匹配（缺镜轮询），无 `scene_index` 时全局广播；`image_gen` 仅产出单张完整图片时（含无 `scenes_from`、`max_scenes=1`、`scene_index=k` 或单图 `bind_rounds`）广播给全部镜头，多镜产出时严格按 `scene_index` 匹配且不以第 1 镜替补缺镜。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个视频供各镜头共用，多段视频按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。切换模式或临时指定手选片段时，暂停使用的连线仍存于配置。恢复相应模式或清空手选列表后，连线重新参与校验和调度。删除来源节点时也会清除暂停使用的连线。
+`h3_prompt` 与 `video_gen` 在 `config.workflow="ref2va"` 时读取 `video_from`、`extra_ref_sources`，可用作品库的 `video_round_id` 替代 `video_from`。`ref_sources` 与 `extra_ref_sources` 收集参考图时：`asset_input` 广播全部已绑定素材；`web_asset_fetch` 带 `scene_index` 时按镜头匹配（缺镜轮询），无 `scene_index` 时全局广播；`image_gen` 仅产出单张完整图片时（含无 `scenes_from`、`max_scenes=1`、`scene_index=k` 或单图 `bind_rounds`）广播给全部镜头，多镜产出优先匹配 `source_shot_id`，无关联信息的旧记录再按 `scene_index` 匹配。缺失时不以第 1 镜替补。`video_task` 支持 `edit`、`continue`、`motion`。白模模式用第一张参考图提供角色外观，明确选择的上游图片排在关键帧之前。单个完整视频供各镜头共用。多段视频优先匹配镜头身份，旧记录再按 `scene_index` 匹配。缺少相应片段时该步骤报错。H3 提示词步骤会在各镜头的输出里传递视频编号、用途和图片来源。下游参考模式可直接沿用，也可指定新素材。在 `fl2va` 模式下，两个节点也可传递 `last_frame_round_id`。剪辑合成填写了 `clip_round_ids` 时使用手选作品。`video_from`、`extra_ref_sources` 和 `clips_from` 仅在相应模式使用该输入时校验来源和参与调度。切换模式或临时指定手选片段时，暂停使用的连线仍存于配置。恢复相应模式或清空手选列表后，连线重新参与校验和调度。删除来源节点时也会清除暂停使用的连线。
 
 ## 创作助手接口
 
