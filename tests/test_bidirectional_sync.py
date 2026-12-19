@@ -420,6 +420,7 @@ def test_unsaved_draft_continuity_composer_sync_forked_desktop_turns_and_foreign
             comp_key = "cr_" + "c" * 32
             comp_client = "d" * 32
             comp_rev = "e" * 32
+            rt.harness_store.ensure_session(key=comp_key, scope=comp_key, workspace="image", title="灯塔生图")
             sync_res = requests.post(
                 f"{base}/api/workflows/agent/conversations/{comp_key}/composer",
                 headers=headers,
@@ -870,8 +871,10 @@ def test_deleted_draft_or_composer_never_resurrects_and_deleting_session_blocks_
             })
 
             # 2. Synced composer session deleted via HTTP API -> late in-flight host_turn MUST NOT resurrect it.
+            from draw_studio.workflows.composer_sessions import composer_stage_key
             comp_key = "cr_" + "e" * 32
             comp_rev = "f" * 32
+            rt.harness_store.ensure_session(key=comp_key, scope=comp_key, workspace="image", title="待删创作台")
             sync_r = requests.post(
                 f"{base}/api/workflows/agent/conversations/{comp_key}/composer",
                 headers=headers,
@@ -920,12 +923,13 @@ def test_deleted_draft_or_composer_never_resurrects_and_deleting_session_blocks_
             # AND direct ephemeral tool calls fail closed with 409 session_busy instead of writing orphaned state.
             active_comp = "cr_" + "7" * 32
             rev_active = "6" * 32
+            rt.harness_store.ensure_session(key=active_comp, scope=active_comp, workspace="image", title="删除保护中")
             requests.post(
                 f"{base}/api/workflows/agent/conversations/{active_comp}/composer",
                 headers=headers,
                 json={
                     "claim": True,
-                    "client": "b" * 32,
+                    "client": "a" * 32,
                     "workspace": "image",
                     "revision": rev_active,
                     "composer": {"mode": "image", "revision": rev_active, "prompt": "删除保护中"},
@@ -949,6 +953,6 @@ def test_deleted_draft_or_composer_never_resurrects_and_deleting_session_blocks_
                     })
                 assert '"code": "session_busy"' in str(op_exc.value)
 
-            assert read_composer(rt.harness_store, active_comp)["prompt"] == "删除保护中"
+            assert read_composer(rt.harness_store, composer_stage_key("image"))["prompt"] == "删除保护中"
             assert rt.operations.list(active_comp, 20) == []
 

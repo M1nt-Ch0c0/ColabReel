@@ -1326,10 +1326,13 @@ class ToolUpgradeTests(unittest.TestCase):
 
             # 6. Ephemeral ToolBridge stages studio_references patch, normalizes ack without false conflict,
             #    and surfaces structured revision_conflict (with references_updated=True) when draft changed mid-call.
+            from draw_studio.workflows.composer_sessions import composer_stage_key
             sid = "cr_" + "f" * 32
+            img_stage = composer_stage_key("image")
+            vid_stage = composer_stage_key("video")
             snap = {"mode": "image", "prompt": "cat", "engine": "comfyui", "comfy": {"sampler": "euler"},
                     "has_image": False, "chain": False, "mask_id": mask["mask_id"], "revision": "f" * 32}
-            sync_composer(runtime.harness_store, sid, "cli-1", "f" * 32, "image", snap, claim=True)
+            sync_composer(runtime.harness_store, img_stage, "cli-1", "f" * 32, "image", snap, claim=True)
             bridge = ToolBridge(runtime=runtime)
             ephemeral_res = bridge.handle("/tool", {
                 "session_id": sid, "name": "studio_references",
@@ -1337,17 +1340,17 @@ class ToolUpgradeTests(unittest.TestCase):
             })
             self.assertEqual(ephemeral_res.get("delivery"), "pending_browser")
             self.assertTrue(ephemeral_res["composer_patch"]["changes"]["has_image"])
-            polled = sync_composer(runtime.harness_store, sid, "cli-1", "f" * 32, "image", None)
+            polled = sync_composer(runtime.harness_store, img_stage, "cli-1", "f" * 32, "image", None)
             new_rev = polled["patch"]["revision"]
             # Browser acks new_rev with normalized snapshot (mask_id omitted) -> zero false conflict!
             ack_snap = {"mode": "image", "prompt": "cat", "engine": "comfyui", "comfy": {"sampler": "euler"},
                         "has_image": True, "chain": False, "revision": new_rev}
-            self.assertEqual(sync_composer(runtime.harness_store, sid, "cli-1", new_rev, "image", ack_snap), {})
+            self.assertEqual(sync_composer(runtime.harness_store, img_stage, "cli-1", new_rev, "image", ack_snap), {})
 
             # Concurrent browser edit during ephemeral studio_references surfaces structured conflict instead of silent drop.
             sid2 = "cr_" + "2" * 32
             snap2 = {"mode": "image", "prompt": "v1", "has_image": False, "chain": False, "revision": "2" * 32}
-            sync_composer(runtime.harness_store, sid2, "cli-1", "2" * 32, "image", snap2, claim=True)
+            sync_composer(runtime.harness_store, img_stage, "cli-1", "2" * 32, "image", snap2, claim=True)
             from draw_studio.workflows import agent_bridge as bridge_mod
             orig_stage = bridge_mod.stage_composer
 
@@ -1365,8 +1368,9 @@ class ToolUpgradeTests(unittest.TestCase):
 
             # Video fl2va last-slot conflict points to has_last_image (not has_image).
             sid3 = "cr_" + "4" * 32
+            runtime.harness_store.ensure_session(key=sid3, scope=sid3, workspace="video")
             vsnap = {"mode": "video", "workflow": "fl2va", "prompt": "v1", "has_image": False, "has_last_image": False, "revision": "4" * 32}
-            sync_composer(runtime.harness_store, sid3, "cli-1", "4" * 32, "video", vsnap, claim=True)
+            sync_composer(runtime.harness_store, vid_stage, "cli-1", "4" * 32, "video", vsnap, claim=True)
 
             def race_last(store, key, patch):
                 sync_composer(store, key, "cli-1", "5" * 32, "video", {**vsnap, "prompt": "v2", "revision": "5" * 32})

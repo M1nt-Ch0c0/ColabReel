@@ -360,7 +360,11 @@ def test_edits_and_composer_patches_survive_disconnect_after_worker_finishes(tmp
         assert rt.workflows.get_run(run["id"])["topic"] == "断流竞态不丢失主题"
 
         # 2. Composer patch (both with and without composer_client): closing before `done` preserves patch in sync_composer.
+        from draw_studio.workflows.composer_sessions import composer_stage_key
+        img_stage = composer_stage_key("image")
         for idx, client_id in enumerate(("a" * 32, "")):
+            with rt.harness_store.transaction() as db:
+                db.execute("DELETE FROM agent_composers WHERE key = ?", (img_stage,))
             scope = f"cr_{str(idx + 2) * 32}"
             rev0 = f"{idx + 4}" * 32
             composer_ctx = {"mode": "image", "revision": rev0, "prompt": "旧提示词"}
@@ -371,13 +375,15 @@ def test_edits_and_composer_patches_survive_disconnect_after_worker_finishes(tmp
             comp_editor.composer_client = client_id
             asyncio.run(drop_after_worker_done(comp_editor, "EDIT_COMPOSER", None, scope, f"{idx + 6}" * 32))
             sync_client = client_id or ("9" * 32)
-            synced = sync_composer(rt.harness_store, scope, sync_client, rev0, "image", composer_ctx, claim=True)
+            synced = sync_composer(rt.harness_store, img_stage, sync_client, rev0, "image", composer_ctx, claim=True)
             assert "patch" in synced, synced
             assert synced["patch"]["changes"]["prompt"] == "雨夜霓虹"
             assert synced["patch"]["changes"]["width"] == 768
-            assert sync_composer(rt.harness_store, scope, sync_client, synced["patch"]["revision"], "image") == {}
+            assert sync_composer(rt.harness_store, img_stage, sync_client, synced["patch"]["revision"], "image") == {}
 
         # 3. Connected browser client receives composer_patch_revision and acknowledges it cleanly with zero duplicate delivery.
+        with rt.harness_store.transaction() as db:
+            db.execute("DELETE FROM agent_composers WHERE key = ?", (img_stage,))
         scope_ok = "cr_" + "8" * 32
         client_ok = "b" * 32
         rev_ok = "c" * 32
@@ -397,6 +403,6 @@ def test_edits_and_composer_patches_survive_disconnect_after_worker_finishes(tmp
         assert done_ev["composer_patch"]["changes"]["prompt"] == "雨夜霓虹"
         staged_rev = done_ev.get("composer_patch_revision")
         assert isinstance(staged_rev, str) and len(staged_rev) == 32
-        assert sync_composer(rt.harness_store, scope_ok, client_ok, staged_rev, "image") == {}
+        assert sync_composer(rt.harness_store, img_stage, client_ok, staged_rev, "image") == {}
 
 

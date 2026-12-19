@@ -408,10 +408,10 @@ class HarnessRuntimeTests(unittest.TestCase):
 
         remember(0, first, other)
         remember(1, first)
-        for n in range(2, 25):
+        for n in range(2, copilot.RECENT_EXCHANGES_CAP + 1):
             remember(n)
         self.assertEqual({p.name for p in folder.iterdir()}, {first.id})
-        remember(25)
+        remember(copilot.RECENT_EXCHANGES_CAP + 1)
         self.assertEqual(list(folder.iterdir()), [])
 
     def test_ephemeral_bridge_call_and_clean_daemon_shutdown(self):
@@ -672,7 +672,7 @@ class ShotPersistenceTests(unittest.TestCase):
         with self.store.transaction() as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")},
-                             {"shots", "proposals", "undo_records", "tool_telemetry", "masks", "operations", "operation_items", "agent_sessions", "agent_composers", "agent_settings"})
+                             {"shots", "proposals", "undo_records", "tool_telemetry", "masks", "operations", "operation_items", "agent_sessions", "agent_composers", "agent_settings", "pending_dsh_forgets"})
             self.assertEqual([row[0] for row in db.execute("SELECT shot_id FROM shots ORDER BY seq")], [shot["shot_id"] for shot in shots])
         proposal = self.proposal(shots[:1])
         self.runtime.shutdown()

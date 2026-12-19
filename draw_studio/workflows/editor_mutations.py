@@ -622,8 +622,10 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
         composer = copy.deepcopy(editor_tools.composer)
         composer_patch = copy.deepcopy(editor_tools.composer_patch)
         editor_snap = copy.deepcopy(editor_tools.editor)
+        deleted_run_id = getattr(editor_tools, "deleted_run_id", None)
     refs = runtime.studio.refs_report()
-    compute = {"held_gpus": editor_tools._held_gpu_sessions()} if workspace == "workflow" else {}
+    held_gpus = editor_tools._held_gpu_sessions()
+    target = editor_tools.current_target() if hasattr(editor_tools, "current_target") else {"kind": "none"}
     view = editor_tools._view(run)
     steps = view["workflow"]["steps"]
     selected = next((step for step in steps if step["id"] == selected_id), None)
@@ -634,17 +636,10 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
             merged_composer.pop("comfy", None)
         if "mask_id" in composer_changes and composer_changes["mask_id"] is None:
             merged_composer.pop("has_local_mask", None)
-    return {
-        **compute,
-        "workspace": workspace,
-        "run_id": run_id,
-        "draft_id": editor_tools._resolve_draft_id(),
-        "selected_step": selected_id or None,
-        "selected_shot": selected_shot,
-        "selected_node": {k: selected.get(k) for k in ("id", "name", "type")} if selected else None,
-        "revision": editor_revision(run or editor_snap),
-        "agent_settings": creative._agent_settings(runtime),
-        "workflow": {
+    workflow_summary = (
+        None
+        if workspace in ("image", "video") or (deleted_run_id and not steps)
+        else {
             "name": view["workflow"]["name"],
             "description": view["workflow"].get("description", ""),
             "topic": view["topic"],
@@ -653,7 +648,20 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
             "step_count": len(steps),
             "steps": [{"id": s["id"], "type": s["type"], "name": s.get("name", ""), "enabled": bool(s.get("enabled", True))} for s in steps],
             "variable_names": sorted((view["workflow"].get("variables") or {}).keys()),
-        },
+        }
+    )
+    payload: dict[str, Any] = {
+        "held_gpus": held_gpus,
+        "target": target,
+        "workspace": workspace,
+        "run_id": run_id,
+        "draft_id": editor_tools._resolve_draft_id(),
+        "selected_step": selected_id or None,
+        "selected_shot": selected_shot,
+        "selected_node": {k: selected.get(k) for k in ("id", "name", "type")} if selected else None,
+        "revision": editor_revision(run or editor_snap),
+        "agent_settings": creative._agent_settings(runtime),
+        "workflow": workflow_summary,
         "composer": merged_composer,
         "references": {
             "image_count": len(refs.get("items", ())),
@@ -662,6 +670,10 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
             "video": bool(refs.get("video")),
         },
     }
+    if deleted_run_id:
+        payload["deleted_run_id"] = deleted_run_id
+        payload["hint"] = f"原绑定的工作流运行 {deleted_run_id} 已删除，当前会话已解绑目标；可调用 studio_list_runs 查看其他运行或用 studio_create_draft 新建草稿。"
+    return payload
 
 
 def manage_template(editor_tools: Any, args: dict) -> dict:
@@ -680,6 +692,7 @@ def manage_template(editor_tools: Any, args: dict) -> dict:
         return {"deleted": identifier}
     if op != "save":
         raise ValueError("模板操作无效")
+    editor_tools._require_workflow()
     with editor_tools.lock:
         wf = copy.deepcopy(editor_tools.editor["workflow"])
     if "name" in args:
@@ -754,6 +767,9 @@ def _promote_draft_run(
         editor_tools.mark_refresh_library()
         if editor_tools.run_id is None and editor_tools.promoted_run_id is None:
             editor_tools.run_id = editor_tools.promoted_run_id = rid
+            editor_tools.target_kind = "workflow_run"
+            editor_tools.target_id = rid
+            editor_tools.deleted_run_id = None
             editor_tools.editor, editor_tools.original, editor_tools.revision = snap, copy.deepcopy(snap), new_rev
             editor_tools._editor_gen += 1
             editor_tools._persisted_gen = editor_tools._editor_gen
@@ -1053,6 +1069,14 @@ def rewrite_prompt_tool(editor_tools: Any, args: dict) -> dict:
     target = args.get("target", "shots" if workspace == "workflow" else "composer")
     data = {key: value for key, value in args.items() if key not in ("target", "run_id", "step_id")}
     if target == "composer":
+        if composer is None and workspace in ("image", "video"):
+            from .composer_sessions import composer_stage_key, read_composer
+
+            store = getattr(editor_tools.runtime, "harness_store", None)
+            if store is not None:
+                stage_snap = read_composer(store, composer_stage_key(workspace))
+                if isinstance(stage_snap, dict) and stage_snap.get("mode") == workspace:
+                    composer = copy.deepcopy(stage_snap)
         if workspace not in ("image", "video") or composer is None or {"run_id", "step_id"} & args.keys():
             raise invalid_argument("改写创作台提示词需要图片或视频草稿，并省略工作流编号", "target", hint="用 studio_read_context 查看当前草稿")
         staged = composer_patch["changes"] if composer_patch and composer_patch.get("workspace") == workspace else {}

@@ -537,12 +537,17 @@ class WebTests(unittest.TestCase):
                     break
                 time.sleep(.05)
             self.assertEqual(run["status"], "done", run["error"])
-            board, motion = history(run_key)
+            # Background workflow steps strictly isolate to background=1 session(s) and never pollute interactive chat.
+            self.assertEqual(history(run_key), [])
+            self.assertEqual(history(rid), [])
+            bg_sessions = [s for s in self.s.harness_store.list_sessions(scope=rid) if s["background"]]
+            self.assertEqual(len(bg_sessions), 1)
+            bg_key = bg_sessions[0]["key"]
+            board, motion = history(bg_key)
             self.assertIn('"scenes"', board["instructions"])
             self.assertEqual(json.loads(board["answer"])["scenes"][0]["keyframe_prompt"], "空舞台的全景")
             self.assertEqual(run["step_states"]["motion"]["output"]["items"][0]["video_prompt"], motion["answer"])
-            self.assertEqual(history(rid), [])
-            self.assertEqual(len(host.session_history[run_key]), 4)
+            self.assertEqual(len(host.session_history[bg_key]), 4)
             self.req("POST", "/api/prompt", json={**body, "conversation_key": run_key}, expected=400)
 
     def test_timeline_keeps_polling_until_the_shot_proposal_is_saved(self):

@@ -87,6 +87,9 @@ class EditorTools:
         self.revision, self.workspace, self.selected_shot = revision, workspace, selected_shot
         self.composer, self.composer_client, self.run_request = composer, "", None
         self.lease, self.session_scope, self.edit_save_outcome = None, None, None
+        self.target_kind: str | None = None
+        self.target_id: str | None = None
+        self.deleted_run_id: str | None = None
         self._editor_gen = self._persisted_gen = self._refresh_run_seq = self._refresh_library_seq = 0
         self.calls: list[str] = []
         self.proposal_ids: list[str] = []
@@ -98,6 +101,28 @@ class EditorTools:
         self._managed_lifecycle: tuple[str, dict] | None = None
         self.cancel, self.writing_only, self.model = None, False, ""
         self.lock, self._mutation_lock = threading.RLock(), threading.RLock()
+
+    def current_target(self) -> dict[str, str]:
+        from .harness_store import session_target_dict
+
+        with self.lock:
+            workspace = self.workspace
+            run_id = self.run_id
+            target_kind = self.target_kind
+            target_id = self.target_id
+            deleted_run_id = self.deleted_run_id
+        if workspace in ("image", "video"):
+            return {"kind": workspace}
+        if run_id and RUN_ID_RE.fullmatch(run_id):
+            return {"kind": "workflow_run", "run_id": run_id}
+        if deleted_run_id or target_kind == "none":
+            return {"kind": "none"}
+        if target_kind == "workflow_draft" and target_id:
+            return session_target_dict("workflow_draft", target_id)
+        draft_hex = self._resolve_draft_id()
+        if draft_hex:
+            return session_target_dict("workflow_draft", f"wr_{draft_hex}")
+        return {"kind": "none"}
 
     def mark_refresh_run(self) -> None:
         with self.lock:
@@ -177,16 +202,18 @@ class EditorTools:
                 cfg["gpu"] = held_gpus[0]
                 cfg["gpu_pool"] = held_gpus
 
-    def _context(self, run):
+    def _context(self, run, *, explicit_run: bool = False):
         states = (run or {}).get("step_states", {})
         stages = {
             key: {"status": state.get("status"), "error": str(state.get("error") or "")[:500]}
             for key, state in states.items()
         }
         with self.lock:
-            selected, selected_shot = self.selected, self.selected_shot
+            is_other = explicit_run and run is not None and run.get("id") != self.run_id
+            selected = "" if is_other else self.selected
+            selected_shot = None if is_other else self.selected_shot
             editor_snap = copy.deepcopy(self.editor)
-            view_src = run if run is not None and self.editor == self.original else editor_snap
+            view_src = run if (is_other or (run is not None and self.editor == self.original)) else editor_snap
         output = states.get(selected, {}).get("output")
         view = copy.deepcopy(editor_value(view_src))
         for step in view["steps"]:
@@ -396,6 +423,12 @@ class EditorTools:
             if name not in ("studio_read_workflow", "studio_edit_workflow", "studio_request_run"):
                 return self._creative(name, args, run)
             if name == "studio_read_workflow":
+                if "run_id" in args:
+                    rid = self._target_run(args)
+                    target_run = self.runtime.workflows.get_run(rid)
+                    if not target_run:
+                        raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
+                    return self._context(target_run, explicit_run=True)
                 self._require_workflow()
                 return self._context(run)
             self._require_workflow()
@@ -478,6 +511,12 @@ class EditorTools:
         if name == "studio_create_draft":
             return create_draft_run(self, args)
         if name == "studio_validate_workflow":
+            if "run_id" in args:
+                rid = self._target_run(args)
+                target_run = engine.get_run(rid)
+                if not target_run:
+                    raise HarnessError("not_found", details={"reason": "run_not_found", "run_id": rid})
+                return validate_workflow(runtime, rid, target_run["workflow"])
             self._require_workflow()
             return self._validate(self._view(run)["workflow"])
         if name == "studio_manage_run_assets":
