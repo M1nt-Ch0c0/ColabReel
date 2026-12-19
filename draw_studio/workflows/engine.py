@@ -461,18 +461,21 @@ class WorkflowEngine:
         self._notify_run(run_id, snap)
         return snap
 
-    def update_step_output(self, run_id: str, step_id: str, output_patch: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(output_patch, dict):
-            raise ValueError("output 必须是对象")
+    def update_step_output(
+        self, run_id: str, step_id: str, output_patch: dict[str, Any], *,
+        if_revision: str | None = None, if_output_version: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(output_patch, dict) or not output_patch:
+            raise ValueError("output 必须是非空对象")
         with self._lock:
             if self._active_run_id == run_id:
                 raise StateConflict("工作流正在运行，请先暂停再修改步骤输出")
             run = self._read_run_locked(run_id)
             if not run:
                 raise RunNotFound("运行记录不存在")
-            stamped = apply_step_output_patch(
-                run, step_id, output_patch
-            )
+            if if_revision is not None:
+                self._check_revision_locked(run_id, run, if_revision)
+            stamped = apply_step_output_patch(run, step_id, output_patch, if_output_version=if_output_version)
             self._append_log_locked(run, f"人工已编辑步骤「{step_id}」的输出")
             self._write_run_locked(run)
             if stamped:

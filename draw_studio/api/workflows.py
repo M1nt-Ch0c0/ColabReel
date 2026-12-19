@@ -1347,7 +1347,10 @@ def save_output(
         edits = [row.model_dump() for row in body.shot_edits]
         return apply_shot_edits(s, run_id=run_id, step_id=step_id, patches=edits, record_undo=False)
     try:
-        return {"ok": True, "run": _public_run(s.workflows.update_step_output(run_id, step_id, body.output))}
+        run = s.workflows.update_step_output(
+            run_id, step_id, body.output, if_revision=body.if_revision, if_output_version=body.if_output_version,
+        )
+        return {"ok": True, "run": _public_run(run)}
     except RunNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
 

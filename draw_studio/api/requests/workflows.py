@@ -250,7 +250,9 @@ class RetryStepInput(StrictRequest):
 
 
 class OutputPatchInput(StrictRequest):
-    output: dict[str, Any]
+    output: dict[str, Any] = Field(min_length=1)
+    if_revision: str | None = None
+    if_output_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
 class ShotEditsInput(StrictRequest):

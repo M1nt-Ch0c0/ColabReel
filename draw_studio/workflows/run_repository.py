@@ -417,6 +417,13 @@ def apply_review_choice(run: dict, step_id: str, *, if_review_version: str) -> N
                    error="", pause_reason=reason)
 
 
+def _check_output_version(state: dict, expected: str) -> str:
+    current = state.get("output_version")
+    if not current or current != expected:
+        raise HarnessError("revision_conflict", details={"current_output_version": current})
+    return current
+
+
 def apply_scene_choice(
     run: dict, step_id: str, shot_id: str, asset: dict | None, *, if_output_version: str,
 ) -> None:
@@ -425,9 +432,7 @@ def apply_scene_choice(
     if not step or step["type"] not in {"image_gen", "video_gen"}:
         raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": step_id})
     state = run["step_states"][step_id]
-    previous_version = state.get("output_version")
-    if not previous_version or previous_version != if_output_version:
-        raise HarnessError("revision_conflict", details={"current_output_version": previous_version})
+    previous_version = _check_output_version(state, if_output_version)
     out = state.get("output") or {}
     items = out.get("items") or []
     matched = [row for row in items if isinstance(row, dict) and row.get("source_shot_id") == shot_id]
@@ -467,10 +472,13 @@ def apply_step_output_patch(
     run: dict[str, Any],
     step_id: str,
     output_patch: dict[str, Any],
+    *, if_output_version: str | None = None,
 ) -> bool:
     if step_id not in run.get("step_states", {}):
         raise ValueError(f"未找到步骤：{step_id}")
     ss = run["step_states"][step_id]
+    if if_output_version is not None:
+        _check_output_version(ss, if_output_version)
     cur_out = dict(ss.get("output") or {})
     step = next(step for step in run["workflow"]["steps"] if step["id"] == step_id)
     previous_version = content_version(cur_out)

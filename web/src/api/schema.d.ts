@@ -4328,6 +4328,10 @@ export interface components {
             output: {
                 [key: string]: unknown;
             };
+            /** If Revision */
+            if_revision?: string | null;
+            /** If Output Version */
+            if_output_version?: string | null;
         };
         /** ParseModelLinkInput */
         ParseModelLinkInput: {

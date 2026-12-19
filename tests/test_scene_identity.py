@@ -377,3 +377,41 @@ def test_checkpoint_matches_published_0141_without_coupling_to_gpu_policy(mode, 
     assert scene_job_fingerprint(payload, [b"input"], b"tail") == legacy
     assert scene_job_fingerprint(payload, [b"changed"], b"tail") != legacy
     assert scene_job_fingerprint(dict(payload, seed=13), [b"input"], b"tail") != legacy
+
+
+def test_whole_output_writer_can_compare_against_both_shot_edits_and_input_changes(tmp_path):
+    import requests
+    from draw_studio.application import create_app
+    from draw_studio.workflows.shot_service import apply_shot_edits
+    from tests.http_fixture import serving
+
+    with local_runtime(tmp_path) as rt, serving(create_app(services=rt)) as origin, requests.Session() as http:
+        http.trust_env = False
+        http.headers["Authorization"] = "Bearer fixture-token"
+        rid = story(rt)["id"]
+        url = origin + "/api/workflows/runs/" + rid
+        save = url + "/steps/script/output"
+        before = http.get(url, timeout=5).json()["run"]
+        version = before["step_states"]["script"]["output_version"]
+        first = rows(before, "script")[0]
+        apply_shot_edits(rt, run_id=rid, step_id="script", patches=[{
+            "shot_id": first["shot_id"], "field": "keyframe_prompt", "generation": first["generation"],
+            "expected_version": first["field_versions"]["keyframe_prompt"], "value": "keep artist changes",
+        }])
+        stale = http.patch(save, json={"output": {"scenes": rows(before, "script")},
+                                       "if_output_version": version}, timeout=5)
+        assert stale.status_code == 409 and stale.json()["code"] == "revision_conflict"
+        actual = http.get(url, timeout=5).json()["run"]
+        current = actual["step_states"]["script"]["output_version"]
+        assert stale.json()["details"]["current_output_version"] == current
+        assert rows(actual, "script")[0]["keyframe_prompt"] == "keep artist changes"
+
+        body = {"output": {"style_bible": "sunset"}, "if_output_version": current,
+                "if_revision": actual["editor_revision"]}
+        accepted = http.post(save, json=body, timeout=5)
+        assert accepted.status_code == 200, accepted.text
+        updated = accepted.json()["run"]
+        body["if_output_version"] = updated["step_states"]["script"]["output_version"]
+        rt.workflows.update_run_config(rid, {"topic": "another scene"})
+        assert http.post(save, json=body, timeout=5).status_code == 409
+        assert rt.workflows.get_run(rid)["step_states"]["script"]["stale"]
