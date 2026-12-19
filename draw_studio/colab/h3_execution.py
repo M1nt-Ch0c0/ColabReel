@@ -11,8 +11,10 @@ import struct
 import tempfile
 
 if __package__:
+    from .model_registry import DEFAULT_VIDEO_REPO
     from .memory_planner import collect_storage_bytes
 else:
+    from model_registry import DEFAULT_VIDEO_REPO
     from memory_planner import collect_storage_bytes
 
 
@@ -597,7 +599,7 @@ def bind_checkpoint_pages(module, folder):
         return False
 
 
-DEFAULT_H3_REPO = "MiniMaxAI/MiniMax-H3"
+DEFAULT_H3_REPO = DEFAULT_VIDEO_REPO
 
 
 def disk_origin(module, role, repo=DEFAULT_H3_REPO):

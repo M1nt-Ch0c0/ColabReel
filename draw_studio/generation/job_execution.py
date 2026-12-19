@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..colab.h3_telemetry import append_event as _default_append_event, calibration, eta_rate, summarize
-from ..colab.model_registry import resolve_video_repo
+from ..colab.model_registry import resolve_video_repo, runtime_profile
 from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..media import image_thumbnail
@@ -557,11 +557,11 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         studio.log(f"上传执行脚本与任务 {job['id']} 到 {session.endpoint}…")
         upload(studio.worker_path, "content/colab_worker.py")
         engine = p.get("engine", "diffusers")
-        for module_path in studio._worker_modules(p["mode"], engine):
+        for module_path in studio._worker_modules(p["mode"], engine, model=p.get("model")):
             upload(module_path, "content/" + module_path.name)
 
         remote = dict(p, job_id=job["id"], gpu=session.accelerator, runtime_endpoint=session.endpoint)
-        if p["mode"] == "video":
+        if runtime_profile(p["mode"], p.get("model"), engine=engine).planner == "h3_v2":
             try:
                 remote["_h3_history"] = calibration(studio.root / "out" / "telemetry" / "h3")
             except (OSError, ValueError, TypeError, KeyError):

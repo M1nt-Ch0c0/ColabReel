@@ -16,7 +16,8 @@ import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
 import { ResizeHandle } from '../../ui/ResizeHandle'
 import { HeldSession } from '../../ui/HeldSession'
 import { ComfyFields } from '../../ui/ComfyFields'
-import { FramePresets, SamplingFields, SizePresets, VideoModes, videoWindowSeconds } from '../../ui/GenerationFields'
+import { DEFAULT_VIDEO, switchVideoModel, videoProfile, videoWindowSeconds } from '../../lib/videoProfile'
+import { FramePresets, SamplingFields, SizePresets, VideoModes } from '../../ui/GenerationFields'
 import { NamePrompt } from '../../ui/NamePrompt'
 import { AutoOffloadBadge, OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
@@ -82,7 +83,8 @@ export function Composer() {
   const closeHist = useCallback(() => setHistOpen(false), [])
   useDismissiblePopover(histOpen, closeHist, { triggerRef: histBtnRef, contentRef: histPopRef })
 
-  const videoModelLabel = cfg?.video_models?.find(m => m.id === draft.videoModel)?.label || draft.videoModel || 'MiniMax-H3'
+  const profile = videoProfile(draft.videoModel, cfg?.video_models)
+  const videoModelLabel = profile.label
   const model = video ? videoModelLabel : draft.engine === 'comfyui' ? draft.comfyTemplate :
     cfg?.image_models.find(m => m.id === draft.model)?.label || draft.model || '选择模型'
   const promptLimit = lim?.prompt_max ?? 12000
@@ -150,7 +152,7 @@ export function Composer() {
       const r = await api.presets.save({
         name, mode: video ? 'video' : 'image', gpu: draft.gpu, width: draft.width, height: draft.height,
         steps: draft.steps, cfg: draft.cfg, loras: draft.loras.filter(l => l.repo_id),
-        ...(video ? { model: draft.videoModel || 'minimax-h3', workflow: draft.workflow, video_task: videoTask, num_frames: draft.frames, offload_mode: draft.offload, h3_precision: draft.precision } : draft.engine === 'comfyui' ? {
+        ...(video ? { model: draft.videoModel || DEFAULT_VIDEO.id, workflow: draft.workflow, video_task: videoTask, num_frames: draft.frames, offload_mode: draft.offload, ...(profile.supportsQuantization ? { h3_precision: draft.precision } : {}) } : draft.engine === 'comfyui' ? {
           engine: draft.engine, comfy: comfyPayload(draft),
         } : { engine: draft.engine, model: draft.model }),
       })
@@ -257,11 +259,11 @@ export function Composer() {
               <button className="iconbtn" title="恢复为随机" onClick={() => patch({ seed: '-1' })}><RefreshCw size={15} /></button>
             </div>
           </Field>
-          {video && <OffloadField kind="video" mode={draft.offload} precision={draft.precision || 'bf16'}
+          {video && profile.supportsQuantization && <OffloadField kind="video" mode={draft.offload} precision={draft.precision || 'bf16'}
             onChange={precision => patch({ offload: 'auto', precision })} />}
         </section>
 
-        <LoraField target={{ mode: video ? 'video' : 'image', model: video ? (draft.videoModel || 'minimax-h3') : draft.model, engine: draft.engine, comfy: comfyPayload(draft) }}
+        <LoraField target={{ mode: video ? 'video' : 'image', model: video ? (draft.videoModel || DEFAULT_VIDEO.id) : draft.model, engine: draft.engine, comfy: comfyPayload(draft) }}
           value={draft.loras} onChange={loras => patch({ loras })} onBlockedChange={setLoraBlocked} />
 
         <section className="block">
@@ -269,7 +271,7 @@ export function Composer() {
           <GpuPicker />
         </section>
 
-        {(video || draft.engine !== 'comfyui') && <AutoOffloadBadge />}
+        {(video ? profile.supportsQuantization : draft.engine !== 'comfyui') && <AutoOffloadBadge />}
       </div>
 
       <footer className="go-bar">
@@ -542,14 +544,14 @@ function VideoMode({ ref }: { ref: React.Ref<HTMLElement> }) {
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
   const cfg = useStore(s => s.cfg)
-  const modelLabel = cfg?.video_models?.find(m => m.id === draft.videoModel)?.label || draft.videoModel || 'MiniMax-H3'
+  const profile = videoProfile(draft.videoModel, cfg?.video_models)
   return (
     <section ref={ref} tabIndex={-1} className="block video-mode" aria-labelledby="video-mode-title">
       <header className="block-h">
         <h2 id="video-mode-title"><Clapperboard size={16} />视频工作流</h2>
-        <small>{modelLabel} · 24 fps</small>
+        <small>{profile.label} · {profile.alignment.fps} fps</small>
       </header>
-      <VideoModes options={cfg?.video_workflows ?? []} value={draft.workflow} change={workflow => patch({ workflow })} />
+      <VideoModes options={(cfg?.video_workflows ?? []).filter(w => profile.workflows.includes(w.id))} value={draft.workflow} change={workflow => patch({ workflow })} />
 
       {draft.workflow === 'ref2va' && <fieldset className="video-options">
         <legend>参考用途</legend>
@@ -564,15 +566,19 @@ function VideoMode({ ref }: { ref: React.Ref<HTMLElement> }) {
 
       <Field label="视频模型" hint="内置名或 HF 仓库 ID">
         <input type="text" list="video-model-suggest" aria-label="视频模型" value={draft.videoModel || ''}
-          placeholder="minimax-h3" onChange={e => patch({ videoModel: e.target.value })} />
+          placeholder={DEFAULT_VIDEO.id} onChange={e => {
+            const videoModel = e.target.value
+            const next = videoProfile(videoModel, cfg?.video_models)
+            patch({ videoModel, ...switchVideoModel(next, draft.workflow, draft.frames) })
+          }} />
         <datalist id="video-model-suggest">
           {(cfg?.video_models ?? []).map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
         </datalist>
       </Field>
 
-      <FramePresets value={draft.frames} change={frames => patch({ frames })} hint={draft.workflow === 'ref2va' && draft.videoTask === 'continue'
+      <FramePresets profile={profile} value={draft.frames} change={frames => patch({ frames })} hint={draft.workflow === 'ref2va' && draft.videoTask === 'continue'
         ? '时长仅指续拍片段。原片和新片段分别保存到作品库。'
-        : '时长为近似值，帧数对齐到 17 × n + 5。'} />
+        : `时长为近似值，帧数对齐到 ${profile.alignment.step} × n + ${profile.alignment.offset}。`} />
     </section>
   )
 }
@@ -581,8 +587,9 @@ function VideoRefBoard() {
   const clip = useStore(s => s.status?.references.video)
   const task = useStore(s => s.draft.videoTask)
   const frames = useStore(s => s.draft.frames)
-  const maxFrames = useStore(s => s.cfg?.limits.frames_max ?? 345)
-  const windowSeconds = videoWindowSeconds(frames, maxFrames)
+  const model = useStore(s => s.draft.videoModel)
+  const models = useStore(s => s.cfg?.video_models)
+  const windowSeconds = videoWindowSeconds(frames, videoProfile(model, models).alignment)
   const maxMB = useStore(s => s.cfg?.limits.video_upload_max_mb ?? 64)
   const open = useStore(s => s.openSheet)
   const busy = useStore(s => s.videoRefBusy)

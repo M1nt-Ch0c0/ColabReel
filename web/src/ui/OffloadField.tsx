@@ -2,6 +2,7 @@ import { ArrowUpRight } from 'lucide-react'
 import { GENERATED_VIDEO_H3_PRECISIONS, GENERATED_VIDEO_OFFLOAD_MODES } from '../api/generatedCatalog'
 import type { Engine, H3Precision, OffloadMode, WfStep } from '../api/types'
 import autoOffloadMark from '../assets/autooffload.svg'
+import { videoProfile } from '../lib/videoProfile'
 import { cx } from '../lib/util'
 import { useStore } from '../store/store'
 import { Toggle } from './Overlay'
@@ -18,7 +19,7 @@ type VideoProps = {
 type Props = { kind: 'image'; engine?: Engine } | ({ kind: 'video' } & VideoProps)
 
 export function workflowUsesAutoOffload(steps: readonly WfStep[]): boolean {
-  return steps.some(step => step.type === 'video_gen' || (step.type === 'image_gen' && step.config?.engine !== 'comfyui'))
+  return steps.some(step => (step.type === 'video_gen' && videoProfile(step.config?.model).supportsQuantization) || (step.type === 'image_gen' && step.config?.engine !== 'comfyui'))
 }
 
 export function AutoOffloadBadge({ className }: { className?: string }) {

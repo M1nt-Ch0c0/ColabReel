@@ -5,9 +5,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..colab.memory_planner import PRECISIONS
+from ..colab.model_registry import H3_TIMING
 from ..generation.catalog import (
     COMFY_CLIP_TYPES, COMFY_SAMPLERS, COMFY_SCHEDULERS, COMFY_TEMPLATES, DEFAULTS, GPUS,
-    IMAGE_MODELS, IMAGE_SIZES, LIMITS, VIDEO_ALIGNED_FRAMES, VIDEO_FPS, VIDEO_FRAME_ALIGN_OFFSET,
+    IMAGE_MODELS, IMAGE_SIZES, LIMITS, VIDEO_FRAME_ALIGNMENT, VIDEO_FPS, VIDEO_FRAME_ALIGN_OFFSET,
     VIDEO_FRAME_ALIGN_STEP, VIDEO_FRAME_PRESETS, VIDEO_H3_PRECISIONS, VIDEO_MODELS,
     VIDEO_OFFLOAD_MODES, VIDEO_WORKFLOWS,
 )
@@ -755,11 +756,7 @@ CATALOG = {
         "video_tasks": [*VIDEO_TASKS, "images"],
         "workflow_video_tasks": list(VIDEO_TASKS),
         "fps": VIDEO_FPS,
-        "frame_alignment": {
-            "formula": "17*n + 5", "step": VIDEO_FRAME_ALIGN_STEP, "offset": VIDEO_FRAME_ALIGN_OFFSET,
-            "fps": VIDEO_FPS, "min": VIDEO_ALIGNED_FRAMES[0], "max": VIDEO_ALIGNED_FRAMES[-1],
-            "valid_values": list(VIDEO_ALIGNED_FRAMES),
-        },
+        "frame_alignment": {"formula": H3_TIMING.formula, **VIDEO_FRAME_ALIGNMENT},
         "frame_presets": VIDEO_FRAME_PRESETS,
         "defaults": DEFAULTS["video"],
     },
@@ -776,7 +773,7 @@ CATALOG = {
         "workflow_steps_max": STEPS_MAX, "edit_ops_max": EDIT_OPS_MAX,
         "video_fps": VIDEO_FPS, "frames_align_step": VIDEO_FRAME_ALIGN_STEP,
         "frames_align_offset": VIDEO_FRAME_ALIGN_OFFSET,
-        "frames_aligned_min": VIDEO_ALIGNED_FRAMES[0], "frames_aligned_max": VIDEO_ALIGNED_FRAMES[-1],
+        "frames_aligned_min": H3_TIMING.first, "frames_aligned_max": H3_TIMING.last,
     },
     "nodes": [_public_step_type(item) for item in STEP_TYPES.values()],
 }

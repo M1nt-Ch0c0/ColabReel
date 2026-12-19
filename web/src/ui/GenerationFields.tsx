@@ -1,8 +1,5 @@
-import {
-  GENERATED_IMAGE_SIZES,
-  GENERATED_VIDEO_FRAME_ALIGNMENT,
-  GENERATED_VIDEO_FRAME_PRESETS,
-} from '../api/generatedCatalog'
+import { GENERATED_IMAGE_SIZES } from '../api/generatedCatalog'
+import { videoWindowSeconds, type VideoProfile } from '../lib/videoProfile'
 import type { Limits, VideoWorkflow, VideoWorkflowInfo } from '../api/types'
 import { cx } from '../lib/util'
 import { Field, Seg, Slider } from './Overlay'
@@ -39,22 +36,6 @@ export const VIDEO_SIZES: readonly SizePreset[] = [
   { label: '1:1', width: 768, height: 768, matchRatio: true },
   { label: '预览', width: 512, height: 768, matchRatio: false },
 ]
-
-export const VIDEO_FPS = GENERATED_VIDEO_FRAME_ALIGNMENT.fps
-
-export function alignVideoFrames(n: number, framesMin: number, framesMax: number): number {
-  const { step, offset } = GENERATED_VIDEO_FRAME_ALIGNMENT
-  const minAligned = offset + step * Math.ceil((framesMin - offset) / step)
-  const maxAligned = offset + step * Math.floor((framesMax - offset) / step)
-  const clamped = Math.min(maxAligned, Math.max(minAligned, Math.round(n)))
-  return Math.min(maxAligned, Math.max(minAligned, offset + step * Math.ceil((clamped - offset) / step)))
-}
-
-export function videoWindowSeconds(frames: number, maxFrames: number): number {
-  const { step, offset, fps } = GENERATED_VIDEO_FRAME_ALIGNMENT
-  const aligned = offset + step * Math.ceil((Math.min(frames, maxFrames) - offset) / step)
-  return aligned / fps
-}
 
 export function resolveActiveSizePresetIndex(presets: readonly SizePreset[], width: number, height: number): number {
   const exactIndex = presets.findIndex(p => width === p.width && height === p.height)
@@ -102,12 +83,12 @@ export function VideoModes({ options, value, change }: {
   return <Seg ariaLabel="视频工作流" value={value} options={options} onChange={change} />
 }
 
-export function FramePresets({ value, change, hint }: { value: number; change: (frames: number) => void; hint?: string }) {
+export function FramePresets({ profile, value, change, hint }: { profile: VideoProfile; value: number; change: (frames: number) => void; hint?: string }) {
   return <fieldset className="video-options">
     <legend><span className="block-h">时长
-      {!GENERATED_VIDEO_FRAME_PRESETS.some(p => p.frames === value) && <small>当前 {value} 帧 · 约 {(value / VIDEO_FPS).toFixed(1)} 秒</small>}
+      {!profile.presets.some(p => p.frames === value) && <small>当前 {value} 帧 · 约 {videoWindowSeconds(value, profile.alignment).toFixed(1)} 秒</small>}
     </span></legend>
-    <div className="video-duration-options">{GENERATED_VIDEO_FRAME_PRESETS.map(p => <button key={p.frames} type="button"
+    <div className="video-duration-options">{profile.presets.map(p => <button key={p.frames} type="button"
       aria-pressed={value === p.frames} onClick={() => change(p.frames)}><span>{p.label}</span><small>{p.frames} 帧</small></button>)}</div>
     {hint && <p className="help">{hint}</p>}
   </fieldset>

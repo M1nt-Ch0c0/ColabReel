@@ -9,6 +9,7 @@ import re
 import time
 from typing import Any
 
+from ..colab.model_registry import DEFAULT_VIDEO_MODEL_ID, H3_TIMING, runtime_profile
 from ..generation.parameters import as_bool, boolean_input, validate_video_model
 from ..generation.video_reference import VIDEO_TASKS
 from .graph import INPUT_FIELDS, SOURCE_TYPES, STEP_ID_RE, TEMPLATE_FIELDS, VAR_RE, WorkflowGraph, active_port, input_ports
@@ -147,7 +148,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "video_round_id": "",
             "video_task": "edit",
             "last_frame_round_id": "",
-            "num_frames": 124,
+            "num_frames": H3_TIMING.default,
             "instruction": "保持画面风格与角色外观严格一致，加入自然镜头运动与真实环境音效。",
         },
     },
@@ -163,7 +164,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "prompts_from": "",
             "extra_ref_sources": [],
             "scene_index": None,
-            "model": "minimax-h3",
+            "model": DEFAULT_VIDEO_MODEL_ID,
             "workflow": "fl2va",
             "video_from": "",
             "video_round_id": "",
@@ -179,7 +180,7 @@ STEP_CATALOG: list[dict[str, Any]] = [
             "poll_all_proxies": False,
             "width": 1280,
             "height": 768,
-            "num_frames": 124,
+            "num_frames": H3_TIMING.default,
             "h3_precision": "bf16",
             "steps": 30,
             "cfg": 5.0,
@@ -309,7 +310,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "keyframe_from": "keyframes",
                     "extra_ref_sources": [],
                     "workflow": "fl2va",
-                    "num_frames": 124,
+                    "num_frames": H3_TIMING.default,
                     "instruction": "结合关键帧构图与分镜动作，生成专业电影运镜与沉浸式环境音效。",
                 },
             },
@@ -331,7 +332,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "poll_all_proxies": False,
                     "width": 1280,
                     "height": 768,
-                    "num_frames": 124,
+                    "num_frames": H3_TIMING.default,
                     "steps": 30,
                     "cfg": 5.0,
                     "offload_mode": "auto",
@@ -420,7 +421,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "keyframe_from": "keyframes",
                     "extra_ref_sources": [],
                     "workflow": "fl2va",
-                    "num_frames": 124,
+                    "num_frames": H3_TIMING.default,
                     "instruction": "突出电影感镜头推进与细腻的环境声景。",
                 },
             },
@@ -442,7 +443,7 @@ BUILTIN_WORKFLOWS: list[dict[str, Any]] = [
                     "poll_all_proxies": False,
                     "width": 1280,
                     "height": 768,
-                    "num_frames": 124,
+                    "num_frames": H3_TIMING.default,
                     "steps": 30,
                     "cfg": 5.0,
                     "offload_mode": "auto",
@@ -606,6 +607,19 @@ LEGACY_ROLLBACK_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _step_defaults(stype: str, catalog: dict, supplied: dict) -> dict:
+    defaults = catalog["default_config"]
+    if stype != "video_gen":
+        return defaults
+    profile = runtime_profile("video", supplied.get("model"))
+    assert profile.timing is not None
+    current = {**defaults, "workflow": profile.workflow(None, preferred=defaults["workflow"]),
+               "num_frames": profile.timing.default}
+    if not profile.precisions:
+        current.pop("h3_precision", None)
+    return current
+
+
 def upgrade_stored_workflow(workflow: dict) -> dict:
     """Repair old form values in memory, preserving run IDs, outputs and timestamps."""
     steps = workflow.get("steps")
@@ -622,9 +636,10 @@ def upgrade_stored_workflow(workflow: dict) -> dict:
             step.setdefault("name", cat["label"])
             step.setdefault("enabled", True)
             step.setdefault("pause_after", False)
-            _align_options(step["type"], cfg, cat["default_config"])
-            for key in cat["default_config"].keys() - cfg.keys():
-                cfg[key] = copy.deepcopy(cat["default_config"][key])
+            defaults = _step_defaults(step["type"], cat, cfg)
+            _align_options(step["type"], cfg, defaults)
+            for key in defaults.keys() - cfg.keys():
+                cfg[key] = copy.deepcopy(defaults[key])
             if step["type"] in ("image_gen", "h3_prompt", "video_gen"):
                 try:
                     cfg["scene_index"] = normalize_scene_index(cfg.get("scene_index"))
@@ -669,12 +684,12 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
     if not STEP_ID_RE.fullmatch(sid):
         raise ValueError(f"步骤 ID 无效：{sid}")
     name = str(raw.get("name") or cat["label"]).strip()[:80] or cat["label"]
-    cfg = copy.deepcopy(cat["default_config"])
-    if isinstance(raw.get("config"), dict):
-        supplied = dict(raw["config"])
-        _align_options(stype, supplied, cat["default_config"])
-        cfg.update(supplied)
-    for key, default in cat["default_config"].items():
+    supplied = dict(raw["config"]) if isinstance(raw.get("config"), dict) else {}
+    defaults = _step_defaults(stype, cat, supplied)
+    cfg = copy.deepcopy(defaults)
+    _align_options(stype, supplied, defaults)
+    cfg.update(supplied)
+    for key, default in defaults.items():
         if isinstance(default, bool):
             cfg[key] = as_bool(cfg[key], key)
     if stype in ("image_gen", "h3_prompt", "video_gen"):
@@ -686,6 +701,10 @@ def _normalize_step(raw: Any, idx: int) -> dict[str, Any]:
         cfg.pop("scene_lock", None)
     if stype == "video_gen":
         cfg["model"] = validate_video_model(cfg.get("model"))
+        profile = runtime_profile("video", cfg["model"])
+        cfg["workflow"] = profile.workflow(cfg.get("workflow"))
+        if not profile.precisions:
+            cfg.pop("h3_precision", None)
         cfg["auto_chain"] = normalize_auto_chain(cfg.get("auto_chain"))
     if stype in ("image_gen", "video_gen"):
         if not isinstance(cfg["runtime_endpoint"], str):

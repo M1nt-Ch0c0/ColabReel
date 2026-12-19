@@ -7,8 +7,8 @@ from pathlib import Path
 import re
 from threading import Event
 
-from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
-from ..generation.parameters import clamp
+from ..colab.model_registry import H3_TIMING
+from ..generation.catalog import VIDEO_WORKFLOWS
 from ..generation.video_reference import VIDEO_TASKS
 
 H3_SKILL_DIR = Path(__file__).resolve().parent / "prompts" / "h3"
@@ -33,16 +33,15 @@ _LOCALIZED_ALIGN_PREFIX_RE = re.compile(
 
 
 def _h3_timing(num_frames: int) -> tuple[int, float]:
-    frames = int(clamp(num_frames or DEFAULTS["video"]["num_frames"], LIMITS["frames_min"], LIMITS["frames_max"]))
-    frames += (5 - frames) % 17
-    return frames, round(frames / 24.0, 2)
+    frames = H3_TIMING.align(num_frames or H3_TIMING.default)
+    return frames, round(H3_TIMING.duration(frames), 2)
 
 
 def normalize_h3_prompt(
     raw: str,
     *,
     workflow: str = "fl2va",
-    num_frames: int = 124,
+    num_frames: int = H3_TIMING.default,
     has_first_image: bool = True,
     has_last_image: bool = False,
 ) -> str:
@@ -139,7 +138,7 @@ def build_rewrite_prompt(
     mode: str = "image",
     editing: bool = False,
     workflow: str = "t2va",
-    num_frames: int = 124,
+    num_frames: int = H3_TIMING.default,
     attached: list[tuple[str, bytes]] = (),
     eff_refs: int = 0,
     has_last_image: bool = False,

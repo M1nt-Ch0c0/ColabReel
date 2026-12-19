@@ -1,6 +1,6 @@
 """Models, GPU choices, built-in presets, defaults and limits exposed by /api/config."""
 
-from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, DEFAULT_VIDEO_MODEL_ID, catalog_entries
+from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, DEFAULT_VIDEO_MODEL_ID, H3_TIMING, catalog_entries
 
 QUEUE_MAX = 12
 RECENT_MODELS_MAX = 16
@@ -285,52 +285,33 @@ VIDEO_H3_PRECISIONS = [
     {"id": "int8_denoiser", "label": "仅去噪器 INT8", "hint": "手动仅量化去噪器（退出自动规划开关）"},
     {"id": "int8_both", "label": "编码器与去噪器 INT8", "hint": "手动同时量化编码器与去噪器（退出自动规划开关）"},
 ]
-VIDEO_FPS, VIDEO_FRAME_ALIGN_STEP, VIDEO_FRAME_ALIGN_OFFSET = 24, 17, 5
-VIDEO_FRAME_PRESETS = [
-    {"frames": f, "label": label, "duration_s": round(f / VIDEO_FPS, 2)}
-    for f, label in ((124, "5 秒"), (175, "7 秒"), (243, "10 秒"), (345, "14 秒"))
-]
+# Legacy top-level fields describe the default video model. The per-model
+# catalog also carries its own frame set and presets.
+VIDEO_FPS, VIDEO_FRAME_ALIGN_STEP, VIDEO_FRAME_ALIGN_OFFSET = H3_TIMING.fps, H3_TIMING.step, H3_TIMING.offset
+VIDEO_FRAME_PRESETS = H3_TIMING.catalog_presets()
 
 
 LIMITS = {
     "size_min": 512, "size_max": 1536, "size_step": 64,
     "steps_min": 2, "steps_max": 60,
     "cfg_min": 1.0, "cfg_max": 12.0,
-    "frames_min": 120, "frames_max": 345,  # Largest 17*n+5 frame count within 15 seconds at 24 fps.
+    "frames_min": H3_TIMING.minimum, "frames_max": H3_TIMING.maximum,
     "count_max": 4, "loras_max": 4, "lora_scale_max": 2.5, "refs_max": 6,
     "idle_minutes_min": 5, "idle_minutes_max": 60,
     "poll_rounds_min": 1, "poll_rounds_max": 10,
     "prompt_max": 12000, "negative_max": 1200, "upload_max_mb": 12, "video_upload_max_mb": 64,
     "queue_max": QUEUE_MAX,
 }
-VIDEO_ALIGNED_FRAMES: tuple[int, ...] = tuple(
-    f for f in range(LIMITS["frames_min"], LIMITS["frames_max"] + 1)
-    if (f - VIDEO_FRAME_ALIGN_OFFSET) % VIDEO_FRAME_ALIGN_STEP == 0
-)
-
-
-def align_h3_frames(num_frames: int) -> int:
-    """Align frame count upward to the nearest MiniMax-H3 `17*n + 5` value within `[frames_min, frames_max]`."""
-    clamped = max(LIMITS["frames_min"], min(LIMITS["frames_max"], int(num_frames)))
-    return min(LIMITS["frames_max"], clamped + (VIDEO_FRAME_ALIGN_OFFSET - clamped) % VIDEO_FRAME_ALIGN_STEP)
-
-
-def is_h3_frames_aligned(num_frames: object) -> bool:
-    return (
-        type(num_frames) is int
-        and LIMITS["frames_min"] <= num_frames <= LIMITS["frames_max"]
-        and (num_frames - VIDEO_FRAME_ALIGN_OFFSET) % VIDEO_FRAME_ALIGN_STEP == 0
-    )
-
-
-def nearest_h3_frames(num_frames: int) -> tuple[int, int]:
-    """Return `(lower_or_equal, upper_or_equal)` aligned `17*n + 5` frame counts around `num_frames`."""
-    return max((f for f in VIDEO_ALIGNED_FRAMES if f <= num_frames), default=VIDEO_ALIGNED_FRAMES[0]), align_h3_frames(num_frames)
+VIDEO_FRAME_ALIGNMENT = H3_TIMING.alignment()
+VIDEO_ALIGNED_FRAMES = tuple(VIDEO_FRAME_ALIGNMENT["valid_values"])
+align_h3_frames = H3_TIMING.align
+is_h3_frames_aligned = H3_TIMING.accepts
+nearest_h3_frames = H3_TIMING.bracket
 
 
 DEFAULTS = {
     "image": {"width": 768, "height": 1152, "steps": 35, "cfg": 5.0, "model": DEFAULT_IMAGE_MODEL_ID},
-    "video": {"width": 1280, "height": 768, "steps": 30, "cfg": 5.0, "num_frames": 124, "workflow": "t2va", "offload_mode": "auto", "h3_precision": "bf16", "model": DEFAULT_VIDEO_MODEL_ID},
+    "video": {"width": 1280, "height": 768, "steps": 30, "cfg": 5.0, "num_frames": H3_TIMING.default, "workflow": "t2va", "offload_mode": "auto", "h3_precision": "bf16", "model": DEFAULT_VIDEO_MODEL_ID},
     "gpu": "A100",
     "gpu_pool": ["A100"],
     "poll_rounds": 2,

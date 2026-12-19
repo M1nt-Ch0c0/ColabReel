@@ -14,7 +14,8 @@ import uuid
 from pydantic import ValidationError
 
 from ..gallery import Store
-from ..generation.catalog import LIMITS, VIDEO_FPS, align_h3_frames, is_h3_frames_aligned
+from ..colab.model_registry import video_timing
+from ..generation.catalog import LIMITS
 from ..generation.parameters import normalize_loras, validate_video_model
 from ..logs import redact_secrets
 from . import creative_service as creative
@@ -99,7 +100,7 @@ def _parse_timestamp(value: Any, label: str) -> int | None:
     raise ValueError(f"{label} 需要 Unix 时间戳或 ISO 时间")
 
 
-def _config_value(key: str, value: Any, default: Any, *, step_type: str = "", current: Any = None):
+def _config_value(key: str, value: Any, default: Any, *, step_type: str = "", current: Any = None, model: str | None = None):
     if key in SOURCE_TYPES:
         return value
     if key == "scene_index":
@@ -113,7 +114,7 @@ def _config_value(key: str, value: Any, default: Any, *, step_type: str = "", cu
             raise ValueError("model 需要文本")
         return validate_video_model(value)
     if key == "num_frames":
-        return creative.validate_h3_num_frames(_number(value, key, integer=True, bounds=BOUNDS.get(key)), "config.num_frames")
+        return creative.validate_video_frames(_number(value, key, integer=True), "config.num_frames", model=model)
     if type(default) in (int, float):
         return _number(value, key, integer=type(default) is int, bounds=BOUNDS.get(key))
     if default is not None and type(value) is not type(default):
@@ -272,8 +273,9 @@ def apply_operation(editor: dict, op: dict) -> None:
                 *(f"config.{k}" for k in unknown),
                 hint=hint,
             )
+        selected = cfg.get("model", step["config"].get("model")) if step["type"] == "video_gen" else None
         changes = {
-            key: _config_value(key, value, allowed[key], step_type=step["type"], current=step["config"].get(key))
+            key: _config_value(key, value, allowed[key], step_type=step["type"], current=step["config"].get(key), model=selected)
             for key, value in cfg.items()
         }
         step["config"] = creative.merge_spec(step["config"], changes)
@@ -360,11 +362,12 @@ def validate_workflow(runtime: Any, run_id: str | None, workflow: dict) -> dict:
                 issues.append({"code": "media_invalid", "step_id": step["id"], "field": "asset_files"})
         if step["type"] in ("h3_prompt", "video_gen") and "num_frames" in config:
             nf = config.get("num_frames")
-            if not is_h3_frames_aligned(nf):
-                aligned = align_h3_frames(nf) if isinstance(nf, int) and not isinstance(nf, bool) else 124
+            timing = video_timing(config.get("model") if step["type"] == "video_gen" else None)
+            if not timing.accepts(nf):
+                aligned = timing.align(nf) if type(nf) is int else timing.default
                 issues.append({
                     "code": "num_frames_unaligned", "step_id": step["id"], "field": "num_frames",
-                    "num_frames": nf, "aligned_frames": aligned, "aligned_duration_s": round(aligned / VIDEO_FPS, 2),
+                    "num_frames": nf, "aligned_frames": aligned, "aligned_duration_s": round(aligned / timing.fps, 2),
                 })
         if step["type"] == "image_gen" and config.get("scene_index") is None:
             scenes_src = str(config.get("scenes_from") or "").strip()

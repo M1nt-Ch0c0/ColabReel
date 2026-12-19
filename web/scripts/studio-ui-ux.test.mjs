@@ -823,3 +823,24 @@ describe('audit non-assistant frontend hardening', () => {
     assert.notEqual(byCodeFallback.text, agentCopyMod.errorCopy('internal_error').text)
   })
 })
+
+describe('per-model video timing', () => {
+  test('selecting another video model changes duration, allowed inputs and precision', async () => {
+    const { videoProfile, switchVideoModel, videoWindowSeconds } = await vite.ssrLoadModule('/src/lib/videoProfile.ts')
+    const preview = {
+      id: 'preview-12', label: 'Preview', repo: 'test/preview', default_frames: 13,
+      workflows: ['t2va'], precisions: [],
+      frame_alignment: { min: 5, max: 29, fps: 12, step: 4, offset: 1, valid_values: [5, 9, 13, 17, 21, 25, 29] },
+      frame_presets: [{ frames: 13, label: '1 秒', duration_s: 1.08 }],
+    }
+    const profile = videoProfile('test/preview', [preview])
+    assert.equal(profile.label, 'Preview')
+    assert.equal(profile.alignment.fps, 12)
+    assert.equal(videoWindowSeconds(14, profile.alignment), 17 / 12)
+    assert.deepEqual(profile.presets, preview.frame_presets)
+    assert.deepEqual(switchVideoModel(profile, 'ref2va', 124), { workflow: 't2va', frames: 13 })
+    assert.deepEqual(switchVideoModel(profile, 't2va', 21), { workflow: 't2va', frames: 21 })
+    assert.equal(profile.supportsQuantization, false)
+    assert.equal(videoProfile('owner/custom-h3').alignment.fps, 24)
+  })
+})

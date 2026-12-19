@@ -13,11 +13,12 @@ else:
 
 
 GIB = 1024 ** 3
-PRECISIONS = ("bf16", "int8_encoder", "int8_denoiser", "int8_both", "auto_int8")
+PRECISIONS = model_registry.H3_VIDEO.precisions
+_TIMING = model_registry.H3_TIMING
 _H3_SPEC = model_registry.MODEL_SPECS_BY_ID[model_registry.DEFAULT_VIDEO_MODEL_ID]
-_H3_QUERY_WIDTH = _H3_SPEC.query_width or 5376
-_H3_ATTN_WIDTH = _H3_SPEC.attention_width or 7168
-_H3_FFN_WIDTH = _H3_SPEC.ffn_width or 14336
+_H3_QUERY_WIDTH = _H3_SPEC.required_width("query_width")
+_H3_ATTN_WIDTH = _H3_SPEC.required_width("attention_width")
+_H3_FFN_WIDTH = _H3_SPEC.required_width("ffn_width")
 
 
 def collect_storage_bytes(module, *, recurse=True, device=None):
@@ -122,9 +123,9 @@ class H3Shape:
             raise ValueError("参考视频几何或帧率无效")
 
     def features(self) -> dict:
-        aligned = self.frames + (5 - self.frames) % 17
+        aligned = _TIMING.round_up(self.frames)
         rows = (self.width // 32) * (self.height // 32)
-        latent_frames = (aligned - 5) // 17 * 5 + 2
+        latent_frames = (aligned - _TIMING.offset) // _TIMING.step * 5 + 2
         visual = reference = 0
         media = 0.0
         for w, h in self.images:
@@ -135,15 +136,15 @@ class H3Shape:
             media += max(w * h, grid * 1024) * 6 / GIB
         if self.video:
             w, h, count, fps = self.video
-            effective = min(aligned, max(1, round(count * 24 / fps)))
+            effective = min(aligned, max(1, round(count * _TIMING.fps / fps)))
             # Released H3 caps the conditioning canvas area independently per video.
             scale = min(768 / min(w, h), math.sqrt((768 * 1344) / (w * h)))
             ref_rows = max(1, round(w * scale / 32)) * max(1, round(h * scale / 32))
-            visual += math.ceil(effective / 24) * ref_rows
-            reference += (max(0, math.ceil((effective - 5) / 17)) * 5 + 2) * ref_rows
+            visual += math.ceil(effective / _TIMING.fps) * ref_rows
+            reference += (max(0, math.ceil((effective - _TIMING.offset) / _TIMING.step)) * 5 + 2) * ref_rows
             media += (count * w * h * 6 + effective * ref_rows * 1024 * 6) / GIB
         enc = max(1, self.text + visual)
-        audio_rows = math.ceil(aligned / 24 * 80) * (2 if self.video else 1)
+        audio_rows = math.ceil(aligned / _TIMING.fps * 80) * (2 if self.video else 1)
         return dict(frames=aligned, evaluations=max(1, self.steps - 1), enc=enc, den=latent_frames * rows + reference + enc + audio_rows,
                     media_gib=round(media, 3))
 
@@ -357,7 +358,7 @@ def choose_plan(shape: H3Shape, hw: Resources, *, mode="auto", precision="bf16",
     base_step = .45 + block_count * (projection_flops / (hw.gemm_tflops * 1e12)
                                     + attention_flops / (hw.attention_tflops * 1e12))
     encode = 2. + (enc / 1000) ** 1.3
-    output = 1. + features["frames"] / 24
+    output = 1. + features["frames"] / _TIMING.fps
     av = 4 + (shape.width * shape.height / (1280 * 768)) * 4.5 + features["media_gib"] * .6
     chunks = []
     for chunk in (0, 16384, 8192, 4096):

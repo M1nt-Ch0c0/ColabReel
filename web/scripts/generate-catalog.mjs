@@ -10,10 +10,7 @@ import json
 from draw_studio.generation.catalog import (
     IMAGE_MODELS,
     IMAGE_SIZES,
-    VIDEO_ALIGNED_FRAMES,
-    VIDEO_FPS,
-    VIDEO_FRAME_ALIGN_OFFSET,
-    VIDEO_FRAME_ALIGN_STEP,
+    VIDEO_FRAME_ALIGNMENT,
     VIDEO_FRAME_PRESETS,
     VIDEO_H3_PRECISIONS,
     VIDEO_MODELS,
@@ -44,14 +41,7 @@ payload = {
     "video_offload_modes": VIDEO_OFFLOAD_MODES,
     "video_h3_precisions": VIDEO_H3_PRECISIONS,
     "video_frame_presets": VIDEO_FRAME_PRESETS,
-    "video_frame_alignment": {
-        "fps": VIDEO_FPS,
-        "step": VIDEO_FRAME_ALIGN_STEP,
-        "offset": VIDEO_FRAME_ALIGN_OFFSET,
-        "min": VIDEO_ALIGNED_FRAMES[0],
-        "max": VIDEO_ALIGNED_FRAMES[-1],
-        "valid_values": list(VIDEO_ALIGNED_FRAMES),
-    },
+    "video_frame_alignment": VIDEO_FRAME_ALIGNMENT,
 }
 print(json.dumps(payload, ensure_ascii=False, indent=2))
 `

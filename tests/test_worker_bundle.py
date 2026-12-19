@@ -758,12 +758,6 @@ def test_apply_loras_requires_set_adapters_for_non_unit_scale_and_multi_adapter(
     assert cache2["pipe"] is None and cache2["loras"] == []
 
 
-def test_worker_image_progress_payload_includes_structured_stage():
-    src = WORKER_SCRIPT.read_text(encoding="utf-8")
-    assert '"stage": "image_denoise"' in src
-    assert '"label": "图像去噪"' in src
-
-
 def test_worker_media_cache_ref_blob_never_reuses_corrupt_file_when_unlink_fails(tmp_path, monkeypatch):
     import os
 

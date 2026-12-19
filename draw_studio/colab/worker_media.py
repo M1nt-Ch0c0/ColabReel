@@ -12,6 +12,11 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .model_registry import H3_TIMING
+else:
+    from model_registry import H3_TIMING
+
 
 def valid_sha256_hex(value: Any) -> str:
     s = str(value or "").strip().lower()
@@ -156,7 +161,7 @@ def save_video_with_audio(
     audio: Any,
     sample_rate: int | None,
     out_path: Path,
-    fps: int = 24,
+    fps: int,
 ) -> None:
     # 1. Preferred: diffusers built-in encode_video (handles video + synchronized audio)
     try:
@@ -241,16 +246,16 @@ def h3_video_reference(path: Path, continuation_frames: int, audio_rate: int):
         clip.sample_rate = audio_rate if blocks else None
 
     if continuation_frames:
-        aligned = continuation_frames + (5 - continuation_frames) % 17
+        aligned = H3_TIMING.round_up(continuation_frames)
         # Use the same frame boundaries as Diffusers, even for fractional or low source rates.
-        slots = np.floor(np.arange(len(clip.frames) + 1) * (24 / clip.fps) + 0.5).astype(np.int64)
+        slots = np.floor(np.arange(len(clip.frames) + 1) * (H3_TIMING.fps / clip.fps) + 0.5).astype(np.int64)
         start = int(slots[-1]) - aligned
         if start > 0:
             indices = np.searchsorted(slots, np.arange(start, start + aligned), side="right") - 1
             clip.frames = clip.frames[indices]
-            clip.fps = 24.0
+            clip.fps = float(H3_TIMING.fps)
             if clip.audio is not None:
-                clip.audio = clip.audio[..., round(start * clip.sample_rate / 24) :]
+                clip.audio = clip.audio[..., round(start * clip.sample_rate / H3_TIMING.fps) :]
                 if not clip.audio.shape[-1]:
                     clip.audio = None
                     clip.sample_rate = None

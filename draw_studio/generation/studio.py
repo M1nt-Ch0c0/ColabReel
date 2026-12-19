@@ -380,8 +380,8 @@ class Studio:
 
     # ── worker bundle & telemetry ─────────────────────────────────────
 
-    def _worker_modules(self, mode: str | None = None, engine: str = "diffusers") -> list[Path]:
-        return worker_bundle.worker_modules(self.worker_path, mode, engine)
+    def _worker_modules(self, mode: str | None = None, engine: str = "diffusers", *, model: str | None = None) -> list[Path]:
+        return worker_bundle.worker_modules(self.worker_path, mode, engine, model=model)
 
     def _worker_rev(self) -> str:
         return worker_bundle.worker_rev(self.worker_path, worker_bundle.all_worker_modules(self.worker_path))

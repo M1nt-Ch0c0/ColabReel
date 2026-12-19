@@ -2,6 +2,7 @@ import { useCallback, useId, useState } from 'react'
 import type { ComfyPreset, Lora, WfRun, WfStep } from '../../api/types'
 import { videoOffloadMode } from '../../api/types'
 import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_PLACEHOLDER, DIFFUSERS_NODE_GUIDE } from '../../lib/modelHint'
+import { DEFAULT_VIDEO, switchVideoModel, videoProfile } from '../../lib/videoProfile'
 import { cx, rid } from '../../lib/util'
 import { comfyDraftFields, comfyPayload, useStore } from '../../store/store'
 import { ComfyFields } from '../../ui/ComfyFields'
@@ -165,8 +166,10 @@ function ImageModel({ config, patch }: FieldProps) {
 }
 
 function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_prompt' | 'video_gen' }) {
-  const modes = useStore(s => s.cfg?.video_workflows || [])
-  const videoModels = useStore(s => s.cfg?.video_models || [])
+  const videoModels = useStore(s => s.cfg?.video_models)
+  const profile = videoProfile(type === 'video_gen' ? config.model : undefined, videoModels)
+  const available = useStore(s => s.cfg?.video_workflows)
+  const modes = available?.filter(w => profile.workflows.includes(w.id)) ?? []
   const catalog = useStore(s => s.wfData?.step_catalog)
   const open = useStore(s => s.openSheet)
   const modelListId = useId()
@@ -180,18 +183,22 @@ function VideoParameters({ config, patch, type }: FieldProps & { type: 'h3_promp
   return (
     <>
       <VideoModes options={modes} value={config.workflow} change={workflow => patch({ workflow })} />
-      <FramePresets value={config.num_frames} change={num_frames => patch({ num_frames })} />
+      <FramePresets profile={profile} value={config.num_frames} change={num_frames => patch({ num_frames })} />
       {type === 'video_gen' && (
         <Field label={NF.videoModelLabel} hint={NF.videoModelHint}>
           <input
             type="text"
             list={modelListId}
-            value={config.model ?? 'minimax-h3'}
-            placeholder="minimax-h3"
-            onChange={e => patch({ model: e.target.value })}
+            value={config.model ?? DEFAULT_VIDEO.id}
+            placeholder={DEFAULT_VIDEO.id}
+            onChange={e => {
+              const model = e.target.value
+              const { frames, workflow } = switchVideoModel(videoProfile(model, videoModels), config.workflow, config.num_frames)
+              patch({ model, workflow, num_frames: frames })
+            }}
           />
           <datalist id={modelListId}>
-            {videoModels.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+            {videoModels?.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
           </datalist>
         </Field>
       )}
@@ -258,6 +265,8 @@ function loraRows(raw: unknown): Lora[] {
 
 function Generation({ config, patch, video, steps, disabled }: FieldProps & { video: boolean; steps?: WfStep[]; disabled: boolean }) {
   const limits = useStore(s => s.cfg?.limits)
+  const models = useStore(s => s.cfg?.video_models)
+  const profile = videoProfile(config.model, models)
   const hasScenesSource = !video && Boolean(String(config.scenes_from || '').trim())
   const upstreamScript = hasScenesSource && config.scene_index == null
     ? steps?.find(
@@ -361,8 +370,8 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
               integer
               value={typeof config.num_frames === 'number' ? config.num_frames : undefined}
               emptyValue={typeof config.num_frames === 'number' ? config.num_frames : undefined}
-              min={limits?.frames_min}
-              max={limits?.frames_max}
+              min={profile.alignment.min}
+              max={profile.alignment.max}
               onCommit={value => { if (value !== undefined) patch({ num_frames: value }) }}
             />
           </Field>
@@ -373,7 +382,7 @@ function Generation({ config, patch, video, steps, disabled }: FieldProps & { vi
         value={loraRows(config.loras)}
         onChange={loras => patch({ loras })}
       />
-      {video && (
+      {video && profile.supportsQuantization && (
         <OffloadField
           kind="video"
           mode={videoOffloadMode(config)}

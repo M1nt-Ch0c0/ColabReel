@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping, Protocol
 
 from .errors import StateConflict
 from .media import video_info
@@ -194,8 +194,17 @@ def probe_image_dimensions(path: Path) -> tuple[int | None, int | None]:
     return None, None
 
 
+class VideoTimebase(Protocol):
+    def duration(self, frames: int) -> float: ...
+
+
 class Store:
-    def __init__(self, out_dir: Path, logger: Callable[[str], None]) -> None:
+    def __init__(
+        self, out_dir: Path, logger: Callable[[str], None], *,
+        video_timings: Mapping[str, VideoTimebase] | None = None, default_video_repo: str = "",
+    ) -> None:
+        self._video_timings = dict(video_timings or {})
+        self._default_video_repo = default_video_repo
         self.out = out_dir
         self.rounds = out_dir / "rounds"
         self.trash = out_dir / "trash"
@@ -290,7 +299,7 @@ class Store:
             "id": rid,
             "kind": kind,
             "prompt": str(meta.get("prompt") or ""),
-            "model": meta.get("model") or ("MiniMaxAI/MiniMax-H3" if kind == "video" else ""),
+            "model": meta.get("model") or (self._default_video_repo if kind == "video" else ""),
             "created_at": int(meta.get("created_at") or st.st_mtime),
             "bytes": size_bytes,
             "starred": bool(meta.get("starred")),
@@ -305,7 +314,12 @@ class Store:
                 item["media_duration_s"] = meta["duration_s"]
             elif isinstance(meta.get("num_frames"), int) and meta["num_frames"] > 0:
                 n = meta["num_frames"]
-                item["media_duration_s"] = round((n + (5 - n) % 17) / 24, 3)
+                # New records include the measured media duration. Only legacy
+                # records without it need a timebase supplied by the application.
+                timing = self._video_timings.get(str(item["model"]).casefold(),
+                                                 self._video_timings.get(self._default_video_repo.casefold()))
+                if timing is not None:
+                    item["media_duration_s"] = round(timing.duration(n), 3)
         if kind == "image" and (not item.get("width") or not item.get("height")):
             pw, ph = probe_image_dimensions(media)
             if pw and ph:

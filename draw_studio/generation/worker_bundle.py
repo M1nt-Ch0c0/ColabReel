@@ -11,9 +11,10 @@ def worker_modules(
     worker_path: Path,
     mode: str | None = None,
     engine: str = "diffusers",
+    *, model: str | None = None,
 ) -> list[Path]:
     """Return the ordered list of helper modules to upload alongside colab_worker.py."""
-    paths = worker_modules_for(mode, engine)
+    paths = worker_modules_for(mode, engine, model=model)
     if worker_path == WORKER_SCRIPT:
         return paths
     return [worker_path.with_name(p.name) for p in paths]
@@ -21,14 +22,7 @@ def worker_modules(
 
 def all_worker_modules(worker_path: Path) -> list[Path]:
     """Return the deduplicated union of helper modules across all modes and engines."""
-    ordered: list[Path] = []
-    seen: set[str] = set()
-    for engine in ("diffusers", "comfyui"):
-        for path in worker_modules(worker_path, None, engine):
-            if path.name not in seen:
-                seen.add(path.name)
-                ordered.append(path)
-    return ordered
+    return worker_modules(worker_path)
 
 
 def worker_rev(worker_path: Path, modules: list[Path]) -> str:

@@ -389,11 +389,13 @@ def test_worker_run_job_cleans_stale_outputs_and_writes_status_markers(tmp_path,
     stale_thumb.write_bytes(b"old-thumb")
     observed_mid_status: list[dict] = []
 
-    def fake_image_job(_job, _hf):
+    from draw_studio.colab import worker_image
+
+    def fake_image_job(_worker, _job, _hf):
         assert not stale_png.exists() and not stale_mp4.exists() and not stale_thumb.exists()
         observed_mid_status.append(json.loads(status_path.read_text(encoding="utf-8")))
 
-    monkeypatch.setattr(worker, "_run_image_job", fake_image_job)
+    monkeypatch.setattr(worker_image, "run", fake_image_job)
     job_file.write_text(json.dumps({"job_id": "j-ok", "mode": "image", "engine": "diffusers"}), encoding="utf-8")
     worker.run_job(str(job_file))
     assert observed_mid_status[0]["job_id"] == "j-ok" and observed_mid_status[0]["state"] == "running"
@@ -403,9 +405,9 @@ def test_worker_run_job_cleans_stale_outputs_and_writes_status_markers(tmp_path,
     # Case 2: Error records redacted error status (scrubs HF_TOKEN).
     monkeypatch.setenv("HF_TOKEN", "hf_supersecret_token_value_12345")
     monkeypatch.setattr(
-        worker,
-        "_run_image_job",
-        lambda _j, _h: (_ for _ in ()).throw(RuntimeError("boom with hf_supersecret_token_value_12345")),
+        worker_image,
+        "run",
+        lambda _worker, _j, _h: (_ for _ in ()).throw(RuntimeError("boom with hf_supersecret_token_value_12345")),
     )
     job_file.write_text(json.dumps({"job_id": "j-err", "mode": "image", "engine": "diffusers"}), encoding="utf-8")
     with pytest.raises(RuntimeError):
@@ -416,10 +418,10 @@ def test_worker_run_job_cleans_stale_outputs_and_writes_status_markers(tmp_path,
     assert "[REDACTED]" in err_status["error"]
 
     # Case 3: KeyboardInterrupt writes canceled status.
-    def raise_interrupt(_j, _h):
+    def raise_interrupt(_worker, _j, _h):
         raise KeyboardInterrupt()
 
-    monkeypatch.setattr(worker, "_run_image_job", raise_interrupt)
+    monkeypatch.setattr(worker_image, "run", raise_interrupt)
     job_file.write_text(json.dumps({"job_id": "j-cancel", "mode": "image", "engine": "diffusers"}), encoding="utf-8")
     with pytest.raises(KeyboardInterrupt):
         worker.run_job(str(job_file))

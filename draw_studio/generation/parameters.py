@@ -13,10 +13,7 @@ from .catalog import (
     COMFY_TEMPLATES,
     DEFAULTS,
     GPUS,
-    IMAGE_MODELS,
     LIMITS,
-    VIDEO_MODELS,
-    VIDEO_WORKFLOWS,
 )
 from .hf_links import (
     detect_weight_format as _detect_weight_format,  # noqa: F401
@@ -26,6 +23,7 @@ from .hf_links import (
     validate_repo_id,
     validate_revision,
 )
+from ..colab import model_registry
 from ..colab.memory_planner import PRECISIONS
 from .masked_edit import normalize_mask
 from .video_reference import VIDEO_TASKS
@@ -185,7 +183,7 @@ def validate_image_model(raw: Any) -> str:
     return parse_model_repository(
         raw,
         mode="image",
-        builtin_ids={m["id"] for m in IMAGE_MODELS},
+        builtin_ids={spec.id for spec in model_registry.BUILTIN_MODEL_SPECS if spec.mode == "image"},
         default_model=DEFAULTS["image"]["model"],
     )
 
@@ -195,7 +193,7 @@ def validate_video_model(raw: Any) -> str:
     return parse_model_repository(
         raw,
         mode="video",
-        builtin_ids={m["id"] for m in VIDEO_MODELS},
+        builtin_ids={spec.id for spec in model_registry.BUILTIN_MODEL_SPECS if spec.mode == "video"},
         default_model=DEFAULTS["video"]["model"],
     )
 
@@ -404,16 +402,22 @@ def normalize_job(body: dict) -> dict:
         job["last_frame_round_id"] = last_id
     if mode == "video":
         job["model"] = validate_video_model(body.get("model"))
-        wf = str(body.get("workflow") or "t2va")
-        job["workflow"] = wf if wf in {w["id"] for w in VIDEO_WORKFLOWS} else "t2va"
+        profile = model_registry.runtime_profile("video", job["model"])
+        timing = profile.timing
+        assert timing is not None
+        job["workflow"] = profile.workflow(body.get("workflow"))
         try:
-            frames = as_int(body.get("num_frames"), d["num_frames"])
+            frames = as_int(body.get("num_frames"), timing.default)
         except (TypeError, ValueError) as exc:
             raise ValueError("帧数格式不对") from exc
-        job["num_frames"] = int(clamp(frames, LIMITS["frames_min"], LIMITS["frames_max"]))
+        job["num_frames"] = int(clamp(frames, timing.minimum, timing.last))
         offload_mode = normalize_video_offload_mode(body.get("offload_mode"), body.get("auto_offload", True))
         job["offload_mode"] = offload_mode
-        job["h3_precision"] = normalize_h3_precision(body.get("h3_precision"))
+        if profile.precisions:
+            precision = normalize_h3_precision(body.get("h3_precision"))
+            if precision not in profile.precisions:
+                raise ValueError("所选视频模型不支持此权重精度")
+            job["h3_precision"] = precision
         job["auto_offload"] = offload_mode != "none"
         job["has_last_image"] = bool(job.get("last_frame_round_id")) or (
             as_bool(body.get("has_last_image", False), "has_last_image") and job["workflow"] == "fl2va"

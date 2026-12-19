@@ -8,6 +8,7 @@ import { studioEvents, type RoundSsePayload, type RunSsePayload, type StudioSseP
 import { GENERATED_VIDEO_H3_PRECISIONS } from '../api/generatedCatalog'
 import { canonicalVideoModelId, isRepositoryId, normalizeLoraLink, normalizeVideoModel } from '../lib/hfLinks'
 import { checkLoras, loraCheckKey } from '../lib/loraCheck'
+import { DEFAULT_VIDEO, videoProfile } from '../lib/videoProfile'
 import { supportsGgufModel } from '../lib/modelHint'
 import { normalizeWorkflowRun, videoOffloadMode } from '../api/types'
 import type {
@@ -71,7 +72,7 @@ export interface Draft {
 const EMPTY_DRAFT: Draft = {
   engine: 'diffusers', model: 'qwen-2.1-bf16', ggufRepo: '', ggufFile: '',
   comfyTemplate: 'qwen-image-2.1', comfyDiff: '', comfyTe: '', comfyVae: '', comfySampler: 'euler', comfyScheduler: 'simple',
-  workflow: 't2va', videoModel: 'minimax-h3', frames: 124, offload: 'auto', precision: 'bf16', videoTask: 'images', videoUseImages: false, useFirstFrame: true,
+  workflow: 't2va', videoModel: DEFAULT_VIDEO.id, frames: DEFAULT_VIDEO.default_frames, offload: 'auto', precision: 'bf16', videoTask: 'images', videoUseImages: false, useFirstFrame: true,
   idea: '', prompt: '', negative: 'blurry, lowres, jpeg artifacts, deformed, bad anatomy, watermark, text, logo, signature',
   width: 768, height: 1152, steps: 35, cfg: 5, seed: '-1',
   count: 1, useRef: false, chain: false, editMask: null, maskId: null, loras: [], gpu: 'A100',
@@ -905,7 +906,8 @@ export const useStore = create<Store>((set, get) => {
     if (v) {
       const normalizedVideo = normalizeVideoModel(draft.videoModel, { builtinIds: cfg?.video_models.map(m => m.id) })
       p.model = normalizedVideo.ok ? normalizedVideo.value : canonicalVideoModelId(draft.videoModel)
-      p.workflow = draft.workflow; p.num_frames = draft.frames; p.offload_mode = draft.offload; p.h3_precision = draft.precision || 'bf16'; p.auto_offload = draft.offload !== 'none'
+      p.workflow = draft.workflow; p.num_frames = draft.frames; p.offload_mode = draft.offload; p.auto_offload = draft.offload !== 'none'
+      if (videoProfile(p.model, cfg?.video_models).supportsQuantization) p.h3_precision = draft.precision || 'bf16'
       p.has_image = draft.workflow === 'fl2va' ? firstFrame
         : draft.workflow === 'ref2va' && !!refs?.first.set && (!videoTask || videoTask === 'motion' || draft.videoUseImages)
       p.has_last_image = draft.workflow === 'fl2va' && !!refs?.last.set
@@ -991,10 +993,10 @@ export const useStore = create<Store>((set, get) => {
       maskId: null,
     }
     if (p.mode === 'video') {
-      d.videoModel = canonicalVideoModelId(p.model || cur.videoModel || 'minimax-h3')
+      d.videoModel = canonicalVideoModelId(p.model || cur.videoModel || DEFAULT_VIDEO.id)
       d.workflow = p.workflow || 't2va'
       d.videoTask = p.video_task || 'images'
-      d.frames = p.num_frames || 124
+      d.frames = p.num_frames || videoProfile(d.videoModel, get().cfg?.video_models).defaultFrames
       d.offload = videoOffloadMode(p)
       d.precision = p.h3_precision || defaultVideoPrecision(get().cfg) || 'bf16'
     } else {
@@ -1092,7 +1094,7 @@ export function assistantComposerContext(): ComposerContext {
     const task = d.workflow === 'ref2va' ? d.videoTask : 'images'
     const videoRefId = task !== 'images' && refs?.video?.id && VIDEO_REF_ID_RE.test(refs.video.id) ? refs.video.id : undefined
     return {
-      ...common, mode: 'video', model: (d.videoModel || 'minimax-h3').trim().slice(0, 160), workflow: d.workflow,
+      ...common, mode: 'video', model: (d.videoModel || DEFAULT_VIDEO.id).trim().slice(0, 160), workflow: d.workflow,
       num_frames: clampInt(d.frames, 1, 400, EMPTY_DRAFT.frames),
       offload_mode: d.offload, h3_precision: d.precision, video_task: task, video_reference_id: videoRefId,
       has_image: d.workflow === 'fl2va' ? d.useFirstFrame && !!refs?.first.set

@@ -41,10 +41,10 @@ SD3 = "SD 3"
 
 _QWEN21_SPEC = MODEL_SPECS_BY_ID[DEFAULT_IMAGE_MODEL_ID]
 _H3_SPEC = MODEL_SPECS_BY_ID[DEFAULT_VIDEO_MODEL_ID]
-_QWEN21_WIDTH = _QWEN21_SPEC.query_width or 4096
-_QWEN21_GATE_OUT = _QWEN21_SPEC.gate_output_width or 12288
-_H3_WIDTH = _H3_SPEC.query_width or 5376
-_H3_FUSED_QKV = _H3_SPEC.fused_qkv_width or 21504
+_QWEN21_WIDTH = _QWEN21_SPEC.required_width("query_width")
+_QWEN21_GATE_OUT = _QWEN21_SPEC.required_width("gate_output_width")
+_H3_WIDTH = _H3_SPEC.required_width("query_width")
+_H3_FUSED_QKV = _H3_SPEC.required_width("fused_qkv_width")
 
 MODELS: dict[str, tuple[str, int | None]] = dict(KNOWN_REPO_ARCHITECTURES)
 BUILTINS: dict[str, str] = {spec.id: spec.repo.lower() for spec in IMAGE_MODEL_SPECS}

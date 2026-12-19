@@ -1060,3 +1060,10 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
                 rpath.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def run(worker, job: dict, hf_token: str):
+    import torch
+
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+    run_comfy_image_job(worker, job, hf_token, vram_gb)

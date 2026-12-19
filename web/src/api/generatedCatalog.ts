@@ -577,7 +577,65 @@ export const GENERATED_VIDEO_MODELS = [
     "id": "minimax-h3",
     "label": "MiniMax-H3",
     "hint": "默认视频+音频生成模型，支持 t2va / fl2va / ref2va",
-    "repo": "MiniMaxAI/MiniMax-H3"
+    "repo": "MiniMaxAI/MiniMax-H3",
+    "frame_alignment": {
+      "fps": 24,
+      "step": 17,
+      "offset": 5,
+      "min": 124,
+      "max": 345,
+      "valid_values": [
+        124,
+        141,
+        158,
+        175,
+        192,
+        209,
+        226,
+        243,
+        260,
+        277,
+        294,
+        311,
+        328,
+        345
+      ]
+    },
+    "frame_presets": [
+      {
+        "frames": 124,
+        "label": "5 秒",
+        "duration_s": 5.17
+      },
+      {
+        "frames": 175,
+        "label": "7 秒",
+        "duration_s": 7.29
+      },
+      {
+        "frames": 243,
+        "label": "10 秒",
+        "duration_s": 10.12
+      },
+      {
+        "frames": 345,
+        "label": "14 秒",
+        "duration_s": 14.38
+      }
+    ],
+    "default_frames": 124,
+    "workflows": [
+      "t2va",
+      "fl2va",
+      "ref2va"
+    ],
+    "precisions": [
+      "bf16",
+      "int8_encoder",
+      "int8_denoiser",
+      "int8_both",
+      "auto_int8"
+    ]
   }
 ] satisfies ModelInfo[]
 

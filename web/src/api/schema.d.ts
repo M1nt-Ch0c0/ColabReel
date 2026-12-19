@@ -4139,6 +4139,15 @@ export interface components {
             repo?: string;
             /** Supports Gguf */
             supports_gguf?: boolean;
+            frame_alignment?: components["schemas"]["VideoFrameAlignment"];
+            /** Frame Presets */
+            frame_presets?: components["schemas"]["VideoFramePreset"][];
+            /** Default Frames */
+            default_frames?: number;
+            /** Workflows */
+            workflows?: ("t2va" | "fl2va" | "ref2va")[];
+            /** Precisions */
+            precisions?: string[];
         } & {
             [key: string]: unknown;
         };
@@ -6071,6 +6080,8 @@ export interface components {
             max: number;
             /** Valid Values */
             valid_values: number[];
+        } & {
+            [key: string]: unknown;
         };
         /** VideoFramePreset */
         VideoFramePreset: {
@@ -6080,6 +6091,8 @@ export interface components {
             label: string;
             /** Duration S */
             duration_s: number;
+        } & {
+            [key: string]: unknown;
         };
         /** VideoGenConfig */
         VideoGenConfig: {

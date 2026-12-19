@@ -363,8 +363,7 @@ def test_image_job_emits_step_progress_via_callback(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(torch, "Generator", lambda device: generator("cpu"))
     monkeypatch.setattr(worker, "_save_thumb", lambda image: None)
     out_file = tmp_path / "generated.png"
-    orig_path = worker.Path
-    monkeypatch.setattr(worker, "Path", lambda p: out_file if p == "/content/generated.png" else orig_path(p))
+    monkeypatch.setattr(worker, "IMAGE_PATH", out_file)
 
     class StepPipe:
         model_cpu_offload_seq = "text_encoder->transformer->vae"
@@ -425,8 +424,7 @@ def test_image_step_rate_skips_step1_encoding_and_uses_rolling_median(tmp_path, 
     monkeypatch.setattr(worker, "_save_thumb", lambda image: None)
     monkeypatch.setattr(worker.time, "monotonic", fake_monotonic)
     out_file = tmp_path / "generated.png"
-    orig_path = worker.Path
-    monkeypatch.setattr(worker, "Path", lambda p: out_file if p == "/content/generated.png" else orig_path(p))
+    monkeypatch.setattr(worker, "IMAGE_PATH", out_file)
 
     class StepPipe:
         model_cpu_offload_seq = "text_encoder->transformer->vae"
@@ -451,6 +449,7 @@ def test_image_step_rate_skips_step1_encoding_and_uses_rolling_median(tmp_path, 
     )
     events = [_json.loads(line[12:]) for line in capsys.readouterr().out.splitlines() if line.startswith("IMGPROGRESS ")]
     assert len(events) == len(deltas)
+    assert all(e["stage"] == "image_denoise" and e["label"] == "图像去噪" for e in events)
     assert events[0]["rate"] == ""
     assert events[-1]["rate"] == "7.3s/step"
 
@@ -957,8 +956,7 @@ def test_worker_token_estimate_uses_char_bound_and_separate_neg_text(tmp_path, m
     monkeypatch.setattr(torch, "Generator", lambda device: gen("cpu"))
     monkeypatch.setattr(worker, "_save_thumb", lambda image: None)
     out_file = tmp_path / "generated.png"
-    orig_path = worker.Path
-    monkeypatch.setattr(worker, "Path", lambda p: out_file if p == "/content/generated.png" else orig_path(p))
+    monkeypatch.setattr(worker, "IMAGE_PATH", out_file)
 
     seen_shapes = []
     orig_run = planner.run

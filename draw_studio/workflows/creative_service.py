@@ -10,10 +10,10 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
 
 from .. import media
-from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, IMAGE_MODEL_SPECS, model_engine, resolve_model_spec
+from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, IMAGE_MODEL_SPECS, model_engine, resolve_model_spec, video_timing
 from ..errors import StateConflict
 from ..generation.catalog import (
-    COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS, VIDEO_FPS, is_h3_frames_aligned, nearest_h3_frames,
+    COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS,
 )
 from ..generation.parameters import comfy_template_by_id, normalize_job, normalize_loras, parse_model_link
 from .harness_errors import HarnessError, invalid_argument
@@ -350,20 +350,20 @@ def _agent_settings(runtime) -> dict:
     return {"auto_confirm": False, "auto_confirm_held_only": True}
 
 
-def validate_h3_num_frames(num_frames: int, field: str = "spec.num_frames") -> int:
-    if not LIMITS["frames_min"] <= num_frames <= LIMITS["frames_max"]:
-        raise invalid_argument(
-            f"num_frames 须在 {LIMITS['frames_min']}–{LIMITS['frames_max']} 之间且对齐 MiniMax-H3 的 17*n + 5 规则（24 fps）",
-            field, hint="常用预设：124≈5.2s、175≈7.3s、243≈10.1s、345≈14.4s",
-        )
-    if not is_h3_frames_aligned(num_frames):
-        lo, hi = nearest_h3_frames(num_frames)
-        near = f"{lo}（{lo / VIDEO_FPS:.2f}s）" if lo == hi else f"{lo}（{lo / VIDEO_FPS:.2f}s）或 {hi}（{hi / VIDEO_FPS:.2f}s）"
-        raise invalid_argument(
-            f"num_frames={num_frames} 未对齐 MiniMax-H3 的 17*n + 5 规则（24 fps），实际推理会向上对齐到 {hi} 帧（{hi / VIDEO_FPS:.2f}s）",
-            field, hint=f"请改用对齐帧数（最接近：{near}；常用预设：124≈5.2s、175≈7.3s、243≈10.1s、345≈14.4s）",
-        )
-    return num_frames
+def validate_video_frames(num_frames: int, field: str = "spec.num_frames", *, model: str | None = None) -> int:
+    timing = video_timing(model)
+    if timing.accepts(num_frames):
+        return num_frames
+    spec = resolve_model_spec(model, mode="video")
+    label = spec.label if spec else "MiniMax-H3"
+    lo, hi = timing.bracket(num_frames)
+    near = "或 ".join(f"{n}（{n / timing.fps:.2f}s）" for n in dict.fromkeys((lo, hi)))
+    presets = "、".join(f"{n}≈{n / timing.fps:.1f}s" for n in timing.presets)
+    raise invalid_argument(
+        f"num_frames={num_frames} 未对齐 {label} 的 {timing.formula} 规则（{timing.fps} fps，"
+        f"{timing.first}–{timing.last} 帧），实际推理会调整为 {hi} 帧（{hi / timing.fps:.2f}s）",
+        field, hint=f"请改用对齐帧数（最接近：{near}）" + (f"。常用预设：{presets}" if presets else ""),
+    )
 
 
 def _editor_lock(editor):
@@ -534,7 +534,8 @@ def generation(editor, args):
         inherited_model = (prev_changes.get("model") or base.get("model")) if workspace == "image" else None
         _resolve_image_engine_changes(changes, inherited_model=inherited_model)
     if mode == "video" and "num_frames" in changes:
-        changes["num_frames"] = validate_h3_num_frames(changes["num_frames"], "spec.num_frames")
+        selected = changes.get("model") or prev_changes.get("model") or (base.get("model") if workspace == "video" else None)
+        changes["num_frames"] = validate_video_frames(changes["num_frames"], model=selected)
     service = editor.runtime.operations
     if op == "edit_composer":
         if workspace not in ("image", "video") or mode != workspace:

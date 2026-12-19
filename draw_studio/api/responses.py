@@ -313,12 +313,32 @@ class GpuInfo(OpenRecord):
     vram: NotRequired[int]
 
 
+class VideoFramePreset(TypedDict):
+    frames: int
+    label: str
+    duration_s: float
+
+
+class VideoFrameAlignment(TypedDict):
+    fps: int
+    step: int
+    offset: int
+    min: int
+    max: int
+    valid_values: list[int]
+
+
 class ModelInfo(OpenRecord):
     id: str
     label: str
     hint: str
     repo: NotRequired[str]
     supports_gguf: NotRequired[bool]
+    frame_alignment: NotRequired[VideoFrameAlignment]
+    frame_presets: NotRequired[list[VideoFramePreset]]
+    default_frames: NotRequired[int]
+    workflows: NotRequired[list[VideoWorkflow]]
+    precisions: NotRequired[list[str]]
 
 
 class VideoWorkflowInfo(OpenRecord):
@@ -659,21 +679,6 @@ class H3PrecisionInfo(OpenRecord):
     label: str
     hint: str
     ui_allow_quant: NotRequired[bool]
-
-
-class VideoFramePreset(TypedDict):
-    frames: int
-    label: str
-    duration_s: float
-
-
-class VideoFrameAlignment(TypedDict):
-    fps: int
-    step: int
-    offset: int
-    min: int
-    max: int
-    valid_values: list[int]
 
 
 class StudioConfig(TypedDict):

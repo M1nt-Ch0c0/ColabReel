@@ -5,7 +5,8 @@ from typing import Any
 
 from ... import media as default_media
 from ...errors import StepCanceled
-from ...generation.catalog import DEFAULTS, VIDEO_WORKFLOWS
+from ...colab.model_registry import runtime_profile
+from ...generation.catalog import DEFAULTS
 from ...generation.masked_edit import source_image
 from ...generation.parameters import normalize_job
 from ..definitions import normalize_auto_chain, normalize_scene_index
@@ -29,9 +30,9 @@ from .scene_jobs import SceneBatch
 def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media) -> dict[str, Any]:
     run, step = execution.run, execution.step
     cfg = step["config"]
-    wf = str(cfg.get("workflow") or "fl2va")
-    if wf not in {w["id"] for w in VIDEO_WORKFLOWS}:
-        wf = "fl2va"
+    profile = runtime_profile("video", cfg.get("model"))
+    wf = profile.workflow(cfg.get("workflow"), preferred="fl2va")
+    assert profile.timing is not None
     target_scene = normalize_scene_index(cfg.get("scene_index"))
     auto_chain = normalize_auto_chain(cfg.get("auto_chain"))
     upstream = upstream_video_shots(run, step)
@@ -136,13 +137,13 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
             "negative": cfg.get("negative") or "",
             "width": cfg.get("width") or 1280,
             "height": cfg.get("height") or 768,
-            "num_frames": cfg.get("num_frames") or 124,
+            "num_frames": cfg.get("num_frames") or profile.timing.default,
             "steps": cfg.get("steps") or 30,
             "cfg": cfg.get("cfg") or 5.0,
             "seed": cfg.get("seed", -1),
             "auto_offload": cfg.get("auto_offload", True),
             "offload_mode": cfg.get("offload_mode"),
-            "h3_precision": cfg.get("h3_precision", "bf16"),
+            **({"h3_precision": cfg.get("h3_precision", profile.precisions[0])} if profile.precisions else {}),
             "gpu": cfg.get("gpu") or DEFAULTS["gpu"],
             "gpu_pool": cfg.get("gpu_pool") or [cfg.get("gpu") or DEFAULTS["gpu"]],
             "poll_rounds": cfg.get("poll_rounds") or 2,

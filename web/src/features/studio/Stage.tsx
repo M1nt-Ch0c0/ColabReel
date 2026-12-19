@@ -13,7 +13,7 @@ import type { EditMask, Job, Round, VideoWorkflow } from '../../api/types'
 import { normalizeVideoModel } from '../../lib/hfLinks'
 import { ago, clock, cx, now, ratio, rid } from '../../lib/util'
 import { comfyDraftFields, useStore } from '../../store/store'
-import { alignVideoFrames, VIDEO_FPS } from '../../ui/GenerationFields'
+import { DEFAULT_VIDEO, alignVideoFrames, videoProfile } from '../../lib/videoProfile'
 import { fade, instant } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
 import { useConfirm, useTick } from '../../ui/Overlay'
@@ -262,7 +262,7 @@ function Progress({ job, compact }: { job: Job; compact?: boolean }) {
           {isWorkflow && <span className="tag run">工作流任务</span>}
           <b>{idx >= 0 ? stageName(STAGES[idx]) : job.stage}{pr?.label ? ` · ${pr.label}` : ''}{pr?.detail ? ` ${pr.detail}` : ''}</b>
           {job.runtime_endpoint && <span className="dim sess-endpoint">{job.gpu} · {job.runtime_endpoint}</span>}
-          <span className="dim">{job.mode === 'video' ? `${job.model && job.model !== 'minimax-h3' ? job.model : 'MiniMax-H3'} ${job.workflow || ''}`.trim() : job.model} · {job.width}×{job.height} · seed {job.seed}</span>
+          <span className="dim">{job.mode === 'video' ? `${videoProfile(job.model).label} ${job.workflow || ''}`.trim() : job.model} · {job.width}×{job.height} · seed {job.seed}</span>
           <span className="grow" />
           <span className="dim tabular">{elapsed && `已用 ${elapsed}`}{pr?.rate ? ` · ${pr.rate}` : ''}</span>
           {isWorkflow && (
@@ -438,7 +438,7 @@ function ActionBar({ round }: { round: Round }) {
       const videoModelRes = m.kind === 'video' && m.model
         ? normalizeVideoModel(m.model, cfg?.video_models?.length ? { builtinIds: cfg.video_models.map(item => item.id) } : undefined)
         : null
-      const reusedVideoModel = videoModelRes?.ok ? videoModelRes.value : 'minimax-h3'
+      const reusedVideoModel = videoModelRes?.ok ? videoModelRes.value : DEFAULT_VIDEO.id
       const validWorkflows = new Set<string>(cfg?.video_workflows?.map(w => w.id) ?? [...VALID_VIDEO_WORKFLOWS])
       const reusedWorkflow: VideoWorkflow = m.workflow && validWorkflows.has(m.workflow)
         ? (m.workflow as VideoWorkflow)
@@ -464,7 +464,7 @@ function ActionBar({ round }: { round: Round }) {
               videoTask: m.video_task || 'images',
               videoUseImages: !!m.has_image,
               useFirstFrame: m.has_image !== false,
-              frames: m.num_frames || cfg?.defaults.video.num_frames || 124,
+              frames: m.num_frames || videoProfile(reusedVideoModel, cfg?.video_models).defaultFrames,
               offload: videoOffloadMode(m),
               precision: m.h3_precision || 'bf16',
             }
@@ -512,14 +512,14 @@ function ActionBar({ round }: { round: Round }) {
     const sizeMin = lim?.size_min ?? 512
     const sizeMax = lim?.size_max ?? 1536
     const sizeStep = lim?.size_step ?? 64
-    const framesMin = lim?.frames_min ?? 120
-    const framesMax = lim?.frames_max ?? 345
+    const state = useStore.getState()
+    const timing = videoProfile(state.draft.videoModel, state.cfg?.video_models).alignment
     const w = round.width || 1280, h = round.height || 768
     const scale = Math.min(sizeMax / Math.max(w, h), Math.max(1, sizeMin / Math.min(w, h)))
     const fit = (n: number) => Math.max(sizeMin, Math.min(sizeMax, roundHalfToEven(n * scale / sizeStep) * sizeStep))
     const rawFrames = round.num_frames
-      ? alignVideoFrames(round.num_frames, framesMin, framesMax)
-      : (round.media_duration_s ? alignVideoFrames(round.media_duration_s * VIDEO_FPS, framesMin, framesMax) : 0)
+      ? alignVideoFrames(round.num_frames, timing.min, timing.max, timing)
+      : (round.media_duration_s ? alignVideoFrames(round.media_duration_s * timing.fps, timing.min, timing.max, timing) : 0)
     patch({
       workflow: 'ref2va',
       videoTask,

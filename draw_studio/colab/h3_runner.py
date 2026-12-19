@@ -43,16 +43,16 @@ def shape_for(job, refs, video, last):
         import av
         with av.open(str(video)) as container:
             stream = container.streams.video[0]
-            fps = float(stream.average_rate or stream.guessed_rate or 24)
+            fps = float(stream.average_rate or stream.guessed_rate or model_registry.H3_TIMING.fps)
             secs = float(stream.duration * stream.time_base) if stream.duration else float(container.duration or 0) / av.time_base
             count = stream.frames or round(secs * fps)
             if count < 1:
                 raise ValueError("参考片缺少帧数与时长，不能安全预算整段解码")
             info = (stream.width, stream.height, count, fps)
     return memory_planner.H3Shape(int(job.get("width") or 768), int(job.get("height") or 1280),
-                                  min(345, int(job.get("num_frames") or 121)), int(job.get("steps") or 30),
+                                  model_registry.H3_TIMING.align(job.get("num_frames") or model_registry.H3_TIMING.default), int(job.get("steps") or 30),
                                   tuple(sizes), info, max(64, len(str(job.get("prompt", ""))) + 128),
-                                  job.get("workflow") or "t2va")
+                                  model_registry.H3_VIDEO.workflow(job.get("workflow")))
 
 
 def measure_h2d(torch):
@@ -274,11 +274,11 @@ class _PrepareOwner:
                     pass
 
 
-def cache_key(workflow, precision, revision, repo="MiniMaxAI/MiniMax-H3"):
+def cache_key(workflow, precision, revision, repo=model_registry.DEFAULT_VIDEO_REPO):
     return f"video:h3:v2:{repo}:{workflow}:{precision}:{revision or 'unknown'}"
 
 
-def versions(torch, repo="MiniMaxAI/MiniMax-H3"):
+def versions(torch, repo=model_registry.DEFAULT_VIDEO_REPO):
     result = {"torch": str(torch.__version__), "cuda": str(torch.version.cuda),
               "gpu": torch.cuda.get_device_name(), "cc": list(torch.cuda.get_device_capability()),
               "repo": repo}
@@ -301,7 +301,7 @@ def versions(torch, repo="MiniMaxAI/MiniMax-H3"):
     return result
 
 
-def checkpoint_files(workflow, repo="MiniMaxAI/MiniMax-H3"):
+def checkpoint_files(workflow, repo=model_registry.DEFAULT_VIDEO_REPO):
     """Inspect the local snapshot without downloading or evicting cached pages."""
     from huggingface_hub import try_to_load_from_cache
     index = try_to_load_from_cache(repo, "modular_model_index.json")
@@ -862,6 +862,14 @@ class ShapeReplan(RuntimeError):
 
 
 def run(worker, job, token):
+    try:
+        return _run_attempts(worker, job, token)
+    except (Exception, KeyboardInterrupt):
+        worker._clear_cache()
+        raise
+
+
+def _run_attempts(worker, job, token):
     import torch
     root = uuid.uuid4().hex[:14]
     rejected = set()
