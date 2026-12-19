@@ -107,7 +107,7 @@ class EditorTools:
         self.lock, self._mutation_lock = threading.RLock(), threading.RLock()
 
     def current_target(self) -> dict[str, str]:
-        from .harness_store import session_target_dict
+        from .session_targets import session_target_dict
 
         with self.lock:
             workspace = self.workspace

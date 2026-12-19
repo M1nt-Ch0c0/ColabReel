@@ -12,20 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
 from ..workflows.composer_sessions import composer_stage_key, read_composer, sync_composer
-from ..workflows.copilot import (
-    AGENT_SESSION_KEY,
-    COMPOSER_KEY,
-    DRAFT_KEY,
-    hydrate_agent_session,
-    public_exchange,
-    recent_exchanges,
-    start_studio_turn,
-)
+from ..workflows.copilot import hydrate_agent_session, public_exchange, start_studio_turn
+from ..workflows.session_history import recent_exchanges
+from ..workflows.session_targets import AGENT_SESSION_KEY, COMPOSER_KEY, DRAFT_KEY
 from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE, RunNotFound
 from ..workflows.harness_errors import HarnessError, host_disconnected_error
-from ..workflows.harness_store import SessionTarget
+from ..workflows.session_targets import SessionTarget
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import (
     OPERATION_ID,

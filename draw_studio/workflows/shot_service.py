@@ -16,7 +16,8 @@ from ..gallery import Store
 from ..generation.catalog import LIMITS, VIDEO_WORKFLOWS
 from ..generation.video_reference import VIDEO_TASKS
 from .harness_errors import HarnessError, host_disconnected_error
-from .harness_store import PROPOSAL_TTL, SHOT_FIELDS, SHOT_LISTS, UNDO_TTL, dump, shot_seq
+from .harness_store import PROPOSAL_TTL, UNDO_TTL, dump
+from .scene_identity import SHOT_FIELDS, SHOT_LISTS, shot_seq
 from .scene_identity import matching_shots, source_shot
 from .prompt_rules import PromptConversation, build_rewrite_prompt, normalize_h3_prompt
 

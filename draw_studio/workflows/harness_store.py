@@ -15,119 +15,17 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
-
-from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .harness_errors import HarnessError
 from .harness_paths import private_dir, profile_home
+from .scene_identity import SHOT_ID as SHOT_ID, SHOT_LISTS, shot_seq as shot_seq, stamp_shots as stamp_shots
+from .session_targets import (
+    _RUN_ID_TARGET_RE, STAGE_COMPOSER_KEYS as STAGE_COMPOSER_KEYS,
+    TARGET_KINDS as TARGET_KINDS, SessionTarget as SessionTarget, derive_session_target,
+    opt_nonneg_int, normalize_session_target as normalize_session_target, session_target_dict as session_target_dict,
+    target_mirror_fields,
+)
 
-SHOT_ID = re.compile(r"sh_[a-f0-9]{12}")
-_RUN_ID_TARGET_RE = re.compile(r"^wr_[A-Za-z0-9_-]{4,48}$")
-_DRAFT_ID_TARGET_RE = re.compile(r"^wr_[a-f0-9]{32}$")
-STAGE_COMPOSER_KEYS: frozenset[str] = frozenset({"composer:image", "composer:video"})
-TARGET_KINDS: frozenset[str] = frozenset({"image", "video", "workflow_run", "workflow_draft", "none"})
-
-
-class SessionTarget(BaseModel):
-    """Canonical working target for an interactive assistant session or exchange."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    kind: Literal["image", "video", "workflow_run", "workflow_draft", "none"]
-    run_id: str | None = Field(default=None, pattern=r"^wr_[A-Za-z0-9_-]{4,48}$")
-    draft_id: str | None = Field(default=None, pattern=r"^wr_[a-f0-9]{32}$")
-
-    @model_validator(mode="after")
-    def _validate_target_fields(self) -> SessionTarget:
-        if self.kind == "workflow_run":
-            if not self.run_id or self.draft_id is not None:
-                raise ValueError("workflow_run target requires run_id and forbids draft_id")
-        elif self.kind == "workflow_draft":
-            if not self.draft_id or self.run_id is not None:
-                raise ValueError("workflow_draft target requires draft_id and forbids run_id")
-        else:
-            if self.run_id is not None or self.draft_id is not None:
-                raise ValueError(f"{self.kind} target forbids run_id and draft_id")
-        return self
-
-
-def opt_nonneg_int(value) -> int | None:
-    """Return a non-negative integer (never bool, never < 0) or None."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if value >= 0 else None
-
-
-def derive_session_target(
-    workspace: str | None,
-    run_id: str | None,
-    scope: str | None,
-    *,
-    background: bool = False,
-) -> tuple[str, str | None]:
-    """Derive canonical ``(target_kind, target_id)`` from legacy session columns."""
-    clean_run = run_id.strip() if isinstance(run_id, str) and run_id.strip() else None
-    clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
-    if background:
-        return ("workflow_run", clean_run) if clean_run else ("none", None)
-    if workspace in ("image", "video"):
-        return workspace, None
-    if clean_run:
-        return "workflow_run", clean_run
-    if clean_scope and clean_scope.startswith("wr_"):
-        return "workflow_draft", clean_scope
-    return "none", None
-
-
-def normalize_session_target(target_kind: str | None, target_id: str | None) -> tuple[str, str | None]:
-    kind = str(target_kind or "").strip()
-    tid = target_id.strip() if isinstance(target_id, str) and target_id.strip() else None
-    if kind in ("image", "video"):
-        return kind, None
-    if kind == "workflow_run" and tid and _RUN_ID_TARGET_RE.fullmatch(tid):
-        return "workflow_run", tid
-    if kind == "workflow_draft" and tid and _RUN_ID_TARGET_RE.fullmatch(tid):
-        return "workflow_draft", tid
-    return "none", None
-
-
-def session_target_dict(target_kind: str | None, target_id: str | None) -> dict[str, str]:
-    """Build a Pydantic-valid ``SessionTarget`` wire dict from DB columns."""
-    kind = str(target_kind or "").strip()
-    tid = target_id.strip() if isinstance(target_id, str) and target_id.strip() else None
-    if kind in ("image", "video"):
-        return {"kind": kind}
-    if kind == "workflow_run" and tid and _RUN_ID_TARGET_RE.fullmatch(tid):
-        return {"kind": "workflow_run", "run_id": tid}
-    if kind == "workflow_draft" and tid:
-        if _DRAFT_ID_TARGET_RE.fullmatch(tid):
-            return {"kind": "workflow_draft", "draft_id": tid}
-        if _RUN_ID_TARGET_RE.fullmatch(tid):
-            return {"kind": "workflow_run", "run_id": tid}
-    return {"kind": "none"}
-
-
-def target_mirror_fields(
-    target_kind: str | None,
-    target_id: str | None = None,
-) -> tuple[str, str | None, str, str | None]:
-    """Normalize ``(target_kind, target_id)`` and derive mirrored ``(workspace, run_id)`` columns."""
-    tk, tid = normalize_session_target(target_kind, target_id)
-    if tk in ("image", "video"):
-        return tk, None, tk, None
-    if tk == "workflow_run":
-        return tk, tid, "workflow", tid
-    if tk == "workflow_draft":
-        return tk, tid, "workflow", None
-    return "none", None, "workflow", None
-
-
-SHOT_LISTS = {"llm_script": "scenes", "h3_prompt": "items"}
-SHOT_FIELDS = {
-    "llm_script": ("keyframe_prompt", "video_prompt", "audio_notes", "search_query", "prompt"),
-    "h3_prompt": ("video_prompt", "prompt"),
-}
 PROPOSAL_TTL = UNDO_TTL = 86400
 PROPOSAL_GRACE_TTL = 7 * 86400
 AWAITING_OP_TTL = 7 * 86400
@@ -346,58 +244,6 @@ def plain_preview(text: str | None, limit: int = 80) -> str:
             break
     cleaned = re.sub(r"\s+", " ", _PREVIEW_PREFIX_RE.sub("", _PREVIEW_RESIDUAL_RE.sub("", cleaned))).strip()
     return "" if _PREVIEW_HR_RE.match(cleaned) else cleaned[:limit].rstrip()
-
-
-def shot_seq(row, position):
-    value = row.get("scene_index", row.get("index"))
-    return value if type(value) is int and value > 0 else position
-
-
-def stamp_shots(state, step_type, *, previous=None, replace=False):
-    """Give the JSON checkpoint server-owned identities and field versions."""
-    key = SHOT_LISTS[step_type]
-    output = state.get("output") or {}
-    rows = output.get(key)
-    generation = state.get("shot_generation", 0)
-    if type(generation) is not int or generation < 0:
-        generation = 0
-    if replace:
-        generation += 1
-    elif isinstance(rows, list) and generation == 0 and rows:
-        generation = 1
-    if generation:
-        state["shot_generation"] = generation
-    if not isinstance(rows, list) or not rows:
-        return
-    edits = replace or previous is not None
-    old = {row["shot_id"]: row for row in previous or () if isinstance(row, dict) and "shot_id" in row}
-    # Only an entirely id-less, same-sized legacy edit can rely on position.
-    positional = previous is not None and len(previous) == len(rows) and not any(
-        isinstance(row, dict) and row.get("shot_id") for row in rows
-    )
-    used = set()
-    for pos, row in enumerate(rows):
-        if not isinstance(row, dict):
-            continue
-        sid = row.get("shot_id")
-        prior = None
-        if not replace and previous is not None:
-            if isinstance(sid, str) and sid in old:
-                prior = old[sid]
-            elif positional and isinstance(previous[pos], dict):
-                prior = previous[pos]
-            sid = prior.get("shot_id") if prior else None
-        if replace or not isinstance(sid, str) or not SHOT_ID.fullmatch(sid) or sid in used:
-            sid = "sh_" + secrets.token_hex(6)
-            prior = None
-        used.add(sid)
-        versions = prior.get("field_versions", {}) if prior else row.get("field_versions", {}) if not edits else {}
-        versions = versions if isinstance(versions, dict) else {}
-        row.update(shot_id=sid, generation=generation, field_versions={
-            field: (versions[field] if type(versions.get(field)) is int and versions[field] > 0 else 1)
-                   + int(prior is not None and row.get(field, "") != prior.get(field, ""))
-            for field in SHOT_FIELDS[step_type]
-        })
 
 
 class HarnessStore:

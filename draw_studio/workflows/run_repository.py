@@ -28,7 +28,7 @@ from .definitions import (
 from .execution_inputs import content_version, effective_inputs, input_version, stamp_result, version
 from .graph import WorkflowGraph
 from .harness_errors import HarnessError
-from .harness_store import SHOT_LISTS, stamp_shots
+from .scene_identity import SHOT_LISTS, stamp_shots
 
 WORKFLOWS_MAX = 40
 RUNS_MAX = 40

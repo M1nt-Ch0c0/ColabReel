@@ -1,4 +1,4 @@
-"""Fast structural architecture guard suite (A01–A09, A11, A13).
+"""Fast structural architecture guard suite (A01–A09, A11–A13).
 
 Pure Python AST, FastAPI route introspection (no lifespan), and static TS/CSS
 scanners. Zero network, database, GPU, or browser startup.
@@ -1330,7 +1330,7 @@ def test_a09_workflow_catalog_parity(architecture):
 # ---------------------------------------------------------------------------
 def test_a11_packaging_and_doc_redlines(architecture):
     import ci_scope
-    from draw_studio.colab import WORKER_SCRIPT, worker_modules_for
+    from draw_studio.colab import STANDALONE_REMOTE_SCRIPTS, WORKER_SCRIPT, worker_modules_for
 
     violations: list[str] = []
 
@@ -1371,21 +1371,25 @@ def test_a11_packaging_and_doc_redlines(architecture):
                     violations.append(f"A11 {rel}:{node.lineno} retains retired H3 v1/shadow function `{node.name}`")
 
     # 4. Remote worker module manifest + ci_scope ML_PATHS + compile() check
-    manifest_paths = set(worker_modules_for(None, "diffusers")) | set(worker_modules_for(None, "comfyui"))
-    expected_remote = [
-        DRAW_STUDIO / "colab" / "model_registry.py",
-        *sorted((DRAW_STUDIO / "colab").glob("worker_*.py")),
-    ]
-    for mod in expected_remote:
-        rel = mod.relative_to(ROOT).as_posix()
-        if mod not in manifest_paths:
-            violations.append(f"A11 {rel} missing from draw_studio.colab.worker_modules_for()")
+    manifest_paths = set(worker_modules_for())
+    standalone = set(STANDALONE_REMOTE_SCRIPTS)
+    for mod in sorted(standalone & {WORKER_SCRIPT, *manifest_paths}):
+        violations.append(f"A11 {mod.name} declared both standalone and per-inference")
+
+    remote = DRAW_STUDIO / "colab"
+    expected_remote = {
+        *(remote / name for name in ("model_registry.py", "image_offload.py", "memory_planner.py", "qwen_image.py")),
+        *remote.glob("worker_*.py"),
+        *remote.glob("h3_*.py"),
+    }
+    for mod in sorted(expected_remote - manifest_paths - standalone):
+        violations.append(f"A11 {mod.relative_to(ROOT).as_posix()} missing from remote manifests")
 
     for required_ml_rel in ("draw_studio/colab/__init__.py", "draw_studio/generation/worker_bundle.py"):
         if not ci_scope.is_ml_path(required_ml_rel):
             violations.append(f"A11 {required_ml_rel} missing from .github/scripts/ci_scope.py ML_PATHS")
 
-    for script in sorted({WORKER_SCRIPT, *manifest_paths}):
+    for script in sorted({WORKER_SCRIPT, *manifest_paths, *standalone}):
         rel = script.relative_to(ROOT).as_posix()
         if not ci_scope.is_ml_path(rel):
             violations.append(f"A11 {rel} missing from .github/scripts/ci_scope.py ML_PATHS")
@@ -1411,6 +1415,30 @@ def test_a11_packaging_and_doc_redlines(architecture):
                 )
 
     assert not violations, "\n".join(violations)
+
+
+# ---------------------------------------------------------------------------
+# A12 — Source size. Include tests, scripts and new packages by default.
+# ---------------------------------------------------------------------------
+def test_a12_source_files_stay_within_2000_lines():
+    generated = {"web/src/api/generatedCatalog.ts", "web/src/api/schema.d.ts"}
+    source = {".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".html",
+              ".sh", ".bash", ".ps1", ".go", ".rs", ".c", ".h", ".cpp", ".swift", ".sql"}
+    ignored = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", "node_modules"}
+    oversized = []
+    for folder, dirs, files in ROOT.walk():
+        dirs[:] = [name for name in dirs if name not in ignored
+                   and (folder / name).relative_to(ROOT).as_posix() not in {"web/dist", "work"}]
+        for name in files:
+            path = folder / name
+            rel = path.relative_to(ROOT).as_posix()
+            if path.is_symlink() or rel in generated or (path.suffix not in source and name != "Dockerfile"):
+                continue
+            with path.open("rb") as handle:
+                count = sum(1 for _ in handle)
+            if count > 2000:
+                oversized.append(f"A12 {rel} contains {count} lines (maximum 2000)")
+    assert not oversized, "\n".join(sorted(oversized))
 
 
 # ---------------------------------------------------------------------------
@@ -1452,12 +1480,12 @@ def _iter_module_imports(path: Path, tree: ast.AST) -> list[tuple[int, str, int]
 
 
 def test_a13_module_layer_boundaries(architecture):
-    from draw_studio.colab import WORKER_SCRIPT, worker_modules_for
+    from draw_studio.colab import STANDALONE_REMOTE_SCRIPTS, WORKER_SCRIPT, worker_modules_for
 
     remote_files = {
         WORKER_SCRIPT.resolve(),
-        *(p.resolve() for p in worker_modules_for(None, "diffusers")),
-        *(p.resolve() for p in worker_modules_for(None, "comfyui")),
+        *(p.resolve() for p in worker_modules_for()),
+        *(p.resolve() for p in STANDALONE_REMOTE_SCRIPTS),
     }
     remote_mod_names = {p.stem for p in remote_files}
     host_only_external = frozenset({"fastapi", "starlette", "uvicorn", "pydantic", "sqlite3"})

@@ -295,7 +295,8 @@ class HarnessRuntimeTests(unittest.TestCase):
         plugins.private_dir(conv_dir)
         recent = conv_dir / "recent.json"
         recent.write_text("{broken")
-        with self.assertLogs(copilot.__name__, level="WARNING"):
+        from draw_studio.workflows import session_history
+        with self.assertLogs(session_history.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
         with self.assertRaises(ValueError):
             copilot._remember(self.root, KEY, {"id": "one", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
@@ -305,7 +306,8 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in copilot.recent_exchanges(self.root, KEY)], ["one"])
         self.assertEqual(stat.S_IMODE(recent.stat().st_mode), 0o600)
         recent.write_text('{"bad":"shape"}')
-        with self.assertLogs(copilot.__name__, level="WARNING"):
+        from draw_studio.workflows import session_history
+        with self.assertLogs(session_history.__name__, level="WARNING"):
             self.assertEqual(copilot.recent_exchanges(self.root, KEY), [])
         with self.assertRaises(ValueError):
             copilot._remember(self.root, KEY, {"id": "two", "user": "hi", "answer": "ok", "tools": [], "state": "done"})
@@ -1017,7 +1019,11 @@ class OperationTests(unittest.TestCase):
                 restarted.studio.retry_job(second_jid)
             retried = restarted.operations.retry(oid, ["1"])
             self.assertEqual(retried["items"][0]["state"], "queued")
-            self.assertEqual(retried["items"][1]["state"], "failed")
+            # The second job had started but never delivered a receipt. Only
+            # the explicitly failed first item has a replacement attempt.
+            self.assertEqual(retried["items"][1]["state"], "unknown")
+            self.assertEqual(retried["items"][1]["job_id"], second_jid)
+            self.assertTrue(restarted.studio.find_job(second_jid)["outcome_unknown"])
 
     def test_unknown_items_preserve_completed_state_and_support_cancel_and_failed_retry(self):
         op = self.ops.create(self.scope, "partial-unknown", self.ready_image(3))

@@ -47,10 +47,10 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
 
 ## 4. Remote Colab Worker Manifest Contract
 
-- Remote GPU modules uploaded to Colab are governed by a single manifest: `draw_studio/colab/__init__.py:worker_modules_for(mode, engine)`.
+- In `draw_studio/colab/__init__.py`, `worker_modules_for(mode, engine, model=...)` declares inference uploads. `STANDALONE_REMOTE_SCRIPTS` declares independently executed scripts.
 - Whenever you add, split, or rename a `draw_studio/colab/worker_*.py` or shared remote module (`model_registry.py`, `h3_*.py`, `image_offload.py`, `qwen_image.py`, `memory_planner.py`):
   1. Keep it flat-importable on remote Colab kernels (zero host-only imports).
-  2. Register it in `draw_studio/colab/__init__.py:worker_modules_for()`.
+  2. Register it in the matching inference profile or in `STANDALONE_REMOTE_SCRIPTS`.
   3. Ensure `.github/scripts/ci_scope.py:is_ml_path()` covers it so PR CI runs `ml`.
   4. Verify `compile()` and bundle tests pass; preserve H3 v2 planner & image-offload contracts (do not reintroduce deprecated `v1`/`shadow` planner or `COLABREEL_H3_PLANNER`).
 
@@ -76,7 +76,7 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
   - `main` only accepts PRs from `dev` (release promotion) or `hotfix/<slug>` (urgent fixes, then back-merge `main -> dev`).
   - Both `dev` and `main` are protected by GitHub Ruleset requiring `PR CI`. Release tags (`v*`) must point to commits on `main`.
 - **Architecture guards & linting**:
-  - Structural guards cover `A01–A09`, `A11`, and `A13` (concurrency/lock discipline is verified via code review + concurrency regression tests rather than static AST guard; `A13` enforces `draw_studio/` module layer import boundaries; keep modules cohesive by responsibility rather than enforcing a mechanical line-count ceiling).
+  - Structural guards cover `A01–A09` and `A11–A13`. Review lock discipline and exercise concurrency regressions. `A12` limits non-generated source files to 2,000 lines, including tests and scripts. `A13` checks module layer boundaries.
   - Python static linting uses lightweight `ruff` (`ruff.toml`, rules `E9` + `F`).
   - Core tests run in parallel with `build` and require **no** built `web/dist` bundle. Production runtime Docker images contain Python 3.13 + FFmpeg only (**no** `node`, `npm`, or `pnpm`).
 
@@ -84,7 +84,7 @@ Acquire ranked locks strictly in ascending order; **never** invert ranks:
 # Fast Python lint (E9 + Pyflakes)
 ruff check app.py draw_studio tests .github/scripts
 
-# Structural architecture guards (A01–A09, A11, A13)
+# Structural architecture guards (A01–A09, A11–A13)
 .venv/bin/python -m pytest -q tests/test_architecture_guards.py
 
 # CI scope, branch flow & sharding tests

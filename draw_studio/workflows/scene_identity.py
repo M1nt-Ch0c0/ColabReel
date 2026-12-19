@@ -2,8 +2,67 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+import secrets
 
-from .harness_store import SHOT_ID
+SHOT_ID = re.compile(r"sh_[a-f0-9]{12}")
+SHOT_LISTS = {"llm_script": "scenes", "h3_prompt": "items"}
+SHOT_FIELDS = {
+    "llm_script": ("keyframe_prompt", "video_prompt", "audio_notes", "search_query", "prompt"),
+    "h3_prompt": ("video_prompt", "prompt"),
+}
+
+
+def shot_seq(row, position):
+    value = row.get("scene_index", row.get("index"))
+    return value if type(value) is int and value > 0 else position
+
+
+def stamp_shots(state, step_type, *, previous=None, replace=False):
+    """Give the JSON checkpoint server-owned identities and field versions."""
+    key = SHOT_LISTS[step_type]
+    output = state.get("output") or {}
+    rows = output.get(key)
+    generation = state.get("shot_generation", 0)
+    if type(generation) is not int or generation < 0:
+        generation = 0
+    if replace:
+        generation += 1
+    elif isinstance(rows, list) and generation == 0 and rows:
+        generation = 1
+    if generation:
+        state["shot_generation"] = generation
+    if not isinstance(rows, list) or not rows:
+        return
+    edits = replace or previous is not None
+    old = {row["shot_id"]: row for row in previous or () if isinstance(row, dict) and "shot_id" in row}
+    # Only an entirely id-less, same-sized legacy edit can rely on position.
+    positional = previous is not None and len(previous) == len(rows) and not any(
+        isinstance(row, dict) and row.get("shot_id") for row in rows
+    )
+    used = set()
+    for pos, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("shot_id")
+        prior = None
+        if not replace and previous is not None:
+            if isinstance(sid, str) and sid in old:
+                prior = old[sid]
+            elif positional and isinstance(previous[pos], dict):
+                prior = previous[pos]
+            sid = prior.get("shot_id") if prior else None
+        if replace or not isinstance(sid, str) or not SHOT_ID.fullmatch(sid) or sid in used:
+            sid = "sh_" + secrets.token_hex(6)
+            prior = None
+        used.add(sid)
+        versions = prior.get("field_versions", {}) if prior else row.get("field_versions", {}) if not edits else {}
+        versions = versions if isinstance(versions, dict) else {}
+        row.update(shot_id=sid, generation=generation, field_versions={
+            field: (versions[field] if type(versions.get(field)) is int and versions[field] > 0 else 1)
+                   + int(prior is not None and row.get(field, "") != prior.get(field, ""))
+            for field in SHOT_FIELDS[step_type]
+        })
 
 
 def source_shot(row: dict) -> str | None:

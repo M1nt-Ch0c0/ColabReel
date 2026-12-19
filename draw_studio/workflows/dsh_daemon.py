@@ -30,7 +30,7 @@ from ..logs import redact_secrets
 from .agent_bridge import ToolBridge, tool_event
 from .agent_tools import TOOL_LABELS, TOOLS, tool_meta
 from .harness_errors import HarnessError, host_disconnected_error
-from .harness_store import opt_nonneg_int
+from .session_targets import opt_nonneg_int
 from .workbench_prompt import workbench_skills_payload, workbench_system_prompt
 
 log = logging.getLogger(__name__)

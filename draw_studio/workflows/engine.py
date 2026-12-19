@@ -17,7 +17,8 @@ from .definitions import BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def
 from .execution_inputs import StepExecution, stamp_result
 from .graph import WorkflowGraph
 from .harness_errors import HarnessError
-from .harness_store import SHOT_LISTS, HarnessStore, stamp_shots
+from .harness_store import HarnessStore
+from .scene_identity import SHOT_LISTS, stamp_shots
 from .run_repository import (
     RUN_ID_RE as RUN_ID_RE,
     WORKFLOWS_MAX,

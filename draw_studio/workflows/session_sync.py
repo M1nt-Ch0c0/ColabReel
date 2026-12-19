@@ -15,15 +15,10 @@ from ..api.error_models import ERROR_CODES
 from ..logs import redact_secrets
 from .writer_pool import WriterPool
 from .tool_trace import TOOL_FIELDS, append_or_update, call_identity, merge_tool
-from .copilot import (
-    RECENT_EXCHANGES_CAP,
-    _load_recent_exchanges_strict,
-    _publish_session_updated,
-    _publish_sse,
-    _write_recent_exchanges,
-)
+from .copilot import _publish_session_updated, _publish_sse
+from .session_history import RECENT_EXCHANGES_CAP, _load_recent_exchanges_strict, _write_recent_exchanges
 from .harness_errors import PERSISTED_ERROR_REASONS, HarnessError
-from .harness_store import opt_nonneg_int
+from .session_targets import opt_nonneg_int
 
 log = logging.getLogger(__name__)
 

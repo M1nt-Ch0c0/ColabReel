@@ -19,7 +19,8 @@ from .gallery import Store
 from .generation.studio import Studio
 from .logs import LogBuffer
 from .workflows.agent_tools import editor_revision
-from .workflows.copilot import HarnessSessions, run_prompt_turn
+from .workflows.copilot import run_prompt_turn
+from .workflows.harness_sessions import HarnessSessions
 from .workflows.dsh_daemon import DshBridge
 from .workflows.engine import WorkflowEngine
 from .workflows.harness_errors import HarnessError
