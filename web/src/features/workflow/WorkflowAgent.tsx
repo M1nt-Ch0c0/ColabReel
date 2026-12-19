@@ -1,6 +1,6 @@
 import { MessageSquare } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ApiError } from '../../api/client'
 import type { AgentRunRequest } from '../../api/types'
@@ -122,10 +122,30 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     shownRef,
   })
 
+  // Decide focus once in the commit that exposes the conversation. A later
+  // frame must never redirect keystrokes to a toolbar button.
+  const historyExit = useRef<'back' | 'escape' | null>(null)
+  function closeHistory(reason: 'back' | 'escape') {
+    historyExit.current = reason
+    scope.setDrawerOpen(false)
+  }
+  useLayoutEffect(() => {
+    if (!open || scope.drawerOpen) return
+    const exit = historyExit.current
+    historyExit.current = null
+    const composer = composerRef.current
+    if (exit !== 'escape' && tab === 'chat' && host.connected && composer && !composer.disabled
+      && matchMedia('(pointer: fine)').matches) {
+      composer.focus({ preventScroll: true })
+    } else if (exit) {
+      historyBtnRef.current?.focus({ preventScroll: true })
+    }
+  }, [open, tab, scope.drawerOpen, host.connected])
+
   const scroll = useAgentScroll({
     open, tab, drawerOpen: scope.drawerOpen, activeKey: scope.activeKey,
     connected: host.connected, conversationReady, reduce, exchanges: state.exchanges, operations: ops.operations,
-    helpNote: scope.helpNote, composerRef,
+    helpNote: scope.helpNote,
     onRead: useCallback(() => setUnread(false), []),
   })
 
@@ -345,8 +365,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
       if (session.pending) { session.handleCancelPending(); return }
       if (session.clearConfirm) { session.setClearConfirm(false); return }
       if (session.drawerOpen) {
-        session.setDrawerOpen(false)
-        requestAnimationFrame(() => historyBtnRef.current?.focus({ preventScroll: true }))
+        closeHistory('escape')
         return
       }
       dock.closePanel()
@@ -428,7 +447,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
             stageTarget={stageTarget} activeKey={session.activeKey}
             sessions={session.sessionsHook.sessions} failed={session.sessionsHook.failed} pending={session.pending}
             onRetry={() => { if (session.sessionLoadError) session.retryLoadSessions(); void session.sessionsHook.reload() }}
-            onClose={() => { session.setDrawerOpen(false); requestAnimationFrame(() => historyBtnRef.current?.focus({ preventScroll: true })) }}
+            onClose={closeHistory}
             onNew={session.handleNewSessionClick} onOpen={s => session.handleOpenSession(s)}
             onDelete={session.handleDeleteSession} onConfirmPending={session.handleConfirmPending}
             onCancelPending={session.handleCancelPending}

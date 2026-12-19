@@ -375,3 +375,33 @@ def test_synced_catchup_and_case2_host_disconnected_inplace_upgrade():
         assert driver.find_element(By.CSS_SELECTOR, ".agent-compose textarea").get_attribute("value") == "我还没发完的草稿"
         assert len(driver.find_elements(By.CSS_SELECTOR, ".agent-exchange")) == 3
 
+
+
+def test_history_drawer_restores_focus_once_and_never_steals_early_typing():
+    with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
+        driver.get(url)
+        wait = WebDriverWait(driver, 10)
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+        composer = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
+        history = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[aria-label="最近会话"]')))
+        drawer = (By.CSS_SELECTOR, ".agent-sessions")
+
+        def focus_after_paint():
+            return driver.execute_async_script("""
+                const done = arguments[arguments.length - 1]
+                requestAnimationFrame(() => requestAnimationFrame(() => done(document.activeElement)))
+            """)
+
+        history.click()
+        wait.until(EC.visibility_of_element_located(drawer))
+        driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+        wait.until(EC.invisibility_of_element_located(drawer))
+        assert focus_after_paint() == history
+
+        history.click()
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[aria-label="返回对话"]'))).click()
+        assert focus_after_paint() == composer
+        phrase = "keep the first words"
+        driver.switch_to.active_element.send_keys(phrase)
+        assert composer.get_attribute("value") == phrase
+        assert focus_after_paint() == composer

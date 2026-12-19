@@ -622,4 +622,3 @@ export function discardRunSaves(runId: string): void {
   coordinators.delete(runId)
   syncBeforeUnload()
 }
-

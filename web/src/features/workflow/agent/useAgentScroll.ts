@@ -13,13 +13,12 @@ interface UseAgentScrollArgs {
   exchanges: readonly Exchange[]
   operations: readonly Operation[]
   helpNote: boolean
-  composerRef: React.RefObject<HTMLTextAreaElement | null>
   onRead: () => void
 }
 
 export function useAgentScroll({
   open, tab, drawerOpen, activeKey, connected, conversationReady,
-  reduce, exchanges, operations, helpNote, composerRef, onRead,
+  reduce, exchanges, operations, helpNote, onRead,
 }: UseAgentScrollArgs) {
   const [jump, setJump] = useState(false)
   const logRef = useRef<HTMLDivElement>(null)
@@ -48,11 +47,8 @@ export function useAgentScroll({
         setJump(false)
       }
     })
-    if (matchMedia('(pointer: fine)').matches && connected) {
-      composerRef.current?.focus({ preventScroll: true })
-    }
     return () => cancelAnimationFrame(raf)
-  }, [open, tab, drawerOpen, connected, composerRef])
+  }, [open, tab, drawerOpen, connected])
 
   useEffect(() => {
     const content = logContentRef.current

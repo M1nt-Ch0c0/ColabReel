@@ -1,6 +1,6 @@
 import { ChevronLeft, CircleAlert, SquarePen, Trash2 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { AgentSession, SessionTarget } from '../../api/types'
 import { cx } from '../../lib/util'
 import { useStore } from '../../store/store'
@@ -24,7 +24,7 @@ export interface SessionHistoryDrawerProps {
   failed: boolean
   pending: PendingAction | null
   onRetry: () => void
-  onClose: () => void
+  onClose: (reason: 'back' | 'escape') => void
   onNew: () => void
   onOpen: (s: AgentSession) => void
   onDelete: (s: AgentSession) => Promise<void>
@@ -50,24 +50,15 @@ export function SessionHistoryDrawer({
   const cancelBtnRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLUListElement>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       setConfirmDeleteKey(null)
       setSearch('')
     } else {
-      requestAnimationFrame(() => {
-        drawerRef.current?.focus({ preventScroll: true })
-      })
+      const target = confirmDeleteKey ? cancelBtnRef.current : drawerRef.current
+      target?.focus({ preventScroll: true })
     }
-  }, [open])
-
-  useEffect(() => {
-    if (confirmDeleteKey) {
-      requestAnimationFrame(() => {
-        cancelBtnRef.current?.focus({ preventScroll: true })
-      })
-    }
-  }, [confirmDeleteKey])
+  }, [open, confirmDeleteKey])
 
   const previewByKey = useMemo(() => {
     const map = new Map<string, string>()
@@ -136,7 +127,7 @@ export function SessionHistoryDrawer({
       } else if (pending) {
         onCancelPending()
       } else {
-        onClose()
+        onClose('escape')
       }
       return
     }
@@ -180,7 +171,7 @@ export function SessionHistoryDrawer({
           onKeyDown={handleKeyDown}
         >
           <div className="agent-sessions-head">
-            <button type="button" className="iconbtn sm" aria-label={backLabel ?? C.agent.session.back} onClick={onClose}>
+            <button type="button" className="iconbtn sm" aria-label={backLabel ?? C.agent.session.back} onClick={() => onClose('back')}>
               <ChevronLeft size={16} />
             </button>
             <b>{C.agent.session.title}</b>
