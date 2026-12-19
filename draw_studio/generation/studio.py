@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import collections
-import inspect
 import threading
 import time
 import uuid
@@ -479,26 +478,36 @@ class Studio:
             raise
         return True
 
-    def shutdown(self, *, drain_timeout: float = 8.0) -> bool:
-        """Flush state and join runner, job, grab, release, callback, and Colab refresh threads cleanly before exit."""
-        drain_timeout = max(0.0, float(drain_timeout))
-        deadline = time.monotonic() + drain_timeout
+    def detach_operations(self) -> None:
+        with self._lock:
+            self.on_job_finished = None
+            self.is_operation_job_active = None
+
+    def begin_close(self) -> None:
         with self._work:
+            if self._closing:
+                return
             self._closing = True
             self._grab_canceled = True
             for job in self._running.values():
                 if not job.get("committing"):
                     job["cancel_requested"] = True
-            runner = self._runner
-            interrupt = any(not job.get("committing") for job in self._running.values())
             self.cancel_idle()
-            if self._recovered or (self._state_committed and not self._recovery_incomplete):
-                self._save_state_locked()
             self._wake_runner_locked()
-        me = threading.current_thread()
         begin_close = getattr(self.colab, "begin_close", None)
         if callable(begin_close):
             begin_close()
+
+    def shutdown(self, *, drain_timeout: float = 8.0) -> bool:
+        """Flush state and join runner, job, grab, release, callback, and Colab refresh threads."""
+        deadline = time.monotonic() + max(0.0, float(drain_timeout))
+        self.begin_close()
+        with self._work:
+            runner = self._runner
+            interrupt = any(not job.get("committing") for job in self._running.values())
+            if self._recovered or (self._state_committed and not self._recovery_incomplete):
+                self._save_state_locked()
+        me = threading.current_thread()
         drained = True
         if interrupt:
             rem_interrupt = min(2.0, max(0.0, deadline - time.monotonic()))
@@ -574,15 +583,7 @@ class Studio:
             colab_close = getattr(self.colab, "close", None)
             if callable(colab_close):
                 remaining = max(0.0, deadline - time.monotonic())
-                try:
-                    close_params = inspect.signature(colab_close).parameters
-                except (TypeError, ValueError):
-                    close_params = {}
-                if "timeout" in close_params:
-                    colab_res = colab_close(timeout=remaining)
-                else:
-                    colab_res = colab_close()
-                if colab_res is False:
+                if colab_close(timeout=remaining) is False:
                     drained = False
         finally:
             self.proxies.close()

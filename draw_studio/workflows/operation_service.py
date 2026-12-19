@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import io
 import json
 import os
@@ -14,7 +13,6 @@ import sqlite3
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +21,7 @@ from typing import Annotated, Literal
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
+from .writer_pool import WriterPool
 from ..generation.job_identity import reserve_job_id
 from ..errors import StateConflict
 from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS, VIDEO_MODELS
@@ -293,7 +292,7 @@ class Operations:
         self._op_locks: dict[str, list] = {}
         self._auto_retry_lock = threading.Lock()
         self._auto_retry_inflight: set[tuple[str, str, str]] = set()
-        self._retry_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="op-retry")
+        self._retry_executor = WriterPool(max_workers=2, thread_name_prefix="op-retry")
         self._closed = False
         if getattr(studio, "is_operation_job_active", None) is None:
             studio.is_operation_job_active = self.is_job_active
@@ -338,41 +337,10 @@ class Operations:
                 canceled.append(jid)
         return canceled
 
-    @staticmethod
-    def _enqueue_accepts_before_commit(studio) -> bool:
-        fn = getattr(studio, "enqueue_frozen", None)
-        if fn is None:
-            return False
-        side_effect = getattr(fn, "side_effect", None)
-        if callable(side_effect):
-            try:
-                if "before_commit" in inspect.signature(side_effect).parameters:
-                    return True
-            except (TypeError, ValueError):
-                pass
-        try:
-            params = inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            return False
-        if "before_commit" in params:
-            return True
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            cls_fn = getattr(type(studio), "enqueue_frozen", None)
-            if cls_fn is not None and cls_fn is not fn:
-                try:
-                    cls_params = inspect.signature(cls_fn).parameters
-                except (TypeError, ValueError):
-                    return True
-                return "before_commit" in cls_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in cls_params.values()
-                )
-            return True
-        return False
-
-    def shutdown(self) -> None:
+    def shutdown(self, *, wait_timeout: float = 5.0) -> bool:
         with self._auto_retry_lock:
             self._closed = True
-        self._retry_executor.shutdown(wait=False)
+        return self._retry_executor.shutdown(timeout=wait_timeout)
 
     @contextmanager
     def _op_lock(self, operation_id: str):
@@ -982,6 +950,9 @@ class Operations:
 
         def _run() -> None:
             try:
+                with self._auto_retry_lock:
+                    if self._closed:
+                        return
                 with self.store.transaction() as db:
                     row = db.execute(
                         "SELECT state, job_id, retry_count FROM operation_items WHERE operation_id=? AND item_key=?",
@@ -1552,29 +1523,11 @@ class Operations:
 
         enqueued: list[dict] | None = None
         try:
-            if self._enqueue_accepts_before_commit(studio):
-                enqueued = studio.enqueue_frozen(
-                    jobs,
-                    refs,
-                    last,
-                    video,
-                    lora_checks=checks,
-                    grab=grab,
-                    wait_for_gpu=wait_for_gpu,
-                    before_commit=_reservation_still_owned,
-                )
-            elif _reservation_still_owned():
-                enqueued = studio.enqueue_frozen(
-                    jobs,
-                    refs,
-                    last,
-                    video,
-                    lora_checks=checks,
-                    grab=grab,
-                    wait_for_gpu=wait_for_gpu,
-                )
-            else:
-                enqueued = []
+            enqueued = studio.enqueue_frozen(
+                jobs, refs, last, video,
+                lora_checks=checks, grab=grab, wait_for_gpu=wait_for_gpu,
+                before_commit=_reservation_still_owned,
+            )
         except Exception as exc:
             enqueue_exc = exc
 

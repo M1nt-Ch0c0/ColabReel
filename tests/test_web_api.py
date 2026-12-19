@@ -176,7 +176,7 @@ class WebTests(unittest.TestCase):
                        for ep in ("first", "second")}
         used = []
 
-        def sessions():
+        def sessions(*, cancel_check=None):
             snapshot = dict(assignments)
             lookup.set()
             assert resume.wait(5)

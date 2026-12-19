@@ -445,7 +445,7 @@ def test_exhausted_grab_restores_queue_and_accepts_new_allocation(tmp_path, monk
 
     try:
         with patch.object(restarted.colab, "has_credentials", return_value=True), \
-             patch.object(restarted.colab, "held_gpu_sessions", side_effect=lambda: dict(held)), \
+             patch.object(restarted.colab, "held_gpu_sessions", side_effect=lambda **_: dict(held)), \
              patch.object(restarted.colab, "ensure_session", side_effect=acquire) as allocate, \
              patch.object(restarted.colab, "upload_file"), patch.object(restarted.colab, "execute_code"), \
              patch.object(restarted.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
@@ -880,7 +880,7 @@ def test_consecutive_jobs_reuse_ref_cache_and_report_step_progress(tmp_path, mon
         if remote == "content/job.json":
             job_configs.append(json.loads(local.read_text(encoding="utf-8")))
 
-    def fake_execute(s, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+    def fake_execute(s, code, cancel_check=None, idle_timeout=0.0, progress_cb=None, job_id=None):
         uploads_per_job.append(list(cur_uploads))
         cur_uploads.clear()
         if progress_cb:

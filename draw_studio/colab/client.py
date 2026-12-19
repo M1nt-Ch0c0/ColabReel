@@ -9,7 +9,6 @@ output and tqdm progress parsing, file upload/download, and clean teardown (unas
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import re
@@ -357,19 +356,6 @@ class ColabBackend:
         if self._transport is not None:
             return self._transport.snapshot()
         return None
-
-    def _open_client(self, route: RouteSnapshot | None = None) -> Client:
-        if route is None:
-            return self._client()
-        try:
-            sig = inspect.signature(self._client)
-            if "route" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                return self._client(route=route)
-        except (TypeError, ValueError):
-            pass
-        return self._client()
 
     def set_grab_state(
         self,
@@ -1308,7 +1294,7 @@ class ColabBackend:
 
         accelerator = GPU_MAP[gpu_key]
         active_route: RouteSnapshot | None = route
-        client = self._open_client(active_route)
+        client = self._client(route=active_route)
         self._register_active_client(client)
         try:
             with self._status_lock:
@@ -1393,7 +1379,7 @@ class ColabBackend:
                             self._unregister_active_client(client)
                             _close_client(client)
                             client = None
-                            client = self._open_client(slot_route)
+                            client = self._client(route=slot_route)
                             self._register_active_client(client)
                             if len(raw_proxies) > 1:
                                 self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(raw_proxies)}）")
@@ -1403,7 +1389,7 @@ class ColabBackend:
                             client = None
                             maybe_route = hook_or_route()
                             slot_route = maybe_route if isinstance(maybe_route, RouteSnapshot) else None
-                            client = self._open_client(slot_route)
+                            client = self._client(route=slot_route)
                             self._register_active_client(client)
                             if len(raw_proxies) > 1:
                                 self.log(f"切换至出口线路：{p_label}（第 {r_idx}/{rounds} 轮 · 线路 {p_idx + 1}/{len(raw_proxies)}）")

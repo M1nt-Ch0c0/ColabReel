@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import dataclass
 import hashlib
@@ -14,6 +13,7 @@ from typing import Any
 
 from ..api.error_models import ERROR_CODES
 from ..logs import redact_secrets
+from .writer_pool import WriterPool
 from .tool_trace import TOOL_FIELDS, append_or_update, call_identity, merge_tool
 from .copilot import (
     RECENT_EXCHANGES_CAP,
@@ -764,7 +764,7 @@ class SessionSyncCoordinator:
         self._in_flight: set[str] = set()
         self._last_kick: dict[str, tuple[int, float]] = {}
         self._followup_timers: dict[str, tuple[int, threading.Timer]] = {}
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-sync")
+        self._executor = WriterPool(max_workers=2, thread_name_prefix="studio-sync")
 
     def begin_close(self) -> None:
         with self._lock:
@@ -776,18 +776,7 @@ class SessionSyncCoordinator:
 
     def shutdown(self, *, wait_timeout: float = 5.0) -> bool:
         self.begin_close()
-        self._executor.shutdown(wait=False, cancel_futures=True)
-        threads = list(getattr(self._executor, "_threads", ()))
-        deadline = time.monotonic() + max(0.0, float(wait_timeout))
-        drained = True
-        for thread in threads:
-            if thread is threading.current_thread() or not thread.is_alive():
-                continue
-            remaining = max(0.0, deadline - time.monotonic())
-            thread.join(timeout=remaining)
-            if thread.is_alive():
-                drained = False
-        return drained
+        return self._executor.shutdown(timeout=wait_timeout, cancel_futures=True)
 
     def cancel_followup(self, key: str) -> None:
         if not key:

@@ -209,7 +209,7 @@ def test_queue_persistence_and_recovery() -> None:
             def get_hf_token(self, fb=""):
                 return ""
 
-            def execute_code(self, s, code, cancel_check=None, idle_timeout=0, progress_cb=None):
+            def execute_code(self, s, code, cancel_check=None, idle_timeout=0, progress_cb=None, job_id=None):
                 self.started.set()
                 self.gate.wait(timeout=3.0)
 
@@ -330,7 +330,7 @@ def test_gpu_shape_and_retry_cancel() -> None:
             def _post_assignment(self, nbh, tok, variant, acc, shape):
                 return FakePostResp()
 
-        backend._client = lambda: FakeClient()  # type: ignore[method-assign]
+        backend._client = lambda route=None: FakeClient()  # type: ignore[method-assign]
 
         for gpu_name, exp_shape in [("H100", None), ("G4", None), ("L4", None), ("A100", cb.Shape.HIGH_RAM)]:
             seen_shapes.clear()
@@ -347,7 +347,7 @@ def test_gpu_shape_and_retry_cancel() -> None:
             def _post_assignment(self, nbh, tok, variant, acc, shape):
                 raise cb.ColabRequestError("Service Unavailable", request=None, response=Resp503())
 
-        backend._client = lambda: Client503()  # type: ignore[method-assign]
+        backend._client = lambda route=None: Client503()  # type: ignore[method-assign]
         cancel_flag = {"v": False}
 
         def trip():
@@ -382,7 +382,7 @@ def test_gpu_shape_and_retry_cancel() -> None:
                     raise cb.ColabRequestError("Service Unavailable", request=None, response=Resp503())
                 return FakePostResp()
 
-        backend._client = lambda: FallbackClient()  # type: ignore[method-assign]
+        backend._client = lambda route=None: FallbackClient()  # type: ignore[method-assign]
         attempts = []
         sess_fb = backend.ensure_session(
             gpu="A100", high_mem=True, session_name="s-fb", fallback_gpus=["A100", "L4"],
@@ -444,7 +444,7 @@ def test_multi_refs_and_local_gateway_proxy_bypass() -> None:
             def get_hf_token(self, fb=""):
                 return ""
 
-            def execute_code(self, s, code, cancel_check=None, idle_timeout=0, progress_cb=None):
+            def execute_code(self, s, code, cancel_check=None, idle_timeout=0, progress_cb=None, job_id=None):
                 pass
 
             def download_file(self, s, remote, local):

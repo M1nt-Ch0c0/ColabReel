@@ -126,7 +126,7 @@ class FakeColab:
     def status_report(self, force: bool = False, blocking: bool = True) -> dict:
         return {"authed": True, "ok": True, "balance": 100.0, "sessions": [{"gpu": "H100", "endpoint": FakeSession.endpoint}], "eligible_gpus": ["A100", "H100"]}
 
-    def held_gpu_sessions(self):
+    def held_gpu_sessions(self, *, cancel_check=None):
         return {FakeSession.endpoint: FakeSession()}
 
     def ensure_session(self, **kwargs):

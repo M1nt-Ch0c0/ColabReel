@@ -200,22 +200,25 @@ class WorkflowEngine:
         except OSError as exc:
             self.log(f"分镜输出同步失败 ({type(exc).__name__})")
 
-    def detach_harness(self, *, timeout: float = 15.0) -> bool:
-        """Stop run admission, cancel active workflow/FFmpeg execution, join worker, then detach & close SQLite."""
+    def begin_close(self) -> None:
         with self._lock:
             self._closing = True
             self._cancel_event.set()
+
+    def drain(self, *, timeout: float) -> bool:
+        with self._lock:
             thread = self._active_thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.0, float(timeout)))
         with self._lock:
-            live_thread = self._active_thread
-            drained = (thread is None or not thread.is_alive()) and (
-                live_thread is None or not live_thread.is_alive() or live_thread is threading.current_thread()
-            )
-            if not drained:
-                # Never close or detach SQLite while a workflow worker thread is still alive.
-                return False
+            return not any(t is not None and t.is_alive() for t in (thread, self._active_thread))
+
+    def detach_harness(self, *, timeout: float = 15.0) -> bool:
+        """The engine owns SQLite detachment. Never detach while a workflow may write."""
+        self.begin_close()
+        if not self.drain(timeout=timeout):
+            return False
+        with self._lock:
             store, self.harness_store = self.harness_store, None
         if store is not None:
             store.close()

@@ -1101,19 +1101,23 @@ class HarnessSessions:
                 "del_gen": self._deleted_generations.get(key, 0),
             }
 
-    def shutdown(self, *, wait_timeout: float = 15.0) -> bool:
+    def begin_close(self) -> None:
         with self.lock:
             self._closing = True
-            leases = list(self.active_turns.values())
-            for lease in leases:
+            for lease in self.active_turns.values():
                 lease.cancel.set()
+
+    def shutdown(self, *, wait_timeout: float = 15.0) -> bool:
+        self.begin_close()
+        with self.lock:
+            leases = list(self.active_turns.values())
         deadline = time.monotonic() + max(0.0, float(wait_timeout))
         drained = True
         for lease in leases:
             if not lease.has_worker:
                 continue
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not lease.done_event.wait(timeout=remaining):
+            if not lease.done_event.wait(timeout=max(0.0, remaining)):
                 drained = False
                 continue
             thread = lease.thread

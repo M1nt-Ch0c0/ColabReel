@@ -1394,7 +1394,7 @@ class BrowserTest(unittest.TestCase):
             with connected_fake_dsh(rt), \
                  patch.object(rt.colab, "status_report", side_effect=status_report), \
                  patch.object(rt.colab, "has_credentials", side_effect=lambda: authed_state["ok"]), \
-                 patch.object(rt.colab, "held_gpu_sessions", side_effect=lambda: dict(held)), \
+                 patch.object(rt.colab, "held_gpu_sessions", side_effect=lambda **_: dict(held)), \
                  patch.object(rt.colab, "ensure_session", side_effect=allocate) as provision, \
                  patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code"), \
                  patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):

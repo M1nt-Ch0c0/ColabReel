@@ -72,7 +72,7 @@ def resource_cloud(backend):
         check_proxy(ep, request)
         return cloud.kernels[ep]
 
-    def client():
+    def client(*, route=None):
         session = requests.Session()
         session.trust_env = False
         session.headers["Authorization"] = "Bearer control-fixture"

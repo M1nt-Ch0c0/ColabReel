@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import shutil
 import sys
@@ -235,17 +234,7 @@ def job_worker(studio, job: dict, session: SessionState | None, error: str) -> N
 
 
 def _query_held_gpu_sessions(studio) -> dict:
-    held_fn = studio.colab.held_gpu_sessions
-    try:
-        params = inspect.signature(held_fn).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "cancel_check" in params:
-        try:
-            return held_fn(cancel_check=lambda: studio._closing)
-        except TypeError:
-            pass
-    return held_fn()
+    return studio.colab.held_gpu_sessions(cancel_check=lambda: studio._closing)
 
 
 def _check_operation_jobs_unlocked(studio, pairs: list[tuple[str, str]]) -> tuple[bool, bool]:
@@ -751,22 +740,12 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                     studio.notify_state_changed()
 
         has_ref_inputs = bool((remote.get("has_image") and refs_to_upload) or (remote.get("has_last_image") and last))
-        exec_fn = studio.colab.execute_code
-        sig_target = getattr(exec_fn, "side_effect", None)
-        sig_fn = sig_target if callable(sig_target) else exec_fn
-        try:
-            exec_params = inspect.signature(sig_fn).parameters
-            accepts_job_id = "job_id" in exec_params or any(
-                param.kind == inspect.Parameter.VAR_KEYWORD for param in exec_params.values()
-            )
-        except (TypeError, ValueError):
-            accepts_job_id = False
-        exec_kwargs: dict = {"cancel_check": canceled, "idle_timeout": 0.0, "progress_cb": on_progress}
-        if accepts_job_id:
-            exec_kwargs["job_id"] = job["id"]
         for ref_attempt in range(2):
             try:
-                exec_fn(session, runner_code, **exec_kwargs)
+                studio.colab.execute_code(
+                    session, runner_code, cancel_check=canceled, idle_timeout=0.0,
+                    progress_cb=on_progress, job_id=job["id"],
+                )
                 break
             except Exception as exc:
                 if (

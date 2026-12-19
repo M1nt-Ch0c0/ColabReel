@@ -99,7 +99,7 @@ class _StubColab:
     def get_hf_token(self, fb=""):
         return fb
 
-    def execute_code(self, session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+    def execute_code(self, session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None, job_id=None):
         self.executed_code.append(code)
         if progress_cb:
             progress_cb({"label": "图像去噪", "pct": 50, "detail": "1/2", "rate": "1.0s/step"})
@@ -365,20 +365,27 @@ def test_runtime_missing_secret_error_and_shutdown_order(tmp_path, monkeypatch):
     rt = Runtime.open(tmp_path)
 
     order: list[str] = []
-    orig_hs = rt.harness_sessions.shutdown
-    orig_dsh = rt.dsh.shutdown
-    orig_studio = rt.studio.shutdown
-    orig_detach = rt.workflows.detach_harness
-    orig_close = rt.harness_store.close
+    def record(name, action):
+        def call(*args, **kwargs):
+            order.append(name)
+            return action(*args, **kwargs)
+        return call
 
-    monkeypatch.setattr(rt.harness_sessions, "shutdown", lambda: (order.append("harness_sessions"), orig_hs()))
-    monkeypatch.setattr(rt.dsh, "shutdown", lambda: (order.append("dsh"), orig_dsh()))
-    monkeypatch.setattr(rt.studio, "shutdown", lambda: (order.append("studio"), orig_studio()))
-    monkeypatch.setattr(rt.workflows, "detach_harness", lambda: (order.append("detach_harness"), orig_detach()))
-    monkeypatch.setattr(rt.harness_store, "close", lambda: (order.append("harness_store_close"), orig_close()))
+    for service, method, name in [
+        (rt.harness_sessions, "begin_close", "stop_admission"),
+        (rt.dsh, "shutdown", "dsh"),
+        (rt.harness_sessions, "shutdown", "drain_sessions"),
+        (rt.studio, "shutdown", "studio"),
+        (rt.workflows, "detach_harness", "detach_harness"),
+        (rt.harness_store, "close", "harness_store_close"),
+    ]:
+        monkeypatch.setattr(service, method, record(name, getattr(service, method)))
 
     rt.shutdown()
-    assert order[:4] == ["harness_sessions", "dsh", "studio", "detach_harness"]
+    assert order[0] == "stop_admission"
+    assert [event for event in order if event != "stop_admission"] == [
+        "dsh", "drain_sessions", "studio", "detach_harness", "harness_store_close",
+    ]
     assert rt.studio.on_job_finished is None
 
 
@@ -620,7 +627,7 @@ def test_comfy_uploads_worker_modules_worker_rev_hashing_and_job_canceled(tmp_pa
     assert rev1 != rev2
 
     # 3. JobCanceled classifies as canceled without localized string matching.
-    def raise_canceled(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+    def raise_canceled(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None, job_id=None):
         raise JobCanceled("custom non-localized cancel")
 
     colab.execute_code = raise_canceled  # type: ignore[method-assign]
@@ -854,7 +861,7 @@ def test_job_error_redacts_secrets_and_stage_based_progress_precedence(tmp_path)
     # 1. Stage-based image_denoise precedence works regardless of localized label text.
     observed_progress: list[dict | None] = []
 
-    def staged_exec(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+    def staged_exec(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None, job_id=None):
         assert progress_cb is not None
         progress_cb({"stage": "image_denoise", "label": "Renamed Denoise Label", "pct": 40, "detail": "2/5", "rate": ""})
         observed_progress.append(dict(studio.snapshot()["current"]["progress"]))
@@ -916,7 +923,7 @@ def test_wait_for_job_deadline_cancels_gpu_job(tmp_path):
     started = threading.Event()
     interrupted = threading.Event()
 
-    def slow_exec(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+    def slow_exec(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None, job_id=None):
         started.set()
         assert interrupted.wait(5.0)
         raise JobCanceled("interrupted")
@@ -1006,7 +1013,7 @@ def test_remote_ref_hash_mismatch_invalidates_cache_and_retries_bounded(tmp_path
 
     attempts = {"n": 0}
 
-    def exec_once_mismatch(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None):
+    def exec_once_mismatch(session, code, cancel_check=None, idle_timeout=0.0, progress_cb=None, job_id=None):
         attempts["n"] += 1
         if attempts["n"] == 1:
             raise RuntimeError("Colab 执行报错：RuntimeError: REF_HASH_MISMATCH: stale cache")
