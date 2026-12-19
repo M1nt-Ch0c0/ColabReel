@@ -37,7 +37,7 @@ _STUDIO_RPC_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}")
 _GH_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{20,}")
-_DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}")
+_DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]*", re.IGNORECASE)
 _WS_COLLAPSE_RE = re.compile(r"\s+")
 
 _SKILL_USE_PREFIX = "\n\n请使用技能 "
@@ -98,12 +98,16 @@ def strip_studio_prompt_wrappers(
         return s.strip(), None
 
     # 1. Strip [当前界面上下文] ... prefix (with or without legacy <skill_content> block).
+    is_prompt_writing_turn = False
     if s.startswith("[当前界面上下文] "):
         if '<skill_content name="colabreel-workbench">' in s and "</skill_content>" in s:
             end_idx = s.find("</skill_content>") + len("</skill_content>")
+            header = s[:end_idx]
+            is_prompt_writing_turn = "当前是提示词写作回合" in header
             s = s[end_idx:].lstrip("\r\n")
         elif "\n\n" in s:
-            s = s.split("\n\n", 1)[1]
+            header, s = s.split("\n\n", 1)
+            is_prompt_writing_turn = "当前是提示词写作回合" in header
 
     # 2. Strip legacy local history envelope.
     if s.startswith(_LEGACY_HISTORY_PREFIX) and _LEGACY_HISTORY_SEP in s:
@@ -130,8 +134,8 @@ def strip_studio_prompt_wrappers(
             inferred_cmd = {"name": skill_name, "args": "", "source": "skill"}
             s = f"/{skill_name}"
 
-    # 4. Strip trailing prompt-writing rubric if present.
-    if _PROMPT_GUIDE_MARKER in s:
+    # 4. Strip trailing prompt-writing rubric only when the stripped context header marked a prompt-writing turn.
+    if is_prompt_writing_turn and _PROMPT_GUIDE_MARKER in s:
         s = s.split(_PROMPT_GUIDE_MARKER, 1)[0]
 
     return s.strip(), inferred_cmd
@@ -606,14 +610,10 @@ def merge_synced_turns(
     changed = False
     added_count = 0
     upgraded_ids: list[str] = []
-    latest_preview: str | None = None
     first_title: str | None = None
 
     def _note_preview_and_title(row: dict[str, Any], *, is_new: bool) -> None:
-        nonlocal latest_preview, first_title
-        ans = str(row.get("answer") or "").strip()
-        if ans:
-            latest_preview = ans
+        nonlocal first_title
         if is_new and first_title is None:
             usr = str(row.get("user") or "").strip()
             if usr:
@@ -720,7 +720,15 @@ def merge_synced_turns(
                         break
 
         existing_done_count = sum(
-            1 for r in rows if r.get("state") == "done" and not r.get("background")
+            1
+            for r in rows
+            if r.get("state") == "done"
+            and not r.get("background")
+            and (
+                r.get("dsh_created_at") is None
+                or dsh_created_at is None
+                or r.get("dsh_created_at") == dsh_created_at
+            )
         )
 
         if matched_t_to_row:
@@ -782,6 +790,17 @@ def merge_synced_turns(
                     _note_preview_and_title(new_row, is_new=True)
 
     rows = rows[-RECENT_EXCHANGES_CAP:]
+    if added_count > 0 or upgraded_ids:
+        latest_preview = next(
+            (
+                str(r.get("answer") or "").strip()
+                for r in reversed(rows)
+                if not r.get("background") and str(r.get("answer") or "").strip()
+            ),
+            None,
+        )
+    else:
+        latest_preview = None
     return MergeResult(
         rows=rows,
         changed=changed,
@@ -824,8 +843,8 @@ class SessionSyncCoordinator:
 
     def shutdown(self, *, wait_timeout: float = 5.0) -> bool:
         self.begin_close()
-        threads = list(getattr(self._executor, "_threads", ()))
         self._executor.shutdown(wait=False, cancel_futures=True)
+        threads = list(getattr(self._executor, "_threads", ()))
         deadline = time.monotonic() + max(0.0, float(wait_timeout))
         drained = True
         for thread in threads:

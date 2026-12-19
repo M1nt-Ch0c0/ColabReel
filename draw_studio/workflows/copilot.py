@@ -2408,7 +2408,9 @@ def run_projected_host_turn(runtime, stream) -> None:
             return
         eff_scope = conversation_key
 
-    # Symmetric live-writer dedup: skip host_turn already covered by SessionSyncCoordinator cursor.
+    # Symmetric live-writer dedup: skip host_turn only when that exact turn was already persisted
+    # (or evicted past the 60-row cap), avoiding false drops on DSH's 0ms /goal race where
+    # command/run=0, turn/start=1, command/done=2 advances last_dsh_seq=2 before Round 1 wakes.
     started_created_at = opt_nonneg_int(started.get("dsh_created_at"))
     started_start_seq = opt_nonneg_int(started.get("dsh_start_seq"))
     if started_created_at is not None and started_start_seq is not None:
@@ -2420,8 +2422,28 @@ def run_projected_host_turn(runtime, stream) -> None:
             and sync_state["dsh_created_at"] == started_created_at
             and started_start_seq <= sync_state["last_dsh_seq"]
         ):
-            dsh.drop_host_turn(dsh_session_id, turn_id)
-            return
+            existing_rows = recent_exchanges(runtime.root, conversation_key)
+            already_recorded = any(
+                r.get("dsh_start_seq") == started_start_seq
+                and (r.get("dsh_created_at") is None or r.get("dsh_created_at") == started_created_at)
+                for r in existing_rows
+            )
+            evicted_already = False
+            if not already_recorded and len(existing_rows) >= RECENT_EXCHANGES_CAP:
+                earliest_epoch_start = next(
+                    (
+                        opt_nonneg_int(r.get("dsh_start_seq"))
+                        for r in existing_rows
+                        if r.get("dsh_created_at") == started_created_at
+                        and opt_nonneg_int(r.get("dsh_start_seq")) is not None
+                    ),
+                    None,
+                )
+                if earliest_epoch_start is not None and earliest_epoch_start > started_start_seq:
+                    evicted_already = True
+            if already_recorded or evicted_already:
+                dsh.drop_host_turn(dsh_session_id, turn_id)
+                return
 
     editor, base_revision = resolve_session_editor(
         runtime,

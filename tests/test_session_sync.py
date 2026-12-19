@@ -849,6 +849,7 @@ def test_stage_keyed_composer_cross_stage_tools_and_deleted_run_degradation(tmp_
                 assert rt.workflows.delete_run(rid)
                 degraded_ctx = host.tool(wf_sess["key"], "studio_read_context", {})
                 assert degraded_ctx["target"] == {"kind": "none"}
+                assert degraded_ctx["draft_id"] is None
                 assert degraded_ctx["deleted_run_id"] == rid
                 assert degraded_ctx["workflow"] is None
                 assert "hint" in degraded_ctx
@@ -1010,4 +1011,225 @@ def test_session_sync_phase3_aborts_on_concurrent_delete_or_turn_and_drains_on_s
             assert entered2.wait(2.0)
             release2.set()
         # Exiting local_runtime() runs rt.shutdown() and must drain session_sync cleanly without ShutdownDrainError!
+
+
+def test_zero_ms_goal_race_keeps_live_round1_while_dropping_persisted_and_evicted_duplicates(tmp_path: Path):
+    """#58 Finding #1: command/run=0, turn/start=1, command/done=2 advances last_dsh_seq=2 before Round 1 wakes."""
+    with local_runtime(tmp_path) as rt:
+        rt.dsh._reconnect_sync_settle_seconds = 5.0
+        with stateful_model(tmp_path, runtime=rt) as (_, host):
+            sess = rt.harness_store.create_session(scope="as_" + "a" * 32, workspace="workflow", title="0ms目标竞态")
+            key = sess["key"]
+            epoch = 42000
+
+            # /goal command finished first with (dsh_start_seq=0, dsh_end_seq=2) -> SQLite last_dsh_seq=2.
+            with rt.harness_sessions.finalization_gate(key):
+                copilot._write_recent_exchanges(tmp_path, key, [{
+                    "id": "0" * 32,
+                    "user": "/goal 构建三镜动画",
+                    "answer": "已启动目标",
+                    "command": {"name": "goal", "args": "构建三镜动画", "source": "command"},
+                    "tools": [],
+                    "blocks": [{"type": "text", "text": "已启动目标"}],
+                    "workspace": "workflow",
+                    "state": "done",
+                    "origin": "studio",
+                    "dsh_created_at": epoch,
+                    "dsh_start_seq": 0,
+                    "dsh_end_seq": 2,
+                }])
+            rt.harness_store.commit_session_sync(key, dsh_created_at=epoch, last_dsh_seq=2)
+
+            # 1. Live Goal Round 1 arrives with dsh_start_seq=1 <= last_dsh_seq(2) -> MUST NOT be dropped!
+            host.emit_host_turn(key, "1" * 32, 0, {
+                "type": "started",
+                "user": "继续执行目标",
+                "origin": "goal",
+                "model": "test",
+                "dsh_created_at": epoch,
+                "dsh_start_seq": 1,
+            })
+            host.emit_host_turn(key, "1" * 32, 1, {
+                "type": "done",
+                "message": "目标第 1 轮实时完成",
+                "dsh_created_at": epoch,
+                "dsh_start_seq": 1,
+                "dsh_end_seq": 14,
+            })
+            assert _wait_until(lambda: len(copilot.recent_exchanges(tmp_path, key)) == 2, timeout=4.0)
+            rows = copilot.recent_exchanges(tmp_path, key)
+            assert rows[1]["answer"] == "目标第 1 轮实时完成"
+            assert rows[1]["dsh_start_seq"] == 1 and rows[1]["dsh_end_seq"] == 14
+            assert rt.harness_store.get_session_sync_state(key)["last_dsh_seq"] == 14
+
+            # 2. Duplicate host_turn with ALREADY-PERSISTED dsh_start_seq=1 IS dropped cleanly!
+            host.emit_host_turn(key, "2" * 32, 0, {
+                "type": "started",
+                "user": "重复投递第 1 轮",
+                "origin": "goal",
+                "model": "test",
+                "dsh_created_at": epoch,
+                "dsh_start_seq": 1,
+            })
+            host.emit_host_turn(key, "2" * 32, 1, {
+                "type": "done",
+                "message": "不应重复写入",
+                "dsh_created_at": epoch,
+                "dsh_start_seq": 1,
+                "dsh_end_seq": 14,
+            })
+            assert _wait_until(lambda: not rt.dsh._host_turns, timeout=3.0)
+            assert len(copilot.recent_exchanges(tmp_path, key)) == 2
+
+            # 3. Duplicate host_turn whose start_seq was already evicted past RECENT_EXCHANGES_CAP (60) IS dropped!
+            evicted_key = rt.harness_store.create_session(scope="as_" + "b" * 32, workspace="workflow", title="已淘汰重复")["key"]
+            full_rows = [
+                {
+                    "id": f"{i:032x}",
+                    "user": f"u{i}",
+                    "answer": f"a{i}",
+                    "tools": [],
+                    "blocks": [{"type": "text", "text": f"a{i}"}],
+                    "workspace": "workflow",
+                    "state": "done",
+                    "origin": "host",
+                    "dsh_created_at": epoch,
+                    "dsh_start_seq": 100 + i * 2,
+                    "dsh_end_seq": 101 + i * 2,
+                }
+                for i in range(copilot.RECENT_EXCHANGES_CAP)
+            ]
+            with rt.harness_sessions.finalization_gate(evicted_key):
+                copilot._write_recent_exchanges(tmp_path, evicted_key, full_rows)
+            rt.harness_store.commit_session_sync(
+                evicted_key,
+                dsh_created_at=epoch,
+                last_dsh_seq=full_rows[-1]["dsh_end_seq"],
+            )
+            host.emit_host_turn(evicted_key, "3" * 32, 0, {
+                "type": "started",
+                "user": "远古已被淘汰的重复回合",
+                "origin": "host",
+                "model": "test",
+                "dsh_created_at": epoch,
+                "dsh_start_seq": 5,
+            })
+            host.emit_host_turn(evicted_key, "3" * 32, 1, {
+                "type": "done",
+                "message": "不应复活已淘汰回合",
+                "dsh_created_at": epoch,
+                "dsh_start_seq": 5,
+                "dsh_end_seq": 6,
+            })
+            assert _wait_until(lambda: not rt.dsh._host_turns, timeout=3.0)
+            after_evict = copilot.recent_exchanges(tmp_path, evicted_key)
+            assert len(after_evict) == copilot.RECENT_EXCHANGES_CAP
+            assert after_evict[-1]["dsh_start_seq"] == full_rows[-1]["dsh_start_seq"]
+
+
+def test_empty_log_epoch_reset_preserves_subsequent_epoch2_turns_and_middle_insert_preview(tmp_path: Path):
+    """#58 Findings #2 & #4: Epoch-1 rows never block Epoch-2 turns after empty epoch_reset, and latest_preview uses newest row."""
+    with local_runtime(tmp_path) as rt:
+        rt.dsh._reconnect_sync_settle_seconds = 5.0
+        with stateful_model(tmp_path, runtime=rt) as (_, host):
+            sess = rt.harness_store.create_session(scope="as_" + "c" * 32, workspace="workflow", title="纪元重置")
+            key = sess["key"]
+            # Seed Epoch-1 done row + SQLite cursor (1000, 2).
+            with rt.harness_sessions.finalization_gate(key):
+                copilot._write_recent_exchanges(tmp_path, key, [{
+                    "id": "a" * 32,
+                    "user": "纪元1问题",
+                    "answer": "纪元1回答",
+                    "tools": [],
+                    "blocks": [{"type": "text", "text": "纪元1回答"}],
+                    "workspace": "workflow",
+                    "state": "done",
+                    "origin": "studio",
+                    "dsh_created_at": 1000,
+                    "dsh_start_seq": 1,
+                    "dsh_end_seq": 2,
+                }])
+            rt.harness_store.commit_session_sync(key, dsh_created_at=1000, last_dsh_seq=2)
+
+            # Sync #1: Session was recreated empty on DSH (createdAt=2000, cursor=-1 -> None).
+            host.sync_handler = lambda _p: {
+                "status": "epoch_reset",
+                "dsh_created_at": 2000,
+                "cursor": -1,
+                "epoch_reset": True,
+                "in_progress": False,
+                "truncated": False,
+                "skipped_turns": 0,
+                "turns": [],
+            }
+            res1 = rt.session_sync.sync_session(key, force=False)
+            assert res1["status"] == "epoch_reset"
+            st1 = rt.harness_store.get_session_sync_state(key)
+            assert st1["dsh_created_at"] == 2000 and st1["last_dsh_seq"] is None
+
+            # Sync #2 (auto-sync, force=False, epoch_reset=False): Epoch-2 turn arrives!
+            host.sync_handler = lambda _p: {
+                "status": "synced",
+                "dsh_created_at": 2000,
+                "cursor": 4,
+                "epoch_reset": False,
+                "in_progress": False,
+                "truncated": False,
+                "skipped_turns": 0,
+                "turns": [{
+                    "rpc_id": None,
+                    "user": "纪元2桌面端问题",
+                    "answer": "纪元2完整答复",
+                    "tools": [],
+                    "blocks": [{"type": "text", "text": "纪元2完整答复"}],
+                    "state": "done",
+                    "origin": "host",
+                    "dsh_created_at": 2000,
+                    "dsh_start_seq": 0,
+                    "dsh_end_seq": 4,
+                }],
+            }
+            res2 = rt.session_sync.sync_session(key, force=False)
+            assert res2["status"] == "synced" and res2["added_count"] == 1
+            rows = copilot.recent_exchanges(tmp_path, key)
+            assert [r["answer"] for r in rows] == ["纪元1回答", "纪元2完整答复"]
+            assert rt.harness_store.get_session_sync_state(key)["last_dsh_seq"] == 4
+
+    # #58 Finding #4: Case 4 middle insert (`inserts_before`, no `tail_appends`) derives latest_preview from newest row!
+    local_anchors = [
+        {"id": "1" * 32, "user": "第一轮", "answer": "第一轮答复", "tools": [], "blocks": [], "workspace": "workflow", "state": "done", "origin": "studio"},
+        {"id": "3" * 32, "user": "第三轮", "answer": "最新第三轮答复", "tools": [], "blocks": [], "workspace": "workflow", "state": "done", "origin": "studio"},
+    ]
+    turns_with_middle = [
+        {"rpc_id": "1" * 32, "user": "第一轮", "answer": "第一轮答复", "tools": [], "blocks": [], "state": "done", "origin": "studio", "dsh_created_at": 3000, "dsh_start_seq": 1, "dsh_end_seq": 2},
+        {"rpc_id": None, "user": "中间补录的第二轮", "answer": "较旧的第二轮答复", "tools": [], "blocks": [], "state": "done", "origin": "host", "dsh_created_at": 3000, "dsh_start_seq": 3, "dsh_end_seq": 4},
+        {"rpc_id": "3" * 32, "user": "第三轮", "answer": "最新第三轮答复", "tools": [], "blocks": [], "state": "done", "origin": "studio", "dsh_created_at": 3000, "dsh_start_seq": 5, "dsh_end_seq": 6},
+    ]
+    mid_res = merge_synced_turns(
+        local_anchors, turns_with_middle, dsh_session_id="wr_mid", dsh_created_at=3000, session_last_dsh_seq=None,
+    )
+    assert mid_res.added_count == 1
+    assert [r["answer"] for r in mid_res.rows] == ["第一轮答复", "较旧的第二轮答复", "最新第三轮答复"]
+    assert mid_res.latest_preview == "最新第三轮答复"
+
+
+def test_strip_prompt_rubric_guard_and_truncated_case_insensitive_base64_scrub():
+    """#58 Finding #3: Never strip user-typed 写作要求 on normal chat; strip on prompt-writing turns; scrub short/uppercase data URIs."""
+    # Normal chat turn (header already stripped by plugin, has 32-hex rpc_id) containing literal 写作要求 -> preserved!
+    normal_msg = "请帮我写一段台词\n\n写作要求\n保持克制，不要夸张"
+    cleaned_normal, cmd_normal = strip_studio_prompt_wrappers(normal_msg, rpc_id="a" * 32)
+    assert cleaned_normal == normal_msg
+    assert cmd_normal is None
+
+    # Prompt-writing turn WITH [当前界面上下文] 当前是提示词写作回合 header -> rubric stripped cleanly!
+    writing_msg = "[当前界面上下文] 当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。\n\n脚本步骤\n\n霓虹雨夜\n\n写作要求\n输出 JSON"
+    cleaned_writing, _ = strip_studio_prompt_wrappers(writing_msg, rpc_id="b" * 32)
+    assert cleaned_writing == "脚本步骤\n\n霓虹雨夜"
+
+    # Truncated and uppercase data:image/...;base64 URI (<64 chars) is scrubbed!
+    short_uri = 'tool failed: {"preview":"DATA:IMAGE/PNG;base64,iVBORw0KGgoAAAANSUhEUg"}'
+    scrubbed = redact_sync_text(short_uri)
+    assert "iVBORw0K" not in scrubbed
+    assert "[image]" in scrubbed
+
 

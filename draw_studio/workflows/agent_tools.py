@@ -260,7 +260,7 @@ class EditorTools:
 
     def _resolve_draft_id(self) -> str | None:
         with self.lock:
-            if self.run_id:
+            if self.run_id or self.deleted_run_id or self.target_kind == "none":
                 return None
             scope_key = self.scope
         if isinstance(scope_key, str) and scope_key.startswith("as_"):
