@@ -81,7 +81,7 @@ class DshQuestionTests(unittest.TestCase):
     def test_http_answer_round_trip_rejects_wrong_turn_and_late_answers(self):
         since = self.rt.events.seq
         accepted = self.request("turn", {
-            "message": "ASK_QUESTION", "workspace": "image", "composer_scope": self.key, "turn_id": self.turn_id,
+            "message": "ASK_QUESTION", "workspace": "image", "conversation_key": self.key, "turn_id": self.turn_id,
         })
         self.assertEqual(accepted.status_code, 202)
         with requests.get(
@@ -115,7 +115,7 @@ class DshQuestionTests(unittest.TestCase):
     def test_stop_while_waiting_clears_pending_question(self):
         since = self.rt.events.seq
         accepted = self.request("turn", {
-            "message": "ASK_QUESTION", "workspace": "image", "composer_scope": self.key, "turn_id": self.turn_id,
+            "message": "ASK_QUESTION", "workspace": "image", "conversation_key": self.key, "turn_id": self.turn_id,
         })
         self.assertEqual(accepted.status_code, 202)
         with requests.get(
@@ -132,7 +132,7 @@ class DshQuestionTests(unittest.TestCase):
 
     def test_archived_session_preserves_reason_in_stream(self):
         final = self._submit_turn_and_collect(
-            {"message": "SESSION_ARCHIVED", "workspace": "image", "composer_scope": self.key},
+            {"message": "SESSION_ARCHIVED", "workspace": "image", "conversation_key": self.key},
         )[-1]
         self.assertEqual(final["code"], "model_error")
         self.assertEqual(final["reason"], "session_archived")
@@ -187,7 +187,7 @@ class DshQuestionTests(unittest.TestCase):
 
         # 1. Stream error event propagates actionable message (instead of generic "模型这次没有回应")
         final = self._submit_turn_and_collect(
-            {"message": "MODEL_FAIL", "workspace": "image", "composer_scope": self.key},
+            {"message": "MODEL_FAIL", "workspace": "image", "conversation_key": self.key},
         )[-1]
         self.assertEqual(final["code"], "model_error")
         self.assertEqual(final["message"], "Model request failed")

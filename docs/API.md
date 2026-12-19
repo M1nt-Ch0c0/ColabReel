@@ -186,13 +186,13 @@ H="Authorization: Bearer $QP_TOKEN"
 ```json
 {"text": "雨夜霓虹街头，回头微笑", "mode": "image", "editing": false}
 ```
-- 浏览器传 `composer_scope` 和可选的 `conversation_key`，改写进入该工作区选中的助手会话。通过 `GET /api/workflows/agent/conversations/{key}/timeline` 可读取请求及最终回复，进行中的记录为 `working`。
+- 浏览器可传可选 `conversation_key`（若当前对话为空或目标匹配该创作台，写入该会话；省略时服务端自动复用该创作台最近空闲的全局会话或新建 `as_<32 hex>` 会话）。通过 `GET /api/workflows/agent/conversations/{key}/timeline` 可读取请求及最终回复，进行中的记录为 `working`。
 - `mode`：`image` 或 `video`
 - `editing`：`true` 表示这是改已有图片的指令
 - 尾帧单独改写时传 `workflow=fl2va, has_image=false, has_last_image=true`，首帧槽中已有的图片仍可供其他任务使用。
 - 生图改写可传 `edit_source_id` 指定用作视觉参考的图片作品。
 - `workflow=ref2va` 时，`video_task` 可指定 `edit`、`continue` 或 `motion`。改写器根据用途、文字描述和选用的参考图写提示词，原视频由生成模型读取。
-- 可选的 `provider_id` 和 `model` 成对指定，省略时使用当前选择。返回 `{prompt, model, format, images_used}`。未配置模型返回 400，上游失败返回 502。
+- 返回 `{prompt, model, format, images_used}`。未连接助手端返回 409 `host_disconnected`，未配置模型返回 400 `model_unconfigured`，上游失败返回 502。
 
 工作台每次改写向选中的对话提交一轮写作请求。旧版已弃用兼容路由 `GET/POST /api/purge`、`POST /api/purge/detect`、`POST /api/purge/probe`、`POST /api/purge/audit/clear` 仍保留用于历史归档保护（均标记 `deprecated=true`）：读取返回 `enabled: false`，尝试启用固定设置返回 410 `gone`，分类返回 `verdict: "disabled"`，探针返回 `ok: false` 和 `attempts: 0`。旧审计文件保留在 `$QP_ROOT/purge/audit.jsonl`。
 
@@ -435,10 +435,10 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/workflows` | 保存自定义模板（自动清空运行局部 `asset_files`，保留 `round_ids` 与 `runtime_endpoint`） |
 | DELETE | `/api/workflows/{workflow_id}` | 删除自定义模板 |
 | GET | `/api/workflows/runs` | 列出工作流运行记录与草稿 |
-| POST | `/api/workflows/runs` | 按 `request_id` 幂等创建运行草稿或从模板新建运行（返回 `201`） |
+| POST | `/api/workflows/runs` | 按 `request_id` 幂等创建运行草稿或从模板新建运行（返回 `201`）；同时将匹配 `request_id` 或可选 `draft_id` 的 `workflow_draft` 会话原子升级为 `workflow_run` 并推送 SSE `session_updated` |
 | GET | `/api/workflows/runs/{run_id}` | 读取运行详情（含 `editor_revision`、`step_states`、`assets`、`logs`） |
 | PATCH | `/api/workflows/runs/{run_id}` | 按 `if_revision` 条件更新主题或工作流定义（冲突 409 `revision_conflict`，运行中 409 `running_locked`） |
-| DELETE | `/api/workflows/runs/{run_id}` | 删除运行及关联会话/提案/操作（若存在活跃助手回合返回 409 `session_busy`） |
+| DELETE | `/api/workflows/runs/{run_id}` | 删除运行、`background=1` 后台步骤会话与镜头/撤销记录、过期该运行的待确认提案，并将指向该运行的交互会话解绑为 `target.kind="none"`（保留全部对话历史与图片；若存在指向该运行的活跃助手回合返回 409 `session_busy`） |
 | POST | `/api/workflows/runs/{run_id}/start` | 启动或恢复运行（返回 202；支持 `draft_only` / `from_step_id` / `single_step`） |
 | POST | `/api/workflows/runs/{run_id}/resume` | 恢复已暂停或中断的运行（与 `/start` 共享调度器） |
 | POST | `/api/workflows/runs/{run_id}/cancel` | 取消运行中的工作流 |
@@ -479,24 +479,25 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 
 | 方法 | 路径 | 输入与结果 |
 |---|---|---|
-| POST | `/agent/turn` | 发送 `message`、工作流快照及可选 `images`、`run_id`、`draft_id`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。创作台用 `workspace=image\|video`、`composer_scope=cr_<32 hex>` 和 `composer`。同步完成校验与租约登记后返回 `202 Accepted`（`{ok: true, turn_id, session_key, scope, model}`），完整生命周期（`started`、`delta`、`done`/`error`/`stopped`、`session_updated`）与宿主端自发轮次（DSH 桌面端及 `/goal` 自动续跑轮次，含 `origin` 字段）统一经 `GET /api/events`（`exchange` / `question` / `composer` 主题）实时推送并落盘至时间线。未连接宿主助手时返回 409 `host_disconnected`；同会话忙碌返回 409 `busy`。 |
+| POST | `/agent/turn` | 发送 `message`、显式 `target: SessionTarget`（或兼容字段 `workspace`/`run_id`/`draft_id`）、可选 `workflow` 快照、`composer`、`images`、`conversation_key`、`command`、`selected_step` 和 `selected_shot`。若会话当前为 `target.kind="none"` 且调用方给出具体目标，首轮自动原子钉住 `session.target` 并推送 `session_updated`；已钉住会话严格沿用其持久化 `target` 执行（不随浏览器翻页静默漂移）。同步完成校验与租约登记后返回 `202 Accepted`（`{ok: true, turn_id, session_key, scope, model}`），完整生命周期（`started`、`delta`、`done`/`error`/`stopped`、`session_updated`）与宿主端自发轮次（DSH 桌面端及 `/goal` 自动续跑轮次，含 `origin` 与 `target` 字段）统一经 `GET /api/events` 实时推送并落盘。未连接宿主助手时返回 409 `host_disconnected`；同会话忙碌返回 409 `busy`。 |
 | POST | `/agent/conversations/{key}/stop` | 用活动轮次的 `turn_id` 停止当前轮次，或在 `/goal` 轮次间隙暂停待续跑的目标。返回 `stopped`。 |
 | POST | `/agent/conversations/{key}/answer` | 提交 `turn_id`、`request_id` 和 `answers: [{id, selected, custom?}]`，回答正在等待的助手提问。返回 `accepted`；问题已结束、重复提交或不属于当前轮次时返回 409 `revision_conflict`，`details.reason` 为 `question_expired`。 |
 | GET | `/agent/conversations/{key}` | 读取已完成的对话、提案状态及关联操作，记录的 `state` 为 `done`。 |
-| POST | `/agent/conversations/{key}/composer` | 同步创作台草稿与客户端租约，拉取并确认服务端暂存的待投递参数补丁。 |
-| GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复（含 `revision`、`writing` 及每条记录的 `editor_saved`/`editor_conflict`/`editor_error_code`）。`writing=true` 表示该会话仍在回复或保存逐镜候选，客户端应继续刷新到 `writing=false`。 |
-| GET | `/agent/conversations/{key}/images/{image_id}` | 登录后读取该会话的聊天图片原件。删除会话或最后一条引用该图的消息退出最近 24 轮历史后，图片随之清理。 |
-| DELETE | `/agent/conversations/{key}` | 删除对话。删除当前对话后，`next_active` 返回同一工作区最近更新的剩余对话，删到最后一条时返回 `null`。删除其他对话会保留当前选择。回复进行中返回 409 `session_busy`。 |
-| GET | `/agent/sessions` | 列出最近助手会话历史，支持 `scope` 与 `limit` 筛选。 |
-| POST | `/agent/sessions` | 在指定上下文下新建并激活一段空会话（`as_<32 hex>`）。 |
-| POST | `/agent/sessions/{key}/activate` | 切换并激活同一上下文内的已有会话（生成中返回 409 `session_busy`）。 |
+| POST | `/agent/composer` | 唯一舞台级创作台同步接口（按 `workspace=image\|video` 映射至单键 `composer:image` / `composer:video`），同步草稿与客户端租约并拉取/确认服务端暂存参数补丁。 |
+| GET | `/agent/conversations/{key}/timeline` | 按顺序读取当前聊天的请求、写作要求、参考图标签和回复（含 `revision`、`writing`、`pending_question` 及每条记录的 `target`/`editor_saved`/`editor_conflict`/`editor_error_code`）。`?sync=true`（默认）非阻塞触发后台离线补录。 |
+| GET | `/agent/conversations/{key}/images/{image_id}` | 登录后读取该会话的聊天图片原件。删除会话或最后一条引用该图的消息退出最近 60 轮历史后，图片随之清理。 |
+| DELETE | `/agent/conversations/{key}` | 删除会话并原子登记 `pending_dsh_forgets`，`next_active` 返回最近更新的剩余交互会话，删到最后一条时返回 `null`。回复进行中或宿主端存在活跃回合时返回 409 `session_busy`。 |
+| GET | `/agent/sessions` | 跨工作区列出全局交互会话历史（按 `updated_at DESC` 排序，含显式 `target: SessionTarget`），支持 `limit` 与可选 `include_background=false`。 |
+| POST | `/agent/sessions` | 创建一段新的全局不可变会话（`as_<32 hex>`、`dsh_session_id === key`），可选 `target: SessionTarget`（默认 `{"kind": "none"}`）与 `title`，不阻塞其他正在运行的会话。 |
+| PATCH | `/agent/sessions/{key}/target` | 显式改绑会话的工作目标（请求体为 `SessionTarget`，返回更新后的 `AgentSession`）。会话活跃时返回 409 `session_busy`；非空且已钉住会话离线改绑 fail-closed 返回 503 `host_disconnected`；在线改绑先 `stop_if_active()` 停止远端 `/goal` 并执行 5s 有界 `session_sync` 补录旧目标历史，再原子更新 SQLite 并推送 SSE `session_updated`；空会话允许离线直接改绑。 |
+| POST | `/agent/sessions/{key}/sync` | 主动触发该会话的宿主机 `sync_session` 增量补录并返回 `SessionSyncResult`（`synced`/`up_to_date`/`skipped_busy`/`unsupported`/`disconnected`/`not_found`/`epoch_reset`）。 |
 | GET / PATCH | `/agent/settings` | 读取或更新助手行为设置：`auto_confirm`（自动确认生成/运行）与 `auto_confirm_held_only`（仅限已持有 GPU 时自动确认）。 |
-| WS | `/agent/dsh/bridge` | 宿主机 `colabreel` 反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001），`hello_ack` 下发实时 `tools_payload()`。 |
-| GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、可用模型、技能、命令与内置工具清单）。预设排序的 `order` 是向下取整的整数。宿主提供小数排序时，`host_order` 保存原值。 |
+| WS | `/agent/dsh/bridge` | 宿主机 `colabreel` 反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001），`hello_ack` 下发实时 `tools_payload()`、`system_prompt`、`skills` 与建议版本 `min_plugin_version`（`1.6.0`，`1.5.0` 仍可平滑连接并自动降级）。 |
+| GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、`capabilities`、`min_plugin_version`、`plugin_outdated`、可用模型、技能、命令与内置工具清单）。预设排序的 `order` 是向下取整的整数。宿主提供小数排序时，`host_order` 保存原值。 |
 | POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `host_disconnected`。 |
 | POST | `/agent/dsh/token/rotate` | 轮换配对码、原子落盘并断开现有连接（4001），返回最新 `DshStatus`。 |
 | GET | `/runs/{run_id}/shots` | 按可选的 `step_id` 读取分镜、字段版本及关联作品。 |
-| POST | `/runs/{run_id}/steps/{step_id}/shots/rewrite` | 在运行的当前助手对话中创建候选。可传 `conversation_key` 指定该运行的已有对话，以及 `instruction`、`shot_ids`、`field`、`reference_round_ids`。空镜头列表选择该步全部镜头，最多 8 镜。 |
+| POST | `/runs/{run_id}/steps/{step_id}/shots/rewrite` | 为指定运行的分镜创建候选。可传 `conversation_key` 指定目标匹配或空会话（否则自动复用该运行最近空闲会话或新建 `as_<32 hex>`），以及 `instruction`、`shot_ids`、`field`、`reference_round_ids`。空镜头列表选择该步全部镜头，最多 8 镜。 |
 | POST | `/agent/proposals/{proposal_id}/apply` | 分镜采用。默认 `atomicity=all`，`per_shot` 返回已写入项与冲突项。结果含 `undo_id`、`step_output` 和 `run_updated`。 |
 | POST | `/agent/proposals/{proposal_id}/reject` | 放弃待采用候选，返回提案。 |
 | POST | `/agent/undo/{undo_id}` | 校验分镜当前字段版本并撤销。凭据消费一次。 |
@@ -516,7 +517,7 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 
 新版工作台审批和重试会发送 `held_only: true`。实时列表为空时，普通提交按缺少已持有 GPU 处理。需要继续等卡或申请时使用显式的预提交操作。旧调用省略 `held_only` 时沿用原分配规则。回滚到旧镜像后，刷新已打开的工作台标签再批准或重试，使页面与后端使用同一版本。
 
-同一工作流可以关联多个助手会话。宿主直接调用工具时按会话绑定加载工作流。会话的 `scope` 是工作流 ID 时，以该作用域为准。使用运行 ID 作对话键的旧会话仍能访问对应的工作流。
+同一工作流可由多段全局交互会话（`as_<32 hex>`）指向。宿主直接调用工具时按会话持久化 `target: SessionTarget` 加载对应工作流或创作台草稿；若所绑运行已被删除，自动降级为 `target.kind="none"` 并保留聊天记录。使用运行 ID 或 `cr_*` 作对话键的历史旧会话仍保持只读兼容。
 
 普通聊天的 `images` 按数组顺序传给宿主模型。新图使用 `{name, data_url}`，其中 `data_url` 是静态 PNG、JPEG 或 WebP 的 base64 数据 URL。每轮最多 4 张，单张最多 4 MiB、1600 万像素，原图合计最多 8 MiB。只发图片时可传空字符串 `message`。有会话编号时，成功事件和历史消息的 `attachments` 返回 `{id, name, size}`，其中 `size` 为原图字节数。同一会话重试可将这些引用原样放回 `images`。模型返回错误时，时间线上的 `error_code` 和附件可供重试。写作请求原有的 `images` 标签仍位于写作要求中。
 

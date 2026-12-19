@@ -118,11 +118,12 @@ stateDiagram-v2
 
 ### 协议与事件
 
-| 接口或事件 | 当前生产契约（v1.5.0） | 恢复与一致性语义 |
+| 接口或事件 | 当前生产契约（v0.14.0 / 插件建议 v1.6.0） | 恢复与一致性语义 |
 |---|---|---|
-| `GET /api/events` | 全站单一重负载 SSE 总线（`draw_studio/events.py` + `web/src/api/events.ts`），推送 `studio` / `round` / `run` / `operation` / `proposal` / `question` / `exchange` / `composer` / `host` 9 大域，带单调 `seq` 与 `Last-Event-ID`（`?since=`）环回。 | 唯一助手对话与状态流通道（覆盖工作台提问、`/goal` 多轮自动续跑与宿主桌面端双向同步）；环缓冲溢出或服务端重启发 `event: reset`，前端触发一次全量快照校准。 |
-| `POST /api/workflows/agent/turn` | 发送消息、编辑器快照、选中步骤/镜头、持久化结构化 `command`、附件与上下文，同步完成校验与租约登记后立即返回 `202 Accepted`（`AgentTurnAccepted`）。 | 所有轮次过程事件（`started`、`session`、`thinking_delta`、`thinking`、`text_delta`、`assistant_segment`、`plan`、`host_approval`、`tool`、`question`、`question_resolved`、`done`、`error`、`session_updated`）均经 `GET /api/events` `exchange` 主题统一推送，彻底消除双传输通道重放与闪烁。 |
-| `GET …/agent/conversations/{key}` | 返回有序交流历史（含 `origin`、`blocks[]` 与 `command`）、`writing`、`revision` 与未回答的 `pending_question`。 | 首屏与 `reset` 一次校准；刷新、切标签或跨端操作自动恢复未完成提问与过程块顺序。 |
+| `GET /api/events` | 全站单一重负载 SSE 总线（`draw_studio/events.py` + `web/src/api/events.ts`），推送 `studio` / `round` / `run` / `operation` / `proposal` / `question` / `exchange` / `composer` / `host` 9 大域，带单调 `seq` 与 `Last-Event-ID`（`?since=`）环回。 | 唯一助手对话与状态流通道（覆盖工作台提问、`/goal` 多轮自动续跑、离线补录 `synced` 与宿主桌面端双向同步）；环缓冲溢出或服务端重启发 `event: reset`，前端触发一次全量快照校准。 |
+| `POST /api/workflows/agent/turn` | 发送消息、显式 `target: SessionTarget`（或兼容字段 `workspace`/`run_id`/`draft_id`）、可选编辑器快照、选中步骤/镜头、持久化结构化 `command` 与附件，同步完成校验与租约登记（含 `TurnLease.target_run_id`）后立即返回 `202 Accepted`（`AgentTurnAccepted`）。首轮对 `target=none` 会话原子自动钉住目标并推送 `session_updated`；已钉住会话严格沿用持久化目标执行（绝不随浏览器翻页静默漂移）。 | 所有轮次过程事件（`started`、`session`、`thinking_delta`、`thinking`、`text_delta`、`assistant_segment`、`plan`、`host_approval`、`tool`、`question`、`question_resolved`、`done`、`error`、`session_updated`）均经 `GET /api/events` `exchange` 主题统一推送。 |
+| `GET/POST …/agent/sessions` & `PATCH …/agent/sessions/{key}/target` | 全局一等不可变交互会话（`as_<32hex>`、`background=0`、`dsh_session_id===key`），跨工作区按 `updated_at DESC` 列出。`PATCH /target` 显式改绑工作目标（已移除 `/activate` 与 per-session `/conversations/{key}/composer`，统一改用舞台单键 `POST /agent/composer`）。 | 非空且已钉住会话离线改绑 fail-closed 返回 `503 host_disconnected`；在线改绑先 `stop_if_active()` 解除远端 `/goal` 再执行 5s 有界 `session_sync` 补录旧目标历史，最后原子更新 SQLite 并推送 `session_updated`。删除运行经 `run_deletion_guard` 保护，仅删除 `background=1` 后台步骤会话，交互会话解绑为 `target=none` 并保留全部历史。 |
+| `POST …/agent/sessions/{key}/sync` & `GET …/agent/conversations/{key}/timeline` | `POST /sync` 主动触发宿主 `sync_session` 增量补录；`GET /timeline` 返回有序交流历史（含 `origin`、`blocks[]`、`target` 与 `command`）、`writing`、`revision` 与 `pending_question`，并在 `?sync=true` 时非阻塞触发后台补录。 | 重连暖扫优先补录断线会话，并经 `pending_dsh_forgets` 与 `finalization_gate` 防止已删会话幽灵复活。 |
 | `POST …/agent/conversations/{key}/stop` | `{turn_id} → {stopped}`。重复请求及过期 ID 不会误停其他活动轮次；在 `/goal` 轮次间隙也可暂停待续跑目标。 | 经 `DshBridge` 传播取消并复用统一终端对账逻辑；后台生成任务仍由操作账本独立取消。 |
 | 工具调用结果 | 26 个静态注册创作工具返回结构化数据、`operations`/`proposals`/`run_updated` 与 `summary`。 | 失败统一返回标准 `ErrorEnvelope`（20 个结构化错误码），严禁基于中文错误文本做分支控制。 |
 

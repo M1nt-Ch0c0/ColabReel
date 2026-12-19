@@ -311,19 +311,31 @@ def test_workflows_api_rewrite_guard_404_and_strict_question_answers(tmp_path, m
         assert bad_q.status_code == 400
         assert bad_q.json()["code"] == "invalid_argument"
 
-        # 3. rewrite-shots respects deletion_guard -> 409 session_busy when run is being deleted.
+        # 3. rewrite-shots respects run_deletion_guard (404) and session deletion_guard (409 session_busy).
         wf = rt.workflows.list_workflows()["builtin"][0]
         created = client.post("/api/workflows/runs", json={"workflow_id": wf["id"], "topic": "test"})
         assert created.status_code == 201, created.text
         run_id = created.json()["run"]["id"]
         step_id = wf["steps"][0]["id"]
-        with rt.harness_sessions.deletion_guard([run_id]):
-            blocked = client.post(
+        with rt.harness_sessions.run_deletion_guard(run_id):
+            blocked_run = client.post(
                 f"/api/workflows/runs/{run_id}/steps/{step_id}/shots/rewrite",
                 json={"instruction": "润色画面描述"},
             )
-        assert blocked.status_code == 409
-        assert blocked.json()["code"] == "session_busy"
+        assert blocked_run.status_code == 404
+        assert blocked_run.json()["code"] == "not_found"
+
+        sess = client.post(
+            "/api/workflows/agent/sessions",
+            json={"target": {"kind": "workflow_run", "run_id": run_id}},
+        ).json()
+        with rt.harness_sessions.deletion_guard([sess["key"]]):
+            blocked_sess = client.post(
+                f"/api/workflows/runs/{run_id}/steps/{step_id}/shots/rewrite",
+                json={"instruction": "润色画面描述", "conversation_key": sess["key"]},
+            )
+        assert blocked_sess.status_code == 409
+        assert blocked_sess.json()["code"] == "session_busy"
 
 
 # ---------------------------------------------------------------------------

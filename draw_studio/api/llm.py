@@ -20,8 +20,7 @@ router = APIRouter(prefix="/api", tags=["提示词改写"])
 class Rewrite(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
-    conversation_key: str | None = Field(default=None, pattern=r"^(?:as|cr)_[a-f0-9]{32}$")
+    conversation_key: str | None = Field(default=None, pattern=r"^(?:as_[a-f0-9]{32}|cr_[a-f0-9]{32}|wr_[A-Za-z0-9_-]{4,48})$")
     text: str = Field(min_length=1, max_length=3000)
     mode: Literal["image", "video"] = "image"
     editing: bool = False
@@ -48,21 +47,24 @@ def rewrite(body: Rewrite, s: State):
     if not text:
         raise HTTPException(400, "请描述想生成的内容（不超过 3000 字）")
     try:
-        options = body.model_dump(exclude={"text", "edit_source_id", "composer_scope", "conversation_key"})
-        conversation = PromptConversation.composer(body.mode, body.composer_scope)
+        options = body.model_dump(exclude={"text", "edit_source_id", "conversation_key"})
         with ExitStack() as stack:
             sessions = getattr(s, "harness_sessions", None)
-            if sessions is not None:
-                stack.enter_context(sessions.reserve_scope(conversation.scope, body.conversation_key))
+            if sessions is not None and body.conversation_key:
+                stack.enter_context(sessions.reserve_scope(body.conversation_key))
+            exclude_keys = sessions.active_keys() if (sessions is not None and not body.conversation_key) else ()
             selected_key = s.harness_store.prompt_session(
-                conversation.scope, body.mode, None, body.conversation_key
+                body.mode,
+                None,
+                selected=body.conversation_key,
+                exclude_keys=exclude_keys,
             )
-            if sessions is not None and selected_key not in {conversation.scope, body.conversation_key}:
+            if sessions is not None and selected_key != body.conversation_key:
                 stack.enter_context(sessions.reserve_scope(selected_key))
                 current = s.harness_store.get_session(selected_key)
-                if current is None or current["scope"] != conversation.scope:
+                if current is None:
                     raise HarnessError("session_busy")
-            conversation.key = selected_key
+            conversation = PromptConversation.composer(body.mode, selected_key)
             options["conversation"] = conversation
             if body.edit_source_id and body.mode == "image":
                 options.update(editing=True, override_images=[("局部改图原图", source_image(s.store, body.edit_source_id))])

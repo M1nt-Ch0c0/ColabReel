@@ -21,7 +21,7 @@ from typing import Any
 from ..logs import redact_secrets
 from . import harness_paths
 from .agent_tools import EditorTools, editor_revision
-from .chat_images import image_folder, prune_images, save_images
+from .chat_images import prune_images, save_images
 from .composer_sessions import (
     composer_stage_key,
     read_composer,
@@ -80,21 +80,25 @@ def _publish_sse(runtime, topic: str, payload: dict[str, Any], *, key: str | Non
 def hydrate_agent_session(runtime, row: dict, *, run_names: dict[str, str | None] | None = None) -> dict:
     key = row["key"]
     workflow_name: str | None = None
-    if row.get("workspace") == "workflow":
-        lookup_id = row.get("run_id") or (row["scope"] if RUN_ID_RE.fullmatch(str(row.get("scope") or "")) else None)
-        if lookup_id:
-            if run_names is not None and lookup_id in run_names:
-                workflow_name = run_names[lookup_id]
-            else:
-                try:
-                    workflows = getattr(runtime, "workflows", None)
-                    run = workflows.get_run(lookup_id) if workflows is not None else None
-                except Exception:
-                    run = None
-                wf = run.get("workflow") if isinstance(run, dict) else None
-                workflow_name = str(wf.get("name") or "").strip() or None if isinstance(wf, dict) else None
-                if run_names is not None:
-                    run_names[lookup_id] = workflow_name
+    target = row.get("target")
+    lookup_id: str | None = None
+    if isinstance(target, dict) and target.get("kind") == "workflow_run" and isinstance(target.get("run_id"), str):
+        lookup_id = target["run_id"]
+    elif isinstance(row.get("run_id"), str) and row["run_id"]:
+        lookup_id = row["run_id"]
+    if lookup_id:
+        if run_names is not None and lookup_id in run_names:
+            workflow_name = run_names[lookup_id]
+        else:
+            try:
+                workflows = getattr(runtime, "workflows", None)
+                run = workflows.get_run(lookup_id) if workflows is not None else None
+            except Exception:
+                run = None
+            wf = run.get("workflow") if isinstance(run, dict) else None
+            workflow_name = str(wf.get("name") or "").strip() or None if isinstance(wf, dict) else None
+            if run_names is not None:
+                run_names[lookup_id] = workflow_name
     active_ops = 0
     ops_svc = getattr(runtime, "operations", None)
     if ops_svc is not None:
@@ -156,7 +160,8 @@ class TurnLease:
     has_worker: bool = False
     thread: threading.Thread | None = None
     scope_deleted_generation: int = 0
-    orig_scope: str = ""
+    target_run_id: str | None = None
+    run_deleted_generation: int = 0
 
 
 def _row_target_signature(row: dict[str, Any]) -> tuple[str, str | None] | None:
@@ -261,155 +266,6 @@ def _remember(root, key, exchange):
     existing = _load_recent_exchanges_strict(root, key)
     rows = [*existing[-(RECENT_EXCHANGES_CAP - 1):], exchange]
     _write_recent_exchanges(root, key, rows)
-
-
-_FORKED_EXCHANGE_KEEP_FIELDS = (
-    "id",
-    "user",
-    "answer",
-    "tools",
-    "blocks",
-    "workspace",
-    "target",
-    "state",
-    "origin",
-    "attachments",
-    "command",
-    "questions",
-    "created_run_id",
-    "error_code",
-    "error_reason",
-    "direct",
-    "instructions",
-)
-
-
-def _sanitize_forked_exchange(row: dict) -> dict:
-    clean = {k: row[k] for k in _FORKED_EXCHANGE_KEEP_FIELDS if k in row}
-    clean["tools"] = [dict(tool) for tool in row.get("tools", ()) if isinstance(tool, dict)]
-    if isinstance(row.get("blocks"), list):
-        clean["blocks"] = [copy.deepcopy(block) for block in row["blocks"] if isinstance(block, dict)]
-    if isinstance(row.get("attachments"), list):
-        clean["attachments"] = [dict(att) for att in row["attachments"] if isinstance(att, dict)]
-    if isinstance(row.get("questions"), list):
-        clean["questions"] = [dict(q) for q in row["questions"] if isinstance(q, dict)]
-    if isinstance(row.get("command"), dict):
-        clean["command"] = dict(row["command"])
-    if isinstance(row.get("target"), dict):
-        clean["target"] = dict(row["target"])
-    return clean
-
-
-def _write_copied_conversation(root, source_key: str, target_key: str, rows: list[dict]) -> None:
-    copied = rows[-RECENT_EXCHANGES_CAP:]
-    directory = harness_paths.private_dir(harness_paths.profile_home(root) / "conversations") / target_key
-    harness_paths.private_dir(directory)
-    src_images = image_folder(root, source_key)
-    dst_images: Path | None = None
-    for row in copied:
-        for att in row.get("attachments", ()):
-            if not isinstance(att, dict) or not isinstance(att.get("id"), str):
-                continue
-            src_file = src_images / att["id"]
-            if not src_file.is_file():
-                continue
-            if dst_images is None:
-                dst_images = harness_paths.private_dir(image_folder(root, target_key))
-            dst_file = dst_images / att["id"]
-            if not dst_file.exists():
-                harness_paths.write_private_bytes(dst_file, src_file.read_bytes())
-    _write_recent_exchanges(root, target_key, copied)
-
-
-def _fork_session_to_created_run(
-    runtime,
-    *,
-    source_key: str,
-    source_dsh_session_id: str,
-    created_run_id: str,
-    prompt_title: str,
-    preview_text: str,
-) -> str | None:
-    """Fork the host DSH session (unlocked, post-turn) and persist a continuable session for `created_run_id`."""
-    store = getattr(runtime, "harness_store", None)
-    workflows = getattr(runtime, "workflows", None)
-    if store is None or workflows is None:
-        return None
-    created_run = workflows.get_run(created_run_id)
-    if not created_run:
-        return None
-    fallback_title = prompt_title or str((created_run.get("workflow") or {}).get("name") or "")[:48]
-
-    with runtime.harness_sessions.finalization_gate(source_key):
-        source_rows = [
-            _sanitize_forked_exchange(r)
-            for r in recent_exchanges(runtime.root, source_key)
-            if not r.get("background")
-        ]
-    if not source_rows:
-        return None
-
-    dsh = getattr(runtime, "dsh", None)
-    fork_info_fn = getattr(dsh, "fork_session_info", None)
-    fork_fn = getattr(dsh, "fork_session", None)
-    forked_dsh_id: str | None = None
-    forked_created_at: int | None = None
-    forked_last_seq: int | None = None
-    # Respect direct test mocks on `dsh.fork_session` when present in instance __dict__
-    custom_fork = dsh is not None and "fork_session" in getattr(dsh, "__dict__", {})
-    if callable(fork_info_fn) and not custom_fork:
-        try:
-            info = fork_info_fn(source_dsh_session_id)
-            if isinstance(info, dict):
-                raw_cid = info.get("session_id")
-                if isinstance(raw_cid, str) and raw_cid.strip():
-                    forked_dsh_id = raw_cid.strip()
-                forked_created_at = opt_nonneg_int(info.get("dsh_created_at"))
-                forked_last_seq = opt_nonneg_int(info.get("last_dsh_seq"))
-        except Exception as exc:
-            log.warning("Host session fork failed for %s (%s)", source_dsh_session_id, type(exc).__name__)
-            forked_dsh_id = None
-    elif callable(fork_fn):
-        try:
-            forked_dsh_id = fork_fn(source_dsh_session_id)
-        except Exception as exc:
-            log.warning("Host session fork failed for %s (%s)", source_dsh_session_id, type(exc).__name__)
-            forked_dsh_id = None
-
-    committed = False
-    target_key: str | None = None
-    forked_session: dict | None = None
-    try:
-        with runtime.harness_sessions.reserve_scope(created_run_id):
-            if not workflows.get_run(created_run_id):
-                return None
-            forked_session = store.create_session(
-                scope=created_run_id,
-                workspace="workflow",
-                run_id=created_run_id,
-                title=fallback_title,
-                activate=True,
-                message_count=len(source_rows),
-                preview=preview_text,
-                dsh_session_id=forked_dsh_id,
-                dsh_created_at=forked_created_at,
-                last_dsh_seq=forked_last_seq,
-            )
-            target_key = forked_session["key"]
-            with runtime.harness_sessions.finalization_gate(target_key):
-                _write_copied_conversation(runtime.root, source_key, target_key, source_rows)
-            committed = True
-    except Exception as exc:
-        log.warning("Could not persist forked session for run %s (%s)", created_run_id, type(exc).__name__)
-    finally:
-        if not committed and forked_dsh_id and dsh is not None:
-            try:
-                dsh.forget(forked_dsh_id)
-            except Exception:
-                log.debug("Cleanup forget skipped for uncommitted fork %s", forked_dsh_id)
-    if committed and target_key:
-        _publish_session_updated(runtime, target_key, forked_session)
-    return target_key if committed else None
 
 
 def _history(rows):
@@ -662,7 +518,7 @@ def resolve_session_editor(
 
 
 class HarnessSessions:
-    """Coordinate TurnLeases, pending questions, deletion reservations, and finalization gates."""
+    """Coordinate TurnLeases, pending questions, deletion reservations, run deletion guards, and finalization gates."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -672,10 +528,14 @@ class HarnessSessions:
         self.prompt_exchanges: dict[str, dict] = {}
         self.pending_questions: dict[str, dict] = {}
         self.shot_rewrites: Counter[str] = Counter()
+        self.shot_rewrite_runs: Counter[str] = Counter()
         self._generations: dict[str, int] = {}
         self._deleted_generations: dict[str, int] = {}
         self._deleting: Counter[str] = Counter()
         self._scope_reservations: Counter[str] = Counter()
+        self._deleting_runs: Counter[str] = Counter()
+        self._deleted_run_generations: dict[str, int] = {}
+        self._run_reservations: Counter[str] = Counter()
         self._closing: bool = False
         self._fin_locks_guard = threading.Lock()
         self._fin_locks: dict[str, list] = {}
@@ -729,6 +589,22 @@ class HarnessSessions:
     def is_deleting(self, *keys: str | None) -> bool:
         with self.lock:
             return any(self._deleting.get(k, 0) > 0 for k in keys if isinstance(k, str) and k)
+
+    def is_run_deleting(self, run_id: str | None) -> bool:
+        if not isinstance(run_id, str) or not run_id:
+            return False
+        with self.lock:
+            return self._deleting_runs.get(run_id, 0) > 0
+
+    def is_run_busy(self, run_id: str | None) -> bool:
+        if not isinstance(run_id, str) or not run_id:
+            return False
+        with self.lock:
+            return (
+                self.shot_rewrite_runs.get(run_id, 0) > 0
+                or self._run_reservations.get(run_id, 0) > 0
+                or any(lease.target_run_id == run_id for lease in self.active_turns.values())
+            )
 
     def is_deleted_key(self, key: str) -> bool:
         if not key:
@@ -794,8 +670,11 @@ class HarnessSessions:
 
     @contextmanager
     def reserve_scope(self, *keys: str | None):
-        """Reserve scope/key against concurrent deletion while selecting or creating a session."""
+        """Reserve session keys against concurrent deletion while selecting or creating a session."""
         reserved = sorted({k for k in keys if isinstance(k, str) and k})
+        if not reserved:
+            yield
+            return
         with self.lock:
             if self._closing:
                 raise HarnessError("busy", message="服务正在关闭，请稍后再试")
@@ -812,6 +691,26 @@ class HarnessSessions:
                     if self._scope_reservations[k] <= 0:
                         self._scope_reservations.pop(k, None)
 
+    @contextmanager
+    def reserve_run(self, run_id: str | None):
+        """Reserve a workflow run against concurrent deletion while validating a turn or rewrite."""
+        if not isinstance(run_id, str) or not run_id:
+            yield
+            return
+        with self.lock:
+            if self._closing:
+                raise HarnessError("busy", message="服务正在关闭，请稍后再试")
+            if self._deleting_runs.get(run_id, 0) > 0:
+                raise HarnessError("not_found")
+            self._run_reservations[run_id] += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._run_reservations[run_id] -= 1
+                if self._run_reservations[run_id] <= 0:
+                    self._run_reservations.pop(run_id, None)
+
     def register_turn(
         self,
         key: str,
@@ -820,14 +719,18 @@ class HarnessSessions:
         exchange=None,
         *,
         scope: str | None = None,
+        target_run_id: str | None = None,
         has_worker: bool = False,
     ) -> TurnLease:
         eff_scope = scope or key
+        eff_run_id = target_run_id if isinstance(target_run_id, str) and target_run_id else None
         with self.lock:
             if self._closing:
                 raise HarnessError("busy", message="服务正在关闭，请稍后再试")
-            if self._deleting.get(key, 0) > 0 or self._deleting.get(eff_scope, 0) > 0:
+            if self._deleting.get(key, 0) > 0:
                 raise HarnessError("session_busy")
+            if eff_run_id and self._deleting_runs.get(eff_run_id, 0) > 0:
+                raise HarnessError("not_found")
             if key in self.active_turns:
                 raise HarnessError("busy")
             next_gen = max(self._generations.get(key, 0), self._deleted_generations.get(key, 0)) + 1
@@ -840,7 +743,8 @@ class HarnessSessions:
                 cancel=cancel,
                 has_worker=has_worker,
                 scope_deleted_generation=self._deleted_generations.get(eff_scope, 0),
-                orig_scope=eff_scope,
+                target_run_id=eff_run_id,
+                run_deleted_generation=self._deleted_run_generations.get(eff_run_id, 0) if eff_run_id else 0,
             )
             self.active_turns[key] = lease
             self._last_turn_settled[key] = lease.settled_event
@@ -849,21 +753,35 @@ class HarnessSessions:
             return lease
 
     @contextmanager
-    def track_shot_rewrite(self, key: str, *, scope: str | None = None):
-        eff_scope = scope or key
+    def track_shot_rewrite(
+        self,
+        key: str,
+        *,
+        scope: str | None = None,
+        target_run_id: str | None = None,
+    ):
+        eff_run_id = target_run_id or (scope if isinstance(scope, str) and RUN_ID_RE.fullmatch(scope) else None)
         with self.lock:
             if self._closing:
                 raise HarnessError("busy", message="服务正在关闭，请稍后再试")
-            if self._deleting.get(key, 0) > 0 or self._deleting.get(eff_scope, 0) > 0:
+            if self._deleting.get(key, 0) > 0:
                 raise HarnessError("session_busy")
+            if eff_run_id and self._deleting_runs.get(eff_run_id, 0) > 0:
+                raise HarnessError("not_found")
             self.shot_rewrites[key] += 1
+            if eff_run_id:
+                self.shot_rewrite_runs[eff_run_id] += 1
         try:
             yield
         finally:
             with self.lock:
                 self.shot_rewrites[key] -= 1
-                if not self.shot_rewrites[key]:
-                    del self.shot_rewrites[key]
+                if self.shot_rewrites[key] <= 0:
+                    self.shot_rewrites.pop(key, None)
+                if eff_run_id:
+                    self.shot_rewrite_runs[eff_run_id] -= 1
+                    if self.shot_rewrite_runs[eff_run_id] <= 0:
+                        self.shot_rewrite_runs.pop(eff_run_id, None)
 
     def timeline_activity(self, key: str):
         with self.lock:
@@ -895,29 +813,50 @@ class HarnessSessions:
             self.prompt_exchanges[key] = exchange
 
     def _can_persist_locked(self, lease: TurnLease) -> bool:
-        if self._deleting.get(lease.key, 0) > 0 or self._deleting.get(lease.scope, 0) > 0:
+        if self._deleting.get(lease.key, 0) > 0:
             return False
         if lease.generation <= self._deleted_generations.get(lease.key, 0):
             return False
-        return self._deleted_generations.get(lease.scope, 0) <= lease.scope_deleted_generation
+        if lease.target_run_id:
+            if self._deleting_runs.get(lease.target_run_id, 0) > 0:
+                return False
+            if self._deleted_run_generations.get(lease.target_run_id, 0) > lease.run_deleted_generation:
+                return False
+        return True
 
-    def rebind_lease_scope(self, lease: TurnLease, new_scope: str) -> bool:
-        """Atomically rebind an active TurnLease to a promoted run scope (isolated lock only)."""
-        if not isinstance(new_scope, str) or not new_scope:
+    def bind_lease_target_run(self, lease: TurnLease, run_id: str) -> bool:
+        """Atomically attach a promoted ``run_id`` to an active ``TurnLease`` (isolated lock only)."""
+        if not isinstance(run_id, str) or not run_id:
             return False
         with self.lock:
             if self.active_turns.get(lease.key) is not lease or not self._can_persist_locked(lease):
                 return False
-            if lease.scope == new_scope:
+            if lease.target_run_id == run_id:
                 return True
-            if self._deleting.get(new_scope, 0) > 0:
+            if self._deleting_runs.get(run_id, 0) > 0:
                 return False
-            lease.scope = new_scope
-            lease.scope_deleted_generation = self._deleted_generations.get(new_scope, 0)
+            lease.target_run_id = run_id
+            lease.run_deleted_generation = self._deleted_run_generations.get(run_id, 0)
+            return True
+
+    def bind_active_lease_target_run(self, key: str, run_id: str) -> bool:
+        """If ``key`` currently holds an active ``TurnLease``, atomically update its ``target_run_id``."""
+        if not isinstance(key, str) or not key or not isinstance(run_id, str) or not run_id:
+            return False
+        with self.lock:
+            lease = self.active_turns.get(key)
+            if lease is None or not self._can_persist_locked(lease):
+                return False
+            if lease.target_run_id == run_id:
+                return True
+            if self._deleting_runs.get(run_id, 0) > 0:
+                return False
+            lease.target_run_id = run_id
+            lease.run_deleted_generation = self._deleted_run_generations.get(run_id, 0)
             return True
 
     def can_persist(self, lease: TurnLease) -> bool:
-        """Return True iff the lease's key/scope has not been deleted since this lease was registered."""
+        """Return True iff the lease's session/target run has not been deleted since this lease was registered."""
         with self.lock:
             return self._can_persist_locked(lease)
 
@@ -956,11 +895,7 @@ class HarnessSessions:
 
     def is_turn_active(self, key: str) -> bool:
         with self.lock:
-            return (
-                key in self.active_turns
-                or key in self.shot_rewrites
-                or any(key in (lease.scope, lease.orig_scope) for lease in self.active_turns.values())
-            )
+            return key in self.active_turns or key in self.shot_rewrites
 
     def active_keys(self) -> set[str]:
         with self.lock:
@@ -968,13 +903,43 @@ class HarnessSessions:
                 self.active_turns.keys()
                 | self.shot_rewrites.keys()
                 | self._scope_reservations.keys()
-                | {lease.scope for lease in self.active_turns.values() if lease.scope}
-                | {lease.orig_scope for lease in self.active_turns.values() if lease.orig_scope}
+                | self._run_reservations.keys()
+                | self.shot_rewrite_runs.keys()
+                | {lease.target_run_id for lease in self.active_turns.values() if lease.target_run_id}
             )
 
     @contextmanager
+    def run_deletion_guard(self, run_id: str):
+        """Atomically guard deletion of ``run_id`` against active or concurrent turns/rewrites.
+
+        Acquires isolated ``self.lock`` only briefly on enter/exit (never held across ``yield``).
+        """
+        if not isinstance(run_id, str) or not run_id:
+            raise HarnessError("invalid_argument")
+        with self.lock:
+            if (
+                self._deleting_runs.get(run_id, 0) > 0
+                or self._run_reservations.get(run_id, 0) > 0
+                or self.shot_rewrite_runs.get(run_id, 0) > 0
+                or any(lease.target_run_id == run_id for lease in self.active_turns.values())
+            ):
+                raise HarnessError("session_busy")
+            self._deleting_runs[run_id] += 1
+        committed = False
+        try:
+            yield
+            committed = True
+        finally:
+            with self.lock:
+                if committed:
+                    self._deleted_run_generations[run_id] = self._deleted_run_generations.get(run_id, 0) + 1
+                self._deleting_runs[run_id] -= 1
+                if self._deleting_runs[run_id] <= 0:
+                    self._deleting_runs.pop(run_id, None)
+
+    @contextmanager
     def deletion_guard(self, keys: Iterable[str]):
-        """Atomically reserve keys/scopes against new turns, rejecting active turns with 409 session_busy."""
+        """Atomically reserve session keys against new turns, rejecting active turns with 409 session_busy."""
         key_set = sorted({k for k in keys if k})
         key_lookup = set(key_set)
         with self.lock:
@@ -984,11 +949,6 @@ class HarnessSessions:
                 or self._scope_reservations.get(k, 0) > 0
                 or self._deleting.get(k, 0) > 0
                 for k in key_lookup
-            ):
-                raise HarnessError("session_busy")
-            if any(
-                lease.scope in key_lookup or (lease.orig_scope and lease.orig_scope in key_lookup)
-                for lease in self.active_turns.values()
             ):
                 raise HarnessError("session_busy")
             for k in key_set:
@@ -1022,7 +982,6 @@ class HarnessSessions:
                     or key in self.shot_rewrites
                     or self._scope_reservations.get(key, 0) > 0
                     or self._deleting.get(key, 0) > 0
-                    or any(key in (lease.scope, lease.orig_scope) for lease in self.active_turns.values())
                 ):
                     return
             try:
@@ -1038,7 +997,6 @@ class HarnessSessions:
                         or key in self.shot_rewrites
                         or self._scope_reservations.get(key, 0) > 0
                         or self._deleting.get(key, 0) > 0
-                        or any(key in (lease.scope, lease.orig_scope) for lease in self.active_turns.values())
                     ):
                         return
                     self._draft_contexts.pop(key, None)
@@ -1106,11 +1064,7 @@ class HarnessSessions:
         with self.lock:
             settling_ev = self._last_turn_settled.get(key)
             settling = settling_ev is not None and not settling_ev.is_set()
-            active = (
-                key in self.active_turns
-                or key in self.shot_rewrites
-                or any(key in (lease.scope, lease.orig_scope) for lease in self.active_turns.values())
-            )
+            active = key in self.active_turns or key in self.shot_rewrites
             return {
                 "closing": self._closing,
                 "active": active,
@@ -1162,6 +1116,11 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
     turn_id = secrets.token_hex(16)
     cancel = threading.Event() if conversation.cancel is None else conversation.cancel
     text = f"{conversation.title}\n\n{user}"
+    target_dict: dict[str, str] = (
+        {"kind": "workflow_run", "run_id": conversation.run_id}
+        if conversation.run_id
+        else ({"kind": conversation.workspace} if conversation.workspace in ("image", "video") else {"kind": "none"})
+    )
     row = {
         "id": turn_id,
         "user": text,
@@ -1170,7 +1129,9 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
         "answer": "",
         "tools": [],
         "workspace": conversation.workspace,
+        "target": target_dict,
         "state": "working",
+        "origin": "studio",
     }
     if conversation.parallel_step:
         row["background"] = True
@@ -1179,35 +1140,58 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
     if conversation.proposal_id:
         row["proposal_ids"] = [conversation.proposal_id]
 
-    with runtime.harness_sessions.reserve_scope(conversation.scope, conversation.key):
+    with ExitStack() as stack:
+        stack.enter_context(runtime.harness_sessions.reserve_run(conversation.run_id))
+        stack.enter_context(runtime.harness_sessions.reserve_scope(conversation.key))
         workflows = getattr(runtime, "workflows", None)
         if conversation.run_id and workflows is not None and not workflows.get_run(conversation.run_id):
             raise HarnessError("not_found")
         if conversation.parallel_step:
             key = store.background_session(
-                conversation.scope, conversation.workspace, conversation.run_id, conversation.title
+                conversation.scope or conversation.run_id or "",
+                conversation.workspace,
+                conversation.run_id,
+                conversation.title,
             )
         elif conversation.key:
             key = conversation.key
         else:
-            key = store.prompt_session(conversation.scope, conversation.workspace, conversation.run_id)
+            target_kind = "workflow_run" if conversation.run_id else conversation.workspace
+            key = store.prompt_session(
+                target_kind,
+                conversation.run_id,
+                exclude_keys=runtime.harness_sessions.active_keys(),
+            )
+        if key != conversation.key:
+            stack.enter_context(runtime.harness_sessions.reserve_scope(key))
         try:
             lease = runtime.harness_sessions.register_turn(
-                key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
+                key,
+                turn_id,
+                cancel,
+                row,
+                scope=key,
+                target_run_id=conversation.run_id,
+                has_worker=True,
             )
         except HarnessError as exc:
             if exc.code != "busy" or not conversation.parallel_step:
                 raise
             key = store.create_session(
-                scope=conversation.scope,
+                scope=conversation.scope or conversation.run_id,
                 workspace=conversation.workspace,
                 run_id=conversation.run_id,
                 title=conversation.title,
-                activate=False,
                 background=True,
             )["key"]
             lease = runtime.harness_sessions.register_turn(
-                key, turn_id, cancel, row, scope=conversation.scope, has_worker=True,
+                key,
+                turn_id,
+                cancel,
+                row,
+                scope=key,
+                target_run_id=conversation.run_id,
+                has_worker=True,
             )
         try:
             if not runtime.harness_sessions.can_persist(lease):
@@ -1215,7 +1199,9 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             if conversation.run_id and workflows is not None and not workflows.get_run(conversation.run_id):
                 raise HarnessError("not_found")
             current = store.get_session(key)
-            if current is None or current["scope"] != conversation.scope:
+            if current is None:
+                raise HarnessError("session_busy")
+            if conversation.parallel_step and not current.get("background"):
                 raise HarnessError("session_busy")
         except BaseException:
             runtime.harness_sessions.clear_turn(lease)
@@ -1227,6 +1213,7 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
     _publish_sse(runtime, "exchange", {"session_key": key, "turn_id": turn_id, "phase": "started", "exchange": copy.deepcopy(row)}, key=key)
     finished = {**row, "state": "error", "answer": ""}
     dsh_meta: dict[str, int] = {}
+    touched_session: dict | None = None
     try:
         rows = [] if conversation.parallel_step else recent_exchanges(runtime.root, key)
         prior = _history(rows)
@@ -1241,6 +1228,8 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             scope=key,
             workspace=conversation.workspace,
         )
+        editor.target_kind = target_dict["kind"]
+        editor.target_id = conversation.run_id
         editor.writing_only = True
 
         chars = 0
@@ -1307,22 +1296,21 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             with runtime.harness_sessions.finalization_gate(key):
                 if runtime.harness_sessions.can_persist(lease):
                     current = store.get_session(key)
-                    if current is not None and current["scope"] == conversation.scope:
+                    if current is not None:
                         _remember(runtime.root, key, finished)
                         preview = (
                             f"步骤「{conversation.title or conversation.step_id}」已完成"
                             if conversation.parallel_step and finished["state"] == "done"
                             else finished["answer"]
                         )
-                        store.touch_session(
+                        touched_session = store.touch_session(
                             key,
-                            scope=conversation.scope,
+                            scope=current["scope"],
                             workspace=conversation.workspace,
                             run_id=conversation.run_id,
                             title=conversation.title,
                             preview=preview,
                             increment_count=True,
-                            activate=False,
                             background=bool(conversation.parallel_step),
                             create_if_missing=False,
                             dsh_created_at=dsh_meta.get("dsh_created_at"),
@@ -1343,6 +1331,8 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
                 },
                 key=key,
             )
+            if not conversation.parallel_step and touched_session is not None:
+                _publish_session_updated(runtime, key, touched_session)
 
 
 class _ComposerStager:
@@ -1721,6 +1711,9 @@ def _snapshot_editor_state(editor: EditorTools) -> dict[str, Any]:
             "promoted_run_id": getattr(editor, "promoted_run_id", None),
             "run_id": editor.run_id,
             "workspace": editor.workspace,
+            "target_kind": getattr(editor, "target_kind", None),
+            "target_id": getattr(editor, "target_id", None),
+            "deleted_run_id": getattr(editor, "deleted_run_id", None),
             "revision": editor.revision,
         }
 
@@ -1755,27 +1748,69 @@ def _validate_and_resolve_turn(
     eff_scope: str,
     conversation_key: str | None,
     session_key: str,
-) -> tuple[str | None, str | None, str, tuple[str, ...], str]:
+    auto_pin_target: tuple[str, str | None] | None = None,
+) -> tuple[str | None, str | None, str, tuple[str, ...], str, dict | None]:
     resolved = _resolve_model_for_turn(runtime)
     with editor.lock:
         ed_run_id = editor.run_id
         ed_workspace = editor.workspace
+        ed_target_kind = getattr(editor, "target_kind", None)
+        ed_target_id = getattr(editor, "target_id", None)
     if ed_run_id:
-        if not runtime.workflows.get_run(ed_run_id):
+        if runtime.harness_sessions.is_run_deleting(ed_run_id) or not runtime.workflows.get_run(ed_run_id):
             raise HarnessError("not_found")
-    elif ed_workspace == "workflow":
+    elif ed_target_kind == "workflow_draft" and ed_target_id:
+        if runtime.workflows.get_run(ed_target_id):
+            raise HarnessError("draft_already_saved", details={"run_id": ed_target_id})
+    elif ed_workspace == "workflow" and ed_target_kind is None:
         draft_check_key = eff_scope if DRAFT_KEY.fullmatch(eff_scope) else conversation_key
         if draft_check_key and runtime.workflows.get_run(draft_check_key):
             raise HarnessError("draft_already_saved", details={"run_id": draft_check_key})
     if not runtime.harness_sessions.can_persist(lease):
         raise HarnessError("session_busy")
     store = getattr(runtime, "harness_store", None)
+    updated_session: dict | None = None
+    if conversation_key and store is not None:
+        cur_target = editor.current_target() if hasattr(editor, "current_target") else {"kind": "none"}
+        init_tk = cur_target.get("kind") or "none"
+        init_tid = cur_target.get("run_id") or cur_target.get("draft_id")
+        existing = store.get_session(conversation_key)
+        if existing is None:
+            updated_session = store.ensure_session(
+                key=conversation_key,
+                scope=conversation_key,
+                workspace=ed_workspace,
+                run_id=ed_run_id,
+                target_kind=init_tk,
+                target_id=init_tid,
+            )
+        elif auto_pin_target is not None and auto_pin_target[0] != "none":
+            cur_tgt = existing.get("target") if isinstance(existing.get("target"), dict) else {}
+            if (
+                auto_pin_target[0] == "workflow_run"
+                and auto_pin_target[1]
+                and cur_tgt.get("kind") == "workflow_draft"
+                and cur_tgt.get("draft_id") == auto_pin_target[1]
+            ):
+                updated_session = store.update_session_target(
+                    conversation_key,
+                    "workflow_run",
+                    auto_pin_target[1],
+                )
+            else:
+                pinned, did_pin = store.pin_session_target_if_none(
+                    conversation_key,
+                    auto_pin_target[0],
+                    auto_pin_target[1],
+                )
+                if did_pin and pinned is not None:
+                    updated_session = pinned
     resolved_dsh_sid = (
         store.resolve_dsh_session_id(conversation_key)
         if conversation_key and store is not None
         else session_key
     )
-    return (*resolved, resolved_dsh_sid)
+    return (*resolved, resolved_dsh_sid, updated_session)
 
 
 def _sync_draft_context_after_turn(
@@ -1910,9 +1945,7 @@ def _persist_turn_exchange(
     if ed_snap["created_run_id"]:
         row["created_run_id"] = ed_snap["created_run_id"]
 
-    persisted_source = False
     skipped_duplicate = False
-    persisted_scope = eff_scope
     try:
         with runtime.harness_sessions.finalization_gate(conversation_key):
             if runtime.harness_sessions.can_persist(lease):
@@ -1933,15 +1966,21 @@ def _persist_turn_exchange(
                         skipped_duplicate = True
                 if not skipped_duplicate:
                     _remember(runtime.root, conversation_key, row)
-                    persisted_source = True
                     if row.get("attachments"):
                         result["attachments"] = row["attachments"]
                     if store is not None:
                         with runtime.harness_sessions.lock:
                             target_scope = lease.scope
-                        persisted_scope = target_scope
                         target_run_id = ed_snap["run_id"] or ed_snap["promoted_run_id"]
                         preview_arg = row["answer"] if (result["type"] == "done" or row["answer"]) else None
+                        # Only overwrite persisted target on explicit mid-turn promotion or deleted-run degradation;
+                        # otherwise leave SQLite's authoritative SessionTarget untouched (never clobber concurrent promotion/PATCH).
+                        explicit_tk: str | None = None
+                        explicit_tid: str | None = None
+                        if ed_snap["promoted_run_id"]:
+                            explicit_tk, explicit_tid = "workflow_run", ed_snap["promoted_run_id"]
+                        elif ed_snap["deleted_run_id"]:
+                            explicit_tk, explicit_tid = "none", None
                         touched = store.touch_session(
                             conversation_key,
                             scope=target_scope,
@@ -1950,10 +1989,11 @@ def _persist_turn_exchange(
                             title=prompt.strip()[:48],
                             preview=preview_arg,
                             increment_count=True,
-                            activate=True,
                             dsh_session_id=dsh_session_id if dsh_session_id != conversation_key else None,
                             dsh_created_at=row_created_at,
                             last_dsh_seq=row_end_seq,
+                            target_kind=explicit_tk,
+                            target_id=explicit_tid,
                         )
                         emit({"type": "session_updated", "key": conversation_key, "title": touched["title"]})
     except Exception as exc:
@@ -1964,17 +2004,6 @@ def _persist_turn_exchange(
         record_disc = getattr(dsh, "record_disconnected_session", None)
         if callable(record_disc):
             record_disc(conversation_key)
-
-    created_run_for_handoff = ed_snap["created_run_id"]
-    if persisted_source and created_run_for_handoff and created_run_for_handoff != persisted_scope:
-        _fork_session_to_created_run(
-            runtime,
-            source_key=conversation_key,
-            source_dsh_session_id=dsh_session_id,
-            created_run_id=created_run_for_handoff,
-            prompt_title=prompt.strip()[:48],
-            preview_text=row["answer"],
-        )
 
     if skipped_duplicate:
         return None
@@ -2228,6 +2257,7 @@ async def start_studio_turn(
     session_scope: str | None = None,
     command: dict | None = None,
     images=(),
+    auto_pin_target: tuple[str, str | None] | None = None,
     on_wire_event: Callable[[dict], None] | None = None,
     disconnected: threading.Event | None = None,
     stager: _ComposerStager | None = None,
@@ -2246,7 +2276,7 @@ async def start_studio_turn(
     with editor.lock:
         initial_run_id = getattr(editor, "initial_run_id", editor.run_id)
         workspace = editor.workspace
-        eff_scope = session_scope or initial_run_id or session_key
+        eff_scope = session_scope or session_key
         if editor.revision is None and base_revision is not None:
             editor.revision = base_revision
         editor.session_scope = eff_scope
@@ -2255,22 +2285,41 @@ async def start_studio_turn(
         selected_step = editor.selected
         selected_shot = editor.selected_shot
 
-    # Register TurnLease FIRST (blocking concurrent deletion), then offload validation off the event loop.
+    # Register TurnLease FIRST (blocking concurrent deletion), then offload validation & auto-pin off the event loop.
     lease = runtime.harness_sessions.register_turn(
-        session_key, exchange_id, cancel, scope=eff_scope, has_worker=True,
+        session_key,
+        exchange_id,
+        cancel,
+        scope=eff_scope,
+        target_run_id=initial_run_id,
+        has_worker=True,
     )
     with editor.lock:
         editor.lease = lease
 
     try:
-        dsh_provider, dsh_model, display_model, secrets_tuple, dsh_session_id = await asyncio.to_thread(
-            _validate_and_resolve_turn, runtime, editor, lease, eff_scope, conversation_key, session_key,
+        dsh_provider, dsh_model, display_model, secrets_tuple, dsh_session_id, updated_session = await asyncio.to_thread(
+            _validate_and_resolve_turn,
+            runtime,
+            editor,
+            lease,
+            eff_scope,
+            conversation_key,
+            session_key,
+            auto_pin_target,
         )
     except BaseException:
         runtime.harness_sessions.clear_turn(lease)
         raise
 
     if conversation_key:
+        if updated_session is not None:
+            _publish_session_updated(
+                runtime,
+                conversation_key,
+                updated_session,
+                run_names=_editor_run_names_hint(editor),
+            )
         session_sync = getattr(runtime, "session_sync", None)
         if session_sync is not None and callable(getattr(session_sync, "cancel_followup", None)):
             session_sync.cancel_followup(conversation_key)
@@ -2456,7 +2505,12 @@ def run_projected_host_turn(runtime, stream) -> None:
 
     try:
         lease = runtime.harness_sessions.register_turn(
-            conversation_key, turn_id, cancel, scope=eff_scope, has_worker=True,
+            conversation_key,
+            turn_id,
+            cancel,
+            scope=eff_scope,
+            target_run_id=initial_run_id,
+            has_worker=True,
         )
     except HarnessError:
         dsh.drop_host_turn(dsh_session_id, turn_id)

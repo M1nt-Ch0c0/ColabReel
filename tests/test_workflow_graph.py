@@ -375,7 +375,8 @@ def test_concurrent_prompt_steps_write_distinct_chat_histories(tmp_path, monkeyp
             with runtime.harness_sessions.lock:
                 turn_keys = set(runtime.harness_sessions.active_turns)
             assert len(turn_keys) == 2 and rid not in turn_keys
-            assert runtime.harness_store.prompt_session(rid, "workflow", rid) == rid
+            interactive_key = runtime.harness_store.prompt_session("workflow_run", rid)
+            assert interactive_key.startswith("as_") and interactive_key not in turn_keys
         finally:
             release.set()
         run = end(engine, rid)

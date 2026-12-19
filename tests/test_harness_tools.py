@@ -864,6 +864,9 @@ class HarnessToolTests(unittest.TestCase):
             bridge.handle("/tool", {"session_id": host_sid, "name": "studio_edit_workflow", "args": {"operations": [operation("add_step", step_id="script", step_type="llm_script")]}})
             host_res = bridge.handle("/tool", {"session_id": host_sid, "name": "studio_create_draft", "args": {}})
             self.assertIsNone(runtime.harness_store.get_session(host_sid))
-            self.assertEqual(runtime.harness_store.list_sessions(scope=host_res["run_id"]), [])
+            self.assertEqual(
+                runtime.harness_store.list_sessions(target_kind="workflow_run", target_id=host_res["run_id"]),
+                [],
+            )
             follow = bridge.handle("/tool", {"session_id": host_sid, "name": "studio_read_workflow", "args": {}})
             self.assertEqual(follow["steps"][0]["id"], "script")

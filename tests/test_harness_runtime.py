@@ -330,6 +330,7 @@ class HarnessRuntimeTests(unittest.TestCase):
                 "id": "ex-1",
                 "user": "first",
                 "answer": "first reply",
+                "workspace": "image",
                 "state": "done",
                 "tools": [],
                 "attachments": [img_ref.model_dump()],
@@ -373,7 +374,7 @@ class HarnessRuntimeTests(unittest.TestCase):
 
         # 3. End-to-end run_prompt_turn with unreadable recent.json returns answer, preserves history/image & message_count.
         with local_runtime(self.root) as rt, stateful_model(self.root, runtime=rt):
-            rt.harness_store.prompt_session(KEY, "image", None)
+            rt.harness_store.prompt_session("image", None, selected=KEY)
             before_session = rt.harness_store.get_session(KEY)
             conv = prompt_rules.PromptConversation.composer("image", KEY)
             conv.key = KEY
@@ -508,28 +509,35 @@ class HarnessRuntimeTests(unittest.TestCase):
                 runtime.dsh.shutdown()
                 self.assertFalse(runtime.dsh.connected)
 
-    def test_agent_sessions_store_crud_and_activation(self):
+    def test_agent_sessions_store_crud_and_target_updates(self):
         with local_runtime(self.root) as runtime:
             store = runtime.harness_store
-            s1 = store.create_session(scope=KEY, workspace="workflow", title="")
-            self.assertEqual(s1["key"], KEY)
-            self.assertTrue(s1["active"])
-            s2 = store.create_session(scope=KEY, workspace="workflow", title="第二段")
+            s1 = store.create_session(target_kind="workflow_run", target_id=KEY, title="首段")
+            self.assertTrue(s1["key"].startswith("as_"))
+            self.assertFalse(s1["active"])
+            self.assertEqual(s1["target"], {"kind": "workflow_run", "run_id": KEY})
+            s2 = store.create_session(target_kind="none", title="第二段")
             self.assertTrue(s2["key"].startswith("as_"))
-            self.assertTrue(s2["active"])
-            self.assertFalse(store.get_session(KEY)["active"])
-            store.touch_session(s2["key"], scope=KEY, preview="结果预览\n第二行", increment_count=True)
+            self.assertNotEqual(s1["key"], s2["key"])
+            self.assertFalse(s2["active"])
+            self.assertEqual(s2["target"], {"kind": "none"})
+            store.touch_session(s2["key"], preview="结果预览\n第二行", increment_count=True)
             updated = store.get_session(s2["key"])
             self.assertEqual((updated["message_count"], updated["preview"]), (1, "结果预览 第二行"))
-            store.touch_session(s2["key"], scope=KEY, run_id=KEY)
-            self.assertEqual(store.get_session(s2["key"])["run_id"], KEY)
-            reactivated = store.activate_session(KEY)
-            self.assertTrue(reactivated["active"])
-            self.assertFalse(store.get_session(s2["key"])["active"])
-            self.assertEqual(store.delete_session(s2["key"])["key"], KEY)
+            pinned, did_pin = store.pin_session_target_if_none(s2["key"], "image")
+            self.assertTrue(did_pin)
+            self.assertEqual(pinned["target"], {"kind": "image"})
+            # Second pin_session_target_if_none is a no-op once pinned.
+            still_pinned, did_pin2 = store.pin_session_target_if_none(s2["key"], "video")
+            self.assertFalse(did_pin2)
+            self.assertEqual(still_pinned["target"], {"kind": "image"})
+            rebound = store.update_session_target(s2["key"], "workflow_run", KEY)
+            self.assertEqual(rebound["target"], {"kind": "workflow_run", "run_id": KEY})
+            self.assertEqual(rebound["run_id"], KEY)
+            self.assertEqual(store.delete_session(s2["key"])["key"], s1["key"])
             self.assertIsNone(store.get_session(s2["key"]))
             self.assertIsNone(store.delete_session(s2["key"]))
-            self.assertEqual([s["key"] for s in store.list_sessions(scope=KEY)], [KEY])
+            self.assertEqual([s["key"] for s in store.list_sessions()], [s1["key"]])
 
     def test_closed_event_loop_stops_the_worker(self):
         stopped = threading.Event()
@@ -1461,12 +1469,15 @@ class OperationTests(unittest.TestCase):
             self.assertEqual(interactive_rows[0]["user"], "帮我看看流程")
             self.assertEqual(len(host.session_history[rid]), host_len_before)
 
-            # Background turns are stored in an isolated non-active background session
-            sessions = runtime.harness_store.list_sessions(scope=rid)
-            active_sess = next(s for s in sessions if s["key"] == rid)
+            # Background turns are stored in an isolated background session hidden from default interactive list.
+            interactive_only = runtime.harness_store.list_sessions(target_kind="workflow_run", target_id=rid)
+            self.assertEqual([s["key"] for s in interactive_only], [rid])
+            sessions = runtime.harness_store.list_sessions(
+                include_background=True, target_kind="workflow_run", target_id=rid,
+            )
+            interactive_sess = next(s for s in sessions if s["key"] == rid)
             bg_sess = next(s for s in sessions if s["background"])
-            self.assertTrue(active_sess["active"])
-            self.assertFalse(active_sess["background"])
+            self.assertFalse(interactive_sess["background"])
             self.assertFalse(bg_sess["active"])
             self.assertNotEqual(bg_sess["key"], rid)
 

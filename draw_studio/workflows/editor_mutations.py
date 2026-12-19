@@ -736,9 +736,11 @@ def _promote_draft_run(
 ) -> dict[str, Any]:
     with editor_tools.lock:
         lease, scope = getattr(editor_tools, "lease", None), editor_tools.scope
-        session_scope, workspace = getattr(editor_tools, "session_scope", None), editor_tools.workspace
+        target_id = getattr(editor_tools, "target_id", None)
+        target_kind = getattr(editor_tools, "target_kind", None)
     sessions = getattr(editor_tools.runtime, "harness_sessions", None)
     can_persist = getattr(sessions, "can_persist", None)
+    is_run_deleting = getattr(sessions, "is_run_deleting", None)
     if lease is not None and callable(can_persist) and not can_persist(lease):
         raise HarnessError("session_busy")
     saved = engine.create_run(create_body)
@@ -748,18 +750,56 @@ def _promote_draft_run(
     store = getattr(editor_tools.runtime, "harness_store", None)
     active_key = raw_key if _is_studio_session_key(raw_key, store) else None
     gate_fn = getattr(sessions, "finalization_gate", None) if active_key else None
-    rebind_fn = getattr(sessions, "rebind_lease_scope", None)
+    bind_run_fn = getattr(sessions, "bind_lease_target_run", None)
+    bind_active_key_fn = getattr(sessions, "bind_active_lease_target_run", None)
+    clear_draft_fn = getattr(sessions, "clear_draft_context", None)
+    updated_sessions: list[dict[str, Any]] = []
     with (gate_fn(active_key) if callable(gate_fn) else nullcontext()):
         if lease is not None and callable(can_persist) and not can_persist(lease):
             raise HarnessError("session_busy")
-        if lease is not None and callable(rebind_fn) and not rebind_fn(lease, rid):
+        if lease is not None and callable(bind_run_fn):
+            if not bind_run_fn(lease, rid):
+                raise HarnessError("session_busy")
+        elif callable(is_run_deleting) and is_run_deleting(rid):
             raise HarnessError("session_busy")
-        if store is not None and (active_key or session_scope or old_draft_id):
-            old_scope = session_scope or (f"wr_{old_draft_id}" if old_draft_id else rid)
-            if callable(migrate := getattr(store, "migrate_scope_run_id", None)):
-                migrate(old_scope, rid, active_key=active_key, workspace=workspace)
-            elif callable(bind := getattr(store, "bind_scope_run_id", None)):
-                bind(rid)
+        if store is not None:
+            draft_candidates = [
+                cand
+                for cand in (
+                    f"wr_{old_draft_id}" if old_draft_id else None,
+                    target_id if target_kind == "workflow_draft" else None,
+                    rid,
+                )
+                if isinstance(cand, str) and cand
+            ]
+            if draft_candidates and callable(getattr(store, "promote_draft_targets", None)):
+                promoted = store.promote_draft_targets(draft_candidates, rid)
+                updated_sessions.extend(promoted)
+                for psess in promoted:
+                    if callable(bind_active_key_fn) and psess["key"] != active_key:
+                        bind_active_key_fn(psess["key"], rid)
+                    if callable(clear_draft_fn):
+                        clear_draft_fn(psess["key"])
+            if active_key:
+                existing_sess = store.get_session(active_key)
+                if existing_sess is not None:
+                    upd = store.update_session_target(active_key, "workflow_run", rid)
+                else:
+                    wf_title = str((saved.get("workflow") or {}).get("name") or "")[:48]
+                    upd = store.ensure_session(
+                        key=active_key,
+                        scope=active_key,
+                        workspace="workflow",
+                        run_id=rid,
+                        title=wf_title,
+                        target_kind="workflow_run",
+                        target_id=rid,
+                    )
+                if upd is not None:
+                    updated_sessions = [s for s in updated_sessions if s["key"] != active_key]
+                    updated_sessions.append(upd)
+                if callable(clear_draft_fn):
+                    clear_draft_fn(active_key)
     new_rev = editor_revision(saved)
     snap = {"topic": saved["topic"], "workflow": copy.deepcopy(saved["workflow"])}
     with editor_tools.lock:
@@ -774,6 +814,14 @@ def _promote_draft_run(
             editor_tools._editor_gen += 1
             editor_tools._persisted_gen = editor_tools._editor_gen
             editor_tools.mark_refresh_run()
+    # Emit SSE session_updated strictly outside all locks.
+    if updated_sessions:
+        from .copilot import _publish_session_updated
+
+        wf_name = str((saved.get("workflow") or {}).get("name") or "").strip() or None
+        run_names = {rid: wf_name}
+        for sess in updated_sessions:
+            _publish_session_updated(editor_tools.runtime, sess["key"], sess, run_names=run_names)
     return saved
 
 

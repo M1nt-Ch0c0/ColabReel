@@ -233,6 +233,17 @@ class ToolBridge:
                 session = None
                 sessions_mgr = getattr(self.runtime, "harness_sessions", None) if self.runtime is not None else None
                 is_deleting = getattr(sessions_mgr, "is_deleting", None)
+                is_run_deleting = getattr(sessions_mgr, "is_run_deleting", None)
+
+                def _session_run_id(sess: dict | None) -> str | None:
+                    if not isinstance(sess, dict):
+                        return None
+                    tgt = sess.get("target")
+                    if isinstance(tgt, dict) and tgt.get("kind") == "workflow_run" and isinstance(tgt.get("run_id"), str):
+                        return tgt["run_id"]
+                    rid = sess.get("run_id")
+                    return rid if isinstance(rid, str) and rid else None
+
                 if ephemeral:
                     if cancel is not None and cancel.is_set():
                         raise HarnessError("turn_stopped")
@@ -246,8 +257,10 @@ class ToolBridge:
                             self.runtime.harness_store.resolve_session_by_dsh_id(session_id)
                             or self.runtime.harness_store.get_session(session_id)
                         )
-                    if session is not None and callable(is_deleting) and is_deleting(
-                        session.get("key"), session.get("scope"), session.get("run_id"),
+                    sess_rid = _session_run_id(session)
+                    if session is not None and (
+                        (callable(is_deleting) and is_deleting(session.get("key")))
+                        or (sess_rid and callable(is_run_deleting) and is_run_deleting(sess_rid))
                     ):
                         raise HarnessError("session_busy")
                     editor, ephemeral_epoch, snapshot_revision = self._ephemeral_editor(session_id, session)
@@ -262,11 +275,9 @@ class ToolBridge:
                 eff_session_key = session["key"] if session else session_id
                 missing_composer = bool(getattr(editor, "missing_composer", False))
                 if ephemeral:
-                    if callable(is_deleting) and is_deleting(
-                        session_id,
-                        eff_session_key,
-                        session.get("scope") if session else None,
-                        session.get("run_id") if session else None,
+                    sess_rid = _session_run_id(session) or getattr(editor, "run_id", None)
+                    if (callable(is_deleting) and is_deleting(session_id, eff_session_key)) or (
+                        sess_rid and callable(is_run_deleting) and is_run_deleting(sess_rid)
                     ):
                         raise HarnessError("session_busy")
                     with editor.lock:
@@ -290,13 +301,12 @@ class ToolBridge:
                 mut_ctx = getattr(editor, "_mutation_lock", None) if needs_mut else None
                 try:
                     with mut_ctx or nullcontext():
-                        if ephemeral and callable(is_deleting) and is_deleting(
-                            session_id,
-                            eff_session_key,
-                            session.get("scope") if session else None,
-                            session.get("run_id") if session else None,
-                        ):
-                            raise HarnessError("session_busy")
+                        if ephemeral:
+                            sess_rid = _session_run_id(session) or getattr(editor, "run_id", None)
+                            if (callable(is_deleting) and is_deleting(session_id, eff_session_key)) or (
+                                sess_rid and callable(is_run_deleting) and is_run_deleting(sess_rid)
+                            ):
+                                raise HarnessError("session_busy")
                         with editor.lock:
                             prev_updates = len(editor.run_updates)
                             prev_refresh_run, prev_refresh_run_seq = editor.refresh_run, getattr(editor, "_refresh_run_seq", 0)

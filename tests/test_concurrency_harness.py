@@ -113,35 +113,45 @@ def test_copilot_turn_events_offloads_stage_composer_to_worker_thread(tmp_path):
 def test_turn_lease_deletion_guard_blocks_active_turn_scope_and_rewrites():
     sessions = copilot.HarnessSessions()
     run_id = "wr_" + "a" * 32
-    sub_key = "as_" + "b" * 24
+    sub_key = "as_" + "b" * 32
 
-    lease = sessions.register_turn(sub_key, "t1", threading.Event(), scope=run_id)
+    lease = sessions.register_turn(sub_key, "t1", threading.Event(), target_run_id=run_id)
     assert sessions.is_turn_active(sub_key)
-    assert sessions.is_turn_active(run_id)
+    assert sessions.is_run_busy(run_id)
 
     with pytest.raises(HarnessError) as busy_sub:
         with sessions.deletion_guard([sub_key]):
             pass
     assert busy_sub.value.code == "session_busy"
 
-    with pytest.raises(HarnessError) as busy_scope:
-        with sessions.deletion_guard([run_id]):
+    with pytest.raises(HarnessError) as busy_run:
+        with sessions.run_deletion_guard(run_id):
             pass
-    assert busy_scope.value.code == "session_busy"
+    assert busy_run.value.code == "session_busy"
 
-    # Active shot rewrite blocks deletion_guard too.
+    # Active shot rewrite blocks both session deletion_guard and run_deletion_guard.
     sessions.clear_turn(lease)
-    with sessions.track_shot_rewrite(run_id):
+    with sessions.track_shot_rewrite(sub_key, target_run_id=run_id):
         with pytest.raises(HarnessError) as busy_rw:
-            with sessions.deletion_guard([run_id]):
+            with sessions.deletion_guard([sub_key]):
                 pass
         assert busy_rw.value.code == "session_busy"
+        with pytest.raises(HarnessError) as busy_rw_run:
+            with sessions.run_deletion_guard(run_id):
+                pass
+        assert busy_rw_run.value.code == "session_busy"
 
-    # Holding deletion_guard blocks new turns on that key/scope.
-    with sessions.deletion_guard([run_id]):
+    # Holding run_deletion_guard blocks new turns targeting run_id (404 not_found).
+    with sessions.run_deletion_guard(run_id):
         with pytest.raises(HarnessError) as blocked_reg:
-            sessions.register_turn(sub_key, "t2", threading.Event(), scope=run_id)
-        assert blocked_reg.value.code == "session_busy"
+            sessions.register_turn(sub_key, "t2", threading.Event(), target_run_id=run_id)
+        assert blocked_reg.value.code == "not_found"
+
+    # Holding deletion_guard(sub_key) blocks new turns on sub_key (409 session_busy).
+    with sessions.deletion_guard([sub_key]):
+        with pytest.raises(HarnessError) as blocked_sess:
+            sessions.register_turn(sub_key, "t3", threading.Event())
+        assert blocked_sess.value.code == "session_busy"
 
 
 def test_forced_forget_waits_for_worker_and_prevents_resurrection(tmp_path):
@@ -758,7 +768,7 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
             (saved_run, 0, very_old_iso),
             (active_sess, 0, very_old_iso),
         ):
-            store.touch_session(k, scope=k, workspace="workflow", title="t", activate=bool(is_active))
+            store.touch_session(k, scope=k, workspace="workflow", title="t")
             with store.transaction() as db:
                 db.execute("UPDATE agent_sessions SET active=?, updated_at=? WHERE key=?", (is_active, ts_iso, k))
 
@@ -816,17 +826,22 @@ def test_harness_store_prune_expired_and_delete_scope_cascade(tmp_path):
         assert store.get_session(saved_run) is not None
         assert store.get_session(active_sess) is not None
 
-        # Transactional delete_scope_sessions cascades ops/proposals/composers + disk input dir.
-        scope_del = "wr_" + "5" * 32
+        # Transactional cleanup_deleted_run deletes background=1 sessions + ops + disk input dirs and detaches interactive sessions.
+        run_del = "wr_" + "5" * 32
+        bg_sess = store.create_session(scope=run_del, workspace="workflow", run_id=run_del, title="bg", background=True)
+        inter_sess = store.create_session(target_kind="workflow_run", target_id=run_del, title="interactive")
         op_del = "op_" + "5" * 24
-        store.touch_session(scope_del, scope=scope_del, workspace="workflow", title="del")
-        seed_op(op_del, scope_del, "done", now)
+        seed_op(op_del, bg_sess["key"], "done", now)
         del_dir = store.inputs_dir / op_del
         del_dir.mkdir(parents=True, exist_ok=True)
         (del_dir / "image0.bin").write_bytes(b"x")
 
-        store.delete_scope_sessions(scope_del)
-        assert store.get_session(scope_del) is None
+        cleaned = store.cleanup_deleted_run(run_del)
+        assert cleaned["deleted_bg_keys"] == [bg_sess["key"]]
+        assert store.get_session(bg_sess["key"]) is None
+        assert store.is_pending_dsh_forget(bg_sess["key"]) is True
+        detached = store.get_session(inter_sess["key"])
+        assert detached is not None and detached["target"] == {"kind": "none"} and detached["run_id"] is None
         with store.lock:
             assert store.db.execute("SELECT 1 FROM operations WHERE operation_id=?", (op_del,)).fetchone() is None
         assert not del_dir.exists()
@@ -1398,18 +1413,19 @@ def test_operations_submit_and_creative_references_run_unlocked(tmp_path):
         assert checker.violations == []
 
 
-def test_session_keys_for_run_unbounded_and_fixture_records_real_hello_ack_tools(tmp_path):
-    """W1-P2-07 & W1-P1-37: session_keys_for_run returns >100 scope/run_id keys; fixture records real hello_ack.tools."""
+def test_cleanup_deleted_run_unbounded_and_fixture_records_real_hello_ack_tools(tmp_path):
+    """cleanup_deleted_run detaches >100 interactive sessions and deletes background sessions; fixture records real hello_ack.tools."""
     store = HarnessStore(tmp_path / "store")
     try:
         run_id = "wr_" + "1" * 32
         for i in range(110):
-            store.create_session(scope=run_id, run_id=run_id, title=f"s{i}", activate=(i == 0))
-        # Also add a session bound via run_id with a different scope.
-        extra = store.create_session(scope="cr_" + "2" * 32, run_id=run_id, title="cross-scope", activate=True)
-        keys = store.session_keys_for_run(run_id)
-        assert len(keys) == 111
-        assert extra["key"] in keys
+            store.create_session(target_kind="workflow_run", target_id=run_id, title=f"s{i}")
+        bg = store.create_session(scope=run_id, workspace="workflow", run_id=run_id, title="bg", background=True)
+        cleaned = store.cleanup_deleted_run(run_id)
+        assert len(cleaned["detached_sessions"]) == 110
+        assert all(item["target"] == {"kind": "none"} and item["run_id"] is None for item in cleaned["detached_sessions"])
+        assert cleaned["deleted_bg_keys"] == [bg["key"]]
+        assert store.get_session(bg["key"]) is None
     finally:
         store.close()
 
@@ -1441,8 +1457,8 @@ def test_w2a_p0_02_prune_drafts_protects_persisted_session_and_composer_keys(tmp
         cr_composer_only = "cr_" + "5" * 32
         cr_unreferenced = "cr_" + "6" * 32
 
-        store.touch_session(cr_selected, scope=cr_selected, workspace="image", title="old-selected", activate=True)
-        store.touch_session(as_sub, scope=wr_persisted, run_id=wr_bound_run, workspace="workflow", title="sub", activate=True)
+        store.touch_session(cr_selected, scope=cr_selected, workspace="image", title="old-selected")
+        store.touch_session(as_sub, scope=wr_persisted, run_id=wr_bound_run, workspace="workflow", title="sub")
         composer_sessions.sync_composer(
             store, cr_composer_only, "tab-1", "a" * 32, "image", {"mode": "image", "prompt": "kept", "revision": "a" * 32}, claim=True,
         )
@@ -1650,28 +1666,20 @@ def test_w2a_p1_04_concurrent_cancel_and_retry_cancels_superseded_reservation(tm
 
 
 def test_w2a_p1_08_prompt_turn_reserves_scope_and_revalidates_against_concurrent_delete(tmp_path):
-    """W2A-P1-08: Prompt turns block concurrent scope DELETE and never resurrect a session deleted before lease."""
+    """W2A-P1-08: Prompt turns block concurrent DELETE and never resurrect a session deleted before lease."""
     from draw_studio.workflows.prompt_rules import PromptConversation
 
     with local_runtime(tmp_path) as rt, stateful_model(tmp_path, runtime=rt):
         store = rt.harness_store
-        scope = "cr_" + "c" * 32
-        store.create_session(scope=scope, workspace="image", title="default", activate=True)
-        sub = store.create_session(scope=scope, workspace="image", title="sub", activate=True)
+        store.create_session(target_kind="image", title="default")
+        sub = store.create_session(target_kind="image", title="sub")
         sub_key = sub["key"]
         assert sub_key.startswith("as_")
 
-        # Case 1: While prompt_session() is running inside reserve_scope(scope), deletion_guard(scope) is blocked,
-        # AND if the selected sub-session as_* is deleted right before register_turn(), revalidation aborts cleanly.
+        # Case 1: If the selected as_* session is deleted right before register_turn(), revalidation aborts cleanly.
         orig_prompt_session = store.prompt_session
-        scope_delete_blocked = {"code": None}
 
         def race_delete_after_select(*args, **kwargs):
-            # Deleting the scope itself MUST fail with session_busy because reserve_scope(scope) is held!
-            with pytest.raises(HarnessError) as scope_busy:
-                with rt.harness_sessions.deletion_guard((scope,)):
-                    pass
-            scope_delete_blocked["code"] = scope_busy.value.code
             selected = orig_prompt_session(*args, **kwargs)
             assert selected == sub_key
             # Simulate concurrent DELETE /agent/conversations/{sub_key} completing before register_turn(sub_key).
@@ -1680,18 +1688,16 @@ def test_w2a_p1_08_prompt_turn_reserves_scope_and_revalidates_against_concurrent
                 store.delete_session(sub_key)
             return selected
 
-        conv = PromptConversation(scope, "image", "改写图片提示词")
+        conv = PromptConversation("", "image", "改写图片提示词")
         with patch.object(store, "prompt_session", side_effect=race_delete_after_select), \
              patch.object(rt.dsh, "run_turn", side_effect=AssertionError("must not execute turn on deleted session")):
             with pytest.raises(HarnessError) as err:
                 copilot.run_prompt_turn(rt, conv, "guide", "user", [], "test", timeout=10)
 
-        assert scope_delete_blocked["code"] == "session_busy"
         assert err.value.code == "session_busy"
         assert store.get_session(sub_key) is None
         assert not (profile_home(tmp_path) / "conversations" / sub_key).exists()
         assert not rt.harness_sessions.is_turn_active(sub_key)
-        assert not rt.harness_sessions.is_turn_active(scope)
 
 
 def test_w2a_p1_16_existing_frozen_binaries_verify_persisted_sha256_digests(tmp_path):
@@ -1830,25 +1836,23 @@ def test_3a_p1_04_before_commit_prevents_superseded_publish_and_reconciles_stale
 
 
 def test_3a_p1_05_run_prompt_turn_revalidates_preselected_scope_equal_key_without_resurrection(tmp_path):
-    """3A-P1-05: Preselected scope-equal cr_* keys are revalidated under TurnLease and touch_session(create_if_missing=False) never resurrects."""
+    """3A-P1-05: Preselected keys are revalidated under TurnLease and touch_session(create_if_missing=False) never resurrects."""
     from draw_studio.workflows.prompt_rules import PromptConversation
 
     with local_runtime(tmp_path) as rt, stateful_model(tmp_path, runtime=rt):
         store = rt.harness_store
-        scope = "cr_" + "f" * 32
-        key = store.prompt_session(scope, "image", None)
-        assert key == scope
+        key = store.prompt_session("image", None)
+        assert key.startswith("as_")
 
-        # Delete the scope-equal cr_* session before run_prompt_turn runs (e.g. stale preselected key).
+        # Delete the session before run_prompt_turn runs (e.g. stale preselected key).
         with rt.harness_sessions.deletion_guard((key,)):
             rt.harness_sessions.forget(tmp_path, key)
             store.delete_session(key)
         assert store.get_session(key) is None
 
-        # Preselected key == scope MUST fail closed with session_busy without running turn or resurrecting disk/SQLite.
-        conv = PromptConversation.composer("image", scope)
-        conv.key = key
-        with patch.object(rt.dsh, "run_turn", side_effect=AssertionError("must not execute on deleted cr_* session")):
+        # Preselected deleted key MUST fail closed with session_busy without running turn or resurrecting disk/SQLite.
+        conv = PromptConversation.composer("image", key)
+        with patch.object(rt.dsh, "run_turn", side_effect=AssertionError("must not execute on deleted session")):
             with pytest.raises(HarnessError) as err:
                 copilot.run_prompt_turn(rt, conv, "guide", "user", [], "test", timeout=10)
 
@@ -1859,16 +1863,14 @@ def test_3a_p1_05_run_prompt_turn_revalidates_preselected_scope_equal_key_withou
 
         # HarnessStore.touch_session(..., create_if_missing=False) refuses to resurrect missing rows.
         assert store.touch_session(
-            key, scope=scope, workspace="image", title="zombie", preview="zombie",
-            increment_count=True, activate=False, create_if_missing=False,
+            key, workspace="image", title="zombie", preview="zombie",
+            increment_count=True, create_if_missing=False,
         ) is None
         assert store.get_session(key) is None
 
         # Defense-in-depth: even if SQLite row vanishes during turn execution, finalization does not resurrect disk or SQLite.
-        key2 = store.prompt_session(scope, "image", None)
-        assert key2 == scope
-        conv2 = PromptConversation.composer("image", scope)
-        conv2.key = key2
+        key2 = store.prompt_session("image", None)
+        conv2 = PromptConversation.composer("image", key2)
 
         def delete_during_turn(*_args, **_kwargs):
             store.delete_session(key2)

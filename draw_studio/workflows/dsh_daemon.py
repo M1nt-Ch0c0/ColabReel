@@ -46,7 +46,7 @@ RECONNECT_GRACE_S = 15.0
 REATTACH_CONFIRM_S = 5.0
 RECONNECT_SYNC_SETTLE_S = 1.5
 MAX_DISCONNECTED_KEYS = 32
-MIN_PLUGIN_VERSION = "1.5.0"
+MIN_PLUGIN_VERSION = "1.6.0"
 MAX_ACTIVE_HOST_TURNS = 64
 TURN_ID_HEX_RE = re.compile(r"^[a-f0-9]{32}$")
 _SEMVER_RE = re.compile(r"^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-([0-9A-Za-z.-]{1,32}))?(?:\+[0-9A-Za-z.-]{1,32})?$")
@@ -1808,15 +1808,29 @@ class DshBridge:
                         self._pending_stops.add(session_id)
             return False
 
-    def stop_if_active(self, session_id: str) -> bool:
+    def stop_if_active(self, session_id: str, *, raise_on_disconnect: bool = False) -> bool:
         """Stop an armed /goal or unleased host turn on `session_id`; return True only if host cancelled/paused."""
         if not self.connected:
+            if raise_on_disconnect:
+                raise HarnessError(
+                    "host_disconnected",
+                    status=503,
+                    message="助手端离线，无法确认已停止远端任务，请连上助手端后再切换目标",
+                    details={"reason": "host_disconnected"},
+                )
             return False
         try:
             res = self._call_ws("stop", {"session_id": session_id}, timeout=3.0)
             data = res.get("data") if isinstance(res.get("data"), dict) else {}
             return data.get("state") == "cancelled"
-        except HarnessError:
+        except HarnessError as exc:
+            if raise_on_disconnect and (exc.code in ("host_disconnected", "turn_timeout") or not self.connected):
+                raise HarnessError(
+                    "host_disconnected",
+                    status=503,
+                    message="助手端离线，无法确认已停止远端任务，请连上助手端后再切换目标",
+                    details={"reason": "host_disconnected"},
+                ) from exc
             return False
 
     def sync_session(

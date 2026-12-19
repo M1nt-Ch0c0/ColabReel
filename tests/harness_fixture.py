@@ -57,7 +57,7 @@ def stateful_model(
     runtime=None,
     url: str | None = None,
     turn_reply=None,
-    plugin_version: str = "1.5.0",
+    plugin_version: str = "1.6.0",
     capabilities: dict[str, bool] | None = None,
 ):
     """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""

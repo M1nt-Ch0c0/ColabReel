@@ -221,6 +221,7 @@ class WorkflowDraftInput(StrictRequest):
 
 class CreateRunInput(StrictRequest):
     request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    draft_id: str | None = Field(default=None, pattern=r"^(?:wr_)?[a-f0-9]{32}$")
     workflow_id: str | None = None
     workflow: WorkflowDraftInput | None = None
     topic: str | None = None
