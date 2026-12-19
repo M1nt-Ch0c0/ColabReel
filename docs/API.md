@@ -443,6 +443,7 @@ H="Authorization: Bearer $QP_TOKEN"
 | POST | `/api/workflows/runs/{run_id}/resume` | 恢复已暂停或中断的运行（与 `/start` 共享调度器） |
 | POST | `/api/workflows/runs/{run_id}/cancel` | 取消运行中的工作流 |
 | POST | `/api/workflows/runs/{run_id}/steps/{step_id}/retry` | 重试指定步骤及其下游（`single_step: true` 仅重跑该步） |
+| POST | `/api/workflows/runs/{run_id}/steps/{step_id}/adoption` | 按 `shot_id` 采用同类历史作品，传 `round_id`、`if_output_version` 与可选的 `if_revision`。显式 `round_id=null` 取消采用。版本冲突返回 409 |
 | PATCH / POST | `/api/workflows/runs/{run_id}/steps/{step_id}/output` | 人工编辑步骤输出（支持 `output` 补丁或带字段版本校验的 `shot_edits`，两者互斥） |
 | POST | `/api/workflows/runs/{run_id}/assets` | 上传运行内图片素材（PNG/JPEG/WebP，≤12 MiB；12–16 MiB 返回 `400 invalid_argument`，超过 16 MiB 返回 `413 payload_too_large`） |
 | GET / DELETE | `/api/workflows/runs/{run_id}/assets/{filename}` | 读取原图或 `?thumb=1` 缩略图，或删除素材 |

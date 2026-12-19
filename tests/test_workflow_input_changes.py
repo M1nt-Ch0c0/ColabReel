@@ -169,9 +169,9 @@ def test_manual_result_edit_reopens_the_consumers_only_and_records_the_adoption(
         node("read", "llm_script", instruction="{{script.text}}"),
         node("next", "llm_script", instruction="{{read.text}}"), node("spare"),
     )
-    apply_step_output_patch(run, "script", {"text": "script"}, has_harness_store=False)
+    apply_step_output_patch(run, "script", {"text": "script"})
     assert not affected(run)
-    apply_step_output_patch(run, "script", {"text": "new"}, has_harness_store=False)
+    apply_step_output_patch(run, "script", {"text": "new"})
     assert run["step_states"]["script"]["output_source"] == "edited"
     assert run["step_states"]["script"]["status"] == "done"
     assert affected(run) == {"read", "next"}
@@ -220,8 +220,8 @@ def test_versions_survive_rollback_writer_without_invalidating_legacy_unversione
     from draw_studio.workflows.run_repository import apply_step_output_patch, plan_run_start
 
     run = completed(node("script", "llm_script"), node("old"), node("read", "llm_script", instruction="{{script}}"))
-    apply_step_output_patch(run, "script", {"text": "manual"}, has_harness_store=False)
-    apply_step_output_patch(run, "read", {"text": "read"}, has_harness_store=False)
+    apply_step_output_patch(run, "script", {"text": "manual"})
+    apply_step_output_patch(run, "read", {"text": "read"})
     run["topic"] = "edited by older app"
     plan_run_start(run)
     assert run["step_states"]["script"]["status"] == "pending"

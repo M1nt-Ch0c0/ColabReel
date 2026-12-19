@@ -194,6 +194,12 @@ def invalidate(run: dict, graph: WorkflowGraph, roots: set[str], *, consumers_on
         for key in ("scene_jobs", "input_version", "output_version", "output_source", "input_reads"):
             if key in state:
                 next_state[key] = state[key]
+        # Completed products are available for incremental recomputation only
+        # when invalidated, never for an explicit fresh execution of a done step.
+        if not next_state.get("scene_jobs") and state.get("scene_products"):
+            next_state["scene_jobs"] = state["scene_products"]
+        if state.get("adoptions"):
+            next_state["adoptions"] = state["adoptions"]
         if prev_output and (state.get("status") != "pending" or state.get("stale")):
             next_state["stale"] = True
             next_state["invalidated_by"] = sorted(roots)
@@ -307,12 +313,55 @@ def apply_bind_rounds(run: dict[str, Any], step_id: str, round_ids: list[str], s
         invalidate(run, WorkflowGraph(run["workflow"]["steps"]), {step_id})
 
 
+def apply_scene_choice(
+    run: dict, step_id: str, shot_id: str, asset: dict | None, *, if_output_version: str,
+) -> None:
+    """Adopt one historical product or request the generated one on resume."""
+    step = next((s for s in run["workflow"]["steps"] if s["id"] == step_id), None)
+    if not step or step["type"] not in {"image_gen", "video_gen"}:
+        raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": step_id})
+    state = run["step_states"][step_id]
+    previous_version = state.get("output_version")
+    if not previous_version or previous_version != if_output_version:
+        raise HarnessError("revision_conflict", details={"current_output_version": previous_version})
+    out = state.get("output") or {}
+    items = out.get("items") or []
+    matched = [row for row in items if isinstance(row, dict) and row.get("source_shot_id") == shot_id]
+    if len(matched) != 1:
+        raise HarnessError("revision_conflict", details={"reason": "shot_changed", "shot_id": shot_id})
+    row = matched[0]
+    choices = state.setdefault("adoptions", {})
+    if asset is None:
+        if shot_id not in choices:
+            return
+        del choices[shot_id]
+        row.pop("adopted", None)
+        state["output_version"] = content_version(out)
+        invalidate(run, WorkflowGraph(run["workflow"]["steps"]), {step_id})
+        return
+    if state.get("status") != "done" or state.get("stale"):
+        raise HarnessError("revision_conflict", details={"reason": "output_changed", "step_id": step_id})
+    expected = "image" if step["type"] == "image_gen" else "video"
+    if asset["kind"] != expected:
+        raise HarnessError("media_invalid", details={"reason": "wrong_type", "expected_kind": expected})
+    choice = {
+        "round_id": asset["id"], "prompt": str(asset.get("prompt") or "")[:400],
+        "seed": asset.get("seed"), "adopted": True,
+    }
+    choices[shot_id] = choice
+    # A different work has different provenance. Do not copy the superseded
+    # item's prompt, frame links or execution details into the adopted item.
+    title, index = row.get("title", ""), row["scene_index"]
+    row.clear()
+    row.update(**choice, title=title, scene_index=index, source_shot_id=shot_id)
+    out["round_ids"] = [item["round_id"] for item in items]
+    commit_manual_output(run, step, previous_version, source="adopted")
+
+
 def apply_step_output_patch(
     run: dict[str, Any],
     step_id: str,
     output_patch: dict[str, Any],
-    *,
-    has_harness_store: bool,
 ) -> bool:
     if step_id not in run.get("step_states", {}):
         raise ValueError(f"未找到步骤：{step_id}")
@@ -321,7 +370,7 @@ def apply_step_output_patch(
     step = next(step for step in run["workflow"]["steps"] if step["id"] == step_id)
     previous_version = content_version(cur_out)
     step_type = step["type"]
-    shot_list = SHOT_LISTS.get(step_type) if has_harness_store else None
+    shot_list = SHOT_LISTS.get(step_type)
     previous = cur_out.get(shot_list) if shot_list else None
     cur_out.update(output_patch)
     if "partial" not in output_patch:
@@ -402,6 +451,16 @@ def plan_run_start(
     for sid in reset:
         prev = states[sid]
         next_state = pending_step(prev)
+        if single and prev.get("status") == "done":
+            next_state["replaces_output_version"] = content_version(prev.get("output") or {})
+        elif prev.get("replaces_output_version"):
+            next_state["replaces_output_version"] = prev["replaces_output_version"]
+        if prev.get("adoptions"):
+            next_state["adoptions"] = prev["adoptions"]
+        if prev.get("stale") and prev.get("output"):
+            for key in ("output", "output_version", "input_version", "output_source", "invalidated_by", "stale"):
+                if key in prev:
+                    next_state[key] = prev[key]
         # Preserve persisted scene_jobs and partial output across error/cancel/crash resume unless clearing checkpoint.
         if (
             not clear_checkpoint

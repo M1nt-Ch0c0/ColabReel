@@ -64,6 +64,8 @@ class StepExecution:
     run: dict
     step: dict
     reads: set[str] = data_field(default_factory=set, init=False)
+    reused_shots: set[str] = data_field(default_factory=set, init=False)
+    scene_products: dict[str, dict] = data_field(default_factory=dict, init=False)
 
     @property
     def topic(self) -> str:

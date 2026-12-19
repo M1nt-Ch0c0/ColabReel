@@ -1758,6 +1758,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workflows/runs/{run_id}/steps/{step_id}/adoption": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Choose Scene */
+        post: operations["choose_scene_api_workflows_runs__run_id__steps__step_id__adoption_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workflows/runs/{run_id}/steps/{step_id}/output": {
         parameters: {
             query?: never;
@@ -5047,6 +5064,20 @@ export interface components {
             custom: components["schemas"]["WorkflowDefinition"][];
             workflow: components["schemas"]["WorkflowDefinition"];
         };
+        /**
+         * SceneChoice
+         * @description Shared HTTP and assistant command. A null round explicitly clears the choice.
+         */
+        SceneChoice: {
+            /** Shot Id */
+            shot_id: string;
+            /** Round Id */
+            round_id: string | null;
+            /** If Output Version */
+            if_output_version: string;
+            /** If Revision */
+            if_revision?: string | null;
+        };
         /** SelectedProxy */
         SelectedProxy: {
             /** Active */
@@ -5341,7 +5372,7 @@ export interface components {
              * Output Source
              * @enum {string}
              */
-            output_source?: "generated" | "edited" | "bound";
+            output_source?: "generated" | "edited" | "bound" | "adopted";
             /** Invalidated By */
             invalidated_by?: string[];
             /** Error Code */
@@ -12065,6 +12096,51 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatedRun"];
+                };
+            };
+            /** @description 统一错误响应 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 统一错误响应 */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    choose_scene_api_workflows_runs__run_id__steps__step_id__adoption_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+                step_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SceneChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };

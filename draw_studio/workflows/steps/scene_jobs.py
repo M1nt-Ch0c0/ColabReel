@@ -6,7 +6,12 @@ from typing import Any
 from ...errors import JobCanceled, StateConflict, StepCanceled
 from ...generation.job_identity import JobAttempt
 from ..execution_inputs import StepExecution
-from . import legacy_video_scene_fingerprints, reconcile_scene_job, scene_job_fingerprint
+from ..scene_identity import Scene
+from . import (
+    legacy_video_scene_fingerprints,
+    reconcile_scene_job,
+    scene_job_fingerprint,
+)
 
 
 class SceneBatch:
@@ -16,8 +21,14 @@ class SceneBatch:
         self.run_id = self.run["id"]
         self.step_id = execution.step["id"]
         self.total = total
+        self.mode = execution.step["type"]
+        self.products = execution.scene_products
+        self.adoptions = (self.run["step_states"][self.step_id].get("adoptions") or {})
         self.items: list[dict] = []
-        self.saved = engine._get_step_scene_jobs(self.run_id, self.step_id)
+        # Retain the v0.x positional on-disk layout for rollback. In memory
+        # every linked checkpoint is indexed by its original shot, never by slot.
+        jobs = engine._get_step_scene_jobs(self.run_id, self.step_id)
+        self.saved = {v.get("source_shot_id") or key: v for key, v in jobs.items() if isinstance(v, dict)}
 
     def output(self) -> dict:
         count = len(self.items)
@@ -29,17 +40,36 @@ class SceneBatch:
     def _save(self, key: str, entry: dict, **kwargs) -> None:
         if not self.engine._record_step_scene_job(self.run_id, self.step_id, key, entry, **kwargs):
             raise StepCanceled()
-        self.saved[key] = dict(entry)
+        self.saved[entry.get("source_shot_id") or key] = dict(entry)
+
+    def previous(self, scene: Scene) -> dict | None:
+        # The input digest still has to match a positional legacy checkpoint.
+        return self.saved.get(scene.key) or self.saved.get(scene.legacy_key)
+
+    def use_adoption(self, scene: Scene, title: str) -> bool:
+        choice = self.adoptions.get(scene.source)
+        if not choice:
+            return False
+        found = self.engine.store.media_path(choice["round_id"])
+        expected = "image" if self.mode == "image_gen" else "video"
+        if not found or found[0] != expected:
+            raise StateConflict(f"第 {scene.index} 镜已采用的作品不可用，请恢复或取消采用")
+        self.items.append({**choice, **scene.fields(), "title": title, "adopted": True})
+        # Retain the previous generated version so undo can reuse it if its inputs still match.
+        if previous := self.previous(scene):
+            self.products[scene.legacy_key] = previous
+        return True
 
     def generate(
-        self, key: str, payload: dict, ref_blobs: list[bytes], *,
+        self, scene: Scene, payload: dict, ref_blobs: list[bytes], *,
         row: dict[str, Any], tail: bytes | None = None, references: dict | None = None,
     ) -> None:
         """Record the exact queue id before admission. Resume by id or reuse a verified product."""
         kind = payload["mode"]
         label = "视频片段" if kind == "video" else "关键帧"
         part = len(self.items) + 1
-        previous = self.saved.get(key)
+        key = scene.legacy_key
+        previous = self.previous(scene)
         fingerprint = scene_job_fingerprint(payload, ref_blobs, tail)
         legacy = ()
         if kind == "video" and previous and previous.get("fingerprint") != fingerprint:
@@ -48,7 +78,7 @@ class SceneBatch:
             self.engine, previous, expected_kind=kind, fingerprint=fingerprint, legacy_fingerprints=legacy,
         )
         entry = {
-            "scene_index": row["scene_index"], **(references or {}), "fingerprint": fingerprint,
+            **scene.fields(), **(references or {}), "fingerprint": fingerprint,
             "job_id": active or (previous.get("job_id") if previous else None), "round_id": rid,
         }
         if rid:
@@ -68,6 +98,8 @@ class SceneBatch:
                 self.run_id, self.step_id, f"正在生成{label} {part}/{self.total}：{row['title']}", active_job_id=job_id,
             )
             if not active:
+                if not self.engine.studio.colab.has_credentials():
+                    raise RuntimeError(f"尚未完成 Google Colab 授权，无法生成{label}")
                 self._save(key, entry)
                 if self.engine._cancel_event.is_set():
                     self._save(key, dict(entry, rejected=True))
@@ -88,8 +120,9 @@ class SceneBatch:
                 raise RuntimeError(f"第 {part} 镜{label}生成失败：{done.get('error') or done.get('status')}")
             rid, seed = str(done["round_id"]), done.get("seed")
         entry.update(round_id=rid, seed=seed)
-        self.items.append({**row, "round_id": rid, "seed": seed})
+        self.items.append({**row, **scene.fields(), "round_id": rid, "seed": seed})
+        self.products[key] = entry
         if part < self.total:
             self._save(key, entry, partial_output=self.output())
-        elif entry != previous:
+        elif entry != previous or entry.get("source_shot_id"):
             self._save(key, entry)

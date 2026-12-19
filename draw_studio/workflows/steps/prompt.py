@@ -5,12 +5,14 @@ from typing import Any
 
 from ...errors import StepCanceled
 from ...generation.catalog import DEFAULTS, VIDEO_WORKFLOWS
+from ...generation.job_identity import input_digest
 from ...generation.masked_edit import source_image
 from ...generation.video_reference import VIDEO_TASKS, probe_reference_video
 from ..definitions import normalize_scene_index, render_template
 from ..execution_inputs import StepExecution
 from ..graph import active_port
 from ..prompt_rules import PromptConversation, normalize_h3_prompt
+from ..scene_identity import Scene, source_shot
 from . import (
     get_scenes,
     keyframe_items,
@@ -57,6 +59,15 @@ def exec_h3_prompt(engine: Any, execution: StepExecution) -> dict[str, Any]:
         scenes = script_scenes or kf_items or list(upstream.values())
         total = max(len(scenes), len(kf_items), 1)
     items: list[dict[str, Any]] = []
+    prior = run["step_states"].get(step["id"]) or {}
+    previous_prompts = {
+        item["source_shot_id"]: item for item in (prior.get("output") or {}).get("items", [])
+        if isinstance(item, dict) and item.get("source_shot_id") and item.get("shot_id")
+    }
+    saved = {
+        row["source_shot_id"]: row.get("fingerprint") for row in (prior.get("scene_jobs") or {}).values()
+        if isinstance(row, dict) and row.get("source_shot_id")
+    }
     conversation = PromptConversation(
         run["id"], "workflow", "", run["id"], step["id"], engine._cancel_event, parallel_step=True,
     )
@@ -68,7 +79,9 @@ def exec_h3_prompt(engine: Any, execution: StepExecution) -> dict[str, Any]:
         sc_idx = target_scene if target_scene is not None else safe_int(
             sc.get("index", sc.get("scene_index")), idx + 1, low=1,
         )
-        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
+        source = source_shot(sc)
+        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None, shot_id=source)
+        scene = Scene(idx + 1, sc_idx, source or source_shot(kf))
         reference = video_reference(cfg, upstream, sc_idx)
         clip_id = reference.get("video_round_id")
         task = (reference.get("video_task") or "edit") if clip_id else None
@@ -82,7 +95,7 @@ def exec_h3_prompt(engine: Any, execution: StepExecution) -> dict[str, Any]:
 
         kf_asset = str(kf.get("asset_file") or "") if kf and not kf.get("round_id") else ""
         kf_rid, kf_blob = load_keyframe_blob(engine, run["id"], kf) if kf else ("", None)
-        image_blobs = video_images(engine, run, wf, kf_rid, extra_refs, sc_idx, task, keyframe_blob=kf_blob)
+        image_blobs = video_images(engine, run, wf, kf_rid, extra_refs, sc_idx, task, keyframe_blob=kf_blob, shot_id=scene.source)
         override_images = [
             ("<Picture 1> (First Frame at 0.00s)" if wf == "fl2va" else f"<Picture {i}>", blob)
             for i, blob in enumerate(image_blobs, 1)
@@ -99,6 +112,21 @@ def exec_h3_prompt(engine: Any, execution: StepExecution) -> dict[str, Any]:
         if extra_inst:
             brief_parts.append(f"Director guidance: {extra_inst}")
         brief = "\n".join(brief_parts)
+
+        # A human-edited prompt remains authoritative for the same material.
+        # The reference id matters even if two gallery files have identical bytes.
+        if scene.source:
+            digest = input_digest(
+                {"brief": brief, "workflow": wf, "frames": num_frames, "keyframe": kf_rid,
+                 "asset": kf_asset, "clip": clip_id, "task": task, "tail": tail_id, "sources": extra_refs},
+                image_blobs, tail,
+            )
+            execution.scene_products[scene.legacy_key] = {**scene.fields(), "fingerprint": digest}
+            if saved.get(scene.source) == digest and scene.source in previous_prompts:
+                saved_prompt = previous_prompts[scene.source]
+                execution.reused_shots.add(saved_prompt["shot_id"])
+                items.append({**saved_prompt, **scene.fields()})
+                continue
 
         conversation.title = f"{step.get('name') or 'H3 视频提示词'} · 第 {sc_idx} 镜"
         res = engine.studio.write_prompt_rich(
@@ -120,7 +148,7 @@ def exec_h3_prompt(engine: Any, execution: StepExecution) -> dict[str, Any]:
             has_last_image=bool(tail),
         )
         items.append({
-            "scene_index": sc_idx,
+            **scene.fields(),
             "title": sc.get("title") or f"镜头 {sc_idx}",
             "keyframe_round_id": kf_rid,
             **({"keyframe_asset_file": kf_asset} if kf_asset and kf_blob is not None else {}),

@@ -123,6 +123,10 @@
 .out-open:hover .out-zoom, .out-open:focus-visible .out-zoom { opacity: 1; }
 .out-grid img { width: 100%; aspect-ratio: 16/10; object-fit: cover; }
 .out-grid figcaption { font-size: 12px; padding: 4px 8px; color: var(--muted); overflow-wrap: anywhere; }
+.out-grid figcaption .tag { margin-inline-start: 6px; }
+.out-choices { gap: 4px; padding: 4px 6px 8px; }
+.out-choices:empty { display: none; }
+.out-choices .btn { flex: 1; }
 .out-grid .missing { aspect-ratio: 16/10; display: grid; place-items: center; }
 .asset-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .asset-row .ref-tile, .asset-row .ref-add { width: 76px; }

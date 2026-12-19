@@ -161,7 +161,7 @@ export function StepCard({
                   onAct={onAct}
                 />
                 {run && hasOut && outputEditor && (
-                  <StepOutput run={run} step={step} state={state!} disabled={running} editor={outputEditor} />
+                  <StepOutput run={run} step={step} state={state!} disabled={running} editor={outputEditor} onAct={onAct} getRevision={getRevision} />
                 )}
                 <div className="row wrap step-actions">
                   {run && (

@@ -27,7 +27,7 @@
 | `studio_list_nodes` | 列出可编排节点的默认配置、端口与合法选项 | `step_type`, `step_types`, `detail` | 空参数 `{}` 一次返回全部 7 类节点完整定义（含 `name`/`config_options`/`config_notes`）；支持单选/多选及 `detail="summary"` |
 | `studio_edit_workflow` | 用 `operations[]` 原子编辑草稿（最多 64 项） | `operations` | 已保存运行立即落盘（`state="saved"`）；支持 `set_description`/`rename_workflow.description` 同步副标题；`name`/`enabled`/`pause_after`/`position` 放顶层；校验 H3 `num_frames` `17*n+5` 对齐 |
 | `studio_validate_workflow` | 预检当前草稿（或指定 `run_id`）的连线、素材、变量引用与 H3 帧数对齐 | `run_id` | 检查上游端口类型、环、未解析变量、`num_frames_unaligned` 及 `h3_prompt`/`video_gen` 帧数不一致警告；传入 `run_id` 支持跨工作区只读预检 |
-| `studio_manage_run_assets` | 查看、绑定作品库图片或移除运行素材 | `op`, `run_id`, `step_id`, `round_ids`, `filename` | 面向 `asset_input` / `image_gen` 步骤 |
+| `studio_manage_run_assets` | 查看、绑定或移除素材，按镜头采用和取消作品 | `op`, `run_id`, `step_id`, `round_ids`, `filename`, `shot_id`, `round_id`, `if_output_version` | 逐镜采用前用 `list` 读取身份和版本，仅可选用同类作品 |
 
 ## C. 逐镜读写、改写与运行控制（6）
 

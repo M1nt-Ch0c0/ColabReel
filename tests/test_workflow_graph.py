@@ -218,7 +218,11 @@ def test_checkpoint_drains_workers_and_partial_resume_stays_on_branch(engine, mo
     engine.start_run(rid)
     assert end(engine, rid)["status"] == "done"
     engine.start_run(rid, from_step_id="gate", single_step=True)
-    assert end(engine, rid)["status"] == "done"
+    single = end(engine, rid)
+    # Replacing the reviewed source must flag only its former consumer.
+    assert single["status"] == "paused"
+    assert single["step_states"]["reviewed"]["stale"]
+    assert single["step_states"]["other_child"]["status"] == "done"
     assert calls == {"gate": 3, "other": 1, "reviewed": 1, "other_child": 1}
 
 

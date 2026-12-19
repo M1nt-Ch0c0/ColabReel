@@ -11,6 +11,7 @@ from ...generation.parameters import normalize_job
 from ..definitions import normalize_auto_chain, normalize_scene_index
 from ..execution_inputs import StepExecution
 from ..graph import active_port
+from ..scene_identity import Scene, source_shot
 from . import (
     get_scenes,
     keyframe_items,
@@ -27,8 +28,6 @@ from .scene_jobs import SceneBatch
 
 def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media) -> dict[str, Any]:
     run, step = execution.run, execution.step
-    if not engine.studio.colab.has_credentials():
-        raise RuntimeError("尚未完成 Google Colab 授权，无法执行生视频步骤")
     cfg = step["config"]
     wf = str(cfg.get("workflow") or "fl2va")
     if wf not in {w["id"] for w in VIDEO_WORKFLOWS}:
@@ -64,14 +63,18 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
         sc_idx = target_scene if target_scene is not None else safe_int(
             sc.get("index", sc.get("scene_index")), idx + 1, low=1,
         )
-        pr = match_item_for_scene(pr_items, sc_idx, idx, explicit_scene=target_scene is not None)
-        if target_scene is None and pr.get("scene_index") is not None:
+        source = source_shot(sc)
+        pr = match_item_for_scene(pr_items, sc_idx, idx, explicit_scene=target_scene is not None, shot_id=source)
+        if target_scene is None and not source and pr.get("scene_index") is not None:
             sc_idx = safe_int(pr.get("scene_index"), sc_idx, low=1)
-        scene_key = f"{idx + 1}:{sc_idx}"
-        prev_entry = batch.saved.get(scene_key)
-        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
+        source = source or source_shot(pr)
+        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None, shot_id=source)
+        scene = Scene(idx + 1, sc_idx, source or source_shot(kf))
+        prev_entry = batch.previous(scene)
         title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
 
+        if batch.use_adoption(scene, title):
+            continue
         prompt = str(pr.get("video_prompt") or sc.get("video_prompt") or sc.get("keyframe_prompt") or execution.topic).strip()
         if not prompt:
             raise RuntimeError(f"第 {idx + 1} 镜缺少视频提示词")
@@ -118,7 +121,7 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
         clip_id = reference.get("video_round_id")
         task = (reference.get("video_task") or "edit") if clip_id else None
         sources = (extra_refs or (reference.get("extra_ref_sources") if clip_id else [])) if use_extra_refs else []
-        ref_blobs = video_images(engine, run, wf, kf_rid, sources, sc_idx, task, keyframe_blob=kf_blob)
+        ref_blobs = video_images(engine, run, wf, kf_rid, sources, sc_idx, task, keyframe_blob=kf_blob, shot_id=scene.source)
         tail_id = (cfg.get("last_frame_round_id") or pr.get("last_frame_round_id")) if wf == "fl2va" else None
         tail = source_image(engine.store, tail_id) if tail_id else None
         if wf != "t2va" and not (ref_blobs or clip_id or tail):
@@ -156,8 +159,8 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
             runtime_endpoint=cfg.get("runtime_endpoint", ""),
         )
         batch.generate(
-            scene_key, payload, ref_blobs, tail=tail,
-            row={"scene_index": sc_idx, "title": title, "keyframe_round_id": kf_rid, "prompt": prompt[:400]},
+            scene, payload, ref_blobs, tail=tail,
+            row={"title": title, "keyframe_round_id": kf_rid, "prompt": prompt[:400]},
             references={
                 "keyframe_round_id": kf_rid,
                 **({"auto_chain_video_id": auto_chain_vid_rid} if auto_chain_vid_rid else {}),

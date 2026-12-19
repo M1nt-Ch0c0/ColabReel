@@ -11,6 +11,7 @@ from .. import web_assets as default_web_assets
 from ..definitions import render_template
 from ..execution_inputs import StepExecution
 from ..prompt_rules import PromptConversation
+from ..scene_identity import Scene, source_shot
 from . import extract_json_object, get_scenes, safe_int, template_ctx
 
 
@@ -72,7 +73,7 @@ def exec_web_asset_fetch(engine: Any, execution: StepExecution, *, web_assets=de
                         search_failures.append(detail)
                         engine._append_run_log(run, detail)
                 for cand in query_cache[q]:
-                    candidates.append({**cand, "scene_index": sc_idx})
+                    candidates.append({**cand, **Scene(pos, sc_idx, source_shot(sc)).fields()})
             if used_queries:
                 summary_q = " / ".join(q[:40] for q in used_queries[:3]) + (" 等" if len(used_queries) > 3 else "")
                 fallback_note = "（节点搜索词作为兜底）" if search_query else ""
@@ -223,6 +224,8 @@ def exec_web_asset_fetch(engine: Any, execution: StepExecution, *, web_assets=de
             }
             if cand.get("scene_index") is not None:
                 entry["scene_index"] = cand["scene_index"]
+            if cand.get("source_shot_id"):
+                entry["source_shot_id"] = cand["source_shot_id"]
             saved.append(entry)
         except Exception as exc:
             clean_exc = redact_secrets(str(exc))

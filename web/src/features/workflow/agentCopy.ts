@@ -273,7 +273,7 @@ export const TOOL_LABELS: Readonly<Record<ToolName, string>> = {
 /** 带 op 的工具按 op 显示更具体的标签；缺省回落到 TOOL_LABELS。 */
 export const TOOL_OP_LABELS = {
   studio_manage_template: { save: '保存模板', delete: '删除模板' },
-  studio_manage_run_assets: { list: '查看素材', bind_rounds: '绑定素材', remove: '移除素材' },
+  studio_manage_run_assets: { list: '查看素材', bind_rounds: '绑定素材', remove: '移除素材', adopt: '采用作品', clear_adoption: '取消采用' },
   studio_run_status: { watch: '查看进度', cancel: '停止运行' },
   studio_edit_media: { crop: '裁剪图片', extract_frame: '截取画面', clip_video: '剪辑片段' },
   studio_references: { read: '查看参考图', use_round: '设为参考', remove: '移除参考', clear: '清空参考' },
@@ -1112,6 +1112,13 @@ export function findBannedTerms(text: string, surface: CopySurface = 'chrome'): 
 }
 
 export const STEP_OUTPUT_COPY = {
+  choose: '选用作品',
+  adopted: '已采用',
+  resetChoice: '取消采用',
+  pickForShot: (n: number) => `为第 ${n} 镜选用作品`,
+  clearChoice: (n: number) => `取消第 ${n} 镜的采用`,
+  choiceSaved: '已采用所选作品',
+  choiceCleared: '已取消采用，继续运行时将恢复或生成这一镜',
   label: '产出',
   staleTag: '旧产出待重跑',
   staleWarning: '配置已变更，下方为旧产出；继续运行将重跑并覆盖',

@@ -61,6 +61,7 @@ from .error_models import ErrorCode
 from .requests.workflows import (
     CreateRunInput,
     RetryStepInput,
+    SceneChoiceInput,
     ShotEditsInput,
     StartRunInput,
     StepOutputInput,
@@ -1324,6 +1325,12 @@ def retry(
         )
     except RunNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "run": _public_run(run)}
+
+
+@router.post("/runs/{run_id}/steps/{step_id}/adoption")
+def choose_scene(run_id: str, step_id: str, body: SceneChoiceInput, s: State) -> responses.UpdatedRun:
+    run = s.workflows.adopt_scene(run_id, step_id, **body.model_dump())
     return {"ok": True, "run": _public_run(run)}
 
 

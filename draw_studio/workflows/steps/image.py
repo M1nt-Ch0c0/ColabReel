@@ -9,6 +9,7 @@ from ...generation.parameters import normalize_job
 from ..definitions import normalize_scene_index, render_template
 from ..execution_inputs import IMAGE_DEFAULT, StepExecution
 from ..graph import VAR_RE
+from ..scene_identity import Scene, source_shot
 from . import (
     collect_ref_blobs_from_sources,
     get_scenes,
@@ -21,8 +22,6 @@ from .scene_jobs import SceneBatch
 
 def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
     run, step = execution.run, execution.step
-    if not engine.studio.colab.has_credentials():
-        raise RuntimeError("尚未完成 Google Colab 授权，无法执行生图步骤")
     cfg = step["config"]
     prompt_tpl = str(cfg.get("prompt_template") or IMAGE_DEFAULT)
 
@@ -59,7 +58,10 @@ def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
         if engine._cancel_event.is_set():
             raise StepCanceled()
         sc_idx = target_scene if target_scene is not None else safe_int(sc.get("index"), pos, low=1)
-        scene_key = f"{pos}:{sc_idx}"
+        scene = Scene(pos, sc_idx, source_shot(sc))
+        title = sc.get("title") or f"镜头 {sc_idx}"
+        if batch.use_adoption(scene, title):
+            continue
         ctx = template_ctx(run, {"scene": sc})
         prompt = render_template(prompt_tpl, ctx).strip()
         if prefix:
@@ -68,7 +70,7 @@ def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
             prompt = str(sc.get("keyframe_prompt") or execution.topic).strip()
         width = safe_int(cfg.get("width"), 1280, low=64)
         height = safe_int(cfg.get("height"), 768, low=64)
-        ref_blobs = collect_ref_blobs_from_sources(engine, run, ref_sources, scene_index=sc_idx)
+        ref_blobs = collect_ref_blobs_from_sources(engine, run, ref_sources, scene_index=sc_idx, shot_id=scene.source)
 
         raw_body: dict[str, Any] = {
             "mode": "image",
@@ -98,8 +100,8 @@ def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
             held_only=True,
             runtime_endpoint=cfg.get("runtime_endpoint", ""),
         )
-        batch.generate(scene_key, payload, ref_blobs, row={
-            "scene_index": sc_idx, "title": sc.get("title") or f"镜头 {sc_idx}",
+        batch.generate(scene, payload, ref_blobs, row={
+            "title": title,
             "prompt": prompt, "ref_count": len(ref_blobs),
         })
 

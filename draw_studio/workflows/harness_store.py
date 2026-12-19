@@ -371,6 +371,10 @@ def stamp_shots(state, step_type, *, previous=None, replace=False):
         return
     edits = replace or previous is not None
     old = {row["shot_id"]: row for row in previous or () if isinstance(row, dict) and "shot_id" in row}
+    # Only an entirely id-less, same-sized legacy edit can rely on position.
+    positional = previous is not None and len(previous) == len(rows) and not any(
+        isinstance(row, dict) and row.get("shot_id") for row in rows
+    )
     used = set()
     for pos, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -380,7 +384,7 @@ def stamp_shots(state, step_type, *, previous=None, replace=False):
         if not replace and previous is not None:
             if isinstance(sid, str) and sid in old:
                 prior = old[sid]
-            elif not sid and pos < len(previous) and isinstance(previous[pos], dict):
+            elif positional and isinstance(previous[pos], dict):
                 prior = previous[pos]
             sid = prior.get("shot_id") if prior else None
         if replace or not isinstance(sid, str) or not SHOT_ID.fullmatch(sid) or sid in used:

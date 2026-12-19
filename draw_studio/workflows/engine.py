@@ -24,11 +24,13 @@ from .run_repository import (
     RunRepository,
     apply_bind_rounds,
     apply_run_config_patch,
+    apply_scene_choice,
     apply_step_output_patch,
     build_new_run,
     commit_manual_output,
     detach_asset_from_run,
     finish_execution_state,
+    invalidate,
     list_run_summaries,
     pending_step,
     plan_run_start,
@@ -411,6 +413,31 @@ class WorkflowEngine:
 
     # ── step control & execution loop ─────────────────────────────────
 
+    def adopt_scene(
+        self, run_id: str, step_id: str, shot_id: str, round_id: str | None, *,
+        if_output_version: str, if_revision: str | None = None,
+    ) -> dict[str, Any]:
+        asset = self.store.get(round_id) if round_id is not None else None
+        if round_id is not None and not asset:
+            raise HarnessError("media_invalid", details={"round_id": round_id})
+        with self._lock:
+            if self._active_run_id == run_id:
+                raise HarnessError("running_locked")
+            run = self._read_run_locked(run_id)
+            if not run:
+                raise HarnessError("not_found")
+            if if_revision is not None:
+                self._check_revision_locked(run_id, run, if_revision)
+            apply_scene_choice(run, step_id, shot_id, asset, if_output_version=if_output_version)
+            self._append_log_locked(run, f"步骤「{step_id}」镜头 {shot_id} " + (
+                f"采用作品 #{round_id}" if asset else "取消采用，继续时按输入恢复或重新生成"
+            ))
+            self._write_run_locked(run)
+            snap = copy.deepcopy(run)
+        snap["assets"] = self._repo.list_assets(run_id)
+        self._notify_run(run_id, snap)
+        return snap
+
     def update_step_output(self, run_id: str, step_id: str, output_patch: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(output_patch, dict):
             raise ValueError("output 必须是对象")
@@ -421,7 +448,7 @@ class WorkflowEngine:
             if not run:
                 raise RunNotFound("运行记录不存在")
             stamped = apply_step_output_patch(
-                run, step_id, output_patch, has_harness_store=self.harness_store is not None
+                run, step_id, output_patch
             )
             self._append_log_locked(run, f"人工已编辑步骤「{step_id}」的输出")
             self._write_run_locked(run)
@@ -604,9 +631,22 @@ class WorkflowEngine:
             if not isinstance(scene_jobs, dict):
                 scene_jobs = {}
                 state["scene_jobs"] = scene_jobs
+            # A reordered scene may displace a sibling still awaiting resume.
+            # Keep that reservation until its own position is committed.
+            displaced = scene_jobs.get(scene_key) or {}
+            source = entry.get("source_shot_id")
+            if displaced.get("source_shot_id") and displaced["source_shot_id"] != source:
+                scene_jobs[displaced["source_shot_id"]] = displaced
+            if source:
+                scene_jobs.pop(source, None)
+                for previous_key in list(scene_jobs):
+                    if scene_jobs[previous_key].get("source_shot_id") == source:
+                        del scene_jobs[previous_key]
             scene_jobs[scene_key] = dict(entry)
             if partial_output is not None:
                 state["output"] = copy.deepcopy(partial_output)
+                for key in ("stale", "invalidated_by", "input_version", "output_version", "output_source"):
+                    state.pop(key, None)
             try:
                 self._write_run_locked(run)
                 if callable(self.on_run_change):
@@ -639,13 +679,25 @@ class WorkflowEngine:
         if self._cancel_event.is_set():
             state.update(status="canceled", progress="已终止", error="")
             return
+        previous = state.get("output") or {}
         state.update(status="done", output=output, progress="已完成", error="")
         state.pop("scene_jobs", None)
         state.pop("stale", None)
-        if self.harness_store and step["type"] in SHOT_LISTS:
-            stamp_shots(state, step["type"], replace=True)
+        if execution.scene_products:
+            state["scene_products"] = execution.scene_products
+        if state.get("adoptions"):
+            adopted = {row.get("source_shot_id") for row in output.get("items", []) if row.get("adopted")}
+            state["adoptions"] = {k: v for k, v in state["adoptions"].items() if k in adopted}
+        if step["type"] in SHOT_LISTS:
+            field = SHOT_LISTS[step["type"]]
+            reused = [row for row in previous.get(field) or ()
+                      if isinstance(row, dict) and row.get("shot_id") in execution.reused_shots]
+            stamp_shots(state, step["type"], previous=reused, replace=not reused)
         state["input_reads"] = sorted(execution.reads)
         stamp_result(run, step, "generated", graph)
+        replaced = state.pop("replaces_output_version", None)
+        if replaced and replaced != state["output_version"]:
+            invalidate(run, graph, {step["id"]}, consumers_only=True)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
         if step.get("pause_after") and step["id"] not in self._pending_checkpoints:
             self._pending_checkpoints.append(step["id"])

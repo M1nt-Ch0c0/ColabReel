@@ -1,9 +1,10 @@
 import { Expand } from 'lucide-react'
-import { media } from '../../../api/client'
+import { api, media } from '../../../api/client'
 import type { StepState, WfRun, WfStep } from '../../../api/types'
 import { rid } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { STEP_OUTPUT_COPY } from '../agentCopy'
+import type { RunAction } from '../WorkflowAssets'
 import { ShotOutputs } from './ShotOutputs'
 import { isStaleStepOutput, partialStepProgress, type OutputEditor } from './workflowTypes'
 
@@ -20,12 +21,14 @@ function webQuerySummary(out: Record<string, unknown>): string {
   return ''
 }
 
-export function StepOutput({ run, step, state, disabled, editor }: {
+export function StepOutput({ run, step, state, disabled, editor, onAct, getRevision }: {
   run: WfRun
   step: WfStep
   state: StepState
   disabled: boolean
   editor: OutputEditor
+  onAct?: RunAction
+  getRevision?: () => string | undefined
 }) {
   const rounds = useStore(s => s.rounds)
   const out = state.output
@@ -44,28 +47,58 @@ export function StepOutput({ run, step, state, disabled, editor }: {
     }
   }
 
+  function sceneActions(index: number) {
+    const row = out.items?.[index]
+    const shotId = row?.source_shot_id
+    const version = state.output_version
+    if (!onAct || !version || typeof shotId !== 'string' || !shotId) return null
+    const shot = row.scene_index || index + 1
+    const choose = (round: string | null) => onAct(() => api.wf.adoptScene(run.id, step.id, {
+      shot_id: shotId, round_id: round, if_output_version: version,
+      if_revision: getRevision?.() ?? run.editor_revision,
+    }), round ? STEP_OUTPUT_COPY.choiceSaved : STEP_OUTPUT_COPY.choiceCleared)
+    const pick = () => useStore.getState().openSheet('picker', {
+      slot: step.type === 'video_gen' ? 'video' : 'image',
+      onPick: (selected: { id: string }) => choose(selected.id),
+    })
+    return (
+      <div className="row wrap out-choices">
+        {!stale && state.status === 'done' && (
+          <button type="button" className="btn sm" disabled={disabled} aria-label={STEP_OUTPUT_COPY.pickForShot(shot)} onClick={pick}>
+            {STEP_OUTPUT_COPY.choose}
+          </button>
+        )}
+        {row.adopted && (
+          <button type="button" className="btn sm ghost" disabled={disabled} aria-label={STEP_OUTPUT_COPY.clearChoice(shot)}
+            onClick={() => choose(null)}>
+            {STEP_OUTPUT_COPY.resetChoice}
+          </button>
+        )}
+      </div>
+    )
+  }
+
   const thumbs = (ids: string[]) => (
     <div className="out-grid">
-      {ids.map(id => {
+      {ids.map((id, index) => {
         const r = rounds.find(x => x.id === id)
-        return r ? (
-          <figure key={id}>
-            <button
-              type="button"
-              className="out-open"
-              aria-label={STEP_OUTPUT_COPY.previewRound(r.kind, rid(id))}
-              onClick={() => void openRoundLightbox(id, ids)}
-            >
-              <span className="out-media">
-                <img src={media.thumb(r)} alt="" />
-                <span className="out-zoom" aria-hidden="true"><Expand size={13} /></span>
-              </span>
-              <figcaption>{rid(id)}</figcaption>
-            </button>
-          </figure>
-        ) : (
-          <figure key={id} className="missing">
-            <figcaption>{rid(id)}</figcaption>
+        const item = out.items?.[index]
+        const caption = <figcaption>{rid(id)}{item?.adopted && <span className="tag ok">{STEP_OUTPUT_COPY.adopted}</span>}</figcaption>
+        return (
+          <figure key={item?.source_shot_id || `${id}:${index}`}>
+            {r ? (
+              <button
+                type="button" className="out-open" aria-label={STEP_OUTPUT_COPY.previewRound(r.kind, rid(id))}
+                onClick={() => void openRoundLightbox(id, ids)}
+              >
+                <span className="out-media">
+                  <img src={media.thumb(r)} alt="" />
+                  <span className="out-zoom" aria-hidden="true"><Expand size={13} /></span>
+                </span>
+                {caption}
+              </button>
+            ) : <div className="missing">{caption}</div>}
+            {sceneActions(index)}
           </figure>
         )
       })}

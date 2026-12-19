@@ -7,13 +7,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ...generation.job_identity import input_digest
 from ...errors import StateConflict
 from ...gallery import probe_image_dimensions
 from ...generation.catalog import LIMITS, VIDEO_H3_PRECISIONS, VIDEO_OFFLOAD_MODES
+from ...generation.job_identity import input_digest
 from ...generation.masked_edit import source_image
 from ..execution_inputs import MEMORY_FIELDS, RUNTIME_FIELDS, StepExecution
 from ..graph import active_port
+from ..scene_identity import matching_shots
 
 _FENCE_OPEN_RE = re.compile(r"```(?:json)?\s*\r?\n", re.IGNORECASE)
 _FENCE_CLOSE_RE = re.compile(r"\r?\n\s*```(?:\s*$|\r?\n)")
@@ -118,6 +119,7 @@ def collect_ref_blobs_from_sources(
     source_ids: list[str],
     *,
     scene_index: int | None = None,
+    shot_id: str | None = None,
 ) -> list[bytes]:
     """Collect image bytes from referenced steps (asset_input, web_asset_fetch, image_gen)."""
     blobs: list[bytes] = []
@@ -144,8 +146,11 @@ def collect_ref_blobs_from_sources(
         elif st["type"] == "web_asset_fetch":
             imgs = out.get("images") or []
             if scene_index is not None:
+                linked = matching_shots(imgs, shot_id)
                 matched = [im for im in imgs if im.get("scene_index") == scene_index]
-                if matched:
+                if linked is not None:
+                    pick = linked
+                elif matched:
                     pick = matched
                 elif imgs and any(im.get("scene_index") is not None for im in imgs):
                     pick = [imgs[(scene_index - 1) % len(imgs)]]
@@ -161,8 +166,11 @@ def collect_ref_blobs_from_sources(
             items = out.get("items") or []
             valid_items = [it for it in items if isinstance(it, dict) and it.get("round_id")]
             if scene_index is not None:
+                linked = matching_shots(valid_items, shot_id)
                 matched = [it for it in valid_items if it.get("scene_index") == scene_index]
-                if matched:
+                if linked is not None:
+                    pick_rids = [it["round_id"] for it in linked]
+                elif matched:
                     pick_rids = [it["round_id"] for it in matched]
                 elif len(valid_items) == 1 and not out.get("partial"):
                     pick_rids = [valid_items[0]["round_id"]]
@@ -213,9 +221,13 @@ def match_item_for_scene(
     pos_idx: int,
     *,
     explicit_scene: bool,
+    shot_id: str | None = None,
 ) -> dict[str, Any]:
     if not items:
         return {}
+    linked = matching_shots(items, shot_id)
+    if linked is not None:
+        return linked[0] if linked else {}
     for item in items:
         if isinstance(item, dict) and item.get("scene_index") == sc_idx:
             return item
@@ -270,6 +282,7 @@ def video_images(
     task: str | None,
     *,
     keyframe_blob: bytes | None = None,
+    shot_id: str | None = None,
 ) -> list[bytes]:
     if workflow == "t2va":
         return []
@@ -279,7 +292,7 @@ def video_images(
         frames = [source_image(engine.store, keyframe)]
     else:
         frames = []
-    refs = collect_ref_blobs_from_sources(engine, run, sources, scene_index=scene_index) if sources else []
+    refs = collect_ref_blobs_from_sources(engine, run, sources, scene_index=scene_index, shot_id=shot_id) if sources else []
     if task == "motion" and sources and not refs:
         raise ValueError("所选上游步骤没有可用的人设图，请检查素材")
     images = refs + frames if task == "motion" else frames + refs

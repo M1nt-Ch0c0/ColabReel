@@ -561,3 +561,36 @@ def test_uncertain_submission_requires_deliberate_regeneration_without_partial_o
             wait.until(lambda _: start.call_count == 1)
             assert start.call_args.kwargs["clear_checkpoint"]
             assert end(engine, rid)["status"] == "done"
+
+
+def test_scene_adoption_picker_persists_after_reload_and_can_be_cleared():
+    from tests.test_scene_identity import execute, generation, rows, save_frame, story
+
+    with signed_in_browser() as (rt, driver, url), generation(rt) as submitted:
+        rid = story(rt)["id"]
+        run = execute(rt, rid)
+        original_ids = [r["round_id"] for r in rows(run)]
+        choice = save_frame(rt, "pick this still")
+        expected = [original_ids[0], choice, original_ids[2]]
+        driver.set_window_size(1440, 960)
+        driver.get(f"{url}/?workflow={rid}")
+        wait = WebDriverWait(driver, 8)
+
+        def reveal(label):
+            button = wait.until(EC.element_to_be_clickable((By.ID, "workflow-step-frames")))
+            if button.get_attribute("aria-expanded") != "true":
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
+                button.click()
+            control = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, f'button[aria-label="{label}"]')))
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", control)
+            return control
+
+        reveal("为第 2 镜选用作品").click()
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '.trash-tile[title="pick this still"]'))).click()
+        wait.until(lambda _: [r["round_id"] for r in rows(rt.workflows.get_run(rid))] == expected)
+        driver.refresh()
+        reveal("取消第 2 镜的采用").click()
+        wait.until(lambda _: rt.workflows.get_run(rid)["step_states"]["frames"].get("stale"))
+        restored = execute(rt, rid)
+        assert [r["round_id"] for r in rows(restored)] == original_ids
+        assert len(submitted) == 3

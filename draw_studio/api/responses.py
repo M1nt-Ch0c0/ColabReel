@@ -812,7 +812,7 @@ class StepState(OpenRecord):
     input_version: NotRequired[str]
     input_reads: NotRequired[list[str]]
     output_version: NotRequired[str]
-    output_source: NotRequired[Literal["generated", "edited", "bound"]]
+    output_source: NotRequired[Literal["generated", "edited", "bound", "adopted"]]
     invalidated_by: NotRequired[list[str]]
     error_code: NotRequired[str]
     unconfirmed_job_id: NotRequired[str]

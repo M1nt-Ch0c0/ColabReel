@@ -17,6 +17,7 @@ from ..generation.catalog import LIMITS, VIDEO_WORKFLOWS
 from ..generation.video_reference import VIDEO_TASKS
 from .harness_errors import HarnessError, host_disconnected_error
 from .harness_store import PROPOSAL_TTL, SHOT_FIELDS, SHOT_LISTS, UNDO_TTL, dump, shot_seq
+from .scene_identity import matching_shots, source_shot
 from .prompt_rules import PromptConversation, build_rewrite_prompt, normalize_h3_prompt
 
 ShotId = Annotated[str, Field(pattern=r"^sh_[a-f0-9]{12}$")]
@@ -24,6 +25,16 @@ RoundId = Annotated[str, Field(pattern=r"^[0-9]{3,7}$")]
 Atomicity = Literal["all", "per_shot"]
 ProposalField = Literal["keyframe_prompt", "video_prompt", "prompt"]
 TextField = Literal["keyframe_prompt", "video_prompt", "prompt", "audio_notes", "search_query"]
+
+
+class SceneChoice(BaseModel):
+    """Shared HTTP and assistant command. A null round explicitly clears the choice."""
+
+    model_config = ConfigDict(extra="forbid")
+    shot_id: ShotId
+    round_id: RoundId | None
+    if_output_version: str = Field(pattern=r"^[a-f0-9]{32}$")
+    if_revision: str | None = None
 
 
 class ShotVersion(BaseModel):
@@ -213,7 +224,7 @@ def _matching_asset_keyframe(run, step, seq):
     return None, value
 
 
-def _matching_round(run, step, kind, seq):
+def _matching_round(run, step, kind, seq, shot_id=None):
     config = step["config"]
     source = config.get("scenes_from") if step["type"] == "h3_prompt" else step["id"]
     if kind == "image_gen" and step["type"] == "h3_prompt":
@@ -245,6 +256,11 @@ def _matching_round(run, step, kind, seq):
                 item for item in (cand_out.get("items") or [])
                 if isinstance(item, dict) and Store.valid_id(item.get("round_id"))
             ]
+            linked = matching_shots(valid, shot_id)
+            if linked is not None:
+                if linked:
+                    return linked[0]["round_id"]
+                continue
             for item in valid:
                 if item.get("scene_index") == seq:
                     return item["round_id"]
@@ -265,13 +281,13 @@ def _shot(run, step, seq, row):
     else:
         resolved_kf_rid, resolved_kf_asset = _matching_asset_keyframe(run, step, seq)
         if not resolved_kf_rid and not resolved_kf_asset:
-            resolved_kf_rid = _matching_round(run, step, "image_gen", seq)
+            resolved_kf_rid = _matching_round(run, step, "image_gen", seq, source_shot(row))
     return {"run_id": run["id"], "step_id": step["id"], "shot_id": row["shot_id"], "generation": row["generation"],
             "seq": seq, "title": str(row.get("title") or ""),
             "fields": {field: str(row.get(field) or "") for field in versions}, "field_versions": dict(versions),
             "keyframe_round_id": resolved_kf_rid,
             "keyframe_asset_file": resolved_kf_asset,
-            "clip_round_id": clip if Store.valid_id(clip) else _matching_round(run, step, "video_gen", seq)}
+            "clip_round_id": clip if Store.valid_id(clip) else _matching_round(run, step, "video_gen", seq, source_shot(row))}
 
 
 def read_shots(runtime, run_id, step_id=None):

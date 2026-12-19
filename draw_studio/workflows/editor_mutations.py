@@ -476,6 +476,30 @@ def inspect_asset(runtime: Any, rid: Any) -> dict:
 def manage_run_assets(editor_tools: Any, args: dict) -> dict:
     engine = editor_tools.runtime.workflows
     op, rid = args["op"], editor_tools._target_run(args)
+    if op in {"adopt", "clear_adoption"}:
+        from .shot_service import SceneChoice
+
+        if "filename" in args or "round_ids" in args or (("round_id" in args) != (op == "adopt")):
+            raise invalid_argument("采用单镜作品需指定一件作品，取消采用无需指定作品", "round_id")
+        sid = editor_tools._target_step(args, required=True)
+        with editor_tools.lock:
+            revision = editor_tools.revision if rid == editor_tools.run_id else None
+        command = SceneChoice.model_validate({
+            "shot_id": args.get("shot_id"), "round_id": args.get("round_id"),
+            "if_output_version": args.get("if_output_version"), "if_revision": revision,
+        })
+        if op == "adopt" and not command.round_id:
+            raise invalid_argument("请指定作品", "round_id")
+        saved = engine.adopt_scene(rid, sid, **command.model_dump())
+        with editor_tools.lock:
+            if rid == editor_tools.run_id and revision == editor_tools.revision:
+                editor_tools.revision = editor_revision(saved)
+            editor_tools.mark_refresh_run()
+        state = saved["step_states"][sid]
+        return {"step_id": sid, "shot_id": command.shot_id, "round_id": command.round_id,
+                "output_version": state["output_version"], "status": state["status"]}
+    if {"shot_id", "round_id", "if_output_version"} & args.keys():
+        raise invalid_argument("逐镜选片参数只用于采用或取消采用", "op")
     if op not in ("list", "bind_rounds", "remove"):
         raise ValueError("素材操作无效")
     ids = args.get("round_ids")
@@ -508,11 +532,18 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
                     "round_ids": step["config"].get("round_ids", [])[:32],
                     "asset_files": step["config"].get("asset_files", [])[:32],
                 })
-            elif step["type"] == "image_gen":
-                out = (states.get(step["id"]) or {}).get("output") or {}
+            elif step["type"] in {"image_gen", "video_gen"}:
+                state = states.get(step["id"]) or {}
+                out = state.get("output") or {}
                 bindings.append({
                     "step_id": step["id"],
-                    "step_type": "image_gen",
+                    "step_type": step["type"],
+                    "output_version": state.get("output_version"),
+                    "shots": [
+                        {"shot_id": row["source_shot_id"], "scene_index": row.get("scene_index"),
+                         "round_id": row.get("round_id"), "adopted": bool(row.get("adopted"))}
+                        for row in (out.get("items") or [])[:32] if isinstance(row, dict) and row.get("source_shot_id")
+                    ],
                     "round_ids": list(out.get("round_ids") or [])[:32],
                     "asset_files": [],
                 })
@@ -522,7 +553,7 @@ def manage_run_assets(editor_tools: Any, args: dict) -> dict:
                     "reason": "wrong_step_type",
                     "step_id": step_id,
                     "step_type": matched_step["type"],
-                    "expected_types": ["asset_input", "image_gen"],
+                    "expected_types": ["asset_input", "image_gen", "video_gen"],
                 })
             raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": step_id})
         return {"assets": current["assets"][:32], "bindings": bindings}
