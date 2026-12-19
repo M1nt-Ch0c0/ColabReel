@@ -207,7 +207,7 @@ def server(root, url):
         yield base, token, bridge
 
 
-def check_log(profile, expected):
+def check_log(profile, expected, *, released):
     events = []
     for f in profile.rglob("*.jsonl"):
         events.extend(json.loads(line) for line in f.read_text(encoding="utf-8").splitlines() if line)
@@ -216,14 +216,19 @@ def check_log(profile, expected):
     assert [m["content"] for m in human] == [[{"type": "text", "text": text}] for text in expected]
     kinds = [m["source"]["kind"] for m in users]
     assert kinds.count("skill-invocation") == 1
-    extra, = [m for m in users if m["source"]["kind"] == "colabreel"]
-    assert extra["source"]["sections"][0]["name"] == "colabreel:instructions"
+    instructions = "colabreel-instructions" if released else "colabreel"
+    extra, = [m for m in users if m["source"]["kind"] == instructions]
+    if released:
+        assert extra["source"]["form"] == "instructions"
+    else:
+        assert extra["source"]["sections"][0]["name"] == "colabreel:instructions"
+        assert all(m["source"]["rpcId"].startswith("colabreel:turn:") for m in human)
     assert "你是专业图像" in str(extra["content"])
     stage = [m for m in users if m["source"]["kind"] == "runtime-context"]
     assert stage and "工作区=image" in str(stage[0]["content"])
     assert all("护栏1" not in str(m) and "护栏2" not in str(m) for m in users)
     return {"human_messages": len(human), "stage_snapshots": len(stage),
-            "skill_invocations": kinds.count("skill-invocation"), "instruction_messages": kinds.count("colabreel")}
+            "skill_invocations": kinds.count("skill-invocation"), "instruction_messages": kinds.count(instructions)}
 
 
 def verify(args):
@@ -252,6 +257,8 @@ def verify(args):
                     assert proc.poll() is None, "DSH exited during isolated profile startup"
                     time.sleep(.2)
                 assert dsh["capabilities"].get("native_context") and dsh["routable"]
+                released = dsh["plugin_version"] == "1.7.0"
+                assert bool(dsh["capabilities"].get("targeted_stop")) != released
                 assert dsh["default_model"]["provider"] == "test-local"
                 key = request(AGENT + "/sessions", {"target": {"kind": "image"}})["key"]
                 timeline = f"{AGENT}/conversations/{key}/timeline?sync=false"
@@ -282,6 +289,11 @@ def verify(args):
                 turn(expected[1])
                 result = request("/api/prompt", {"text": expected[2], "mode": "image", "conversation_key": key})
                 assert result["prompt"] == REPLY
+                status = request(f"{AGENT}/sessions/{key}/sync", {})["status"]
+                assert status in ("synced", "up_to_date"), status
+                history = request(timeline)["exchanges"]
+                assert [row["user"] for row in history] == expected, [row.get("user") for row in history]
+                assert [t["call_id"] for row in history for t in row["tools"]] == [CALL_ID]
                 assert len(model.calls) == 4
                 assert len(relay.connections) >= 2, "the bridge did not reconnect"
                 for call in model.calls:
@@ -290,8 +302,8 @@ def verify(args):
                     assert "工作区=image" not in str(system)
                     assert "护栏1" not in str(call["messages"])
                 assert any(m["role"] == "tool" for m in model.calls[1]["messages"])
-            return dict(check_log(profile, expected), llm_calls=len(model.calls), tool_id=CALL_ID,
-                        host=dsh["host_version"], plugin=dsh["plugin_version"], replay_checks=2,
+            return dict(check_log(profile, expected, released=released), llm_calls=len(model.calls), tool_id=CALL_ID,
+                        host=dsh["host_version"], plugin=dsh["plugin_version"], replay_checks=3,
                         bridge_connections=len(relay.connections))
 
 
