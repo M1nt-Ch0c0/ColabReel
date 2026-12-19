@@ -9,19 +9,19 @@ interface AgentPendingBannerProps {
   drawerOpen: boolean
   clearConfirm: boolean
   showOfflineBar: boolean
-  scopeResolveError?: boolean
+  sessionLoadError?: boolean
   onCancelPending: () => void
   onConfirmPending: () => void
   onCancelClear: () => void
   onConfirmClear: () => void
   onOpenHostSettings: () => void
-  onRetryResolveScope?: () => void
+  onRetryLoadSessions?: () => void
 }
 
 export function AgentPendingBanner({
-  pending, drawerOpen, clearConfirm, showOfflineBar, scopeResolveError,
+  pending, drawerOpen, clearConfirm, showOfflineBar, sessionLoadError,
   onCancelPending, onConfirmPending, onCancelClear, onConfirmClear, onOpenHostSettings,
-  onRetryResolveScope,
+  onRetryLoadSessions,
 }: AgentPendingBannerProps) {
   const reduce = useReducedMotion()
   const chat = C.agent
@@ -75,9 +75,9 @@ export function AgentPendingBanner({
           </div>
         </motion.div>
       )}
-      {scopeResolveError && onRetryResolveScope && (
+      {sessionLoadError && onRetryLoadSessions && (
         <motion.div
-          key="scope-error-bar"
+          key="session-error-bar"
           className="agent-offline"
           role="alert"
           initial={reduce ? false : { opacity: 0, y: 4 }}
@@ -87,7 +87,7 @@ export function AgentPendingBanner({
         >
           <span className="dot bad" />
           <span className="grow">{chat.session.loadFailed}</span>
-          <button type="button" className="mini-link" onClick={onRetryResolveScope}>
+          <button type="button" className="mini-link" onClick={onRetryLoadSessions}>
             {chat.session.retry}
           </button>
         </motion.div>

@@ -8,7 +8,7 @@ import { StepCard } from './StepCard'
 import { useDraftWorkflow } from './useDraftWorkflow'
 import { WorkflowDescription } from './WorkflowDescription'
 import { WorkflowTopic } from './WorkflowTopic'
-import { jumpToSection, type CarriedChat, type OpenRunOptions, type PendingRunAction, type Selection } from './workflowTypes'
+import { jumpToSection, type OpenRunOptions, type PendingRunAction, type Selection } from './workflowTypes'
 
 export function DraftCanvas({
   tpl, draftGen, initialDraftId, pendingAction, consumePendingAction,
@@ -21,7 +21,7 @@ export function DraftCanvas({
   consumePendingAction?: () => void
   isNavGenCurrent?: (gen: number) => boolean
   getExplicitNavSeq?: () => number
-  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void
+  openRun: (id: string, opts?: OpenRunOptions) => void
   commitDraftRun: (gen: number, run: WfRun) => boolean
   selection: Selection
 }) {

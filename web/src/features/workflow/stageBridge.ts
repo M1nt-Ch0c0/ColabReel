@@ -15,7 +15,6 @@ export interface StageSelection {
 export interface StageUiSnapshot {
   kind: WorkflowStageKind
   stageKey: string
-  scopeKey: string
   workflowName: string
   selected: string
   selectedShotId: string
@@ -24,9 +23,6 @@ export interface StageUiSnapshot {
   status: RunStatus | undefined
   editorRevision: string | undefined
   localEditSequence: number | undefined
-  hasCarriedChat: boolean
-  carriedChatFromKey: string
-  carriedChatLen: number
   pendingActionId: string
   stepKey: string
 }
@@ -50,7 +46,6 @@ export interface RegisterStageParams {
 
 export function buildStageSnapshot(params: Pick<RegisterStageParams, 'kind' | 'stageKey' | 'binding' | 'selected' | 'selectedShot'>): StageUiSnapshot {
   const { kind, stageKey, binding, selected, selectedShot } = params
-  const scopeKey = binding.runId || binding.composerScope || (binding.draftId ? `wr_${binding.draftId}` : '')
   const step = selected ? binding.editor.workflow.steps.find(item => item.id === selected) : undefined
   const stepKey = step
     ? `${step.id}:${step.name}:${step.type}:${String(step.config?.scene_count ?? '')}`
@@ -58,7 +53,6 @@ export function buildStageSnapshot(params: Pick<RegisterStageParams, 'kind' | 's
   return {
     kind,
     stageKey,
-    scopeKey,
     workflowName: binding.editor.workflow.name,
     selected,
     selectedShotId: selectedShot?.id ?? '',
@@ -67,10 +61,7 @@ export function buildStageSnapshot(params: Pick<RegisterStageParams, 'kind' | 's
     status: binding.status,
     editorRevision: binding.editorRevision,
     localEditSequence: binding.localEditSequence,
-    hasCarriedChat: !!binding.carriedChat,
-    carriedChatFromKey: binding.carriedChat?.fromKey ?? '',
-    carriedChatLen: binding.carriedChat?.exchanges.length ?? 0,
-    pendingActionId: binding.pendingAction?.exchangeId ?? binding.carriedChat?.pendingAction?.exchangeId ?? '',
+    pendingActionId: binding.pendingAction?.exchangeId ?? '',
     stepKey,
   }
 }
@@ -79,7 +70,6 @@ export function stageSnapshotKey(snapshot: StageUiSnapshot): string {
   return [
     snapshot.kind,
     snapshot.stageKey,
-    snapshot.scopeKey,
     snapshot.workflowName,
     snapshot.selected,
     snapshot.selectedShotId,
@@ -88,9 +78,6 @@ export function stageSnapshotKey(snapshot: StageUiSnapshot): string {
     snapshot.status ?? '',
     snapshot.editorRevision ?? '',
     snapshot.localEditSequence ?? '',
-    snapshot.hasCarriedChat ? '1' : '0',
-    snapshot.carriedChatFromKey,
-    snapshot.carriedChatLen,
     snapshot.pendingActionId,
     snapshot.stepKey,
   ].join('\u001f')

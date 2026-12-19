@@ -1,27 +1,25 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react'
 import type { Operation } from '../../../api/types'
-import type { AgentBinding, AgentTab, Exchange, PreviewState } from './agentTypes'
+import type { AgentTab, Exchange } from './agentTypes'
 
 interface UseAgentScrollArgs {
   open: boolean
   tab: AgentTab
   drawerOpen: boolean
   activeKey: string
-  preview: PreviewState | null
   connected: boolean
   conversationReady: boolean
   reduce: boolean | null
   exchanges: readonly Exchange[]
   operations: readonly Operation[]
   helpNote: boolean
-  carriedChat: AgentBinding['carriedChat']
   composerRef: React.RefObject<HTMLTextAreaElement | null>
   onRead: () => void
 }
 
 export function useAgentScroll({
-  open, tab, drawerOpen, activeKey, preview, connected, conversationReady,
-  reduce, exchanges, operations, helpNote, carriedChat, composerRef, onRead,
+  open, tab, drawerOpen, activeKey, connected, conversationReady,
+  reduce, exchanges, operations, helpNote, composerRef, onRead,
 }: UseAgentScrollArgs) {
   const [jump, setJump] = useState(false)
   const logRef = useRef<HTMLDivElement>(null)
@@ -50,11 +48,11 @@ export function useAgentScroll({
         setJump(false)
       }
     })
-    if (matchMedia('(pointer: fine)').matches && !preview && connected) {
+    if (matchMedia('(pointer: fine)').matches && connected) {
       composerRef.current?.focus({ preventScroll: true })
     }
     return () => cancelAnimationFrame(raf)
-  }, [open, tab, drawerOpen, preview, connected, composerRef])
+  }, [open, tab, drawerOpen, connected, composerRef])
 
   useEffect(() => {
     const content = logContentRef.current
@@ -69,7 +67,7 @@ export function useAgentScroll({
     observer.observe(content)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [open, tab, drawerOpen, activeKey, preview, reduce])
+  }, [open, tab, drawerOpen, activeKey, reduce])
 
   useLayoutEffect(() => {
     const element = logRef.current
@@ -78,7 +76,7 @@ export function useAgentScroll({
       element.scrollTop = element.scrollHeight
       nearBottom.current = true
       setJump(false)
-      if (exchanges.length > 0 || operations.length > 0 || preview || helpNote || carriedChat?.exchanges.length) {
+      if (exchanges.length > 0 || operations.length > 0 || helpNote) {
         immediateScroll.current = false
       }
       return
@@ -87,7 +85,7 @@ export function useAgentScroll({
       if (!reduce) smoothScrollUntil.current = Date.now() + 360
       element.scrollTo({ top: element.scrollHeight, behavior: reduce ? 'auto' : 'smooth' })
     }
-  }, [exchanges, operations, preview, helpNote, activeKey, open, tab, drawerOpen, reduce, carriedChat, conversationReady])
+  }, [exchanges, operations, helpNote, activeKey, open, tab, drawerOpen, reduce, conversationReady])
 
   const handleScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
     const element = event.currentTarget

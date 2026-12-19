@@ -1,12 +1,11 @@
-import { Eye } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import type { MutableRefObject, RefObject, UIEvent } from 'react'
 import type {
-  AgentCommandCall, AgentRunRequest, AgentSession, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate, WfStep,
+  AgentCommandCall, AgentRunRequest, AgentSession, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate, SessionTarget, WfStep,
 } from '../../../api/types'
 import { instant, quick, springSmall } from '../../../ui/motion'
 import type { StashedSlashDraft } from '../AgentComposer'
-import { AGENT_COPY as C, relativeTime, type ErrorAction, type Suggestion } from '../agentCopy'
+import { AGENT_COPY as C, type ErrorAction, type Suggestion } from '../agentCopy'
 import type { PendingAction } from '../SessionHistoryDrawer'
 import type { CommandState, SlashCommand } from '../slashCommands'
 import type { useChatImages } from '../useChatImages'
@@ -14,13 +13,15 @@ import { AgentComposerBar } from './AgentComposerBar'
 import { AgentContextBar } from './AgentContextBar'
 import { AgentExchangeList } from './AgentExchangeList'
 import { AgentPendingBanner } from './AgentPendingBanner'
-import type { AgentBinding, Exchange, PreviewState } from './agentTypes'
+import type { AgentBinding, Exchange } from './agentTypes'
 
 export interface AgentConversationProps {
   binding: AgentBinding
+  stageTarget: SessionTarget
+  activeSession: AgentSession | null
+  sessionTarget: SessionTarget
   step?: WfStep
   selectedShot?: { id: string; n: number }
-  preview: PreviewState | null
   activeKey: string
   activeToken: string
   dsh: DshStatus | null
@@ -29,6 +30,7 @@ export interface AgentConversationProps {
   hostDisconnectWatermark: number
   retryingConnect: boolean
   autoConfirmEnabled: boolean
+  rebindingTarget: boolean
   conversationReady: boolean
   displayExchanges: readonly Exchange[]
   displayOperations: readonly Operation[]
@@ -38,7 +40,6 @@ export interface AgentConversationProps {
     operationsById: ReadonlyMap<string, Operation>
     operationOwners: ReadonlyMap<string, string>
   }
-  carriedIdSet: ReadonlySet<string>
   emptyHeading: string
   choices: readonly Suggestion[]
   helpNote: boolean
@@ -51,7 +52,7 @@ export interface AgentConversationProps {
   pending: PendingAction | null
   drawerOpen: boolean
   clearConfirm: boolean
-  scopeResolveError?: boolean
+  sessionLoadError?: boolean
   composer: {
     ref: RefObject<HTMLTextAreaElement | null>
     value: string
@@ -83,11 +84,11 @@ export interface AgentConversationProps {
     onOpenSettingsTab: () => void
     onOpenHostSettings: () => void
     onRetryConnect: () => void
-    onExitPreview: () => void
-    onOpenAndContinue: (session: AgentSession) => void
+    onGoToTarget: (target: SessionTarget) => void
+    onRebindToCurrentPage: () => void
     onFillSuggestion: (prompt: string) => void
     onCloseHelpNote: () => void
-    onBeforeWrite: () => Promise<boolean>
+    onBeforeWrite: (runId?: string) => Promise<boolean>
     onShotUpdate: (update: RunShotUpdate, output?: Record<string, unknown>) => void
     onUpdateProposal: (proposal: Proposal) => void
     onDismissProposal: (exchangeId: string, proposalId: string) => void
@@ -97,23 +98,24 @@ export interface AgentConversationProps {
     onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
     onErrorAction: (action: ErrorAction, item: Exchange) => void
     onApplyRecoveredEditor: (item: Exchange, forceOverwrite?: boolean) => Promise<void>
-    onRunAction: (action: AgentRunRequest) => void
+    onRunAction: (action: AgentRunRequest, item: Exchange) => void
     onOpenRun: (runId: string) => void
     onCancelPending: () => void
     onConfirmPending: () => void
     onCancelClear: () => void
     onConfirmClear: () => void
-    onRetryResolveScope?: () => void
+    onRetryLoadSessions?: () => void
   }
 }
 
 export function AgentConversation({
-  binding, step, selectedShot, preview, activeKey, activeToken, dsh, connected,
+  binding, stageTarget, activeSession, sessionTarget, step, selectedShot,
+  activeKey, activeToken, dsh, connected,
   hostHealthySeq, hostDisconnectWatermark,
-  retryingConnect, autoConfirmEnabled, conversationReady, displayExchanges, displayOperations,
-  opLayout, carriedIdSet, emptyHeading, choices, helpNote, commands, commandState,
-  locked, busy, stopping, syncStalled, pending, drawerOpen, clearConfirm, scopeResolveError,
-  composer, scroll, actions,
+  retryingConnect, autoConfirmEnabled, rebindingTarget, conversationReady,
+  displayExchanges, displayOperations, opLayout, emptyHeading, choices, helpNote,
+  commands, commandState, locked, busy, stopping, syncStalled, pending, drawerOpen,
+  clearConfirm, sessionLoadError, composer, scroll, actions,
 }: AgentConversationProps) {
   const reduce = useReducedMotion()
   const chat = C.agent
@@ -121,49 +123,27 @@ export function AgentConversation({
     && dsh !== null
     && conversationReady
     && (displayExchanges.length > 0 || displayOperations.length > 0)
-    && !preview
 
   return (
     <>
       <AgentContextBar
-        workflowName={binding.editor.workflow.name}
+        binding={binding}
+        stageTarget={stageTarget}
+        activeSession={activeSession}
+        sessionTarget={sessionTarget}
+        exchanges={displayExchanges}
         step={step}
         selectedShot={selectedShot}
-        preview={preview}
         autoConfirmEnabled={autoConfirmEnabled}
+        rebindingTarget={rebindingTarget}
         onClearSelection={actions.onClearSelection}
         onOpenSettings={actions.onOpenSettingsTab}
+        onGoToTarget={actions.onGoToTarget}
+        onRebindToCurrentPage={actions.onRebindToCurrentPage}
       />
       <div className="agent-history">
-        {preview && (
-          <div className="agent-preview-bar">
-            <Eye size={14} />
-            <span className="agent-preview-title">
-              {chat.session.viewingPrefix}
-              {preview.session.title ? <span data-user-content="">{preview.session.title}</span> : chat.session.untitled}
-              {' · '}
-              {relativeTime(preview.session.updated_at)}
-            </span>
-            <div className="agent-preview-actions">
-              {preview.hadNewReply && (
-                <span className="agent-preview-new">
-                  <span className="badge-dot" />
-                  {chat.session.newReply}
-                </span>
-              )}
-              <button type="button" className="btn sm ghost" onClick={actions.onExitPreview}>
-                {chat.session.backToCurrent}
-              </button>
-              {preview.session.run_id && preview.session.run_id !== binding.runId && (
-                <button type="button" className="btn sm primary" onClick={() => actions.onOpenAndContinue(preview.session)}>
-                  {chat.session.openAndContinue}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
         <motion.div
-          key={preview ? `preview-${preview.session.key}` : activeKey}
+          key={activeKey}
           ref={scroll.logRef}
           className="agent-log"
           role="log"
@@ -183,8 +163,6 @@ export function AgentConversation({
               trailingUnownedOperations={opLayout.trailingUnownedOperations}
               operationsById={opLayout.operationsById}
               operationOwners={opLayout.operationOwners}
-              carriedIdSet={carriedIdSet}
-              preview={preview}
               dsh={dsh}
               connected={connected}
               hostHealthySeq={hostHealthySeq}
@@ -197,6 +175,8 @@ export function AgentConversation({
               activeKey={activeKey}
               activeToken={activeToken}
               binding={binding}
+              sessionTarget={sessionTarget}
+              stageTarget={stageTarget}
               locked={locked}
               busy={busy}
               stopping={stopping}
@@ -217,6 +197,7 @@ export function AgentConversation({
               onApplyRecoveredEditor={actions.onApplyRecoveredEditor}
               onRunAction={actions.onRunAction}
               onOpenRun={actions.onOpenRun}
+              onGoToTarget={actions.onGoToTarget}
             />
           </div>
         </motion.div>
@@ -268,13 +249,13 @@ export function AgentConversation({
             drawerOpen={drawerOpen}
             clearConfirm={clearConfirm}
             showOfflineBar={showOfflineBar}
-            scopeResolveError={scopeResolveError}
+            sessionLoadError={sessionLoadError}
             onCancelPending={actions.onCancelPending}
             onConfirmPending={actions.onConfirmPending}
             onCancelClear={actions.onCancelClear}
             onConfirmClear={actions.onConfirmClear}
             onOpenHostSettings={actions.onOpenHostSettings}
-            onRetryResolveScope={actions.onRetryResolveScope}
+            onRetryLoadSessions={actions.onRetryLoadSessions}
           />
         }
       />

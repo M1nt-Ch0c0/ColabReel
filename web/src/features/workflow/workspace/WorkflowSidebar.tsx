@@ -8,7 +8,7 @@ import { useConfirm } from '../../../ui/Overlay'
 import { ResizeHandle } from '../../../ui/ResizeHandle'
 import { AGENT_COPY as C } from '../agentCopy'
 import { discardRunSaves } from './useRunSaveQueue'
-import { blankWorkflow, RUN_TAG, RUN_ZH, type CarriedChat } from './workflowTypes'
+import { blankWorkflow, RUN_TAG, RUN_ZH } from './workflowTypes'
 
 function activateRow(event: KeyboardEvent<HTMLDivElement>) {
   if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
@@ -21,7 +21,7 @@ export function WorkflowSidebar({ draft, agentOpen, onToggleAgent, onOpen, openR
   agentOpen: boolean
   onToggleAgent: () => void
   onOpen: (d: WfDef, withAgent?: boolean) => void
-  openRun: (id: string, handoff?: CarriedChat) => void
+  openRun: (id: string) => void
 }) {
   const data = useStore(s => s.wfData)
   const run = useStore(s => s.wfRun)

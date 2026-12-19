@@ -11,15 +11,12 @@ import { WorkflowBoard } from '../WorkflowBoard'
 import { RunHeader } from './RunHeader'
 import { StepCard } from './StepCard'
 import { useRunEditor } from './useRunEditor'
-import { isStaleStepOutput, jumpToSection, pausedReviewStepIds, type CarriedChat, type OpenRunOptions, type Selection } from './workflowTypes'
+import { isStaleStepOutput, jumpToSection, pausedReviewStepIds, type OpenRunOptions, type Selection } from './workflowTypes'
 
-export function RunCanvas({ run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat }: {
+export function RunCanvas({ run, openRun, selection }: {
   run: WfRun
-  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void
+  openRun: (id: string, opts?: OpenRunOptions) => void
   selection: Selection
-  carriedChat?: CarriedChat | null
-  consumePendingAction?: () => void
-  clearCarriedChat?: () => void
 }) {
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
@@ -34,7 +31,7 @@ export function RunCanvas({ run, openRun, selection, carriedChat, consumePending
     dismissOrphanedShotConflicts, resolveConflict, act,
     updateWorkflow, updateStep, remove, addStep, moveStep,
     agentBinding, outputEditor, getRevision,
-  } = useRunEditor(run, openRun, selection, carriedChat, consumePendingAction, clearCarriedChat)
+  } = useRunEditor(run, openRun, selection)
 
   const saveTpl = async (name: string) => {
     try {

@@ -117,6 +117,7 @@ def connected_fake_dsh(rt, extra=None):
     }
     with patch.object(type(rt.dsh), "connected", new_callable=PropertyMock, return_value=True), \
          patch.object(rt.dsh, "enabled", True), \
+         patch.object(rt.dsh, "stop_if_active", return_value=False), \
          patch.object(rt.dsh, "status", return_value=fake_status):
         yield fake_status
 
@@ -174,21 +175,21 @@ class BrowserTest(unittest.TestCase):
                     rt.studio.wait_for_job(job["id"], timeout=10)
 
     def test_direct_dsh_edit_reaches_open_composer(self):
-        scope = "cr_" + "d" * 32
         with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url) as (_, host):
-            driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
+            sess = rt.harness_store.create_session(target_kind="image")
+            session_key = sess["key"]
             driver.get(url)
             wait = WebDriverWait(driver, 15)
             prompt = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'textarea[placeholder^="写中文"]')))
             prompt.clear()
             prompt.send_keys("Original draft")
-            wait.until(lambda _: (host.tool(scope, "studio_read_context", {}).get("composer") or {}).get("prompt") == "Original draft")
-            host.tool(scope, "studio_generation", {"op": "edit_composer", "spec": {"prompt": "Edited in DSH"}})
+            wait.until(lambda _: (host.tool(session_key, "studio_read_context", {}).get("composer") or {}).get("prompt") == "Original draft")
+            host.tool(session_key, "studio_generation", {"op": "edit_composer", "spec": {"prompt": "Edited in DSH"}})
             wait.until(lambda _: prompt.get_attribute("value") == "Edited in DSH")
-            prepared = host.tool(scope, "studio_generation", {"op": "prepare"})
+            prepared = host.tool(session_key, "studio_generation", {"op": "prepare"})
             self.assertEqual(prepared["parameters"]["prompt"], "Edited in DSH")
             driver.get(url + "/healthz")
-            host.tool(scope, "studio_generation", {"op": "edit_composer", "spec": {"prompt": "Edited while away"}})
+            host.tool(session_key, "studio_generation", {"op": "edit_composer", "spec": {"prompt": "Edited while away"}})
             driver.get(url)
             wait.until(lambda d: d.find_element(By.CSS_SELECTOR, 'textarea[placeholder^="写中文"]').get_attribute("value") == "Edited while away")
 
@@ -294,15 +295,16 @@ class BrowserTest(unittest.TestCase):
 
     def test_inflight_operation_list_keeps_prior_and_new_approval_cards(self):
         with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
-            scope = "cr_" + "c" * 32
-            driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
-            rt.operations.create(scope, "first-approval", normalize_job({"mode": "image", "prompt": "First stage"}))
+            sess = rt.harness_store.create_session(target_kind="image")
+            session_key = sess["key"]
+            driver.execute_script("sessionStorage.setItem('colabreel.activeSession', arguments[0])", session_key)
+            rt.operations.create(session_key, "first-approval", normalize_job({"mode": "image", "prompt": "First stage"}))
             started, release = threading.Event(), threading.Event()
             list_operations = rt.operations.list
 
             def delayed_list(key=None, limit=24):
                 snapshot = list_operations(key, limit)
-                if key == scope and limit == 24 and not started.is_set():
+                if key == session_key and limit == 24 and not started.is_set():
                     started.set()
                     if not release.wait(10):
                         raise TimeoutError("test operation list was not released")
@@ -1310,7 +1312,8 @@ class BrowserTest(unittest.TestCase):
             rid = rt.store.save(src, "image", {"prompt": "done frame"})
             run = rt.workflows.create_run({"workflow": {"name": "Recovery", "steps": [{"id": "refs", "type": "asset_input"}]}})
             scope = run["id"]
-            op = rt.operations.create(scope, "mix", normalize_job({"mode": "image", "prompt": "Evening", "count": 2, "seed": 7}))
+            sess = rt.harness_store.create_session(target_kind="workflow_run", target_id=scope)
+            op = rt.operations.create(sess["key"], "mix", normalize_job({"mode": "image", "prompt": "Evening", "count": 2, "seed": 7}))
             oid = op["operation_id"]
             with patch.object(rt.colab, "has_credentials", return_value=True), \
                  patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
@@ -1385,8 +1388,9 @@ class BrowserTest(unittest.TestCase):
                 held[card.endpoint] = card
                 return card
 
-            scope = "cr_" + "b" * 32
-            op = rt.operations.create(scope, "unauthed-unlock", normalize_job({"mode": "image", "prompt": "Sunset", "count": 1, "seed": 5}))
+            sess = rt.harness_store.create_session(target_kind="image")
+            session_key = sess["key"]
+            op = rt.operations.create(session_key, "unauthed-unlock", normalize_job({"mode": "image", "prompt": "Sunset", "count": 1, "seed": 5}))
             with connected_fake_dsh(rt), \
                  patch.object(rt.colab, "status_report", side_effect=status_report), \
                  patch.object(rt.colab, "has_credentials", side_effect=lambda: authed_state["ok"]), \
@@ -1394,7 +1398,7 @@ class BrowserTest(unittest.TestCase):
                  patch.object(rt.colab, "ensure_session", side_effect=allocate) as provision, \
                  patch.object(rt.colab, "upload_file"), patch.object(rt.colab, "execute_code"), \
                  patch.object(rt.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png())):
-                driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
+                driver.execute_script("sessionStorage.setItem('colabreel.activeSession', arguments[0])", session_key)
                 driver.execute_script("localStorage.setItem('colabreel.grab', JSON.stringify(['G4', 'H100']))")
                 driver.get(url)
                 wait = WebDriverWait(driver, 10)
@@ -1474,9 +1478,10 @@ class BrowserTest(unittest.TestCase):
                 "sampling_width": 768, "sampling_height": 1152,
             })
 
-            scope = "cr_" + "c" * 32
+            sess = rt.harness_store.create_session(target_kind="image")
+            session_key = sess["key"]
             stale_mask_id = "mk_" + "a" * 24
-            op = rt.operations.create(scope, "unknown-reconcile", normalize_job({"mode": "image", "prompt": "Fog", "count": 1, "seed": 9}))
+            op = rt.operations.create(session_key, "unknown-reconcile", normalize_job({"mode": "image", "prompt": "Fog", "count": 1, "seed": 9}))
             oid = op["operation_id"]
             with patch.object(rt.colab, "has_credentials", return_value=True), \
                  patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
@@ -1516,9 +1521,9 @@ class BrowserTest(unittest.TestCase):
                 driver.get(url)
                 driver.execute_script(
                     "localStorage.setItem('colabreel.libopen', 'true');"
-                    "localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]));"
+                    "sessionStorage.setItem('colabreel.activeSession', arguments[0]);"
                     "localStorage.setItem('colabreel.draft', JSON.stringify(arguments[1]));",
-                    scope, dirty_draft,
+                    session_key, dirty_draft,
                 )
                 driver.get(url)
                 wait = WebDriverWait(driver, 12)
@@ -1562,8 +1567,9 @@ class BrowserTest(unittest.TestCase):
 
     def test_queued_progress_bar_ref2va_context_and_mask_patch_error_isolation(self):
         with signed_in_browser() as (rt, driver, url):
-            scope = "cr_" + "d" * 32
-            op = rt.operations.create(scope, "queued-bar", normalize_job({"mode": "image", "prompt": "Cloud", "count": 2, "seed": 3}))
+            sess = rt.harness_store.create_session(target_kind="image")
+            session_key = sess["key"]
+            op = rt.operations.create(session_key, "queued-bar", normalize_job({"mode": "image", "prompt": "Cloud", "count": 2, "seed": 3}))
             with patch.object(rt.colab, "has_credentials", return_value=True), \
                  patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
                 rt.operations.approve(op["operation_id"])
@@ -1585,9 +1591,9 @@ class BrowserTest(unittest.TestCase):
                  patch.object(rt.dsh, "run_turn", side_effect=fake_turn):
                 driver.get(url)
                 driver.execute_script(
-                    "localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]));"
+                    "sessionStorage.setItem('colabreel.activeSession', arguments[0]);"
                     "localStorage.setItem('colabreel.draft', JSON.stringify({workflow: 'ref2va', videoTask: 'images', videoUseImages: true, prompt: 'Video idea'}));",
-                    scope,
+                    session_key,
                 )
                 driver.get(url)
                 wait = WebDriverWait(driver, 12)
@@ -1608,10 +1614,12 @@ class BrowserTest(unittest.TestCase):
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-log"), "完成：应用过期选区"))
                 self.assertEqual(driver.find_elements(By.CSS_SELECTOR, ".agent-error"), [])
 
-                # 3. Video ref2va with no uploaded reference image sends has_image=False.
+                # 3. Video ref2va with no uploaded reference image sends has_image=False after explicit target rebind.
                 driver.find_element(By.CSS_SELECTOR, '.agent-head button[aria-label="收起"]').click()
                 wait.until(EC.element_to_be_clickable((By.XPATH, "//button[contains(.,'视频')]"))).click()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
+                wait.until(EC.element_to_be_clickable((By.XPATH, "//div[contains(@class,'agent-context')]//button[contains(.,'改绑当前页')]"))).click()
+                wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-context"), "视频"))
                 box = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-compose textarea")))
                 box.send_keys("检查视频参考")
                 driver.find_element(By.CSS_SELECTOR, ".agent-send").click()
@@ -1788,12 +1796,12 @@ class BrowserTest(unittest.TestCase):
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
                 wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[aria-label="最近会话"]'))).click()
                 wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-sessions-empty")))
-                self.assertEqual(rt.harness_store.list_sessions(scope=run["id"]), [])
+                self.assertEqual(rt.harness_store.list_sessions(target_kind="workflow_run", target_id=run["id"]), [])
                 driver.find_element(By.CSS_SELECTOR, 'button[aria-label="返回对话"]').click()
                 box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-compose textarea")))
                 box.send_keys("after deleting the last chat", Keys.ENTER)
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-answer"), "count"))
-                self.assertEqual([row["title"] for row in rt.harness_store.list_sessions(scope=run["id"])],
+                self.assertEqual([row["title"] for row in rt.harness_store.list_sessions(target_kind="workflow_run", target_id=run["id"])],
                                  ["after deleting the last chat"])
                 box.send_keys("HOST_BLOCKED", Keys.ENTER)
                 wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".agent-error"), "阻止了这轮对话"))

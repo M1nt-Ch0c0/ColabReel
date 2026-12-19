@@ -45,9 +45,6 @@ export function WorkflowWorkspace() {
             run={run}
             openRun={nav.openRun}
             selection={nav.selection}
-            carriedChat={nav.carriedChat?.runId === run.id ? nav.carriedChat : null}
-            consumePendingAction={nav.consumePendingAction}
-            clearCarriedChat={nav.clearCarriedChat}
           />
         ) : nav.draft ? (
           <DraftCanvas

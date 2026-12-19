@@ -1,12 +1,13 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import { api, ApiError } from '../../api/client'
 import { normalizeWorkflowDef, type WfRun } from '../../api/types'
-import { assistantComposerScope, useStore, type WfDraftState } from '../../store/store'
+import { useStore, type WfDraftState } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
 import { snapshotFingerprint, type AgentBinding } from './agent/agentTypes'
 import { STAGE_BRIDGE_WAIT_MS, stageBridge, type StageBridge } from './stageBridge'
 import { WorkflowAgent } from './WorkflowAgent'
 import { commitRemoteWorkflowRun } from './workspace/useRunSaveQueue'
+import { workflowLink } from './workspace/workflowNavigation'
 import { blankWorkflow } from './workspace/workflowTypes'
 
 const NOOP = () => {}
@@ -15,11 +16,11 @@ export function createOpenRunFromRoot(
   bridge: StageBridge = stageBridge,
   waitMs = STAGE_BRIDGE_WAIT_MS,
 ): AgentBinding['openRun'] {
-  return async (id, handoff, opts) => {
+  return async (id, opts) => {
     if (useStore.getState().workspace === 'workflow') {
       const live = bridge.get() ?? await bridge.waitFor(() => true, waitMs)
       if (live && useStore.getState().workspace === 'workflow') {
-        live.getBinding().openRun(id, handoff, opts)
+        live.getBinding().openRun(id, opts)
         return
       }
     }
@@ -30,6 +31,7 @@ export function createOpenRunFromRoot(
       commitRemoteWorkflowRun(run, { force: true })
       useStore.getState().setWfDraft(null)
       useStore.getState().setWorkspace('workflow')
+      workflowLink(run.id, '')
     } catch (e) {
       useStore.getState().toast(e instanceof Error ? e.message : C.workspace.openRunFailed, 'err')
     }
@@ -59,6 +61,7 @@ export function createProvisionalRunBinding(
       return live?.getBinding().refresh?.()
     },
     onShotUpdate: (update, output) => {
+      if (update.run_id !== runId) return
       const live = bridge.get(runId)
       if (live) {
         live.getBinding().onShotUpdate?.(update, output)
@@ -133,13 +136,12 @@ export function RootWorkflowAgent() {
   const lockedBySheet = useStore(s => !!s.sheet)
   const wfRun = useStore(s => s.wfRun)
   const wfDraft = useStore(s => s.wfDraft)
-  const [composerScope] = useState(assistantComposerScope)
 
   // Subscribes to stage registration and UI-visible stage snapshot transitions only.
   useSyncExternalStore(stageBridge.subscribe, stageBridge.getVersion)
 
   const openRunFromRoot = useCallback<AgentBinding['openRun']>(
-    (id, handoff, opts) => createOpenRunFromRoot()(id, handoff, opts),
+    (id, opts) => createOpenRunFromRoot()(id, opts),
     [],
   )
 
@@ -150,7 +152,6 @@ export function RootWorkflowAgent() {
     const composerBinding: AgentBinding = {
       editor: { topic: '', workflow: { id: '', name: label, description: '', steps: [] } },
       workspace: ws,
-      composerScope,
       locked: lockedBySheet,
       apply: async next => next,
       openRun: openRunFromRoot,

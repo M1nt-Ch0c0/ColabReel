@@ -658,8 +658,13 @@ export const useStore = create<Store>((set, get) => {
       const deletedId = ev.id ?? ev.run_id
       if (!deletedId) return
       set(s => {
-        if (!s.wfData || !s.wfData.runs.some(item => item.id === deletedId)) return s
-        return { wfData: { ...s.wfData, runs: s.wfData.runs.filter(item => item.id !== deletedId) } }
+        const hasInList = !!s.wfData?.runs.some(item => item.id === deletedId)
+        const isCurrentRun = s.wfRun?.id === deletedId
+        if (!hasInList && !isCurrentRun) return s
+        return {
+          ...(hasInList && s.wfData ? { wfData: { ...s.wfData, runs: s.wfData.runs.filter(item => item.id !== deletedId) } } : {}),
+          ...(isCurrentRun ? { wfRun: null } : {}),
+        }
       })
       return
     }
@@ -1038,14 +1043,6 @@ export function grabOptions({ cfg, grabPool, pollRounds, pollAllProxies }: Store
 
 export const selectRefs = (s: Store): References | null => s.status?.references || null
 export const serverNow = now
-
-export function assistantComposerScope() {
-  const stored = lsGet<string>(LS_KEYS.composerScope, '')
-  if (/^cr_[a-f0-9]{32}$/.test(stored)) return stored
-  const key = 'cr_' + requestId()
-  lsSet(LS_KEYS.composerScope, key)
-  return key
-}
 
 const MASK_ID_RE = /^mk_[a-f0-9]{24}$/
 const VIDEO_REF_ID_RE = /^v[a-f0-9]{32}$/

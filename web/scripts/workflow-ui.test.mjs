@@ -47,7 +47,7 @@ let normalizeWorkflowDef, normalizeWorkflowRun, toWorkflowDraftWire
 let isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint
 let getSecondaryEditorSaveError, resolveDisconnectReason
 let shouldAdvanceHostHealth
-let selectCarriedRows, isPendingRunActionVisible
+let isPendingRunActionVisible
 let mergeHistory
 let reconcileDetachedOutcome
 let isDescriptionDirty, resolveDescriptionCommit
@@ -85,7 +85,7 @@ before(async () => {
   ;({ isHostRecoveredAfterDisconnect, resolveEditorOutcome, snapshotFingerprint } = await vite.ssrLoadModule('/src/features/workflow/agent/agentTypes.ts'))
   ;({ getSecondaryEditorSaveError, resolveDisconnectReason } = await vite.ssrLoadModule('/src/features/workflow/agent/AgentErrorRow.tsx'))
   ;({ shouldAdvanceHostHealth } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentHost.ts'))
-  ;({ selectCarriedRows, isPendingRunActionVisible } = await vite.ssrLoadModule('/src/features/workflow/agent/agentSelectors.ts'))
+  ;({ isPendingRunActionVisible } = await vite.ssrLoadModule('/src/features/workflow/agent/agentSelectors.ts'))
   ;({ mergeHistory } = await vite.ssrLoadModule('/src/features/workflow/agent/agentHistory.ts'))
   ;({ reconcileDetachedOutcome } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts'))
   ;({ isDescriptionDirty, resolveDescriptionCommit } = await vite.ssrLoadModule('/src/features/workflow/workspace/WorkflowDescription.tsx'))
@@ -243,20 +243,7 @@ describe('#111-fe recoverable editor snapshot & base_revision', () => {
   })
 })
 
-describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
-  test('R1-08: selectCarriedRows blocks wr_* leak once resolved and never uses provisional fallback for history', () => {
-    const asCarried = { fromKey: 'as_draft_1', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_draft_1', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 1)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'run_9', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'as_other', scopeKey: 'run_9', resolvedScope: 'run_9', carriedChat: asCarried, exchanges: [] }).length, 0)
-    // Provisional display allowed ONLY before scope resolves, never for outgoing turnHistory (resolvedScope omitted)
-    const wrCarried = { fromKey: 'wr_draft_a', exchanges: [{ id: 'x1', user: 'hi', answer: 'ok', tools: [], state: 'done' }] }
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', resolvedScope: '', carriedChat: wrCarried, exchanges: [] }).length, 1)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', resolvedScope: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 0)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_run_b', scopeKey: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 0)
-    assert.equal(selectCarriedRows({ preview: null, activeKey: 'wr_draft_a', scopeKey: 'wr_run_b', carriedChat: wrCarried, exchanges: [] }).length, 1)
-  })
-
+describe('#107-fe promoted auto-open guards & pendingAction validation', () => {
   test('R1-04/R1-05: detached promotion respects nav/files guards & validates pendingAction by editorRevision', async () => {
     useStore.setState({ workspace: 'workflow', loadWf: async () => {} })
     const baseEditor = { topic: '雨夜', workflow: makeWf() }
@@ -271,12 +258,12 @@ describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
     for (const overrides of [{ getNavIntentSeq: () => 2 }, { getNavIntentSeq: () => 1, hasPendingFiles: () => true }]) {
       await reconcileDetachedOutcome({
         row,
-        handoff: { id: 'p1', key: 'wr_1', baseToken, baseEditor, navIntentSeq: 1 },
-        activeKeyRef: { current: 'wr_1' },
+        handoff: { id: 'p1', key: 'as_1', baseToken, baseEditor, navIntentSeq: 1 },
+        activeKeyRef: { current: 'as_1' },
         latestBinding: {
           current: {
             editor: baseEditor, localEditSequence: 1, ...overrides,
-            apply: async e => e, openRun: (id, h) => { opened = { id, h } }, run: () => {},
+            apply: async e => e, openRun: (id, opts) => { opened = { id, opts } }, run: () => {},
           },
         },
         dispatch: () => {},
@@ -285,38 +272,42 @@ describe('#107-fe seamless carried chat & promoted auto-open guards', () => {
       assert.equal(opened, null)
     }
 
-    // 2. Clean untouched draft auto-opens with pendingAction carrying editorRevision
+    // 2. Clean untouched draft auto-opens directly without carriedChat handoff
     await reconcileDetachedOutcome({
       row,
-      handoff: { id: 'p1', key: 'wr_1', baseToken, baseEditor, navIntentSeq: 2 },
-      activeKeyRef: { current: 'wr_1' },
+      handoff: { id: 'p1', key: 'as_1', baseToken, baseEditor, navIntentSeq: 2 },
+      activeKeyRef: { current: 'as_1' },
       latestBinding: {
         current: {
           editor: baseEditor, localEditSequence: 1,
           getNavIntentSeq: () => 2, hasDirtyInlineEdit: () => false, hasPendingFiles: () => false,
-          apply: async e => e, openRun: (id, h) => { opened = { id, h } }, run: () => {},
+          apply: async e => e, openRun: (id, opts) => { opened = { id, opts } }, run: () => {},
         },
       },
       dispatch: () => {},
       handledRemoteEditors: { current: new Set() },
     })
     assert.equal(opened?.id, 'run_new')
-    const pa = opened?.h?.pendingAction
-    assert.equal(pa?.exchangeId, 'p1')
-    assert.equal(pa?.editorRevision, 'rev_promoted')
+    assert.equal(opened?.opts?.auto, true)
 
     // R1-04: saved run matches promoted editorRevision even when workflow differs from blank fingerprint
+    const pa = {
+      exchangeId: 'p1',
+      action: row.run_request,
+      fingerprint: snapshotFingerprint(baseEditor),
+      editorRevision: 'rev_promoted',
+    }
     const promotedEditor = { topic: '新主题', workflow: makeWf({ name: '已创建工作流' }) }
     assert.equal(isPendingRunActionVisible({
-      preview: null, pendingAction: pa,
+      pendingAction: pa,
       binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_promoted', localEditSequence: 0 },
     }), true)
     assert.equal(isPendingRunActionVisible({
-      preview: null, pendingAction: pa,
+      pendingAction: pa,
       binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_promoted', localEditSequence: 1 },
     }), false)
     assert.equal(isPendingRunActionVisible({
-      preview: null, pendingAction: pa,
+      pendingAction: pa,
       binding: { runId: 'run_new', editor: promotedEditor, getRevision: () => 'rev_other', localEditSequence: 0 },
     }), false)
   })
@@ -1004,7 +995,7 @@ describe('#118 / #119 / #125 / #156 workflow UI pure helpers & copy hygiene', ()
 })
 
 describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageBridge, and wfDraft', () => {
-  test('planSyncedExchangeReaction handles open/chat, closed, settings, preview, and drawer states without re-trigger loop', async () => {
+  test('planSyncedExchangeReaction handles open/chat, closed, settings, and drawer states without re-trigger loop', async () => {
     const timelineMod = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts')
     const { planSyncedExchangeReaction } = timelineMod
 
@@ -1012,14 +1003,13 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.deepEqual(
       planSyncedExchangeReaction(
         { session_key: 'as_1', phase: 'synced', added_count: 2, upgraded_ids: [], in_progress: false },
-        { open: true, tab: 'chat', drawerOpen: false, preview: false },
+        { open: true, tab: 'chat', drawerOpen: false },
       ),
       {
         reloadTimeline: true,
         skipSyncKick: true,
         invalidateInitialized: false,
         markUnread: false,
-        markPreviewNewReply: false,
         refreshWorkspace: false,
         reloadSessions: false,
       },
@@ -1029,14 +1019,13 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.deepEqual(
       planSyncedExchangeReaction(
         { session_key: 'as_1', phase: 'synced', added_count: 1, upgraded_ids: [], in_progress: false },
-        { open: false, tab: 'chat', drawerOpen: false, preview: false },
+        { open: false, tab: 'chat', drawerOpen: false },
       ),
       {
         reloadTimeline: false,
         skipSyncKick: false,
         invalidateInitialized: true,
         markUnread: true,
-        markPreviewNewReply: false,
         refreshWorkspace: true,
         reloadSessions: false,
       },
@@ -1046,14 +1035,13 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.deepEqual(
       planSyncedExchangeReaction(
         { session_key: 'as_1', phase: 'synced', added_count: 0, upgraded_ids: ['t1'], in_progress: false },
-        { open: false, tab: 'chat', drawerOpen: false, preview: false },
+        { open: false, tab: 'chat', drawerOpen: false },
       ),
       {
         reloadTimeline: false,
         skipSyncKick: false,
         invalidateInitialized: true,
         markUnread: true,
-        markPreviewNewReply: false,
         refreshWorkspace: true,
         reloadSessions: false,
       },
@@ -1063,14 +1051,13 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.deepEqual(
       planSyncedExchangeReaction(
         { session_key: 'as_1', phase: 'synced', added_count: 0, upgraded_ids: [], in_progress: false },
-        { open: false, tab: 'chat', drawerOpen: false, preview: false },
+        { open: false, tab: 'chat', drawerOpen: false },
       ),
       {
         reloadTimeline: false,
         skipSyncKick: false,
         invalidateInitialized: true,
         markUnread: false,
-        markPreviewNewReply: false,
         refreshWorkspace: false,
         reloadSessions: false,
       },
@@ -1080,33 +1067,15 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.deepEqual(
       planSyncedExchangeReaction(
         { session_key: 'as_1', phase: 'synced', added_count: 1, upgraded_ids: [], in_progress: false },
-        { open: true, tab: 'settings', drawerOpen: true, preview: false },
+        { open: true, tab: 'settings', drawerOpen: true },
       ),
       {
         reloadTimeline: false,
         skipSyncKick: false,
         invalidateInitialized: true,
         markUnread: true,
-        markPreviewNewReply: false,
         refreshWorkspace: true,
         reloadSessions: true,
-      },
-    )
-
-    // Previewing another session: sets preview hadNewReply + unread + invalidates active timeline
-    assert.deepEqual(
-      planSyncedExchangeReaction(
-        { session_key: 'as_1', phase: 'synced', added_count: 1, upgraded_ids: [], in_progress: false },
-        { open: true, tab: 'chat', drawerOpen: false, preview: true },
-      ),
-      {
-        reloadTimeline: false,
-        skipSyncKick: false,
-        invalidateInitialized: true,
-        markUnread: true,
-        markPreviewNewReply: true,
-        refreshWorkspace: true,
-        reloadSessions: false,
       },
     )
   })
@@ -1114,7 +1083,7 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
   test('MERGE_TIMELINE with preserveActiveTurn keeps active streaming turn intact when synced reload arrives', async () => {
     const reducerMod = await vite.ssrLoadModule('/src/features/workflow/agent/agentReducer.ts')
     let st = reducerMod.agentReducer(reducerMod.INITIAL_AGENT_STATE, {
-      type: 'TURN_START_PREPARING', scopeKey: 'wr_1', conversationKey: 'as_1', turnId: 'live_t1',
+      type: 'TURN_START_PREPARING', conversationKey: 'as_1', turnId: 'live_t1',
     })
     st = reducerMod.agentReducer(st, {
       type: 'APPEND_EXCHANGE',
@@ -1434,64 +1403,58 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.equal(coord.finish(reqC.seq, 'keyC', 'keyC'), null)
   })
 
-  test('#63-2 resolveHostReconnectAction tracks disconnect during sseEnabled=false and skips live sync during preview', async () => {
+  test('#63-2 resolveHostReconnectAction tracks disconnect during sseEnabled=false and syncs live chat', async () => {
     const { resolveHostReconnectAction } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts')
 
     // Host reconnect while open on live chat triggers sync
     assert.equal(resolveHostReconnectAction({
       wasConnected: false, nowConnected: true, sseEnabled: true,
-      shown: { open: true, tab: 'chat', preview: false },
+      shown: { open: true, tab: 'chat' },
     }), 'sync')
-
-    // Host reconnect while previewing invalidates live timeline instead of kicking behind preview
-    assert.equal(resolveHostReconnectAction({
-      wasConnected: false, nowConnected: true, sseEnabled: true,
-      shown: { open: true, tab: 'chat', preview: true },
-    }), 'invalidate')
 
     // Host reconnect while closed or on settings invalidates
     assert.equal(resolveHostReconnectAction({
       wasConnected: false, nowConnected: true, sseEnabled: true,
-      shown: { open: false, tab: 'chat', preview: false },
+      shown: { open: false, tab: 'chat' },
     }), 'invalidate')
     assert.equal(resolveHostReconnectAction({
       wasConnected: false, nowConnected: true, sseEnabled: true,
-      shown: { open: true, tab: 'settings', preview: false },
+      shown: { open: true, tab: 'settings' },
     }), 'invalidate')
 
     // No-op when sseEnabled is false or already connected or disconnecting
     assert.equal(resolveHostReconnectAction({
       wasConnected: false, nowConnected: true, sseEnabled: false,
-      shown: { open: true, tab: 'chat', preview: false },
+      shown: { open: true, tab: 'chat' },
     }), 'none')
     assert.equal(resolveHostReconnectAction({
       wasConnected: true, nowConnected: true, sseEnabled: true,
-      shown: { open: true, tab: 'chat', preview: false },
+      shown: { open: true, tab: 'chat' },
     }), 'none')
     assert.equal(resolveHostReconnectAction({
       wasConnected: true, nowConnected: false, sseEnabled: true,
-      shown: { open: true, tab: 'chat', preview: false },
+      shown: { open: true, tab: 'chat' },
     }), 'none')
   })
 
-  test('#63-3 StageBridge snapshot tracks carriedChat.pendingAction consumption on RunCanvas', async () => {
+  test('#63-3 StageBridge snapshot tracks pendingAction consumption on DraftCanvas', async () => {
     const { StageBridge, buildStageSnapshot } = await vite.ssrLoadModule('/src/features/workflow/stageBridge.ts')
     const bridge = new StageBridge()
     let pendingAction = { exchangeId: 'ex_42', action: { step_id: 's1', single_step: true }, fingerprint: 'fp' }
     const binding = () => ({
       editor: { topic: 't', workflow: makeWf() },
-      runId: 'wr_run_42',
-      carriedChat: { fromKey: 'as_1', exchanges: [], pendingAction },
+      draftId: 'd'.repeat(32),
+      pendingAction,
       apply: async next => next,
       openRun: () => {},
       run: () => {},
     })
     const adapter = {
-      kind: 'workflow_run',
-      stageKey: 'wr_run_42',
+      kind: 'workflow_draft',
+      stageKey: 'd'.repeat(32),
       getBinding: binding,
       getSelection: () => ({ selected: '', clearSelection: () => {} }),
-      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_run', stageKey: 'wr_run_42', binding: binding(), selected: '' }),
+      getSnapshot: () => buildStageSnapshot({ kind: 'workflow_draft', stageKey: 'd'.repeat(32), binding: binding(), selected: '' }),
     }
     let notifies = 0
     const unsub = bridge.subscribe(() => { notifies += 1 })
@@ -1499,9 +1462,9 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.equal(adapter.getSnapshot().pendingActionId, 'ex_42')
     assert.equal(notifies, 1)
 
-    // Consuming carriedChat.pendingAction MUST change pendingActionId and trigger a subscriber notification
+    // Consuming pendingAction MUST change pendingActionId and trigger a subscriber notification
     pendingAction = null
-    bridge.notifySnapshotChange('workflow_run', 'wr_run_42')
+    bridge.notifySnapshotChange('workflow_draft', 'd'.repeat(32))
     assert.equal(adapter.getSnapshot().pendingActionId, '')
     assert.equal(notifies, 2)
 
@@ -1549,16 +1512,16 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.equal(useStore.getState().wfDraft?.topic, 'updated-draft')
     useStore.getState().setWfDraft(null)
 
-    // 3. openRunFromRoot awaits StageBridge in workflow workspace during 120ms gap, preserving handoff + opts
+    // 3. openRunFromRoot awaits StageBridge in workflow workspace during 120ms gap, preserving opts
     useStore.getState().setWorkspace('workflow')
     let forwarded = null
     const openRunFromRoot = rootMod.createOpenRunFromRoot(bridge, 350)
-    const openPromise = openRunFromRoot('wr_new', { fromKey: 'as_1', exchanges: [] }, { auto: true, guard: () => true })
+    const openPromise = openRunFromRoot('wr_new', { auto: true, guard: () => true })
     const stageBinding = {
       editor: { topic: '', workflow: makeWf() },
       runId: 'wr_cur',
       apply: async next => next,
-      openRun: (id, handoff, opts) => { forwarded = { id, handoff, opts } },
+      openRun: (id, opts) => { forwarded = { id, opts } },
       run: () => {},
     }
     const unreg = bridge.register({
@@ -1570,7 +1533,6 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     })
     await openPromise
     assert.equal(forwarded?.id, 'wr_new')
-    assert.equal(forwarded?.handoff?.fromKey, 'as_1')
     assert.equal(forwarded?.opts?.auto, true)
     unreg()
 
@@ -1580,7 +1542,7 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     api.wf.run = async () => { fetchedRunCalls += 1; return { run: makeRun({ id: 'wr_guarded' }) } }
     try {
       useStore.getState().setWorkspace('image')
-      await openRunFromRoot('wr_guarded', undefined, { auto: true, guard: () => false })
+      await openRunFromRoot('wr_guarded', { auto: true, guard: () => false })
       assert.equal(fetchedRunCalls, 0)
     } finally {
       api.wf.run = origGetRun
@@ -1691,3 +1653,286 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.equal(reconciledAfterSwitch, false, 'post-finish reconcile microtask MUST abort if activeKey changed')
   })
 })
+
+describe('v0.14 PR 2: Global Sessions, SessionTarget, Working Target Pill, and Target-Checked Reconciliation', () => {
+  test('resolveTargetBarState covers following, matched, mismatch, reloaded draft restore, and detached states', async () => {
+    const st = await vite.ssrLoadModule('/src/features/workflow/agent/sessionTarget.ts')
+    const draftHex = 'a'.repeat(32)
+    const draftId = `wr_${draftHex}`
+
+    // 1. 0-message unpinned session follows current stage
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'image' },
+        hasMessages: false,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      { kind: 'following', stageTarget: { kind: 'image' } },
+    )
+
+    // 2. Pinned session on matching stage
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'workflow_run', run_id: 'wr_run_a' },
+        stageTarget: { kind: 'workflow_run', run_id: 'wr_run_a' },
+        hasMessages: true,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      { kind: 'matched', target: { kind: 'workflow_run', run_id: 'wr_run_a' } },
+    )
+
+    // 3. Pinned session on different stage -> mismatch with [前往] + [改绑当前页]
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'workflow_run', run_id: 'wr_run_a' },
+        stageTarget: { kind: 'video' },
+        hasMessages: true,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      {
+        kind: 'mismatch',
+        target: { kind: 'workflow_run', run_id: 'wr_run_a' },
+        draftNeedsRestore: false,
+        canRestoreDraft: false,
+        canRebind: true,
+      },
+    )
+
+    // 4a. workflow_draft in store while viewing image -> mismatch with [前往] (no restore needed)
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'workflow_draft', draft_id: draftId },
+        stageTarget: { kind: 'image' },
+        hasMessages: true,
+        wfDraft: { draftId: draftHex },
+        hasDraftSnapshot: true,
+      }),
+      {
+        kind: 'mismatch',
+        target: { kind: 'workflow_draft', draft_id: draftId },
+        draftNeedsRestore: false,
+        canRestoreDraft: false,
+        canRebind: true,
+      },
+    )
+
+    // 4b. Reloaded / out-of-view workflow_draft not in store -> draftNeedsRestore=true
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'workflow_draft', draft_id: draftId },
+        stageTarget: { kind: 'image' },
+        hasMessages: true,
+        wfDraft: null,
+        hasDraftSnapshot: true,
+      }),
+      {
+        kind: 'mismatch',
+        target: { kind: 'workflow_draft', draft_id: draftId },
+        draftNeedsRestore: true,
+        canRestoreDraft: true,
+        canRebind: true,
+      },
+    )
+
+    // 5. Detached session (target=none with existing messages, e.g. after DELETE /runs/{id})
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'video' },
+        hasMessages: true,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      { kind: 'detached', canBind: true },
+    )
+    assert.deepEqual(
+      st.resolveTargetBarState({
+        sessionTarget: { kind: 'none' },
+        stageTarget: { kind: 'none' },
+        hasMessages: true,
+        wfDraft: null,
+        hasDraftSnapshot: false,
+      }),
+      { kind: 'detached', canBind: false },
+    )
+  })
+
+  test('resolveEffectiveTurnTarget & doesProposalMatchStage prevent cross-page silent drift', async () => {
+    const st = await vite.ssrLoadModule('/src/features/workflow/agent/sessionTarget.ts')
+
+    // Unpinned follows current stage
+    assert.deepEqual(
+      st.resolveEffectiveTurnTarget({ sessionTarget: { kind: 'none' }, stageTarget: { kind: 'video' } }),
+      { target: { kind: 'video' }, stageMatches: true },
+    )
+    // Pinned to Run A while viewing Run B keeps Run A and marks stageMatches=false
+    assert.deepEqual(
+      st.resolveEffectiveTurnTarget({
+        sessionTarget: { kind: 'workflow_run', run_id: 'wr_run_a' },
+        stageTarget: { kind: 'workflow_run', run_id: 'wr_run_b' },
+      }),
+      { target: { kind: 'workflow_run', run_id: 'wr_run_a' }, stageMatches: false },
+    )
+    // Draft promoted to matching run_id treats stage as matched
+    const hex = 'b'.repeat(32)
+    assert.deepEqual(
+      st.resolveEffectiveTurnTarget({
+        sessionTarget: { kind: 'workflow_draft', draft_id: `wr_${hex}` },
+        stageTarget: { kind: 'workflow_run', run_id: `wr_${hex}` },
+      }),
+      { target: { kind: 'workflow_run', run_id: `wr_${hex}` }, stageMatches: true },
+    )
+
+    // Shot proposal for Run A only matches Run A, never Run B or Image
+    const shotProp = { kind: 'shots', run_id: 'wr_run_a', target: { field: 'keyframe_prompt', instruction: 'x' } }
+    assert.equal(st.doesProposalMatchStage(shotProp, { kind: 'workflow_run', run_id: 'wr_run_a' }), true)
+    assert.equal(st.doesProposalMatchStage(shotProp, { kind: 'workflow_run', run_id: 'wr_run_b' }), false)
+    assert.equal(st.doesProposalMatchStage(shotProp, { kind: 'image' }), false)
+
+    // Composer proposal for image only matches image, never video
+    const compProp = { kind: 'composer', target: { workspace: 'image', field: 'prompt', instruction: 'x' } }
+    assert.equal(st.doesProposalMatchStage(compProp, { kind: 'image' }), true)
+    assert.equal(st.doesProposalMatchStage(compProp, { kind: 'video' }), false)
+  })
+
+  test('reconcileLiveSseTerminal never mutates Run B canvas when Run A turn settles', async () => {
+    const rec = await vite.ssrLoadModule('/src/features/workflow/agent/agentReconcile.ts')
+    useStore.setState({ workspace: 'workflow', loadWf: async () => {}, loadRounds: async () => {}, refresh: async () => {} })
+
+    let runBApplied = false
+    let runBRefreshed = false
+    const runBEditor = { topic: 'Run B', workflow: makeWf({ name: 'Run B 工作流' }) }
+    const runAEditor = { topic: 'Run A', workflow: makeWf({ name: 'Run A 更新' }) }
+    const dispatched = []
+
+    await rec.reconcileLiveSseTerminal({
+      key: 'as_' + '1'.repeat(32),
+      turnId: 'turn_run_a',
+      row: {
+        id: 'turn_run_a',
+        user: '修改 Run A',
+        answer: '已修改',
+        tools: [],
+        state: 'done',
+        target: { kind: 'workflow_run', run_id: 'wr_run_a' },
+        editor: runAEditor,
+        editor_saved: true,
+        editor_revision: 'rev_a2',
+      },
+      result: {
+        type: 'done',
+        message: '已修改',
+        editor_saved: true,
+        editor_revision: 'rev_a2',
+        refresh_run: true,
+      },
+      activeKeyRef: { current: 'as_' + '1'.repeat(32) },
+      activeSessionTargetRef: { current: { kind: 'workflow_run', run_id: 'wr_run_a' } },
+      latestBinding: {
+        current: {
+          runId: 'wr_run_b',
+          editor: runBEditor,
+          editorRevision: 'rev_b1',
+          apply: async next => { runBApplied = true; return next },
+          refresh: async () => { runBRefreshed = true; return runBEditor },
+          openRun: () => {},
+          run: () => {},
+        },
+      },
+      dispatch: a => dispatched.push(a),
+      handledRemoteEditors: { current: new Set() },
+      toast: () => {},
+    })
+
+    assert.equal(runBApplied, false, 'Run A terminal event must NEVER call apply() on Run B canvas')
+    assert.equal(runBRefreshed, false, 'Run A terminal event must NEVER call refresh() on Run B canvas')
+    assert.ok(dispatched.some(a => a.type === 'AMEND_EXCHANGE' && a.id === 'turn_run_a'))
+  })
+
+  test('reconcileLiveSseTerminal auto-opens promoted run from DraftCanvas even when row.target is already workflow_run', async () => {
+    const rec = await vite.ssrLoadModule('/src/features/workflow/agent/agentReconcile.ts')
+    useStore.setState({ workspace: 'workflow', loadWf: async () => {}, loadRounds: async () => {}, refresh: async () => {} })
+
+    const draftHex = 'd'.repeat(32)
+    const draftEditor = { topic: '', workflow: makeWf({ name: '草稿' }) }
+    let openedRun = null
+    await rec.reconcileLiveSseTerminal({
+      key: 'as_' + '2'.repeat(32),
+      turnId: 'turn_promote',
+      row: {
+        id: 'turn_promote',
+        user: '创建工作流',
+        answer: '已创建',
+        tools: [],
+        state: 'done',
+        target: { kind: 'workflow_run', run_id: 'wr_promoted_1' },
+        created_run_id: 'wr_promoted_1',
+      },
+      result: {
+        type: 'done',
+        message: '已创建',
+        created_run_id: 'wr_promoted_1',
+        open_run_id: 'wr_promoted_1',
+        refresh_library: true,
+      },
+      handoff: {
+        id: 'turn_promote',
+        key: 'as_' + '2'.repeat(32),
+        baseToken: { localEditSequence: 0, fingerprint: snapshotFingerprint(draftEditor) },
+        baseEditor: draftEditor,
+        target: { kind: 'workflow_draft', draft_id: `wr_${draftHex}` },
+        matchedStageAtStart: true,
+        navIntentSeq: 1,
+      },
+      activeKeyRef: { current: 'as_' + '2'.repeat(32) },
+      activeSessionTargetRef: { current: { kind: 'workflow_run', run_id: 'wr_promoted_1' } },
+      latestBinding: {
+        current: {
+          draftId: draftHex,
+          editor: draftEditor,
+          localEditSequence: 0,
+          getNavIntentSeq: () => 1,
+          hasDirtyInlineEdit: () => false,
+          hasPendingFiles: () => false,
+          apply: async next => next,
+          openRun: (id, opts) => { openedRun = { id, opts } },
+          run: () => {},
+        },
+      },
+      dispatch: () => {},
+      handledRemoteEditors: { current: new Set() },
+      toast: () => {},
+    })
+    assert.equal(openedRun?.id, 'wr_promoted_1')
+    assert.equal(openedRun?.opts?.auto, true)
+  })
+
+  test('new PR 2 Working Target Pill & proposal mismatch copy contains zero banned terms', () => {
+    const samples = [
+      AGENT_COPY.agent.context.targetPrefix,
+      AGENT_COPY.agent.context.goToTarget,
+      AGENT_COPY.agent.context.rebindCurrent,
+      AGENT_COPY.agent.context.bindCurrent,
+      AGENT_COPY.agent.context.restoreDraft,
+      AGENT_COPY.agent.context.detached,
+      AGENT_COPY.agent.context.rebinding,
+      AGENT_COPY.agent.context.rebound('深夜拉面馆'),
+      AGENT_COPY.agent.context.rebindBusy,
+      AGENT_COPY.agent.context.rebindOffline,
+      AGENT_COPY.agent.context.mismatchAction,
+      AGENT_COPY.agent.context.draftTarget,
+      AGENT_COPY.agent.context.unboundTarget,
+      AGENT_COPY.agent.session.running,
+      AGENT_COPY.proposal.goToTarget,
+      AGENT_COPY.proposal.targetMismatch('生图'),
+    ]
+    for (const text of samples) {
+      assert.deepEqual(findBannedTerms(text, 'chrome'), [], `banned term leaked in: ${text}`)
+    }
+  })
+})
+

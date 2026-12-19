@@ -1,20 +1,19 @@
 import type { Dispatch, RefObject } from 'react'
 import { ApiError } from '../../../api/client'
-import type {
-  AgentDoneEvent,
-  AgentErrorEvent,
-  ChatImage,
-  ChatImageRef,
-  EditorSnapshot,
-  ErrorCode,
-  Proposal,
-  SavedAgentExchange,
+import {
+  normalizeWorkflowDef,
+  type AgentDoneEvent,
+  type AgentErrorEvent,
+  type EditorSnapshot,
+  type ErrorCode,
+  type Proposal,
+  type SavedAgentExchange,
+  type SessionTarget,
 } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import { applySerializedComposerPatch } from '../useComposerBridge'
-import { exchangeOperationIds, savedProposals } from './agentHistory'
-import type { AgentAction, AgentConversationState } from './agentReducer'
+import type { AgentAction } from './agentReducer'
 import {
   captureEditorToken,
   editorTokenKey,
@@ -28,14 +27,62 @@ import {
   type EditorToken,
   type Exchange,
 } from './agentTypes'
+import { canonicalDraftId, normalizeSessionTarget } from './sessionTarget'
+
+function resolveEffectiveTarget(
+  rowTarget: SessionTarget | null | undefined,
+  handoffTarget: SessionTarget | undefined,
+  fallbackTarget?: SessionTarget,
+  fallbackRunId?: string,
+  fallbackWorkspace?: 'image' | 'video',
+): SessionTarget {
+  if (rowTarget && rowTarget.kind !== 'none') return normalizeSessionTarget(rowTarget)
+  if (handoffTarget && handoffTarget.kind !== 'none') return normalizeSessionTarget(handoffTarget)
+  if (fallbackTarget && fallbackTarget.kind !== 'none') return normalizeSessionTarget(fallbackTarget)
+  if (fallbackRunId) return { kind: 'workflow_run', run_id: fallbackRunId }
+  if (fallbackWorkspace) return { kind: fallbackWorkspace }
+  return { kind: 'none' }
+}
+
+function bindingMatchesRun(binding: AgentBinding, target: SessionTarget): boolean {
+  return target.kind === 'workflow_run' && !!target.run_id && binding.runId === target.run_id
+}
+
+function bindingMatchesDraftOrStart(binding: AgentBinding, target: SessionTarget): boolean {
+  if (target.kind === 'workflow_draft') {
+    return !!target.draft_id
+      && !!binding.draftId
+      && canonicalDraftId(binding.draftId) === canonicalDraftId(target.draft_id)
+  }
+  if (target.kind === 'none') {
+    return !binding.runId && !binding.workspace && !binding.draftId
+  }
+  return false
+}
+
+function updateBackgroundDraftInStore(target: SessionTarget, next: EditorSnapshot): EditorSnapshot | null {
+  if (target.kind !== 'workflow_draft' || !target.draft_id) return null
+  const canon = canonicalDraftId(target.draft_id)
+  const cur = useStore.getState().wfDraft
+  if (!cur || canonicalDraftId(cur.draftId) !== canon) return null
+  const normalizedWf = normalizeWorkflowDef(next.workflow)
+  let updated = false
+  useStore.getState().updateWfDraft(prev => {
+    if (!prev || canonicalDraftId(prev.draftId) !== canon) return prev
+    updated = true
+    return { ...prev, workflow: normalizedWf, topic: next.topic }
+  })
+  return updated ? { topic: next.topic, workflow: normalizedWf } : null
+}
 
 export async function reconcileDetachedOutcome({
-  row, handoff, activeKeyRef, latestBinding, dispatch, handledRemoteEditors, preRefreshed,
+  row, handoff, activeKeyRef, latestBinding, activeSessionTargetRef, dispatch, handledRemoteEditors, preRefreshed,
 }: {
   row: SavedAgentExchange
   handoff: DetachedTurn
   activeKeyRef: RefObject<string>
   latestBinding: RefObject<AgentBinding>
+  activeSessionTargetRef?: RefObject<SessionTarget>
   dispatch: Dispatch<AgentAction>
   handledRemoteEditors: RefObject<Set<string>>
   preRefreshed?: EditorSnapshot
@@ -43,9 +90,21 @@ export async function reconcileDetachedOutcome({
   if (row.state === 'working' || activeKeyRef.current !== handoff.key) return
   if (handledRemoteEditors.current.has(row.id)) return
 
+  const effectiveTarget = resolveEffectiveTarget(
+    row.target,
+    handoff.target,
+    activeSessionTargetRef?.current,
+    handoff.runId,
+    handoff.workspace,
+  )
+  const effectiveRunId = effectiveTarget.kind === 'workflow_run' ? (effectiveTarget.run_id ?? undefined) : undefined
+  const effectiveWorkspace = effectiveTarget.kind === 'image' || effectiveTarget.kind === 'video'
+    ? effectiveTarget.kind
+    : undefined
+
   const isTerminalAbort = row.state !== 'done'
   const outcome = resolveEditorOutcome({
-    runId: handoff.runId, workspace: handoff.workspace, attached: false,
+    runId: effectiveRunId, workspace: effectiveWorkspace, attached: false,
     outcome: row, editor: row.editor, baseRevision: row.base_revision ?? null,
   })
   const conflictPatch = isTerminalAbort ? { editor_conflict: true } : { state: 'stale' as const, editor_conflict: true }
@@ -53,8 +112,14 @@ export async function reconcileDetachedOutcome({
     ? { editor: row.editor ?? undefined, base_revision: row.base_revision ?? undefined, editor_saved: false, editor_error_code: code }
     : { state: 'error' as const, error: { code }, editor_error_code: code, editor: row.editor ?? undefined, base_revision: row.base_revision ?? undefined }
 
-  // Unsaved workflow draft path
-  if (!handoff.runId && !handoff.workspace) {
+  // Unsaved workflow draft / WorkflowStart path (including turns promoted to a new run via studio_create_draft)
+  const startedOnRun = handoff.target?.kind === 'workflow_run'
+    ? (handoff.target.run_id ?? undefined)
+    : handoff.runId
+  const startedOnWorkspace = handoff.target?.kind === 'image' || handoff.target?.kind === 'video'
+    ? handoff.target.kind
+    : handoff.workspace
+  if (!startedOnRun && !startedOnWorkspace) {
     if (!isTerminalAbort && row.created_run_id) {
       handledRemoteEditors.current.add(row.id)
       const canAutoOpen = () => {
@@ -69,15 +134,7 @@ export async function reconcileDetachedOutcome({
       if (canAutoOpen()) {
         await useStore.getState().loadWf()
         if (canAutoOpen()) {
-          const pendingAction = row.run_request
-            ? {
-                exchangeId: row.id,
-                action: row.run_request,
-                fingerprint: snapshotFingerprint(row.editor ?? latestBinding.current.editor),
-                editorRevision: row.editor_revision ?? row.base_revision ?? null,
-              }
-            : null
-          latestBinding.current.openRun(row.created_run_id, { fromKey: handoff.key, exchanges: [row], pendingAction }, { auto: true, guard: canAutoOpen })
+          latestBinding.current.openRun(row.created_run_id, { auto: true, guard: canAutoOpen })
         }
       }
       return
@@ -85,9 +142,27 @@ export async function reconcileDetachedOutcome({
     if (outcome.kind === 'none' && (isTerminalAbort || !row.run_request)) return
     handledRemoteEditors.current.add(row.id)
     const current = latestBinding.current
-    if (current.runId || current.workspace || activeKeyRef.current !== handoff.key) return
+    if (activeKeyRef.current !== handoff.key) return
     if (outcome.kind === 'conflict') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: conflictPatch }); return }
     if (outcome.kind === 'error') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: errorPatch(outcome.code) }); return }
+    if (!bindingMatchesDraftOrStart(current, effectiveTarget)) {
+      // Do not mutate an unrelated mounted stage; update background wfDraft store only if exact draftId matches.
+      if (outcome.kind === 'apply_draft') {
+        const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor)
+        if (updatedBg && activeKeyRef.current === handoff.key) {
+          dispatch({
+            type: 'AMEND_EXCHANGE',
+            id: row.id,
+            patch: {
+              applied: sceneCountLabel(handoff.baseEditor, updatedBg) ?? C.agent.applied.workflow,
+              editor_saved: true,
+              editor: null,
+            },
+          })
+        }
+      }
+      return
+    }
     const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
     if (current.locked || current.hasDirtyInlineEdit?.() || !isEditorUnchanged(handoff.baseToken, currentToken) || current.status !== handoff.status) {
       dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: isTerminalAbort ? { editor_conflict: true } : { state: 'stale' } })
@@ -114,41 +189,51 @@ export async function reconcileDetachedOutcome({
   }
 
   // Saved run path
-  if (!handoff.runId || (isTerminalAbort && outcome.kind === 'none')) return
+  if (!effectiveRunId || (isTerminalAbort && outcome.kind === 'none')) return
   handledRemoteEditors.current.add(row.id)
-  const refreshed = preRefreshed ?? (await latestBinding.current.refresh?.().catch(() => undefined))
+  const mountedMatchesRun = bindingMatchesRun(latestBinding.current, effectiveTarget)
+  const refreshed = mountedMatchesRun
+    ? (preRefreshed ?? (await latestBinding.current.refresh?.().catch(() => undefined)))
+    : undefined
   if (activeKeyRef.current !== handoff.key) return
 
   if (outcome.kind === 'conflict') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: conflictPatch }); return }
   if (outcome.kind === 'error') { dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: errorPatch(outcome.code) }); return }
   const current = latestBinding.current
-  const liveToken = current.getEditorToken?.() ?? captureEditorToken(current)
+  const stillMatchesRun = bindingMatchesRun(current, effectiveTarget)
+  const liveToken = stillMatchesRun ? (current.getEditorToken?.() ?? captureEditorToken(current)) : undefined
   if (outcome.kind === 'saved') {
     const applied = refreshed
       ? (sceneCountLabel(handoff.baseEditor, refreshed) ?? C.agent.applied.workflow)
       : C.agent.applied.workflow
     const canExposeRunAction = !isTerminalAbort
       && !!row.run_request
+      && stillMatchesRun
       && !current.locked
-      && current.status === handoff.status
-      && (!outcome.revision || !liveToken.editorRevision || liveToken.editorRevision === outcome.revision)
+      && (!handoff.matchedStageAtStart || current.status === handoff.status)
+      && (!outcome.revision || !liveToken?.editorRevision || liveToken.editorRevision === outcome.revision)
     dispatch({
       type: 'AMEND_EXCHANGE',
       id: row.id,
       patch: {
         applied,
         ...(canExposeRunAction ? { action: row.run_request } : {}),
-        editorToken: editorTokenKey({
-          editorRevision: outcome.revision ?? liveToken.editorRevision,
-          localEditSequence: liveToken.localEditSequence,
-          fingerprint: snapshotFingerprint(refreshed ?? current.editor),
-        }),
+        ...(liveToken ? {
+          editorToken: editorTokenKey({
+            editorRevision: outcome.revision ?? liveToken.editorRevision,
+            localEditSequence: liveToken.localEditSequence,
+            fingerprint: snapshotFingerprint(refreshed ?? current.editor),
+          }),
+        } : {}),
       },
     })
     return
   }
-  if (!isTerminalAbort && row.run_request) {
-    if (current.locked || !isEditorUnchanged(handoff.baseToken, liveToken) || current.status !== handoff.status) {
+  if (!isTerminalAbort && row.run_request && stillMatchesRun && liveToken) {
+    if (
+      current.locked
+      || (handoff.matchedStageAtStart && (!isEditorUnchanged(handoff.baseToken, liveToken) || current.status !== handoff.status))
+    ) {
       dispatch({ type: 'AMEND_EXCHANGE', id: row.id, patch: { state: 'stale' } })
       return
     }
@@ -173,6 +258,7 @@ export async function reconcileTerminalExchange({
   handoff,
   activeKeyRef,
   latestBinding,
+  activeSessionTargetRef,
   dispatch,
   handledRemoteEditors,
   triggerOpsSync,
@@ -186,6 +272,7 @@ export async function reconcileTerminalExchange({
   handoff?: DetachedTurn
   activeKeyRef: RefObject<string>
   latestBinding: RefObject<AgentBinding>
+  activeSessionTargetRef?: RefObject<SessionTarget>
   dispatch: Dispatch<AgentAction>
   handledRemoteEditors: RefObject<Set<string>>
   triggerOpsSync: () => void
@@ -214,11 +301,15 @@ export async function reconcileTerminalExchange({
       handoff,
       activeKeyRef,
       latestBinding,
+      activeSessionTargetRef,
       dispatch,
       handledRemoteEditors,
     })
   } else if (serverRow.state === 'done') {
-    await latestBinding.current.refresh?.().catch(() => undefined)
+    const effectiveTarget = resolveEffectiveTarget(serverRow.target, undefined, activeSessionTargetRef?.current)
+    if (bindingMatchesRun(latestBinding.current, effectiveTarget)) {
+      await latestBinding.current.refresh?.().catch(() => undefined)
+    }
   }
 }
 
@@ -227,12 +318,10 @@ export async function reconcileLiveSseTerminal({
   turnId,
   row,
   result,
-  proposals,
-  touchedOpIds,
   handoff,
   activeKeyRef,
   latestBinding,
-  stateRef,
+  activeSessionTargetRef,
   dispatch,
   handledRemoteEditors,
   toast,
@@ -241,12 +330,12 @@ export async function reconcileLiveSseTerminal({
   turnId: string
   row: SavedAgentExchange
   result?: AgentDoneEvent | AgentErrorEvent
-  proposals: Proposal[]
-  touchedOpIds: string[]
+  proposals?: Proposal[]
+  touchedOpIds?: string[]
   handoff?: DetachedTurn
   activeKeyRef: RefObject<string>
   latestBinding: RefObject<AgentBinding>
-  stateRef: RefObject<AgentConversationState>
+  activeSessionTargetRef?: RefObject<SessionTarget>
   dispatch: Dispatch<AgentAction>
   handledRemoteEditors: RefObject<Set<string>>
   toast: (text: string, kind?: 'ok' | 'err') => void
@@ -258,12 +347,28 @@ export async function reconcileLiveSseTerminal({
   const done = result?.type === 'done' ? result : undefined
   const errEv = result?.type === 'error' ? result : undefined
 
+  const effectiveTarget = resolveEffectiveTarget(
+    row.target,
+    handoff?.target,
+    activeSessionTargetRef?.current,
+    handoff?.runId ?? latestBinding.current.runId,
+    handoff?.workspace ?? latestBinding.current.workspace,
+  )
+  const baseRunId = effectiveTarget.kind === 'workflow_run' ? (effectiveTarget.run_id ?? undefined) : undefined
+  const baseWorkspace = effectiveTarget.kind === 'image' || effectiveTarget.kind === 'video'
+    ? effectiveTarget.kind
+    : undefined
+  const matchedAtStart = handoff ? (handoff.matchedStageAtStart !== false) : true
   const baseEditor = handoff?.baseEditor ?? latestBinding.current.editor
   const baseToken = handoff?.baseToken ?? (latestBinding.current.getEditorToken?.() ?? captureEditorToken(latestBinding.current))
-  const baseRunId = handoff ? handoff.runId : latestBinding.current.runId
-  const baseWorkspace = handoff ? handoff.workspace : latestBinding.current.workspace
   const baseStatus = handoff ? handoff.status : latestBinding.current.status
   const startNavSeq = handoff?.navIntentSeq
+
+  const refreshMatchedRun = async (): Promise<EditorSnapshot | undefined> => {
+    if (!bindingMatchesRun(latestBinding.current, effectiveTarget)) return undefined
+    const res = await latestBinding.current.refresh?.().catch(() => undefined)
+    return res ?? undefined
+  }
 
   // 1. Terminal error / stopped outcome reconciliation
   if (row.state !== 'done') {
@@ -273,12 +378,13 @@ export async function reconcileLiveSseTerminal({
       void useStore.getState().loadRounds()
       void useStore.getState().refresh()
     }
-    if (errEv?.composer_patch) {
+    if (errEv?.composer_patch && useStore.getState().workspace === errEv.composer_patch.workspace) {
+      const targetWs = errEv.composer_patch.workspace
       try {
         await applySerializedComposerPatch(
           errEv.composer_patch,
           errEv.composer_patch_revision ?? undefined,
-          isCurrentSession,
+          () => isCurrentSession() && useStore.getState().workspace === targetWs,
         )
       } catch {
         /* Best-effort composer patch recovery on error/stopped turn */
@@ -290,9 +396,11 @@ export async function reconcileLiveSseTerminal({
     const errCode = errEv?.code ?? row.error_code
     if (errCode === 'revision_conflict') {
       const cur = latestBinding.current
-      const curTok = cur.getEditorToken?.() ?? captureEditorToken(cur)
-      if (needRunRefresh || (handoff && isEditorUnchanged(baseToken, curTok))) {
-        await cur.refresh?.().catch(() => undefined)
+      if (bindingMatchesRun(cur, effectiveTarget)) {
+        const curTok = cur.getEditorToken?.() ?? captureEditorToken(cur)
+        if (needRunRefresh || (handoff && matchedAtStart && isEditorUnchanged(baseToken, curTok))) {
+          await cur.refresh?.().catch(() => undefined)
+        }
       }
       if (isCurrentSession()) {
         dispatch({
@@ -310,7 +418,7 @@ export async function reconcileLiveSseTerminal({
     }
 
     if (handledRemoteEditors.current.has(turnId)) {
-      if (needRunRefresh) await latestBinding.current.refresh?.().catch(() => undefined)
+      if (needRunRefresh) await refreshMatchedRun()
       return
     }
 
@@ -335,49 +443,64 @@ export async function reconcileLiveSseTerminal({
     })
 
     if (outcome.kind === 'none') {
-      if (needRunRefresh) await latestBinding.current.refresh?.().catch(() => undefined)
+      if (needRunRefresh) await refreshMatchedRun()
       return
     }
     handledRemoteEditors.current.add(turnId)
     let resolvedPatch: Partial<Exchange> = patch
     if (outcome.kind === 'saved') {
-      const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
+      const refreshed = await refreshMatchedRun()
       resolvedPatch = {
         ...patch,
         applied: sceneCountLabel(baseEditor, refreshed ?? baseEditor) ?? chat.applied.workflow,
       }
     } else if (outcome.kind === 'conflict') {
-      await latestBinding.current.refresh?.().catch(() => undefined)
+      await refreshMatchedRun()
       resolvedPatch = { ...patch, editor_conflict: true }
     } else if (outcome.kind === 'apply_draft') {
       const cur = latestBinding.current
-      const curTok = cur.getEditorToken?.() ?? captureEditorToken(cur)
-      const revOk = !outcome.baseRevision || !curTok.editorRevision || curTok.editorRevision === outcome.baseRevision
-      if (
-        !cur.locked
-        && !cur.hasDirtyInlineEdit?.()
-        && (!handoff || (isEditorUnchanged(baseToken, curTok) && cur.status === baseStatus))
-        && revOk
-      ) {
-        try {
-          const { editor } = unwrapAppliedEditor(await cur.apply(outcome.editor, outcome.baseRevision))
+      const stageMatchesForApply = baseRunId
+        ? bindingMatchesRun(cur, effectiveTarget)
+        : bindingMatchesDraftOrStart(cur, effectiveTarget)
+      if (!stageMatchesForApply) {
+        const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor)
+        if (updatedBg) {
           resolvedPatch = {
             ...patch,
-            applied: sceneCountLabel(baseEditor, editor) ?? chat.applied.workflow,
+            applied: sceneCountLabel(baseEditor, updatedBg) ?? chat.applied.workflow,
             editor_saved: true,
             editor: null,
           }
-        } catch (err) {
-          const code = err instanceof ApiError ? err.code : 'internal_error'
-          resolvedPatch = {
-            ...patch,
-            editor_saved: false,
-            editor_error_code: code,
-            ...(code === 'revision_conflict' ? { editor_conflict: true } : {}),
-          }
         }
       } else {
-        resolvedPatch = { ...patch, editor_conflict: true }
+        const curTok = cur.getEditorToken?.() ?? captureEditorToken(cur)
+        const revOk = !outcome.baseRevision || !curTok.editorRevision || curTok.editorRevision === outcome.baseRevision
+        if (
+          !cur.locked
+          && !cur.hasDirtyInlineEdit?.()
+          && (!handoff || !matchedAtStart || (isEditorUnchanged(baseToken, curTok) && cur.status === baseStatus))
+          && revOk
+        ) {
+          try {
+            const { editor } = unwrapAppliedEditor(await cur.apply(outcome.editor, outcome.baseRevision))
+            resolvedPatch = {
+              ...patch,
+              applied: sceneCountLabel(baseEditor, editor) ?? chat.applied.workflow,
+              editor_saved: true,
+              editor: null,
+            }
+          } catch (err) {
+            const code = err instanceof ApiError ? err.code : 'internal_error'
+            resolvedPatch = {
+              ...patch,
+              editor_saved: false,
+              editor_error_code: code,
+              ...(code === 'revision_conflict' ? { editor_conflict: true } : {}),
+            }
+          }
+        } else {
+          resolvedPatch = { ...patch, editor_conflict: true }
+        }
       }
     }
     if (isCurrentSession()) {
@@ -386,9 +509,16 @@ export async function reconcileLiveSseTerminal({
     return
   }
 
+  const startedRunId = handoff
+    ? (handoff.target?.kind === 'workflow_run' ? (handoff.target.run_id ?? undefined) : handoff.runId)
+    : latestBinding.current.runId
+  const startedWorkspace = handoff
+    ? (handoff.target?.kind === 'image' || handoff.target?.kind === 'video' ? handoff.target.kind : handoff.workspace)
+    : latestBinding.current.workspace
+
   // 2. Completed (`state === 'done'`) outcome reconciliation
   const createdRunId = done?.created_run_id ?? handoff?.promotedRunId ?? row.created_run_id ?? undefined
-  const openRunId = done?.open_run_id || (!baseRunId && !baseWorkspace ? createdRunId : undefined)
+  const openRunId = done?.open_run_id || (!startedRunId && !startedWorkspace ? createdRunId : undefined)
   const updates = done?.run_updated ?? []
 
   if (done?.refresh_library || handoff?.needsLibraryRefresh || createdRunId || !done) {
@@ -402,14 +532,17 @@ export async function reconcileLiveSseTerminal({
   }
 
   let composerUpdated = false
-  if (done?.composer_patch) {
+  if (done?.composer_patch && useStore.getState().workspace === done.composer_patch.workspace) {
+    const targetWs = done.composer_patch.workspace
     try {
       composerUpdated = await applySerializedComposerPatch(
         done.composer_patch,
         done.composer_patch_revision ?? undefined,
-        isCurrentSession,
+        () => isCurrentSession() && useStore.getState().workspace === targetWs,
       )
-      if (!composerUpdated && isCurrentSession()) toast(C.conflict.changed, 'err')
+      if (!composerUpdated && isCurrentSession() && useStore.getState().workspace === targetWs) {
+        toast(C.conflict.changed, 'err')
+      }
     } catch (err) {
       if (isCurrentSession()) toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
     }
@@ -427,8 +560,7 @@ export async function reconcileLiveSseTerminal({
   if (handledRemoteEditors.current.has(turnId)) return
 
   const needRunRefresh = !!(done?.refresh_run || handoff?.needsRunRefresh || (!done && baseRunId))
-  const refreshRun = async () =>
-    needRunRefresh ? (await latestBinding.current.refresh?.().catch(() => undefined)) : undefined
+  const refreshRun = async () => (needRunRefresh ? await refreshMatchedRun() : undefined)
 
   const outcomeSource = done ?? row
   const editorSnap = done ? done.editor : row.editor
@@ -470,33 +602,44 @@ export async function reconcileLiveSseTerminal({
   }
 
   if (outcome.kind === 'saved') {
-    const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
+    const refreshed = await refreshMatchedRun()
     if (!isCurrentSession()) return
     if (refreshed) nextEditor = refreshed
     appliedWorkflow = sceneCountLabel(baseEditor, nextEditor) ?? chat.applied.workflow
   } else if (outcome.kind === 'apply_draft') {
     const current = latestBinding.current
-    const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
-    if (
-      current.locked
-      || current.hasDirtyInlineEdit?.()
-      || (handoff && (!isEditorUnchanged(baseToken, currentToken) || current.status !== baseStatus))
-    ) {
-      await refreshRun()
-      if (isCurrentSession()) {
-        dispatch({ type: 'AMEND_EXCHANGE', id: turnId, patch: { state: 'stale', fresh: false } })
+    const stageMatchesForApply = baseRunId
+      ? bindingMatchesRun(current, effectiveTarget)
+      : bindingMatchesDraftOrStart(current, effectiveTarget)
+    if (!stageMatchesForApply) {
+      const updatedBg = updateBackgroundDraftInStore(effectiveTarget, outcome.editor)
+      if (updatedBg) {
+        nextEditor = updatedBg
+        appliedWorkflow = sceneCountLabel(baseEditor, nextEditor) ?? chat.applied.workflow
       }
-      return
+    } else {
+      const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
+      if (
+        current.locked
+        || current.hasDirtyInlineEdit?.()
+        || (handoff && matchedAtStart && (!isEditorUnchanged(baseToken, currentToken) || current.status !== baseStatus))
+      ) {
+        await refreshRun()
+        if (isCurrentSession()) {
+          dispatch({ type: 'AMEND_EXCHANGE', id: turnId, patch: { state: 'stale', fresh: false } })
+        }
+        return
+      }
+      const appliedResult = unwrapAppliedEditor(
+        await current.apply(outcome.editor, outcome.baseRevision, { exchangeId: turnId, runRequest }),
+      )
+      if (!isCurrentSession()) return
+      nextEditor = appliedResult.editor
+      committedToken = appliedResult.token
+      appliedWorkflow = sceneCountLabel(baseEditor, nextEditor) ?? chat.applied.workflow
     }
-    const appliedResult = unwrapAppliedEditor(
-      await current.apply(outcome.editor, outcome.baseRevision, { exchangeId: turnId, runRequest }),
-    )
-    if (!isCurrentSession()) return
-    nextEditor = appliedResult.editor
-    committedToken = appliedResult.token
-    appliedWorkflow = sceneCountLabel(baseEditor, nextEditor) ?? chat.applied.workflow
   } else {
-    if (runRequest && handoff) {
+    if (runRequest && handoff && matchedAtStart && bindingMatchesRun(latestBinding.current, effectiveTarget)) {
       const current = latestBinding.current
       const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
       if (current.locked || !isEditorUnchanged(baseToken, currentToken) || current.status !== baseStatus) {
@@ -513,6 +656,7 @@ export async function reconcileLiveSseTerminal({
       nextEditor = refreshed
       if (
         handoff
+        && matchedAtStart
         && outcomeSource.editor_saved === undefined
         && outcomeSource.editor_conflict === undefined
         && snapshotFingerprint(refreshed) !== baseToken.fingerprint
@@ -535,11 +679,12 @@ export async function reconcileLiveSseTerminal({
   const liveToken = committedToken ?? latestNow.getEditorToken?.() ?? captureEditorToken(latestNow)
   const nextToken = editorTokenKey({
     editorRevision: outcomeSource.editor_revision ?? liveToken.editorRevision,
-    localEditSequence: liveToken.localEditSequence,
+    localEditSequence: openRunId ? 0 : liveToken.localEditSequence,
     fingerprint: snapshotFingerprint(nextEditor),
   })
 
   if (!isCurrentSession()) return
+  const draftAppliedOnStage = outcome.kind === 'apply_draft' && !!appliedWorkflow
   dispatch({
     type: 'AMEND_EXCHANGE',
     id: turnId,
@@ -548,12 +693,12 @@ export async function reconcileLiveSseTerminal({
       applied,
       action: runRequest,
       editorToken: nextToken,
-      ...(outcome.kind === 'apply_draft' ? { editor_saved: true, editor: null } : {}),
+      ...(draftAppliedOnStage ? { editor_saved: true, editor: null } : {}),
       ...(createdRunId ? { created_run_id: createdRunId } : {}),
     },
   })
 
-  if (openRunId && !baseRunId && !baseWorkspace && isCurrentSession()) {
+  if (openRunId && !startedRunId && !startedWorkspace && isCurrentSession()) {
     const expectedLocalEditSeq = committedToken?.localEditSequence ?? handoff?.baseToken.localEditSequence
     const canAutoOpen = () => {
       const cur = latestBinding.current
@@ -566,37 +711,7 @@ export async function reconcileLiveSseTerminal({
       return expectedLocalEditSeq === undefined || curTok.localEditSequence === expectedLocalEditSeq
     }
     if (canAutoOpen()) {
-      const refAttachments = (items?: ChatImage[]): ChatImageRef[] | undefined =>
-        items?.filter((item): item is ChatImageRef => 'id' in item)
-      const finalAnswer = done?.message ?? row.answer
-      const finalBlocks = done?.blocks?.length ? done.blocks : row.blocks
-      const handoffRows: SavedAgentExchange[] = stateRef.current.exchanges.map(item => (item.id === turnId ? {
-        ...item,
-        state: 'done' as const,
-        answer: finalAnswer,
-        ...(finalBlocks?.length ? { blocks: finalBlocks } : {}),
-        attachments: refAttachments(done?.attachments ?? row.attachments ?? item.attachments),
-        proposals: savedProposals(proposals, item.proposals),
-        operation_ids: [...new Set([...touchedOpIds, ...exchangeOperationIds(item)])],
-        created_run_id: createdRunId ?? item.created_run_id,
-      } : {
-        ...item,
-        state: item.state === 'stale' ? 'done' as const : item.state,
-        attachments: refAttachments(item.attachments),
-      }))
-      const pendingAction = runRequest
-        ? {
-            exchangeId: turnId,
-            action: runRequest,
-            fingerprint: snapshotFingerprint(nextEditor),
-            editorRevision: outcomeSource.editor_revision ?? baseRev ?? null,
-          }
-        : null
-      latestBinding.current.openRun(
-        openRunId,
-        { fromKey: key, exchanges: handoffRows, pendingAction },
-        { auto: true, guard: canAutoOpen },
-      )
+      latestBinding.current.openRun(openRunId, { auto: true, guard: canAutoOpen })
     }
   }
 }

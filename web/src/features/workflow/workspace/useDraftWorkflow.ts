@@ -7,11 +7,12 @@ import { useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import { snapshotFingerprint } from '../agent/agentTypes'
+import { canonicalDraftId } from '../agent/sessionTarget'
 import type { AgentBinding } from '../WorkflowAgent'
 import type { DraftFiles } from '../WorkflowAssets'
 import { newNode, removeNode } from '../workflowGraph'
 import { getRunCoordinator, notifyCoordinator, pickFresherWorkflowRun } from './useRunSaveQueue'
-import type { CarriedChat, OpenRunOptions, PendingRunAction, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
+import type { OpenRunOptions, PendingRunAction, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -163,7 +164,7 @@ export function shouldConflictInitialDraftCreate(
 export function useDraftWorkflow(
   tpl: WfDef,
   draftGen: number,
-  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void,
+  openRun: (id: string, opts?: OpenRunOptions) => void,
   commitDraftRun: (gen: number, run: WfRun) => boolean,
   selection: Selection,
   opts?: {
@@ -325,7 +326,12 @@ export function useDraftWorkflow(
         uploadedFileMapRef.current,
       )
       const wireWf = toWorkflowDraftWire(currentDraftWithUploaded.workflow)
-      const { run: createdRun } = await api.wf.createRun({ workflow: wireWf, topic: currentTopic, request_id: requestId })
+      const { run: createdRun } = await api.wf.createRun({
+        workflow: wireWf,
+        topic: currentTopic,
+        request_id: requestId,
+        draft_id: canonicalDraftId(requestId),
+      })
       const run = normalizeWorkflowRun(createdRun)
 
       const handoffConflict = async (remoteRun: WfRun, includeBase = !!acknowledgedRevisionRef.current): Promise<never> => {

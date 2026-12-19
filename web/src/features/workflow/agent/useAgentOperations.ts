@@ -6,23 +6,21 @@ import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import { operationActive, operationNeedsAttention, operationReconciling } from '../OperationCard'
 import { exchangeOperationIds, reconcileOperations } from './agentHistory'
-import type { Exchange, PreviewState } from './agentTypes'
+import type { Exchange } from './agentTypes'
 
 const RECONCILE_BACKOFF = [1500, 3000, 6000, 12000] as const
 
 interface UseAgentOperationsArgs {
   activeKey: string
-  scopeKey: string
-  resolvedScope: string
+  sessionReady: boolean
   open: boolean
-  preview: PreviewState | null
   conversationReady: boolean
   displayExchanges: readonly Exchange[]
-  shownRef: React.RefObject<{ open: boolean; tab: string; drawerOpen: boolean; preview: boolean }>
+  shownRef: React.RefObject<{ open: boolean; tab: string; drawerOpen: boolean }>
 }
 
 export function useAgentOperations({
-  activeKey, scopeKey, resolvedScope, open, preview, conversationReady, displayExchanges, shownRef,
+  activeKey, sessionReady, open, conversationReady, displayExchanges, shownRef,
 }: UseAgentOperationsArgs) {
   const toast = useStore(s => s.toast)
   const colabAuthed = useStore(s => s.status?.colab.authed)
@@ -100,14 +98,13 @@ export function useAgentOperations({
   }, [])
 
   const loadOnce = useCallback(async () => {
-    if (!activeKey || resolvedScope !== scopeKey) return
+    if (!activeKey || !sessionReady) return
     const req = ++fetchSeqRef.current
     const ver = operationVersion.current
     try {
       const result = await api.wf.operations(activeKey)
       if (req !== fetchSeqRef.current) return
       if (ver !== operationVersion.current) {
-        // Newer SSE/local update landed while GET was in flight; merge conservatively without overwriting.
         rememberOperations(result.operations, false, undefined, false)
         return
       }
@@ -116,20 +113,17 @@ export function useAgentOperations({
     } catch {
       if (req === fetchSeqRef.current) setSyncStalled(true)
     }
-  }, [activeKey, rememberOperations, resolvedScope, scopeKey])
+  }, [activeKey, rememberOperations, sessionReady])
 
-  // One-shot initial load and explicit manual sync / auth transition calibration (no steady-state polling).
   useEffect(() => {
-    if (!activeKey || resolvedScope !== scopeKey) return
+    if (!activeKey || !sessionReady) return
     setSyncStalled(false)
     void loadOnce()
-  }, [activeKey, scopeKey, resolvedScope, colabAuthed, syncNonce, loadOnce])
+  }, [activeKey, sessionReady, colabAuthed, syncNonce, loadOnce])
 
-  // Finite error-recovery backoff only when an 'unknown' operation is visible so the spinner shows while
-  // reconciling and transitions cleanly to the manual refresh button once bounded retries exhaust.
   const hasReconciling = open && operations.some(operationReconciling)
   useEffect(() => {
-    if (!hasReconciling || !activeKey || resolvedScope !== scopeKey) {
+    if (!hasReconciling || !activeKey || !sessionReady) {
       if (!hasReconciling) setSyncStalled(false)
       return
     }
@@ -157,9 +151,9 @@ export function useAgentOperations({
       active = false
       window.clearTimeout(timer)
     }
-  }, [activeKey, hasReconciling, loadOnce, resolvedScope, scopeKey, syncNonce])
+  }, [activeKey, hasReconciling, loadOnce, sessionReady, syncNonce])
 
-  const sseEnabled = !!activeKey && resolvedScope === scopeKey
+  const sseEnabled = !!activeKey && sessionReady
   useStudioEvent('operation', frame => {
     const op = frame.data
     const tracked = op.scope_key === activeKey
@@ -186,7 +180,7 @@ export function useAgentOperations({
       setPinnedBottomIds(prev => (prev.size ? new Set() : prev))
       return
     }
-    if (preview || !conversationReady) return
+    if (!conversationReady) return
     const owners = new Set(displayExchanges.flatMap(item => exchangeOperationIds(item)))
     setPinnedBottomIds(prev => {
       let next: Set<string> | null = null
@@ -205,7 +199,7 @@ export function useAgentOperations({
       }
       return next ?? prev
     })
-  }, [open, preview, conversationReady, operations, displayExchanges])
+  }, [conversationReady, displayExchanges, open, operations])
 
   return {
     operations,

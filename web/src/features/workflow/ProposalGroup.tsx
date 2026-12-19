@@ -1,27 +1,31 @@
 import { CheckCheck } from 'lucide-react'
 import { useState } from 'react'
 import { api, ApiError } from '../../api/client'
-import type { Proposal, RunShotUpdate } from '../../api/types'
+import type { Proposal, RunShotUpdate, SessionTarget } from '../../api/types'
 import { now } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { AGENT_COPY as C, errorCopy } from './agentCopy'
+import { doesProposalMatchStage } from './agent/sessionTarget'
 import { publishProposalStatus, WorkflowProposal } from './ProposalCard'
 
 interface ProposalGroupProps {
   proposals: readonly Proposal[]
+  stageTarget?: SessionTarget
   disabled?: boolean
   animateEntry?: boolean
-  beforeWrite?: () => Promise<boolean>
+  beforeWrite?: (runId?: string) => Promise<boolean>
   onUpdate: (update: RunShotUpdate, output?: Record<string, unknown>) => void
   onChange: (proposal: Proposal) => void
   onRegenerateComposer: (proposal: Proposal) => void
   onDismiss: (proposalId: string) => void
+  onGoToTarget?: (target: SessionTarget) => void
 }
 
 const DEFAULT_VISIBLE = 2
 
 export function ProposalGroup({
   proposals,
+  stageTarget,
   disabled,
   animateEntry,
   beforeWrite,
@@ -29,6 +33,7 @@ export function ProposalGroup({
   onChange,
   onRegenerateComposer,
   onDismiss,
+  onGoToTarget,
 }: ProposalGroupProps) {
   const toast = useStore(s => s.toast)
   const [expanded, setExpanded] = useState(false)
@@ -41,6 +46,7 @@ export function ProposalGroup({
       <WorkflowProposal
         proposal={proposal}
         variant="panel"
+        stageTarget={stageTarget}
         animateEntry={animateEntry}
         disabled={disabled}
         beforeWrite={beforeWrite}
@@ -48,13 +54,17 @@ export function ProposalGroup({
         onChange={onChange}
         onRegenerateComposer={() => onRegenerateComposer(proposal)}
         onDismiss={() => onDismiss(proposal.proposal_id)}
+        onGoToTarget={onGoToTarget}
       />
     )
   }
 
   const nowSec = now()
   const pendingShotProposals = proposals.filter(
-    p => p.kind !== 'composer' && p.status === 'pending' && p.expires_at > nowSec,
+    p => p.kind !== 'composer'
+      && p.status === 'pending'
+      && p.expires_at > nowSec
+      && (!stageTarget || doesProposalMatchStage(p, stageTarget)),
   )
   const visible = expanded ? proposals : proposals.slice(0, DEFAULT_VISIBLE)
   const hiddenCount = proposals.length - visible.length
@@ -64,8 +74,10 @@ export function ProposalGroup({
     setApplyingAll(true)
     let appliedCount = 0
     try {
-      if (beforeWrite && !(await beforeWrite())) return
+      const targetRunId = pendingShotProposals[0]?.run_id ?? undefined
+      if (beforeWrite && !(await beforeWrite(targetRunId))) return
       for (const proposal of pendingShotProposals) {
+        if (stageTarget && !doesProposalMatchStage(proposal, stageTarget)) continue
         try {
           const result = await api.wf.applyProposal(proposal.proposal_id, {
             atomicity: proposal.before.length > 1 ? 'per_shot' : 'all',
@@ -114,6 +126,7 @@ export function ProposalGroup({
             key={proposal.proposal_id}
             proposal={proposal}
             variant="panel"
+            stageTarget={stageTarget}
             animateEntry={animateEntry}
             disabled={disabled || applyingAll}
             beforeWrite={beforeWrite}
@@ -121,6 +134,7 @@ export function ProposalGroup({
             onChange={onChange}
             onRegenerateComposer={() => onRegenerateComposer(proposal)}
             onDismiss={() => onDismiss(proposal.proposal_id)}
+            onGoToTarget={onGoToTarget}
           />
         ))}
       </div>

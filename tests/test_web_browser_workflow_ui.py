@@ -28,9 +28,10 @@ def test_assistant_drawer_snippets_context_table_and_disconnect():
 
         rt.harness_store.touch_session(
             run_a["id"], scope=run_a["id"], workspace="workflow", run_id=run_a["id"],
+            target_kind="workflow_run", target_id=run_a["id"],
             title="你好！我想做一个 60 秒的深夜拉面馆短片",
             preview="### 方案 **6 × 10s** 与 `image_gen` [文档](https://example.com) **截断",
-            increment_count=True, activate=True,
+            increment_count=True,
         )
         copilot._remember(rt.root, run_a["id"], {
             "id": "turn_table_1",
@@ -47,7 +48,8 @@ def test_assistant_drawer_snippets_context_table_and_disconnect():
 
         rt.harness_store.touch_session(
             run_b["id"], scope=run_b["id"], workspace="workflow", run_id=run_b["id"],
-            title="帮我检查节点", preview="", increment_count=True, activate=True,
+            target_kind="workflow_run", target_id=run_b["id"],
+            title="帮我检查节点", preview="", increment_count=True,
         )
         copilot._remember(rt.root, run_b["id"], {
             "id": "turn_disconnect_1",

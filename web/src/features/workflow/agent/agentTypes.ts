@@ -1,6 +1,6 @@
 import type {
-  AgentCommandCall, AgentQuestionBatch, AgentRunRequest, AgentSession, ChatImage, EditorSnapshot,
-  ErrorCode, Operation, RunShotUpdate, RunStatus, SavedAgentExchange,
+  AgentCommandCall, AgentQuestionBatch, AgentRunRequest, ChatImage, EditorSnapshot,
+  ErrorCode, RunShotUpdate, RunStatus, SavedAgentExchange, SessionTarget,
 } from '../../../api/types'
 import { AGENT_COPY as C, type HarnessErrorCode } from '../agentCopy'
 
@@ -29,7 +29,6 @@ export interface AgentBinding {
   localEditSequence?: number
   runId?: string
   draftId?: string
-  composerScope?: string
   workspace?: 'image' | 'video'
   status?: RunStatus
   locked?: boolean
@@ -39,13 +38,7 @@ export interface AgentBinding {
   getRevision?: () => string | undefined
   getEditorToken?: () => EditorToken
   onShotUpdate?: (update: RunShotUpdate, output?: Record<string, unknown>) => void
-  openRun: (
-    id: string,
-    handoff?: { fromKey: string; exchanges: SavedAgentExchange[]; pendingAction?: PendingRunAction | null },
-    opts?: OpenRunOptions,
-  ) => void
-  carriedChat?: { fromKey: string; exchanges: SavedAgentExchange[]; pendingAction?: PendingRunAction | null } | null
-  clearCarriedChat?: () => void
+  openRun: (id: string, opts?: OpenRunOptions) => void
   pendingAction?: PendingRunAction | null
   consumePendingAction?: () => void
   isLifecycleCurrent?: () => boolean
@@ -90,18 +83,13 @@ export interface Exchange extends Omit<SavedAgentExchange, 'state' | 'attachment
   error?: ExchangeError
 }
 
-export interface PreviewState {
-  session: AgentSession
-  exchanges: Exchange[]
-  operations: Operation[]
-  hadNewReply: boolean
-}
-
 export interface DetachedTurn {
   id: string
   key: string
   baseToken: EditorToken
   baseEditor: EditorSnapshot
+  target?: SessionTarget
+  matchedStageAtStart?: boolean
   status?: RunStatus
   runId?: string
   workspace?: 'image' | 'video'
@@ -132,7 +120,6 @@ export type TurnPhase =
 
 export interface TurnLifecycle {
   phase: TurnPhase
-  scopeKey: string
   conversationKey: string
   turnId: string
   started: boolean
@@ -141,7 +128,6 @@ export interface TurnLifecycle {
 
 export const IDLE_TURN: TurnLifecycle = {
   phase: 'idle',
-  scopeKey: '',
   conversationKey: '',
   turnId: '',
   started: false,

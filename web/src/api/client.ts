@@ -30,6 +30,7 @@ import {
   RewriteBody,
   RewriteInput,
   Round,
+  SessionTarget,
   ShotEdit,
   ShotWriteResult,
   StudioPresetBody,
@@ -150,40 +151,31 @@ export class TransportError extends ApiError {
   }
 }
 
-type PromptChatHandler = (finished: boolean) => string | undefined
-const promptChatHandlers = new Map<string, Set<PromptChatHandler>>()
+type PromptChatHandler = (target: SessionTarget, finished: boolean) => string | undefined
+const promptChatHandlers = new Set<PromptChatHandler>()
 
-export function registerPromptChatHandler(scope: string, handler: PromptChatHandler): () => void {
-  if (!scope) return () => {}
-  let set = promptChatHandlers.get(scope)
-  if (!set) {
-    set = new Set()
-    promptChatHandlers.set(scope, set)
-  }
-  set.add(handler)
+export function registerPromptChatHandler(handler: PromptChatHandler): () => void {
+  promptChatHandlers.add(handler)
   return () => {
-    set?.delete(handler)
-    if (set && set.size === 0) promptChatHandlers.delete(scope)
+    promptChatHandlers.delete(handler)
   }
 }
 
-export function showPromptChat(scope: string, finished = false): string | undefined {
-  const handlers = promptChatHandlers.get(scope)
-  if (!handlers?.size) return undefined
+export function showPromptChat(target: SessionTarget, finished = false): string | undefined {
   let resolvedKey: string | undefined
-  for (const handler of [...handlers]) {
-    const key = handler(finished)
+  for (const handler of [...promptChatHandlers]) {
+    const key = handler(target, finished)
     if (key && !resolvedKey) resolvedKey = key
   }
   return resolvedKey
 }
 
-async function inPromptChat<T>(scope: string | null | undefined, submit: (key?: string) => Promise<T>): Promise<T> {
-  const key = scope ? showPromptChat(scope) : undefined
+async function inPromptChat<T>(target: SessionTarget, submit: (key?: string) => Promise<T>): Promise<T> {
+  const key = showPromptChat(target, false)
   try {
     return await submit(key)
   } finally {
-    if (scope) showPromptChat(scope, true)
+    showPromptChat(target, true)
   }
 }
 
@@ -378,7 +370,7 @@ export const api = {
 
   generate: (p: GeneratePayload) => json('post', '/api/generate', { body: p }),
   rewrite: (b: RewriteBody) =>
-    inPromptChat(b.composer_scope, key =>
+    inPromptChat({ kind: b.mode === 'video' ? 'video' : 'image' }, key =>
       json('post', '/api/prompt', { body: { ...b, conversation_key: key ?? b.conversation_key } }),
     ),
   stop: (clear_queue = false) => json('post', '/api/stop', { body: { clear_queue } }),
@@ -474,21 +466,18 @@ export const api = {
   },
 
   wf: {
-    agentTurn: (body: AgentTurnBody, signal?: AbortSignal) =>
-      json('post', '/api/workflows/agent/turn', {
+    agentTurn: (body: AgentTurnBody, signal?: AbortSignal) => {
+      const { workflow, ...rest } = body
+      return json('post', '/api/workflows/agent/turn', {
         body: {
-          ...body,
-          ...(body.workflow ? { workflow: toWorkflowDraftWire(body.workflow) } : {}),
+          ...rest,
+          ...(workflow ? { workflow: toWorkflowDraftWire(workflow) } : {}),
         } as S['AgentTurn'],
         signal,
-      }) as Promise<AgentTurnAccepted>,
+      }) as Promise<AgentTurnAccepted>
+    },
     syncStageComposer: (body: ComposerSync) =>
       json('post', '/api/workflows/agent/composer', {
-        body,
-      }) as Promise<ComposerSyncResponse>,
-    syncComposer: (key: string, body: ComposerSync) =>
-      json('post', '/api/workflows/agent/conversations/{key}/composer', {
-        path: { key },
         body,
       }) as Promise<ComposerSyncResponse>,
     conversation: (key: string, opts?: { sync?: boolean }) =>
@@ -506,12 +495,12 @@ export const api = {
       }),
     answerQuestion: (key: string, body: AnswerAgentQuestion) =>
       json('post', '/api/workflows/agent/conversations/{key}/answer', { path: { key }, body }),
-    sessions: (q?: { scope?: string; limit?: number }) =>
+    sessions: (q?: { limit?: number; include_background?: boolean }) =>
       json('get', '/api/workflows/agent/sessions', { query: q }),
-    createSession: (b: CreateSessionBody) =>
+    createSession: (b: CreateSessionBody = {}) =>
       json('post', '/api/workflows/agent/sessions', { body: b }),
-    activateSession: (key: string) =>
-      json('post', '/api/workflows/agent/sessions/{key}/activate', { path: { key } }),
+    updateSessionTarget: (key: string, target: SessionTarget) =>
+      json('patch', '/api/workflows/agent/sessions/{key}/target', { path: { key }, body: target }),
     syncSession: (key: string) =>
       json('post', '/api/workflows/agent/sessions/{key}/sync', { path: { key } }),
     agentSettings: () => json('get', '/api/workflows/agent/settings'),
@@ -527,7 +516,7 @@ export const api = {
         query: step ? { step_id: step } : undefined,
       }),
     rewriteShots: (id: string, step: string, body: RewriteInput) =>
-      inPromptChat(id, key =>
+      inPromptChat({ kind: 'workflow_run', run_id: id }, key =>
         json('post', '/api/workflows/runs/{run_id}/steps/{step_id}/shots/rewrite', {
           path: { run_id: id, step_id: step },
           body: { ...body, conversation_key: key },

@@ -63,10 +63,10 @@ export type AgentAction =
       fallbackState?: 'stopped' | 'error'
     }
   | { type: 'MARK_LOADED'; key: string }
-  | { type: 'TURN_START_PREPARING'; scopeKey: string; conversationKey: string; turnId: string }
+  | { type: 'TURN_START_PREPARING'; conversationKey: string; turnId: string }
   | { type: 'TURN_STREAMING'; turnId: string }
   | { type: 'TURN_SERVER_STARTED'; turnId: string }
-  | { type: 'TURN_STOP_REQUESTED'; turnId: string; conversationKey: string; scopeKey: string }
+  | { type: 'TURN_STOP_REQUESTED'; turnId: string; conversationKey: string }
   | { type: 'TURN_STOP_RETRY'; turnId: string }
   | { type: 'TURN_STOP_FAILED'; turnId: string; hasLocalStream?: boolean }
   | { type: 'TURN_DETACHED'; turnId: string; handoff?: DetachedTurn }
@@ -468,7 +468,6 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         ...state,
         turn: {
           phase: 'preparing',
-          scopeKey: action.scopeKey,
           conversationKey: action.conversationKey,
           turnId: action.turnId,
           started: false,
@@ -493,7 +492,6 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         ...state,
         turn: {
           phase: 'stopping',
-          scopeKey: action.scopeKey,
           conversationKey: action.conversationKey,
           turnId: action.turnId,
           started: state.turn.turnId === action.turnId ? state.turn.started : true,
