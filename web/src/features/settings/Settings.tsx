@@ -260,7 +260,7 @@ function GrabBox() {
         })}
       </div>
       <p className="help">按顺序申请，抢到第一张即停。顺序保存在当前浏览器。</p>
-      {c.sessions.length > 0 && <p className="help">当前已持有 {c.sessions.length} 台实例；追加抢卡会保留现有运行中 GPU（不会自动释放），多卡并持会同时计费。若达 Colab 并发上限，请先手动释放不需要的实例。</p>}
+      {c.sessions.length > 0 && <p className="help">当前已持有 {c.sessions.length} 台实例。追加抢卡时保留现有实例，多卡会同时计费。若达 Colab 并发上限，请先手动释放不需要的实例。</p>}
       <div className="row between wrap">
         <div className="row">
           <span>轮询</span>
@@ -309,7 +309,7 @@ function IdleBox() {
     <section className="sect">
       <h4><Timer size={16} />空闲释放</h4>
       <div className="idle-times">{IDLE.map(m => <button key={m} disabled={busy} className={cx('chip', st.idle_minutes === m && 'on')} aria-pressed={st.idle_minutes === m} aria-describedby={m === 0 ? 'idle-billing' : undefined} onClick={() => void set(m)}>{m ? `${m} 分钟` : '一直持有'}</button>)}</div>
-      <p className="help" id="idle-billing">{st.idle_minutes !== 0 && '没有任务时开始倒计时，到期自动释放实例。'}选择「一直持有」后，空闲时仍会计费，需手动释放实例。</p>
+      <p className="help" id="idle-billing">{st.idle_minutes !== 0 && '仅自动释放工作台本次申请的实例。借用的实例和服务重启前的实例需手动释放。'}选择「一直持有」后，空闲时仍会计费，需手动释放实例。</p>
     </section>
   )
 }

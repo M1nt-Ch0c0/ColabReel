@@ -7,6 +7,7 @@ import pytest
 import requests
 from fastapi.responses import RedirectResponse, Response
 
+from draw_studio.generation.gpu_leases import Acquisition
 from draw_studio.application import create_app
 from draw_studio.colab import resources
 from tests.http_fixture import png, serving
@@ -121,7 +122,7 @@ def test_generating_job_is_attributed_only_to_its_endpoint(monitor, monkeypatch)
     m = monitor
     started, finish = Event(), Event()
     session = SimpleNamespace(accelerator="G4", machine_shape="STANDARD", endpoint="west")
-    monkeypatch.setattr(m.rt.studio, "_acquire_session", lambda *args: session)
+    monkeypatch.setattr(m.rt.studio, "_acquire_session", lambda *args: Acquisition(session, False, 0))
     monkeypatch.setattr(m.rt.colab, "upload_file", lambda *args: None)
     monkeypatch.setattr(m.rt.colab, "download_file", lambda session, remote, local: local.write_bytes(png()))
 

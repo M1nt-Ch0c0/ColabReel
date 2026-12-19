@@ -1,17 +1,14 @@
 """Colab compute allocation, multi-proxy route polling, grabbing, and endpoint release."""
 from __future__ import annotations
 
-import inspect
 import threading
 import time
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 
 from ..colab.model_registry import resolve_model_spec
 from ..errors import StateConflict
 from . import queue_state
-
-if TYPE_CHECKING:
-    from colab_cli.state import SessionState
+from .gpu_leases import Acquisition
 
 SESSION_NAME = "colab-studio"
 
@@ -25,48 +22,33 @@ def acquire_session(
     *,
     prefer_held: bool = False,
     allocate_new: bool = False,
-    on_allocated: Callable[[], None] | None = None,
-):
-    """Allocate a Colab session using immutable RouteSnapshots without mutating os.environ."""
-    # Older adapters omit polling keywords. Negotiate before calling: an exception
-    # inside the allocator must never cause another assignment request.
-    ensure = studio.colab.ensure_session
-    sig_target = getattr(ensure, "side_effect", None)
-    params = inspect.signature(sig_target if callable(sig_target) else ensure).parameters
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+) -> Acquisition:
+    """The backend positively identifies a newly created assignment."""
+    created = False
 
+    def allocated() -> None:
+        nonlocal created
+        created = True
+
+    with studio._work:
+        epoch = studio.gpu_leases.epoch
+        on_attempt = studio._record_grab_attempt if studio._grabbing else None
     with studio.proxies.allocation_routes(all_routes=poll_all_proxies) as routes:
-        options: dict = {"poll_rounds": poll_rounds}
-        if "proxy_routes" in params or has_var_kw:
-            options["proxy_routes"] = list(routes)
-            if "on_route_selected" in params or has_var_kw:
-                options["on_route_selected"] = studio.proxies.commit_allocation_route
-        elif "proxy_hooks" in params:
-            # Compatibility with pre-RouteSnapshot adapters: pass read-only labels, never env switches.
-            options["proxy_hooks"] = [(label, None) for label, _ in routes]
-
-        if studio._grabbing:
-            options["on_attempt"] = studio._record_grab_attempt
-        if prefer_held:
-            options["prefer_held"] = True
-        if allocate_new:
-            options["allocate_new"] = True
-        if on_allocated and "on_allocated" in params:
-            options["on_allocated"] = on_allocated
-        if not has_var_kw:
-            options = {k: v for k, v in options.items() if k in params}
-
-        session = ensure(
+        session = studio.colab.ensure_session(
             gpu=candidates[0],
             high_mem=True,
             session_name=SESSION_NAME,
             cancel_check=cancel_check or (lambda: studio._grab_canceled),
             fallback_gpus=candidates[1:] or None,
-            **options,
+            proxy_routes=list(routes),
+            on_route_selected=studio.proxies.commit_allocation_route,
+            poll_rounds=poll_rounds,
+            on_attempt=on_attempt,
+            on_allocated=allocated,
+            prefer_held=prefer_held,
+            allocate_new=allocate_new,
         )
-        if on_allocated and "on_allocated" not in params:
-            on_allocated()  # Older adapters only report that the requested session is ready.
-        return session
+    return Acquisition(session, created, epoch)
 
 
 def record_grab_attempt(studio, gpu: str, round_number: int, route: str) -> None:
@@ -177,7 +159,7 @@ def rearm_idle_if_holding(studio) -> None:
     """Put the previous hold policy back after a grab that did not take a new card."""
     with studio._lock:
         hold = (
-            bool(studio.active_gpu)
+            bool(studio.gpu_leases.managed())
             and not studio._grab_canceled
             and studio.phase not in {"stopping", "idle"}
             and not studio._running
@@ -193,9 +175,15 @@ def rearm_idle_if_holding(studio) -> None:
     studio.log(f"抢卡未成功，原运行时仍按空闲 {minutes} 分钟后释放")
 
 
-def release_late_session(studio, session: SessionState) -> None:
+def release_late_session(studio, acquired: Acquisition) -> None:
+    if not acquired.created:
+        return
+    session = acquired.session
     try:
         with studio._release_lock:
+            with studio._work:
+                if acquired.epoch != studio.gpu_leases.epoch:
+                    return
             studio.colab.discard_acquired_session(session)
         studio.log(f"已释放晚到的算力 {session.endpoint}")
     except Exception as exc:
@@ -212,21 +200,15 @@ def grab_worker(
     *,
     allocate_new: bool = False,
 ) -> None:
-    allocated = False
-
-    def mark_allocated() -> None:
-        nonlocal allocated
-        allocated = True
-
     try:
         studio.log(f"开始抢卡：{'/'.join(pool)}，{rounds} 轮" + ("，全部代理" if all_proxies else ""))
-        acquire_kw: dict = {"prefer_held": prefer_held, "on_allocated": mark_allocated}
-        if allocate_new:
-            acquire_kw["allocate_new"] = True
-        session = studio._acquire_session(pool, rounds, all_proxies, **acquire_kw)
+        acquired = studio._acquire_session(pool, rounds, all_proxies, prefer_held=prefer_held, allocate_new=allocate_new)
+        session = acquired.session
         with studio._work:
-            aborted = studio._grab_canceled or studio.phase in {"stopping", "idle"}
+            aborted = (studio._grab_canceled or studio.phase in {"stopping", "idle"}
+                       or acquired.epoch != studio.gpu_leases.epoch)
             if not aborted:
+                studio.gpu_leases.record(acquired)
                 studio.active_gpu = f"{session.accelerator} ({session.machine_shape})"
                 studio.set_phase("ready")
                 studio.colab.invalidate_status()
@@ -237,13 +219,16 @@ def grab_worker(
                 if waiting:
                     studio.log(f"已持有 {session.accelerator}，开始执行等待任务 {waiting['id']}")
                     studio._start_job_locked(waiting, session)
+                elif not studio.gpu_leases.get(session.endpoint):
+                    studio.arm_idle()
+                    studio.log(f"使用已有 {session.accelerator}，此实例需手动释放")
                 elif studio.idle_seconds <= 0:
                     studio.log(f"已持有 {session.accelerator}，设置为永不超期，不会自动释放。")
                 else:
                     studio.arm_idle()
                     studio.log(f"已持有 {session.accelerator}，空闲 {studio.idle_seconds // 60} 分钟后自动释放。")
-        if aborted and allocated:
-            release_late_session(studio, session)
+        if aborted:
+            release_late_session(studio, acquired)
     except Exception as exc:
         with studio._work:
             aborted = studio.phase in {"stopping", "idle"} or studio._grab_canceled
@@ -294,6 +279,22 @@ def legacy_job_session(studio, p: dict, cancel_check: Callable[[], bool]):
     return studio._acquire_session(candidates, poll_rounds, bool(p.get("poll_all_proxies")), cancel_check)
 
 
+def _release_endpoint(studio, endpoint: str) -> bool:
+    """Called with the release lock and an endpoint reservation, never the queue lock."""
+    released, remaining = studio.colab.release_endpoint(endpoint)
+    with studio._work:
+        studio.gpu_leases.forget(endpoint)
+        for key in [k for k in studio._remote_ref_cache if k[0] == endpoint]:
+            studio._remote_ref_cache.pop(key, None)
+        studio.active_gpu = ", ".join(remaining)
+        if not studio._running and not studio._releasing_all:
+            studio.set_phase("ready" if remaining else "idle")
+            if not remaining or not studio.gpu_leases.managed():
+                studio.cancel_idle()
+    studio.log(f"已释放算力 {endpoint}" if released else f"算力 {endpoint} 已不在持有列表")
+    return released
+
+
 def release_endpoint(studio, endpoint: str) -> bool:
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ValueError("请指定要释放的算力端点")
@@ -310,17 +311,7 @@ def release_endpoint(studio, endpoint: str) -> bool:
             studio._releasing.add(endpoint)
             studio._wake_runner_locked()
         try:
-            released, remaining = studio.colab.release_endpoint(endpoint)
-            with studio._work:
-                for k in [key for key in studio._remote_ref_cache if key[0] == endpoint]:
-                    studio._remote_ref_cache.pop(k, None)
-                studio.active_gpu = ", ".join(remaining)
-                if not studio._running and not studio._releasing_all:
-                    studio.set_phase("ready" if remaining else "idle")
-                    if not remaining:
-                        studio.cancel_idle()
-            studio.log(f"已释放算力 {endpoint}" if released else f"算力 {endpoint} 已不在持有列表")
-            return released
+            return _release_endpoint(studio, endpoint)
         finally:
             with studio._work:
                 studio._releasing.discard(endpoint)
@@ -376,20 +367,8 @@ def _finalize_cleared_queue_unlocked(
         queue_state.dispatch_job_finished(studio, pending_callbacks)
 
 
-def _begin_release_all_locked(
-    studio,
-    *,
-    idle_timer: threading.Timer | None = None,
-) -> tuple[bool, int, list[str], list[tuple[Callable[[dict], None] | None, dict]], dict]:
+def _begin_release_all_locked(studio) -> tuple[bool, int, list[str], list[tuple[Callable[[dict], None] | None, dict]], dict]:
     if studio._releasing_all or studio._closing:
-        return False, 0, [], [], {}
-    if idle_timer and (
-        idle_timer is not studio._idle_timer
-        or studio._running
-        or studio._queue
-        or studio._grabbing
-        or studio._releasing
-    ):
         return False, 0, [], [], {}
     prev_state = {
         "grab_canceled": studio._grab_canceled,
@@ -407,8 +386,6 @@ def _begin_release_all_locked(
             for jid, job in studio._running.items()
         },
     }
-    if idle_timer:
-        studio.log("空闲倒计时结束，正在释放 Colab 运行时")
     studio._releasing_all = True
     try:
         studio._grab_canceled = True
@@ -426,21 +403,6 @@ def _begin_release_all_locked(
     return True, n_cleared, to_clean, pending_callbacks, prev_state
 
 
-def begin_release_all_locked(studio, *, idle_timer: threading.Timer | None = None) -> bool:
-    started, n_cleared, to_clean, pending_callbacks, _ = _begin_release_all_locked(
-        studio, idle_timer=idle_timer
-    )
-    if not started:
-        return False
-    if to_clean:
-        queue_state.cleanup_job_refs_best_effort(studio, to_clean)
-    if n_cleared:
-        studio.log(f"已清空队列（{n_cleared} 个任务）")
-    if pending_callbacks:
-        queue_state.dispatch_job_finished(studio, pending_callbacks)
-    return True
-
-
 def finish_release_all(studio) -> None:
     try:
         studio.colab.interrupt_active()
@@ -448,6 +410,8 @@ def finish_release_all(studio) -> None:
             released = studio.colab.release_all()
         with studio._lock:
             studio._remote_ref_cache.clear()
+            for receipt in studio.gpu_leases.managed():
+                studio.gpu_leases.forget(receipt.endpoint)
             studio.active_gpu = ""
             studio.set_phase("idle")
         if released:
@@ -501,11 +465,42 @@ def _run_release_all_thread(studio) -> None:
             studio._work.notify_all()
 
 
-def release_all(studio, *, idle_timer: threading.Timer | None = None) -> None:
+def release_idle(studio, timer: threading.Timer) -> None:
+    """Release only confirmed allocations, with no queue clearing or account-wide interruption."""
+    with studio._release_lock:
+        with studio._work:
+            if (timer is not studio._idle_timer or studio._closing or studio._releasing_all or studio._releasing
+                    or studio._running or studio._queue or studio._grabbing):
+                return
+            studio.cancel_idle()
+            owned = studio.gpu_leases.managed()
+            if not owned:
+                return
+            studio._releasing.update(item.endpoint for item in owned)
+            studio._wake_runner_locked()
+        try:
+            for receipt in owned:
+                endpoint = receipt.endpoint
+                with studio._work:
+                    if (studio.gpu_leases.get(endpoint) != receipt or studio._closing or studio._queue
+                            or studio._running or studio._grabbing or studio._releasing_all):
+                        break
+                try:
+                    _release_endpoint(studio, endpoint)
+                except Exception as exc:
+                    studio.log(f"空闲释放 {endpoint} 失败：{exc}")
+        finally:
+            with studio._work:
+                studio._releasing.difference_update(item.endpoint for item in owned)
+                if not (studio._queue or studio._running or studio._grabbing or studio._releasing_all):
+                    studio.arm_idle()
+                studio._wake_runner_locked()
+    studio.notify_state_changed()
+
+
+def release_all(studio) -> None:
     with studio._work:
-        started, n_cleared, to_clean, pending_callbacks, _ = _begin_release_all_locked(
-            studio, idle_timer=idle_timer
-        )
+        started, n_cleared, to_clean, pending_callbacks, _ = _begin_release_all_locked(studio)
         if not started:
             return
     try:

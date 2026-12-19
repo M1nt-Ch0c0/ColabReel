@@ -15,6 +15,7 @@ import requests
 
 from colab_cli.client import Accelerator, AssignmentVariant, ColabRequestError, ListedAssignment, RuntimeProxyInfo, Shape
 from colab_cli.state import SessionState
+from draw_studio.generation.gpu_leases import Acquisition
 from draw_studio.colab import client as cb
 from draw_studio.colab import jupyter_transport as jt
 from draw_studio.colab import worker
@@ -569,6 +570,7 @@ def test_studio_grab_503_preserves_held_gpu_and_rearms_idle_timer(tmp_path):
 
     studio = Studio(tmp_path, {}, backend, Store(tmp_path / "out", log), log, 600)
     studio.active_gpu = "L4 (HIGH_RAM)"
+    studio.gpu_leases.record(Acquisition(held_l4, True, 0))
     studio.set_idle_minutes(15)
     prev_timer = studio._idle_timer
     assert prev_timer is not None

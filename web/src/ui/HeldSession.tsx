@@ -21,6 +21,9 @@ export function HeldSession({ session, selected, onSelect }: {
   const queued = st?.queue.find(j => j.runtime_endpoint === endpoint)
   const connecting = st?.phase === 'starting' && (!st.current || st.running.some(j => !j.runtime_endpoint))
   const releasing = pending || st?.releasing_endpoints.includes(endpoint) || st?.phase === 'stopping'
+  const ownership = st?.managed_endpoints?.includes(endpoint)
+    ? st.idle_minutes ? '按空闲设置释放' : '一直持有'
+    : '需手动释放'
   const state = releasing ? '释放中' : job ? `运行中 · ${job.id}` : queued ? `已排队 · ${queued.id}` : connecting ? '正在连接算力' : '空闲'
   const release = async () => {
     if (!await ask({ title: `释放 ${endpoint}？`, body: '此实例将关闭，已加载的模型会从显存中移除。', ok: '释放此卡', danger: true })) return
@@ -35,7 +38,7 @@ export function HeldSession({ session, selected, onSelect }: {
   }
   const details = <span className="gpu-main">
     <b>{gpu} <span className="dim">{shape}</span></b>
-    <small title={name}>{name}</small>
+    <small title={name}>{name} · {ownership}</small>
     <small className="sess-endpoint">{endpoint}</small>
     <span className="sess-state">{state}</span>
   </span>

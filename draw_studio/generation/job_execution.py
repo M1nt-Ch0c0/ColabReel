@@ -133,6 +133,8 @@ def start_job_locked(studio, job: dict, session: SessionState | None = None, err
         "started_at": job.get("started_at"),
         "runtime_endpoint": job.get("runtime_endpoint"),
         "runtime_gpu": job.get("runtime_gpu"),
+        "runtime_ownership": job.get("runtime_ownership"),
+        "allocation_id": job.get("allocation_id"),
     }
     prev_phase = studio.phase
     prev_error = studio.error
@@ -145,7 +147,7 @@ def start_job_locked(studio, job: dict, session: SessionState | None = None, err
         raise RuntimeError(f"任务 {job.get('id')} 不在队列中")
     del studio._queue[prev_index]
     if session:
-        job.update(runtime_endpoint=session.endpoint, runtime_gpu=session.accelerator)
+        job.update(studio.gpu_leases.binding(session))
     job.update(status="running", stage="provisioning", started_at=int(time.time()))
     studio._running[job["id"]] = job
     studio.cancel_idle()
@@ -533,21 +535,27 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
                 studio._save_state_locked()
 
         set_stage(studio, job, "provisioning")
+        acquired = None
         if queue_state.held_only(p):
             if not session:
                 raise RuntimeError(routing_error or "当前没有已持有的 GPU")
         else:
-            session = allocation.legacy_job_session(studio, p, canceled)
+            acquired = allocation.legacy_job_session(studio, p, canceled)
+            session = acquired.session
         with studio._work:
+            if acquired and acquired.epoch != studio.gpu_leases.epoch:
+                raise JobCanceled("算力账号已变更")
+            if acquired and not job.get("release_all"):
+                studio.gpu_leases.record(acquired)
             if not job.get("runtime_endpoint"):
-                job.update(runtime_endpoint=session.endpoint, runtime_gpu=session.accelerator)
+                job.update(studio.gpu_leases.binding(session))
                 studio._save_state_locked()
                 studio._wake_runner_locked()
             if not job.get("release_all"):
                 studio.active_gpu = f"{session.accelerator} ({session.machine_shape})"
         if canceled():
-            if job.get("release_all") and not queue_state.held_only(p):
-                allocation.release_late_session(studio, session)
+            if job.get("release_all") and acquired:
+                allocation.release_late_session(studio, acquired)
             raise JobCanceled("任务已取消")
 
         set_stage(studio, job, "uploading")

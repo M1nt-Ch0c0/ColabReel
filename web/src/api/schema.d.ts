@@ -4708,6 +4708,13 @@ export interface components {
             retryable: boolean;
             /** Retried As */
             retried_as: string | null;
+            /**
+             * Runtime Ownership
+             * @enum {string}
+             */
+            runtime_ownership?: "managed" | "borrowed";
+            /** Allocation Id */
+            allocation_id?: string;
             /** Task Id */
             task_id?: string;
             /** Attempt Number */
@@ -5644,6 +5651,8 @@ export interface components {
             error_id: string | null;
             /** Active Gpu */
             active_gpu: string;
+            /** Managed Endpoints */
+            managed_endpoints?: string[];
             /** Idle Minutes */
             idle_minutes: number;
             /** Idle Deadline */

@@ -120,6 +120,7 @@ def serialize_job(job: dict) -> dict:
     out = {
         "id": job["id"],
         **JobAttempt.restore(job).fields(),
+        **{k: job[k] for k in ("runtime_ownership", "allocation_id") if job.get(k)},
         "payload": job["payload"],
         "runtime_endpoint": job.get("runtime_endpoint", ""),
         "runtime_gpu": job.get("runtime_gpu", ""),
@@ -175,7 +176,7 @@ def dispatch_job_finished(studio, notifications: list[tuple[Callable[[dict], Non
     work_cond = getattr(studio, "_work", None)
     is_owned = getattr(work_cond, "_is_owned", None)
     if callable(is_owned) and is_owned():
-        # Reentrant outer caller (e.g. allocation.begin_release_all_locked) still holds studio._work.
+        # Reentrant outer caller still holds studio._work.
         # Defer to a tracked thread that waits for lock release before firing callbacks unlocked.
         def _deferred() -> None:
             try:
@@ -395,6 +396,7 @@ def job_public(job: dict | None) -> dict | None:
     out = {
         "id": job["id"],
         **JobAttempt.restore(job).fields(),
+        **{k: job[k] for k in ("runtime_ownership", "allocation_id") if job.get(k)},
         "status": job.get("status", "error"),
         "mode": p.get("mode", "image"),
         "engine": p.get("engine", "diffusers"),
@@ -1557,6 +1559,7 @@ def snapshot(studio) -> dict:
             "error": redact_secrets(str(studio.error or "")),
             "error_id": studio._error_id if studio.phase == "error" else None,
             "active_gpu": studio.active_gpu,
+            "managed_endpoints": sorted(a.endpoint for a in studio.gpu_leases.managed()),
             "grab": dict(studio._grab_progress) if studio._grab_progress is not None else None,
             "idle_minutes": 0 if studio.idle_seconds <= 0 else studio.idle_seconds // 60,
             "idle_deadline": int(studio.idle_deadline) if studio.idle_deadline else None,

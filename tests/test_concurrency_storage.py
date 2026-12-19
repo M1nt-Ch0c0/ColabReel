@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from PIL import Image
 from starlette.requests import ClientDisconnect, Request
 
+from draw_studio.generation.gpu_leases import Acquisition
 from draw_studio.api import core as api_core, workflows as workflow_api
 from draw_studio.errors import JobCanceled, StateConflict
 from draw_studio.gallery import META_KEEP, Store, _parse_trash_days
@@ -1785,6 +1786,7 @@ def test_w2a_p1_10_grab_thread_start_failure_restores_phase_plan_and_allows_retr
     colab = _StubColab()
     studio = Studio(tmp_path, {}, colab, store, log, 600)
     studio.active_gpu = "A100 (HIGH_RAM)"
+    studio.gpu_leases.record(Acquisition(SimpleNamespace(endpoint="ep-a", accelerator="A100"), True, 0))
     studio.set_phase("ready")
     studio.arm_idle()
     orig_plan = {"gpu_pool": ["H100"], "poll_rounds": 1, "poll_all_proxies": False}

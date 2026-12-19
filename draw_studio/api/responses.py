@@ -92,6 +92,8 @@ class QueueJob(OpenRecord):
     error: str
     retryable: bool
     retried_as: str | None
+    runtime_ownership: NotRequired[Literal["managed", "borrowed"]]
+    allocation_id: NotRequired[str]
     task_id: NotRequired[str]
     attempt_number: NotRequired[int]
     retry_of: NotRequired[str]
@@ -728,6 +730,7 @@ class StudioStatus(Queue):
     error: str
     error_id: str | None
     active_gpu: str
+    managed_endpoints: NotRequired[list[str]]
     idle_minutes: int
     idle_deadline: int | None
     logs: list[str]

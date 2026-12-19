@@ -1558,7 +1558,7 @@ class ColabBackend:
                                 on_route_selected(slot_route)
                         if callable(commit_fn):
                             commit_fn()
-                        if on_allocated:
+                        if on_allocated and s.endpoint not in by_ep:
                             on_allocated()
                         self._remember_session_in_status_cache(s, expected_generation=assign_gen)
                         self.log(f"Colab {cand_key} 已就绪（{p_label + ' · ' if p_label else ''}{s.endpoint}）")

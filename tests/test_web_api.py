@@ -25,6 +25,7 @@ from PIL import Image
 ROOT = Path(sys.argv[1]).resolve() if __name__ == "__main__" and len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app import create_app
+from draw_studio.generation.gpu_leases import Acquisition
 from draw_studio.api import workflows as workflow_api
 from draw_studio.colab.client import ColabBackend
 from draw_studio.proxy import ProxyProfiles
@@ -1266,7 +1267,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(studio.recover()["queued"], 1)
         uploads = {}
         session = SimpleNamespace(endpoint="ep-a100", accelerator="A100", machine_shape="test")
-        with patch.object(studio, "_acquire_session", return_value=session), \
+        with patch.object(studio, "_acquire_session", return_value=Acquisition(session, False, 0)), \
              patch.object(self.s.colab, "upload_file", side_effect=lambda s, p, dest: uploads.update({dest: p.read_bytes()})), \
              patch.object(self.s.colab, "execute_code"), \
              patch.object(self.s.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(png((700, 700), "red"))):
@@ -1366,7 +1367,7 @@ class WebTests(unittest.TestCase):
             elif remote == "content/reference_video.mp4":
                 uploads.append(path.read_bytes())
         session = SimpleNamespace(endpoint="ep-a100", accelerator="A100", machine_shape="HIGH_RAM")
-        with patch.object(studio, "_acquire_session", return_value=session), \
+        with patch.object(studio, "_acquire_session", return_value=Acquisition(session, False, 0)), \
              patch.object(self.s.colab, "upload_file", side_effect=capture), patch.object(self.s.colab, "execute_code"), \
              patch.object(self.s.colab, "download_file", side_effect=lambda s, r, p: p.write_bytes(source.read_bytes()) if r.endswith(".mp4") else None):
             studio._run_loop()

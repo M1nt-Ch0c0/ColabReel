@@ -347,6 +347,7 @@ def colab_complete(body: OAuthCompleteInput, s: State) -> responses.ColabStatus:
     except Exception as exc:
         s.log(f"Google Colab 授权异常 ({type(exc).__name__})")
         raise HTTPException(400, "Colab 授权失败，请重新获取授权链接后重试") from exc
+    s.studio.reset_gpu_ownership()
     s.studio.resume_queue()
     s.publish_studio()
     return report
@@ -355,6 +356,7 @@ def colab_complete(body: OAuthCompleteInput, s: State) -> responses.ColabStatus:
 @router.post("/colab/auth/logout")
 def colab_logout(s: State) -> responses.Ok:
     s.colab.logout()
+    s.studio.reset_gpu_ownership()
     s.publish_studio()
     return {"ok": True}
 

@@ -596,7 +596,10 @@ def test_grab_and_hold_forever() -> None:
     except ValueError:
         pass
 
+    from draw_studio.generation.gpu_leases import Acquisition
+
     class Sess:
+        endpoint = "ep-allocated"
         accelerator = "A100"
         machine_shape = "HIGH_RAM"
 
@@ -606,6 +609,7 @@ def test_grab_and_hold_forever() -> None:
 
         def ensure_session(self, **kw):
             self.calls.append(kw)
+            kw["on_allocated"]()
             return Sess()
 
         def invalidate_status(self):
@@ -650,6 +654,7 @@ def test_grab_and_hold_forever() -> None:
             shutil.copytree(tmp / "out", tmp2 / "out")
             st2 = Studio(tmp2, {}, GrabColab(), Store(tmp2 / "out", LogBuffer()), LogBuffer(), 600)
             st2.active_gpu = "A100 (HIGH_RAM)"
+            st2.gpu_leases.record(Acquisition(Sess(), True, 0))
             st2.arm_idle()
             assert st2._idle_timer is not None
             st2.recover()
@@ -676,6 +681,8 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
     from draw_studio.logs import LogBuffer
     from draw_studio.gallery import Store
 
+    from draw_studio.generation.gpu_leases import Acquisition
+
     class Sess:
         endpoint = "ep-late"
         accelerator = "H100"
@@ -690,6 +697,7 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
         def ensure_session(self, **_kw):
             self.started.set()
             assert self.cont.wait(2)
+            _kw["on_allocated"]()
             return Sess()
 
         def discard_acquired_session(self, session):
@@ -716,6 +724,7 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
         blocking = BlockingColab()
         st = Studio(tmp, {}, blocking, Store(tmp / "out", LogBuffer()), LogBuffer(), 600)
         st.active_gpu = "A100 (HIGH_RAM)"
+        st.gpu_leases.record(Acquisition(Sess(), True, 0))
         assert st.set_idle_minutes(10) == 10
         assert st._idle_timer is not None
         st.grab_card(["H100"], 1, False)
@@ -732,6 +741,7 @@ def test_grab_cancels_idle_and_releases_late_runtime() -> None:
 
         failed = Studio(tmp, {}, FailColab(), Store(tmp / "out", LogBuffer()), LogBuffer(), 600)
         failed.active_gpu = "A100 (HIGH_RAM)"
+        failed.gpu_leases.record(Acquisition(Sess(), True, 0))
         failed.set_idle_minutes(12)
         previous = failed._idle_timer
         assert previous is not None

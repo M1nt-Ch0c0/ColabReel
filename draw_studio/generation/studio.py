@@ -21,6 +21,7 @@ from . import allocation, job_execution, preferences, prompt_service, queue_stat
 from .allocation import SESSION_NAME
 from .job_execution import h3_progress as _h3_progress
 from .job_identity import JobAttempt
+from .gpu_leases import GpuLeases
 from .parameters import normalize_idle_minutes
 from .prompt_service import minor_sexual_request as _minor_sexual_request
 from .queue_state import can_retry as _can_retry, held_only as _held_only, opt_str_id as _opt_str_id
@@ -55,6 +56,7 @@ class Studio:
         self._work = threading.Condition(self._lock)
         self._schedule_revision = 0
         self._release_lock = threading.Lock()
+        self.gpu_leases = GpuLeases()
         self._releasing: set[str] = set()
         self._releasing_all = False
         self._release_threads: set[threading.Thread] = set()
@@ -409,15 +411,21 @@ class Studio:
                 self._idle_timer = None
             self.idle_deadline = 0.0
 
+    def reset_gpu_ownership(self) -> None:
+        with self._work:
+            self.gpu_leases.reset()
+            self.cancel_idle()
+            self._wake_runner_locked()
+
     def arm_idle(self) -> None:
         with self._lock:
             self.cancel_idle()
-            if self._closing or self.idle_seconds <= 0:
+            if self._closing or self.idle_seconds <= 0 or not self.gpu_leases.managed():
                 return
             sec = max(120, self.idle_seconds)
 
             def fire() -> None:
-                self.release_all(idle_timer=timer)
+                allocation.release_idle(self, timer)
 
             timer = threading.Timer(sec, fire)
             timer.daemon = True
@@ -765,7 +773,6 @@ class Studio:
         *,
         prefer_held: bool = False,
         allocate_new: bool = False,
-        on_allocated=None,
     ):
         return allocation.acquire_session(
             self,
@@ -775,7 +782,6 @@ class Studio:
             cancel_check=cancel_check,
             prefer_held=prefer_held,
             allocate_new=allocate_new,
-            on_allocated=on_allocated,
         )
 
     def _record_grab_attempt(self, gpu: str, round_number: int, route: str) -> None:
@@ -812,8 +818,8 @@ class Studio:
             self.notify_state_changed()
         return started
 
-    def release_all(self, *, idle_timer: threading.Timer | None = None) -> None:
-        allocation.release_all(self, idle_timer=idle_timer)
+    def release_all(self) -> None:
+        allocation.release_all(self)
         self.notify_state_changed()
 
     def _run_loop(self) -> None:
