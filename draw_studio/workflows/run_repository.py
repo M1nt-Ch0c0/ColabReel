@@ -494,6 +494,38 @@ def apply_step_output_patch(
     return stamped
 
 
+def reconcile_saved_results(run: dict, graph: WorkflowGraph | None = None) -> bool:
+    """An older writer can edit either side of a versioned result during rollback."""
+    states = run.get("step_states") or {}
+    completed = {
+        step["id"]: step for step in (run.get("workflow") or {}).get("steps") or ()
+        if (state := states.get(step["id"], {})).get("status") == "done"
+        and (state.get("input_version") or state.get("output_version"))
+    }
+    if not completed:
+        return False
+    graph = graph or WorkflowGraph(run["workflow"]["steps"])
+    edited = set()
+    for sid in completed:
+        state = states[sid]
+        if state.get("output_version") and not state.get("pending_adoptions"):
+            actual = content_version(state.get("output") or {})
+            if state["output_version"] != actual:
+                state.update(output_version=actual, output_source="edited")
+                edited.add(sid)
+    if edited:
+        invalidate(run, graph, edited, consumers_only=True)
+    # Absence of a version means a legacy record. Preserve its original state.
+    drifted = {
+        sid for sid, step in completed.items()
+        if states[sid].get("status") == "done" and states[sid].get("input_version")
+        and states[sid]["input_version"] != input_version(run, step, graph)
+    }
+    if drifted:
+        invalidate(run, graph, drifted)
+    return bool(edited or drifted)
+
+
 def plan_run_start(
     run: dict[str, Any],
     *,
@@ -509,15 +541,7 @@ def plan_run_start(
     graph = WorkflowGraph(list(steps.values()))
     graph.validate()
     states = run["step_states"]
-    # A compatible older writer can edit a newer checkpoint without issuing
-    # invalidations. Missing versions denote legacy records, not a forced retry.
-    drifted = {
-        sid for sid, step in steps.items()
-        if states[sid].get("status") == "done" and states[sid].get("input_version")
-        and states[sid]["input_version"] != input_version(run, step, graph)
-    }
-    if drifted:
-        invalidate(run, graph, drifted)
+    reconcile_saved_results(run, graph)
     finished = {
         sid
         for sid, step in steps.items()
@@ -984,7 +1008,8 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
         run = repo.read_run(d.name)
         if not run:
             continue
-        if run.get("status") == "running":
+        interrupted = run.get("status") == "running"
+        if interrupted:
             run["status"] = "paused"
             run["current_step_id"] = None
             run["paused_step_id"] = ""
@@ -993,6 +1018,7 @@ def recover_interrupted_runs(repo: RunRepository, write_fn: Callable[[dict[str, 
             for sid, state in run.get("step_states", {}).items():
                 if state.get("status") == "running":
                     run["step_states"][sid] = resume_step(state)
+        if reconcile_saved_results(run) or interrupted:
             write_fn(run)
         elif run.get("status") == "paused":
             paused[run["id"]] = (repo.run_file(run["id"]).stat().st_mtime_ns, run_summary(run))

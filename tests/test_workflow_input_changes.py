@@ -310,3 +310,36 @@ def test_incomplete_shot_list_never_becomes_an_adoptable_review():
     refresh_reviews(run)
     assert run["step_states"]["script"]["stale"]
     assert not run["step_states"]["script"].get("review_version")
+
+
+@pytest.mark.parametrize("change", ["topic", "output", "unchanged"])
+def test_startup_reconciles_older_writer_before_first_review_or_execution(tmp_path, change):
+    from draw_studio.workflows.execution_inputs import content_version
+
+    engine = WorkflowEngine(tmp_path, None, None, lambda _: None)
+    rid = engine.create_run({"topic": "old", "workflow": {"name": "Rollback", "steps": [
+        node("script", "llm_script"), node("read", "llm_script", instruction="{{script}}"), node("other"),
+    ]}})["id"]
+    engine.update_step_output(rid, "script", {"scenes": [{"title": "arrive", "keyframe_prompt": "dawn"}]})
+    engine.update_step_output(rid, "read", {"text": "old downstream"})
+    engine.update_step_output(rid, "other", {"asset_files": []})
+    disk = engine._repo.read_run(rid)
+    disk["status"] = "done"
+    if change == "topic":
+        disk["topic"] = "a new idea"
+    if change == "output":
+        disk["step_states"]["script"]["output"]["scenes"][0]["keyframe_prompt"] = "night"
+    engine._repo.write_run(disk)
+
+    reopened = WorkflowEngine(tmp_path, None, None, lambda _: None)
+    run = reopened.get_run(rid)
+    assert affected(run) == {"topic": {"script", "read"}, "output": {"read"}, "unchanged": set()}[change]
+    assert run["status"] == ("done" if change == "unchanged" else "paused")
+    state = run["step_states"]["script"]
+    assert state["output_version"] == content_version(state["output"])
+    assert bool(state.get("review_version")) == (change == "topic")
+    if change != "unchanged":
+        assert run["step_states"]["read"]["invalidated_by"] == ["script"]
+    assert run["step_states"]["other"] == disk["step_states"]["other"]
+    again = WorkflowEngine(tmp_path, None, None, lambda _: None)
+    assert again.get_run(rid) == run
