@@ -5,7 +5,6 @@ import { assistantComposerScope, useStore } from '../../../store/store'
 import { AGENT_COPY as C, errorCopy } from '../agentCopy'
 import type { PendingAction } from '../SessionHistoryDrawer'
 import { useAgentSessions } from '../useAgentSessions'
-import { useComposerBridge } from '../useComposerBridge'
 import { normalizeExchangeEditorOutcome } from './agentHistory'
 import type { AgentAction } from './agentReducer'
 import type { AgentBinding, AgentTab, DetachedTurn, PreviewState } from './agentTypes'
@@ -45,7 +44,7 @@ export interface AgentSessionScopeState {
  * Top-of-component session state holder. Keeps `activeKey` and `resolvedScope` available
  * for downstream hooks (images, ops, scroll, timeline, turn) without circular mutable refs.
  */
-export function useAgentSessionScope(scopeKey: string, connected: boolean, workspace?: 'image' | 'video'): AgentSessionScopeState {
+export function useAgentSessionScope(scopeKey: string): AgentSessionScopeState {
   const sessionsHook = useAgentSessions(scopeKey)
   const [activeKey, setActiveKey] = useState(scopeKey)
   const [resolvedScope, setResolvedScope] = useState('')
@@ -76,8 +75,6 @@ export function useAgentSessionScope(scopeKey: string, connected: boolean, works
       openAfterScope.current = { scope: runId, key: activeKeyRef.current }
     }
   }, [])
-
-  useComposerBridge(connected && resolvedScope === scopeKey ? activeKey : '', workspace)
 
   return {
     sessionsHook,

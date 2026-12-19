@@ -175,15 +175,26 @@ export function useDraftWorkflow(
   },
 ) {
   const data = useStore(s => s.wfData)!
+  const storeDraft = useStore(s => s.wfDraft)
+  const updateWfDraft = useStore(s => s.updateWfDraft)
   const loadWf = useStore(s => s.loadWf)
   const toast = useStore(s => s.toast)
 
-  const [wf, setWf] = useState(() => normalizeWorkflowDef(tpl))
+  const [requestId] = useState(() => opts?.initialDraftId || useStore.getState().wfDraft?.draftId || newRequestId())
+  const [fallbackWf, setFallbackWf] = useState(() => {
+    const cur = useStore.getState().wfDraft
+    return cur && cur.draftId === (opts?.initialDraftId || cur.draftId) ? cur.workflow : normalizeWorkflowDef(tpl)
+  })
+  const [fallbackTopic, setFallbackTopic] = useState(() => {
+    const cur = useStore.getState().wfDraft
+    return cur && cur.draftId === (opts?.initialDraftId || cur.draftId) ? cur.topic : (tpl.default_topic || '')
+  })
   const [files, setFiles] = useState<Record<string, File[]>>({})
-  const [requestId] = useState(() => opts?.initialDraftId || newRequestId())
-  const [topic, setTopicState] = useState(tpl.default_topic || '')
   const [pending, setPending] = useState<'save' | 'run' | null>(null)
   const [localEditSequence, setLocalEditSequence] = useState(0)
+
+  const wf = storeDraft?.draftId === requestId ? storeDraft.workflow : fallbackWf
+  const topic = storeDraft?.draftId === requestId ? storeDraft.topic : fallbackTopic
 
   const mountedRef = useRef(true)
   const dirtyInlineRef = useRef(false)
@@ -216,13 +227,23 @@ export function useDraftWorkflow(
   }, [])
 
   const updateWorkflow = useCallback((updater: WorkflowUpdate) => {
-    setWf(prev => {
-      const next = updater(prev)
-      if (next !== prev) wfRef.current = next
-      return next
-    })
+    const cur = useStore.getState().wfDraft
+    if (cur && cur.draftId === requestId) {
+      const next = updater(cur.workflow)
+      if (next !== cur.workflow) {
+        wfRef.current = next
+        setFallbackWf(next)
+        updateWfDraft(prev => (prev && prev.draftId === requestId ? { ...prev, workflow: next } : prev))
+      }
+    } else {
+      setFallbackWf(prev => {
+        const next = updater(prev)
+        if (next !== prev) wfRef.current = next
+        return next
+      })
+    }
     bumpLocalEditSeq()
-  }, [bumpLocalEditSeq])
+  }, [bumpLocalEditSeq, requestId, updateWfDraft])
 
   const updateStep = useCallback((id: string, updater: StepUpdate) => {
     updateWorkflow(prev => {
@@ -239,9 +260,10 @@ export function useDraftWorkflow(
 
   const setTopic = useCallback((next: string) => {
     topicRef.current = next
-    setTopicState(next)
+    setFallbackTopic(next)
+    updateWfDraft(prev => (prev && prev.draftId === requestId ? { ...prev, topic: next } : prev))
     bumpLocalEditSeq()
-  }, [bumpLocalEditSeq])
+  }, [bumpLocalEditSeq, requestId, updateWfDraft])
 
   const local = useCallback((id: string): DraftFiles => ({
     files: files[id] || [],
@@ -552,8 +574,13 @@ export function useDraftWorkflow(
       })
       wfRef.current = normalizedWf
       topicRef.current = next.topic
-      setWf(normalizedWf)
-      setTopicState(next.topic)
+      setFallbackWf(normalizedWf)
+      setFallbackTopic(next.topic)
+      updateWfDraft(prev => (
+        prev && prev.draftId === requestId
+          ? { ...prev, workflow: normalizedWf, topic: next.topic }
+          : prev
+      ))
       const nextSeq = bumpLocalEditSeq()
       return {
         editor: normalizedEditor,

@@ -17,6 +17,8 @@ import { CleanupSheet, CompareSheet, LibrarySheet, Lightbox, PickerSheet, TrashS
 import { SettingsSheet } from './features/settings/Settings'
 import { LogsSheet } from './features/console/Logs'
 import { WorkflowWorkspace } from './features/workflow/Workflow'
+import { RootWorkflowAgent } from './features/workflow/RootWorkflowAgent'
+import { useComposerBridge } from './features/workflow/useComposerBridge'
 import { forgetSseWorkflowRun, rememberSseWorkflowRun } from './features/workflow/workspace/useRunSaveQueue'
 import { Login } from './features/login/Login'
 import { api, redirectToLoginOn401, registerUnauthorizedHandler } from './api/client'
@@ -52,6 +54,7 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   const sheet = useStore(s => s.sheet)
   const logsOpen = useStore(s => s.logsOpen)
   const libOpen = useStore(s => s.libraryOpen)
+  const assistantOpen = useStore(s => s.assistantOpen)
   const roundsReady = useStore(s => s.roundsRev >= 0)
 
   useEffect(() => { void boot() }, [boot])
@@ -100,7 +103,8 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
     if (s.wfData) void s.loadWf()
   }, booted)
 
-  useResizablePanelsSync(ws, libOpen)
+  useComposerBridge(booted && ws !== 'workflow' ? ws : undefined)
+  useResizablePanelsSync(ws, libOpen, assistantOpen)
   useShortcuts()
   usePasteUpload()
 
@@ -110,7 +114,7 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
   return (
     <div className="app">
       <Topbar />
-      <AnimatePresence mode="wait" initial={false}>
+      <AnimatePresence mode="wait" initial={false} onExitComplete={syncSavedPanelWidths}>
         <motion.main key={ws === 'workflow' ? 'wf' : 'studio'} className={cx('workspace', ws === 'workflow' && 'is-wf')}
           initial={reduce ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={reduce ? instant : { duration: 0.12 }}>
           {ws === 'workflow' ? <WorkflowWorkspace /> : (
@@ -131,6 +135,7 @@ function Studio({ monitorEndpoint }: { monitorEndpoint: string | null }) {
           )}
         </motion.main>
       </AnimatePresence>
+      <RootWorkflowAgent />
       <AnimatePresence>
         {logsOpen && <LogsSheet key="logs" />}
       </AnimatePresence>

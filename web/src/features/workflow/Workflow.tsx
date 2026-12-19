@@ -36,7 +36,7 @@ export function WorkflowWorkspace() {
         onOpen={nav.openTpl}
         openRun={nav.openRun}
       />
-      <div className="wf-main" key={run?.id ?? nav.draft?.id ?? 'start'}>
+      <div className="wf-main" key={run?.id ?? nav.draftId ?? 'start'}>
         {!data || nav.loadingInitialRun ? (
           <div className="empty"><span className="spinner" /></div>
         ) : run ? (

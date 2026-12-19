@@ -202,9 +202,36 @@ async function checkClient() {
       return turn.operations[0].operation_id
     }
     const operationId = await stageOperation(request_id)
-    const lastTurn = (await api.wf.conversation(run.id)).exchanges.at(-1)
+    const lastTurn = (await api.wf.conversation(run.id, { sync: false })).exchanges.at(-1)
     assert.deepEqual(lastTurn.operation_ids, [operationId])
     assert.equal(lastTurn.operation_id, operationId)
+    const syncRes = await api.wf.syncSession(run.id)
+    assert.equal(typeof syncRes.synced, 'boolean')
+    assert.ok(['synced', 'up_to_date', 'skipped_busy', 'unsupported', 'disconnected', 'not_found', 'epoch_reset'].includes(syncRes.status))
+    const stageRev = randomUUID().replaceAll('-', '')
+    const stageComposerRes = await api.wf.syncStageComposer({
+      client: randomUUID().replaceAll('-', ''),
+      workspace: 'image',
+      revision: stageRev,
+      claim: true,
+      composer: {
+        mode: 'image',
+        revision: stageRev,
+        prompt: 'Harbour stage sync',
+        idea: '',
+        negative: '',
+        width: 768,
+        height: 1152,
+        steps: 30,
+        cfg: 5,
+        seed: -1,
+        count: 1,
+        loras: [],
+        has_image: false,
+      },
+    })
+    assert.equal(!!stageComposerRes.needs_snapshot, false)
+    assert.equal(!!stageComposerRes.conflict, false)
     assert.equal((await api.wf.cancel(run.id)).run.status, 'draft')
     await api.wf.cancelOperation(operationId)
     await api.wf.deleteRun(run.id)

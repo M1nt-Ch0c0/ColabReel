@@ -51,6 +51,7 @@ export type AgentAction =
       revision?: string | null
       pendingQuestion?: AgentQuestionBatch | null
       fromReset?: boolean
+      preserveActiveTurn?: boolean
     }
   | {
       type: 'RECONCILE_TURN_TERMINAL'
@@ -293,6 +294,11 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
       const serverIsTerminal = incoming.state !== 'working'
       // Never regress a locally settled exchange back to 'working' on out-of-order SSE frames.
       if (own && own.state !== 'working' && !serverIsTerminal) return state
+      const ownIsHostDisconnectStub = !!own
+        && own.state === 'error'
+        && (own.error_code === 'host_disconnected' || own.error?.code === 'host_disconnected')
+      const incomingStillHostDisconnect = incoming.state === 'error'
+        && (incoming.error_code === 'host_disconnected' || !incoming.error_code)
       const locallyRecovered = own?.editor_saved === true && own.editor === null && !!own.applied
       const baseMerged = normalizeExchangeEditorOutcome({
         ...incoming,
@@ -314,15 +320,22 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
         applied: own?.applied,
         action: own?.action,
         editorToken: own?.editorToken,
-        error: own?.error && incoming.state === 'error'
-          ? { ...own.error, code: own.error.code ?? incoming.error_code ?? undefined, reason: own.error.reason ?? incoming.error_reason ?? undefined }
+        error: own?.error && incoming.state === 'error' && (!ownIsHostDisconnectStub || incomingStillHostDisconnect)
+          ? {
+              ...own.error,
+              code: incoming.error_code ?? own.error.code ?? undefined,
+              reason: incoming.error_reason ?? own.error.reason ?? undefined,
+            }
           : undefined,
         dismissedProposalIds: own?.dismissedProposalIds,
       }, own?.staleDismissed)
 
       const nextRow = own?.state === 'stale' && !own.staleDismissed && incoming.state === 'done'
         ? { ...baseMerged, state: 'stale' as const }
-        : own?.state === 'error' && own.error && (incoming.state === 'error' || (incoming.state === 'done' && (incoming.editor_saved === false || !!incoming.editor_error_code)))
+        : own?.state === 'error' && own.error && !ownIsHostDisconnectStub && (
+            incoming.state === 'error'
+            || (incoming.state === 'done' && (incoming.editor_saved === false || !!incoming.editor_error_code))
+          )
           ? { ...baseMerged, state: 'error' as const, error: own.error }
           : baseMerged
 
@@ -353,6 +366,8 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
     }
 
     case 'MERGE_TIMELINE': {
+      const preserveActiveTurn = !!action.preserveActiveTurn && !action.fromReset
+        && (state.turn.phase === 'preparing' || state.turn.phase === 'streaming')
       const activeStreamingTurnId = state.turn.phase === 'preparing'
         ? state.turn.turnId
         : (!action.fromReset && state.turn.phase === 'streaming')
@@ -369,7 +384,7 @@ export function agentReducer(state: AgentConversationState, action: AgentAction)
       })
       const nextRev = action.revision ?? state.timelineRevision
       const stillWorking = nextExchanges.some(row => row.state === 'working')
-      const nextTurn = (
+      const nextTurn = !preserveActiveTurn && (
         state.turn.phase === 'streaming'
         || state.turn.phase === 'stopping'
         || state.turn.phase === 'reconciling'

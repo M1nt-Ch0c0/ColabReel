@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from 'react'
 import { api, registerPromptChatHandler } from '../../../api/client'
-import { useStudioEvent, useStudioReset } from '../../../api/events'
+import { useStudioEvent, useStudioReset, type ExchangeSsePayload } from '../../../api/events'
 import type { AgentSession, Operation, SavedAgentExchange } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
@@ -18,12 +18,46 @@ import {
 
 export { reconcileDetachedOutcome, reconcileTerminalExchange }
 
+export interface TimelineLoadOptions {
+  fromReset?: boolean
+  skipSyncKick?: boolean
+  fromSynced?: boolean
+}
+
+export interface SyncedExchangePlan {
+  reloadTimeline: boolean
+  skipSyncKick: boolean
+  invalidateInitialized: boolean
+  markUnread: boolean
+  markPreviewNewReply: boolean
+  refreshWorkspace: boolean
+  reloadSessions: boolean
+}
+
+export function planSyncedExchangeReaction(
+  payload: Extract<ExchangeSsePayload, { phase: 'synced' }>,
+  shown: { open: boolean; tab: string; drawerOpen: boolean; preview: boolean },
+): SyncedExchangePlan {
+  const hasChanges = (payload.added_count ?? 0) > 0 || (payload.upgraded_ids?.length ?? 0) > 0
+  const viewingLiveChat = shown.open && shown.tab === 'chat' && !shown.preview
+  return {
+    reloadTimeline: viewingLiveChat,
+    skipSyncKick: viewingLiveChat,
+    invalidateInitialized: !viewingLiveChat,
+    markUnread: !viewingLiveChat && hasChanges,
+    markPreviewNewReply: !viewingLiveChat && shown.preview && hasChanges,
+    refreshWorkspace: !viewingLiveChat && hasChanges,
+    reloadSessions: shown.drawerOpen,
+  }
+}
+
 interface UseAgentTimelineArgs {
   scopeKey: string
   activeKey: string
   activeKeyRef: RefObject<string>
   resolvedScope: string
   open: boolean
+  tab: AgentTab
   latestBinding: RefObject<AgentBinding>
   stateRef: RefObject<AgentConversationState>
   dispatch: Dispatch<AgentAction>
@@ -65,6 +99,7 @@ export function useAgentTimeline({
   activeKeyRef,
   resolvedScope,
   open,
+  tab,
   latestBinding,
   stateRef,
   dispatch,
@@ -98,7 +133,9 @@ export function useAgentTimeline({
   const wasWritingRef = useRef(false)
   const failedRef = useRef(false)
   const inFlightRef = useRef(false)
-  const queuedRef = useRef<{ pending: boolean; fromReset: boolean }>({ pending: false, fromReset: false })
+  const queuedRef = useRef<{ pending: boolean; fromReset: boolean; skipSyncKick: boolean; fromSynced: boolean }>({
+    pending: false, fromReset: false, skipSyncKick: false, fromSynced: false,
+  })
   const mountedKeyRef = useRef(activeKey)
   mountedKeyRef.current = activeKey
 
@@ -156,17 +193,26 @@ export function useAgentTimeline({
     })
   }, [activeKeyRef, resolvedScope, scopeKey, setDrawerOpen, setOpen, setPreview, setTab, triggerTimelineSync])
 
-  const loadOnce = useCallback(async (fromReset = false) => {
+  const loadOnce = useCallback(async (opts: TimelineLoadOptions = {}) => {
+    const fromReset = !!opts.fromReset
+    const skipSyncKick = !!opts.skipSyncKick
+    const fromSynced = !!opts.fromSynced
     if (!activeKey || resolvedScope !== scopeKey) return
     if (inFlightRef.current) {
-      queuedRef.current = { pending: true, fromReset: queuedRef.current.fromReset || fromReset }
+      const prev = queuedRef.current
+      queuedRef.current = {
+        pending: true,
+        fromReset: prev.fromReset || fromReset,
+        skipSyncKick: prev.pending ? (prev.skipSyncKick && skipSyncKick) : skipSyncKick,
+        fromSynced: prev.fromSynced || fromSynced,
+      }
       return
     }
     inFlightRef.current = true
     const targetKey = activeKey
     const isStillActive = () => mountedKeyRef.current === targetKey
     try {
-      const timeline = await api.wf.conversation(targetKey)
+      const timeline = await api.wf.conversation(targetKey, skipSyncKick ? { sync: false } : undefined)
       if (!isStillActive()) return
 
       // Read post-await live state so SSE events delivered while GET /timeline was in flight are never regressed.
@@ -187,6 +233,7 @@ export function useAgentTimeline({
 
       if (
         !fromReset
+        && !fromSynced
         && initialized
         && revision
         && revision === lastRevisionRef.current
@@ -215,7 +262,7 @@ export function useAgentTimeline({
           resolvedDetached.push({ row, handoff })
         }
       }
-      if (!writing && stateRef.current.turn.phase !== 'preparing') {
+      if (!writing && stateRef.current.turn.phase !== 'preparing' && !fromSynced) {
         for (const [turnId, handoff] of [...turnHandoffsRef.current.entries()]) {
           if (handoff.key === targetKey && !handoff.serverStarted && !visibleSaved.some(row => row.id === turnId)) {
             turnHandoffsRef.current.delete(turnId)
@@ -258,6 +305,7 @@ export function useAgentTimeline({
         revision: revision ?? null,
         pendingQuestion: hasStaleWorkingRow ? null : (pendingQuestion ?? null),
         fromReset,
+        preserveActiveTurn: fromSynced && !fromReset,
       })
 
       const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperationsRef.current.has(id))
@@ -329,9 +377,13 @@ export function useAgentTimeline({
     } finally {
       inFlightRef.current = false
       if (queuedRef.current.pending && isStillActive()) {
-        const nextFromReset = queuedRef.current.fromReset
-        queuedRef.current = { pending: false, fromReset: false }
-        void loadOnce(nextFromReset)
+        const nextOpts: TimelineLoadOptions = {
+          fromReset: queuedRef.current.fromReset,
+          skipSyncKick: queuedRef.current.skipSyncKick,
+          fromSynced: queuedRef.current.fromSynced,
+        }
+        queuedRef.current = { pending: false, fromReset: false, skipSyncKick: false, fromSynced: false }
+        void loadOnce(nextOpts)
       }
     }
   }, [
@@ -349,7 +401,7 @@ export function useAgentTimeline({
     }
     const hasPendingWork = [...turnHandoffsRef.current.values()].some(h => h.key === activeKey)
       || Object.values(stateRef.current.detachedTurns).some(h => h.key === activeKey)
-    if (open) {
+    if (open && (tab === 'chat' || hasPendingWork)) {
       if (initializedForKeyRef.current !== activeKey || explicitSync || hasPendingWork) {
         void loadOnce()
       }
@@ -361,7 +413,7 @@ export function useAgentTimeline({
         lastRevisionRef.current = null
       }
     }
-  }, [activeKey, loadOnce, open, resolvedScope, scopeKey, stateRef, syncSeq, turnHandoffsRef])
+  }, [activeKey, loadOnce, open, resolvedScope, scopeKey, stateRef, syncSeq, tab, turnHandoffsRef])
 
   // Single-stream SSE stays enabled for the resolved scope regardless of whether the panel is open,
   // so collapsed panels apply live workflow/composer updates and set unread badges in real time.
@@ -480,6 +532,28 @@ export function useAgentTimeline({
           dispatch({ type: 'UPSERT_TOOL', id: turnId, tool, operationIds: touched, createdRunId })
         }
       }
+      return
+    }
+
+    if (payload.phase === 'synced') {
+      const plan = planSyncedExchangeReaction(payload, shownRef.current)
+      lastRevisionRef.current = null
+      if (plan.reloadTimeline) {
+        void loadOnce({ skipSyncKick: plan.skipSyncKick, fromSynced: true })
+      } else {
+        if (plan.invalidateInitialized) initializedForKeyRef.current = ''
+        if (plan.markUnread) setUnread(true)
+        if (plan.markPreviewNewReply) {
+          setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
+        }
+        if (plan.refreshWorkspace) {
+          void useStore.getState().loadWf()
+          void useStore.getState().loadRounds()
+          void useStore.getState().refresh()
+          void latestBinding.current.refresh?.().catch(() => undefined)
+        }
+      }
+      if (plan.reloadSessions) void reloadSessions()
       return
     }
 
@@ -622,6 +696,21 @@ export function useAgentTimeline({
     publishProposalStatus(proposal)
   }, sseEnabled)
 
+  const prevHostConnectedRef = useRef(!!useStore.getState().dsh?.connected)
+  useStudioEvent('host', frame => {
+    const nowConnected = !!frame.data.connected
+    const wasConnected = prevHostConnectedRef.current
+    prevHostConnectedRef.current = nowConnected
+    if (nowConnected && !wasConnected) {
+      if (shownRef.current.open && shownRef.current.tab === 'chat') {
+        triggerTimelineSync()
+      } else {
+        lastRevisionRef.current = null
+        initializedForKeyRef.current = ''
+      }
+    }
+  }, sseEnabled)
+
   useStudioReset(() => {
     lastRevisionRef.current = null
     const hasActiveWork = shownRef.current.open
@@ -629,7 +718,7 @@ export function useAgentTimeline({
       || stateRef.current.turn.phase !== 'idle'
       || stateRef.current.exchanges.some(row => row.state === 'working')
     if (hasActiveWork) {
-      void loadOnce(true)
+      void loadOnce({ fromReset: true })
     } else {
       initializedForKeyRef.current = ''
     }

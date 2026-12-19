@@ -9,7 +9,8 @@ import { expand, instant } from '../../ui/motion'
 import { AGENT_COPY as C } from './agentCopy'
 import { NodeCanvas, nodeName } from './NodeCanvas'
 import { NodeFields } from './NodeFields'
-import { WorkflowAgent, type AgentBinding } from './WorkflowAgent'
+import { useRegisterStageBridge } from './stageBridge'
+import type { AgentBinding } from './WorkflowAgent'
 import type { DraftFiles, RunAction } from './WorkflowAssets'
 import { isStaleStepOutput, partialStepProgress, type StepUpdate, type WorkflowUpdate } from './workspace/workflowTypes'
 
@@ -199,6 +200,16 @@ export function WorkflowBoard({
   const shots = output?.scenes ?? output?.items
   const shot = selection.shot?.stepId === current?.id && Array.isArray(shots)
     && shots.some(row => row?.shot_id === selection.shot?.id) ? selection.shot : undefined
+  const clearSelection = useCallback(() => select(''), [select])
+  useRegisterStageBridge({
+    kind: binding.runId ? 'workflow_run' : 'workflow_draft',
+    stageKey: binding.runId || binding.draftId || '',
+    binding,
+    selected: current?.id ?? '',
+    selectedShot: shot,
+    clearSelection,
+  })
+
   const [showVars, setShowVars] = useState(false)
   const [scale, setScale] = useState(1)
   const [fitSignal, setFitSignal] = useState(0)
@@ -263,7 +274,6 @@ export function WorkflowBoard({
   }))
 
   return (
-    <>
       <section className="graph-shell glass" aria-label={C.board.title}>
         <header className="graph-heading">
           <GitBranch size={16} />
@@ -379,14 +389,5 @@ export function WorkflowBoard({
           )}
         </footer>
       </section>
-      <WorkflowAgent
-        binding={binding}
-        open={selection.agentOpen}
-        setOpen={selection.setAgentOpen}
-        selected={current?.id ?? ''}
-        selectedShot={shot}
-        clearSelection={() => select('')}
-      />
-    </>
   )
 }
