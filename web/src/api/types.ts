@@ -369,7 +369,10 @@ export interface AgentRunRequest {
   single_step: boolean
 }
 
-export type AgentTurnBody = Omit<S['AgentTurn'], 'workflow'> & EditorSnapshot
+export type AgentTurnBody = Omit<S['AgentTurn'], 'workflow'> & {
+  workflow?: WfDef | null
+  topic?: string
+}
 
 export type ComposerPatch = {
   workspace: 'image' | 'video'

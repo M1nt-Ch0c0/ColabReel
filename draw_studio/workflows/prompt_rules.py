@@ -98,9 +98,13 @@ class PromptConversation:
     on_progress: Callable[[str, int], None] | None = None
 
     @classmethod
-    def composer(cls, mode: str, scope: str | None = None):
-        # API clients without a browser scope share a discoverable Studio conversation.
-        return cls(scope or "cr_" + "0" * 32, mode, "改写视频提示词" if mode == "video" else "改写图片提示词")
+    def composer(cls, mode: str, key: str | None = None):
+        return cls(
+            key or "",
+            mode,
+            "改写视频提示词" if mode == "video" else "改写图片提示词",
+            key=key,
+        )
 
 
 def load_h3_guide(kind: str) -> str:

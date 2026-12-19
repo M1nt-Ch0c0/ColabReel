@@ -8,7 +8,6 @@ interface AgentErrorRowProps {
   connected: boolean
   hostHealthySeq: number
   hostDisconnectWatermark: number
-  preview: boolean
   locked: boolean
   busy: boolean
   onAction: (action: ErrorAction, item: Exchange) => void
@@ -36,7 +35,7 @@ export function resolveDisconnectReason(
 }
 
 export function AgentErrorRow({
-  item, connected, hostHealthySeq, hostDisconnectWatermark, preview, locked, busy, onAction,
+  item, connected, hostHealthySeq, hostDisconnectWatermark, locked, busy, onAction,
 }: AgentErrorRowProps) {
   const code = item.error?.code ?? item.error_code
   const rawReason = item.error?.reason ?? item.error_reason ?? undefined
@@ -62,21 +61,19 @@ export function AgentErrorRow({
     <div className="agent-error" role="alert">
       <CircleAlert size={14} />
       <span>{item.error?.unsaved ? C.agent.unsaved : info.text}</span>
-      {!preview && (
-        <div className="agent-links">
-          {actions.slice(0, 2).map(act => (
-            <button
-              type="button"
-              key={act}
-              className="mini-link"
-              disabled={locked || (busy && (act === 'retry' || act === 'regenerate'))}
-              onClick={() => onAction(act, item)}
-            >
-              {ERROR_ACTION_LABELS[act]}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className="agent-links">
+        {actions.slice(0, 2).map(act => (
+          <button
+            type="button"
+            key={act}
+            className="mini-link"
+            disabled={locked || (busy && (act === 'retry' || act === 'regenerate'))}
+            onClick={() => onAction(act, item)}
+          >
+            {ERROR_ACTION_LABELS[act]}
+          </button>
+        ))}
+      </div>
     </div>
   )
 }

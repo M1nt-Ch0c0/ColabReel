@@ -1209,7 +1209,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/workflows/agent/sessions/{key}/activate": {
+    "/api/workflows/agent/sessions/{key}/target": {
         parameters: {
             query?: never;
             header?: never;
@@ -1218,12 +1218,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Activate Agent Session */
-        post: operations["activate_agent_session_api_workflows_agent_sessions__key__activate_post"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /** Update Agent Session Target */
+        patch: operations["update_agent_session_target_api_workflows_agent_sessions__key__target_patch"];
         trace?: never;
     };
     "/api/workflows/agent/sessions/{key}/sync": {
@@ -1272,23 +1272,6 @@ export interface paths {
         put?: never;
         /** Sync Stage Composer */
         post: operations["sync_stage_composer_api_workflows_agent_composer_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/workflows/agent/conversations/{key}/composer": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Sync Agent Composer */
-        post: operations["sync_agent_composer_api_workflows_agent_conversations__key__composer_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2053,7 +2036,7 @@ export interface components {
              * @enum {string}
              */
             workspace?: "workflow" | "image" | "video";
-            target?: components["schemas"]["SessionTarget"] | null;
+            target: components["schemas"]["SessionTarget"];
             /** Updated At */
             updated_at: string;
             /**
@@ -2093,20 +2076,7 @@ export interface components {
         };
         /** AgentSessionCreate */
         AgentSessionCreate: {
-            /** Scope */
-            scope: string;
-            /**
-             * Workspace
-             * @default workflow
-             * @enum {string}
-             */
-            workspace?: "workflow" | "image" | "video";
-            /** Run Id */
-            run_id?: string | null;
-            /** Draft Id */
-            draft_id?: string | null;
-            /** Composer Scope */
-            composer_scope?: string | null;
+            target?: components["schemas"]["SessionTarget"];
             /**
              * Title
              * @default
@@ -2146,7 +2116,7 @@ export interface components {
             images?: (components["schemas"]["ChatImageUpload"] | components["schemas"]["ChatImageRef"])[];
             /** History */
             history?: components["schemas"]["AgentMessage"][];
-            workflow: components["schemas"]["WorkflowDraftInput"];
+            workflow?: components["schemas"]["WorkflowDraftInput"] | null;
             /**
              * Topic
              * @default
@@ -2165,9 +2135,8 @@ export interface components {
              * @enum {string}
              */
             workspace?: "workflow" | "image" | "video";
+            target?: components["schemas"]["SessionTarget"] | null;
             composer?: components["schemas"]["ComposerContext"] | null;
-            /** Composer Scope */
-            composer_scope?: string | null;
             /**
              * Composer Client
              * @default
@@ -2775,6 +2744,8 @@ export interface components {
         CreateRunInput: {
             /** Request Id */
             request_id?: string | null;
+            /** Draft Id */
+            draft_id?: string | null;
             /** Workflow Id */
             workflow_id?: string | null;
             workflow?: components["schemas"]["WorkflowDraftInput"] | null;
@@ -4895,8 +4866,6 @@ export interface components {
         };
         /** Rewrite */
         Rewrite: {
-            /** Composer Scope */
-            composer_scope?: string | null;
             /** Conversation Key */
             conversation_key?: string | null;
             /** Text */
@@ -10428,7 +10397,7 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
-                scope?: string | null;
+                include_background?: boolean;
             };
             header?: never;
             path?: never;
@@ -10507,7 +10476,7 @@ export interface operations {
             };
         };
     };
-    activate_agent_session_api_workflows_agent_sessions__key__activate_post: {
+    update_agent_session_target_api_workflows_agent_sessions__key__target_patch: {
         parameters: {
             query?: never;
             header?: never;
@@ -10516,7 +10485,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionTarget"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -10672,50 +10645,6 @@ export interface operations {
             query?: never;
             header?: never;
             path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ComposerSync"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ComposerSyncResult"];
-                };
-            };
-            /** @description 统一错误响应 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description 统一错误响应 */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    sync_agent_composer_api_workflows_agent_conversations__key__composer_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                key: string;
-            };
             cookie?: never;
         };
         requestBody: {

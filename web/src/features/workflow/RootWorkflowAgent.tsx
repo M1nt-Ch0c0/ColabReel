@@ -1,12 +1,13 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import { api, ApiError } from '../../api/client'
 import { normalizeWorkflowDef, type WfRun } from '../../api/types'
-import { assistantComposerScope, useStore, type WfDraftState } from '../../store/store'
+import { useStore, type WfDraftState } from '../../store/store'
 import { AGENT_COPY as C } from './agentCopy'
 import { snapshotFingerprint, type AgentBinding } from './agent/agentTypes'
 import { STAGE_BRIDGE_WAIT_MS, stageBridge, type StageBridge } from './stageBridge'
 import { WorkflowAgent } from './WorkflowAgent'
 import { commitRemoteWorkflowRun } from './workspace/useRunSaveQueue'
+import { workflowLink } from './workspace/workflowNavigation'
 import { blankWorkflow } from './workspace/workflowTypes'
 
 const NOOP = () => {}
@@ -15,11 +16,11 @@ export function createOpenRunFromRoot(
   bridge: StageBridge = stageBridge,
   waitMs = STAGE_BRIDGE_WAIT_MS,
 ): AgentBinding['openRun'] {
-  return async (id, handoff, opts) => {
+  return async (id, opts) => {
     if (useStore.getState().workspace === 'workflow') {
       const live = bridge.get() ?? await bridge.waitFor(() => true, waitMs)
       if (live && useStore.getState().workspace === 'workflow') {
-        live.getBinding().openRun(id, handoff, opts)
+        live.getBinding().openRun(id, opts)
         return
       }
     }
@@ -30,9 +31,36 @@ export function createOpenRunFromRoot(
       commitRemoteWorkflowRun(run, { force: true })
       useStore.getState().setWfDraft(null)
       useStore.getState().setWorkspace('workflow')
+      workflowLink(run.id, '')
     } catch (e) {
       useStore.getState().toast(e instanceof Error ? e.message : C.workspace.openRunFailed, 'err')
     }
+  }
+}
+
+export function createOpenDraftFromRoot(
+  bridge: StageBridge = stageBridge,
+  waitMs = STAGE_BRIDGE_WAIT_MS,
+): NonNullable<AgentBinding['openDraft']> {
+  return async (workflow, opts) => {
+    if (useStore.getState().workspace === 'workflow') {
+      const live = bridge.get() ?? await bridge.waitFor(() => true, waitMs)
+      const openDraft = live?.getBinding().openDraft
+      if (openDraft && useStore.getState().workspace === 'workflow') {
+        await openDraft(workflow, opts)
+        return
+      }
+    }
+    const normalized = normalizeWorkflowDef(workflow)
+    useStore.getState().setWfRun(null)
+    useStore.getState().setWfDraft({
+      draftId: opts.draftId,
+      workflow: normalized,
+      topic: opts.topic ?? normalized.default_topic ?? '',
+      pendingAction: opts.pendingAction ?? null,
+    })
+    useStore.getState().setWorkspace('workflow')
+    workflowLink()
   }
 }
 
@@ -41,6 +69,7 @@ export function createProvisionalRunBinding(
   openRun: AgentBinding['openRun'],
   bridge: StageBridge = stageBridge,
   waitMs = STAGE_BRIDGE_WAIT_MS,
+  openDraft?: AgentBinding['openDraft'],
 ): AgentBinding {
   const runId = wfRun.id
   return {
@@ -59,6 +88,7 @@ export function createProvisionalRunBinding(
       return live?.getBinding().refresh?.()
     },
     onShotUpdate: (update, output) => {
+      if (update.run_id !== runId) return
       const live = bridge.get(runId)
       if (live) {
         live.getBinding().onShotUpdate?.(update, output)
@@ -69,6 +99,7 @@ export function createProvisionalRunBinding(
         .then(ready => ready?.getBinding().onShotUpdate?.(update, output))
     },
     openRun,
+    openDraft,
     run: req => {
       void bridge
         .waitFor(a => a.kind === 'workflow_run' && a.stageKey === runId, waitMs)
@@ -82,6 +113,7 @@ export function createProvisionalDraftBinding(
   openRun: AgentBinding['openRun'],
   bridge: StageBridge = stageBridge,
   waitMs = STAGE_BRIDGE_WAIT_MS,
+  openDraft?: AgentBinding['openDraft'],
 ): AgentBinding {
   const draftId = wfDraft.draftId
   return {
@@ -118,6 +150,7 @@ export function createProvisionalDraftBinding(
       }
     },
     openRun,
+    openDraft,
     run: req => {
       void bridge
         .waitFor(a => a.kind === 'workflow_draft' && a.stageKey === draftId, waitMs)
@@ -133,13 +166,16 @@ export function RootWorkflowAgent() {
   const lockedBySheet = useStore(s => !!s.sheet)
   const wfRun = useStore(s => s.wfRun)
   const wfDraft = useStore(s => s.wfDraft)
-  const [composerScope] = useState(assistantComposerScope)
 
   // Subscribes to stage registration and UI-visible stage snapshot transitions only.
   useSyncExternalStore(stageBridge.subscribe, stageBridge.getVersion)
 
   const openRunFromRoot = useCallback<AgentBinding['openRun']>(
-    (id, handoff, opts) => createOpenRunFromRoot()(id, handoff, opts),
+    (id, opts) => createOpenRunFromRoot()(id, opts),
+    [],
+  )
+  const openDraftFromRoot = useCallback<NonNullable<AgentBinding['openDraft']>>(
+    (workflow, opts) => createOpenDraftFromRoot()(workflow, opts),
     [],
   )
 
@@ -150,10 +186,10 @@ export function RootWorkflowAgent() {
     const composerBinding: AgentBinding = {
       editor: { topic: '', workflow: { id: '', name: label, description: '', steps: [] } },
       workspace: ws,
-      composerScope,
       locked: lockedBySheet,
       apply: async next => next,
       openRun: openRunFromRoot,
+      openDraft: openDraftFromRoot,
       run: NOOP,
     }
     return (
@@ -191,7 +227,7 @@ export function RootWorkflowAgent() {
   if (wfRun) {
     return (
       <WorkflowAgent
-        binding={createProvisionalRunBinding(wfRun, openRunFromRoot)}
+        binding={createProvisionalRunBinding(wfRun, openRunFromRoot, stageBridge, STAGE_BRIDGE_WAIT_MS, openDraftFromRoot)}
         selected=""
         clearSelection={NOOP}
         open={open}
@@ -203,7 +239,7 @@ export function RootWorkflowAgent() {
   if (wfDraft) {
     return (
       <WorkflowAgent
-        binding={createProvisionalDraftBinding(wfDraft, openRunFromRoot)}
+        binding={createProvisionalDraftBinding(wfDraft, openRunFromRoot, stageBridge, STAGE_BRIDGE_WAIT_MS, openDraftFromRoot)}
         selected=""
         clearSelection={NOOP}
         open={open}
@@ -217,6 +253,7 @@ export function RootWorkflowAgent() {
     locked: true,
     apply: async next => next,
     openRun: openRunFromRoot,
+    openDraft: openDraftFromRoot,
     run: NOOP,
   }
   return (

@@ -124,7 +124,6 @@ def test_clipboard_retry_stream_and_saved_chat():
 
 
 def test_operation_cards_follow_their_latest_exchange_after_reload():
-    scope = "cr_" + "d" * 32
     allow_operations = threading.Event()
     release = threading.Event()
     first_turn, next_turn = "准备两种构图", "再打开第一张卡片"
@@ -144,9 +143,11 @@ def test_operation_cards_follow_their_latest_exchange_after_reload():
         return "生成卡已准备。"
 
     with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url, turn_reply=reply) as (_, host):
-        rt.operations.create(scope, "unlinked", normalize_job({"mode": "image", "prompt": "Outside the chat",
-                                                               "width": 1024, "height": 512}))
-        driver.execute_script("localStorage.setItem('colabreel.composerScope', JSON.stringify(arguments[0]))", scope)
+        sess = rt.harness_store.create_session(target_kind="image")
+        session_key = sess["key"]
+        rt.operations.create(session_key, "unlinked", normalize_job({"mode": "image", "prompt": "Outside the chat",
+                                                                     "width": 1024, "height": 512}))
+        driver.execute_script("sessionStorage.setItem('colabreel.activeSession', arguments[0])", session_key)
         driver.get(url + "/?assistant=open")
         wait = WebDriverWait(driver, 10)
 
@@ -167,7 +168,7 @@ def test_operation_cards_follow_their_latest_exchange_after_reload():
         send(first_turn)
         linked = [[first_turn, ["512×512", "768×512"]], outside]
         try:
-            wait.until(lambda _: rt.harness_sessions.is_turn_active(scope))
+            wait.until(lambda _: rt.harness_sessions.is_turn_active(session_key))
             sender = driver.current_window_handle
             driver.switch_to.new_window("tab")
             driver.get(url + "/?assistant=open")
@@ -194,10 +195,11 @@ def test_operation_cards_follow_their_latest_exchange_after_reload():
 def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile():
     with signed_in_browser() as (rt, driver, url), stateful_model(rt.root, runtime=rt, url=url):
         run = rt.workflows.create_run({"workflow": {"name": "宿舍夜", "steps": [{"id": "refs", "type": "asset_input"}]}})
-        scope = run["id"]
+        sess = rt.harness_store.create_session(target_kind="workflow_run", target_id=run["id"])
+        session_key = sess["key"]
 
         def make_done_op(key, width, height, color):
-            op = rt.operations.create(scope, key, normalize_job({"mode": "image", "prompt": key, "width": width, "height": height}))
+            op = rt.operations.create(session_key, key, normalize_job({"mode": "image", "prompt": key, "width": width, "height": height}))
             with patch.object(rt.colab, "has_credentials", return_value=True), \
                  patch.object(rt.studio, "_runner", SimpleNamespace(is_alive=lambda: True)):
                 approved = rt.operations.approve(op["operation_id"])
@@ -214,28 +216,28 @@ def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile()
 
         old_done_1 = make_done_op("old-done-1", 512, 640, "navy")
         old_done_2 = make_done_op("old-done-2", 768, 960, "teal")
-        old_canceled = rt.operations.create(scope, "old-canceled", normalize_job({
+        old_canceled = rt.operations.create(session_key, "old-canceled", normalize_job({
             "mode": "image", "prompt": "canceled", "width": 512, "height": 512,
         }))["operation_id"]
         rt.operations.cancel(old_canceled)
 
         # Older turns owning these operations roll out of the RECENT_EXCHANGES_CAP recent.json window.
-        _remember(rt.root, scope, {
+        _remember(rt.root, session_key, {
             "id": "evicted-1", "user": "旧生图回合", "answer": "已生成两张图。", "state": "done",
             "tools": [], "operation_ids": [old_done_1, old_done_2], "operation_id": old_done_2,
         })
-        _remember(rt.root, scope, {
+        _remember(rt.root, session_key, {
             "id": "evicted-2", "user": "取消回合", "answer": "已取消。", "state": "done",
             "tools": [], "operation_ids": [old_canceled], "operation_id": old_canceled,
         })
         for n in range(1, RECENT_EXCHANGES_CAP + 1):
-            _remember(rt.root, scope, {
+            _remember(rt.root, session_key, {
                 "id": f"recent-{n}", "user": f"第 {n} 轮问题", "answer": f"第 {n} 轮回复内容",
                 "state": "done", "tools": [],
             })
 
         driver.set_window_size(390, 844)
-        driver.get(f"{url}/?workflow={scope}")
+        driver.get(f"{url}/?workflow={run['id']}")
         wait = WebDriverWait(driver, 12)
         wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".agent-launch"))).click()
         wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '.workflow-agent[data-dock="sheet"]')))
@@ -266,7 +268,7 @@ def test_settled_unowned_operation_cards_stay_above_recent_exchanges_on_mobile()
         """))
 
         # An actionable unlinked card (awaiting_approval) still appears at the bottom after recent exchanges.
-        rt.operations.create(scope, "live-pending", normalize_job({
+        rt.operations.create(session_key, "live-pending", normalize_job({
             "mode": "image", "prompt": "pending", "width": 1024, "height": 512,
         }))
         driver.refresh()
@@ -609,16 +611,18 @@ def test_goal_round_live_stream_stop_and_direct_host_turn_sync():
         wait.until(lambda d: any("关键帧生图" in el.text for el in d.find_elements(By.CSS_SELECTOR, ".workflow-step-details li")))
 
         # 2. Clicking Stop during an active Goal Round 2 stops the projected host turn cleanly.
+        sid = driver.execute_script("return sessionStorage.getItem('colabreel.activeSession')")
+        assert sid and sid.startswith("as_")
         r2_cancel = threading.Event()
         with host.cancel_lock:
-            host.active_cancels[rid] = r2_cancel
-        host.emit_host_turn(rid, r2_id, 0, {
+            host.active_cancels[sid] = r2_cancel
+        host.emit_host_turn(sid, r2_id, 0, {
             "type": "started",
             "user": "继续执行目标（第 2 轮）",
             "origin": "goal",
             "model": "test",
         })
-        host.emit_host_turn(rid, r2_id, 1, {
+        host.emit_host_turn(sid, r2_id, 1, {
             "type": "text_delta",
             "text": "正在执行第二轮…",
             "block_id": "txt_goal_2",
@@ -627,26 +631,26 @@ def test_goal_round_live_stream_stop_and_direct_host_turn_sync():
         stop_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "button[aria-label='停止']")))
         stop_btn.click()
         assert r2_cancel.wait(8), "Clicking Stop in browser must signal host bridge stop"
-        host.emit_host_turn(rid, r2_id, 2, {"type": "error", "code": "turn_stopped", "message": "已停止"})
+        host.emit_host_turn(sid, r2_id, 2, {"type": "error", "code": "turn_stopped", "message": "已停止"})
         wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".agent-stopped")))
         wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".agent-working")))
 
         # 3. Direct host-initiated turn (`origin="host"`) streams live into browser chat and updates workflow state!
-        host.emit_host_turn(rid, host_id, 0, {
+        host.emit_host_turn(sid, host_id, 0, {
             "type": "started",
             "user": "把主题更新为：深海列车·荧光珊瑚站",
             "origin": "host",
             "model": "test",
         })
-        host.tool(rid, "studio_edit_workflow", {
+        host.tool(sid, "studio_edit_workflow", {
             "operations": [{"op": "set_topic", "text": "深海列车·荧光珊瑚站"}],
         })
-        host.emit_host_turn(rid, host_id, 1, {
+        host.emit_host_turn(sid, host_id, 1, {
             "type": "text_delta",
             "text": "已在助手端同步更新工作流创作主题。",
             "block_id": "txt_host_1",
         })
-        host.emit_host_turn(rid, host_id, 2, {
+        host.emit_host_turn(sid, host_id, 2, {
             "type": "done",
             "message": "已在助手端同步更新工作流创作主题。",
         })

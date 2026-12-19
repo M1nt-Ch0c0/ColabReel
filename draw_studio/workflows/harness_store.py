@@ -108,6 +108,21 @@ def session_target_dict(target_kind: str | None, target_id: str | None) -> dict[
     return {"kind": "none"}
 
 
+def target_mirror_fields(
+    target_kind: str | None,
+    target_id: str | None = None,
+) -> tuple[str, str | None, str, str | None]:
+    """Normalize ``(target_kind, target_id)`` and derive mirrored ``(workspace, run_id)`` columns."""
+    tk, tid = normalize_session_target(target_kind, target_id)
+    if tk in ("image", "video"):
+        return tk, None, tk, None
+    if tk == "workflow_run":
+        return tk, tid, "workflow", tid
+    if tk == "workflow_draft":
+        return tk, tid, "workflow", None
+    return "none", None, "workflow", None
+
+
 SHOT_LISTS = {"llm_script": "scenes", "h3_prompt": "items"}
 SHOT_FIELDS = {
     "llm_script": ("keyframe_prompt", "video_prompt", "audio_notes", "search_query", "prompt"),
@@ -253,7 +268,6 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     updated_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS agent_sessions_scope ON agent_sessions (scope, active, updated_at DESC);
 CREATE INDEX IF NOT EXISTS agent_sessions_updated ON agent_sessions (updated_at DESC);
 CREATE TABLE IF NOT EXISTS pending_dsh_forgets (
     session_id TEXT PRIMARY KEY,
@@ -411,6 +425,8 @@ class HarnessStore:
                 "last_dsh_seq": "INTEGER",
             })
             self._backfill_session_targets()
+            self.db.execute("DROP INDEX IF EXISTS idx_agent_sessions_scope_active")
+            self.db.execute("DROP INDEX IF EXISTS agent_sessions_scope")
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS agent_sessions_dsh_id "
                 "ON agent_sessions (dsh_session_id)"
@@ -1353,17 +1369,12 @@ class HarnessStore:
                     continue
                 if db.execute("SELECT 1 FROM pending_dsh_forgets WHERE session_id = ?", (key,)).fetchone() is not None:
                     continue
-                has_active = db.execute(
-                    "SELECT 1 FROM agent_sessions WHERE scope = ? AND active = 1",
-                    (item["scope"],),
-                ).fetchone() is not None
-                active_val = 0 if (item["background"] or has_active) else 1
                 db.execute(
                     """INSERT INTO agent_sessions
                        (key, scope, title, workspace, run_id, target_kind, target_id,
                         dsh_created_at, last_dsh_seq, message_count, preview, active,
                         background, dsh_session_id, updated_at, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 0, ?, NULL, ?, ?)""",
                     (
                         key,
                         item["scope"],
@@ -1374,7 +1385,6 @@ class HarnessStore:
                         item["target_id"],
                         item["message_count"],
                         item["preview"],
-                        active_val,
                         item["background"],
                         item["updated_at"],
                         item["updated_at"],
@@ -1388,19 +1398,34 @@ class HarnessStore:
             )
         return inserted
 
-    def list_sessions(self, *, limit: int = 30, scope: str | None = None) -> list[dict]:
+    def list_sessions(
+        self,
+        *,
+        limit: int = 30,
+        include_background: bool = False,
+        target_kind: str | None = None,
+        target_id: str | None = None,
+    ) -> list[dict]:
+        """List global sessions ordered by ``updated_at DESC`` (interactive-only by default)."""
         cap = max(1, min(int(limit), 100))
-        with self.transaction() as db:
-            if scope:
-                rows = db.execute(
-                    "SELECT * FROM agent_sessions WHERE scope = ? ORDER BY updated_at DESC LIMIT ?",
-                    (scope, cap),
-                ).fetchall()
+        clauses: list[str] = []
+        params: list[object] = []
+        if not include_background:
+            clauses.append("background = 0")
+        if target_kind is not None:
+            clauses.append("target_kind = ?")
+            params.append(target_kind)
+            if target_id is None:
+                clauses.append("target_id IS NULL")
             else:
-                rows = db.execute(
-                    "SELECT * FROM agent_sessions ORDER BY updated_at DESC LIMIT ?",
-                    (cap,),
-                ).fetchall()
+                clauses.append("target_id = ?")
+                params.append(target_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.transaction() as db:
+            rows = db.execute(
+                f"SELECT * FROM agent_sessions {where} ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (*params, cap),
+            ).fetchall()
         return [self._session_dict(row) for row in rows]
 
     def get_session(self, key: str) -> dict | None:
@@ -1426,39 +1451,18 @@ class HarnessStore:
                    WHERE dsh_session_id = ?
                       OR (key = ? AND (dsh_session_id IS NULL OR dsh_session_id = ''))
                    ORDER BY CASE WHEN dsh_session_id = ? THEN 0 ELSE 1 END,
-                            active DESC, updated_at DESC
+                            updated_at DESC
                    LIMIT 1""",
                 (clean, clean, clean),
             ).fetchone()
         return self._session_dict(row) if row is not None else None
 
-    def dsh_session_ids_for_scope(self, scope: str) -> list[str]:
-        """Return every host DSH session ID bound to `scope` via `scope` or `run_id`."""
-        with self.transaction() as db:
-            rows = db.execute(
-                "SELECT key, dsh_session_id FROM agent_sessions WHERE scope = ? OR run_id = ?",
-                (scope, scope),
-            ).fetchall()
-        return list(dict.fromkeys(
-            (row["dsh_session_id"] if isinstance(row["dsh_session_id"], str) and row["dsh_session_id"] else row["key"])
-            for row in rows
-        ))
-
-    def session_keys_for_run(self, run_id: str) -> list[str]:
-        """Return every session key bound to `run_id` via `scope` or `run_id`, with no row cap."""
-        with self.transaction() as db:
-            rows = db.execute(
-                "SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?",
-                (run_id, run_id),
-            ).fetchall()
-        return [row["key"] for row in rows]
-
     def protected_session_keys(self) -> set[str]:
-        """Return all persisted session/composer keys, scopes, and run IDs that must not be pruned on disk."""
+        """Return all persisted session/composer keys, scopes, target IDs, and run IDs that must not be pruned on disk."""
         protected: set[str] = set()
         with self.transaction() as db:
-            for row in db.execute("SELECT key, scope, run_id FROM agent_sessions").fetchall():
-                for col in ("key", "scope", "run_id"):
+            for row in db.execute("SELECT key, scope, run_id, target_id FROM agent_sessions").fetchall():
+                for col in ("key", "scope", "run_id", "target_id"):
                     val = row[col]
                     if isinstance(val, str) and val:
                         protected.add(val)
@@ -1468,43 +1472,97 @@ class HarnessStore:
                     protected.add(val)
         return protected
 
-    def prompt_session(self, scope: str, workspace: str, run_id: str | None, selected: str | None = None) -> str:
+    def prompt_session(
+        self,
+        target_kind: str,
+        target_id: str | None = None,
+        *,
+        selected: str | None = None,
+        exclude_keys: Iterable[str] = (),
+    ) -> str:
+        """Select or create an interactive global session targeting ``(target_kind, target_id)``."""
+        eff_tk, eff_tid, ws, run_id = target_mirror_fields(target_kind, target_id)
+        excluded = {k for k in exclude_keys if isinstance(k, str) and k}
+        now = self._iso_now()
         with self.transaction() as db:
             if selected:
-                row = db.execute("SELECT scope FROM agent_sessions WHERE key=?", (selected,)).fetchone()
-                if row and row["scope"] == scope:
-                    return selected
-                if selected != scope or row:
+                row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (selected,)).fetchone()
+                if row is not None:
+                    if row["background"]:
+                        raise HarnessError(
+                            "invalid_argument",
+                            message="不能将改写写入后台步骤会话",
+                            details={"reason": "不能将改写写入后台步骤会话", "fields": ["conversation_key"]},
+                        )
+                    cur_tk, cur_tid = self._row_target(row)
+                    if (cur_tk, cur_tid) == (eff_tk, eff_tid):
+                        return selected
+                    if cur_tk == "none" and eff_tk != "none":
+                        db.execute(
+                            """UPDATE agent_sessions
+                               SET target_kind = ?, target_id = ?, workspace = ?, run_id = ?, updated_at = ?
+                               WHERE key = ?""",
+                            (eff_tk, eff_tid, ws, run_id, now, selected),
+                        )
+                        return selected
                     raise HarnessError(
                         "invalid_argument",
-                        message="当前对话不属于这个工作区",
-                        details={"reason": "当前对话不属于这个工作区", "fields": ["conversation_key"]},
+                        message="当前对话不属于这个工作目标",
+                        details={"reason": "当前对话不属于这个工作目标", "fields": ["conversation_key"]},
                     )
-            active = db.execute("SELECT key FROM agent_sessions WHERE scope=? AND active=1", (scope,)).fetchone()
-            if active:
-                return active["key"]
-            now = self._iso_now()
-            owner = db.execute("SELECT scope FROM agent_sessions WHERE key=?", (scope,)).fetchone()
-            key = scope if owner is None or owner["scope"] == scope else f"as_{secrets.token_hex(16)}"
-            target_kind, target_id = derive_session_target(workspace, run_id, scope, background=False)
+                self._clear_pending_dsh_forgets_db(db, (selected,))
+                db.execute(
+                    """INSERT INTO agent_sessions
+                       (key, scope, title, workspace, run_id, target_kind, target_id,
+                        message_count, preview, active, background, updated_at, created_at)
+                       VALUES (?, ?, '', ?, ?, ?, ?, 0, '', 0, 0, ?, ?)""",
+                    (selected, selected, ws, run_id, eff_tk, eff_tid, now, now),
+                )
+                return selected
+
+            if eff_tid is None:
+                candidates = db.execute(
+                    """SELECT key FROM agent_sessions
+                       WHERE background = 0 AND target_kind = ? AND target_id IS NULL
+                       ORDER BY updated_at DESC, rowid DESC LIMIT 32""",
+                    (eff_tk,),
+                ).fetchall()
+            else:
+                candidates = db.execute(
+                    """SELECT key FROM agent_sessions
+                       WHERE background = 0 AND target_kind = ? AND target_id = ?
+                       ORDER BY updated_at DESC, rowid DESC LIMIT 32""",
+                    (eff_tk, eff_tid),
+                ).fetchall()
+            for cand in candidates:
+                if cand["key"] not in excluded:
+                    return cand["key"]
+
+            key = f"as_{secrets.token_hex(16)}"
             self._clear_pending_dsh_forgets_db(db, (key,))
-            db.execute("UPDATE agent_sessions SET active=0 WHERE scope=?", (scope,))
             db.execute(
                 """INSERT INTO agent_sessions
                    (key, scope, title, workspace, run_id, target_kind, target_id,
-                    message_count, preview, active, updated_at, created_at)
-                   VALUES(?, ?, '', ?, ?, ?, ?, 0, '', 1, ?, ?)
-                   ON CONFLICT(key) DO UPDATE SET active=1, updated_at=excluded.updated_at""",
-                (key, scope, workspace, run_id, target_kind, target_id, now, now),
+                    message_count, preview, active, background, updated_at, created_at)
+                   VALUES (?, ?, '', ?, ?, ?, ?, 0, '', 0, 0, ?, ?)""",
+                (key, key, ws, run_id, eff_tk, eff_tid, now, now),
             )
             return key
 
     def background_session(self, scope: str, workspace: str, run_id: str | None, title: str = "") -> str:
         with self.transaction() as db:
-            row = db.execute(
-                "SELECT key FROM agent_sessions WHERE scope=? AND background=1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                (scope,),
-            ).fetchone()
+            if run_id:
+                row = db.execute(
+                    """SELECT key FROM agent_sessions
+                       WHERE background = 1 AND (run_id = ? OR (target_kind = 'workflow_run' AND target_id = ?) OR scope = ?)
+                       ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+                    (run_id, run_id, scope),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT key FROM agent_sessions WHERE scope = ? AND background = 1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (scope,),
+                ).fetchone()
             if row:
                 return row["key"]
         return self.create_session(
@@ -1512,19 +1570,17 @@ class HarnessStore:
             workspace=workspace,
             run_id=run_id,
             title=title or "后台步骤记录",
-            activate=False,
             background=True,
         )["key"]
 
     def create_session(
         self,
         *,
-        scope: str,
-        workspace: str = "workflow",
+        scope: str | None = None,
+        workspace: str | None = None,
         run_id: str | None = None,
         title: str = "",
         preferred_key: str | None = None,
-        activate: bool = True,
         background: bool = False,
         message_count: int = 0,
         preview: str = "",
@@ -1534,60 +1590,45 @@ class HarnessStore:
         dsh_created_at: int | None = None,
         last_dsh_seq: int | None = None,
     ) -> dict:
-        ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
         clean_dsh_id = dsh_session_id.strip() if isinstance(dsh_session_id, str) and dsh_session_id.strip() else None
         clean_preview = plain_preview(preview)
         norm_created = opt_nonneg_int(dsh_created_at)
         norm_seq = opt_nonneg_int(last_dsh_seq)
         if target_kind is not None:
-            eff_tk, eff_tid = normalize_session_target(target_kind, target_id)
+            eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(target_kind, target_id)
         else:
-            eff_tk, eff_tid = derive_session_target(ws, run_id, scope, background=background)
+            base_ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
+            derived_tk, derived_tid = derive_session_target(base_ws, run_id, scope, background=background)
+            eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(derived_tk, derived_tid)
+            if background and workspace in {"workflow", "image", "video"}:
+                eff_ws = workspace
+        key = preferred_key if isinstance(preferred_key, str) and preferred_key.strip() else f"as_{secrets.token_hex(16)}"
+        eff_scope = (scope or eff_run_id or key) if background else key
         with self.transaction() as db:
-            existing_for_scope = db.execute(
-                "SELECT COUNT(*) FROM agent_sessions WHERE scope = ?",
-                (scope,),
-            ).fetchone()[0]
-            if preferred_key:
-                owner = db.execute("SELECT scope FROM agent_sessions WHERE key = ?", (preferred_key,)).fetchone()
-                if owner is not None and owner["scope"] != scope:
-                    raise HarnessError("invalid_argument", details={"fields": ["key"], "reason": "session key belongs to another scope"})
-                key = preferred_key
-            elif (
-                existing_for_scope == 0
-                and not background
-                and db.execute("SELECT 1 FROM agent_sessions WHERE key = ?", (scope,)).fetchone() is None
-            ):
-                key = scope
-            else:
-                key = f"as_{secrets.token_hex(16)}"
             self._clear_pending_dsh_forgets_db(db, (key, clean_dsh_id))
-            if activate:
-                db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (scope,))
             db.execute(
                 """INSERT INTO agent_sessions
                    (key, scope, title, workspace, run_id, target_kind, target_id,
                     dsh_created_at, last_dsh_seq, message_count, preview, active,
                     background, dsh_session_id, updated_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(key) DO UPDATE SET active = excluded.active, updated_at = excluded.updated_at,
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at,
                        dsh_session_id = COALESCE(agent_sessions.dsh_session_id, excluded.dsh_session_id),
                        dsh_created_at = COALESCE(agent_sessions.dsh_created_at, excluded.dsh_created_at),
                        last_dsh_seq = COALESCE(agent_sessions.last_dsh_seq, excluded.last_dsh_seq)""",
                 (
                     key,
-                    scope,
+                    eff_scope,
                     (title or "")[:80],
-                    ws,
-                    run_id,
+                    eff_ws,
+                    eff_run_id,
                     eff_tk,
                     eff_tid,
                     norm_created,
                     norm_seq,
                     max(0, int(message_count)),
                     clean_preview,
-                    1 if activate else 0,
                     1 if background else 0,
                     clean_dsh_id,
                     now,
@@ -1601,49 +1642,45 @@ class HarnessStore:
         self,
         *,
         key: str,
-        scope: str,
-        workspace: str = "workflow",
+        scope: str | None = None,
+        workspace: str | None = None,
         run_id: str | None = None,
         title: str = "",
         message_count: int = 0,
         preview: str = "",
-        activate: bool = True,
+        background: bool = False,
         target_kind: str | None = None,
         target_id: str | None = None,
     ) -> dict:
-        ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
         now = self._iso_now()
         if target_kind is not None:
-            eff_tk, eff_tid = normalize_session_target(target_kind, target_id)
+            eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(target_kind, target_id)
         else:
-            eff_tk, eff_tid = derive_session_target(ws, run_id, scope, background=False)
+            base_ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
+            derived_tk, derived_tid = derive_session_target(base_ws, run_id, scope or key, background=background)
+            eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(derived_tk, derived_tid)
+        eff_scope = (scope or eff_run_id or key) if background else (scope or key)
         with self.transaction() as db:
             self._clear_pending_dsh_forgets_db(db, (key,))
             existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
             if existing is not None:
-                if activate and not existing["active"]:
-                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (existing["scope"],))
-                    db.execute("UPDATE agent_sessions SET active = 1 WHERE key = ?", (key,))
-                    existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
                 return self._session_dict(existing)
-            if activate:
-                db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (scope,))
             db.execute(
                 """INSERT INTO agent_sessions
                    (key, scope, title, workspace, run_id, target_kind, target_id,
-                    message_count, preview, active, updated_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    message_count, preview, active, background, updated_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
                 (
                     key,
-                    scope,
+                    eff_scope,
                     (title or "")[:80],
-                    ws,
-                    run_id,
+                    eff_ws,
+                    eff_run_id,
                     eff_tk,
                     eff_tid,
                     max(0, int(message_count)),
                     plain_preview(preview),
-                    1 if activate else 0,
+                    1 if background else 0,
                     now,
                     now,
                 ),
@@ -1655,13 +1692,12 @@ class HarnessStore:
         self,
         key: str,
         *,
-        scope: str,
+        scope: str | None = None,
         workspace: str = "workflow",
         run_id: str | None = None,
         title: str | None = None,
         preview: str | None = None,
         increment_count: bool = False,
-        activate: bool = True,
         background: bool = False,
         create_if_missing: bool = True,
         dsh_session_id: str | None = None,
@@ -1679,36 +1715,34 @@ class HarnessStore:
             existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
             if existing is None and not create_if_missing:
                 return None
-            eff_scope = existing["scope"] if existing is not None else scope
-            if activate:
-                db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (eff_scope,))
             if existing is None:
                 self._clear_pending_dsh_forgets_db(db, (key, clean_dsh_id))
                 clean_title = (title or "").strip()[:48]
                 clean_preview = plain_preview(preview)
+                eff_scope = (scope or run_id or key) if background else (scope or key)
                 if target_kind is not None:
-                    eff_tk, eff_tid = normalize_session_target(target_kind, target_id)
+                    eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(target_kind, target_id)
                 else:
-                    eff_tk, eff_tid = derive_session_target(ws, run_id, scope, background=background)
+                    derived_tk, derived_tid = derive_session_target(ws, run_id, eff_scope, background=background)
+                    eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(derived_tk, derived_tid)
                 db.execute(
                     """INSERT INTO agent_sessions
                        (key, scope, title, workspace, run_id, target_kind, target_id,
                         dsh_created_at, last_dsh_seq, message_count, preview, active,
                         background, dsh_session_id, updated_at, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)""",
                     (
                         key,
-                        scope,
+                        eff_scope,
                         clean_title,
-                        ws,
-                        run_id,
+                        eff_ws,
+                        eff_run_id,
                         eff_tk,
                         eff_tid,
                         norm_created,
                         norm_seq,
                         1 if increment_count else 0,
                         clean_preview,
-                        1 if activate else 0,
                         1 if background else 0,
                         clean_dsh_id,
                         now,
@@ -1738,32 +1772,36 @@ class HarnessStore:
                     else:
                         new_seq = norm_seq if norm_seq is not None else prev_seq
                 cur_tk, cur_tid = self._row_target(existing)
+                new_ws = existing["workspace"] if existing["workspace"] in {"workflow", "image", "video"} else "workflow"
+                new_run_id = existing["run_id"]
                 if target_kind is not None:
-                    new_tk, new_tid = normalize_session_target(target_kind, target_id)
-                elif run_id and existing["run_id"] is None and cur_tk in ("none", "workflow_draft", ""):
-                    new_tk, new_tid = "workflow_run", run_id
+                    cand_tk, cand_tid, cand_ws, cand_run_id = target_mirror_fields(target_kind, target_id)
+                    # Never downgrade an already-promoted workflow_run back to the same workflow_draft.
+                    if cur_tk == "workflow_run" and cand_tk == "workflow_draft" and cur_tid == cand_tid:
+                        new_tk, new_tid = cur_tk, cur_tid
+                    else:
+                        new_tk, new_tid, new_ws, new_run_id = cand_tk, cand_tid, cand_ws, cand_run_id
                 else:
                     new_tk, new_tid = cur_tk, cur_tid
                 db.execute(
                     """UPDATE agent_sessions
-                       SET title = ?, preview = ?, message_count = ?, run_id = COALESCE(run_id, ?),
+                       SET title = ?, preview = ?, message_count = ?, workspace = ?, run_id = ?,
                            target_kind = ?, target_id = ?,
                            dsh_created_at = ?, last_dsh_seq = ?,
                            dsh_session_id = COALESCE(dsh_session_id, ?),
-                           active = CASE WHEN ? THEN 1 ELSE active END,
                            updated_at = ?
                        WHERE key = ?""",
                     (
                         new_title,
                         new_preview,
                         new_count,
-                        run_id,
+                        new_ws,
+                        new_run_id,
                         new_tk,
                         new_tid,
                         new_created,
                         new_seq,
                         clean_dsh_id,
-                        1 if activate else 0,
                         now,
                         key,
                     ),
@@ -1771,87 +1809,108 @@ class HarnessStore:
             row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
         return self._session_dict(row)
 
-    def bind_scope_run_id(self, scope: str, run_id: str | None = None) -> None:
-        target_run_id = run_id or scope
-        with self.transaction() as db:
-            db.execute(
-                """UPDATE agent_sessions
-                   SET run_id = COALESCE(run_id, ?),
-                       target_kind = CASE WHEN target_kind IN ('', 'none', 'workflow_draft') THEN 'workflow_run' ELSE target_kind END,
-                       target_id = CASE WHEN target_kind IN ('', 'none', 'workflow_draft') THEN ? ELSE target_id END
-                   WHERE scope = ?""",
-                (target_run_id, target_run_id, scope),
-            )
-
-    def migrate_scope_run_id(
-        self, old_scope: str, run_id: str, *, active_key: str | None = None, workspace: str = "workflow", title: str = "",
+    def update_session_target(
+        self,
+        key: str,
+        target_kind: str,
+        target_id: str | None = None,
+        *,
+        bump_updated_at: bool = True,
     ) -> dict | None:
-        """Bind/migrate unbound draft sessions from ``old_scope`` into ``run_id`` in one transaction."""
-        ws = workspace if workspace in {"workflow", "image", "video"} else "workflow"
-        now, clean_title = self._iso_now(), (title or "").strip()[:48]
-        with self.transaction() as db:
-            if old_scope == run_id:
-                db.execute(
-                    """UPDATE agent_sessions
-                       SET run_id = COALESCE(run_id, ?),
-                           target_kind = CASE WHEN target_kind IN ('', 'none', 'workflow_draft') THEN 'workflow_run' ELSE target_kind END,
-                           target_id = CASE WHEN target_kind IN ('', 'none', 'workflow_draft') THEN ? ELSE target_id END
-                       WHERE scope = ?""",
-                    (run_id, run_id, old_scope),
-                )
-            else:
-                unbound = db.execute("SELECT key, active FROM agent_sessions WHERE scope = ? AND run_id IS NULL", (old_scope,)).fetchall()
-                if any(bool(r["active"]) for r in unbound):
-                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (run_id,))
-                if unbound:
-                    db.execute(
-                        """UPDATE agent_sessions
-                           SET scope = ?, run_id = ?, target_kind = 'workflow_run', target_id = ?
-                           WHERE scope = ? AND run_id IS NULL""",
-                        (run_id, run_id, run_id, old_scope),
-                    )
-            if active_key:
-                row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (active_key,)).fetchone()
-                if row is None:
-                    if isinstance(active_key, str) and _STUDIO_SESSION_KEY_RE.fullmatch(active_key):
-                        self._clear_pending_dsh_forgets_db(db, (active_key,))
-                        db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (run_id,))
-                        db.execute(
-                            """INSERT INTO agent_sessions
-                               (key, scope, title, workspace, run_id, target_kind, target_id,
-                                message_count, preview, active, background, updated_at, created_at)
-                               VALUES (?, ?, ?, ?, ?, 'workflow_run', ?, 0, '', 1, 0, ?, ?)""",
-                            (active_key, run_id, clean_title, ws, run_id, run_id, now, now),
-                        )
-                elif row["scope"] in (old_scope, run_id) and (row["run_id"] is None or row["run_id"] == run_id):
-                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ? AND key != ?", (run_id, active_key))
-                    db.execute(
-                        """UPDATE agent_sessions
-                           SET scope = ?, run_id = ?, target_kind = 'workflow_run', target_id = ?,
-                               active = 1, title = CASE WHEN title = '' THEN ? ELSE title END, updated_at = ?
-                           WHERE key = ?""",
-                        (run_id, run_id, run_id, clean_title, now, active_key),
-                    )
-                result = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (active_key,)).fetchone()
-            else:
-                result = db.execute(
-                    "SELECT * FROM agent_sessions WHERE scope = ? AND active = 1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                    (run_id,),
-                ).fetchone()
-                if result is not None:
-                    db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ? AND key != ?", (run_id, result["key"]))
-        return self._session_dict(result) if result else None
-
-    def activate_session(self, key: str) -> dict | None:
+        """Atomically update a session's explicit ``SessionTarget`` and mirrored ``(workspace, run_id)``."""
+        eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(target_kind, target_id)
         now = self._iso_now()
         with self.transaction() as db:
-            row = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
-            if row is None:
+            existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            if existing is None:
                 return None
-            db.execute("UPDATE agent_sessions SET active = 0 WHERE scope = ?", (row["scope"],))
-            db.execute("UPDATE agent_sessions SET active = 1, updated_at = ? WHERE key = ?", (now, key))
+            if bump_updated_at:
+                db.execute(
+                    """UPDATE agent_sessions
+                       SET target_kind = ?, target_id = ?, workspace = ?, run_id = ?, updated_at = ?
+                       WHERE key = ?""",
+                    (eff_tk, eff_tid, eff_ws, eff_run_id, now, key),
+                )
+            else:
+                db.execute(
+                    """UPDATE agent_sessions
+                       SET target_kind = ?, target_id = ?, workspace = ?, run_id = ?
+                       WHERE key = ?""",
+                    (eff_tk, eff_tid, eff_ws, eff_run_id, key),
+                )
             updated = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
-        return self._session_dict(updated)
+        return self._session_dict(updated) if updated is not None else None
+
+    def pin_session_target_if_none(
+        self,
+        key: str,
+        target_kind: str,
+        target_id: str | None = None,
+    ) -> tuple[dict | None, bool]:
+        """Atomically auto-pin ``key`` iff its current target is ``none`` and the new target is concrete."""
+        eff_tk, eff_tid, eff_ws, eff_run_id = target_mirror_fields(target_kind, target_id)
+        now = self._iso_now()
+        with self.transaction() as db:
+            existing = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            if existing is None:
+                return None, False
+            cur_tk, _ = self._row_target(existing)
+            if cur_tk != "none" or eff_tk == "none":
+                return self._session_dict(existing), False
+            db.execute(
+                """UPDATE agent_sessions
+                   SET target_kind = ?, target_id = ?, workspace = ?, run_id = ?, updated_at = ?
+                   WHERE key = ?""",
+                (eff_tk, eff_tid, eff_ws, eff_run_id, now, key),
+            )
+            updated = db.execute("SELECT * FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+        return (self._session_dict(updated), True) if updated is not None else (None, False)
+
+    def promote_draft_targets(self, draft_ids: Iterable[str | None], run_id: str) -> list[dict]:
+        """Atomically promote interactive sessions targeting any ``draft_id`` in ``draft_ids`` to ``workflow_run(run_id)``."""
+        if not isinstance(run_id, str) or not _RUN_ID_TARGET_RE.fullmatch(run_id):
+            return []
+        canonical: list[str] = []
+        for raw in draft_ids:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            val = raw.strip()
+            if re.fullmatch(r"[a-f0-9]{32}", val):
+                val = f"wr_{val}"
+            if _RUN_ID_TARGET_RE.fullmatch(val) and val not in canonical:
+                canonical.append(val)
+        if not canonical:
+            return []
+        now = self._iso_now()
+        placeholders = ",".join("?" for _ in canonical)
+        with self.transaction() as db:
+            rows = db.execute(
+                f"""SELECT key FROM agent_sessions
+                    WHERE background = 0
+                      AND target_kind = 'workflow_draft'
+                      AND target_id IN ({placeholders})""",
+                tuple(canonical),
+            ).fetchall()
+            keys = [r["key"] for r in rows]
+            if not keys:
+                return []
+            k_placeholders = ",".join("?" for _ in keys)
+            db.execute(
+                f"""UPDATE agent_sessions
+                    SET target_kind = 'workflow_run', target_id = ?, run_id = ?,
+                        workspace = 'workflow', updated_at = ?
+                    WHERE key IN ({k_placeholders})""",
+                (run_id, run_id, now, *keys),
+            )
+            updated = db.execute(
+                f"SELECT * FROM agent_sessions WHERE key IN ({k_placeholders}) ORDER BY updated_at DESC",
+                tuple(keys),
+            ).fetchall()
+        return [self._session_dict(row) for row in updated]
+
+    def promote_draft_target(self, draft_id: str, run_id: str) -> list[dict]:
+        """Convenience wrapper promoting interactive sessions targeting ``draft_id`` to ``workflow_run(run_id)``."""
+        return self.promote_draft_targets((draft_id,), run_id)
 
     @staticmethod
     def _delete_non_active_operations_db(db, scope_keys: list[str]) -> list[str]:
@@ -1875,10 +1934,10 @@ class HarnessStore:
         return deleted_ids
 
     def delete_session(self, key: str) -> dict | None:
-        """Delete a session, enqueue pending DSH forget atomically, cascade owned records, and return remaining active."""
+        """Delete a session, enqueue pending DSH forget atomically, cascade owned records, and return newest remaining interactive session."""
         deleted_op_ids: list[str] = []
         with self.transaction() as db:
-            row = db.execute("SELECT scope, active, dsh_session_id FROM agent_sessions WHERE key = ?", (key,)).fetchone()
+            row = db.execute("SELECT dsh_session_id FROM agent_sessions WHERE key = ?", (key,)).fetchone()
             if row is None:
                 return None
             dsh_id = row["dsh_session_id"] if isinstance(row["dsh_session_id"], str) and row["dsh_session_id"] else key
@@ -1889,53 +1948,107 @@ class HarnessStore:
             db.execute("DELETE FROM proposals WHERE scope_key = ?", (key,))
             db.execute("DELETE FROM undo_records WHERE scope_key = ?", (key,))
             deleted_op_ids = self._delete_non_active_operations_db(db, [key])
-            if row["active"]:
-                db.execute("""UPDATE agent_sessions SET active = 1 WHERE key = (
-                    SELECT key FROM agent_sessions WHERE scope = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1
-                )""", (row["scope"],))
-            active = db.execute("SELECT * FROM agent_sessions WHERE scope = ? AND active = 1", (row["scope"],)).fetchone()
+            next_row = db.execute(
+                "SELECT * FROM agent_sessions WHERE background = 0 ORDER BY updated_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
         for op_id in deleted_op_ids:
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
-        return self._session_dict(active) if active else None
+        return self._session_dict(next_row) if next_row else None
 
-    @staticmethod
-    def _owned_scope_keys_db(db, scope: str) -> list[str]:
-        rows = db.execute("SELECT key FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope)).fetchall()
-        keys = [row["key"] for row in rows]
-        owner = db.execute("SELECT scope, run_id FROM agent_sessions WHERE key = ?", (scope,)).fetchone()
-        if owner is None or owner["scope"] == scope or owner["run_id"] == scope:
-            return list(dict.fromkeys([scope, *keys]))
-        return list(dict.fromkeys(keys))
-
-    def delete_scope_sessions(self, scope: str) -> list[str]:
-        """Transactionally cascade-delete sessions (with pending DSH forgets), composers, proposals, undo records, and non-active ops."""
+    def _delete_background_sessions_for_run_db(self, db, run_id: str) -> tuple[list[str], list[str], list[str]]:
+        bg_rows = db.execute(
+            """SELECT key, dsh_session_id FROM agent_sessions
+               WHERE background = 1
+                 AND (run_id = ? OR (target_kind = 'workflow_run' AND target_id = ?) OR scope = ?)""",
+            (run_id, run_id, run_id),
+        ).fetchall()
+        bg_keys = [r["key"] for r in bg_rows]
+        bg_dsh_ids = list(dict.fromkeys(
+            (r["dsh_session_id"] if isinstance(r["dsh_session_id"], str) and r["dsh_session_id"] else r["key"])
+            for r in bg_rows
+        ))
         deleted_op_ids: list[str] = []
+        if bg_dsh_ids:
+            self._enqueue_pending_dsh_forgets_db(db, bg_dsh_ids)
+        if bg_keys:
+            placeholders = ",".join("?" for _ in bg_keys)
+            non_stage_keys = [k for k in bg_keys if k not in STAGE_COMPOSER_KEYS]
+            if non_stage_keys:
+                db.executemany("DELETE FROM agent_composers WHERE key = ?", ((k,) for k in non_stage_keys))
+            db.execute(f"DELETE FROM agent_sessions WHERE key IN ({placeholders})", tuple(bg_keys))
+            db.execute(f"DELETE FROM proposals WHERE scope_key IN ({placeholders})", tuple(bg_keys))
+            db.execute(f"DELETE FROM undo_records WHERE scope_key IN ({placeholders})", tuple(bg_keys))
+            deleted_op_ids = self._delete_non_active_operations_db(db, bg_keys)
+        return bg_keys, bg_dsh_ids, deleted_op_ids
+
+    def delete_background_sessions_for_run(self, run_id: str) -> tuple[list[str], list[str]]:
+        """Delete ONLY ``background = 1`` sessions for ``run_id`` and enqueue their ``pending_dsh_forgets``."""
         with self.transaction() as db:
-            owned_keys = self._owned_scope_keys_db(db, scope)
-            sess_rows = db.execute(
-                "SELECT key, dsh_session_id FROM agent_sessions WHERE scope = ? OR run_id = ?",
-                (scope, scope),
-            ).fetchall()
-            dsh_ids = [
-                (r["dsh_session_id"] if isinstance(r["dsh_session_id"], str) and r["dsh_session_id"] else r["key"])
-                for r in sess_rows
-            ]
-            if scope in owned_keys and scope not in dsh_ids:
-                dsh_ids.append(scope)
-            if dsh_ids:
-                self._enqueue_pending_dsh_forgets_db(db, dsh_ids)
-            if owned_keys:
-                placeholders = ",".join("?" for _ in owned_keys)
-                non_stage_keys = [key for key in owned_keys if key not in STAGE_COMPOSER_KEYS]
-                if non_stage_keys:
-                    db.executemany("DELETE FROM agent_composers WHERE key = ?", ((key,) for key in non_stage_keys))
-                db.execute("DELETE FROM agent_sessions WHERE scope = ? OR run_id = ?", (scope, scope))
-                db.execute(f"DELETE FROM proposals WHERE scope_key IN ({placeholders}) OR run_id = ?", (*owned_keys, scope))
-                db.execute(f"DELETE FROM undo_records WHERE scope_key IN ({placeholders}) OR run_id = ?", (*owned_keys, scope))
-                deleted_op_ids = self._delete_non_active_operations_db(db, owned_keys)
-            else:
-                db.execute("DELETE FROM proposals WHERE run_id = ?", (scope,))
-                db.execute("DELETE FROM undo_records WHERE run_id = ?", (scope,))
+            bg_keys, bg_dsh_ids, deleted_op_ids = self._delete_background_sessions_for_run_db(db, run_id)
         for op_id in deleted_op_ids:
             shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
-        return owned_keys
+        return bg_keys, bg_dsh_ids
+
+    def _expire_run_proposals_db(self, db, run_id: str) -> list[dict]:
+        rows = db.execute(
+            "SELECT * FROM proposals WHERE run_id = ? AND status IN ('pending', 'writing')",
+            (run_id,),
+        ).fetchall()
+        expired: list[dict] = []
+        for row in rows:
+            proposal = self.decode_proposal(row)
+            if proposal is None:
+                continue
+            self.proposal_status(db, proposal, "expired")
+            expired.append(self.public_proposal(proposal))
+        return expired
+
+    def expire_run_proposals(self, run_id: str) -> list[dict]:
+        """Mark pending/writing proposals targeting ``run_id`` as expired."""
+        with self.transaction() as db:
+            return self._expire_run_proposals_db(db, run_id)
+
+    def _detach_run_targets_db(self, db, run_id: str) -> list[dict]:
+        rows = db.execute(
+            """SELECT key FROM agent_sessions
+               WHERE background = 0
+                 AND ((target_kind = 'workflow_run' AND target_id = ?) OR run_id = ?)""",
+            (run_id, run_id),
+        ).fetchall()
+        keys = [r["key"] for r in rows]
+        if not keys:
+            return []
+        placeholders = ",".join("?" for _ in keys)
+        db.execute(
+            f"""UPDATE agent_sessions
+                SET target_kind = 'none', target_id = NULL, run_id = NULL, workspace = 'workflow'
+                WHERE key IN ({placeholders})""",
+            tuple(keys),
+        )
+        updated = db.execute(
+            f"SELECT * FROM agent_sessions WHERE key IN ({placeholders}) ORDER BY updated_at DESC",
+            tuple(keys),
+        ).fetchall()
+        return [self._session_dict(row) for row in updated]
+
+    def detach_run_targets(self, run_id: str) -> list[dict]:
+        """Detach interactive sessions targeting ``run_id`` to ``target_kind='none'`` without deleting history."""
+        with self.transaction() as db:
+            return self._detach_run_targets_db(db, run_id)
+
+    def cleanup_deleted_run(self, run_id: str) -> dict:
+        """Atomically clean up background step sessions/shots/undo/proposals and detach interactive sessions for a deleted run."""
+        with self.transaction() as db:
+            bg_keys, bg_dsh_ids, deleted_op_ids = self._delete_background_sessions_for_run_db(db, run_id)
+            db.execute("DELETE FROM shots WHERE run_id = ?", (run_id,))
+            db.execute("DELETE FROM undo_records WHERE run_id = ?", (run_id,))
+            expired_proposals = self._expire_run_proposals_db(db, run_id)
+            detached_sessions = self._detach_run_targets_db(db, run_id)
+        for op_id in deleted_op_ids:
+            shutil.rmtree(self.inputs_dir / op_id, ignore_errors=True)
+        return {
+            "deleted_bg_keys": bg_keys,
+            "deleted_bg_dsh_ids": bg_dsh_ids,
+            "detached_sessions": detached_sessions,
+            "expired_proposals": expired_proposals,
+        }

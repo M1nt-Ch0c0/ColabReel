@@ -262,13 +262,28 @@ class EditorTools:
         with self.lock:
             if self.run_id or self.deleted_run_id or self.target_kind == "none":
                 return None
+            if (
+                self.target_kind == "workflow_draft"
+                and isinstance(self.target_id, str)
+                and RUN_ID_RE.fullmatch(self.target_id)
+            ):
+                return self.target_id.removeprefix("wr_")
             scope_key = self.scope
         if isinstance(scope_key, str) and scope_key.startswith("as_"):
             store = getattr(self.runtime, "harness_store", None)
             if store is not None:
                 sess = store.get_session(scope_key)
-                if sess and isinstance(sess.get("scope"), str):
-                    scope_key = sess["scope"]
+                if sess:
+                    tgt = sess.get("target")
+                    if (
+                        isinstance(tgt, dict)
+                        and tgt.get("kind") == "workflow_draft"
+                        and isinstance(tgt.get("draft_id"), str)
+                        and RUN_ID_RE.fullmatch(tgt["draft_id"])
+                    ):
+                        return tgt["draft_id"].removeprefix("wr_")
+                    if isinstance(sess.get("scope"), str):
+                        scope_key = sess["scope"]
         if isinstance(scope_key, str) and RUN_ID_RE.fullmatch(scope_key):
             return scope_key.removeprefix("wr_")
         return None

@@ -1130,48 +1130,39 @@ def test_runtime_housekeeping_safe_prune_contract_and_shutdown_drain(tmp_path, m
     assert "助手插件目录" not in logs_text
 
 
-def test_seed_scope_session_respects_deletion_guard_and_delete_run_unbounded_keys(tmp_path, monkeypatch):
+def test_run_deletion_guard_blocks_active_target_run_and_detaches_interactive_sessions(tmp_path, monkeypatch):
     secret = tmp_path / "secret.env"
     secret.write_text("password=p\ntoken=t\n", encoding="utf-8")
     monkeypatch.setenv("QP_SECRET", str(secret))
     monkeypatch.setenv("QP_DSH_ENABLED", "0")
     rt = Runtime.open(tmp_path)
     try:
-        # 1. W1-P1-02: _seed_scope_session_if_needed must not resurrect a scope being deleted.
-        scope = "cr_" + "d" * 32
-        exchanges = [{"id": "t1", "user": "hi", "answer": "hello", "state": "done", "tools": []}]
-        in_delete = threading.Event()
-        release_delete = threading.Event()
-        monkeypatch.setattr(workflow_api, "recent_exchanges", lambda root, key: [] if release_delete.is_set() else exchanges)
-
-        def deleter():
-            with rt.harness_sessions.deletion_guard((scope,)):
-                in_delete.set()
-                assert release_delete.wait(3.0)
-                rt.harness_store.delete_session(scope)
-
-        t = threading.Thread(target=deleter, daemon=True)
-        t.start()
-        assert in_delete.wait(3.0)
-        # Concurrent seeding sees _deleting[scope] > 0 and returns without inserting!
-        workflow_api._seed_scope_session_if_needed(rt, scope)
-        release_delete.set()
-        t.join(timeout=3.0)
-        assert rt.harness_store.get_session(scope) is None
-
-        # 2. W1-P2-07: delete_run queries unbounded session_keys_for_run(run_id) and rejects 409 session_busy
-        #    when any returned key (even >100th or run_id-only with different scope) has an active turn!
-        run_id = "wr_unbounded1234"
-        extra_keys = [f"as_{i:032x}" for i in range(120)]
-        busy_key = extra_keys[-1]
-        monkeypatch.setattr(rt.harness_store, "session_keys_for_run", lambda rid: extra_keys if rid == run_id else [], raising=False)
-        lease = rt.harness_sessions.register_turn(busy_key, "t" * 32, threading.Event(), scope="other_scope")
+        # 1. Active turn targeting run_id blocks delete_run with 409 session_busy via run_deletion_guard.
+        run = rt.workflows.create_run({"topic": "guarded", "workflow": {"name": "G", "steps": [{"id": "s1", "type": "llm_script"}]}})
+        run_id = run["id"]
+        interactive = rt.harness_store.create_session(target_kind="workflow_run", target_id=run_id, title="活跃会话")
+        bg = rt.harness_store.create_session(scope=run_id, workspace="workflow", run_id=run_id, title="后台步骤", background=True)
+        lease = rt.harness_sessions.register_turn(
+            interactive["key"], "t" * 32, threading.Event(), target_run_id=run_id,
+        )
         try:
             with pytest.raises(HarnessError) as exc_info:
                 workflow_api.delete_run(run_id, rt)
             assert exc_info.value.code == "session_busy"
+            assert rt.workflows.get_run(run_id) is not None
         finally:
             rt.harness_sessions.clear_turn(lease)
+
+        # 2. Once idle, delete_run deletes ONLY background=1 sessions (enqueuing pending_dsh_forgets)
+        #    and detaches interactive sessions to target_kind='none' preserving history.
+        res = workflow_api.delete_run(run_id, rt)
+        assert res == {"ok": True}
+        assert rt.harness_store.get_session(bg["key"]) is None
+        assert rt.harness_store.is_pending_dsh_forget(bg["key"]) is True
+        detached = rt.harness_store.get_session(interactive["key"])
+        assert detached is not None
+        assert detached["target"] == {"kind": "none"}
+        assert detached["run_id"] is None
     finally:
         rt.shutdown()
 

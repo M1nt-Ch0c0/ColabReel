@@ -9,7 +9,7 @@ import { api, media } from '../../api/client'
 import type { ComfyPreset, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
 import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER, supportsGgufModel } from '../../lib/modelHint'
-import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
+import { comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { instant, quick } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
@@ -52,7 +52,6 @@ function PopoverPanel({ className, contentRef, children }: {
 }
 
 export function Composer() {
-  const [scope] = useState(assistantComposerScope)
   const ws = useStore(s => s.workspace)
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
@@ -128,7 +127,6 @@ export function Composer() {
       const editing = !video && (!!mask || draft.useRef || draft.chain)
       await useStore.getState().loadDsh()
       const r = await api.rewrite({
-        composer_scope: scope,
         text: draft.idea.trim(), mode: video ? 'video' : 'image', workflow: draft.workflow, num_frames: draft.frames,
         video_task: videoTask,
         edit_source_id: mask ? mask.source_id : undefined,

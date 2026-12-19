@@ -73,7 +73,7 @@ def test_operations_stay_linked_to_the_turn(tmp_path, outcome):
             return response.json()
 
         since = app.state.runtime.events.seq
-        accepted = http.post(base + "turn", json={"workspace": "image", "composer_scope": key, "turn_id": turn_id,
+        accepted = http.post(base + "turn", json={"workspace": "image", "conversation_key": key, "turn_id": turn_id,
                                                   "message": "Prepare two variants"}, timeout=8)
         assert accepted.status_code == 202
         with http.get(f"{url}/api/events?topics=exchange&since={since}", stream=True, timeout=8) as stream:

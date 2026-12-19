@@ -14,7 +14,7 @@ import {
 } from './useRunSaveQueue'
 import { findOrphanedShotConflicts, overlayRetainedShotEdits, useShotEdits } from './useShotEdits'
 import type { DescriptionEditMeta } from './WorkflowDescription'
-import type { CarriedChat, OpenRunOptions, OutputEditor, PendingWrite, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
+import type { OpenRunOptions, OutputEditor, PendingWrite, Selection, StepUpdate, WorkflowUpdate } from './workflowTypes'
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -816,11 +816,9 @@ export function canCommitAgentRefresh(params: {
 
 export function useRunEditor(
   run: WfRun,
-  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void,
+  openRun: (id: string, opts?: OpenRunOptions) => void,
   selection: Selection,
-  carriedChat?: CarriedChat | null,
-  consumePendingAction?: () => void,
-  clearCarriedChat?: () => void,
+  openDraft?: AgentBinding['openDraft'],
 ) {
   const data = useStore(s => s.wfData)!
   const setRun = useStore(s => s.setWfRun)
@@ -1350,9 +1348,7 @@ export function useRunEditor(
     getRevision,
     getEditorToken,
     openRun,
-    carriedChat,
-    clearCarriedChat,
-    consumePendingAction,
+    openDraft,
     hasDirtyInlineEdit: () => dirtyInlineRef.current,
     run: runAgent,
     onShotUpdate: shots.receiveOutput,

@@ -159,7 +159,7 @@ export function ShotOutputs({ runId, stepId, shots, field, styleBible, stale, di
             proposal={proposal}
             disabled={disabled || waiting !== undefined}
             changed={changed}
-            beforeWrite={editor.flush}
+            beforeWrite={() => editor.flush()}
             onChange={next => saveProposal(id, next, proposal.proposal_id)}
             onUpdate={editor.receive}
             onDismiss={() => saveProposal(id, undefined, proposal.proposal_id)}

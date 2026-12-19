@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import { api, ApiError, TransportError } from '../../../api/client'
-import type { AgentCommandCall, ChatImage, ErrorCode } from '../../../api/types'
+import type { AgentCommandCall, AgentTurnBody, ChatImage, ErrorCode, SessionTarget } from '../../../api/types'
 import { requestId } from '../../../lib/util'
 import { assistantComposerContext, useStore } from '../../../store/store'
 import { flushActiveNumericInput } from '../../../ui/NumericInput'
@@ -10,14 +10,19 @@ import type { useChatImages } from '../useChatImages'
 import { turnHistory } from './agentHistory'
 import { reconcileTerminalExchange } from './agentReconcile'
 import type { AgentAction, AgentConversationState } from './agentReducer'
-import { selectBusy, selectCarriedRows } from './agentSelectors'
+import { selectBusy } from './agentSelectors'
 import {
   captureEditorToken,
   isEditorUnchanged,
   type AgentBinding,
   type DetachedTurn,
-  type PreviewState,
 } from './agentTypes'
+import {
+  canonicalDraftId,
+  deriveStageTarget,
+  resolveEffectiveTurnTarget,
+  targetWorkspace,
+} from './sessionTarget'
 
 const STOP_HTTP_TIMEOUT_MS = 5000
 const STOP_STREAM_GRACE_MS = 1000
@@ -33,17 +38,18 @@ interface ActiveCommandState {
 }
 
 interface UseAgentTurnArgs {
-  scopeKey: string
   activeKeyRef: RefObject<string>
-  scopeReadyRef: RefObject<boolean>
+  sessionReadyRef: RefObject<boolean>
   sessionTransitioningRef: RefObject<boolean>
+  isSessionRebinding: (key: string) => boolean
+  activeSessionTargetRef: RefObject<SessionTarget>
+  ensureSessionKey: () => string
   latestBinding: RefObject<AgentBinding>
   selected: string
   selectedShot?: { id: string; n: number }
   stateRef: RefObject<AgentConversationState>
   dispatch: Dispatch<AgentAction>
   busy: boolean
-  preview: PreviewState | null
   setInput: Dispatch<SetStateAction<string>>
   chatImages: ReturnType<typeof useChatImages>
   prunePinnedBottom: () => void
@@ -70,17 +76,18 @@ function waitCancellable(ms: number, signal: AbortSignal): Promise<boolean> {
 }
 
 export function useAgentTurn({
-  scopeKey,
   activeKeyRef,
-  scopeReadyRef,
+  sessionReadyRef,
   sessionTransitioningRef,
+  isSessionRebinding,
+  activeSessionTargetRef,
+  ensureSessionKey,
   latestBinding,
   selected,
   selectedShot,
   stateRef,
   dispatch,
   busy,
-  preview,
   setInput,
   chatImages,
   prunePinnedBottom,
@@ -135,22 +142,28 @@ export function useAgentTurn({
   ) => {
     const chat = C.agent
     const message = text.trim() || (images.length ? chat.composer.imagePrompt : '')
+    const stageTarget = deriveStageTarget(latestBinding.current)
+    const { target: effectiveTarget, stageMatches } = resolveEffectiveTurnTarget({
+      sessionTarget: activeSessionTargetRef.current,
+      stageTarget,
+    })
+    const stageLocked = stageMatches && !!latestBinding.current.locked
     if (
       !message
       || busy
       || selectBusy(stateRef.current)
       || requestRef.current
-      || latestBinding.current.locked
-      || preview
-      || !scopeReadyRef.current
+      || stageLocked
+      || !sessionReadyRef.current
       || sessionTransitioningRef.current
+      || isSessionRebinding(activeKeyRef.current)
     ) {
       return
     }
 
     flushActiveNumericInput()
 
-    const targetKey = activeKeyRef.current
+    const targetKey = activeKeyRef.current || ensureSessionKey()
     const isCurrentSession = () => mountedRef.current && activeKeyRef.current === targetKey
     const id = requestId()
     const active: ActiveCommandState = {
@@ -162,7 +175,7 @@ export function useAgentTurn({
       key: targetKey,
     }
     requestRef.current = active
-    dispatch({ type: 'TURN_START_PREPARING', scopeKey, conversationKey: targetKey, turnId: id })
+    dispatch({ type: 'TURN_START_PREPARING', conversationKey: targetKey, turnId: id })
 
     if (consumeDraft === 'slash' || (consumeDraft && command)) {
       setInput(prev => (prev.trimStart().startsWith('/') ? '' : prev))
@@ -172,17 +185,7 @@ export function useAgentTurn({
     }
     prunePinnedBottom()
 
-    const currentExchanges = stateRef.current.exchanges
-    const historyRows = [
-      ...selectCarriedRows({
-        preview: null,
-        activeKey: targetKey,
-        scopeKey,
-        carriedChat: latestBinding.current.carriedChat,
-        exchanges: currentExchanges,
-      }),
-      ...currentExchanges,
-    ]
+    const historyRows = stateRef.current.exchanges
 
     dispatch({
       type: 'APPEND_EXCHANGE',
@@ -192,6 +195,7 @@ export function useAgentTurn({
         answer: '',
         state: 'working',
         origin: 'studio',
+        target: effectiveTarget,
         attachments: images,
         ...(command ? { command } : {}),
         tools: [],
@@ -203,7 +207,7 @@ export function useAgentTurn({
     let baseToken: ReturnType<typeof captureEditorToken> | undefined
 
     try {
-      if (latestBinding.current.beforeSend && !(await latestBinding.current.beforeSend())) {
+      if (stageMatches && latestBinding.current.beforeSend && !(await latestBinding.current.beforeSend())) {
         if (isCurrentSession()) {
           dispatch({
             type: 'AMEND_EXCHANGE',
@@ -222,47 +226,79 @@ export function useAgentTurn({
       }
 
       const base = latestBinding.current
-      if (base.locked) throw new ApiError(409, '', 'busy')
+      const liveStageTarget = deriveStageTarget(base)
+      const resolved = resolveEffectiveTurnTarget({
+        sessionTarget: activeSessionTargetRef.current,
+        stageTarget: liveStageTarget,
+      })
+      const sendTarget = resolved.target
+      const sendMatchesStage = resolved.stageMatches
+      if (sendMatchesStage && base.locked) throw new ApiError(409, '', 'busy')
+
       baseToken = base.getEditorToken?.() ?? captureEditorToken(base)
-      const startNavSeq = base.getNavIntentSeq?.()
+      const startNavSeq = sendMatchesStage ? base.getNavIntentSeq?.() : undefined
       const handoff: DetachedTurn = {
         id,
         key: targetKey,
         baseToken,
         baseEditor: base.editor,
-        status: base.status,
-        runId: base.runId,
-        workspace: base.workspace,
+        target: sendTarget,
+        matchedStageAtStart: sendMatchesStage,
+        status: sendMatchesStage ? base.status : undefined,
+        runId: sendTarget.kind === 'workflow_run' ? (sendTarget.run_id ?? undefined) : undefined,
+        workspace: sendTarget.kind === 'image' || sendTarget.kind === 'video' ? sendTarget.kind : undefined,
         navIntentSeq: startNavSeq,
       }
       turnHandoffsRef.current.set(id, handoff)
       active.dispatched = true
 
-      await api.wf.agentTurn({
-        ...base.editor,
-        selected_step: selected,
-        selected_shot: selectedShot?.id,
-        run_id: base.runId,
-        draft_id: base.draftId,
+      const turnBody: AgentTurnBody = {
         turn_id: id,
         message,
-        conversation_key: targetKey || undefined,
+        conversation_key: targetKey,
+        target: sendTarget,
+        workspace: targetWorkspace(sendTarget),
         command: command ?? undefined,
         images: images.length
           ? images.map(image => ('id' in image ? image : { name: image.name, data_url: image.data_url }))
           : undefined,
         history: turnHistory(historyRows),
-        workspace: base.workspace,
-        composer_scope: base.composerScope,
-        composer: base.workspace ? assistantComposerContext() : undefined,
-        composer_client: base.workspace ? composerClient : undefined,
-      }, active.controller.signal)
+      }
+
+      if (sendMatchesStage) {
+        if (sendTarget.kind === 'workflow_run') {
+          turnBody.run_id = base.runId
+          turnBody.workflow = base.editor.workflow
+          turnBody.topic = base.editor.topic
+          turnBody.selected_step = selected
+          turnBody.selected_shot = selectedShot?.id
+        } else if (sendTarget.kind === 'workflow_draft') {
+          turnBody.draft_id = base.draftId
+          turnBody.workflow = base.editor.workflow
+          turnBody.topic = base.editor.topic
+          turnBody.selected_step = selected
+          turnBody.selected_shot = selectedShot?.id
+        } else if (sendTarget.kind === 'none') {
+          turnBody.workflow = base.editor.workflow
+          turnBody.topic = base.editor.topic
+        } else if (sendTarget.kind === 'image' || sendTarget.kind === 'video') {
+          turnBody.composer = assistantComposerContext()
+          turnBody.composer_client = composerClient
+        }
+      } else if (sendTarget.kind === 'workflow_draft' && sendTarget.draft_id) {
+        // If user edited this draft before switching tabs, keep sending the in-memory draft snapshot.
+        const storeDraft = useStore.getState().wfDraft
+        if (storeDraft && canonicalDraftId(storeDraft.draftId) === canonicalDraftId(sendTarget.draft_id)) {
+          turnBody.workflow = storeDraft.workflow
+          turnBody.topic = storeDraft.topic
+        }
+      }
+
+      await api.wf.agentTurn(turnBody, active.controller.signal)
 
       if (requestRef.current === active) requestRef.current = null
       if (!isCurrentSession()) return
 
-      // Fast-turn microtask guard: SSE `started` or even terminal `done`/`error` may have arrived
-      // on EventSource before the 202 JSON response microtask resolved.
       const liveRow = stateRef.current.exchanges.find(row => row.id === id)
       if (!liveRow || liveRow.state === 'working') {
         dispatch({ type: 'TURN_STREAMING', turnId: id })
@@ -323,6 +359,7 @@ export function useAgentTurn({
               handoff: afterHandoff,
               activeKeyRef,
               latestBinding,
+              activeSessionTargetRef,
               dispatch,
               handledRemoteEditors,
               triggerOpsSync,
@@ -361,7 +398,13 @@ export function useAgentTurn({
       if (error?.code === 'revision_conflict') {
         const current = latestBinding.current
         const currentToken = current.getEditorToken?.() ?? captureEditorToken(current)
-        if (baseToken && isEditorUnchanged(baseToken, currentToken)) {
+        if (
+          stageMatches
+          && effectiveTarget.kind === 'workflow_run'
+          && current.runId === effectiveTarget.run_id
+          && baseToken
+          && isEditorUnchanged(baseToken, currentToken)
+        ) {
           await current.refresh?.().catch(() => {})
         }
         if (isCurrentSession()) {
@@ -398,10 +441,10 @@ export function useAgentTurn({
       if (requestRef.current === active) requestRef.current = null
     }
   }, [
-    activeKeyRef, busy, chatImages, clearStopForTurn, dispatch, handledRemoteEditors,
-    latestBinding, onHostDisconnected, preview, prunePinnedBottom, scopeKey,
-    scopeReadyRef, selected, selectedShot, sessionTransitioningRef, setInput,
-    stateRef, triggerOpsSync, triggerTimelineSync, turnHandoffsRef,
+    activeKeyRef, activeSessionTargetRef, busy, chatImages, clearStopForTurn, dispatch, ensureSessionKey,
+    handledRemoteEditors, isSessionRebinding, latestBinding, onHostDisconnected, prunePinnedBottom, selected, selectedShot,
+    sessionReadyRef, sessionTransitioningRef, setInput, stateRef, triggerOpsSync, triggerTimelineSync,
+    turnHandoffsRef,
   ])
 
   const reconcileStoppedFallback = useCallback(async (targetKey: string, targetId: string) => {
@@ -434,6 +477,7 @@ export function useAgentTurn({
           handoff,
           activeKeyRef,
           latestBinding,
+          activeSessionTargetRef,
           dispatch,
           handledRemoteEditors,
           triggerOpsSync,
@@ -463,7 +507,7 @@ export function useAgentTurn({
     }
     dispatch({ type: 'TURN_RECONCILING', turnId: targetId })
     triggerTimelineSync()
-  }, [activeKeyRef, dispatch, handledRemoteEditors, latestBinding, stateRef, triggerOpsSync, triggerTimelineSync, turnHandoffsRef])
+  }, [activeKeyRef, activeSessionTargetRef, dispatch, handledRemoteEditors, latestBinding, stateRef, triggerOpsSync, triggerTimelineSync, turnHandoffsRef])
 
   const stop = useCallback(async () => {
     if (stateRef.current.turn.phase === 'stopping' || stopAbortRef.current) return
@@ -474,16 +518,14 @@ export function useAgentTurn({
     const targetId = writing?.id ?? (stateRef.current.turn.turnId || active?.id)
     if (!targetId) return
 
-    dispatch({ type: 'TURN_STOP_REQUESTED', turnId: targetId, conversationKey: targetKey, scopeKey })
+    dispatch({ type: 'TURN_STOP_REQUESTED', turnId: targetId, conversationKey: targetKey })
 
-    // 1. Pre-dispatch cancellation: abort before HTTP turn command ever starts.
     if (active && active.id === targetId && !active.dispatched) {
       active.preDispatchAborted = true
       active.controller.abort()
       return
     }
 
-    // 2. No server conversation key (purely local fallback): abort locally.
     if (!targetKey) {
       if (active && active.id === targetId) {
         active.stopAccepted = true
@@ -501,133 +543,86 @@ export function useAgentTurn({
           dispatch({ type: 'TURN_STOP_RETRY', turnId: targetId })
           const waited = await waitCancellable(STOP_RETRY_DELAYS_MS[attempt - 1], runController.signal)
           if (!waited || !mountedRef.current || activeKeyRef.current !== targetKey) return
+          const curRow = stateRef.current.exchanges.find(row => row.id === targetId)
+          if (curRow && curRow.state !== 'working') return
         }
 
-        // Check if turn already settled via SSE while waiting.
-        const currentRow = stateRef.current.exchanges.find(row => row.id === targetId)
-        if (currentRow && currentRow.state !== 'working' && (!active || requestRef.current !== active)) {
-          dispatch({ type: 'TURN_SETTLED', turnId: targetId, phase: 'idle' })
-          return
-        }
+        const attemptController = new AbortController()
+        const onParentAbort = () => attemptController.abort()
+        runController.signal.addEventListener('abort', onParentAbort, { once: true })
+        const httpTimer = window.setTimeout(() => attemptController.abort(), STOP_HTTP_TIMEOUT_MS)
 
-        const reqController = new AbortController()
-        const onRunAbort = () => reqController.abort()
-        runController.signal.addEventListener('abort', onRunAbort, { once: true })
-        const timeoutId = window.setTimeout(() => reqController.abort(), STOP_HTTP_TIMEOUT_MS)
-
-        let stopped = false
         try {
-          const res = await api.wf.stopTurn(targetKey, targetId, reqController.signal)
-          stopped = !!res.stopped
-        } catch {
-          stopped = false
-        } finally {
-          window.clearTimeout(timeoutId)
-          runController.signal.removeEventListener('abort', onRunAbort)
-        }
+          const result = await api.wf.stopTurn(targetKey, targetId, attemptController.signal)
+          window.clearTimeout(httpTimer)
+          runController.signal.removeEventListener('abort', onParentAbort)
+          if (!mountedRef.current || activeKeyRef.current !== targetKey) return
 
-        if (!mountedRef.current || runController.signal.aborted || activeKeyRef.current !== targetKey) return
-
-        if (stopped) {
-          if (active && requestRef.current === active && active.id === targetId) {
-            active.stopAccepted = true
-          }
-          const latestRow = stateRef.current.exchanges.find(row => row.id === targetId)
-          if (latestRow && latestRow.state !== 'working') {
-            dispatch({ type: 'TURN_SETTLED', turnId: targetId, phase: 'idle' })
+          if (result.stopped) {
+            if (active && active.id === targetId) {
+              active.stopAccepted = true
+            }
+            const alreadySettled = stateRef.current.exchanges.find(row => row.id === targetId)
+            if (alreadySettled && alreadySettled.state !== 'working') {
+              dispatch({ type: 'TURN_SETTLED', turnId: targetId, phase: 'idle' })
+              return
+            }
+            graceTurnIdRef.current = targetId
+            window.clearTimeout(graceTimerRef.current)
+            graceTimerRef.current = window.setTimeout(() => {
+              graceTimerRef.current = 0
+              graceTurnIdRef.current = ''
+              void reconcileStoppedFallback(targetKey, targetId)
+            }, STOP_STREAM_GRACE_MS)
             return
           }
-          window.clearTimeout(graceTimerRef.current)
-          graceTurnIdRef.current = targetId
-          graceTimerRef.current = window.setTimeout(() => {
-            graceTimerRef.current = 0
-            graceTurnIdRef.current = ''
-            void reconcileStoppedFallback(targetKey, targetId)
-          }, STOP_STREAM_GRACE_MS)
-          return
-        }
 
-        // Stop returned false or failed transiently: inspect authoritative server timeline before retrying.
-        let timelineSettled = false
-        try {
-          const timeline = await api.wf.conversation(targetKey)
-          if (!mountedRef.current || runController.signal.aborted || activeKeyRef.current !== targetKey) return
-          const afterRow = stateRef.current.exchanges.find(row => row.id === targetId)
-          if ((afterRow && afterRow.state !== 'working') || (!turnHandoffsRef.current.has(targetId) && handledRemoteEditors.current.has(targetId))) {
-            dispatch({ type: 'TURN_SETTLED', turnId: targetId, phase: 'idle' })
-            return
-          }
-          const visibleSaved = timeline.exchanges.filter(row => !row.background)
-          const serverRow = visibleSaved.find(item => item.id === targetId)
-          if (serverRow && serverRow.state !== 'working') {
-            const handoff = turnHandoffsRef.current.get(targetId) ?? stateRef.current.detachedTurns[targetId]
-            turnHandoffsRef.current.delete(targetId)
-            await reconcileTerminalExchange({
-              key: targetKey,
-              turnId: targetId,
-              serverRow,
-              visibleSaved,
-              writing: !!timeline.writing,
-              revision: timeline.revision,
-              handoff,
-              activeKeyRef,
-              latestBinding,
-              dispatch,
-              handledRemoteEditors,
-              triggerOpsSync,
-            })
-            timelineSettled = true
-          } else if (!timeline.writing && !serverRow && (!active || requestRef.current !== active)) {
-            turnHandoffsRef.current.delete(targetId)
+          await reconcileStoppedFallback(targetKey, targetId)
+          return
+        } catch (err) {
+          window.clearTimeout(httpTimer)
+          runController.signal.removeEventListener('abort', onParentAbort)
+          if (runController.signal.aborted || !mountedRef.current || activeKeyRef.current !== targetKey) return
+          const settledRow = stateRef.current.exchanges.find(row => row.id === targetId)
+          if (settledRow && settledRow.state !== 'working') return
+
+          const retryable = err instanceof TransportError
+            || (err instanceof DOMException && err.name === 'AbortError')
+            || (err instanceof ApiError && err.status >= 500)
+          if (!retryable || attempt === STOP_RETRY_DELAYS_MS.length) {
+            toast(C.toast.stopFailed, 'err')
             dispatch({
-              type: 'RECONCILE_TURN_TERMINAL',
-              key: targetKey,
+              type: 'TURN_STOP_FAILED',
               turnId: targetId,
-              saved: visibleSaved,
-              writing: false,
-              revision: timeline.revision,
-              fallbackState: 'stopped',
+              hasLocalStream: !!requestRef.current && requestRef.current.id === targetId,
             })
-            timelineSettled = true
+            return
           }
-        } catch {
-          /* Transient timeline read error; proceed to bounded retry. */
-        }
-
-        if (timelineSettled) return
-        if (attempt === STOP_RETRY_DELAYS_MS.length) {
-          dispatch({
-            type: 'TURN_STOP_FAILED',
-            turnId: targetId,
-            hasLocalStream: stateRef.current.exchanges.some(r => r.id === targetId && r.state === 'working'),
-          })
-          toast(C.toast.stopFailed, 'err')
-          triggerTimelineSync()
-          return
         }
       }
     } finally {
-      if (stopAbortRef.current === runController) stopAbortRef.current = null
+      if (stopAbortRef.current === runController) {
+        stopAbortRef.current = null
+      }
     }
-  }, [
-    activeKeyRef, dispatch, handledRemoteEditors, latestBinding, reconcileStoppedFallback,
-    scopeKey, stateRef, toast, triggerOpsSync, triggerTimelineSync, turnHandoffsRef,
-  ])
+  }, [activeKeyRef, dispatch, reconcileStoppedFallback, stateRef, toast])
+
+  /**
+   * Detaches local view tracking on session switch without aborting the outgoing server turn,
+   * so background sessions keep completing server-side while the user switches freely.
+   */
+  const detachLocalTurn = useCallback(() => {
+    clearStopResources()
+    requestRef.current = null
+  }, [clearStopResources])
 
   const hasActiveLocalRequest = useCallback(() => !!requestRef.current, [])
-  const getActiveLocalTurnId = useCallback(() => requestRef.current?.id ?? null, [])
-  const abortLocalTurn = useCallback(() => {
-    clearStopResources()
-    requestRef.current?.controller.abort()
-  }, [clearStopResources])
 
   return {
     send,
     stop,
-    abortLocalTurn,
+    detachLocalTurn,
     clearStopForTurn,
-    requestRef,
     hasActiveLocalRequest,
-    getActiveLocalTurnId,
   }
 }

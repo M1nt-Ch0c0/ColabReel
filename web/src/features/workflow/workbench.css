@@ -364,12 +364,41 @@ fieldset.node-fields:empty { display: none; }
 .agent-head .seg button { height: 28px; padding-inline: 9px; color: var(--fg-soft); font-size: 13px; font-weight: 600; }
 .agent-tab, .agent-history { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .agent-context {
-  display: flex; flex: none; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+  display: flex; flex: none; align-items: center; gap: 6px; min-height: 32px; padding: 4px 12px;
   color: var(--fg-soft); background: var(--shade); font-size: 12.5px; font-weight: 450;
+  border-bottom: 1px solid var(--line);
+}
+.agent-context[data-target-state='mismatch'] {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.agent-context[data-target-state='detached'] {
+  background: var(--warn-soft);
+  color: var(--fg);
 }
 .agent-context svg { flex: none; }
 .agent-context b { color: var(--fg); font-weight: 600; }
-.agent-context button { margin-left: auto; }
+.agent-target-label {
+  display: inline-flex; align-items: center; gap: 2px; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.agent-target-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.agent-target-btn {
+  display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 8px;
+  border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--bg-2);
+  color: var(--fg); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap;
+  cursor: pointer; transition: background .14s var(--ease), border-color .14s var(--ease), color .14s var(--ease);
+}
+.agent-target-btn:hover:not(:disabled) { background: var(--shade-2); border-color: var(--accent); color: var(--accent); }
+.agent-target-btn:disabled { opacity: .55; cursor: not-allowed; }
+.agent-target-btn.primary {
+  background: var(--accent); border-color: var(--accent); color: var(--accent-ink);
+}
+.agent-target-btn.primary:hover:not(:disabled) { opacity: .92; color: var(--accent-ink); }
+.proposal-target-guard {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-top: 8px; border-top: 1px solid var(--line); font-size: 12px; color: var(--fg-soft);
+}
 .agent-history { position: relative; }
 .agent-log { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 14px 48px; overflow-anchor: none; }
 .agent-log-inner { display: flex; flex-direction: column; min-width: 0; }
@@ -691,18 +720,6 @@ fieldset.node-fields:empty { display: none; }
   .agent-session:focus-within .agent-session-del { opacity: 1; }
 }
 
-.agent-preview-bar {
-  height: 36px; flex: none; position: sticky; top: 0; z-index: 1;
-  background: var(--glass-solid); border-bottom: 1px solid var(--line);
-  padding: 0 10px 0 12px; font-size: 12.5px; display: flex; align-items: center; gap: 6px; min-width: 0;
-}
-.agent-preview-bar > svg { flex: none; color: var(--fg-soft); }
-.agent-preview-title {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-soft);
-}
-.agent-preview-actions { display: flex; align-items: center; gap: 6px; flex: none; }
-.agent-preview-new { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--accent); font-weight: 600; }
-
 .agent-note {
   margin-top: 14px; background: var(--shade); border-radius: var(--r); padding: 10px 12px;
   width: 100%; display: flex; flex-direction: column; gap: 8px;
@@ -855,7 +872,7 @@ fieldset.node-fields:empty { display: none; }
   .graph-ports .graph-port, .graph-ports .graph-unplug { min-height: var(--port-row); }
   .graph-node .node-fields input:not([type=range]), .graph-node .node-fields textarea, .graph-node .node-fields select { font-size: 16px; }
   .workflow-agent .agent-compose textarea, .var-form input, .var-form select, .step-out textarea, .shot-ai input { font-size: 16px; }
-  .agent-context { height: 36px; }
+  .agent-context { min-height: 36px; height: auto; flex-wrap: wrap; }
   .var-row-content { min-height: 36px; }
   .agent-builtins summary { min-height: 36px; }
 }
@@ -869,7 +886,7 @@ fieldset.node-fields:empty { display: none; }
     height: min(calc(100dvh - 16px), 560px);
   }
   .agent-head { height: 44px; }
-  .agent-context { height: 28px; }
+  .agent-context { min-height: 28px; height: auto; }
   .agent-compose { padding: 6px 10px 8px; gap: 4px; }
   .agent-compose textarea { min-height: 36px; padding: 6px 10px 2px; }
   .agent-compose-bar { min-height: 32px; height: 32px; }

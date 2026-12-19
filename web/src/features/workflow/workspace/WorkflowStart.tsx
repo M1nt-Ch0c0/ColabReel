@@ -9,7 +9,7 @@ import { NODE_ICONS } from '../NodeCanvas'
 import { useRegisterStageBridge } from '../stageBridge'
 import type { AgentBinding } from '../WorkflowAgent'
 import {
-  blankWorkflow, type CarriedChat, type OpenRunOptions, type OpenTplOptions, type Selection,
+  blankWorkflow, type OpenRunOptions, type OpenTplOptions, type Selection,
 } from './workflowTypes'
 
 const NOOP = () => {}
@@ -20,10 +20,9 @@ export function WorkflowStart({ builtin, navGen, isNavGenCurrent, getExplicitNav
   isNavGenCurrent: (gen: number) => boolean
   getExplicitNavSeq: () => number
   onOpen: (d: WfDef, withAgent?: boolean, opts?: OpenTplOptions) => void
-  openRun: (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => void
+  openRun: (id: string, opts?: OpenRunOptions) => void
   selection?: Selection
 }) {
-  const [draftId] = useState(newRequestId)
   const [mountNavGen] = useState(navGen)
   const mountedRef = useRef(true)
   const locked = useStore(s => !!s.sheet)
@@ -36,29 +35,31 @@ export function WorkflowStart({ builtin, navGen, isNavGenCurrent, getExplicitNav
 
   const binding = useMemo<AgentBinding>(() => ({
     editor: { topic: '', workflow: blank },
-    draftId,
     locked,
     isLifecycleCurrent: () => mountedRef.current && isNavGenCurrent(mountNavGen),
     getNavIntentSeq: getExplicitNavSeq,
     apply: async (next, _revision, meta) => {
+      const draftId = newRequestId()
       const draftWorkflow = normalizeWorkflowDef({ ...next.workflow, default_topic: next.topic })
       const draftEditor = { topic: next.topic, workflow: draftWorkflow }
       const pendingAction = meta?.runRequest && meta.exchangeId
         ? { exchangeId: meta.exchangeId, action: meta.runRequest, fingerprint: snapshotFingerprint(draftEditor) }
         : null
-      onOpen(draftWorkflow, true, { draftId, pendingAction })
+      onOpen(draftWorkflow, true, { draftId, topic: next.topic, pendingAction })
       return {
         editor: draftEditor,
+        draftId,
         token: { localEditSequence: 0, fingerprint: snapshotFingerprint(draftEditor) },
       }
     },
     openRun,
+    openDraft: (workflow, opts) => onOpen(workflow, false, opts),
     run: NOOP,
-  }), [blank, draftId, getExplicitNavSeq, isNavGenCurrent, locked, mountNavGen, onOpen, openRun])
+  }), [blank, getExplicitNavSeq, isNavGenCurrent, locked, mountNavGen, onOpen, openRun])
 
   useRegisterStageBridge({
     kind: 'workflow_start',
-    stageKey: draftId,
+    stageKey: 'workflow_start',
     binding,
     selected: '',
     clearSelection: NOOP,
