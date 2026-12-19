@@ -17,6 +17,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
+from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, DEFAULT_VIDEO_REPO
 from ..errors import StateConflict
 from ..logs import redact_secrets
 from . import preferences, references
@@ -430,7 +431,7 @@ def job_public(job: dict | None) -> dict | None:
         "status": job.get("status", "error"),
         "mode": p.get("mode", "image"),
         "engine": p.get("engine", "diffusers"),
-        "model": p.get("model") or "MiniMaxAI/MiniMax-H3",
+        "model": p.get("model") or (DEFAULT_VIDEO_REPO if p.get("mode") == "video" else DEFAULT_IMAGE_MODEL_ID),
         "comfy": p.get("comfy"),
         "workflow": p.get("workflow"),
         "gpu": job.get("runtime_gpu") or p.get("gpu", ""),
@@ -1201,7 +1202,7 @@ def enqueue_internal(
     else:
         target = "/".join(payload.get("gpu_pool") or [payload["gpu"]])
     studio.log(
-        f"已加入队列：{'视频 (MiniMax-H3)' if payload['mode'] == 'video' else '生图 ' + payload.get('model', '')}"
+        f"已加入队列：{'视频' if payload['mode'] == 'video' else '生图'} {payload.get('model', '')}"
         f" × {count}，算力={target}，{payload['width']}x{payload['height']}，steps={payload['steps']}"
     )
     return created

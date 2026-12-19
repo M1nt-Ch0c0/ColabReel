@@ -14,7 +14,6 @@ from .catalog import (
     LIMITS,
     RECENT_MODELS_MAX,
     STUDIO_PRESETS_MAX,
-    VIDEO_WORKFLOWS,
 )
 from .lora_compat import LoraMismatch, inspect_loras, list_files
 from .parameters import (
@@ -24,12 +23,10 @@ from .parameters import (
     comfy_template_by_id,
     image_engine,
     normalize_comfy_config,
-    normalize_h3_precision,
     normalize_loras,
-    normalize_video_offload_mode,
     snap_size,
     validate_image_model,
-    validate_video_model,
+    video_options,
 )
 from .video_reference import VIDEO_TASKS
 
@@ -233,23 +230,12 @@ def save_studio_preset(studio, body: dict) -> tuple[dict, list[dict]]:
         "updated_at": now,
     }
     if mode == "video":
-        entry["model"] = validate_video_model(body.get("model"))
-        wf = str(body.get("workflow") or "t2va")
-        entry["workflow"] = wf if wf in {w["id"] for w in VIDEO_WORKFLOWS} else "t2va"
-        if wf == "ref2va" and body.get("video_task"):
+        entry.update(video_options(body))
+        if entry["workflow"] == "ref2va" and body.get("video_task"):
             task = str(body["video_task"])
             if task not in VIDEO_TASKS:
                 raise ValueError("不支持的视频参考用途")
             entry["video_task"] = task
-        try:
-            frames = as_int(body.get("num_frames"), d["num_frames"])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("帧数格式不对") from exc
-        entry["num_frames"] = int(clamp(frames, LIMITS["frames_min"], LIMITS["frames_max"]))
-        om = normalize_video_offload_mode(body.get("offload_mode"), body.get("auto_offload", True))
-        entry["offload_mode"] = om
-        entry["h3_precision"] = normalize_h3_precision(body.get("h3_precision"))
-        entry["auto_offload"] = om != "none"
     else:
         # Honor explicit engine="comfyui" OR top-level/nested ComfyUI fields without silently
         # downgrading to diffusers.

@@ -842,5 +842,19 @@ describe('per-model video timing', () => {
     assert.deepEqual(switchVideoModel(profile, 't2va', 21), { workflow: 't2va', frames: 21 })
     assert.equal(profile.supportsQuantization, false)
     assert.equal(videoProfile('owner/custom-h3').alignment.fps, 24)
+
+    resetStore()
+    const store = storeMod.useStore
+    store.setState({ cfg: { ...SAMPLE_CONFIG, video_models: [preview] } })
+    store.getState().setWorkspace('video')
+    const switched = switchVideoModel(profile, 'ref2va', 124)
+    assert.equal(await storeMod.applyAssistantComposerPatch({
+      workspace: 'video', base_revision: store.getState().draftRevision,
+      changes: { model: preview.id, workflow: switched.workflow, num_frames: switched.frames },
+    }), true)
+    const context = storeMod.assistantComposerContext()
+    assert.equal(context.num_frames, 13)
+    assert.equal(context.workflow, 't2va')
+    assert.equal(Object.hasOwn(context, 'h3_precision'), false)
   })
 })

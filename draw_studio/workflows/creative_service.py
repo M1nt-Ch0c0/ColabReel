@@ -10,7 +10,10 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, model_validator
 
 from .. import media
-from ..colab.model_registry import DEFAULT_IMAGE_MODEL_ID, IMAGE_MODEL_SPECS, model_engine, resolve_model_spec, video_timing
+from ..colab.model_registry import (
+    DEFAULT_IMAGE_MODEL_ID, IMAGE_MODEL_SPECS, canonical_video_model_id, model_engine, resolve_model_spec,
+    runtime_profile, video_timing,
+)
 from ..errors import StateConflict
 from ..generation.catalog import (
     COMFY_BUILTIN_PRESETS, LIMITS, STUDIO_BUILTIN_PRESETS,
@@ -503,6 +506,24 @@ def sync_references_composer(editor, data: ReferencesAction, result: dict) -> di
         return copy.deepcopy(patch)
 
 
+def _video_changes(changes: dict, inherited: dict, *, editing: bool) -> None:
+    previous = inherited.get("model")
+    selected = changes.get("model") or previous
+    profile = runtime_profile("video", selected)
+    if "num_frames" in changes:
+        validate_video_frames(changes["num_frames"], model=selected)
+    if "h3_precision" in changes and changes["h3_precision"] not in profile.precisions:
+        raise invalid_argument("所选视频模型不支持此权重精度", "spec.h3_precision")
+    if not editing or canonical_video_model_id(selected) == canonical_video_model_id(previous):
+        return
+    # Model switches may replace inherited settings. Explicit choices go
+    # through the same validator as a submitted request, without correction.
+    if inherited.get("workflow") not in profile.workflows:
+        changes.setdefault("workflow", profile.workflow(None))
+    if not profile.timing.accepts(inherited.get("num_frames")):
+        changes.setdefault("num_frames", profile.timing.default)
+
+
 def generation(editor, args):
     op = args["op"]
     if op not in ("edit_composer", "prepare", "submit_image", "submit_video"):
@@ -533,9 +554,9 @@ def generation(editor, args):
     if mode == "image":
         inherited_model = (prev_changes.get("model") or base.get("model")) if workspace == "image" else None
         _resolve_image_engine_changes(changes, inherited_model=inherited_model)
-    if mode == "video" and "num_frames" in changes:
-        selected = changes.get("model") or prev_changes.get("model") or (base.get("model") if workspace == "video" else None)
-        changes["num_frames"] = validate_video_frames(changes["num_frames"], model=selected)
+    else:
+        _video_changes(changes, merge_spec(base, prev_changes) if workspace == "video" else {},
+                       editing=op == "edit_composer")
     service = editor.runtime.operations
     if op == "edit_composer":
         if workspace not in ("image", "video") or mode != workspace:
@@ -586,7 +607,11 @@ def generation(editor, args):
             patch = {"workspace": mode, "base_revision": context.get("revision"), "changes": emitted}
             if editor.composer_patch:
                 merged_changes = merge_spec(editor.composer_patch["changes"], emitted)
-                if mode == "image" and emitted.get("engine") == "diffusers":
+                if mode == "video":
+                    for key in ("h3_precision", "offload_mode"):
+                        if key not in normalized:
+                            merged_changes.pop(key, None)
+                elif emitted.get("engine") == "diffusers":
                     merged_changes.pop("comfy", None)
                 elif mode == "image" and emitted.get("engine") == "comfyui" and prev_engine != "comfyui" and "comfy" in emitted:
                     merged_changes["comfy"] = emitted["comfy"]

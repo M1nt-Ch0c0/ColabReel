@@ -108,3 +108,64 @@ def test_legacy_gallery_timing_uses_the_saved_model_but_never_replaces_measured_
         assert rt.store.get("001")["media_duration_s"] == 7.25
     finally:
         rt.shutdown()
+
+
+@pytest.mark.parametrize("requested,expected", [(None, 13), (9, 9), (45, 29)])
+def test_presets_and_jobs_share_model_limits_after_a_restart(preview, tmp_path, requested, expected):
+    from tests.harness_fixture import local_runtime
+
+    body = {"mode": "video", "name": "New adapter", "model": preview.id}
+    if requested is not None:
+        body["num_frames"] = requested
+    with local_runtime(tmp_path) as rt:
+        preset, _ = rt.studio.save_studio_preset(body)
+        assert preset["num_frames"] == expected and "h3_precision" not in preset
+        with pytest.raises(ValueError):
+            rt.studio.save_studio_preset(dict(body, workflow="ref2va"))
+    with local_runtime(tmp_path) as reopened:
+        reopened.recover()
+        restored, = reopened.studio.studio_presets()
+        job = normalize_job({**restored, "prompt": "test"})
+        assert job["num_frames"] == expected and job["workflow"] == "t2va"
+        assert "h3_precision" not in job
+
+
+def test_non_h3_video_failure_does_not_record_planner_telemetry(preview, tmp_path):
+    from unittest.mock import patch
+    from tests.harness_fixture import local_runtime
+
+    with local_runtime(tmp_path) as rt, patch.object(rt.studio, "_acquire_session", side_effect=OSError("offline")), \
+         patch.object(rt.colab, "has_credentials", return_value=True):
+        job, = rt.studio.enqueue(normalize_job({"mode": "video", "model": preview.id, "prompt": "test"}))
+        failed = rt.studio.wait_for_job(job["id"], timeout=4)
+        assert failed["status"] == "error" and failed["model"] == preview.id
+        assert rt.studio.memory_attempts(job["id"]) is None
+
+
+def test_legacy_video_mode_is_canonical_before_validating_reference_fields():
+    job = normalize_job({"mode": "video", "workflow": "i2va", "reference_round_ids": ["001"], "prompt": "test"})
+    assert job["workflow"] == "fl2va" and job["has_image"]
+
+
+def test_assistant_model_change_corrects_only_inherited_options(preview, tmp_path):
+    from draw_studio.workflows.agent_tools import EditorTools
+    from tests.harness_fixture import local_runtime
+
+    with local_runtime(tmp_path) as rt:
+        editor = EditorTools(rt, {"topic": "", "workflow": {"name": "Switch", "steps": []}}, workspace="video",
+                             composer={"mode": "video", "prompt": "studio", "workflow": "ref2va",
+                                       "model": "minimax-h3", "num_frames": 124, "h3_precision": "auto_int8"})
+
+        def edit(**patch):
+            return editor.call("studio_generation", {"op": "edit_composer", "spec": patch})["composer_patch"]["changes"]
+
+        edit(h3_precision="bf16")
+        switched = edit(model=preview.id)
+        assert switched["num_frames"] == 13 and switched["workflow"] == "t2va"
+        assert "h3_precision" not in switched
+        for request in ({"workflow": "ref2va"}, {"num_frames": 20}, {"h3_precision": "auto_int8"}):
+            with pytest.raises(HarnessError) as err:
+                edit(**request)
+            assert err.value.code == "invalid_argument"
+        assert edit(num_frames=21)["num_frames"] == 21
+        assert edit(model="minimax-h3")["num_frames"] == registry.H3_TIMING.default

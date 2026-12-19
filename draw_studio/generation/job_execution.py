@@ -481,7 +481,10 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         job["started_at"] = int(time.time())
     t0 = time.time()
     tmpdir = None
+    profile = None
     try:
+        engine = p.get("engine", "diffusers")
+        profile = runtime_profile(p["mode"], p.get("model"), engine=engine)
         if canceled():
             raise JobCanceled("任务已取消")
         op_id = queue_state.opt_str_id(p.get("operation_id"))
@@ -556,12 +559,11 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
 
         studio.log(f"上传执行脚本与任务 {job['id']} 到 {session.endpoint}…")
         upload(studio.worker_path, "content/colab_worker.py")
-        engine = p.get("engine", "diffusers")
         for module_path in studio._worker_modules(p["mode"], engine, model=p.get("model")):
             upload(module_path, "content/" + module_path.name)
 
         remote = dict(p, job_id=job["id"], gpu=session.accelerator, runtime_endpoint=session.endpoint)
-        if runtime_profile(p["mode"], p.get("model"), engine=engine).planner == "h3_v2":
+        if profile.planner == "h3_v2":
             try:
                 remote["_h3_history"] = calibration(studio.root / "out" / "telemetry" / "h3")
             except (OSError, ValueError, TypeError, KeyError):
@@ -670,6 +672,8 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
 
         def on_progress(info: dict) -> None:
             if "h3_event" in info:
+                if profile.planner != "h3_v2":
+                    return
                 if p["mode"] != "video":
                     return
                 event = info["h3_event"]
@@ -887,7 +891,7 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
             exc = RuntimeError("服务重启，任务已中断")
             job["interrupted_restart"] = True
             was_canceled = False
-        if p.get("mode") == "video":
+        if profile is not None and profile.planner == "h3_v2":
             record_memory(
                 studio,
                 job,

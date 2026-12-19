@@ -232,6 +232,31 @@ def normalize_video_offload_mode(raw: Any, auto_offload: Any = True) -> str:
     return "auto" if as_bool(auto_offload, "auto_offload") else "none"
 
 
+def video_options(body: dict) -> dict[str, Any]:
+    """The same model, frame range and precision for a preset and a submitted job."""
+    model = validate_video_model(body.get("model"))
+    profile = model_registry.runtime_profile("video", model)
+    timing = profile.timing
+    assert timing is not None
+    try:
+        frames = as_int(body.get("num_frames"), timing.default)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("帧数格式不对") from exc
+    options = {
+        "model": model, "workflow": profile.workflow(body.get("workflow")),
+        "num_frames": int(clamp(frames, timing.minimum, timing.last)),
+    }
+    if profile.planner:
+        offload = normalize_video_offload_mode(body.get("offload_mode"), body.get("auto_offload", True))
+        options.update(offload_mode=offload, auto_offload=offload != "none")
+    if profile.precisions:
+        precision = normalize_h3_precision(body.get("h3_precision"))
+        if precision not in profile.precisions:
+            raise ValueError("所选视频模型不支持此权重精度")
+        options["h3_precision"] = precision
+    return options
+
+
 def image_engine(body: dict) -> str:
     engine = str(body.get("engine") or "").strip().lower()
     comfy = body.get("comfy")
@@ -353,6 +378,9 @@ def normalize_job(body: dict) -> dict:
     if as_bool(body.get("held_only", False), "held_only") or wf_run_id or endpoint_clean:
         job.update(held_only=True, runtime_endpoint=endpoint_clean)
 
+    if mode == "video":
+        job.update(video_options(body))
+
     if body.get("edit_mask") is not None:
         if mode != "image" or as_bool(body.get("chain", False), "chain"):
             raise ValueError("局部改图需要指定一张图片作品")
@@ -361,7 +389,7 @@ def normalize_job(body: dict) -> dict:
     video_id = body.get("video_reference_id")
     video_round = body.get("video_round_id")
     if video_id or video_round or body.get("video_task"):
-        if mode != "video" or body.get("workflow") != "ref2va":
+        if mode != "video" or job.get("workflow") != "ref2va":
             raise ValueError("参考视频需要选择「图片 / 视频参考」工作流")
         if video_round:
             if video_id or not isinstance(video_round, str) or not re.fullmatch(r"\d{3,7}", video_round):
@@ -386,7 +414,7 @@ def normalize_job(body: dict) -> dict:
         if (
             job.get("edit_mask")
             or as_bool(body.get("chain", False), "chain")
-            or (mode == "video" and body.get("workflow") not in ("fl2va", "ref2va"))
+            or (mode == "video" and job.get("workflow") not in ("fl2va", "ref2va"))
         ):
             raise ValueError("当前模式不接受指定的参考图列表")
         job.update(reference_round_ids=list(ids), has_image=True)
@@ -394,31 +422,13 @@ def normalize_job(body: dict) -> dict:
         last_id = body["last_frame_round_id"]
         if (
             mode != "video"
-            or body.get("workflow") != "fl2va"
+            or job.get("workflow") != "fl2va"
             or not isinstance(last_id, str)
             or not re.fullmatch(r"\d{3,7}", last_id)
         ):
             raise ValueError("指定尾帧需要首尾帧工作流和一个图片作品编号")
         job["last_frame_round_id"] = last_id
     if mode == "video":
-        job["model"] = validate_video_model(body.get("model"))
-        profile = model_registry.runtime_profile("video", job["model"])
-        timing = profile.timing
-        assert timing is not None
-        job["workflow"] = profile.workflow(body.get("workflow"))
-        try:
-            frames = as_int(body.get("num_frames"), timing.default)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("帧数格式不对") from exc
-        job["num_frames"] = int(clamp(frames, timing.minimum, timing.last))
-        offload_mode = normalize_video_offload_mode(body.get("offload_mode"), body.get("auto_offload", True))
-        job["offload_mode"] = offload_mode
-        if profile.precisions:
-            precision = normalize_h3_precision(body.get("h3_precision"))
-            if precision not in profile.precisions:
-                raise ValueError("所选视频模型不支持此权重精度")
-            job["h3_precision"] = precision
-        job["auto_offload"] = offload_mode != "none"
         job["has_last_image"] = bool(job.get("last_frame_round_id")) or (
             as_bool(body.get("has_last_image", False), "has_last_image") and job["workflow"] == "fl2va"
         )

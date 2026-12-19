@@ -1091,12 +1091,14 @@ export function assistantComposerContext(): ComposerContext {
     loras,
   }
   if (workspace === 'video') {
+    const profile = videoProfile(d.videoModel, cfg?.video_models)
     const task = d.workflow === 'ref2va' ? d.videoTask : 'images'
     const videoRefId = task !== 'images' && refs?.video?.id && VIDEO_REF_ID_RE.test(refs.video.id) ? refs.video.id : undefined
     return {
       ...common, mode: 'video', model: (d.videoModel || DEFAULT_VIDEO.id).trim().slice(0, 160), workflow: d.workflow,
-      num_frames: clampInt(d.frames, 1, 400, EMPTY_DRAFT.frames),
-      offload_mode: d.offload, h3_precision: d.precision, video_task: task, video_reference_id: videoRefId,
+      num_frames: clampInt(d.frames, 1, profile.alignment.max, profile.defaultFrames),
+      offload_mode: d.offload, ...(profile.supportsQuantization ? { h3_precision: d.precision } : {}),
+      video_task: task, video_reference_id: videoRefId,
       has_image: d.workflow === 'fl2va' ? d.useFirstFrame && !!refs?.first.set
         : d.workflow === 'ref2va' && !!refs?.first.set && (task === 'images' || task === 'motion' || d.videoUseImages),
       has_last_image: d.workflow === 'fl2va' && !!refs?.last.set,
