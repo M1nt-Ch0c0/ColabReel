@@ -745,5 +745,366 @@ class GlobalSessionDecouplingTests(unittest.TestCase):
                     asyncio.run(call_on_loop())
 
 
+class AuditFindingRegressionTests(unittest.TestCase):
+    """Regression coverage for PR 2 backend audit findings #1-#6."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _app_env(self):
+        secret = self.root / "secret.env"
+        secret.write_text("password=fixture\ntoken=fixture-token\n", encoding="utf-8")
+        return patch_env({"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"})
+
+    def test_finding1_start_studio_turn_never_runs_sqlite_or_hydration_on_event_loop(self):
+        """Finding #1: start_studio_turn hydrates updated_session inside asyncio.to_thread, never on the loop thread."""
+        from draw_studio.workflows.agent_tools import EditorTools
+
+        with local_runtime(self.root) as rt, stateful_model(self.root, runtime=rt):
+            sess = rt.harness_store.create_session(target_kind="none", title="未钉住")
+            skey = sess["key"]
+            editor = EditorTools(rt, {"topic": "", "workflow": _wf()}, scope=skey, workspace="image")
+            editor.target_kind = "image"
+            editor.target_id = None
+
+            hydrate_threads: list[int] = []
+            orig_hydrate = copilot.hydrate_agent_session
+
+            def spy_hydrate(*args, **kwargs):
+                hydrate_threads.append(threading.get_ident())
+                return orig_hydrate(*args, **kwargs)
+
+            loop_thread_holder: list[int] = []
+
+            async def run_on_loop():
+                loop_thread_holder.append(threading.get_ident())
+                return await copilot.start_studio_turn(
+                    editor,
+                    "你好",
+                    None,
+                    skey,
+                    "1" * 32,
+                    auto_pin_target=("image", None),
+                )
+
+            with patch.object(copilot, "hydrate_agent_session", side_effect=spy_hydrate):
+                accepted = asyncio.run(run_on_loop())
+            self.assertTrue(accepted["ok"])
+            self.assertTrue(_wait_until(lambda: not rt.harness_sessions.is_turn_active(skey)))
+            self.assertTrue(hydrate_threads)
+            # First hydration (during start_studio_turn auto-pin) MUST happen off the asyncio event-loop thread!
+            self.assertNotIn(loop_thread_holder[0], hydrate_threads)
+
+    def test_finding2_rebind_guard_blocks_races_sync_target_mismatch_and_turn_revalidation(self):
+        """Finding #2: rebind_guard serializes turns/deletes/syncs; skipped_busy aborts rebind; Phase 3 checks target; turn revalidates."""
+        from draw_studio.workflows.agent_bridge import ToolBridge
+        from draw_studio.workflows.agent_tools import EditorTools
+
+        headers = {"Authorization": "Bearer fixture-token"}
+        with self._app_env():
+            app = create_app(root=self.root)
+            with serving(app) as base:
+                rt = app.state.runtime
+                run_a = rt.workflows.create_run({"topic": "A", "workflow": _wf("A")})
+                rid_a = run_a["id"]
+                sess = rt.harness_store.create_session(target_kind="workflow_run", target_id=rid_a, title="S")
+                skey = sess["key"]
+                copilot._remember(self.root, skey, {"id": "1" * 32, "user": "u1", "answer": "a1", "state": "done", "tools": []})
+                rt.harness_store.touch_session(skey, increment_count=True, preview="a1")
+
+                # 2a. Holding rebind_guard blocks register_turn, track_shot_rewrite, reserve_scope, deletion_guard,
+                #     wait_for_turn_slot, re-entrant rebind_guard, ephemeral ToolBridge, and non-rebind session_sync.
+                bridge = ToolBridge(runtime=rt)
+                with rt.harness_sessions.rebind_guard(skey):
+                    for fn in (
+                        lambda: rt.harness_sessions.register_turn(skey, "2" * 32, threading.Event()),
+                        lambda: rt.harness_sessions.wait_for_turn_slot(skey, timeout=0.1),
+                    ):
+                        with self.assertRaises(HarnessError) as err:
+                            fn()
+                        self.assertEqual(err.exception.code, "session_busy")
+                    for cm_fn in (
+                        lambda: rt.harness_sessions.track_shot_rewrite(skey),
+                        lambda: rt.harness_sessions.reserve_scope(skey),
+                        lambda: rt.harness_sessions.deletion_guard([skey]),
+                        lambda: rt.harness_sessions.rebind_guard(skey),
+                    ):
+                        with self.assertRaises(HarnessError) as err:
+                            with cm_fn():
+                                pass
+                        self.assertEqual(err.exception.code, "session_busy")
+                    with self.assertRaises(HarnessError) as br_err:
+                        bridge.handle("/tool", {"session_id": skey, "name": "studio_read_context", "args": {}})
+                    self.assertEqual(br_err.exception.code, "session_busy")
+                    with stateful_model(self.root, runtime=rt, url=base):
+                        sync_res = rt.session_sync.sync_session(skey, force=True)
+                        self.assertEqual(sync_res["status"], "skipped_busy")
+
+                # 2b. If a background session_sync holds key in _in_flight, PATCH /target rejects 409 session_busy
+                #     instead of committing the new target while old-target sync is still running.
+                with stateful_model(self.root, runtime=rt, url=base):
+                    with rt.session_sync._lock:
+                        rt.session_sync._in_flight.add(skey)
+                    try:
+                        r_inflight = requests.patch(
+                            f"{base}/api/workflows/agent/sessions/{skey}/target",
+                            headers=headers,
+                            json={"kind": "video"},
+                            timeout=5,
+                        )
+                        self.assertEqual(r_inflight.status_code, 409, r_inflight.text)
+                        self.assertEqual(r_inflight.json()["code"], "session_busy")
+                        self.assertEqual(rt.harness_store.get_session(skey)["target"], {"kind": "workflow_run", "run_id": rid_a})
+                    finally:
+                        with rt.session_sync._lock:
+                            rt.session_sync._in_flight.discard(skey)
+
+                    # 2c. In session_sync Phase 3, if target changed mid-RPC with unchanged cursor, abort skipped_busy.
+                    orig_rpc = rt.dsh.sync_session
+
+                    def rpc_mutating_target(dsh_id, **kw):
+                        rt.harness_store.update_session_target(skey, "video", None)
+                        return {
+                            "status": "synced",
+                            "dsh_created_at": 1700000001,
+                            "cursor": 2,
+                            "turns": [{
+                                "dsh_start_seq": 1,
+                                "dsh_end_seq": 2,
+                                "user": "不应串台",
+                                "answer": "旧目标回答",
+                                "origin": "host",
+                            }],
+                        }
+
+                    with patch.object(rt.dsh, "sync_session", side_effect=rpc_mutating_target):
+                        res_drift = rt.session_sync.sync_session(skey, force=True)
+                    self.assertEqual(res_drift["status"], "skipped_busy")
+                    self.assertFalse(any(r.get("user") == "不应串台" for r in copilot.recent_exchanges(self.root, skey)))
+                    _ = orig_rpc
+
+                    # 2d. _validate_and_resolve_turn rejects revision_conflict if session.target drifted after prepare.
+                    rt.harness_store.update_session_target(skey, "image", None)
+                    ed_stale = EditorTools(rt, {"topic": "", "workflow": _wf()}, scope=skey, workspace="video")
+                    ed_stale.target_kind = "video"
+                    ed_stale.target_id = None
+                    lease = rt.harness_sessions.register_turn(skey, "3" * 32, threading.Event(), has_worker=True)
+                    try:
+                        with self.assertRaises(HarnessError) as drift_err:
+                            copilot._validate_and_resolve_turn(
+                                rt, ed_stale, lease, skey, skey, skey, auto_pin_target=("video", None),
+                            )
+                        self.assertEqual(drift_err.exception.code, "revision_conflict")
+                    finally:
+                        rt.harness_sessions.clear_turn(lease)
+
+                # 2e. create_agent_session holds reserve_run(rid_a), blocking concurrent run_deletion_guard(rid_a).
+                del_blocked: list[str] = []
+                orig_create = rt.harness_store.create_session
+
+                def check_run_reserved(*args, **kwargs):
+                    with self.assertRaises(HarnessError) as busy_del:
+                        with rt.harness_sessions.run_deletion_guard(rid_a):
+                            pass
+                    del_blocked.append(busy_del.exception.code)
+                    return orig_create(*args, **kwargs)
+
+                with patch.object(rt.harness_store, "create_session", side_effect=check_run_reserved):
+                    r_cs = requests.post(
+                        f"{base}/api/workflows/agent/sessions",
+                        headers=headers,
+                        json={"target": {"kind": "workflow_run", "run_id": rid_a}},
+                        timeout=5,
+                    )
+                    self.assertEqual(r_cs.status_code, 200, r_cs.text)
+                self.assertEqual(del_blocked, ["session_busy"])
+
+    def test_finding3_create_run_and_promote_draft_guard_against_delete_and_ephemeral_resurrection(self):
+        """Finding #3: create_run skips promotion if run was deleted; ephemeral _promote_draft_run refuses resurrecting deleted session."""
+        from draw_studio.workflows.agent_tools import EditorTools
+
+        headers = {"Authorization": "Bearer fixture-token"}
+        with self._app_env():
+            app = create_app(root=self.root)
+            with serving(app) as base:
+                rt = app.state.runtime
+                draft_hex = uuid.uuid4().hex
+                draft_id = f"wr_{draft_hex}"
+                dsess = rt.harness_store.create_session(target_kind="workflow_draft", target_id=draft_id, title="草稿")
+
+                # 3a. Simulate DELETE /runs/{rid} completing right after engine.create_run() before promotion runs.
+                orig_create_run = rt.workflows.create_run
+
+                def create_then_delete(payload):
+                    created = orig_create_run(payload)
+                    rt.workflows.delete_run(created["id"])
+                    return created
+
+                with patch.object(rt.workflows, "create_run", side_effect=create_then_delete):
+                    r = requests.post(
+                        f"{base}/api/workflows/runs",
+                        headers=headers,
+                        json={"request_id": draft_hex, "topic": "瞬删", "workflow": _wf("瞬删")},
+                        timeout=5,
+                    )
+                self.assertEqual(r.status_code, 201, r.text)
+                # Session MUST NOT be promoted to the already-deleted run!
+                self.assertEqual(
+                    rt.harness_store.get_session(dsess["key"])["target"],
+                    {"kind": "workflow_draft", "draft_id": draft_id},
+                )
+
+                # 3b. Ephemeral studio_create_draft -> _promote_draft_run (lease=None) MUST NOT resurrect a deleted session key.
+                del_key = "as_" + "9" * 32
+                rt.harness_store.create_session(preferred_key=del_key, target_kind="workflow_draft", target_id=draft_id)
+                with rt.harness_sessions.deletion_guard([del_key]):
+                    rt.harness_sessions.forget(self.root, del_key)
+                    rt.harness_store.delete_session(del_key)
+                self.assertIsNone(rt.harness_store.get_session(del_key))
+                self.assertTrue(rt.harness_store.is_pending_dsh_forget(del_key))
+
+                ed_eph = EditorTools(rt, {"topic": "T", "workflow": _wf("E")}, scope=del_key, workspace="workflow")
+                ed_eph.target_kind = "workflow_draft"
+                ed_eph.target_id = draft_id
+                with self.assertRaises(HarnessError) as res_err:
+                    ed_eph.call("studio_create_draft", {})
+                self.assertEqual(res_err.exception.code, "session_busy")
+                self.assertIsNone(rt.harness_store.get_session(del_key))
+                self.assertTrue(rt.harness_store.is_pending_dsh_forget(del_key))
+
+    def test_finding4_host_turn_pre_lease_delete_degrades_and_touch_session_never_reattaches(self):
+        """Finding #4: DELETE /runs/{id} between resolve_session_editor and register_turn degrades cleanly and touch_session never re-attaches."""
+        headers = {"Authorization": "Bearer fixture-token"}
+        with self._app_env():
+            app = create_app(root=self.root)
+            with serving(app) as base:
+                rt = app.state.runtime
+                run = rt.workflows.create_run({"topic": "将删", "workflow": _wf("将删")})
+                rid = run["id"]
+                sess = rt.harness_store.create_session(target_kind="workflow_run", target_id=rid, title="宿主会话")
+                skey = sess["key"]
+
+                # 4a. Direct HarnessStore.touch_session(..., run_id=rid, target_kind=None) never re-attaches a detached none session.
+                rt.harness_store.detach_run_targets(rid)
+                self.assertEqual(rt.harness_store.get_session(skey)["target"], {"kind": "none"})
+                touched = rt.harness_store.touch_session(skey, run_id=rid, preview="不应重绑", increment_count=True)
+                self.assertEqual(touched["target"], {"kind": "none"})
+                self.assertIsNone(touched["run_id"])
+
+                # 4b. Re-bind to a new run, then race DELETE /runs/{rid2} between resolve_session_editor and register_turn!
+                run2 = rt.workflows.create_run({"topic": "竞态删", "workflow": _wf("竞态删")})
+                rid2 = run2["id"]
+                rt.harness_store.update_session_target(skey, "workflow_run", rid2)
+
+                orig_resolve = copilot.resolve_session_editor
+                raced_once = {"done": False}
+
+                def resolve_then_delete(runtime, session_row, **kwargs):
+                    ed, rev = orig_resolve(runtime, session_row, **kwargs)
+                    if not raced_once["done"] and ed.run_id == rid2:
+                        raced_once["done"] = True
+                        r_del = requests.delete(f"{base}/api/workflows/runs/{rid2}", headers=headers, timeout=5)
+                        self.assertEqual(r_del.status_code, 200)
+                    return ed, rev
+
+                with stateful_model(self.root, runtime=rt, url=base) as (_, host), \
+                     patch.object(copilot, "resolve_session_editor", side_effect=resolve_then_delete):
+                    since = rt.events.seq
+                    tid = "a" * 32
+                    host.emit_host_turn(skey, tid, 0, {"type": "started", "user": "竞态宿主轮", "origin": "host", "model": "test"})
+                    host.emit_host_turn(skey, tid, 1, {"type": "done", "message": "降级完成"})
+                    _collect_sse_frames(
+                        base,
+                        headers,
+                        since=since,
+                        topics="exchange",
+                        stop_when=lambda fs: any(
+                            (f.get("data") or {}).get("turn_id") == tid
+                            and (f.get("data") or {}).get("phase") == "done"
+                            for f in fs
+                        ),
+                    )
+                    self.assertTrue(_wait_until(lambda: not rt.harness_sessions.is_turn_active(skey)))
+                self.assertTrue(raced_once["done"])
+                final_sess = rt.harness_store.get_session(skey)
+                self.assertEqual(final_sess["target"], {"kind": "none"})
+                self.assertIsNone(final_sess["run_id"])
+                last_ex = copilot.recent_exchanges(self.root, skey)[-1]
+                self.assertEqual(last_ex["target"], {"kind": "none"})
+
+    def test_finding5_busy_none_session_rejects_409_before_prompt_session_mutates_target(self):
+        """Finding #5: /api/prompt and /shots/rewrite reject 409 busy BEFORE mutating an active none session's target."""
+        headers = {"Authorization": "Bearer fixture-token"}
+        with self._app_env():
+            app = create_app(root=self.root)
+            with serving(app) as base:
+                rt = app.state.runtime
+                run = rt.workflows.create_run({"topic": "镜头", "workflow": _wf("镜头")})
+                rid = run["id"]
+                rt.workflows.update_step_output(rid, "s1", {"scenes": [{"keyframe_prompt": "Wide"}]})
+                sess = rt.harness_store.create_session(target_kind="none", title="未钉住但活跃")
+                skey = sess["key"]
+
+                lease = rt.harness_sessions.register_turn(skey, "4" * 32, threading.Event(), has_worker=True)
+                try:
+                    with patch.object(rt.harness_store, "prompt_session", side_effect=AssertionError("must reject busy before prompt_session")):
+                        r_prompt = requests.post(
+                            f"{base}/api/prompt",
+                            headers=headers,
+                            json={"text": "改写", "mode": "image", "conversation_key": skey},
+                            timeout=5,
+                        )
+                        self.assertEqual(r_prompt.status_code, 409, r_prompt.text)
+                        self.assertEqual(r_prompt.json()["code"], "busy")
+
+                        r_shot = requests.post(
+                            f"{base}/api/workflows/runs/{rid}/steps/s1/shots/rewrite",
+                            headers=headers,
+                            json={"instruction": "润色", "conversation_key": skey},
+                            timeout=5,
+                        )
+                        self.assertEqual(r_shot.status_code, 409, r_shot.text)
+                        self.assertEqual(r_shot.json()["code"], "busy")
+                finally:
+                    rt.harness_sessions.clear_turn(lease)
+                self.assertEqual(rt.harness_store.get_session(skey)["target"], {"kind": "none"})
+
+    def test_finding6_ephemeral_tool_bridge_holds_reserve_run_against_delete(self):
+        """Finding #6: Ephemeral ToolBridge holds reserve_run(run_id) during execution and fails closed if run is deleting."""
+        from draw_studio.workflows.agent_bridge import ToolBridge
+        from draw_studio.workflows.agent_tools import EditorTools
+
+        with local_runtime(self.root) as rt:
+            run = rt.workflows.create_run({"topic": "原题", "workflow": _wf("Ephemeral")})
+            rid = run["id"]
+            sess = rt.harness_store.create_session(target_kind="workflow_run", target_id=rid, title="ephemeral")
+            skey = sess["key"]
+            bridge = ToolBridge(runtime=rt)
+
+            # 6a. While ephemeral tool executes, run_deletion_guard(rid) is blocked with 409 session_busy.
+            del_codes: list[str] = []
+            orig_call = EditorTools.call
+
+            def spy_call(self_ed, name, args, **kw):
+                with self.assertRaises(HarnessError) as busy:
+                    with rt.harness_sessions.run_deletion_guard(rid):
+                        pass
+                del_codes.append(busy.exception.code)
+                return orig_call(self_ed, name, args, **kw)
+
+            with patch.object(EditorTools, "call", spy_call):
+                res = bridge.handle("/tool", {"session_id": skey, "name": "studio_read_workflow", "args": {}})
+            self.assertEqual(res["topic"], "原题")
+            self.assertEqual(del_codes, ["session_busy"])
+
+            # 6b. While run_deletion_guard(rid) is held, ephemeral tool rejects cleanly with 409 session_busy.
+            with rt.harness_sessions.run_deletion_guard(rid):
+                with self.assertRaises(HarnessError) as err:
+                    bridge.handle("/tool", {"session_id": skey, "name": "studio_read_workflow", "args": {}})
+                self.assertEqual(err.exception.code, "session_busy")
+
+
 if __name__ == "__main__":
     unittest.main()

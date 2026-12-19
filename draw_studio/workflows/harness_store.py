@@ -1781,8 +1781,6 @@ class HarnessStore:
                         new_tk, new_tid = cur_tk, cur_tid
                     else:
                         new_tk, new_tid, new_ws, new_run_id = cand_tk, cand_tid, cand_ws, cand_run_id
-                elif run_id and existing["run_id"] is None and cur_tk in ("none", "workflow_draft", ""):
-                    new_tk, new_tid, new_ws, new_run_id = target_mirror_fields("workflow_run", run_id)
                 else:
                     new_tk, new_tid = cur_tk, cur_tid
                 db.execute(

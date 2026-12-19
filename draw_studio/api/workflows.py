@@ -508,14 +508,15 @@ def _extract_target_pair(target: SessionTarget) -> tuple[str, str | None]:
 @router.post("/agent/sessions", response_model=AgentSession)
 def create_agent_session(body: AgentSessionCreate, s: State):
     tk, tid = _extract_target_pair(body.target)
-    if tk == "workflow_run":
-        if not tid or s.harness_sessions.is_run_deleting(tid) or not s.workflows.get_run(tid):
-            raise HarnessError("not_found")
-    row = s.harness_store.create_session(
-        target_kind=tk,
-        target_id=tid,
-        title=body.title,
-    )
+    with s.harness_sessions.reserve_run(tid if tk == "workflow_run" else None):
+        if tk == "workflow_run":
+            if not tid or not s.workflows.get_run(tid):
+                raise HarnessError("not_found")
+        row = s.harness_store.create_session(
+            target_kind=tk,
+            target_id=tid,
+            title=body.title,
+        )
     hydrated = _hydrate_session(s, row)
     if getattr(s, "events", None) is not None:
         s.events.publish(
@@ -536,77 +537,91 @@ def _offline_rebind_error() -> HarnessError:
 
 
 def _rebind_session_target(s: State, key: str, new_kind: str, new_id: str | None) -> dict[str, Any]:
-    if s.harness_sessions.is_turn_active(key) or s.harness_sessions.is_deleting(key):
-        raise HarnessError("session_busy")
-    session = s.harness_store.get_session_sync_state(key)
-    if session is None:
-        raise HarnessError("not_found")
-    if session.get("background"):
-        raise HarnessError("invalid_argument", details={"reason": "不能修改后台步骤会话的目标"})
-    if new_kind == "workflow_run":
-        if not new_id or s.harness_sessions.is_run_deleting(new_id) or not s.workflows.get_run(new_id):
+    with s.harness_sessions.rebind_guard(key):
+        session = s.harness_store.get_session_sync_state(key)
+        if session is None:
             raise HarnessError("not_found")
-
-    dsh = getattr(s, "dsh", None)
-    dsh_sid = session["dsh_session_id"]
-    if dsh is not None and dsh.has_active_turn_for_session(dsh_sid):
-        raise HarnessError("session_busy")
-
-    old_kind = session["target_kind"]
-    old_id = session["target_id"]
-    if (old_kind, old_id) == (new_kind, new_id):
-        return _hydrate_session(s, session)
-
-    has_messages = int(session.get("message_count") or 0) > 0 or bool(recent_exchanges(s.root, key))
-    needs_disarm = has_messages and old_kind != "none"
-    did_disarm = False
-    session_sync = getattr(s, "session_sync", None)
-
-    if needs_disarm:
-        if dsh is None or not dsh.connected:
-            raise _offline_rebind_error()
-        dsh.stop_if_active(dsh_sid, raise_on_disconnect=True)
-        did_disarm = True
-        if session_sync is not None and dsh.has_capability("session_sync"):
-            try:
-                sync_res = session_sync.sync_session(key, force=True, timeout=5.0)
-                if isinstance(sync_res, dict) and sync_res.get("status") == "disconnected" and not dsh.connected:
-                    raise _offline_rebind_error()
-            except HarnessError as exc:
-                if exc.code == "host_disconnected" or not dsh.connected:
-                    raise _offline_rebind_error() from exc
-    elif has_messages and dsh is not None and dsh.connected:
-        dsh.stop_if_active(dsh_sid)
-        did_disarm = True
-        if session_sync is not None and dsh.has_capability("session_sync"):
-            try:
-                session_sync.sync_session(key, force=True, timeout=5.0)
-            except HarnessError:
-                pass
-
-    with s.harness_sessions.finalization_gate(key):
-        if s.harness_sessions.is_turn_active(key) or s.harness_sessions.is_deleting(key):
-            raise HarnessError("session_busy")
-        if dsh is not None and dsh.has_active_turn_for_session(dsh_sid):
-            raise HarnessError("session_busy")
+        if session.get("background"):
+            raise HarnessError("invalid_argument", details={"reason": "不能修改后台步骤会话的目标"})
         if new_kind == "workflow_run":
             if not new_id or s.harness_sessions.is_run_deleting(new_id) or not s.workflows.get_run(new_id):
                 raise HarnessError("not_found")
-        latest = s.harness_store.get_session_sync_state(key)
-        if latest is None:
-            raise HarnessError("not_found")
-        if latest.get("background"):
-            raise HarnessError("invalid_argument", details={"reason": "不能修改后台步骤会话的目标"})
-        latest_has_msgs = int(latest.get("message_count") or 0) > 0 or bool(recent_exchanges(s.root, key))
-        if latest_has_msgs and latest["target_kind"] != "none" and not did_disarm:
+
+        dsh = getattr(s, "dsh", None)
+        dsh_sid = session["dsh_session_id"]
+        if dsh is not None and dsh.has_active_turn_for_session(dsh_sid):
+            raise HarnessError("session_busy")
+
+        old_kind = session["target_kind"]
+        old_id = session["target_id"]
+        if (old_kind, old_id) == (new_kind, new_id):
+            return _hydrate_session(s, session)
+
+        has_messages = int(session.get("message_count") or 0) > 0 or bool(recent_exchanges(s.root, key))
+        needs_disarm = has_messages and old_kind != "none"
+        did_disarm = False
+        session_sync = getattr(s, "session_sync", None)
+
+        if needs_disarm:
             if dsh is None or not dsh.connected:
                 raise _offline_rebind_error()
-            raise HarnessError("session_busy")
-        updated = s.harness_store.update_session_target(key, new_kind, new_id)
-        if updated is None:
-            raise HarnessError("not_found")
-        if old_kind == "workflow_draft" and (old_kind, old_id) != (new_kind, new_id):
-            s.harness_sessions.clear_draft_context(key)
+            dsh.stop_if_active(dsh_sid, raise_on_disconnect=True)
+            did_disarm = True
+            if session_sync is not None and dsh.has_capability("session_sync"):
+                try:
+                    sync_res = session_sync.sync_session(
+                        key, force=True, timeout=5.0, allow_rebinding=True,
+                    )
+                    if isinstance(sync_res, dict):
+                        status = sync_res.get("status")
+                        if status == "skipped_busy":
+                            raise HarnessError("session_busy")
+                        if status == "disconnected" and not dsh.connected:
+                            raise _offline_rebind_error()
+                except HarnessError as exc:
+                    if exc.code == "session_busy":
+                        raise
+                    if exc.code == "host_disconnected" or not dsh.connected:
+                        raise _offline_rebind_error() from exc
+        elif has_messages and dsh is not None and dsh.connected:
+            dsh.stop_if_active(dsh_sid)
+            did_disarm = True
+            if session_sync is not None and dsh.has_capability("session_sync"):
+                try:
+                    sync_res = session_sync.sync_session(
+                        key, force=True, timeout=5.0, allow_rebinding=True,
+                    )
+                    if isinstance(sync_res, dict) and sync_res.get("status") == "skipped_busy":
+                        raise HarnessError("session_busy")
+                except HarnessError as exc:
+                    if exc.code == "session_busy":
+                        raise
+
+        with s.harness_sessions.finalization_gate(key), s.harness_sessions.reserve_run(
+            new_id if new_kind == "workflow_run" else None
+        ):
+            if dsh is not None and dsh.has_active_turn_for_session(dsh_sid):
+                raise HarnessError("session_busy")
+            if new_kind == "workflow_run":
+                if not new_id or not s.workflows.get_run(new_id):
+                    raise HarnessError("not_found")
+            latest = s.harness_store.get_session_sync_state(key)
+            if latest is None:
+                raise HarnessError("not_found")
+            if latest.get("background"):
+                raise HarnessError("invalid_argument", details={"reason": "不能修改后台步骤会话的目标"})
+            latest_kind = latest["target_kind"]
+            latest_id = latest["target_id"]
+            latest_has_msgs = int(latest.get("message_count") or 0) > 0 or bool(recent_exchanges(s.root, key))
+            if latest_has_msgs and latest_kind != "none" and not did_disarm:
+                if dsh is None or not dsh.connected:
+                    raise _offline_rebind_error()
+                raise HarnessError("session_busy")
+            updated = s.harness_store.update_session_target(key, new_kind, new_id)
+            if updated is None:
+                raise HarnessError("not_found")
+            if latest_kind == "workflow_draft" and (latest_kind, latest_id) != (new_kind, new_id):
+                s.harness_sessions.clear_draft_context(key)
 
     hydrated = _hydrate_session(s, updated)
     if getattr(s, "events", None) is not None:
@@ -1096,6 +1111,13 @@ def rewrite_shots(run_id: str, step_id: str, body: InlineRewrite, s: State):
             stack.enter_context(s.harness_sessions.reserve_run(run_id))
             if body.conversation_key:
                 stack.enter_context(s.harness_sessions.reserve_scope(body.conversation_key))
+                if s.harness_sessions.is_turn_active(body.conversation_key):
+                    raise HarnessError("busy")
+                dsh = getattr(s, "dsh", None)
+                if dsh is not None:
+                    dsh_sid = s.harness_store.resolve_dsh_session_id(body.conversation_key)
+                    if dsh.has_active_turn_for_session(dsh_sid):
+                        raise HarnessError("busy")
             if not s.workflows.get_run(run_id):
                 raise HarnessError("not_found")
             exclude_keys = s.harness_sessions.active_keys() if not body.conversation_key else ()
@@ -1184,11 +1206,16 @@ def create_run(
     run = s.workflows.create_run(body.model_dump(exclude={"draft_id"}, exclude_unset=True, by_alias=True))
     rid = run["id"]
     promoted: list[dict[str, Any]] = []
-    if not s.harness_sessions.is_run_deleting(rid):
-        promoted = s.harness_store.promote_draft_targets((rid, body.draft_id), rid)
-        for sess in promoted:
-            s.harness_sessions.bind_active_lease_target_run(sess["key"], rid)
-            s.harness_sessions.clear_draft_context(sess["key"])
+    try:
+        with s.harness_sessions.reserve_run(rid):
+            if s.workflows.get_run(rid) is not None:
+                promoted = s.harness_store.promote_draft_targets((rid, body.draft_id), rid)
+                for sess in promoted:
+                    s.harness_sessions.bind_active_lease_target_run(sess["key"], rid)
+                    s.harness_sessions.clear_draft_context(sess["key"])
+    except HarnessError as exc:
+        if exc.code != "not_found":
+            raise
     if promoted and getattr(s, "events", None) is not None:
         wf = run.get("workflow") if isinstance(run, dict) else None
         wf_name = str(wf.get("name") or "").strip() or None if isinstance(wf, dict) else None

@@ -52,6 +52,13 @@ def rewrite(body: Rewrite, s: State):
             sessions = getattr(s, "harness_sessions", None)
             if sessions is not None and body.conversation_key:
                 stack.enter_context(sessions.reserve_scope(body.conversation_key))
+                if sessions.is_turn_active(body.conversation_key):
+                    raise HarnessError("busy")
+                dsh = getattr(s, "dsh", None)
+                if dsh is not None:
+                    dsh_sid = s.harness_store.resolve_dsh_session_id(body.conversation_key)
+                    if dsh.has_active_turn_for_session(dsh_sid):
+                        raise HarnessError("busy")
             exclude_keys = sessions.active_keys() if (sessions is not None and not body.conversation_key) else ()
             selected_key = s.harness_store.prompt_session(
                 body.mode,

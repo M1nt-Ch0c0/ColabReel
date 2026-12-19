@@ -1034,6 +1034,7 @@ class SessionSyncCoordinator:
         force: bool = False,
         timeout: float = DEFAULT_SYNC_TIMEOUT_S,
         _followup_idx: int = 0,
+        allow_rebinding: bool = False,
     ) -> dict[str, Any]:
         """Synchronize missed DSH turns for ``key`` via the 3-phase lock-free RPC pattern."""
         dsh = getattr(self.runtime, "dsh", None)
@@ -1076,7 +1077,12 @@ class SessionSyncCoordinator:
             guard_before = sessions.snapshot_sync_guard(key)
             if guard_before["closing"]:
                 return _result("disconnected")
-            if guard_before["active"] or guard_before["deleting"] or guard_before["settling"]:
+            if (
+                guard_before["active"]
+                or guard_before["deleting"]
+                or guard_before["settling"]
+                or (guard_before.get("rebinding") and not allow_rebinding)
+            ):
                 return _result("skipped_busy")
 
             session = store.get_session_sync_state(key)
@@ -1136,6 +1142,7 @@ class SessionSyncCoordinator:
                     or guard_after["active"]
                     or guard_after["deleting"]
                     or guard_after["settling"]
+                    or (guard_after.get("rebinding") and not allow_rebinding)
                     or guard_after["gen"] != guard_before["gen"]
                     or guard_after["del_gen"] != guard_before["del_gen"]
                 ):
@@ -1146,9 +1153,16 @@ class SessionSyncCoordinator:
                 latest = store.get_session_sync_state(key)
                 if latest is None or store.is_pending_dsh_forget(key) or store.is_pending_dsh_forget(dsh_id):
                     return _result("not_found")
-                if (latest["dsh_created_at"], latest["last_dsh_seq"]) != (
+                if (
+                    latest["dsh_created_at"],
+                    latest["last_dsh_seq"],
+                    latest["target_kind"],
+                    latest["target_id"],
+                ) != (
                     session["dsh_created_at"],
                     session["last_dsh_seq"],
+                    session["target_kind"],
+                    session["target_id"],
                 ):
                     return _result("skipped_busy")
 
