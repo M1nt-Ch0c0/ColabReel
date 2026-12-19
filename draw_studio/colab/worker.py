@@ -97,20 +97,15 @@ def ensure_env() -> None:
     print("Colab 依赖准备完成", flush=True)
 
 
-# ── Thin façade delegates (preserve all late-bound monkeypatch surfaces) ──
+# ── Remote runtime services used by inference modules ──
 
 def _clear_last_exception() -> None: _worker_module("worker_cache").clear_last_exception()
 def _clear_cache() -> None: _worker_module("worker_cache").clear_cache(sys.modules[__name__])
 def _release_transient_vram(pipe: Any = None, plan: dict[str, Any] | None = None) -> None: _worker_module("worker_cache").release_transient_vram(pipe, plan)
 def _iter_pipeline_modules(pipe: Any) -> dict[str, Any]: return _worker_module("worker_cache").iter_pipeline_modules(pipe)
-def _sys_ram_gb() -> tuple[float, float]: return _worker_module("worker_cache").sys_ram_gb()
 def _gpu_vram_gb() -> tuple[float, float]: return _worker_module("worker_cache").gpu_vram_gb()
-def _list_other_gpu_processes() -> list[tuple[int, str, str]]: return _worker_module("worker_cache").list_other_gpu_processes()
 
 def _normalize_loras(raw_loras: list[dict] | None) -> list[dict]: return _worker_module("worker_loras").normalize_loras(raw_loras)
-def _split_dim0(tensor: Any, chunks: int) -> list[Any]: return _worker_module("h3_loras").split_dim0(tensor, chunks)
-def _cat_dim0(parts: list[Any]) -> Any: return _worker_module("h3_loras").cat_dim0(parts)
-def _is_minimax_h3_comfy_lora(keys: Any) -> bool: return _worker_module("h3_loras").is_minimax_h3_comfy_lora(keys)
 def _lora_targets(pipe: Any) -> list[Any]: return _worker_module("worker_loras").lora_targets(pipe)
 def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None, *, safetensors_loader=None) -> None:
     _worker_module("worker_loras").apply_loras(
@@ -118,17 +113,10 @@ def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None, *, safetens
     )
 
 
-def _convert_minimax_h3_comfy_lora(state_dict: dict[str, Any], valid_modules: set[str] | None = None) -> dict[str, Any]:
-    return _worker_module("h3_loras").convert_minimax_h3_comfy_lora(state_dict, valid_modules=valid_modules, cat_fn=_cat_dim0)
-
-
-def _valid_sha256_hex(value: Any) -> str: return _worker_module("worker_media").valid_sha256_hex(value)
-def _cache_ref_blob(src: Path, expected_hash: str) -> Path: return _worker_module("worker_media").cache_ref_blob(sys.modules[__name__], src, expected_hash)
 def _load_ref_paths(job: dict) -> list[Path]: return _worker_module("worker_media").load_ref_paths(sys.modules[__name__], job)
 def _load_last_ref_path(job: dict) -> Path: return _worker_module("worker_media").load_last_ref_path(sys.modules[__name__], job)
 def _save_thumb(img: Any) -> None: _worker_module("worker_media").save_thumb(sys.modules[__name__], img)
 def _save_video_with_audio(frames: Any, audio: Any, sample_rate: int | None, out_path: Path, fps: int) -> None: _worker_module("worker_media").save_video_with_audio(sys.modules[__name__], frames, audio, sample_rate, out_path, fps=fps)
-def _h3_video_reference(path: Path, continuation_frames: int, audio_rate: int): return _worker_module("worker_media").h3_video_reference(path, continuation_frames, audio_rate)
 def _h3_reference_inputs(images: list, video: Path | None, inputs: set[str], continuation_frames: int = 0, audio_rate: int = 32000) -> dict: return _worker_module("worker_media").h3_reference_inputs(images, video, inputs, continuation_frames=continuation_frames, audio_rate=audio_rate)
 
 def _comfy_http(path: str, data: dict | None = None, timeout: float = 20.0) -> Any: return _worker_module("worker_comfy").comfy_http(sys.modules[__name__], path, data=data, timeout=timeout)
@@ -136,18 +124,12 @@ def _comfy_is_up() -> bool: return _worker_module("worker_comfy").comfy_is_up(sy
 def _pid_alive(pid: int) -> bool: return _worker_module("worker_comfy").pid_alive(pid)
 def _pid_start_ticks(pid: int) -> int | None: return _worker_module("worker_comfy").pid_start_ticks(pid)
 def _pid_cmdline(pid: int) -> str: return _worker_module("worker_comfy").pid_cmdline(pid)
-def _is_comfy_cmdline(cmd: str) -> bool: return _worker_module("worker_comfy").is_comfy_cmdline(sys.modules[__name__], cmd)
 def _pid_matches_comfy(pid: int, expected_start_ticks: int | None = None) -> bool: return _worker_module("worker_comfy").pid_matches_comfy(sys.modules[__name__], pid, expected_start_ticks)
-def _read_comfy_pid_file() -> tuple[int, int | None] | None: return _worker_module("worker_comfy").read_comfy_pid_file(sys.modules[__name__])
-def _find_comfy_pids() -> list[int]: return _worker_module("worker_comfy").find_comfy_pids(sys.modules[__name__])
-def _signal_pid_or_group(pid: int, sig: int) -> None: _worker_module("worker_comfy").signal_pid_or_group(pid, sig)
 def _stop_comfy_server(reason: str = "", wait_s: float = 8.0) -> bool: return _worker_module("worker_comfy").stop_comfy_server(sys.modules[__name__], reason=reason, wait_s=wait_s)
 def _comfy_free_vram() -> None: _stop_comfy_server(reason="切换到 Diffusers")
 def ensure_comfy_env(*, require_gguf: bool = False) -> None: _worker_module("worker_comfy").ensure_comfy_env(sys.modules[__name__], require_gguf=require_gguf)
 def _ensure_comfy_server(vram_gb: float) -> None: _worker_module("worker_comfy").ensure_comfy_server(sys.modules[__name__], vram_gb)
-def _comfy_asset_name(spec: dict) -> str: return _worker_module("worker_comfy").comfy_asset_name(spec)
 def _download_comfy_asset(spec: dict, subdir: str, label: str, hf_token: str | None) -> str: return _worker_module("worker_comfy").download_comfy_asset(sys.modules[__name__], spec, subdir, label, hf_token)
-def _run_comfy_image_job(job: dict, hf_token: str | None, vram_gb: float) -> None: _worker_module("worker_comfy").run_comfy_image_job(sys.modules[__name__], job, hf_token, vram_gb)
 
 
 def _build_comfy_prompt(job: dict, files: dict[str, Any], has_ref: bool, ref_image_name: str = "colab_ref.png", ref_image_names: list[str] | None = None) -> tuple[dict[str, Any], dict[str, str]]:
@@ -159,10 +141,6 @@ def _build_comfy_prompt(job: dict, files: dict[str, Any], has_ref: bool, ref_ima
 
 def _read_image_pipeline(model_key: str, job: dict, hf_token: str | None) -> Any:
     return _worker_module("worker_image").read_pipeline(sys.modules[__name__], model_key, job, hf_token)
-
-
-def _run_image_job(job: dict, hf_token: str | None) -> None:
-    _worker_module("worker_image").run(sys.modules[__name__], job, hf_token)
 
 
 def _disable_hf_xet() -> None:

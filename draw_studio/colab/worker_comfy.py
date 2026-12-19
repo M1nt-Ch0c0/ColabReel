@@ -554,17 +554,12 @@ def download_comfy_asset(worker: Any, spec: dict, subdir: str, label: str, hf_to
         filename = str(spec["filename"])
         revision = str(spec.get("revision") or "main")
         print(f"下载 {label}：{repo_id} :: {filename}", flush=True)
-        repo_digest = hashlib.sha256(
-            json.dumps([repo_id, revision], separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:12]
-        cache_dir = worker.COMFY_CACHE_DIR / f"{repo_id.replace('/', '__')}__{repo_digest}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
         local_src = Path(
             hf_hub_download(
                 repo_id=repo_id,
                 filename=filename,
                 revision=revision,
-                local_dir=str(cache_dir),
+                cache_dir=str(worker.COMFY_CACHE_DIR),
                 token=hf_token or None,
             )
         )

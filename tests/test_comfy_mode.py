@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from draw_studio.colab import worker
+from draw_studio.colab import h3_loras, worker_comfy, worker
 from draw_studio.gallery import Store
 from draw_studio.generation.catalog import STUDIO_BUILTIN_PRESETS
 from draw_studio.generation.parameters import normalize_job, parse_model_link, validate_image_model
@@ -248,48 +248,46 @@ def test_minimax_h3_comfy_lora_conversion():
         def __mul__(self, scalar: float):
             return TinyArr([[x * scalar for x in r] for r in self.rows])
 
-    orig_cat = worker._cat_dim0
-    worker._cat_dim0 = lambda parts: TinyArr([r for p in parts for r in p.rows])
-    try:
-        sd = {
-            "diffusion_model.audio_patch_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
-            "diffusion_model.audio_patch_proj.lora_B.weight": TinyArr([[2.0, 3.0] for _ in range(6)]),
-            "diffusion_model.final_layer.audio_out.lora_A.weight": TinyArr([[1.0] * 6 for _ in range(2)]),
-            "diffusion_model.final_layer.audio_out.lora_B.weight": TinyArr([[4.0, 5.0] for _ in range(4)]),
-            "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
-            "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight": TinyArr(
-                [[10.0, 10.0], [11.0, 11.0], [20.0, 20.0], [21.0, 21.0], [30.0, 30.0], [31.0, 31.0]]
-            ),
-            "diffusion_model.blocks.0.attn.out_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
-            "diffusion_model.blocks.0.attn.out_proj.lora_B.weight": TinyArr([[7.0, 8.0] for _ in range(4)]),
-            "diffusion_model.blocks.0.mlp.fc1.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
-            "diffusion_model.blocks.0.mlp.fc1.lora_B.weight": TinyArr(
-                [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]]  # [gate; value]
-            ),
-            "diffusion_model.blocks.0.mlp.fc2.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
-            "diffusion_model.blocks.0.mlp.fc2.lora_B.weight": TinyArr([[9.0, 9.0] for _ in range(4)]),
-            "diffusion_model.token_refiner.blocks.1.attn.qkv_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
-            "diffusion_model.token_refiner.blocks.1.attn.qkv_proj.lora_B.weight": TinyArr(
-                [[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]
-            ),
-        }
-        assert worker._is_minimax_h3_comfy_lora(sd.keys()) is True
-        conv = worker._convert_minimax_h3_comfy_lora(sd)
-        assert conv["transformer.audio_proj_in.lora_A.weight"].shape == (2, 4)
-        assert conv["transformer.audio_proj_out.lora_B.weight"].shape == (4, 2)
-        # QKV split exact check
-        assert conv["transformer.transformer_blocks.0.attn.to_q.lora_B.weight"].rows == [[10.0, 10.0], [11.0, 11.0]]
-        assert conv["transformer.transformer_blocks.0.attn.to_k.lora_B.weight"].rows == [[20.0, 20.0], [21.0, 21.0]]
-        assert conv["transformer.transformer_blocks.0.attn.to_v.lora_B.weight"].rows == [[30.0, 30.0], [31.0, 31.0]]
-        assert conv["transformer.transformer_blocks.0.attn.to_out.0.lora_B.weight"].shape == (4, 2)
-        # SwiGLU [gate; value] -> [value; gate] exact swap check
-        assert conv["transformer.transformer_blocks.0.ff.net.0.proj.lora_B.weight"].rows == [
-            [3.0, 3.0], [4.0, 4.0], [1.0, 1.0], [2.0, 2.0]
-        ]
-        assert conv["transformer.transformer_blocks.0.ff.net.2.lora_B.weight"].shape == (4, 2)
-        assert conv["transformer.token_refiner.refiner_blocks.1.attn.to_k.lora_B.weight"].rows == [[2.0, 0.0]]
-    finally:
-        worker._cat_dim0 = orig_cat
+    def concat(parts):
+        return TinyArr([r for part in parts for r in part.rows])
+
+    sd = {
+        "diffusion_model.audio_patch_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
+        "diffusion_model.audio_patch_proj.lora_B.weight": TinyArr([[2.0, 3.0] for _ in range(6)]),
+        "diffusion_model.final_layer.audio_out.lora_A.weight": TinyArr([[1.0] * 6 for _ in range(2)]),
+        "diffusion_model.final_layer.audio_out.lora_B.weight": TinyArr([[4.0, 5.0] for _ in range(4)]),
+        "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
+        "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight": TinyArr(
+            [[10.0, 10.0], [11.0, 11.0], [20.0, 20.0], [21.0, 21.0], [30.0, 30.0], [31.0, 31.0]]
+        ),
+        "diffusion_model.blocks.0.attn.out_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
+        "diffusion_model.blocks.0.attn.out_proj.lora_B.weight": TinyArr([[7.0, 8.0] for _ in range(4)]),
+        "diffusion_model.blocks.0.mlp.fc1.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
+        "diffusion_model.blocks.0.mlp.fc1.lora_B.weight": TinyArr(
+            [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]]  # [gate; value]
+        ),
+        "diffusion_model.blocks.0.mlp.fc2.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
+        "diffusion_model.blocks.0.mlp.fc2.lora_B.weight": TinyArr([[9.0, 9.0] for _ in range(4)]),
+        "diffusion_model.token_refiner.blocks.1.attn.qkv_proj.lora_A.weight": TinyArr([[1.0] * 4 for _ in range(2)]),
+        "diffusion_model.token_refiner.blocks.1.attn.qkv_proj.lora_B.weight": TinyArr(
+            [[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]
+        ),
+    }
+    assert h3_loras.is_minimax_h3_comfy_lora(sd.keys()) is True
+    conv = h3_loras.convert_minimax_h3_comfy_lora(sd, cat_fn=concat)
+    assert conv["transformer.audio_proj_in.lora_A.weight"].shape == (2, 4)
+    assert conv["transformer.audio_proj_out.lora_B.weight"].shape == (4, 2)
+    # QKV split exact check
+    assert conv["transformer.transformer_blocks.0.attn.to_q.lora_B.weight"].rows == [[10.0, 10.0], [11.0, 11.0]]
+    assert conv["transformer.transformer_blocks.0.attn.to_k.lora_B.weight"].rows == [[20.0, 20.0], [21.0, 21.0]]
+    assert conv["transformer.transformer_blocks.0.attn.to_v.lora_B.weight"].rows == [[30.0, 30.0], [31.0, 31.0]]
+    assert conv["transformer.transformer_blocks.0.attn.to_out.0.lora_B.weight"].shape == (4, 2)
+    # SwiGLU [gate; value] -> [value; gate] exact swap check
+    assert conv["transformer.transformer_blocks.0.ff.net.0.proj.lora_B.weight"].rows == [
+        [3.0, 3.0], [4.0, 4.0], [1.0, 1.0], [2.0, 2.0]
+    ]
+    assert conv["transformer.transformer_blocks.0.ff.net.2.lora_B.weight"].shape == (4, 2)
+    assert conv["transformer.token_refiner.refiner_blocks.1.attn.to_k.lora_B.weight"].rows == [[2.0, 0.0]]
 
 
 def test_stop_comfy_server_terminates_process_and_cleans_pidfile():
@@ -558,15 +556,15 @@ def test_stop_comfy_server_ignores_reused_unrelated_pid_in_pidfile():
 def test_comfy_asset_name_prevents_slash_underscore_collisions():
     a = {"source": "hf", "repo_id": "demo/model", "revision": "main", "filename": "styles/a.safetensors"}
     b = {"source": "hf", "repo_id": "demo/model", "revision": "main", "filename": "styles__a.safetensors"}
-    name_a = worker._comfy_asset_name(a)
-    name_b = worker._comfy_asset_name(b)
+    name_a = worker_comfy.comfy_asset_name(a)
+    name_b = worker_comfy.comfy_asset_name(b)
     assert name_a != name_b
     assert name_a.endswith(".safetensors") and name_b.endswith(".safetensors")
 
     r1 = {"source": "hf", "repo_id": "a/b__c", "revision": "main", "filename": "m.gguf"}
     r2 = {"source": "hf", "repo_id": "a__b/c", "revision": "main", "filename": "m.gguf"}
-    name_r1 = worker._comfy_asset_name(r1)
-    name_r2 = worker._comfy_asset_name(r2)
+    name_r1 = worker_comfy.comfy_asset_name(r1)
+    name_r2 = worker_comfy.comfy_asset_name(r2)
     assert name_r1 != name_r2
     assert name_r1.endswith(".gguf") and name_r2.endswith(".gguf")
 

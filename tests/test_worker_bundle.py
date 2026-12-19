@@ -190,7 +190,7 @@ assert colab_worker._worker_module("image_offload").__package__ == ""
         dest = stage2_dir / mod_path.name
         src = mod_path.read_text(encoding="utf-8")
         if mod_path.name == "worker_media.py":
-            src += "\n_TEST_RELOAD_TAG = 'vid-v2-reloaded'\n"
+            src += "\n_TEST_RELOAD_TAG = 'vid-v2'\n"
         dest.write_text(src, encoding="utf-8")
         mod_paths2.append(dest)
     rev_vid = worker_rev(stage2_dir / "colab_worker.py", mod_paths2)
@@ -198,9 +198,13 @@ assert colab_worker._worker_module("image_offload").__package__ == ""
     code_vid = build_runner_code("hf_tok2", rev_vid, worker_module_names_for("video", "diffusers"))
 
     script += f"""
-import shutil
+import os, shutil
 for p in pathlib.Path({str(stage2_dir)!r}).iterdir():
-    shutil.copyfile(p, flat / p.name)
+    # Colab can replace equally long modules inside a single timestamp tick.
+    dest = flat / p.name
+    mtime = dest.stat().st_mtime if dest.exists() else p.stat().st_mtime
+    shutil.copyfile(p, dest)
+    os.utime(dest, (mtime, mtime))
 exec({code_vid!r}, {{}})
 import colab_worker as cw2
 assert cw2._LOADED_REV == {rev_vid!r}
@@ -211,7 +215,7 @@ print("TRANSITION_RELOAD_OK")
     proc = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=20)
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
     assert "RUNNER_TAG=img-v1|JOB=/content/job.json" in proc.stdout
-    assert "RUNNER_TAG=vid-v2-reloaded|JOB=/content/job.json" in proc.stdout
+    assert "RUNNER_TAG=vid-v2|JOB=/content/job.json" in proc.stdout
     assert "TRANSITION_RELOAD_OK" in proc.stdout
 
 
@@ -857,3 +861,59 @@ def test_no_implicit_remote_fallback_after_preflight_could_not_select_a_weight(m
         worker_loras.resolve_lora_weight(item, None)
     assert worker_loras.resolve_lora_weight({**item, "weight_name": "picked.safetensors"}, None) == "picked.safetensors"
     assert versions == [item["revision"]]
+
+
+def test_weight_downloads_use_repo_and_revision_aware_hub_snapshots(tmp_path, monkeypatch):
+    """The Hub chooses snapshot paths. Two repos can use the same file and repo basename."""
+    import huggingface_hub
+    from draw_studio.colab import model_registry, worker_loras
+
+    downloads = []
+
+    def cached(repo_id, filename="", *, cache_dir=None, revision="main", **kwargs):
+        assert cache_dir and "local_dir" not in kwargs
+        result = Path(cache_dir) / repo_id / revision / filename
+        downloads.append(result)
+        return str(result)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", cached)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", cached)
+    monkeypatch.setattr(worker, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(worker, "LORAS_DIR", tmp_path)
+    spec = model_registry.resolve_model_spec("qwen-2.1-q5", mode="image")
+    api = SimpleNamespace(
+        GGUFQuantizationConfig=lambda **_: SimpleNamespace(),
+        **{spec.pipeline_class: SimpleNamespace(from_pretrained=lambda path, **kwargs: (path, kwargs)),
+           spec.transformer_class: SimpleNamespace(from_single_file=lambda path, **kwargs: (path, kwargs))},
+    )
+    monkeypatch.setitem(sys.modules, "diffusers", api)
+    for owner in ("first", "second"):
+        job = {"custom_transformer_repo": f"{owner}/shared", "custom_transformer_file": "weights.gguf"}
+        path, args = worker._read_image_pipeline(spec.id, job, None)
+        assert path == str(downloads[-1])
+        assert args["transformer"][1]["config"] == path
+        assert args["transformer"][0] == str(downloads[-2])
+    assert downloads[0] != downloads[2]
+    items = [dict(repo_id=repo, weight_name="style.safetensors", revision=rev, scale=1.0)
+             for repo, rev in [("a/b__c", "main"), ("a__b/c", "main"), ("a/b__c", "v2")]]
+    local = worker_loras._resolve_and_download_all(worker, items, None)
+    assert len({item["local_file"] for item in local}) == len(items)
+
+
+def test_image_callback_type_error_never_invokes_inference_again(monkeypatch):
+    from draw_studio.colab import image_offload
+
+    calls = []
+
+    def pipe(*, callback_on_step_end=None, **kwargs):
+        calls.append(callback_on_step_end)
+        raise TypeError("callback_on_step_end failed inside an extension")
+
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    generator = torch.Generator
+    monkeypatch.setattr(torch, "Generator", lambda device: generator("cpu"))
+    adapter = SimpleNamespace(inputs=lambda *args: {})
+    monkeypatch.setattr(image_offload, "run", lambda *args: args[-1](pipe, 128, 128, "default", adapter))
+    with pytest.raises(TypeError, match="inside an extension"):
+        worker.dispatch_job(dict(prompt="test", model="qwen-2.1-bf16"), "")
+    assert len(calls) == 1 and callable(calls[0])

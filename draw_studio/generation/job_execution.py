@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import sys
 import tempfile
 import threading
 import time
@@ -12,7 +11,8 @@ import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..colab.h3_telemetry import append_event as _default_append_event, calibration, eta_rate, summarize
+from ..colab import h3_telemetry
+from ..colab.h3_telemetry import calibration, eta_rate, summarize
 from ..colab.jupyter_transport import KernelOutcomeUnknown
 from ..colab.model_registry import resolve_video_repo, runtime_profile
 from ..colab.worker_events import REF_MISMATCH, WorkerFailure
@@ -97,11 +97,8 @@ def record_memory(studio, job: dict, event: dict) -> None:
     jid = str(job["id"])
     if not JOB_ID_RE.fullmatch(jid):
         return
-    # Late-bound lookup preserves test monkeypatches on draw_studio.generation.studio.append_event.
-    studio_mod = sys.modules.get("draw_studio.generation.studio")
-    sink = getattr(studio_mod, "append_event", _default_append_event) if studio_mod is not None else _default_append_event
     try:
-        sink(studio.root / "out" / "telemetry" / "h3" / (jid + ".jsonl"), event)
+        h3_telemetry.append_event(studio.root / "out" / "telemetry" / "h3" / (jid + ".jsonl"), event)
     except Exception as exc:
         if not job.get("h3_recording_error"):
             job["h3_recording_error"] = type(exc).__name__
@@ -873,11 +870,12 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
             )
         set_stage(studio, job, "done")
         studio.colab.invalidate_status()
-        hold = (
-            "已设为保持持有，不会自动释放。"
-            if studio.idle_seconds <= 0
-            else f"空闲 {studio.idle_seconds // 60} 分钟后自动释放算力。"
-        )
+        if job.get("runtime_ownership") != "managed":
+            hold = "使用已有实例，需手动释放算力。"
+        elif studio.idle_seconds <= 0:
+            hold = "已设为保持持有，不会自动释放。"
+        else:
+            hold = f"空闲 {studio.idle_seconds // 60} 分钟后自动释放算力。"
         studio.log(
             f"第 {int(rid)} 号作品已保存（{out.stat().st_size // 1024} KB，用时 {meta['duration_s']:.0f}s）。"
             f"模型常驻 Kernel，{hold}"

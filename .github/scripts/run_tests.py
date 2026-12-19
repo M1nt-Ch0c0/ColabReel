@@ -101,11 +101,11 @@ def main():
     cmd = [sys.executable, __file__, args.suite, "--_exec"]
     if args.shard:
         cmd.extend(["--shard", f"{args.shard[0]}/{args.shard[1]}"])
-    result = subprocess.run(
-        cmd,
-        cwd=ROOT,
-        env={**os.environ, "CI_ARTIFACTS": str(evidence), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-    )
+    env = {**os.environ, "CI_ARTIFACTS": str(evidence), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    if args.suite == "ml":
+        # Synthetic model fixtures must never consult a user's Hub account.
+        env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
+    result = subprocess.run(cmd, cwd=ROOT, env=env)
     if result.returncode:
         return result.returncode
     cases = ElementTree.parse(report).findall(".//testcase")

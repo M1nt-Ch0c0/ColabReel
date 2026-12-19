@@ -5,7 +5,6 @@ module under ``/content`` on Colab GPU kernels.
 """
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -129,13 +128,9 @@ def _resolve_and_download_all(
         weight_name = resolve_lora_weight(item, hf_token)
         revision = item.get("revision") or "main"
         scale = float(item["scale"])
-        local_dir = worker.LORAS_DIR / repo_id.replace("/", "__")
-        if revision != "main":
-            local_dir = local_dir / hashlib.sha256(revision.encode("utf-8")).hexdigest()[:12]
-        local_dir.mkdir(parents=True, exist_ok=True)
         local_file = hf_hub_download(
             repo_id=repo_id, filename=weight_name, revision=revision,
-            local_dir=str(local_dir), token=hf_token or None,
+            cache_dir=str(worker.LORAS_DIR), token=hf_token or None,
         )
         resolved.append(
             {

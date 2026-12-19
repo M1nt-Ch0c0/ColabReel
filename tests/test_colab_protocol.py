@@ -27,7 +27,7 @@ from tests.http_fixture import mp4, png, serving
 def test_generate_through_colab_protocol(tmp_path, monkeypatch, kernel_error, video, broken_journal):
     if broken_journal:
         sink = Mock(side_effect=RuntimeError("fixture journal failure"))
-        monkeypatch.setattr("draw_studio.generation.studio.append_event", sink)
+        monkeypatch.setattr("draw_studio.colab.h3_telemetry.append_event", sink)
     uploaded = {}
     returned = mp4(tmp_path / "clip.mp4", audio=True).read_bytes() if video else png()
     contents = FastAPI()

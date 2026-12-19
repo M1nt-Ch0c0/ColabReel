@@ -13,7 +13,6 @@ else:
     import worker_events
 
 
-
 def read_pipeline(worker: Any, model_key: str, job: dict, hf_token: str | None) -> Any:
     import torch
 
@@ -32,19 +31,17 @@ def read_pipeline(worker: Any, model_key: str, job: dict, hf_token: str | None) 
 
         gguf_repo = str(job.get("custom_transformer_repo") or "").strip() or spec.gguf_default_repo
         gguf_file = str(job.get("custom_transformer_file") or "").strip() or spec.gguf_default_file
-        qdir = worker.MODELS_DIR / "quant"
-        bdir = worker.MODELS_DIR / spec.repo.rsplit("/", 1)[-1]
         print(f"下载/检查 GGUF 权重：{gguf_repo} :: {gguf_file}", flush=True)
         gguf_path = hf_hub_download(
             gguf_repo,
             gguf_file,
-            local_dir=str(qdir),
+            cache_dir=str(worker.MODELS_DIR),
             token=hf_token or None,
         )
         print(f"下载/检查 {spec.repo} 基础组件…", flush=True)
-        snapshot_download(
+        bdir = snapshot_download(
             spec.repo,
-            local_dir=str(bdir),
+            cache_dir=str(worker.MODELS_DIR),
             ignore_patterns=["transformer/*.safetensors", "transformer/*.index.json", "assets/*"],
             token=hf_token or None,
         )
@@ -127,7 +124,7 @@ def run(worker: Any, job: dict, hf_token: str | None) -> None:
     reporter = worker_events.current()
 
     def call_once(pipe, w: int, h: int, variant: str, adapter):
-        sig = inspect.signature(pipe.__call__)
+        sig = inspect.signature(pipe)
         params = set(sig.parameters.keys())
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         kwargs: dict[str, Any] = {
@@ -170,15 +167,11 @@ def run(worker: Any, job: dict, hf_token: str | None) -> None:
             reporter.emit("progress", payload)
             return ret if isinstance(ret, dict) else {}
 
-        if "callback_on_step_end" in params or has_var_kw:
+        # Some wrappers accept arbitrary kwargs but forward them to a
+        # different pipeline. Progress is optional. Never retry a started call.
+        if "callback_on_step_end" in params:
             kwargs["callback_on_step_end"] = on_step_end
-        try:
-            return pipe(**kwargs).images[0]
-        except TypeError as exc:
-            if "callback_on_step_end" in kwargs and "callback_on_step_end" in str(exc):
-                kwargs.pop("callback_on_step_end", None)
-                return pipe(**kwargs).images[0]
-            raise
+        return pipe(**kwargs).images[0]
 
     torch.cuda.reset_peak_memory_stats()
     planner = worker._worker_module("image_offload")

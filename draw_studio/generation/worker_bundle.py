@@ -41,7 +41,7 @@ def worker_rev(worker_path: Path, modules: list[Path]) -> str:
 def build_runner_code(hf_token: str, rev: str, module_names: tuple[str, ...]) -> str:
     """Build remote kernel snippet that evicts old+new helper modules and updates _LOADED_REV after reload."""
     return (
-        "import importlib, os, sys\n"
+        "import importlib.util, os, sys\n"
         f"os.environ['HF_TOKEN'] = {hf_token!r}\n"
         "if '/content' not in sys.path: sys.path.insert(0, '/content')\n"
         "import colab_worker\n"
@@ -51,6 +51,13 @@ def build_runner_code(hf_token: str, rev: str, module_names: tuple[str, ...]) ->
         "        if _key.startswith(('h3_', 'image_')): colab_worker._CACHE.pop(_key)\n"
         f"    _evict = set({module_names!r}) | set(getattr(colab_worker, '_LOADED_MODULES', ()))\n"
         "    for _part in _evict: sys.modules.pop(_part, None)\n"
+        # Python accepts same-size timestamp bytecode even after a reload.
+        # Invalidate only the current manifest's compiled files next to the upload.
+        "    _bundle_dir = os.path.dirname(colab_worker.__file__)\n"
+        f"    for _part in {('colab_worker', *module_names)!r}:\n"
+        "        _source = os.path.join(_bundle_dir, _part + '.py')\n"
+        "        try: os.unlink(importlib.util.cache_from_source(_source))\n"
+        "        except FileNotFoundError: pass\n"
         "    importlib.invalidate_caches()\n"
         "    colab_worker = importlib.reload(colab_worker)\n"
         f"    colab_worker._LOADED_MODULES = {module_names!r}\n"

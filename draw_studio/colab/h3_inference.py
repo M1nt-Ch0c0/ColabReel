@@ -58,14 +58,12 @@ def read_components(
     tqdm_ctx = worker._worker_module("h3_telemetry").bridge_tqdm(trace) if trace is not None else nullcontext()
     with tqdm_ctx:
         _note_load("解析模型配置", f"正在加载 MiniMax-H3（{repo} · workflow={workflow} · precision={precision}）…")
-        try:
-            pipe = ModularPipeline.from_pretrained(repo, workflow=workflow, **common)
-            load_args = {}
-        except TypeError as exc:
-            if "workflow" not in str(exc):
-                raise
-            pipe = ModularPipeline.from_pretrained(repo, **common)
-            load_args = {"workflow": workflow}
+        # Older modular pipelines select a workflow in load_components.
+        # Select once from the declared API, never by re-running a failed load.
+        select_early = "workflow" in inspect.signature(ModularPipeline.from_pretrained).parameters
+        selection = {"workflow": workflow}
+        pipe = ModularPipeline.from_pretrained(repo, **common, **(selection if select_early else {}))
+        load_args = {} if select_early else selection
         if precision != "bf16":
             _note_load(f"量化 {precision}", f"正在加载并量化 MiniMax-H3（{precision} · {quant_backend}）…")
             with trace.cost("load_and_quantize") if trace else nullcontext():
@@ -227,17 +225,12 @@ def infer(worker: Any, job: dict, hf_token: str | None, *, attempt) -> None:
         flush=True,
     )
 
-    def invoke():
-        try:
-            return pipe(**kwargs, output=["videos", "audio", "sampling_rate"])
-        except TypeError as exc:
-            if "unexpected keyword" not in str(exc) or "output" not in str(exc):
-                raise
-            return pipe(**kwargs)
+    if "output" in inspect.signature(pipe).parameters:
+        kwargs["output"] = ["videos", "audio", "sampling_rate"]
 
     with worker._worker_module("h3_execution").activation_policy(pipe, denoiser, plan, trace):
         with worker._worker_module("h3_telemetry").trace_pipeline(pipe, trace, denoiser, worker._CACHE["h3_layout"]):
-            results = invoke()
+            results = pipe(**kwargs)
     layout = worker._CACHE["h3_layout"]
     layout.release()
     trace.emit(

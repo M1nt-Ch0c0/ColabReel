@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..colab import WORKER_SCRIPT
 from ..colab.client import ColabBackend
-from ..colab.h3_telemetry import append_event
 from ..gallery import Store
 from ..logs import LogBuffer
 from ..proxy import ProxyProfiles
@@ -854,7 +853,6 @@ class Studio:
 __all__ = [
     "SESSION_NAME",
     "Studio",
-    "append_event",
     "_can_retry",
     "_h3_progress",
     "_held_only",

@@ -49,10 +49,25 @@ def test_qwen_gguf_edit_decodes_norms_and_preserves_q5_weights(tmp_path, monkeyp
     ).eval()
     # Match the loader's BF16 weights and keep the model's timestep frequencies in FP32.
     reference.load_state_dict({name: value.bfloat16() for name, value in reference.state_dict().items()}, assign=True)
-    reference.save_config(tmp_path / "Qwen-Image-2.1" / "transformer")
+    # Exercise actual Hub cache lookup using disposable offline snapshots.
+    from functools import partial
+    from huggingface_hub.file_download import repo_folder_name
+    from draw_studio.colab import model_registry
+
+    spec = model_registry.resolve_model_spec("qwen-2.1-q5", mode="image")
+
+    def snapshot(repo_id):
+        repo = tmp_path / repo_folder_name(repo_id=repo_id, repo_type="model")
+        commit = "a" * 40
+        (repo / "refs").mkdir(parents=True, exist_ok=True)
+        (repo / "refs/main").write_text(commit)
+        return repo / "snapshots" / commit
+
+    reference.save_config(snapshot(spec.repo) / "transformer")
     reference.txt_in.text_norm.weight.copy_(torch.linspace(-0.875, 0.875, 4096))
     reference.img_in.weight.zero_()
-    checkpoint = tmp_path / "edit.gguf"
+    checkpoint = snapshot(spec.gguf_default_repo) / spec.gguf_default_file
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
     writer = gguf.GGUFWriter(checkpoint, "qwen-image")
     types = gguf.GGMLQuantizationType
     for name, weight in reference.state_dict().items():
@@ -69,8 +84,8 @@ def test_qwen_gguf_edit_decodes_norms_and_preserves_q5_weights(tmp_path, monkeyp
     writer.close()
 
     monkeypatch.setattr(worker, "MODELS_DIR", tmp_path)
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **kw: str(checkpoint))
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **kw: None)
+    for name in ("hf_hub_download", "snapshot_download"):
+        monkeypatch.setattr(huggingface_hub, name, partial(getattr(huggingface_hub, name), local_files_only=True))
     monkeypatch.setattr(QwenImage21Pipeline, "from_pretrained", lambda *a, transformer, **kw: transformer)
     loaded = worker._read_image_pipeline("qwen-2.1-q5", {}, None)
     assert loaded.img_in.weight.quant_type == types.Q5_K
@@ -176,13 +191,13 @@ def test_qwen_worker_releases_failed_frames_and_preserves_the_job(model, tmp_pat
         return Pipe()
 
     monkeypatch.setattr(worker, "_read_image_pipeline", load)
-    worker._run_image_job(job, None)
+    worker.dispatch_job(job, None)
     assert len(calls) == 2 and calls[0][:4] == calls[1][:4] == (1152, 768, 0, list(REFS))
     assert calls[0][4] != calls[1][4] or layouts[0] != layouts[1]
     assert loads == [(model, "chosen.gguf")] * 2
-    worker._run_image_job(job, None)
+    worker.dispatch_job(job, None)
     assert len(calls) == 3 and len(loads) == 2  # Skip the known failing plan and reuse the good layout.
-    worker._run_image_job(dict(job, width=2048, height=1536), None)
+    worker.dispatch_job(dict(job, width=2048, height=1536), None)
     assert calls[-1][:2] == (2048, 1536)
 
 
@@ -385,7 +400,7 @@ def test_image_job_emits_step_progress_via_callback(tmp_path, monkeypatch, capsy
             return SimpleNamespace(images=[Image.new("RGB", (width, height))])
 
     monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: StepPipe())
-    worker._run_image_job(dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=4, cfg=5.0, prompt="test"), None)
+    worker.dispatch_job(dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=4, cfg=5.0, prompt="test"), None)
     out = capsys.readouterr().out
     events = [_json.loads(line.removeprefix(worker_events.PREFIX))["data"] for line in out.splitlines() if line.startswith(worker_events.PREFIX)]
     assert len(events) == 4
@@ -444,7 +459,7 @@ def test_image_step_rate_skips_step1_encoding_and_uses_rolling_median(tmp_path, 
             return SimpleNamespace(images=[Image.new("RGB", (width, height))])
 
     monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: StepPipe())
-    worker._run_image_job(
+    worker.dispatch_job(
         dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=len(deltas), cfg=5.0, prompt="test"), None
     )
     events = [_json.loads(line.removeprefix(worker_events.PREFIX))["data"] for line in capsys.readouterr().out.splitlines() if line.startswith(worker_events.PREFIX)]
@@ -461,7 +476,7 @@ def test_image_step_rate_skips_step1_encoding_and_uses_rolling_median(tmp_path, 
     monkeypatch.setattr(worker, "_gpu_vram_gb", lambda: (39.1, 39.1))
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: (_ for _ in ()).throw(torch.OutOfMemoryError("sync oom")))
     with pytest.raises(torch.OutOfMemoryError, match="sync oom"):
-        worker._run_image_job(
+        worker.dispatch_job(
             dict(model="qwen-2.1-bf16", width=768, height=768, seed=1, steps=2, cfg=5.0, prompt="test"), None
         )
 
@@ -982,7 +997,7 @@ def test_worker_token_estimate_uses_char_bound_and_separate_neg_text(tmp_path, m
 
     monkeypatch.setattr(worker, "_read_image_pipeline", lambda *args: SimplePipe())
     cjk_prompt = "水墨江南烟雨朦胧" * 25  # 200 chars = 600 UTF-8 bytes
-    worker._run_image_job(
+    worker.dispatch_job(
         dict(model="qwen-2.1-q5", width=768, height=768, seed=1, steps=2, cfg=5.0, prompt=cjk_prompt, negative=" "),
         None,
     )

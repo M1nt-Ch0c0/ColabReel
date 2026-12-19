@@ -10,7 +10,7 @@ import requests
 from fastapi import FastAPI, Request, Response
 
 from draw_studio.application import create_app
-from draw_studio.colab import worker
+from draw_studio.colab import h3_loras, worker_comfy
 from draw_studio.generation import hub_metadata, lora_compat as compat
 from draw_studio.generation.catalog import COMFY_BUILTIN_PRESETS
 from draw_studio.generation.parameters import normalize_job, normalize_loras
@@ -153,10 +153,10 @@ def test_h3_peft_default_suffix_and_comfy_revision_cache():
     import numpy as np
     sd = {k: np.zeros((2, 5) if "lora_A" in k else (12, 2))
           for k in tensor_pair("blocks.0.attn.qkv_proj", 5, 12, ".default")}
-    converted = worker._convert_minimax_h3_comfy_lora(sd)
+    converted = h3_loras.convert_minimax_h3_comfy_lora(sd)
     assert converted["transformer.transformer_blocks.0.attn.to_v.lora_B.weight"].shape == (4, 2)
     spec = {"source": "hf", "repo_id": "demo/style", "filename": FILE}
-    assert worker._comfy_asset_name(spec) != worker._comfy_asset_name({**spec, "revision": SHA})
+    assert worker_comfy.comfy_asset_name(spec) != worker_comfy.comfy_asset_name({**spec, "revision": SHA})
     assert normalize_loras([f"https://huggingface.co/demo/style/blob/v3/{FILE}"])[0]["revision"] == "v3"
     with pytest.raises(ValueError):
         normalize_loras([{**ROW, "weight_name": "../elsewhere.safetensors"}])
