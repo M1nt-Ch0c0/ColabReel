@@ -18,6 +18,7 @@ from . import (
     keyframe_items,
     load_keyframe_blob,
     match_item_for_scene,
+    previous_clip,
     safe_int,
     select_scenes,
     upstream_video_shots,
@@ -69,7 +70,8 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
         if target_scene is None and not source and pr.get("scene_index") is not None:
             sc_idx = safe_int(pr.get("scene_index"), sc_idx, low=1)
         source = source or source_shot(pr)
-        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None, shot_id=source)
+        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None,
+                                  shot_id=source, share_single=True)
         scene = Scene(idx + 1, sc_idx, source or source_shot(kf))
         prev_entry = batch.previous(scene)
         title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
@@ -88,13 +90,10 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
             kf_rid, kf_blob = load_keyframe_blob(engine, run["id"], kf)
 
         auto_chain_vid_rid = ""
+        previous_id = source_shot(batch.items[-1]) if batch.items else None
         # auto_chain extracts the previous segment's last frame as this segment's first frame.
         if auto_chain["enabled"] and wf != "t2va" and not kf_rid and kf_blob is None and upstream:
-            prev_shot = (
-                next(iter(upstream.values()))
-                if len(upstream) == 1
-                else (upstream.get(sc_idx - 1) or upstream.get(sc_idx) or list(upstream.values())[-1])
-            )
+            prev_shot = previous_clip(upstream, sc_idx, scene.source, previous_id)
             prev_vid_rid = str((prev_shot or {}).get("round_id") or "")
             found_prev = engine.store.media_path(prev_vid_rid) if prev_vid_rid else None
             if not found_prev or found_prev[0] != "video":
@@ -117,7 +116,7 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
             upstream,
             sc_idx,
             pr,
-            allow_previous_fallback=bool(auto_chain["enabled"]),
+            allow_previous_fallback=bool(auto_chain["enabled"]), shot_id=scene.source, previous_id=previous_id,
         )
         clip_id = reference.get("video_round_id")
         task = (reference.get("video_task") or "edit") if clip_id else None

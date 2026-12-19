@@ -262,6 +262,9 @@ def _matching_round(run, step, kind, seq, shot_id=None):
                 item for item in (cand_out.get("items") or [])
                 if isinstance(item, dict) and Store.valid_id(item.get("round_id"))
             ]
+            # Keep looking for an exact sibling match before using a single shared image.
+            if fallback_rid is None and kind == "image_gen" and len(valid) == 1 and not cand_out.get("partial"):
+                fallback_rid = valid[0]["round_id"]
             linked = matching_shots(valid, shot_id)
             if linked is not None:
                 if linked:
@@ -270,8 +273,6 @@ def _matching_round(run, step, kind, seq, shot_id=None):
             for item in valid:
                 if item.get("scene_index") == seq:
                     return item["round_id"]
-            if fallback_rid is None and kind == "image_gen" and len(valid) == 1 and not cand_out.get("partial"):
-                fallback_rid = valid[0]["round_id"]
     return fallback_rid
 
 

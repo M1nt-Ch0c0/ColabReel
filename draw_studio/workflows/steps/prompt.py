@@ -80,9 +80,10 @@ def exec_h3_prompt(engine: Any, execution: StepExecution) -> dict[str, Any]:
             sc.get("index", sc.get("scene_index")), idx + 1, low=1,
         )
         source = source_shot(sc)
-        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None, shot_id=source)
+        kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None,
+                                  shot_id=source, share_single=True)
         scene = Scene(idx + 1, sc_idx, source or source_shot(kf))
-        reference = video_reference(cfg, upstream, sc_idx)
+        reference = video_reference(cfg, upstream, sc_idx, shot_id=scene.source)
         clip_id = reference.get("video_round_id")
         task = (reference.get("video_task") or "edit") if clip_id else None
         if clip_id and clip_id not in checked_clips:

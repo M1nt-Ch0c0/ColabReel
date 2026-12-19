@@ -415,3 +415,41 @@ def test_whole_output_writer_can_compare_against_both_shot_edits_and_input_chang
         rt.workflows.update_run_config(rid, {"topic": "another scene"})
         assert http.post(save, json=body, timeout=5).status_code == 409
         assert rt.workflows.get_run(rid)["step_states"]["script"]["stale"]
+
+
+def test_complete_single_linked_image_is_shared_but_partial_result_never_is(tmp_path):
+    from draw_studio.workflows.steps import collect_ref_blobs_from_sources
+
+    with local_runtime(tmp_path) as rt, generation(rt):
+        run = story(rt)
+        wf = run["workflow"]
+        wf["steps"][1]["config"].update(max_scenes=1, scene_index=2)
+        wf["steps"].append(node("prompts", "h3_prompt", scenes_from="script", keyframe_from="frames"))
+        rt.workflows.update_run_config(run["id"], {"workflow": wf})
+        with patch.object(rt.studio, "write_prompt_rich", return_value={"prompt": "daylight"}):
+            run = execute(rt, run["id"])
+        kf, = rows(run)
+        shot = rows(run, "script")[0]["shot_id"]
+        assert kf["source_shot_id"] != shot
+        assert all(row["keyframe_round_id"] == kf["round_id"] for row in rows(run, "prompts"))
+        assert all(row["keyframe_round_id"] == kf["round_id"] for row in read_shots(rt, run["id"], "script"))
+        assert len(collect_ref_blobs_from_sources(rt.workflows, run, ["frames"], scene_index=1, shot_id=shot)) == 1
+        run["step_states"]["frames"]["output"]["partial"] = True
+        assert not collect_ref_blobs_from_sources(rt.workflows, run, ["frames"], scene_index=1, shot_id=shot)
+
+
+def test_reference_video_selection_uses_the_shot_identity_before_the_display_index():
+    from draw_studio.workflows.steps import previous_clip, video_reference
+    first, second, missing = ("sh_" + ch * 12 for ch in "abc")
+    clips = {1: {"round_id": "011", "source_shot_id": first},
+             2: {"round_id": "022", "source_shot_id": second}}
+    cfg = {"workflow": "ref2va"}
+    assert video_reference(cfg, clips, 1, shot_id=second)["video_round_id"] == "022"
+    with pytest.raises(ValueError):
+        video_reference(cfg, clips, 2, shot_id=missing)
+    assert video_reference(cfg, {1: clips[1]}, 2, shot_id=missing)["video_round_id"] == "011"
+    assert previous_clip(clips, 2, first, second)["round_id"] == "022"
+    assert previous_clip(clips, 1, second, None)["round_id"] == "011"
+    assert previous_clip(clips, 2, second, missing) is None
+    assert video_reference(cfg, clips, 2, shot_id=missing, previous_id=first,
+                           allow_previous_fallback=True)["video_round_id"] == "011"

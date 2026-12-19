@@ -166,14 +166,12 @@ def collect_ref_blobs_from_sources(
             items = out.get("items") or []
             valid_items = [it for it in items if isinstance(it, dict) and it.get("round_id")]
             if scene_index is not None:
-                linked = matching_shots(valid_items, shot_id)
+                linked = matching_shots(valid_items, shot_id, share_single=not out.get("partial"))
                 matched = [it for it in valid_items if it.get("scene_index") == scene_index]
                 if linked is not None:
                     pick_rids = [it["round_id"] for it in linked]
                 elif matched:
                     pick_rids = [it["round_id"] for it in matched]
-                elif len(valid_items) == 1 and not out.get("partial"):
-                    pick_rids = [valid_items[0]["round_id"]]
                 else:
                     pick_rids = []
                     if valid_items and hasattr(engine, "_append_run_log"):
@@ -222,10 +220,11 @@ def match_item_for_scene(
     *,
     explicit_scene: bool,
     shot_id: str | None = None,
+    share_single: bool = False,
 ) -> dict[str, Any]:
     if not items:
         return {}
-    linked = matching_shots(items, shot_id)
+    linked = matching_shots(items, shot_id, share_single=share_single)
     if linked is not None:
         return linked[0] if linked else {}
     for item in items:
@@ -257,6 +256,8 @@ def keyframe_items(run: dict[str, Any], source_id: str) -> list[dict[str, Any]]:
         for idx, fname in enumerate(files, start=1):
             items.append({"scene_index": base_idx + idx, "asset_file": fname})
         return items
+    if out.get("partial"):
+        raise ValueError("关键帧尚未完整生成，请先完成上游步骤")
     return list(out.get("items") or [])
 
 
@@ -311,13 +312,26 @@ def upstream_video_shots(run: dict, step: dict) -> dict[int, dict]:
             continue
         state = run["step_states"].get(source) or {}
         output = state.get("output") or {}
-        if state.get("status") == "done":
+        if state.get("status") == "done" and not output.get("partial"):
             if upstream["type"] == "video_stitch" and output.get("final_round_id"):
                 return {1: {"scene_index": 1, "title": upstream["name"], "round_id": output["final_round_id"]}}
             if upstream["type"] == "video_gen" and output.get("items"):
                 return {safe_int(item.get("scene_index"), idx + 1, low=1): item for idx, item in enumerate(output["items"])}
         break
     raise ValueError(f"上游步骤 {source} 没有可用的视频产出，请检查所选步骤及运行结果")
+
+
+def previous_clip(shots: dict[int, dict], scene_index: int, shot_id: str | None, previous_id: str | None) -> dict | None:
+    """Follow storyboard order. An explicit single-shot run can start mid-sequence."""
+    items = list(shots.values())
+    linked = matching_shots(items, previous_id or shot_id, share_single=True)
+    if linked is None:
+        return shots.get(scene_index - 1) or shots.get(scene_index) or items[-1]
+    if not linked:
+        return None
+    if previous_id:
+        return linked[0]
+    return items[max(0, items.index(linked[0]) - 1)]
 
 
 def video_reference(
@@ -327,17 +341,20 @@ def video_reference(
     inherited: dict | None = None,
     *,
     allow_previous_fallback: bool = False,
+    shot_id: str | None = None,
+    previous_id: str | None = None,
 ) -> dict:
     if cfg.get("workflow") != "ref2va":
         return {}
     if not shots:
         return cfg if cfg.get("video_round_id") else (inherited or {})
-    if len(shots) == 1:
-        shot = next(iter(shots.values()))
-    else:
-        shot = shots.get(scene_index)
-        if shot is None and allow_previous_fallback:
+    linked = matching_shots(list(shots.values()), shot_id, share_single=True)
+    shot = shots.get(scene_index) if linked is None else next(iter(linked), None)
+    if shot is None and allow_previous_fallback:
+        if linked is None:
             shot = shots.get(scene_index - 1)
+        elif previous_id:
+            shot = previous_clip(shots, scene_index, shot_id, previous_id)
     if not shot or not shot.get("round_id"):
         raise ValueError(f"上游视频步骤没有镜头 {scene_index} 的片段")
     return {**cfg, "video_round_id": shot["round_id"]}

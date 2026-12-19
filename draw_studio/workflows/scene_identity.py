@@ -72,8 +72,10 @@ def source_shot(row: dict) -> str | None:
     return value if isinstance(value, str) and SHOT_ID.fullmatch(value) else None
 
 
-def matching_shots(items: list[dict], source: str | None) -> list[dict] | None:
-    """None means legacy unlinked material. An empty list is a real miss."""
+def matching_shots(items: list[dict], source: str | None, *, share_single: bool = False) -> list[dict] | None:
+    """None means unlinked material. Only a complete single asset can be shared."""
+    if share_single and len(items) == 1:
+        return items
     if not source or not any(item.get("source_shot_id") for item in items):
         return None
     return [item for item in items if item.get("source_shot_id") == source]
