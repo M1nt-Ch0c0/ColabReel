@@ -23,6 +23,7 @@ from typing import Annotated, Literal
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..generation.job_identity import reserve_job_id
 from ..errors import StateConflict
 from ..generation.catalog import GPUS, IMAGE_MODELS, LIMITS, VIDEO_MODELS
 from ..generation.lora_compat import LoraMismatch
@@ -1446,7 +1447,7 @@ class Operations:
                 preferred = payload.get("gpu")
                 pool = [preferred, *(g for g in held if g != preferred)] if preferred in held else list(held)
                 payload.update(gpu=pool[0], gpu_pool=pool)
-            jobs.append(("j" + secrets.token_hex(12), payload))
+            jobs.append((reserve_job_id(), payload))
 
         # Ensure every LoRA payload has prefetched evidence before taking studio._lock.
         if any(p.get("loras") and studio._lora_key(p) not in checks for _, p in jobs):

@@ -6,7 +6,7 @@ import type { StepState, WfRun, WfStep } from '../../../api/types'
 import { cx } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { expand, instant } from '../../../ui/motion'
-import { Toggle } from '../../../ui/Overlay'
+import { Toggle, useConfirm } from '../../../ui/Overlay'
 import { AGENT_COPY as C, STEP_OUTPUT_COPY } from '../agentCopy'
 import { activeStepJob, formatStepLiveProgress, NODE_ICONS, STEP_STATUS } from '../NodeCanvas'
 import { NodeFields, SourceFields } from '../NodeFields'
@@ -45,6 +45,16 @@ export function StepCard({
   const staleOut = isStaleStepOutput(state)
   const partialProgress = partialStepProgress(state)
   const hasPartialCheckpoint = (st === 'error' || st === 'canceled' || st === 'pending') && partialProgress !== null
+  const unknown = state?.error_code === 'job_outcome_unknown'
+  const ask = useConfirm(s => s.ask)
+  const retryLabel = unknown ? C.board.verifyJob : hasPartialCheckpoint ? C.board.resumeStep : C.workspace.runOnlyThisStep
+  const restart = async () => {
+    if (!run || !onAct) return
+    if (unknown && !(await ask({
+      title: C.board.unknownJobTitle, body: C.board.unknownJobBody, ok: C.board.restartStep, danger: true,
+    }))) return
+    onAct(() => api.wf.retry(run.id, step.id, true, getRevision?.(), true), C.board.restartStep)
+  }
   const steps = run?.workflow.steps || draft?.steps || []
   const activeJob = st === 'running' ? activeStepJob(step, appStatus, run?.id, state?.active_job_id) : null
   const jobProgress = activeJob?.progress
@@ -107,7 +117,12 @@ export function StepCard({
               transition={reduce ? instant : expand}
             >
               <div className="step-inner">
-                {state?.error && <div className="warnbox bad">{state.error}</div>}
+                {state?.error && (
+                  <div className="warnbox bad">
+                    {state.error}
+                    {unknown && state.unconfirmed_job_id && <div>{C.board.pendingJob(state.unconfirmed_job_id)}</div>}
+                  </div>
+                )}
                 {st === 'running' && (jobProgress || state?.progress) && (
                   <div className="step-live-progress" role="status">
                     <div className="row between">
@@ -154,10 +169,10 @@ export function StepCard({
                       <button
                         className="btn sm"
                         disabled={running}
-                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.()), hasPartialCheckpoint ? C.board.resumeStep : C.workspace.runOnlyThisStep)}
+                        onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.()), retryLabel)}
                       >
                         <RotateCcw size={13} />
-                        {hasPartialCheckpoint ? C.board.resumeStep : C.workspace.runOnlyThisStep}
+                        {retryLabel}
                       </button>
                       <button
                         className="btn sm"
@@ -167,11 +182,11 @@ export function StepCard({
                         <Play size={13} />
                         {hasPartialCheckpoint ? C.board.resumeFromHere : C.workspace.runFromHere}
                       </button>
-                      {hasPartialCheckpoint && (
+                      {(hasPartialCheckpoint || unknown) && (
                         <button
                           className="btn sm ghost"
                           disabled={running}
-                          onClick={() => onAct!(() => api.wf.retry(run.id, step.id, true, getRevision?.(), true), C.board.restartStep)}
+                          onClick={() => void restart()}
                         >
                           <RotateCcw size={13} />
                           {C.board.restartStep}

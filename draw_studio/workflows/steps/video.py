@@ -1,78 +1,28 @@
 """Executor for the `video_gen` workflow step."""
 from __future__ import annotations
 
-import random
-import secrets
 from typing import Any
 
 from ... import media as default_media
-from ...errors import JobCanceled, StepCanceled
-from ...generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
+from ...errors import StepCanceled
+from ...generation.catalog import DEFAULTS, VIDEO_WORKFLOWS
 from ...generation.masked_edit import source_image
 from ...generation.parameters import normalize_job
-from ...generation.studio import Studio
 from ..definitions import normalize_auto_chain, normalize_scene_index
 from ..execution_inputs import StepExecution
 from ..graph import active_port
 from . import (
     get_scenes,
     keyframe_items,
-    legacy_video_scene_fingerprints,
     load_keyframe_blob,
     match_item_for_scene,
-    reconcile_scene_job,
     safe_int,
-    scene_job_fingerprint,
     select_scenes,
     upstream_video_shots,
     video_images,
     video_reference,
 )
-
-
-def _best_effort_cancel(studio: Any, job_id: str) -> None:
-    cancel_fn = getattr(studio, "cancel_job", None)
-    if callable(cancel_fn):
-        try:
-            cancel_fn(job_id)
-        except Exception:
-            pass
-
-
-def _enqueue_preallocated_video(
-    studio: Any,
-    reserved_job_id: str,
-    payload: dict[str, Any],
-    ref_blobs: list[bytes],
-    last_ref: bytes | None,
-) -> str:
-    """Admit a preallocated video job using `enqueue_frozen` on real Studio so IDs match pre-persisted `scene_jobs`."""
-    use_frozen = (
-        isinstance(studio, Studio)
-        and getattr(type(studio), "enqueue_with_refs", None) is Studio.enqueue_with_refs
-        and "enqueue_with_refs" not in studio.__dict__
-        and hasattr(studio, "enqueue_frozen")
-    )
-    if use_frozen:
-        p = dict(payload)
-        p.pop("count", None)
-        if p.get("seed") is None or p["seed"] < 0:
-            p["seed"] = random.randint(0, 2**31 - 2)
-        blobs = [b for b in (ref_blobs or []) if b][: LIMITS["refs_max"]]
-        if p.get("workflow") == "fl2va":
-            blobs = blobs[:1]
-        p["has_image"] = bool(blobs)
-        p["ref_count"] = len(blobs)
-        if p.get("has_last_image") and last_ref:
-            p["has_last_image"] = True
-            eff_last = last_ref
-        else:
-            p["has_last_image"] = False
-            eff_last = None
-        created = studio.enqueue_frozen([(reserved_job_id, p)], blobs, eff_last, None)
-        return str(created[0]["id"])
-    created = studio.enqueue_with_refs(payload, ref_blobs=ref_blobs, last_ref=last_ref)
-    return str(created[0]["id"])
+from .scene_jobs import SceneBatch
 
 
 def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media) -> dict[str, Any]:
@@ -105,9 +55,7 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
     else:
         scenes = script_scenes or pr_items or kf_items or list(upstream.values())
         total = max(len(pr_items), len(kf_items), len(scenes), 1)
-    existing_jobs = engine._get_step_scene_jobs(run["id"], step["id"]) if hasattr(engine, "_get_step_scene_jobs") else {}
-    items: list[dict[str, Any]] = []
-    round_ids: list[str] = []
+    batch = SceneBatch(engine, execution, total)
 
     for idx in range(total):
         if engine._cancel_event.is_set():
@@ -120,7 +68,7 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
         if target_scene is None and pr.get("scene_index") is not None:
             sc_idx = safe_int(pr.get("scene_index"), sc_idx, low=1)
         scene_key = f"{idx + 1}:{sc_idx}"
-        prev_entry = existing_jobs.get(scene_key)
+        prev_entry = batch.saved.get(scene_key)
         kf = match_item_for_scene(kf_items, sc_idx, idx, explicit_scene=target_scene is not None)
         title = pr.get("title") or sc.get("title") or f"镜头 {sc_idx}"
 
@@ -207,108 +155,13 @@ def exec_video_gen(engine: Any, execution: StepExecution, *, media=default_media
             held_only=True,
             runtime_endpoint=cfg.get("runtime_endpoint", ""),
         )
-        fp = scene_job_fingerprint(payload, ref_blobs, tail)
-        legacy_fps = (
-            legacy_video_scene_fingerprints(payload, ref_blobs, tail)
-            if isinstance(prev_entry, dict) and prev_entry.get("fingerprint") != fp
-            else ()
-        )
-        rid, seed_val, attach_job_id = reconcile_scene_job(
-            engine, prev_entry, expected_kind="video", fingerprint=fp, legacy_fingerprints=legacy_fps,
-        )
-        completed_entry: dict[str, Any] | None = None
-        if rid is not None:
-            engine._append_run_log(run, f"复用已完成视频片段 {idx + 1}/{total}（#{rid}），跳过重算")
-            if isinstance(prev_entry, dict):
-                completed_entry = {
-                    **prev_entry,
-                    "round_id": rid,
-                    "scene_index": sc_idx,
-                    "keyframe_round_id": kf_rid,
-                    **({"auto_chain_video_id": auto_chain_vid_rid} if auto_chain_vid_rid else {}),
-                    "fingerprint": fp,
-                    "seed": seed_val,
-                }
-        else:
-            if attach_job_id is not None:
-                job_id = attach_job_id
-                engine._set_step_progress(
-                    run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}", active_job_id=job_id
-                )
-            else:
-                reserved_job_id = "j" + secrets.token_hex(12)
-                engine._set_step_progress(
-                    run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}", active_job_id=reserved_job_id
-                )
-                reservation = {
-                    "job_id": reserved_job_id,
-                    "round_id": None,
-                    "scene_index": sc_idx,
-                    "keyframe_round_id": kf_rid,
-                    **({"auto_chain_video_id": auto_chain_vid_rid} if auto_chain_vid_rid else {}),
-                    "fingerprint": fp,
-                }
-                # Persist reservation BEFORE queue admission so ENOSPC/crash can never leave an untracked duplicate job.
-                if hasattr(engine, "_record_step_scene_job"):
-                    if engine._record_step_scene_job(run["id"], step["id"], scene_key, reservation) is False:
-                        raise StepCanceled()
-                existing_jobs[scene_key] = dict(reservation)
-                job_id = _enqueue_preallocated_video(engine.studio, reserved_job_id, payload, ref_blobs, tail)
-                if job_id != reserved_job_id:
-                    engine._set_step_progress(
-                        run["id"], step["id"], f"正在生成视频片段 {idx + 1}/{total}：{title}", active_job_id=job_id
-                    )
-                    if hasattr(engine, "_record_step_scene_job"):
-                        updated_res = {**reservation, "job_id": job_id}
-                        try:
-                            if engine._record_step_scene_job(run["id"], step["id"], scene_key, updated_res) is False:
-                                _best_effort_cancel(engine.studio, job_id)
-                                raise StepCanceled()
-                        except BaseException:
-                            _best_effort_cancel(engine.studio, job_id)
-                            raise
-                        existing_jobs[scene_key] = updated_res
-            done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
-            if done.get("status") == "canceled":
-                raise JobCanceled()
-            if done.get("status") != "done" or not done.get("round_id"):
-                raise RuntimeError(f"第 {idx + 1} 镜视频生成失败：{done.get('error') or done.get('status')}")
-            rid = str(done["round_id"])
-            seed_val = done.get("seed")
-            completed_entry = {
-                "job_id": job_id,
-                "round_id": rid,
-                "scene_index": sc_idx,
+        batch.generate(
+            scene_key, payload, ref_blobs, tail=tail,
+            row={"scene_index": sc_idx, "title": title, "keyframe_round_id": kf_rid, "prompt": prompt[:400]},
+            references={
                 "keyframe_round_id": kf_rid,
                 **({"auto_chain_video_id": auto_chain_vid_rid} if auto_chain_vid_rid else {}),
-                "fingerprint": fp,
-                "seed": seed_val,
-            }
-        round_ids.append(rid)
-        items.append({
-            "scene_index": sc_idx,
-            "title": title,
-            "keyframe_round_id": kf_rid,
-            "prompt": prompt[:400],
-            "round_id": rid,
-            "seed": seed_val,
-        })
-        partial_out = (
-            {
-                "items": items,
-                "round_ids": round_ids,
-                "count": len(items),
-                "partial": True,
-                "completed": len(items),
-                "total": total,
-            }
-            if total > 1 and idx + 1 < total
-            else None
+            },
         )
-        if completed_entry is not None and hasattr(engine, "_record_step_scene_job"):
-            if partial_out is not None:
-                engine._record_step_scene_job(run["id"], step["id"], scene_key, completed_entry, partial_output=partial_out)
-            elif prev_entry != completed_entry:
-                engine._record_step_scene_job(run["id"], step["id"], scene_key, completed_entry)
 
-    return {"items": items, "round_ids": round_ids, "count": len(items)}
+    return batch.output()

@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-import re
 import shutil
 import sys
 import tempfile
@@ -20,13 +19,13 @@ from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..media import image_thumbnail
 from . import allocation, queue_state, worker_bundle
+from .job_identity import JOB_ID_RE
 from .masked_edit import MaskedEdit, source_image
 from .video_reference import reference_prompt
 
 if TYPE_CHECKING:
     from colab_cli.state import SessionState
 
-_JOB_ID_RE = re.compile(r"j[a-z0-9]{1,40}")
 
 
 def h3_progress(event: dict, total, denoise_start_s=None):
@@ -87,7 +86,7 @@ def h3_progress(event: dict, total, denoise_start_s=None):
 
 
 def memory_attempts(studio, job_id: str):
-    if not _JOB_ID_RE.fullmatch(str(job_id or "")):
+    if not JOB_ID_RE.fullmatch(str(job_id or "")):
         return None
     path = studio.root / "out" / "telemetry" / "h3" / (str(job_id) + ".jsonl")
     return summarize(path) if path.is_file() else None
@@ -95,7 +94,7 @@ def memory_attempts(studio, job_id: str):
 
 def record_memory(studio, job: dict, event: dict) -> None:
     jid = str(job["id"])
-    if not _JOB_ID_RE.fullmatch(jid):
+    if not JOB_ID_RE.fullmatch(jid):
         return
     # Late-bound lookup preserves test monkeypatches on draw_studio.generation.studio.append_event.
     studio_mod = sys.modules.get("draw_studio.generation.studio")

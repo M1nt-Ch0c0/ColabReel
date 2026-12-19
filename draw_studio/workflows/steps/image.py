@@ -1,60 +1,22 @@
 """Executor for the `image_gen` workflow step."""
 from __future__ import annotations
 
-import random
-import secrets
 from typing import Any
 
-from ...errors import JobCanceled, StepCanceled
-from ...generation.catalog import DEFAULTS, LIMITS
+from ...errors import StepCanceled
+from ...generation.catalog import DEFAULTS
 from ...generation.parameters import normalize_job
-from ...generation.studio import Studio
 from ..definitions import normalize_scene_index, render_template
 from ..execution_inputs import IMAGE_DEFAULT, StepExecution
 from ..graph import VAR_RE
 from . import (
     collect_ref_blobs_from_sources,
     get_scenes,
-    reconcile_scene_job,
     safe_int,
-    scene_job_fingerprint,
     select_scenes,
     template_ctx,
 )
-
-
-def _best_effort_cancel(studio: Any, job_id: str) -> None:
-    cancel_fn = getattr(studio, "cancel_job", None)
-    if callable(cancel_fn):
-        try:
-            cancel_fn(job_id)
-        except Exception:
-            pass
-
-
-def _enqueue_preallocated_image(studio: Any, reserved_job_id: str, payload: dict[str, Any], ref_blobs: list[bytes]) -> str:
-    """Admit a preallocated image job using `enqueue_frozen` on real Studio so IDs match pre-persisted `scene_jobs`."""
-    use_frozen = (
-        isinstance(studio, Studio)
-        and getattr(type(studio), "enqueue_with_refs", None) is Studio.enqueue_with_refs
-        and "enqueue_with_refs" not in studio.__dict__
-        and hasattr(studio, "enqueue_frozen")
-    )
-    if use_frozen:
-        p = dict(payload)
-        p.pop("count", None)
-        if p.get("seed") is None or p["seed"] < 0:
-            p["seed"] = random.randint(0, 2**31 - 2)
-        blobs = [b for b in (ref_blobs or []) if b][: LIMITS["refs_max"]]
-        if p.get("edit_mask") and not blobs:
-            raise ValueError("局部改图缺少原图素材，请重新选择图片")
-        p["has_image"] = bool(blobs)
-        p["ref_count"] = len(blobs)
-        p["has_last_image"] = False
-        created = studio.enqueue_frozen([(reserved_job_id, p)], blobs, None, None)
-        return str(created[0]["id"])
-    created = studio.enqueue_with_refs(payload, ref_blobs=ref_blobs)
-    return str(created[0]["id"])
+from .scene_jobs import SceneBatch
 
 
 def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
@@ -91,9 +53,7 @@ def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
 
     ref_sources = cfg.get("ref_sources") or []
     prefix = str(cfg.get("prompt_prefix") or "").strip()
-    existing_jobs = engine._get_step_scene_jobs(run["id"], step["id"]) if hasattr(engine, "_get_step_scene_jobs") else {}
-    items: list[dict[str, Any]] = []
-    round_ids: list[str] = []
+    batch = SceneBatch(engine, execution, len(scenes))
 
     for pos, sc in enumerate(scenes, start=1):
         if engine._cancel_event.is_set():
@@ -138,86 +98,9 @@ def exec_image_gen(engine: Any, execution: StepExecution) -> dict[str, Any]:
             held_only=True,
             runtime_endpoint=cfg.get("runtime_endpoint", ""),
         )
-        fp = scene_job_fingerprint(payload, ref_blobs)
-        prev_entry = existing_jobs.get(scene_key)
-        rid, seed_val, attach_job_id = reconcile_scene_job(
-            engine, prev_entry, expected_kind="image", fingerprint=fp,
-        )
-        completed_entry: dict[str, Any] | None = None
-        if rid is not None:
-            engine._append_run_log(run, f"复用已完成关键帧 {pos}/{len(scenes)}（#{rid}），跳过重算")
-            if isinstance(prev_entry, dict):
-                completed_entry = {**prev_entry, "round_id": rid, "scene_index": sc_idx, "fingerprint": fp, "seed": seed_val}
-        else:
-            if attach_job_id is not None:
-                job_id = attach_job_id
-                engine._set_step_progress(
-                    run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}", active_job_id=job_id
-                )
-            else:
-                reserved_job_id = "j" + secrets.token_hex(12)
-                engine._set_step_progress(
-                    run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}", active_job_id=reserved_job_id
-                )
-                reservation = {
-                    "job_id": reserved_job_id,
-                    "round_id": None,
-                    "scene_index": sc_idx,
-                    "fingerprint": fp,
-                }
-                # Persist reservation BEFORE queue admission so ENOSPC/crash can never leave an untracked duplicate job.
-                if hasattr(engine, "_record_step_scene_job"):
-                    if engine._record_step_scene_job(run["id"], step["id"], scene_key, reservation) is False:
-                        raise StepCanceled()
-                existing_jobs[scene_key] = dict(reservation)
-                job_id = _enqueue_preallocated_image(engine.studio, reserved_job_id, payload, ref_blobs)
-                if job_id != reserved_job_id:
-                    engine._set_step_progress(
-                        run["id"], step["id"], f"正在生成关键帧 {pos}/{len(scenes)}：{sc.get('title', '')}", active_job_id=job_id
-                    )
-                    if hasattr(engine, "_record_step_scene_job"):
-                        updated_res = {**reservation, "job_id": job_id}
-                        try:
-                            if engine._record_step_scene_job(run["id"], step["id"], scene_key, updated_res) is False:
-                                _best_effort_cancel(engine.studio, job_id)
-                                raise StepCanceled()
-                        except BaseException:
-                            _best_effort_cancel(engine.studio, job_id)
-                            raise
-                        existing_jobs[scene_key] = updated_res
-            done = engine.studio.wait_for_job(job_id, cancel_check=engine._cancel_event.is_set)
-            if done.get("status") == "canceled":
-                raise JobCanceled()
-            if done.get("status") != "done" or not done.get("round_id"):
-                raise RuntimeError(f"第 {pos} 镜关键帧生成失败：{done.get('error') or done.get('status')}")
-            rid = str(done["round_id"])
-            seed_val = done.get("seed")
-            completed_entry = {"job_id": job_id, "round_id": rid, "scene_index": sc_idx, "fingerprint": fp, "seed": seed_val}
-        round_ids.append(rid)
-        items.append({
-            "scene_index": sc_idx,
-            "title": sc.get("title") or f"镜头 {sc_idx}",
-            "prompt": prompt,
-            "round_id": rid,
-            "ref_count": len(ref_blobs),
-            "seed": seed_val,
+        batch.generate(scene_key, payload, ref_blobs, row={
+            "scene_index": sc_idx, "title": sc.get("title") or f"镜头 {sc_idx}",
+            "prompt": prompt, "ref_count": len(ref_blobs),
         })
-        partial_out = (
-            {
-                "items": items,
-                "round_ids": round_ids,
-                "count": len(items),
-                "partial": True,
-                "completed": len(items),
-                "total": len(scenes),
-            }
-            if len(scenes) > 1 and pos < len(scenes)
-            else None
-        )
-        if completed_entry is not None and hasattr(engine, "_record_step_scene_job"):
-            if partial_out is not None:
-                engine._record_step_scene_job(run["id"], step["id"], scene_key, completed_entry, partial_output=partial_out)
-            elif prev_entry != completed_entry:
-                engine._record_step_scene_job(run["id"], step["id"], scene_key, completed_entry)
 
-    return {"items": items, "round_ids": round_ids, "count": len(items)}
+    return batch.output()

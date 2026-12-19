@@ -331,14 +331,16 @@ def test_templates_keep_gallery_bindings_and_detach_run_uploads(engine, tmp_path
 def test_generation_steps_enqueue_held_only_with_independent_endpoints(engine):
     submitted = {}
     both_enqueued = threading.Barrier(2, timeout=5)
-    def enqueue(payload, **refs):
+    step_ids = {}
+    def enqueue(payload, *, reserved_job_id, **refs):
         submitted[payload["workflow_step_id"]] = payload
         both_enqueued.wait()
-        return [{"id": payload["workflow_step_id"]}]
+        step_ids[reserved_job_id] = payload["workflow_step_id"]
+        return [{"id": reserved_job_id}]
 
     engine.studio = SimpleNamespace(
         colab=SimpleNamespace(has_credentials=lambda: True), enqueue_with_refs=enqueue,
-        wait_for_job=lambda job_id, **kw: {"status": "done", "round_id": "001" if job_id == "still" else "002"},
+        wait_for_job=lambda job_id, **kw: {"status": "done", "round_id": "001" if step_ids[job_id] == "still" else "002"},
     )
     rid = create(engine, node("still", "image_gen", runtime_endpoint="held-A"),
                  node("motion", "video_gen", workflow="t2va"))

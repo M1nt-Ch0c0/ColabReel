@@ -520,3 +520,44 @@ def test_workflow_ui_wave2_polish():
             wait.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, ".run-head .tag"), "未保存"))
             with_agent_btn = driver.find_element(By.XPATH, "//aside[contains(@class,'wf-side')]//button[contains(., '用助手创建工作流')]")
             assert with_agent_btn.is_displayed()
+
+
+def test_uncertain_submission_requires_deliberate_regeneration_without_partial_output():
+    from tests.test_workflow_graph import end
+
+    with signed_in_browser() as (rt, driver, url), \
+         patch.object(rt.studio.colab, "has_credentials", return_value=True):
+        engine = rt.workflows
+        rid = engine.create_run({"topic": "sea", "workflow": {"name": "Recovery", "steps": [
+            {"id": "still", "type": "image_gen"},
+        ]}})["id"]
+        with patch.object(rt.studio, "enqueue_with_refs", side_effect=OSError("no response")) as submit:
+            engine.start_run(rid)
+            assert end(engine, rid)["status"] == "error"
+            engine.start_run(rid)
+            failed = end(engine, rid)["step_states"]["still"]
+            assert failed["error_code"] == "job_outcome_unknown"
+            assert submit.call_count == 1
+        driver.get(f"{url}/?workflow={rid}")
+        wait = WebDriverWait(driver, 10)
+        card = wait.until(EC.visibility_of_element_located((By.XPATH, "//*[@id='workflow-step-still']/..")))
+        assert failed["unconfirmed_job_id"] in card.text
+
+        def restart():
+            button = driver.find_element(By.XPATH, "//*[@id='workflow-step-still']/..//button[contains(., '重新生成全部')]")
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
+            button.click()
+            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".confirm-body")))
+
+        with patch.object(rt.studio, "_start_runner_locked"), \
+             patch.object(rt.studio, "wait_for_job", return_value={"status": "done", "round_id": "101"}), \
+             patch.object(engine, "start_run", wraps=engine.start_run) as start:
+            restart()
+            driver.find_element(By.CSS_SELECTOR, '[role="dialog"] [data-autofocus]').click()
+            wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".confirm-body")))
+            assert start.call_count == 0
+            restart()
+            driver.find_element(By.CSS_SELECTOR, '[role="dialog"] .solid-danger').click()
+            wait.until(lambda _: start.call_count == 1)
+            assert start.call_args.kwargs["clear_checkpoint"]
+            assert end(engine, rid)["status"] == "done"

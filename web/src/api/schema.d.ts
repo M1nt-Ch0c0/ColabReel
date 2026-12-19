@@ -5319,6 +5319,10 @@ export interface components {
             output_source?: "generated" | "edited" | "bound";
             /** Invalidated By */
             invalidated_by?: string[];
+            /** Error Code */
+            error_code?: string;
+            /** Unconfirmed Job Id */
+            unconfirmed_job_id?: string;
             /** Active Job Id */
             active_job_id?: string;
             /** Progress Preparing */

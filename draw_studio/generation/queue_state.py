@@ -21,6 +21,7 @@ from ..errors import StateConflict
 from ..logs import redact_secrets
 from . import preferences, references
 from .catalog import COMFY_PRESETS_MAX, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX
+from .job_identity import JOB_ID_RE, input_digest
 from .masked_edit import source_image
 from .parameters import (
     clamp,
@@ -134,6 +135,8 @@ def serialize_job(job: dict) -> dict:
         "retryable": bool(job.get("retryable")),
         "retried_as": job.get("retried_as"),
     }
+    if job.get("submission_digest"):
+        out["submission_digest"] = job["submission_digest"]
     if job.get("interrupted_restart"):
         out["interrupted_restart"] = True
     return out
@@ -743,6 +746,7 @@ def recover(studio) -> dict:
             job: dict[str, Any] = {
                 "id": jid,
                 "payload": copy.deepcopy(item["payload"]),
+                "submission_digest": item.get("submission_digest"),
                 "workflow_run_id": opt_str_id(
                     item.get("workflow_run_id")
                     if item.get("workflow_run_id") is not None
@@ -868,6 +872,8 @@ def enqueue_with_refs(
     payload: dict,
     ref_blobs: list[bytes] | None = None,
     last_ref: bytes | None = None,
+    *,
+    reserved_job_id: str | None = None,
 ) -> list[dict]:
     """Enqueue a normalized job with explicit image blobs without touching Tab 1/2 user refs."""
     p = dict(payload)
@@ -887,7 +893,18 @@ def enqueue_with_refs(
     else:
         p["has_last_image"] = False
         last_ref = None
-    return studio._enqueue_internal(p, ref_blobs=blobs, last_ref=last_ref)
+    return studio._enqueue_internal(p, ref_blobs=blobs, last_ref=last_ref, reserved_job_id=reserved_job_id)
+
+
+def _existing_reservation(studio, job_id: str, digest: str) -> dict | None:
+    """Under the queue lock, reuse the committed reply or reject a conflicting retry."""
+    for group in (studio._running.values(), studio._queue, studio._history):
+        for job in group:
+            if job["id"] == job_id:
+                if job.get("submission_digest") != digest:
+                    raise StateConflict("任务编号已用于其他输入")
+                return job_public(job)
+    return None
 
 
 def enqueue_internal(
@@ -899,6 +916,7 @@ def enqueue_internal(
     video_snapshot: Path | None = None,
     retrying: dict | None = None,
     frozen_jobs: list[tuple[str, dict]] | None = None,
+    reserved_job_id: str | None = None,
     lora_checks=None,
     grab: dict | None = None,
     wait_for_gpu: bool = False,
@@ -906,6 +924,15 @@ def enqueue_internal(
 ) -> list[dict]:
     """Three-phase enqueue: prepare (unlocked) -> commit (durable queue.json) -> notify."""
     # Phase 1: Prepare & validate inputs outside state locks.
+    digest = None
+    if reserved_job_id is not None:
+        if frozen_jobs is not None or not JOB_ID_RE.fullmatch(reserved_job_id) or payload.get("count", 1) != 1:
+            raise ValueError("预留任务编号只能用于一个任务")
+        digest = input_digest(payload, ref_blobs, last_ref)
+        with studio._lock:
+            receipt = _existing_reservation(studio, reserved_job_id, digest)
+        if receipt is not None:
+            return [receipt]
     originals = [p for _, p in frozen_jobs] if frozen_jobs is not None else [payload]
     checked = []
     recent = []
@@ -987,6 +1014,16 @@ def enqueue_internal(
         # Phase 2: Commit under studio._lock (nonblocking in-memory invalidation check + instant staging + strict queue.json write).
         pending: list[dict[str, Any]] = []
         with studio._lock:
+            # Another submitter can finish during LoRA preflight or staging.
+            # Compare before publishing a single file under the reserved id.
+            if reserved_job_id:
+                receipt = _existing_reservation(studio, reserved_job_id, digest)
+                if receipt is not None:
+                    return [receipt]
+            if frozen_jobs:
+                ids = {jid for jid, _ in frozen_jobs}
+                if len(ids) != len(frozen_jobs) or any(find_job(studio, jid) for jid in ids):
+                    raise StateConflict("预留的任务编号已使用")
             if studio._releasing_all or studio._closing:
                 raise StateConflict("算力正在释放或服务正在关闭，请稍后再提交")
             wait_for_gpu = (
@@ -1011,7 +1048,7 @@ def enqueue_internal(
                 if frozen_jobs is None:
                     studio._job_seq += 1
                     # Monotonic sequence prefix + 48-bit cryptographic suffix (no underscores, matches j[a-z0-9]+).
-                    jid = f"j{studio._job_seq:04d}{secrets.token_hex(6)}"
+                    jid = reserved_job_id or f"j{studio._job_seq:04d}{secrets.token_hex(6)}"
                     p = dict(payload, seed=(base_seed + i) % (2**31 - 1))
                 else:
                     jid, original = frozen_jobs[i]
@@ -1049,6 +1086,8 @@ def enqueue_internal(
                     "created_at": int(time.time()),
                     "progress": None,
                 }
+                if digest:
+                    job["submission_digest"] = digest
                 pending.append(job)
             invalidated = getattr(studio, "_invalidated_job_ids", None)
             if invalidated and any(job["id"] in invalidated for job in pending):

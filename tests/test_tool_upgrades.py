@@ -252,7 +252,7 @@ class ToolUpgradeTests(unittest.TestCase):
 
             def fake_enqueue(payload, *, ref_blobs=(), last_ref=None, **_kw):
                 captured_jobs.append((payload, list(ref_blobs)))
-                return [{"id": "j" + "a" * 24}]
+                return [{"id": _kw["reserved_job_id"]}]
 
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
@@ -630,7 +630,7 @@ class ToolUpgradeTests(unittest.TestCase):
 
             def fake_enqueue(body, ref_blobs=None, **_kw):
                 captured_refs.append(list(ref_blobs or []))
-                return [{"id": "j" + "f" * 24}]
+                return [{"id": _kw["reserved_job_id"]}]
 
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
@@ -739,7 +739,7 @@ class ToolUpgradeTests(unittest.TestCase):
             def fake_enqueue(body, ref_blobs=None, **_kw):
                 submitted_prompts.append(body["prompt"])
                 captured_refs.append(len(ref_blobs or []))
-                return [{"id": "j" + "e" * 24}]
+                return [{"id": _kw["reserved_job_id"]}]
 
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
@@ -783,7 +783,7 @@ class ToolUpgradeTests(unittest.TestCase):
 
             def fake_enqueue(body, ref_blobs=None, **_kw):
                 captured.append((body["prompt"], len(ref_blobs or [])))
-                return [{"id": "j" + "d" * 24}]
+                return [{"id": _kw["reserved_job_id"]}]
 
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \
@@ -857,7 +857,7 @@ class ToolUpgradeTests(unittest.TestCase):
 
             def fake_enqueue(body, ref_blobs=None, **_kw):
                 submitted.append(body["prompt"])
-                return [{"id": "j" + "c" * 24}]
+                return [{"id": _kw["reserved_job_id"]}]
 
             with patch.object(runtime.colab, "has_credentials", return_value=True), \
                  patch.object(runtime.studio, "enqueue_with_refs", side_effect=fake_enqueue), \

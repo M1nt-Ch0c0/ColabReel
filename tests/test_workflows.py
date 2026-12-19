@@ -1086,9 +1086,9 @@ class StudioV3Tests(unittest.TestCase):
         seen_refs: list[list[bytes]] = []
         orig_enqueue = self.studio.enqueue_with_refs
 
-        def spy_enqueue(payload, ref_blobs=None, last_ref=None):
+        def spy_enqueue(payload, ref_blobs=None, last_ref=None, **kwargs):
             seen_refs.append(list(ref_blobs or []))
-            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref)
+            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref, **kwargs)
 
         with mock.patch.object(web_assets, "search_wikimedia_images", side_effect=fake_search), \
              mock.patch.object(web_assets, "fetch_public_bytes", side_effect=fake_fetch), \
@@ -1364,9 +1364,9 @@ class StudioV3Tests(unittest.TestCase):
         seen_payloads: list[dict] = []
         orig_enqueue = self.studio.enqueue_with_refs
 
-        def spy_enqueue(payload, ref_blobs=None, last_ref=None):
+        def spy_enqueue(payload, ref_blobs=None, last_ref=None, **kwargs):
             seen_payloads.append(dict(payload))
-            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref)
+            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref, **kwargs)
 
         with mock.patch.object(
             self.studio,
@@ -1529,8 +1529,8 @@ class StudioV3Tests(unittest.TestCase):
         submitted_prompts: list[str] = []
         created_jobs: dict[str, dict] = {}
 
-        def fake_enqueue(payload, ref_blobs=None, last_ref=None):
-            jid = f"j{len(submitted_prompts) + 1:024x}"
+        def fake_enqueue(payload, ref_blobs=None, last_ref=None, *, reserved_job_id):
+            jid = reserved_job_id
             submitted_prompts.append(payload["prompt"])
             created_jobs[jid] = {"id": jid, "status": "queued", "payload": dict(payload)}
             return [{"id": jid}]
@@ -1677,17 +1677,17 @@ class StudioV3Tests(unittest.TestCase):
         with self.studio._lock:
             self.assertEqual(len(self.studio._queue), 0)
 
-        # 2. Real Studio enqueue_frozen commits the EXACT preallocated job_id already persisted in scene_jobs;
+        # 2. Real Studio enqueue_with_refs commits the EXACT preallocated job_id already persisted in scene_jobs;
         #    injecting ENOSPC on post-completion recording then repeating reconciles with ZERO duplicate enqueues!
         orig_record = self.wf._record_step_scene_job
-        orig_enqueue_frozen = self.studio.enqueue_frozen
+        orig_enqueue = self.studio.enqueue_with_refs
         submitted_image_jids: list[str] = []
         record_calls = {"n": 0}
 
-        def spy_enqueue_frozen(jobs, refs, last, video, **kwargs):
-            submitted_image_jids.append(jobs[0][0])
+        def spy_submission(payload, **kwargs):
+            submitted_image_jids.append(kwargs["reserved_job_id"])
             with mock.patch.object(self.studio, "_start_runner_locked", return_value=None):
-                return orig_enqueue_frozen(jobs, refs, last, video, **kwargs)
+                return orig_enqueue(payload, **kwargs)
 
         def fail_second_record(rid, sid, key, entry):
             record_calls["n"] += 1
@@ -1701,7 +1701,7 @@ class StudioV3Tests(unittest.TestCase):
             rid = self.store.save(p, "image", {"prompt": "dawn sea", "job_id": jid})
             return {"id": jid, "status": "done", "round_id": rid, "seed": 42}
 
-        with mock.patch.object(self.studio, "enqueue_frozen", side_effect=spy_enqueue_frozen), \
+        with mock.patch.object(self.studio, "enqueue_with_refs", side_effect=spy_submission), \
              mock.patch.object(self.studio, "wait_for_job", side_effect=fake_wait), \
              mock.patch.object(self.wf, "_record_step_scene_job", side_effect=fail_second_record):
             with self.assertRaises(OSError):
@@ -1935,9 +1935,9 @@ class StudioV3Tests(unittest.TestCase):
         seen_refs: list[list[bytes]] = []
         orig_enqueue = self.studio.enqueue_with_refs
 
-        def spy_enqueue(payload, ref_blobs=None, last_ref=None):
+        def spy_enqueue(payload, ref_blobs=None, last_ref=None, **kwargs):
             seen_refs.append(list(ref_blobs or []))
-            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref)
+            return orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref, **kwargs)
 
         with mock.patch.object(self.studio, "enqueue_with_refs", side_effect=spy_enqueue):
             self.wf.start_run(run_single["id"], from_step_id="keyframes", single_step=True)
@@ -1987,9 +1987,9 @@ class StudioV3Tests(unittest.TestCase):
         with mock.patch.object(
             self.studio,
             "enqueue_with_refs",
-            side_effect=lambda payload, ref_blobs=None, last_ref=None: (
+            side_effect=lambda payload, ref_blobs=None, last_ref=None, **kwargs: (
                 seen_multi.append(list(ref_blobs or [])),
-                orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref),
+                orig_enqueue(payload, ref_blobs=ref_blobs, last_ref=last_ref, **kwargs),
             )[1],
         ):
             self.wf.start_run(run_multi["id"], from_step_id="refine", single_step=True)
@@ -2061,8 +2061,8 @@ class StudioV3Tests(unittest.TestCase):
         created_jobs: dict[str, dict] = {}
         fail_third = {"active": True}
 
-        def fake_enqueue(payload, ref_blobs=None, last_ref=None):
-            jid = f"j{len(submitted) + 1:024x}"
+        def fake_enqueue(payload, ref_blobs=None, last_ref=None, *, reserved_job_id):
+            jid = reserved_job_id
             submitted.append(payload["prompt"])
             created_jobs[jid] = {"id": jid, "status": "queued", "prompt": payload["prompt"]}
             return [{"id": jid}]

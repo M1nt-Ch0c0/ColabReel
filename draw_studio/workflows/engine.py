@@ -632,6 +632,8 @@ class WorkflowEngine:
             else:
                 err_text = redact_secrets(str(exc))[:500]
                 state.update(status="error", error=err_text, progress="执行失败")
+                if isinstance(exc, StateConflict) and exc.code == "job_outcome_unknown":
+                    state.update(error_code=exc.code, unconfirmed_job_id=exc.details["job_id"])
                 self._append_log_locked(run, f"步骤「{step['name']}」失败：{err_text}")
                 return
         if self._cancel_event.is_set():

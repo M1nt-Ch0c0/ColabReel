@@ -1,13 +1,14 @@
 """Shared helpers and step executors for WorkflowEngine."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
 from pathlib import Path
 from typing import Any
 
+from ...generation.job_identity import input_digest
+from ...errors import StateConflict
 from ...gallery import probe_image_dimensions
 from ...generation.catalog import LIMITS, VIDEO_H3_PRECISIONS, VIDEO_OFFLOAD_MODES
 from ...generation.masked_edit import source_image
@@ -339,15 +340,7 @@ def scene_job_fingerprint(
     """Deterministic digest of a scene generation payload + ref bytes for restart reconciliation."""
     excluded = RUNTIME_FIELDS if include_offload else (RUNTIME_FIELDS | MEMORY_FIELDS)
     canonical = {k: v for k, v in payload.items() if k not in excluded}
-    hasher = hashlib.sha256()
-    hasher.update(json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
-    for blob in ref_blobs or ():
-        hasher.update(b"\0ref:")
-        hasher.update(hashlib.sha256(blob).digest())
-    if last_ref:
-        hasher.update(b"\0last:")
-        hasher.update(hashlib.sha256(last_ref).digest())
-    return hasher.hexdigest()
+    return input_digest(canonical, ref_blobs or (), last_ref)
 
 
 def legacy_video_scene_fingerprints(
@@ -394,30 +387,36 @@ def reconcile_scene_job(
     if not prev_jid:
         return None, None, None
 
-    list_fn = getattr(engine.store, "list", None)
-    if callable(list_fn):
-        try:
-            rounds = (list_fn() or {}).get("rounds") or []
-        except Exception:
-            rounds = []
-        for asset in rounds:
-            if asset.get("job_id") == prev_jid and asset.get("kind") == expected_kind and asset.get("id"):
-                return str(asset["id"]), asset.get("seed"), None
+    if prev_entry.get("rejected"):
+        return None, None, None
+    # Publication and the queue receipt are two separate durable commits.
+    # Check the gallery even if the last queue snapshot still says running.
+    mapping, incomplete = engine.store.job_round_map_checked()
+    published = mapping.get(prev_jid)
+    if published:
+        media = engine.store.media_path(published)
+        if media and media[0] == expected_kind:
+            metadata = engine.store.get(published) or {}
+            return published, metadata.get("seed"), None
 
-    find_job = getattr(engine.studio, "find_job", None)
-    if callable(find_job):
-        job = find_job(prev_jid)
-        if isinstance(job, dict):
-            status = job.get("status")
-            if status == "done" and job.get("round_id"):
-                rid = str(job["round_id"])
-                found = engine.store.media_path(rid)
-                if found and found[0] == expected_kind:
-                    return rid, job.get("seed"), None
-            if status in {"queued", "running"}:
-                return None, None, prev_jid
+    job = engine.studio.find_job(prev_jid)
+    if job:
+        status = job.get("status")
+        if status == "done" and job.get("round_id"):
+            rid = str(job["round_id"])
+            found = engine.store.media_path(rid)
+            if found and found[0] == expected_kind:
+                return rid, job.get("seed"), None
+        if status in {"queued", "running"}:
+            return None, None, prev_jid
+        if status in {"error", "canceled"} and not job.get("interrupted_restart") and not incomplete:
+            return None, None, None
 
-    return None, None, None
+    raise StateConflict(
+        "无法确认上次生成结果，已暂停自动重试。请检查队列和作品库，确认后可清除断点并重新生成。",
+        code="job_outcome_unknown",
+        details={"job_id": prev_jid, "gallery_incomplete": incomplete},
+    )
 
 
 def exec_asset_input(engine: Any, execution: StepExecution) -> dict[str, Any]:

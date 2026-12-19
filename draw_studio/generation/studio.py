@@ -616,8 +616,12 @@ class Studio:
         payload: dict,
         ref_blobs: list[bytes] | None = None,
         last_ref: bytes | None = None,
+        *,
+        reserved_job_id: str | None = None,
     ) -> list[dict]:
-        jobs = queue_state.enqueue_with_refs(self, payload, ref_blobs=ref_blobs, last_ref=last_ref)
+        jobs = queue_state.enqueue_with_refs(
+            self, payload, ref_blobs=ref_blobs, last_ref=last_ref, reserved_job_id=reserved_job_id,
+        )
         self.notify_state_changed()
         return jobs
 
@@ -630,6 +634,7 @@ class Studio:
         video_snapshot: Path | None = None,
         retrying: dict | None = None,
         frozen_jobs: list[tuple[str, dict]] | None = None,
+        reserved_job_id: str | None = None,
         lora_checks=None,
         grab: dict | None = None,
         wait_for_gpu: bool = False,
@@ -643,6 +648,7 @@ class Studio:
             video_snapshot=video_snapshot,
             retrying=retrying,
             frozen_jobs=frozen_jobs,
+            reserved_job_id=reserved_job_id,
             lora_checks=lora_checks,
             grab=grab,
             wait_for_gpu=wait_for_gpu,
