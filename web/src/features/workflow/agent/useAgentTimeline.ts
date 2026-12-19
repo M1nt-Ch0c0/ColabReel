@@ -85,6 +85,20 @@ export class TimelineLoadCoordinator {
   }
 }
 
+export function createTimelineLoadGuards(
+  coord: TimelineLoadCoordinator,
+  seq: number,
+  targetKey: string,
+  getMountedKey: () => string,
+) {
+  return {
+    /** Valid only while this specific in-flight request is still the latest active load for targetKey. */
+    isLoadCurrent: () => getMountedKey() === targetKey && coord.isCurrent(seq, targetKey),
+    /** Valid for post-finish async side-effects (enqueueReconcile microtasks) while targetKey stays mounted. */
+    isKeyMounted: () => getMountedKey() === targetKey,
+  }
+}
+
 export interface SyncedExchangePlan {
   reloadTimeline: boolean
   skipSyncKick: boolean
@@ -277,10 +291,15 @@ export function useAgentTimeline({
     const started = coord.begin(targetKey, opts)
     if (!started) return
     const { seq } = started
-    const isStillActive = () => mountedKeyRef.current === targetKey && coord.isCurrent(seq, targetKey)
+    const { isLoadCurrent, isKeyMounted } = createTimelineLoadGuards(
+      coord,
+      seq,
+      targetKey,
+      () => mountedKeyRef.current,
+    )
     try {
       const timeline = await api.wf.conversation(targetKey, skipSyncKick ? { sync: false } : undefined)
-      if (!isStillActive()) return
+      if (!isLoadCurrent()) return
 
       // Read post-await live state so SSE events delivered while GET /timeline was in flight are never regressed.
       const liveExchanges = stateRef.current.exchanges
@@ -397,7 +416,7 @@ export function useAgentTimeline({
 
       if (resolvedDetached.length > 0 || remoteFinished || hasResolvedRunDetached) {
         enqueueReconcile(async () => {
-          if (!isStillActive()) return
+          if (!isKeyMounted()) return
           for (const { row, handoff } of resolvedDetached) {
             if (handoff.runId || handoff.workspace) continue
             await reconcileDetachedOutcome({
@@ -409,7 +428,7 @@ export function useAgentTimeline({
               handledRemoteEditors,
             })
           }
-          if (!isStillActive()) return
+          if (!isKeyMounted()) return
           if (remoteFinished) {
             void useStore.getState().loadWf()
             void useStore.getState().loadRounds()
@@ -436,11 +455,11 @@ export function useAgentTimeline({
         })
       }
     } catch {
-      if (isStillActive()) {
+      if (isLoadCurrent()) {
         dispatch({ type: 'MARK_LOADED', key: targetKey })
         if (!failedRef.current && document.visibilityState === 'visible') toast(C.toast.historyFailed, 'err')
+        failedRef.current = true
       }
-      failedRef.current = true
     } finally {
       const nextOpts = coord.finish(seq, targetKey, mountedKeyRef.current)
       if (nextOpts) {

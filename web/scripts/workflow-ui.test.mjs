@@ -1653,4 +1653,41 @@ describe('v0.14 PR 1: phase:synced, Case-2 lossless recovery, 60-row cap, StageB
     assert.equal(kept[0].blocks?.length, 2)
     assert.deepEqual(kept[0].images, ['round_001.png'])
   })
+
+  test('#67 createTimelineLoadGuards: post-finish reconcile microtask runs for active key and aborts if activeKey changed', async () => {
+    const { TimelineLoadCoordinator, createTimelineLoadGuards } = await vite.ssrLoadModule('/src/features/workflow/agent/useAgentTimeline.ts')
+    const coord = new TimelineLoadCoordinator()
+
+    // 1. Active key stays mounted across coord.finish(): microtask runs!
+    let mountedKey = 'keyA'
+    const reqA = coord.begin('keyA', { skipSyncKick: true, fromSynced: true })
+    const guardsA = createTimelineLoadGuards(coord, reqA.seq, 'keyA', () => mountedKey)
+    assert.equal(guardsA.isLoadCurrent(), true)
+    assert.equal(guardsA.isKeyMounted(), true)
+
+    let reconciledForActiveKey = false
+    const microtaskA = Promise.resolve().then(() => {
+      if (!guardsA.isKeyMounted()) return
+      reconciledForActiveKey = true
+    })
+    // finally runs synchronously BEFORE the queued microtask executes
+    coord.finish(reqA.seq, 'keyA', mountedKey)
+    assert.equal(guardsA.isLoadCurrent(), false, 'in-flight guard drops after finish')
+    assert.equal(guardsA.isKeyMounted(), true, 'mounted-key guard stays true after finish for active key')
+    await microtaskA
+    assert.equal(reconciledForActiveKey, true, 'post-finish reconcile microtask MUST run for active key')
+
+    // 2. Active key switches before microtask runs: microtask aborts cleanly!
+    const reqA2 = coord.begin('keyA', {})
+    const guardsA2 = createTimelineLoadGuards(coord, reqA2.seq, 'keyA', () => mountedKey)
+    let reconciledAfterSwitch = false
+    const microtaskA2 = Promise.resolve().then(() => {
+      if (!guardsA2.isKeyMounted()) return
+      reconciledAfterSwitch = true
+    })
+    coord.finish(reqA2.seq, 'keyA', mountedKey)
+    mountedKey = 'keyB'
+    await microtaskA2
+    assert.equal(reconciledAfterSwitch, false, 'post-finish reconcile microtask MUST abort if activeKey changed')
+  })
 })
