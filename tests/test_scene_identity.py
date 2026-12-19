@@ -359,3 +359,21 @@ def test_lost_adoption_can_be_cleared_after_partial_output_replaces_the_old_list
         assert "pending_adoptions" not in finished["step_states"]["frames"]
         assert rows(finished)[1]["round_id"] == rows(run)[1]["round_id"]
         assert len(submitted) == 4
+
+
+@pytest.mark.parametrize("mode,legacy", [
+    ("image", "958f60adce68958dbc76fe6c31acc6b1d1121343d86d37ebfe5067aa9afd54ba"),
+    ("video", "fdb23860e61f7dc044fb70d213657342434a4c22665ae4e26738dd6eebb2e055"),
+])
+def test_checkpoint_matches_published_0141_without_coupling_to_gpu_policy(mode, legacy):
+    # Digests from git 6041f22, calculated with its normalize_job and scene_job_fingerprint.
+    from draw_studio.generation.parameters import normalize_job
+    from draw_studio.workflows.steps import scene_job_fingerprint
+
+    payload = normalize_job({"mode": mode, "prompt": "station", "seed": 12})
+    payload.update(held_only=True, workflow_run_id="wr_" + "a" * 32, workflow_step_id="frames")
+    assert scene_job_fingerprint(payload, [b"input"], b"tail") == legacy
+    payload.update(auto_fallback=True, gpu_pool=["other"], runtime_endpoint="another")
+    assert scene_job_fingerprint(payload, [b"input"], b"tail") == legacy
+    assert scene_job_fingerprint(payload, [b"changed"], b"tail") != legacy
+    assert scene_job_fingerprint(dict(payload, seed=13), [b"input"], b"tail") != legacy

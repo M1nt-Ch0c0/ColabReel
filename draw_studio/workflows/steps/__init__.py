@@ -353,6 +353,9 @@ def scene_job_fingerprint(
     """Deterministic digest of a scene generation payload + ref bytes for restart reconciliation."""
     excluded = RUNTIME_FIELDS if include_offload else (RUNTIME_FIELDS | MEMORY_FIELDS)
     canonical = {k: v for k, v in payload.items() if k not in excluded}
+    # The on-disk digest used by v0.14.1 includes this normalized default.
+    # Retain its wire shape for rollback without hashing the live GPU policy.
+    canonical["auto_fallback"] = False
     return input_digest(canonical, ref_blobs or (), last_ref)
 
 
