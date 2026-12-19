@@ -878,14 +878,7 @@ def run_comfy_image_job(worker: Any, job: dict, hf_token: str | None, vram_gb: f
     lora_files = []
     for idx, item in enumerate(worker._normalize_loras(job.get("loras"))):
         repo_id = item["repo_id"]
-        weight_name = item["weight_name"]
-        if not weight_name:
-            from huggingface_hub import list_repo_files
-
-            files = list_repo_files(repo_id, revision=item.get("revision", "main"), token=hf_token or None)
-            weight_name = loras_mod.select_lora_weight_file(list(files))
-            if not weight_name:
-                raise RuntimeError(f"LoRA 仓库 {repo_id} 中未找到 .safetensors 文件")
+        weight_name = loras_mod.resolve_lora_weight(item, hf_token)
         lspec = {
             "source": "hf",
             "repo_id": repo_id,

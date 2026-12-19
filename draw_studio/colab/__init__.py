@@ -8,12 +8,13 @@ WORKER_SCRIPT = Path(__file__).with_name("worker.py")
 COMMON_WORKER_MODULES: tuple[str, ...] = (
     "model_registry",
     "worker_cache",
+    "worker_weights",
     "worker_loras",
     "worker_media",
     "worker_comfy",
 )
 DIFFUSERS_COMMON_MODULES: tuple[str, ...] = ("memory_planner", "h3_telemetry")
-VIDEO_WORKER_MODULES: tuple[str, ...] = ("h3_execution", "h3_runner")
+VIDEO_WORKER_MODULES: tuple[str, ...] = ("h3_execution", "h3_loras", "h3_runner")
 IMAGE_WORKER_MODULES: tuple[str, ...] = ("image_offload", "qwen_image")
 
 

@@ -699,7 +699,16 @@ def test_h3_disk_origin_install_group_and_layout_forward_custom_repo(monkeypatch
     monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", fake_try_cache)
     monkeypatch.setattr(h3_execution, "bind_checkpoint_pages", fake_bind)
     mod = torch.nn.Linear(2, 2)
-    assert h3_execution.disk_origin(mod, "transformer", repo=custom_repo) is True
+    # Exercise both branches even on macOS, which has no Linux process maps.
+    from pathlib import Path
+    is_file = Path.is_file
+    maps = Path("/proc/self/maps")
+    with monkeypatch.context() as platform:
+        platform.setattr(Path, "is_file", lambda path: path != maps and is_file(path))
+        assert not h3_execution.disk_origin(mod, "transformer", repo=custom_repo)
+        assert not seen_repos and not bound_dirs
+        platform.setattr(Path, "is_file", lambda path: path == maps or is_file(path))
+        assert h3_execution.disk_origin(mod, "transformer", repo=custom_repo) is True
     assert seen_repos == [(custom_repo, "modular_model_index.json")]
     assert bound_dirs == [tmp_path / "transformer"]
 

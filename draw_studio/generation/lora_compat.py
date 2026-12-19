@@ -10,6 +10,7 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+from ..colab.worker_weights import select_lora_weight_file
 from ..colab.model_registry import (
     DEFAULT_IMAGE_MODEL_ID,
     DEFAULT_VIDEO_MODEL_ID,
@@ -84,7 +85,6 @@ QUERY_A = re.compile(r"(?:transformer\.)?transformer_blocks\.\d+\.attn\.to_q\.(?
 QWEN_GATE = re.compile(r"(?:transformer\.)?transformer_blocks\.\d+\.img_mlp\.gate_layer")
 H3_QKV = re.compile(r"(?:(?:model\.)?diffusion_model\.)?blocks\.\d+\.attn\.qkv_proj")
 LORA_A = re.compile(r"(.+)\.(lora_A|lora_down)(\.default)?\.weight")
-_NON_LORA_TAGS = ("scheduler", "optimizer", "checkpoint")
 _CACHE_TTL_S = 180.0
 
 
@@ -256,30 +256,18 @@ def _tensor_evidence(head: dict):
     return tuple(sorted(signatures)), tuple(sorted(widths)), text_only
 
 
-def _select_weight_file(weights: list[str], *, comfy: bool) -> str:
-    candidates = weights
-    if len(weights) > 1:
-        # Apply non-LoRA file filtering consistently for both Diffusers and ComfyUI auto-selection.
-        candidates = [f for f in weights if not any(tag in f.lower() for tag in _NON_LORA_TAGS)]
-        if not comfy:
-            standard = [f for f in candidates if f.endswith("pytorch_lora_weights.safetensors")]
-            candidates = standard or candidates
-    return candidates[0] if candidates else ""
-
-
 def _adapter_impl(
     cache: _TTLCache,
     repo: str,
     revision: str,
     file: str,
-    comfy: bool,
     token: str,
     _epoch: int = 0,
     *,
     route: RouteSnapshot | None = None,
     transport: ProxyTransport | None = None,
 ) -> Adapter:
-    key = (repo, revision, file, bool(comfy), _token_digest(token))
+    key = (repo, revision, file, _token_digest(token))
     hit, value = cache.get(key)
     if hit:
         return value
@@ -291,10 +279,9 @@ def _adapter_impl(
     sha = info.get("sha")
     pin = sha if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) else revision
     files = _files(info)
-    weights = [f for f in files if f.endswith(".safetensors")]
     selected_file = file
     if not selected_file:
-        selected_file = _select_weight_file(weights, comfy=comfy)
+        selected_file = select_lora_weight_file(files)
         if not selected_file:
             result = Adapter("", pin, note="无法确认仓库中的默认权重文件")
             cache.set(key, result)
@@ -325,6 +312,7 @@ def _adapter_impl(
     # A repository card describes the repository as a whole. A multi-model collection
     # can contain unrelated files, so only use card evidence for a single weight.
     card = info.get("cardData")
+    weights = [path for path in files if path.endswith(".safetensors")]
     if weights == [selected_file] and isinstance(card, dict):
         bases.extend(("模型卡 base_model", s) for s in _strings(card.get("base_model")))
 
@@ -542,7 +530,6 @@ def inspect_loras(
             row["repo_id"],
             row.get("revision", "main"),
             row["weight_name"],
-            comfy,
             token,
             route=route,
             transport=transport,

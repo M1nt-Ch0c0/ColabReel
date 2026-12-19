@@ -23,9 +23,10 @@ _SPOOL_LOCK_NAME = ".h3_owner.lock"
 _OFFLOAD_CACHE_DIR = Path("/content/offload_cache")
 
 if __package__:
-    from . import h3_execution, h3_telemetry, memory_planner, model_registry
+    from . import h3_execution, h3_loras, h3_telemetry, memory_planner, model_registry
 else:
     import h3_execution
+    import h3_loras
     import h3_telemetry
     import memory_planner
     import model_registry
@@ -728,7 +729,9 @@ class Attempt:
                                 previous.close()
 
                     with self.trace.cost("adapters"):
-                        self.worker._apply_loras(pipe, loras, hf_token)
+                        self.worker._apply_loras(
+                            getattr(pipe, den), loras, hf_token, safetensors_loader=h3_loras.load_safetensors,
+                        )
 
                     parts = {k: h3_execution.parameter_bytes(getattr(pipe, k)) / 1024 ** 3
                              for k in ("text_encoder", den, "vae", "audio_vae")}

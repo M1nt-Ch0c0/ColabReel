@@ -126,14 +126,18 @@ def test_metadata_ranges_target_family_and_mixed_repositories(hub):
     assert check({"engine": "comfyui", "comfy": {"template": "sd-generic", "diffusion":
                   "https://huggingface.co/demo/unet/blob/release/test.safetensors"}})["status"] == "mismatch"
     assert check(weight_name="generic.safetensors")["status"] == "unknown"
-    assert check({"mode": "video"}, weight_name="")["status"] == "mismatch"
+    # The mixed repository lists a misleading file first. Only the selected
+    # file's evidence participates, never the unrelated card or its sibling.
+    implicit = check({"mode": "video"}, weight_name="")
+    assert implicit["weight_name"] == "generic.safetensors" and implicit["status"] == "unknown"
+    assert check({"mode": "video"}, weight_name=FILE)["status"] == "mismatch"
     assert check(repo_id="demo/h3")["status"] == "mismatch"
     assert check({"mode": "video"}, repo_id="demo/h3")["status"] == "compatible"
     assert check({"mode": "video"}, repo_id="demo/card")["status"] == "mismatch"
     assert check(repo_id="demo/file", weight_name="adapter_model.safetensors")["status"] == "compatible"
     assert check(repo_id="demo/conflict")["status"] == "unknown"
     reads = [r for p, r in hub.calls if p == f"demo/style/resolve/{SHA}/{FILE}"]
-    assert reads == [f"bytes=0-{hub_metadata.PREFETCH_HEADER_BYTES - 1}"] * 3  # explicit, automatic, Comfy
+    assert reads == [f"bytes=0-{hub_metadata.PREFETCH_HEADER_BYTES - 1}"]  # same file shared across engines
     assert all(byte_range for path, byte_range in hub.calls if path.endswith(".safetensors"))
 
 
@@ -344,3 +348,29 @@ def test_p1_04_token_hashing_transient_no_cache_unet_sd3_flux2_and_comfy_filter(
     assert compat._H3_FUSED_QKV == h3_spec.fused_qkv_width == 21504
     assert not hasattr(model_registry, "resolve_builtin_repo")
     assert not hasattr(qwen_spec, "encoder_width")
+
+
+@pytest.mark.parametrize(("files", "expected"), [
+    (["portrait.safetensors", "pytorch_lora_weights.safetensors"], "pytorch_lora_weights.safetensors"),
+    (["zeta.safetensors", "alpha.safetensors"], "alpha.safetensors"),
+    (["optimizer.safetensors", "checkpoint-12.safetensors"], ""),
+    (["checkpoint-1/pytorch_lora_weights.safetensors", "scheduler.safetensors"],
+     "checkpoint-1/pytorch_lora_weights.safetensors"),
+    (["optimizer.safetensors"], ""),
+])
+def test_one_weight_choice_for_every_engine_and_listing_order(hub, files, expected):
+    from draw_studio.colab.worker_loras import select_lora_weight_file
+
+    for i, listing in enumerate([files, list(reversed(files))]):
+        repo_id = f"demo/mixed-{i}"
+        hub.repo(repo_id, files=listing)
+        row = {"repo_id": repo_id, "weight_name": ""}
+        for engine in ("comfyui", "diffusers"):
+            job = {"mode": "image", "engine": engine, "loras": [row]}
+            actual = compat.inspect_loras(job, "")[0]
+            assert actual["weight_name"] == expected, (engine, listing, actual)
+            assert actual["revision"] == SHA
+            assert actual["status"] == "unknown"
+        assert select_lora_weight_file(listing) == expected
+        explicit = {**row, "weight_name": files[0]}
+        assert compat.inspect_loras({"mode": "image", "loras": [explicit]}, "")[0]["weight_name"] == files[0]

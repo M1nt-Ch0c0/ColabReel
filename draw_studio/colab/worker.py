@@ -112,15 +112,18 @@ def _gpu_vram_gb() -> tuple[float, float]: return _worker_module("worker_cache")
 def _list_other_gpu_processes() -> list[tuple[int, str, str]]: return _worker_module("worker_cache").list_other_gpu_processes()
 
 def _normalize_loras(raw_loras: list[dict] | None) -> list[dict]: return _worker_module("worker_loras").normalize_loras(raw_loras)
-def _split_dim0(tensor: Any, chunks: int) -> list[Any]: return _worker_module("worker_loras").split_dim0(tensor, chunks)
-def _cat_dim0(parts: list[Any]) -> Any: return _worker_module("worker_loras").cat_dim0(parts)
-def _is_minimax_h3_comfy_lora(keys: Any) -> bool: return _worker_module("worker_loras").is_minimax_h3_comfy_lora(keys)
+def _split_dim0(tensor: Any, chunks: int) -> list[Any]: return _worker_module("h3_loras").split_dim0(tensor, chunks)
+def _cat_dim0(parts: list[Any]) -> Any: return _worker_module("h3_loras").cat_dim0(parts)
+def _is_minimax_h3_comfy_lora(keys: Any) -> bool: return _worker_module("h3_loras").is_minimax_h3_comfy_lora(keys)
 def _lora_targets(pipe: Any) -> list[Any]: return _worker_module("worker_loras").lora_targets(pipe)
-def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None) -> None: _worker_module("worker_loras").apply_loras(sys.modules[__name__], pipe, loras, hf_token)
+def _apply_loras(pipe: Any, loras: list[dict], hf_token: str | None, *, safetensors_loader=None) -> None:
+    _worker_module("worker_loras").apply_loras(
+        sys.modules[__name__], pipe, loras, hf_token, safetensors_loader=safetensors_loader,
+    )
 
 
 def _convert_minimax_h3_comfy_lora(state_dict: dict[str, Any], valid_modules: set[str] | None = None) -> dict[str, Any]:
-    return _worker_module("worker_loras").convert_minimax_h3_comfy_lora(state_dict, valid_modules=valid_modules, cat_fn=_cat_dim0)
+    return _worker_module("h3_loras").convert_minimax_h3_comfy_lora(state_dict, valid_modules=valid_modules, cat_fn=_cat_dim0)
 
 
 def _valid_sha256_hex(value: Any) -> str: return _worker_module("worker_media").valid_sha256_hex(value)

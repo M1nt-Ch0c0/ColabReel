@@ -297,7 +297,7 @@ def test_apply_loras_partial_failure_rolls_back_or_evicts_cache(tmp_path, monkey
     ]
     with pytest.raises(RuntimeError, match="shape mismatch"):
         worker._apply_loras(pipe1, loras, None)
-    assert pipe1.deleted == ["lora_0"]
+    assert pipe1.deleted == ["lora_0", "lora_1"]  # failed loads may already have mutated the target
     assert pipe1.active == []
     assert cache1["loras"] == []
     assert cleared1 == []
@@ -331,7 +331,7 @@ def test_apply_loras_multifile_h3_repo_resolves_and_converts_comfy_keys(tmp_path
     from safetensors.torch import save_file
 
     # Create a real ComfyUI-format MiniMax-H3 LoRA safetensors file.
-    lora_file = tmp_path / "h3_style.safetensors"
+    lora_file = tmp_path / "alt_variant.safetensors"
     save_file(
         {
             "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": torch.ones((2, 4), dtype=torch.float32),
@@ -359,12 +359,12 @@ def test_apply_loras_multifile_h3_repo_resolves_and_converts_comfy_keys(tmp_path
 
     def fake_download(repo_id, filename, **kwargs):
         downloaded.append(filename)
-        assert filename == "h3_style.safetensors"
+        assert filename == "alt_variant.safetensors"
         return str(lora_file)
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
 
-    class MiniMaxH3Transformer3DModel:
+    class WrappedDenoiser:
         def __init__(self):
             self.received = []
             self.set_calls = []
@@ -384,16 +384,17 @@ def test_apply_loras_multifile_h3_repo_resolves_and_converts_comfy_keys(tmp_path
         def set_adapters(self, names, adapter_weights=None):
             self.set_calls.append((names, adapter_weights))
 
-    tr = MiniMaxH3Transformer3DModel()
+    tr = WrappedDenoiser()
     pipe = SimpleNamespace(transformer=tr)
     cache = dict(key="h3", pipe=pipe, manager=None, plan=None, loras=[], comfy_sig=None)
     monkeypatch.setattr(worker, "_CACHE", cache)
 
     # weight_name omitted on a multi-file H3 repo -> must still download & convert ComfyUI keys!
     loras = [{"repo_id": "owner/h3-multifile", "weight_name": "", "scale": 0.9}]
-    worker._apply_loras(pipe, loras, None)
+    from draw_studio.colab import h3_loras
+    worker._apply_loras(tr, loras, None, safetensors_loader=h3_loras.load_safetensors)
 
-    assert downloaded == ["h3_style.safetensors"]
+    assert downloaded == ["alt_variant.safetensors"]
     assert len(tr.received) == 1
     conv_sd, prefix, adapter_name = tr.received[0]
     assert prefix == "transformer" and adapter_name == "lora_0"
@@ -820,3 +821,45 @@ def test_worker_media_cache_ref_blob_never_reuses_corrupt_file_when_unlink_fails
     assert resolved_last == uploaded_last
     assert resolved_last.read_bytes() == good_bytes
     assert not list(ref_cache.glob("*.tmp"))
+
+
+def test_failed_loader_is_not_retried_with_a_different_signature_or_left_active(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    calls, active = [], []
+    class Loader:
+        def load_lora_weights(self, path, *, weight_name, adapter_name=None):
+            calls.append(adapter_name)
+            active.append(adapter_name)
+            raise TypeError("adapter state update failed")
+
+        def delete_adapters(self, names):
+            for name in names:
+                active.remove(name)
+
+    cache = dict(pipe=Loader(), loras=[])
+    monkeypatch.setattr(worker, "_CACHE", cache)
+    monkeypatch.setattr(worker, "LORAS_DIR", tmp_path)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **kw: str(tmp_path / kw["filename"]))
+    with pytest.raises(RuntimeError, match="adapter state update failed"):
+        worker._apply_loras(cache["pipe"], [{"repo_id": "demo/a", "weight_name": "a.safetensors", "scale": 1.0}], None)
+    assert calls == ["lora_0"]
+    assert active == []
+    assert cache["loras"] == []
+
+
+def test_no_implicit_remote_fallback_after_preflight_could_not_select_a_weight(monkeypatch):
+    from draw_studio.colab import worker_loras
+    import huggingface_hub
+
+    versions = []
+    def files(repo, *, revision, token):
+        versions.append(revision)
+        return ["scheduler.safetensors", "optimizer.safetensors"]
+
+    monkeypatch.setattr(huggingface_hub, "list_repo_files", files)
+    item = {"repo_id": "demo/state", "weight_name": "", "revision": "f" * 40}
+    with pytest.raises(RuntimeError, match="指定文件"):
+        worker_loras.resolve_lora_weight(item, None)
+    assert worker_loras.resolve_lora_weight({**item, "weight_name": "picked.safetensors"}, None) == "picked.safetensors"
+    assert versions == [item["revision"]]
