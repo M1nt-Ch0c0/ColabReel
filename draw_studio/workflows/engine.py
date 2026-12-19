@@ -16,6 +16,7 @@ from ..gallery import Store
 from ..logs import redact_secrets
 from . import video as video, web_assets as web_assets
 from .definitions import BUILTIN_WORKFLOWS, STEP_CATALOG, normalize_workflow_def, without_run_assets
+from .execution_inputs import stamp_result
 from .graph import WorkflowGraph
 from .harness_errors import HarnessError
 from .harness_store import SHOT_LISTS, HarnessStore, stamp_shots
@@ -27,6 +28,7 @@ from .run_repository import (
     apply_run_config_patch,
     apply_step_output_patch,
     build_new_run,
+    commit_manual_output,
     detach_asset_from_run,
     finish_execution_state,
     list_run_summaries,
@@ -176,7 +178,12 @@ class WorkflowEngine:
         for step in run["workflow"]["steps"]:
             state = run.get("step_states", {}).get(step["id"])
             if step["type"] in SHOT_LISTS and state is not None:
-                changed |= self.harness_store.sync_shots(run["id"], step["id"], state, step["type"])
+                if self.harness_store.sync_shots(run["id"], step["id"], state, step["type"]):
+                    changed = True
+                    # A shot transaction can outlive a failed run.json mirror.
+                    # Reconcile the same dependency changes after a restart.
+                    if state.get("output_version"):
+                        commit_manual_output(run, step, state["output_version"])
         if changed:
             self._write_run_locked(run, touch=False)
 
@@ -190,7 +197,9 @@ class WorkflowEngine:
                 raise HarnessError("running_locked")
             yield run
 
-    def mirror_shot_write(self, run: dict[str, Any]) -> None:
+    def mirror_shot_write(self, run: dict[str, Any], step_id: str) -> None:
+        step = next(s for s in run["workflow"]["steps"] if s["id"] == step_id)
+        commit_manual_output(run, step, run["step_states"][step_id].get("output_version", ""))
         try:
             self._write_run_locked(run)
         except OSError as exc:
@@ -616,7 +625,7 @@ class WorkflowEngine:
             self._notify_run(run_id, snap)
         return True
 
-    def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future) -> None:
+    def _record_step_result(self, run: dict[str, Any], step: dict[str, Any], task: Future, graph: WorkflowGraph) -> None:
         state = run["step_states"][step["id"]]
         state["finished_at"] = int(time.time())
         state.pop("active_job_id", None)
@@ -639,6 +648,7 @@ class WorkflowEngine:
         state.pop("stale", None)
         if self.harness_store and step["type"] in SHOT_LISTS:
             stamp_shots(state, step["type"], replace=True)
+        stamp_result(run, step, "generated", graph)
         self._append_log_locked(run, f"完成步骤：{step['name']}")
         if step.get("pause_after") and step["id"] not in self._pending_checkpoints:
             self._pending_checkpoints.append(step["id"])
@@ -679,7 +689,7 @@ class WorkflowEngine:
                             return
                         states = run["step_states"]
                         for task in [f for f in in_flight if f.done()]:
-                            self._record_step_result(run, in_flight.pop(task), task)
+                            self._record_step_result(run, in_flight.pop(task), task, graph)
                         ready = []
                         done = {sid for sid, state in states.items() if state["status"] == "done"}
                         for step in run["workflow"]["steps"]:

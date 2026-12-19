@@ -25,7 +25,8 @@ from .definitions import (
     upgrade_stored_workflow,
     without_run_assets,
 )
-from .graph import WorkflowGraph, input_values
+from .execution_inputs import content_version, effective_inputs, input_version, stamp_result, version
+from .graph import WorkflowGraph
 from .harness_errors import HarnessError
 from .harness_store import SHOT_LISTS, stamp_shots
 
@@ -33,11 +34,6 @@ WORKFLOWS_MAX = 40
 RUNS_MAX = 40
 ASSET_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 RUN_ID_RE = re.compile(r"wr_[A-Za-z0-9_-]{4,48}")
-_SCENE_SELECTION_FIELDS: dict[str, tuple[str, ...]] = {
-    "image_gen": ("max_scenes", "scene_index"),
-    "h3_prompt": ("scene_index",),
-    "video_gen": ("scene_index",),
-}
 
 
 def pending_step(previous: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -112,132 +108,159 @@ def build_new_run(raw_wf: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _normalized_patch(run: dict, body: dict) -> dict:
+    if not isinstance(body.get("workflow"), dict) or "steps" not in body["workflow"]:
+        return run["workflow"]
+    old_steps = {s["id"]: s for s in run["workflow"]["steps"]}
+    raw_wf = dict(body["workflow"])
+    raw_wf.setdefault("name", run["workflow"].get("name") or "工作流")
+    if "variables" not in raw_wf and run["workflow"].get("variables"):
+        raw_wf["variables"] = run["workflow"]["variables"]
+    norm = normalize_workflow_def({**raw_wf, "id": ""})
+    norm["id"] = str(raw_wf.get("id") or run["workflow"].get("id") or norm["id"])
+    norm["builtin"] = bool(run["workflow"].get("builtin"))
+    # Preserve harmless legacy v0.10.0 rollback fields (lint/pose_guard/scene_lock) already present on disk.
+    raw_steps_by_id = {
+        s.get("id"): s for s in raw_wf.get("steps", ()) if isinstance(s, dict) and isinstance(s.get("id"), str)
+    }
+    for st in norm["steps"]:
+        compat_keys = LEGACY_ROLLBACK_CONFIG_KEYS.get(st["type"], ())
+        if not compat_keys:
+            continue
+        old = old_steps.get(st["id"])
+        if not old or old.get("type") != st["type"]:
+            continue
+        old_cfg = old.get("config") if isinstance(old.get("config"), dict) else {}
+        raw_step = raw_steps_by_id.get(st["id"])
+        raw_cfg = raw_step.get("config") if isinstance(raw_step, dict) and isinstance(raw_step.get("config"), dict) else {}
+        for key in compat_keys:
+            if key in raw_cfg:
+                st["config"][key] = copy.deepcopy(raw_cfg[key])
+            elif key in old_cfg:
+                st["config"][key] = copy.deepcopy(old_cfg[key])
+    return norm
+
+
 def apply_run_config_patch(run: dict[str, Any], body: dict[str, Any]) -> set[str]:
-    """Apply topic/workflow updates to `run` in place; return removed step IDs."""
-    if "topic" in body:
-        topic = str(body.get("topic") or "").strip()
-        if len(topic) > 2000:
-            raise ValueError("主题描述不超过 2000 字")
-        run["topic"] = topic
-    removed: set[str] = set()
-    if isinstance(body.get("workflow"), dict) and "steps" in body["workflow"]:
-        old_steps = {s["id"]: s for s in run["workflow"]["steps"]}
-        raw_wf = dict(body["workflow"])
-        raw_wf.setdefault("name", run["workflow"].get("name") or "工作流")
-        if "variables" not in raw_wf and run["workflow"].get("variables"):
-            raw_wf["variables"] = run["workflow"]["variables"]
-        norm = normalize_workflow_def({**raw_wf, "id": ""})
-        norm["id"] = str(raw_wf.get("id") or run["workflow"].get("id") or norm["id"])
-        norm["builtin"] = bool(run["workflow"].get("builtin"))
-        # Preserve harmless legacy v0.10.0 rollback fields (lint/pose_guard/scene_lock) already present on disk.
-        raw_steps_by_id = {
-            s.get("id"): s for s in raw_wf.get("steps", ()) if isinstance(s, dict) and isinstance(s.get("id"), str)
-        }
-        for st in norm["steps"]:
-            compat_keys = LEGACY_ROLLBACK_CONFIG_KEYS.get(st["type"], ())
-            if not compat_keys:
-                continue
-            old = old_steps.get(st["id"])
-            if not old or old.get("type") != st["type"]:
-                continue
-            old_cfg = old.get("config") if isinstance(old.get("config"), dict) else {}
-            raw_step = raw_steps_by_id.get(st["id"])
-            raw_cfg = raw_step.get("config") if isinstance(raw_step, dict) and isinstance(raw_step.get("config"), dict) else {}
-            for key in compat_keys:
-                if key in raw_cfg:
-                    st["config"][key] = copy.deepcopy(raw_cfg[key])
-                elif key in old_cfg:
-                    st["config"][key] = copy.deepcopy(old_cfg[key])
-        run["workflow"] = norm
-        old_states = run.get("step_states") or {}
-        new_states: dict[str, Any] = {}
-        changed: set[str] = set()
-        for st in norm["steps"]:
-            sid, kind = st["id"], st["type"]
-            old = old_steps.get(sid)
-            state = old_states.get(sid) or pending_step()
-            if old is None or old["type"] != kind:
-                state = pending_step(state)
-                changed.add(sid)
-                if old is not None:
-                    removed.add(sid)
-            elif (
-                st["enabled"] != old.get("enabled", True)
-                or input_values(st) != input_values(old)
-                or any(
-                    st["config"].get(field) != (old.get("config") or {}).get(field)
-                    for field in _SCENE_SELECTION_FIELDS.get(kind, ())
-                )
-            ):
-                changed.add(sid)
-            new_states[sid] = state
-        removed.update(old_states.keys() - new_states.keys())
-        affected = WorkflowGraph(norm["steps"]).descendants(changed)
-        for sid in affected:
-            state = new_states[sid]
-            old = old_steps.get(sid)
-            step_kind = next((st["type"] for st in norm["steps"] if st["id"] == sid), None)
-            prev_output = state.get("output") or {}
-            if isinstance(prev_output, dict) and prev_output.get("partial"):
-                prev_output = {k: v for k, v in prev_output.items() if k not in {"partial", "completed", "total"}}
-            next_state = {**pending_step(state), "output": prev_output}
-            if (
-                old is not None
-                and old.get("type") == step_kind
-                and isinstance(state.get("scene_jobs"), dict)
-                and state["scene_jobs"]
-            ):
-                next_state["scene_jobs"] = copy.deepcopy(state["scene_jobs"])
-            if prev_output and (state.get("status") != "pending" or state.get("stale")):
-                next_state["stale"] = True
-            new_states[sid] = next_state
-        run["step_states"] = new_states
-        if affected or removed:
-            run.pop("execution_scope", None)
-            rerun_names = [
-                str(st.get("name") or st["id"])
-                for st in norm["steps"]
-                if st.get("enabled", True)
-                and (
-                    (new_states.get(st["id"]) or {}).get("stale")
-                    or (st["id"] in affected and (old_states.get(st["id"]) or {}).get("status") == "done")
-                )
-            ]
-
-            def _reset_reason(names: list[str]) -> str:
-                if not names:
-                    return "工作流连接已更新，继续可执行受影响的步骤"
-                targets = "、".join(f"「{n}」" for n in names[:3]) + (" 等步骤" if len(names) > 3 else "")
-                return f"步骤配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
-
-            if run["status"] != "draft" and all(st["status"] in {"done", "skipped"} for st in new_states.values()):
-                run.update(status="done", error="", pause_reason="", paused_step_id="", paused_step_ids=[])
-            elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
-                run.update(status="paused", error="", pause_reason=_reset_reason(rerun_names), paused_step_id="", paused_step_ids=[])
-            elif run["status"] == "paused":
-                prev_ids = run.get("paused_step_ids") or ([run["paused_step_id"]] if run.get("paused_step_id") else [])
-                valid_ids = normalize_paused_step_ids(norm["steps"], prev_ids, states=new_states)
-                prev_list = list(prev_ids) if isinstance(prev_ids, list) else []
-                checkpoints_changed = valid_ids != prev_list or str(run.get("paused_step_id") or "") != (valid_ids[0] if valid_ids else "")
-                if checkpoints_changed or rerun_names or removed or (affected and not valid_ids):
-                    run["paused_step_ids"] = valid_ids
-                    run["paused_step_id"] = valid_ids[0] if valid_ids else ""
-                    if valid_ids:
-                        base_reason = format_pause_reason(norm["steps"], valid_ids)
-                        if rerun_names:
-                            targets = "、".join(f"「{n}」" for n in rerun_names[:3]) + (" 等步骤" if len(rerun_names) > 3 else "")
-                            run["pause_reason"] = f"{base_reason}；配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
-                        else:
-                            run["pause_reason"] = base_reason
-                    else:
-                        run["pause_reason"] = _reset_reason(rerun_names)
+    """Compare effective inputs before committing the validated revision."""
+    topic = str(body.get("topic", run.get("topic")) or "").strip()
+    if len(topic) > 2000:
+        raise ValueError("主题描述不超过 2000 字")
+    norm = _normalized_patch(run, body)
+    old_steps = {s["id"]: s for s in run["workflow"]["steps"]}
+    old_states = run.get("step_states") or {}
+    new_states: dict[str, Any] = {}
+    changed, removed = set(), set()
+    for st in norm["steps"]:
+        sid = st["id"]
+        old = old_steps.get(sid)
+        state = old_states.get(sid) or pending_step()
+        if old is None or old["type"] != st["type"]:
+            state = pending_step(state)
+            changed.add(sid)
+            if old is not None:
+                removed.add(sid)
+        new_states[sid] = state
+    removed.update(old_states.keys() - new_states.keys())
+    next_run = {**run, "workflow": norm, "topic": topic, "step_states": new_states}
+    graph = WorkflowGraph(norm["steps"])
+    old_graph = WorkflowGraph(run["workflow"]["steps"])
+    for st in norm["steps"]:
+        sid = st["id"]
+        if sid in changed:
+            continue
+        if (graph.parents[sid] != old_graph.parents[sid]
+                or version(effective_inputs(run, old_steps[sid])) != version(effective_inputs(next_run, st))):
+            changed.add(sid)
+    run.update(workflow=norm, topic=topic, step_states=new_states)
+    invalidate(run, graph, changed, removed=removed)
     return removed
+
+
+def invalidate(run: dict, graph: WorkflowGraph, roots: set[str], *, consumers_only=False, removed=()) -> set[str]:
+    """Reopen the affected subgraph, preserving old work and unmodified checkpoints."""
+    norm = run["workflow"]
+    new_states = run["step_states"]
+    old_states = dict(new_states)
+    affected = graph.descendants(roots)
+    if consumers_only:
+        affected -= roots
+    for sid in affected:
+        state = old_states[sid]
+        prev_output = state.get("output") or {}
+        if isinstance(prev_output, dict) and prev_output.get("partial"):
+            prev_output = {k: v for k, v in prev_output.items() if k not in {"partial", "completed", "total"}}
+        next_state = {**pending_step(state), "output": prev_output}
+        for key in ("scene_jobs", "input_version", "output_version", "output_source"):
+            if state.get(key):
+                next_state[key] = state[key]
+        if prev_output and (state.get("status") != "pending" or state.get("stale")):
+            next_state["stale"] = True
+            next_state["invalidated_by"] = sorted(roots)
+        new_states[sid] = next_state
+    if affected or removed:
+        if not consumers_only:
+            run.pop("execution_scope", None)
+        rerun_names = [
+            str(st.get("name") or st["id"])
+            for st in norm["steps"]
+            if st.get("enabled", True)
+            and (
+                (new_states.get(st["id"]) or {}).get("stale")
+                or (st["id"] in affected and (old_states.get(st["id"]) or {}).get("status") == "done")
+            )
+        ]
+
+        def _reset_reason(names: list[str]) -> str:
+            if not names:
+                return "工作流连接已更新，继续可执行受影响的步骤"
+            targets = "、".join(f"「{n}」" for n in names[:3]) + (" 等步骤" if len(names) > 3 else "")
+            return f"步骤配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
+
+        if run["status"] != "draft" and all(st["status"] in {"done", "skipped"} for st in new_states.values()):
+            run.update(status="done", error="", pause_reason="", paused_step_id="", paused_step_ids=[])
+        elif run["status"] in {"done", "error"} and not any(st["status"] == "error" for st in new_states.values()):
+            run.update(status="paused", error="", pause_reason=_reset_reason(rerun_names), paused_step_id="", paused_step_ids=[])
+        elif run["status"] == "paused":
+            prev_ids = run.get("paused_step_ids") or ([run["paused_step_id"]] if run.get("paused_step_id") else [])
+            valid_ids = normalize_paused_step_ids(norm["steps"], prev_ids, states=new_states)
+            prev_list = list(prev_ids) if isinstance(prev_ids, list) else []
+            checkpoints_changed = valid_ids != prev_list or str(run.get("paused_step_id") or "") != (valid_ids[0] if valid_ids else "")
+            if checkpoints_changed or rerun_names or removed or (affected and not valid_ids):
+                run["paused_step_ids"] = valid_ids
+                run["paused_step_id"] = valid_ids[0] if valid_ids else ""
+                if valid_ids:
+                    base_reason = format_pause_reason(norm["steps"], valid_ids)
+                    if rerun_names:
+                        targets = "、".join(f"「{n}」" for n in rerun_names[:3]) + (" 等步骤" if len(rerun_names) > 3 else "")
+                        run["pause_reason"] = f"{base_reason}；配置已更新，继续将重新执行{targets}（旧产出将被覆盖）"
+                    else:
+                        run["pause_reason"] = base_reason
+                else:
+                    run["pause_reason"] = _reset_reason(rerun_names)
+    return affected
+
+
+def commit_manual_output(run: dict, step: dict, previous_version: str, *, source="edited") -> None:
+    graph = WorkflowGraph(run["workflow"]["steps"])
+    state = run["step_states"][step["id"]]
+    if state.get("status") == "done":
+        stamp_result(run, step, source, graph)
+    else:
+        # Editing a previously invalidated shot must not implicitly accept
+        # the old checkpoint for a new configuration.
+        state["output_version"] = content_version(state.get("output") or {})
+        state["output_source"] = source
+    if previous_version != state["output_version"]:
+        invalidate(run, graph, {step["id"]}, consumers_only=True)
 
 
 def apply_bind_rounds(run: dict[str, Any], step_id: str, round_ids: list[str], store: Store) -> None:
     step = next((s for s in run["workflow"]["steps"] if s["id"] == step_id), None)
     if not step:
         raise HarnessError("not_found", details={"reason": "step_not_found", "step_id": step_id})
+    previous = run["step_states"].get(step_id) or {}
+    previous_version = content_version(previous.get("output") or {})
     stype = step["type"]
     if stype == "asset_input":
         step["config"]["round_ids"] = list(round_ids)
@@ -278,6 +301,10 @@ def apply_bind_rounds(run: dict[str, Any], step_id: str, round_ids: list[str], s
             "step_type": stype,
             "expected_types": ["asset_input", "image_gen"],
         })
+    if run["step_states"][step_id]["status"] == "done":
+        commit_manual_output(run, step, previous_version, source="bound")
+    elif previous.get("output"):
+        invalidate(run, WorkflowGraph(run["workflow"]["steps"]), {step_id})
 
 
 def apply_step_output_patch(
@@ -291,7 +318,9 @@ def apply_step_output_patch(
         raise ValueError(f"未找到步骤：{step_id}")
     ss = run["step_states"][step_id]
     cur_out = dict(ss.get("output") or {})
-    step_type = next((step["type"] for step in run["workflow"]["steps"] if step["id"] == step_id), None)
+    step = next(step for step in run["workflow"]["steps"] if step["id"] == step_id)
+    previous_version = content_version(cur_out)
+    step_type = step["type"]
     shot_list = SHOT_LISTS.get(step_type) if has_harness_store else None
     previous = cur_out.get(shot_list) if shot_list else None
     cur_out.update(output_patch)
@@ -307,7 +336,7 @@ def apply_step_output_patch(
         ss["error"] = ""
     if ss.get("status") == "done":
         ss.pop("scene_jobs", None)
-    ss.pop("stale", None)
+    commit_manual_output(run, step, previous_version)
     return stamped
 
 
@@ -326,6 +355,15 @@ def plan_run_start(
     graph = WorkflowGraph(list(steps.values()))
     graph.validate()
     states = run["step_states"]
+    # A compatible older writer can edit a newer checkpoint without issuing
+    # invalidations. Missing versions denote legacy records, not a forced retry.
+    drifted = {
+        sid for sid, step in steps.items()
+        if states[sid].get("status") == "done" and states[sid].get("input_version")
+        and states[sid]["input_version"] != input_version(run, step, graph)
+    }
+    if drifted:
+        invalidate(run, graph, drifted)
     finished = {
         sid
         for sid, step in steps.items()
@@ -391,11 +429,12 @@ def attach_asset_to_step(run: dict[str, Any], step_id: str, fname: str, size: in
         if st["type"] == "asset_input":
             files = list(st["config"].get("asset_files") or [])
             if fname not in files:
-                files.append(fname)
-            st["config"]["asset_files"] = files
+                st["config"]["asset_files"] = [*files, fname]
+                invalidate(run, WorkflowGraph(run["workflow"]["steps"]), {step_id})
         elif st["type"] == "web_asset_fetch":
             ss = run["step_states"].setdefault(step_id, {"status": "done", "output": {}})
             out = ss.setdefault("output", {})
+            previous = content_version(out)
             imgs = [img for img in out.get("images") or [] if img.get("filename") != fname]
             imgs.append({
                 "filename": fname,
@@ -410,17 +449,24 @@ def attach_asset_to_step(run: dict[str, Any], step_id: str, fname: str, size: in
             out["count"] = len(imgs)
             ss["status"] = "done"
             ss["error"] = ""
-            ss.pop("stale", None)
+            commit_manual_output(run, st, previous, source="bound")
 
 
 def detach_asset_from_run(run: dict[str, Any], filename: str) -> None:
+    changed = set()
     for st in run["workflow"]["steps"]:
-        if st["type"] == "asset_input":
-            st["config"]["asset_files"] = [f for f in (st["config"].get("asset_files") or []) if f != filename]
+        if st["type"] == "asset_input" and filename in (st["config"].get("asset_files") or []):
+            st["config"]["asset_files"] = [f for f in st["config"]["asset_files"] if f != filename]
+            changed.add(st["id"])
         ss = run["step_states"].get(st["id"])
         if ss and isinstance(ss.get("output"), dict) and isinstance(ss["output"].get("images"), list):
-            ss["output"]["images"] = [img for img in ss["output"]["images"] if img.get("filename") != filename]
-            ss["output"]["count"] = len(ss["output"]["images"])
+            kept = [img for img in ss["output"]["images"] if img.get("filename") != filename]
+            if len(kept) != len(ss["output"]["images"]):
+                previous = content_version(ss["output"])
+                ss["output"].update(images=kept, count=len(kept))
+                commit_manual_output(run, st, previous, source="bound")
+    if changed:
+        invalidate(run, WorkflowGraph(run["workflow"]["steps"]), changed)
 
 
 class RunRepository:

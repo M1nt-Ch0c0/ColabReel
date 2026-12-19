@@ -800,6 +800,10 @@ class StepState(OpenRecord):
     output: dict[str, Any]
     error: str
     stale: NotRequired[bool]
+    input_version: NotRequired[str]
+    output_version: NotRequired[str]
+    output_source: NotRequired[Literal["generated", "edited", "bound"]]
+    invalidated_by: NotRequired[list[str]]
     active_job_id: NotRequired[str]
     progress_preparing: NotRequired[bool]
 

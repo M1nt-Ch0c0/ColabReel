@@ -92,12 +92,6 @@ def template_source(kind: str, token: str) -> str:
     return root
 
 
-def input_values(step: dict) -> dict:
-    kind, cfg = step["type"], step["config"]
-    fields = (*INPUT_FIELDS.get(kind, ()), *TEMPLATE_FIELDS.get(kind, ()))
-    return {f: cfg[f] for f in fields if cfg.get(f) and active_port(f, cfg, kind)}
-
-
 def clips_from_list(value) -> list[str]:
     """Project canonical list or legacy scalar `clips_from` into an ordered list of step IDs."""
     if isinstance(value, list):

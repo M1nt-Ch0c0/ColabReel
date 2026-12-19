@@ -5,6 +5,7 @@ import threading
 import time
 from typing import Any
 
+from ..execution_inputs import SCRIPT_DEFAULT
 from ..definitions import render_template
 from ..prompt_rules import PromptConversation
 from . import extract_json_object, safe_int, template_ctx
@@ -24,7 +25,7 @@ def exec_llm_script(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> d
     scene_count = safe_int(cfg.get("scene_count"), 3, low=1, high=8)
     out_fmt = "text" if cfg.get("output_format") == "text" else "storyboard"
     ctx = template_ctx(run, {"scene_count": scene_count})
-    instruction = render_template(cfg.get("instruction") or "请围绕 {{topic}} 编写分镜。", ctx)
+    instruction = render_template(cfg.get("instruction") or SCRIPT_DEFAULT, ctx)
     task_label = "撰写创作文本" if out_fmt == "text" else f"撰写 {scene_count} 镜分镜脚本"
     progress_lock = threading.Lock()
     progress_state = {"model": "", "chars": 0}

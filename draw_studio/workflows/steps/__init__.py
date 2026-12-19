@@ -12,6 +12,7 @@ from ...gallery import probe_image_dimensions
 from ...generation.catalog import LIMITS, VIDEO_H3_PRECISIONS, VIDEO_OFFLOAD_MODES
 from ...generation.masked_edit import source_image
 from ..graph import active_port
+from ..execution_inputs import MEMORY_FIELDS, RUNTIME_FIELDS
 
 _FENCE_OPEN_RE = re.compile(r"```(?:json)?\s*\r?\n", re.IGNORECASE)
 _FENCE_CLOSE_RE = re.compile(r"\r?\n\s*```(?:\s*$|\r?\n)")
@@ -328,12 +329,6 @@ def video_reference(
     return {**cfg, "video_round_id": shot["round_id"]}
 
 
-_SCENE_FP_RUNTIME_KEYS = frozenset({
-    "gpu", "gpu_pool", "poll_rounds", "poll_all_proxies", "runtime_endpoint", "held_only", "idea",
-})
-_SCENE_FP_OFFLOAD_KEYS = frozenset({"auto_offload", "offload_mode", "h3_precision"})
-
-
 def scene_job_fingerprint(
     payload: dict[str, Any],
     ref_blobs: list[bytes] | tuple[bytes, ...] = (),
@@ -342,7 +337,7 @@ def scene_job_fingerprint(
     include_offload: bool = False,
 ) -> str:
     """Deterministic digest of a scene generation payload + ref bytes for restart reconciliation."""
-    excluded = _SCENE_FP_RUNTIME_KEYS if include_offload else (_SCENE_FP_RUNTIME_KEYS | _SCENE_FP_OFFLOAD_KEYS)
+    excluded = RUNTIME_FIELDS if include_offload else (RUNTIME_FIELDS | MEMORY_FIELDS)
     canonical = {k: v for k, v in payload.items() if k not in excluded}
     hasher = hashlib.sha256()
     hasher.update(json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))

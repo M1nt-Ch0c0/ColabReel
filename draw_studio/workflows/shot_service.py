@@ -864,7 +864,7 @@ def apply_shot_edits(runtime, *, atomicity="all", proposal_id=None, run_id=None,
                 store.proposal_status(db, proposal, "applied", undo_id=undo_id)
                 pub_proposal = store.public_proposal(proposal)
         if changes:
-            runtime.workflows.mirror_shot_write(run)
+            runtime.workflows.mirror_shot_write(run, step_id)
             changed_flag = True
         res = _result(run, step_id, changes, conflicts=conflicts, undo_id=undo_id, proposal=pub_proposal)
     # Publish SSE strictly after releasing WorkflowEngine._lock and HarnessStore.lock.
@@ -967,7 +967,7 @@ def undo_change(runtime, undo_id, *, scope=None):
             if proposal:
                 store.proposal_status(db, proposal, "undone", undo_id=undo_id)
                 pub_proposal = store.public_proposal(proposal)
-        runtime.workflows.mirror_shot_write(run)
+        runtime.workflows.mirror_shot_write(run, step_id)
         res = _result(run, step_id, changes, proposal=pub_proposal)
     if pub_proposal is not None:
         _publish_proposal(runtime, pub_proposal)

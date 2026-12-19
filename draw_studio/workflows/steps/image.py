@@ -5,6 +5,7 @@ import random
 import secrets
 from typing import Any
 
+from ..execution_inputs import IMAGE_DEFAULT
 from ...errors import JobCanceled, StepCanceled
 from ...generation.catalog import DEFAULTS, LIMITS
 from ...generation.parameters import normalize_job
@@ -79,7 +80,7 @@ def exec_image_gen(engine: Any, run: dict[str, Any], step: dict[str, Any]) -> di
         scenes = [{"index": 1, "title": "单张关键帧", "keyframe_prompt": run.get("topic") or ""}]
 
     ref_sources = cfg.get("ref_sources") or []
-    prompt_tpl = str(cfg.get("prompt_template") or "{{scene.keyframe_prompt}}")
+    prompt_tpl = str(cfg.get("prompt_template") or IMAGE_DEFAULT)
     prefix = str(cfg.get("prompt_prefix") or "").strip()
     existing_jobs = engine._get_step_scene_jobs(run["id"], step["id"]) if hasattr(engine, "_get_step_scene_jobs") else {}
     items: list[dict[str, Any]] = []

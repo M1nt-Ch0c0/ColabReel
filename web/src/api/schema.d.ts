@@ -5306,6 +5306,17 @@ export interface components {
             error: string;
             /** Stale */
             stale?: boolean;
+            /** Input Version */
+            input_version?: string;
+            /** Output Version */
+            output_version?: string;
+            /**
+             * Output Source
+             * @enum {string}
+             */
+            output_source?: "generated" | "edited" | "bound";
+            /** Invalidated By */
+            invalidated_by?: string[];
             /** Active Job Id */
             active_job_id?: string;
             /** Progress Preparing */
