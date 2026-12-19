@@ -1,5 +1,5 @@
 import { GENERATED_IMAGE_SIZES } from '../api/generatedCatalog'
-import { videoWindowSeconds, type VideoProfile } from '../lib/videoProfile'
+import { alignVideoFrames, type VideoProfile } from '../lib/videoProfile'
 import type { Limits, VideoWorkflow, VideoWorkflowInfo } from '../api/types'
 import { cx } from '../lib/util'
 import { Field, Seg, Slider } from './Overlay'
@@ -84,10 +84,14 @@ export function VideoModes({ options, value, change }: {
 }
 
 export function FramePresets({ profile, value, change, hint }: { profile: VideoProfile; value: number; change: (frames: number) => void; hint?: string }) {
+  const { alignment } = profile
+  const actual = alignVideoFrames(value, alignment.min, alignment.max, alignment)
+  const seconds = (frames: number) => (frames / alignment.fps).toFixed(1)
   return <fieldset className="video-options">
     <legend><span className="block-h">时长
-      {!profile.presets.some(p => p.frames === value) && <small>当前 {value} 帧 · 约 {videoWindowSeconds(value, profile.alignment).toFixed(1)} 秒</small>}
+      {!profile.presets.some(p => p.frames === value) && <small>当前 {value} 帧 · 约 {seconds(value)} 秒</small>}
     </span></legend>
+    {actual !== value && <p className="help">生成时对齐到 {actual} 帧 · 约 {seconds(actual)} 秒</p>}
     <div className="video-duration-options">{profile.presets.map(p => <button key={p.frames} type="button"
       aria-pressed={value === p.frames} onClick={() => change(p.frames)}><span>{p.label}</span><small>{p.frames} 帧</small></button>)}</div>
     {hint && <p className="help">{hint}</p>}

@@ -953,6 +953,7 @@ class BrowserTest(unittest.TestCase):
             Select(driver.find_element(By.CSS_SELECTOR, ".preset-bar select")).select_by_value(preset["id"])
             panel = driver.find_element(By.CSS_SELECTOR, ".video-mode")
             self.assertIn("当前 180 帧 · 约 7.5 秒", panel.text)
+            self.assertIn("生成时对齐到 192 帧 · 约 8.0 秒", panel.text)
             self.assertFalse(panel.find_elements(By.CSS_SELECTOR, ".video-duration-options [aria-pressed=true]"))
 
             for width in (1440, 900, 320):
