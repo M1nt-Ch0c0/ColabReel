@@ -92,6 +92,9 @@ class QueueJob(OpenRecord):
     error: str
     retryable: bool
     retried_as: str | None
+    task_id: NotRequired[str]
+    attempt_number: NotRequired[int]
+    retry_of: NotRequired[str]
     workflow_run_id: NotRequired[str | None]
     workflow_step_id: NotRequired[str | None]
 
@@ -163,6 +166,9 @@ class MediaItem(OpenRecord):
     boot_s: NotRequired[float]
     infer_s: NotRequired[float]
     job_id: NotRequired[str]
+    task_id: NotRequired[str]
+    attempt_number: NotRequired[int]
+    retry_of: NotRequired[str]
     idea: NotRequired[str]
     chain_from: NotRequired[str]
     workflow_run_id: NotRequired[str]

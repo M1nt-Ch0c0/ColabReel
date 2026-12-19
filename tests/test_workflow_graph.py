@@ -332,11 +332,11 @@ def test_generation_steps_enqueue_held_only_with_independent_endpoints(engine):
     submitted = {}
     both_enqueued = threading.Barrier(2, timeout=5)
     step_ids = {}
-    def enqueue(payload, *, reserved_job_id, **refs):
+    def enqueue(payload, *, reservation, **refs):
         submitted[payload["workflow_step_id"]] = payload
         both_enqueued.wait()
-        step_ids[reserved_job_id] = payload["workflow_step_id"]
-        return [{"id": reserved_job_id}]
+        step_ids[reservation.job_id] = payload["workflow_step_id"]
+        return [{"id": reservation.job_id}]
 
     engine.studio = SimpleNamespace(
         colab=SimpleNamespace(has_credentials=lambda: True), enqueue_with_refs=enqueue,

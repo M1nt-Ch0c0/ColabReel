@@ -21,7 +21,7 @@ from ..errors import StateConflict
 from ..logs import redact_secrets
 from . import preferences, references
 from .catalog import COMFY_PRESETS_MAX, LIMITS, QUEUE_MAX, RECENT_MODELS_MAX, STUDIO_PRESETS_MAX
-from .job_identity import JOB_ID_RE, input_digest
+from .job_identity import JOB_ID_RE, JobAttempt, input_digest
 from .masked_edit import source_image
 from .parameters import (
     clamp,
@@ -119,6 +119,7 @@ def serialize_job(job: dict) -> dict:
     refs = job.get("ref_blobs") or ([job["first_ref"]] if job.get("first_ref") else [])
     out = {
         "id": job["id"],
+        **JobAttempt.restore(job).fields(),
         "payload": job["payload"],
         "runtime_endpoint": job.get("runtime_endpoint", ""),
         "runtime_gpu": job.get("runtime_gpu", ""),
@@ -393,6 +394,7 @@ def job_public(job: dict | None) -> dict | None:
     p = job.get("payload") if isinstance(job.get("payload"), dict) else {}
     out = {
         "id": job["id"],
+        **JobAttempt.restore(job).fields(),
         "status": job.get("status", "error"),
         "mode": p.get("mode", "image"),
         "engine": p.get("engine", "diffusers"),
@@ -747,6 +749,7 @@ def recover(studio) -> dict:
                 "id": jid,
                 "payload": copy.deepcopy(item["payload"]),
                 "submission_digest": item.get("submission_digest"),
+                **JobAttempt.restore(item).fields(),
                 "workflow_run_id": opt_str_id(
                     item.get("workflow_run_id")
                     if item.get("workflow_run_id") is not None
@@ -873,7 +876,7 @@ def enqueue_with_refs(
     ref_blobs: list[bytes] | None = None,
     last_ref: bytes | None = None,
     *,
-    reserved_job_id: str | None = None,
+    reservation: JobAttempt | None = None,
 ) -> list[dict]:
     """Enqueue a normalized job with explicit image blobs without touching Tab 1/2 user refs."""
     p = dict(payload)
@@ -893,7 +896,7 @@ def enqueue_with_refs(
     else:
         p["has_last_image"] = False
         last_ref = None
-    return studio._enqueue_internal(p, ref_blobs=blobs, last_ref=last_ref, reserved_job_id=reserved_job_id)
+    return studio._enqueue_internal(p, ref_blobs=blobs, last_ref=last_ref, reservation=reservation)
 
 
 def _existing_reservation(studio, job_id: str, digest: str) -> dict | None:
@@ -916,7 +919,7 @@ def enqueue_internal(
     video_snapshot: Path | None = None,
     retrying: dict | None = None,
     frozen_jobs: list[tuple[str, dict]] | None = None,
-    reserved_job_id: str | None = None,
+    reservation: JobAttempt | None = None,
     lora_checks=None,
     grab: dict | None = None,
     wait_for_gpu: bool = False,
@@ -925,10 +928,11 @@ def enqueue_internal(
     """Three-phase enqueue: prepare (unlocked) -> commit (durable queue.json) -> notify."""
     # Phase 1: Prepare & validate inputs outside state locks.
     digest = None
-    if reserved_job_id is not None:
+    reserved_job_id = reservation.job_id if reservation else None
+    if reservation is not None:
         if frozen_jobs is not None or not JOB_ID_RE.fullmatch(reserved_job_id) or payload.get("count", 1) != 1:
             raise ValueError("预留任务编号只能用于一个任务")
-        digest = input_digest(payload, ref_blobs, last_ref)
+        digest = input_digest({"request": payload, **reservation.fields()}, ref_blobs, last_ref)
         with studio._lock:
             receipt = _existing_reservation(studio, reserved_job_id, digest)
         if receipt is not None:
@@ -1073,8 +1077,12 @@ def enqueue_internal(
                     p["workflow_step_id"] = wf_step_id
                 else:
                     p.pop("workflow_step_id", None)
+                attempt = reservation or (
+                    JobAttempt.restore(retrying).retry(jid) if retrying else JobAttempt.first(jid)
+                )
                 job = {
                     "id": jid,
+                    **attempt.fields(),
                     "payload": p,
                     "workflow_run_id": wf_run_id,
                     "workflow_step_id": wf_step_id,

@@ -1529,8 +1529,8 @@ class StudioV3Tests(unittest.TestCase):
         submitted_prompts: list[str] = []
         created_jobs: dict[str, dict] = {}
 
-        def fake_enqueue(payload, ref_blobs=None, last_ref=None, *, reserved_job_id):
-            jid = reserved_job_id
+        def fake_enqueue(payload, ref_blobs=None, last_ref=None, *, reservation):
+            jid = reservation.job_id
             submitted_prompts.append(payload["prompt"])
             created_jobs[jid] = {"id": jid, "status": "queued", "payload": dict(payload)}
             return [{"id": jid}]
@@ -1685,7 +1685,7 @@ class StudioV3Tests(unittest.TestCase):
         record_calls = {"n": 0}
 
         def spy_submission(payload, **kwargs):
-            submitted_image_jids.append(kwargs["reserved_job_id"])
+            submitted_image_jids.append(kwargs["reservation"].job_id)
             with mock.patch.object(self.studio, "_start_runner_locked", return_value=None):
                 return orig_enqueue(payload, **kwargs)
 
@@ -2061,8 +2061,8 @@ class StudioV3Tests(unittest.TestCase):
         created_jobs: dict[str, dict] = {}
         fail_third = {"active": True}
 
-        def fake_enqueue(payload, ref_blobs=None, last_ref=None, *, reserved_job_id):
-            jid = reserved_job_id
+        def fake_enqueue(payload, ref_blobs=None, last_ref=None, *, reservation):
+            jid = reservation.job_id
             submitted.append(payload["prompt"])
             created_jobs[jid] = {"id": jid, "status": "queued", "prompt": payload["prompt"]}
             return [{"id": jid}]

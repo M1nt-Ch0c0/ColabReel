@@ -20,6 +20,7 @@ from ..workflows.prompt_rules import PromptConversation, load_h3_guide
 from . import allocation, job_execution, preferences, prompt_service, queue_state, references, worker_bundle
 from .allocation import SESSION_NAME
 from .job_execution import h3_progress as _h3_progress
+from .job_identity import JobAttempt
 from .parameters import normalize_idle_minutes
 from .prompt_service import minor_sexual_request as _minor_sexual_request
 from .queue_state import can_retry as _can_retry, held_only as _held_only, opt_str_id as _opt_str_id
@@ -617,10 +618,10 @@ class Studio:
         ref_blobs: list[bytes] | None = None,
         last_ref: bytes | None = None,
         *,
-        reserved_job_id: str | None = None,
+        reservation: JobAttempt | None = None,
     ) -> list[dict]:
         jobs = queue_state.enqueue_with_refs(
-            self, payload, ref_blobs=ref_blobs, last_ref=last_ref, reserved_job_id=reserved_job_id,
+            self, payload, ref_blobs=ref_blobs, last_ref=last_ref, reservation=reservation,
         )
         self.notify_state_changed()
         return jobs
@@ -634,7 +635,7 @@ class Studio:
         video_snapshot: Path | None = None,
         retrying: dict | None = None,
         frozen_jobs: list[tuple[str, dict]] | None = None,
-        reserved_job_id: str | None = None,
+        reservation: JobAttempt | None = None,
         lora_checks=None,
         grab: dict | None = None,
         wait_for_gpu: bool = False,
@@ -648,7 +649,7 @@ class Studio:
             video_snapshot=video_snapshot,
             retrying=retrying,
             frozen_jobs=frozen_jobs,
-            reserved_job_id=reserved_job_id,
+            reservation=reservation,
             lora_checks=lora_checks,
             grab=grab,
             wait_for_gpu=wait_for_gpu,

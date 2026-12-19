@@ -19,7 +19,7 @@ from ..errors import JobCanceled
 from ..logs import redact_secrets
 from ..media import image_thumbnail
 from . import allocation, queue_state, worker_bundle
-from .job_identity import JOB_ID_RE
+from .job_identity import JOB_ID_RE, JobAttempt
 from .masked_edit import MaskedEdit, source_image
 from .video_reference import reference_prompt
 
@@ -820,7 +820,8 @@ def run_job(studio, job: dict, session: SessionState | None = None, routing_erro
         if any(sources):
             meta["source_rounds"] = list(dict.fromkeys(rid for rid in sources if rid))
         meta["ref_count"] = remote.get("ref_count", 1 if remote.get("has_image") else 0)
-        meta.update(job_id=job["id"], gpu=session.accelerator, runtime_endpoint=session.endpoint)
+        meta.update(job_id=job["id"], gpu=session.accelerator, runtime_endpoint=session.endpoint,
+                    **JobAttempt.restore(job).fields())
         meta["boot_s"] = job.get("boot_s")
         meta["infer_s"] = job.get("infer_s")
         if job.get("h3_attempt"):

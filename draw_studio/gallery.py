@@ -49,6 +49,7 @@ META_KEEP = (
     "workflow", "gpu", "width", "height", "steps",
     "cfg", "seed", "num_frames", "loras", "has_image", "has_last_image", "chain",
     "offload_mode", "auto_offload", "h3_precision", "h3_attempt", "h3_plan", "h3_peak_gib", "duration_s", "boot_s", "infer_s", "job_id", "idea", "chain_from",
+    "task_id", "attempt_number", "retry_of",
     "workflow_run_id", "workflow_step_id", "source_rounds", "transition", "video_task", "video_reference_source",
     "media_duration_s", "media_operation", "source_range_s", "source_time_s", "muted", "edit_source_id",
 )

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...errors import JobCanceled, StateConflict, StepCanceled
-from ...generation.job_identity import reserve_job_id
+from ...generation.job_identity import JobAttempt
 from ..execution_inputs import StepExecution
 from . import legacy_video_scene_fingerprints, reconcile_scene_job, scene_job_fingerprint
 
@@ -52,10 +52,18 @@ class SceneBatch:
             "job_id": active or (previous.get("job_id") if previous else None), "round_id": rid,
         }
         if rid:
+            if entry["job_id"]:
+                entry.update(JobAttempt.restore(previous).fields())
             self.engine._append_run_log(self.run, f"复用已完成{label} {part}/{self.total}（#{rid}），跳过重算")
         else:
-            job_id = active or reserve_job_id()
-            entry["job_id"] = job_id
+            if active:
+                attempt = JobAttempt.restore(previous)
+            elif previous and previous.get("job_id") and previous.get("fingerprint") in (fingerprint, *legacy):
+                attempt = JobAttempt.restore(previous).retry()
+            else:
+                attempt = JobAttempt.first()
+            job_id = attempt.job_id
+            entry.update(job_id=job_id, **attempt.fields())
             self.engine._set_step_progress(
                 self.run_id, self.step_id, f"正在生成{label} {part}/{self.total}：{row['title']}", active_job_id=job_id,
             )
@@ -66,7 +74,7 @@ class SceneBatch:
                     raise StepCanceled()
                 try:
                     created = self.engine.studio.enqueue_with_refs(
-                        payload, ref_blobs=ref_blobs, last_ref=tail, reserved_job_id=job_id,
+                        payload, ref_blobs=ref_blobs, last_ref=tail, reservation=attempt,
                     )
                 except (ValueError, StateConflict):
                     self._save(key, dict(entry, rejected=True))

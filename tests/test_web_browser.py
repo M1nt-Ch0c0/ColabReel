@@ -1236,7 +1236,7 @@ class BrowserTest(unittest.TestCase):
                 with patch.object(workflow_api, "apply_shot_edits", side_effect=delayed_write), \
                      patch.object(engine, "start_run", wraps=engine.start_run) as start, \
                      patch.object(rt.studio, "colab", SimpleNamespace(has_credentials=lambda: True)), \
-                     patch.object(rt.studio, "enqueue_with_refs", side_effect=lambda p, **kw: [{"id": kw["reserved_job_id"]}]) as enqueue, \
+                     patch.object(rt.studio, "enqueue_with_refs", side_effect=lambda p, **kw: [{"id": kw["reservation"].job_id}]) as enqueue, \
                      patch.object(rt.studio, "wait_for_job", return_value={"status": "done", "round_id": "001"}):
                     try:
                         fields[0].send_keys(SHORTCUT, "a", Keys.NULL, "edited 1")

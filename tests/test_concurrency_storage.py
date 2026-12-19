@@ -776,6 +776,11 @@ def test_retry_job_three_phase_unlocked_and_concurrent_idempotence(tmp_path, mon
         id2 = f2.result(timeout=5.0)
     assert id1 == id2
     assert len(studio._queue) == 1
+    retry = studio.find_job(id1)
+    assert retry["id"] != failed["id"]
+    assert retry["task_id"] == failed["task_id"] == failed["id"]
+    assert retry["retry_of"] == failed["id"]
+    assert (failed["attempt_number"], retry["attempt_number"]) == (1, 2)
     studio.shutdown()
 
 

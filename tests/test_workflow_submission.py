@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from draw_studio.errors import StateConflict
+from draw_studio.generation.job_identity import JobAttempt
 from draw_studio.generation.parameters import normalize_job
 from draw_studio.workflows.execution_inputs import StepExecution
 from tests.harness_fixture import local_runtime
@@ -46,7 +47,7 @@ def test_concurrent_delivery_cannot_duplicate_a_job_or_replace_its_input(tmp_pat
 
         def call(_):
             gate.wait(5)
-            return rt.studio.enqueue_with_refs(payload, reserved_job_id=reservation)[0]
+            return rt.studio.enqueue_with_refs(payload, reservation=JobAttempt.first(reservation))[0]
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             replies = list(pool.map(call, range(4)))
@@ -54,7 +55,7 @@ def test_concurrent_delivery_cannot_duplicate_a_job_or_replace_its_input(tmp_pat
         assert len({row["seed"] for row in replies}) == 1
         assert len(rt.studio.snapshot()["queue"]) == 1
         with pytest.raises(StateConflict):
-            rt.studio.enqueue_with_refs(dict(payload, prompt="after"), reserved_job_id=reservation)
+            rt.studio.enqueue_with_refs(dict(payload, prompt="after"), reservation=JobAttempt.first(reservation))
         assert len(rt.studio.snapshot()["queue"]) == 1
         assert rt.studio.find_job(reservation)["prompt"] == "before"
         stored = json.loads(rt.studio.queue_state_path.read_text())
@@ -78,9 +79,26 @@ def test_reserved_job_delivery_after_service_restart_reuses_the_original_seed(tm
     jid = "j" + "2" * 24
     request = normalize_job({"mode": "image", "prompt": "random", "seed": -1})
     with local_runtime(tmp_path) as rt, patch.object(rt.studio, "_start_runner_locked"):
-        saved, = rt.studio.enqueue_with_refs(request, reserved_job_id=jid)
+        saved, = rt.studio.enqueue_with_refs(request, reservation=JobAttempt.first(jid))
     with local_runtime(tmp_path) as reopened, patch.object(reopened.studio, "_start_runner_locked"):
         reopened.recover()
-        same, = reopened.studio.enqueue_with_refs(request, reserved_job_id=jid)
+        same, = reopened.studio.enqueue_with_refs(request, reservation=JobAttempt.first(jid))
         assert same["id"] == jid and same["seed"] == saved["seed"]
         assert len(reopened.studio.snapshot()["queue"]) == 1
+
+
+def test_retry_history_retains_the_first_task_but_explicit_regeneration_gets_a_new_one():
+    from draw_studio.generation.queue_state import job_public, serialize_job
+
+    first = JobAttempt.first()
+    second = first.retry()
+    saved = serialize_job({"id": second.job_id, "status": "error", "created_at": 1,
+                           "payload": {"mode": "image"}, **second.fields()})
+    restored = JobAttempt.restore(saved)
+    assert restored == second
+    assert job_public(saved)["retry_of"] == first.job_id
+    third = restored.retry()
+    assert third.task_id == first.task_id and third.number == 3
+    assert third.retry_of == second.job_id and len({first.job_id, second.job_id, third.job_id}) == 3
+    assert JobAttempt.first().task_id != third.task_id
+    assert JobAttempt.restore({"id": "jold"}) == JobAttempt.first("jold")

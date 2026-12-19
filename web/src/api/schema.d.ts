@@ -3887,6 +3887,12 @@ export interface components {
             infer_s?: number;
             /** Job Id */
             job_id?: string;
+            /** Task Id */
+            task_id?: string;
+            /** Attempt Number */
+            attempt_number?: number;
+            /** Retry Of */
+            retry_of?: string;
             /** Idea */
             idea?: string;
             /** Chain From */
@@ -4016,6 +4022,12 @@ export interface components {
             infer_s?: number;
             /** Job Id */
             job_id?: string;
+            /** Task Id */
+            task_id?: string;
+            /** Attempt Number */
+            attempt_number?: number;
+            /** Retry Of */
+            retry_of?: string;
             /** Idea */
             idea?: string;
             /** Chain From */
@@ -4696,6 +4708,12 @@ export interface components {
             retryable: boolean;
             /** Retried As */
             retried_as: string | null;
+            /** Task Id */
+            task_id?: string;
+            /** Attempt Number */
+            attempt_number?: number;
+            /** Retry Of */
+            retry_of?: string;
             /** Workflow Run Id */
             workflow_run_id?: string | null;
             /** Workflow Step Id */
