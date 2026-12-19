@@ -56,25 +56,22 @@ class HarnessRuntimeTests(unittest.TestCase):
         self.assertIn("&access_token=***", masked)
         self.assertIn("&api_key=***", masked)
 
-    def test_workbench_turns_send_the_active_skill_to_the_host(self):
+    def test_workbench_turns_separate_the_stage_from_static_guidance(self):
         async def chat(ed, key):
             events = [e async for e in copilot.turn_events(ed, "看一下当前页面", None, key)]
             self.assertEqual(events[-1]["type"], "done", events[-1])
 
-        folder = Path(copilot.__file__).with_name("skills") / "colabreel-workbench"
-        common = (folder / "SKILL.md").read_text(encoding="utf-8")
-        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime, capabilities={}) as (_, host):
+        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime) as (_, host):
+            assert "studio_read_context" in host.hello_ack["system_prompt"]
             snapshot = {"workflow": {"name": "Cut", "steps": []}, "topic": "Moon"}
             for workspace, key in (("workflow", KEY), ("image", "cr_" + "b" * 32),
                                    ("video", "cr_" + "c" * 32), ("workflow", KEY)):
                 ed = EditorTools(runtime, snapshot, workspace=workspace, scope=key)
                 asyncio.run(chat(ed, key))
-                name = "workflow.md" if workspace == "workflow" else "composer.md"
                 note = host.turn_notes[-1]
                 self.assertIn(f"工作区={workspace}", note)
-                self.assertIn(common, note)
-                self.assertIn((folder / name).read_text(encoding="utf-8"), note)
-                self.assertEqual(note.count('<skill_content name="colabreel-workbench">'), 1)
+                self.assertNotIn("<skill_content", note)
+                self.assertNotIn("护栏", note)
                 self.assertEqual(copilot.recent_exchanges(self.root, key)[-1]["user"], "看一下当前页面")
             self.assertEqual(host.turn_notes[0], host.turn_notes[3])
             conversation = prompt_rules.PromptConversation.composer("image")
@@ -557,7 +554,7 @@ class HarnessRuntimeTests(unittest.TestCase):
                 ensure_started=lambda **kw: None,
                 status=lambda **kw: {"routable": True, "default_model": {"provider": "openai", "model": "test"}},
                 run_turn=fake_run_turn,
-                stop_turn=lambda _k: False,
+                stop_turn=lambda _k, _turn_id: False,
                 forget=lambda _k: None,
             )
             tools.runtime.root = self.root
@@ -1078,7 +1075,7 @@ class OperationTests(unittest.TestCase):
         ed.runtime.dsh = SimpleNamespace(
             enabled=True, connected=True, ensure_started=lambda **kw: None,
             status=lambda **kw: {"routable": True, "default_model": {"provider": "openai", "model": "demo"}},
-            run_turn=fake_run_turn, stop_turn=lambda _k: False, forget=lambda _k: None,
+            run_turn=fake_run_turn, stop_turn=lambda _k, _turn_id: False, forget=lambda _k: None,
         )
         copilot._remember(self.root, KEY, {"id": "turn1", "user": "saved user", "answer": "saved reply", "tools": [], "state": "done"})
         asyncio.run(collect(ed, "follow up", [{"role": "user", "text": "client turn"}]))
@@ -1241,7 +1238,7 @@ class OperationTests(unittest.TestCase):
                                  composer={"mode": "video", "workflow": "fl2va", "prompt": "Arrive at dusk",
                                            "has_image": False, "has_last_image": True})
         tail = materials(tail_tools, "Slow reveal", [("<Picture 1> (Last Frame at end)", uploaded_last)])
-        self.assertIn("L2VA", tail["tasks"][0]["request"])
+        self.assertIn("Task: MiniMax-H3 L2VA", tail["tasks"][0]["guide"])
 
     def test_edit_composer_chain_or_no_image_clears_inherited_mask_in_same_turn(self):
         from draw_studio.workflows.creative_service import ComposerContext

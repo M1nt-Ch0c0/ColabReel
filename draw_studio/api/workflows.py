@@ -782,10 +782,10 @@ def interrupt_turn(key: str, body: InterruptTurn, s: State):
     dsh = getattr(s, "dsh", None)
     if stopped and dsh is not None:
         dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
-        dsh.stop_turn(dsh_session_id)
+        dsh.stop_turn(dsh_session_id, body.turn_id)
     elif not stopped and not s.harness_sessions.is_turn_active(key) and dsh is not None and dsh.connected:
         dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
-        stopped = bool(dsh.stop_if_active(dsh_session_id))
+        stopped = bool(dsh.stop_if_active(dsh_session_id, turn_id=body.turn_id))
     return {"stopped": stopped}
 
 

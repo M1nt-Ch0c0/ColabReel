@@ -492,7 +492,7 @@ DSH 已归档或被阻止的会话沿用 `model_error`，流事件的 `reason` �
 | PATCH | `/agent/sessions/{key}/target` | 显式改绑会话的工作目标（请求体为 `SessionTarget`，返回更新后的 `AgentSession`）。会话活跃时返回 409 `session_busy`；非空且已钉住会话离线改绑 fail-closed 返回 503 `host_disconnected`；在线改绑先 `stop_if_active()` 停止远端 `/goal` 并执行 5s 有界 `session_sync` 补录旧目标历史，再原子更新 SQLite 并推送 SSE `session_updated`；空会话允许离线直接改绑。 |
 | POST | `/agent/sessions/{key}/sync` | 主动触发该会话的宿主机 `sync_session` 增量补录并返回 `SessionSyncResult`（`synced`/`up_to_date`/`skipped_busy`/`unsupported`/`disconnected`/`not_found`/`epoch_reset`）。 |
 | GET / PATCH | `/agent/settings` | 读取或更新助手行为设置：`auto_confirm`（自动确认生成/运行）与 `auto_confirm_held_only`（仅限已持有 GPU 时自动确认）。 |
-| WS | `/agent/dsh/bridge` | 宿主机 `colabreel` 反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001），`hello_ack` 下发实时 `tools_payload()`、`system_prompt`、`skills` 与建议版本 `min_plugin_version`（`1.6.0`，`1.5.0` 仍可平滑连接并自动降级）。 |
+| WS | `/agent/dsh/bridge` | 宿主机 `colabreel` 反向 WebSocket 隧道；首帧 `hello` 校验配对码（失败关闭 4401，重复接入取代旧连接 4001），`hello_ack` 下发实时 `tools_payload()`、`system_prompt`、`skills` 与建议版本 `min_plugin_version`（`1.7.0`，`1.5.0` 仍可平滑连接并自动降级）。 |
 | GET | `/agent/dsh` | 读取宿主助手连接状态（`connected`、`host_profile`、`bridge_token`、`capabilities`、`min_plugin_version`、`plugin_outdated`、可用模型、技能、命令与内置工具清单）。预设排序的 `order` 是向下取整的整数。宿主提供小数排序时，`host_order` 保存原值。 |
 | POST | `/agent/dsh/model` | 设置宿主助手的默认模型（`provider`、`model`、`reasoning_effort`）；未连接返回 409 `host_disconnected`。 |
 | POST | `/agent/dsh/token/rotate` | 轮换配对码、原子落盘并断开现有连接（4001），返回最新 `DshStatus`。 |

@@ -1,9 +1,13 @@
-"""Authoritative workbench system prompt, skills catalog, and 3-tier per-turn context note."""
+"""Authoritative workbench system prompt, skills catalog, and per-turn stage snapshot."""
 from __future__ import annotations
 
 from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 import re
+
+if TYPE_CHECKING:
+    from .agent_tools import EditorTools
 
 _SKILLS_DIR = Path(__file__).with_name("skills")
 _FRONTMATTER_RE = re.compile(r"^---\r?\n([\s\S]*?)\r?\n---\r?\n*")
@@ -30,15 +34,6 @@ def _parse_skill_file(path: Path, fallback_name: str) -> tuple[str, str, str]:
 
 
 @cache
-def legacy_workbench_skill(workflow: bool) -> str:
-    """Legacy full-skill block injected per-turn only for pre-1.4.0 bridge plugins."""
-    folder = _SKILLS_DIR / "colabreel-workbench"
-    skill = (folder / "SKILL.md").read_text(encoding="utf-8")
-    section = (folder / ("workflow.md" if workflow else "composer.md")).read_text(encoding="utf-8")
-    return f'<skill_content name="colabreel-workbench">\n{skill}\n{section}</skill_content>'
-
-
-@cache
 def workbench_system_prompt() -> str:
     """Authoritative static workbench instructions pushed once in hello_ack.system_prompt."""
     folder = _SKILLS_DIR / "colabreel-workbench"
@@ -47,7 +42,7 @@ def workbench_system_prompt() -> str:
     composer_md = (folder / "composer.md").read_text(encoding="utf-8").strip()
     return (
         "本会话由 ColabReel 创作工作台发起。以下规则对整段会话持续有效；"
-        "工作台网页端发出的回合会附带当前舞台快照与当区护栏，桌面端直接发消息或 /goal 自动续跑回合不会附带工作台快照，"
+        "工作台网页端发出的回合会附带当前舞台快照，桌面端直接发消息或 /goal 自动续跑回合不会附带工作台快照，"
         "需通过 studio_read_context({}) 核对最新工作目标与状态，不再重复粘贴规则全文。\n\n"
         f"{core}\n\n{workflow_md}\n\n{composer_md}"
     )
@@ -57,17 +52,6 @@ def workbench_system_prompt() -> str:
 def workbench_skills_payload() -> list[dict[str, str]]:
     """Authoritative skills pushed once in hello_ack.skills for DSH ctx.skills.register."""
     skills: list[dict[str, str]] = []
-    wb_dir = _SKILLS_DIR / "colabreel-workbench"
-    if (wb_dir / "SKILL.md").is_file():
-        name, desc, core = _parse_skill_file(wb_dir / "SKILL.md", "colabreel-workbench")
-        wf_text = (wb_dir / "workflow.md").read_text(encoding="utf-8").strip()
-        cp_text = (wb_dir / "composer.md").read_text(encoding="utf-8").strip()
-        skills.append({
-            "name": name,
-            "description": desc,
-            "source": "colabreel",
-            "content": f"{core}\n\n{wf_text}\n\n{cp_text}",
-        })
     for slug in ("h3-prompt-writing", "image-prompt-writing"):
         path = _SKILLS_DIR / slug / "SKILL.md"
         if path.is_file():
@@ -86,21 +70,12 @@ def _workspace_kind(workspace: str | None) -> str:
 
 
 def build_context_note(
-    editor,
+    editor: EditorTools,
     *,
     prior_workspace: str | None = None,
     prior_run_id: str | None = None,
-    dynamic_system_prompt: bool = True,
 ) -> str:
-    """Build the per-turn context note.
-
-    For v1.4.0+ plugins supporting ``dynamic_system_prompt``, emits a ~80-120 token
-    live stage snapshot plus 2 workspace-tailored recency guardrail lines (and a
-    one-line transition reminder on ``composer <-> workflow``, ``image <-> video``,
-    or ``Run A <-> Run B`` transitions).
-    For older plugins without ``dynamic_system_prompt``, falls back to embedding the
-    legacy workbench skill document.
-    """
+    """Capture stage facts. Persistent guidance and one-shot writing instructions travel separately."""
     with editor.lock:
         workspace = editor.workspace
         run_id = editor.run_id
@@ -109,23 +84,8 @@ def build_context_note(
         editor_snap = editor.editor
         composer = dict(editor.composer) if isinstance(editor.composer, dict) else None
 
-    if not dynamic_system_prompt:
-        parts = [f"工作区={workspace}"]
-        if run_id:
-            parts.append(f"运行={run_id}")
-        if selected:
-            parts.append(f"选中节点={selected}")
-        if selected_shot:
-            parts.append(f"选中镜头={selected_shot}")
-        return "，".join(parts) + "\n\n" + legacy_workbench_skill(workspace == "workflow")
-
-    runtime = getattr(editor, "runtime", None)
-    run = None
-    if workspace == "workflow" and run_id and runtime is not None and getattr(runtime, "workflows", None) is not None:
-        try:
-            run = runtime.workflows.get_run(run_id)
-        except Exception:
-            run = None
+    runtime = editor.runtime
+    run = runtime.workflows.get_run(run_id) if workspace == "workflow" and run_id else None
 
     stage_parts = [f"工作区={workspace}"]
     if workspace == "workflow":
@@ -154,27 +114,16 @@ def build_context_note(
             if size_tag:
                 stage_parts.append(f"画幅={size_tag}")
 
-    held_gpus = []
-    if hasattr(editor, "_held_gpu_sessions"):
-        try:
-            held_gpus = editor._held_gpu_sessions()
-        except Exception:
-            held_gpus = []
+    held_gpus = editor.held_gpu_sessions()
     if held_gpus:
         gpu_desc = ",".join(f"{item['gpu']}({item['endpoint'][:12]})" for item in held_gpus[:3])
     else:
         gpu_desc = "无"
     stage_parts.append(f"已持GPU={gpu_desc}")
 
-    auto_confirm = False
-    held_only = True
-    if runtime is not None and callable(getattr(runtime, "agent_settings", None)):
-        try:
-            settings = runtime.agent_settings()
-            auto_confirm = bool(settings.get("auto_confirm", False))
-            held_only = bool(settings.get("auto_confirm_held_only", True))
-        except Exception:
-            pass
+    settings = runtime.agent_settings()
+    auto_confirm = settings.get("auto_confirm", False)
+    held_only = settings.get("auto_confirm_held_only", True)
     ac_label = "开(仅已持卡)" if (auto_confirm and held_only) else ("开" if auto_confirm else "关")
     stage_parts.append(f"自动确认={ac_label}")
 
@@ -190,24 +139,5 @@ def build_context_note(
         lines.append(f"工作区切换：已切至{dst_label}，先调 studio_read_context({{}}) 同步当前创作台草稿与参数。")
     elif workspace == "workflow" and prior_run_id and run_id and prior_run_id != run_id:
         lines.append(f"目标切换：已从运行 {prior_run_id} 切至运行 {run_id}，先调 studio_read_context({{}}) 同步当前工作流的节点与运行态。")
-
-    if workspace == "workflow":
-        lines.append(
-            "护栏1：查状态先调 studio_read_context({})；批量改图合并到单次 studio_edit_workflow"
-            "（name/enabled/pause_after/position 放顶层，节点参数放 config，结构变更同步 set_description），改后调 studio_validate_workflow。"
-        )
-        lines.append(
-            "护栏2：H3 固定 24fps 且 num_frames 对齐 17*n+5（124/175/243/345）；"
-            "运行用 studio_request_run，缺关键信息时用 ask_user_question 确认。"
-        )
-    else:
-        lines.append(
-            "护栏1：调参数用 studio_generation(op='edit_composer', spec={...})，改参考槽用 studio_references，"
-            "预检/出卡用 prepare/submit_image/submit_video（附 idempotency_key），勿猜测未声明字段。"
-        )
-        lines.append(
-            "护栏2：写候选提示词走 studio_rewrite_prompt 两步法（先 instruction 读素材与图，再 plan_id+texts 出卡）；"
-            "缺提示词或目标素材时用 ask_user_question 确认。"
-        )
 
     return "\n".join(lines)

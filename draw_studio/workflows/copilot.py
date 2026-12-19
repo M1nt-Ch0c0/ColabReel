@@ -33,7 +33,8 @@ from .engine import RUN_ID_RE
 from .harness_errors import PERSISTED_ERROR_REASONS, HarnessError, host_disconnected_error
 from .harness_store import derive_session_target, opt_nonneg_int
 from .harness_telemetry import TurnTelemetry
-from .workbench_prompt import build_context_note, legacy_workbench_skill
+from .tool_trace import TOOL_FIELDS, RESULT_FIELDS, append_or_update
+from .workbench_prompt import build_context_note
 
 DRAFT_KEY = re.compile(r"wr_[a-f0-9]{32}")
 COMPOSER_KEY = re.compile(r"cr_[a-f0-9]{32}")
@@ -310,25 +311,6 @@ def _prior_run_id(rows: list[dict]) -> str | None:
 
 def _has_interactive_exchanges(root, key: str) -> bool:
     return any(not row.get("background") and "instructions" not in row for row in recent_exchanges(root, key))
-
-
-def _workbench_skill(workflow: bool) -> str:
-    return legacy_workbench_skill(workflow)
-
-
-def _context_note(
-    editor,
-    *,
-    prior_workspace: str | None = None,
-    prior_run_id: str | None = None,
-    dynamic_system_prompt: bool = True,
-) -> str:
-    return build_context_note(
-        editor,
-        prior_workspace=prior_workspace,
-        prior_run_id=prior_run_id,
-        dynamic_system_prompt=dynamic_system_prompt,
-    )
 
 
 def resolve_session_editor(
@@ -1160,7 +1142,7 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
     store = runtime.harness_store
     turn_id = secrets.token_hex(16)
     cancel = threading.Event() if conversation.cancel is None else conversation.cancel
-    text = f"{conversation.title}\n\n{user}"
+    text = user
     target_dict: dict[str, str] = (
         {"kind": "workflow_run", "run_id": conversation.run_id}
         if conversation.run_id
@@ -1303,14 +1285,15 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             editor,
             dsh_session_id,
             turn_id,
-            text + "\n\n写作要求\n" + guide,
+            text,
             prior,
             on_event,
             cancel,
             images=images,
             timeout_seconds=idle_seconds,
             max_seconds=timeout,
-            context_note="当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。",
+            context_note=f"当前是提示词写作回合。任务={conversation.title}。使用随消息提供的素材和要求直接回复成稿。",
+            turn_instructions=guide,
             local_history=_direct_history(rows),
         )
         if cancel.is_set():
@@ -1571,24 +1554,10 @@ class _TurnRecorder:
                 metrics.observe(event)
             if event_type == "_usage":
                 return None
-            entry = {k: event[k] for k in ("name", "op", "ok", "call_id", "code", "summary", "error") if k in event}
-            call_id = entry.get("call_id")
-            index = next((i for i, item in enumerate(self.live_tools) if call_id and item.get("call_id") == call_id), -1)
-            if index < 0:
-                self.live_tools.append(entry)
-            else:
-                self.live_tools[index] = entry
-            if event["ok"] is not None:
-                self.tools_used.append({k: event[k] for k in ("name", "op", "ok") if k in event})
-            block_idx = next(
-                (i for i, b in enumerate(self.blocks) if b.get("type") == "tool" and call_id and b.get("call_id") == call_id),
-                -1,
-            )
-            tool_block = {"type": "tool", **entry}
-            if block_idx < 0:
-                self.blocks.append(tool_block)
-            else:
-                self.blocks[block_idx] = tool_block
+            entry = append_or_update(self.live_tools, {k: event[k] for k in TOOL_FIELDS if k in event})
+            append_or_update(self.blocks, {"type": "tool", **entry})
+            if entry.get("ok") is not None:
+                append_or_update(self.tools_used, {k: entry[k] for k in RESULT_FIELDS if k in entry})
             prop_id = event.get("_proposal_id")
             if isinstance(prop_id, str) and prop_id and prop_id not in self._seen_block_proposals:
                 self._seen_block_proposals.add(prop_id)
@@ -2395,12 +2364,10 @@ async def start_studio_turn(
     def run_driver(publish: Callable[[dict], None]) -> str:
         rows = recent_exchanges(runtime.root, conversation_key) if conversation_key else []
         prior = history_list or _history(rows)
-        has_dyn_prompt = bool(getattr(runtime.dsh, "has_capability", lambda _: False)("dynamic_system_prompt"))
-        note = _context_note(
+        note = build_context_note(
             editor,
             prior_workspace=_prior_workspace(rows),
             prior_run_id=_prior_run_id(rows),
-            dynamic_system_prompt=has_dyn_prompt,
         )
         return runtime.dsh.run_turn(
             editor,

@@ -664,8 +664,7 @@ def generation(editor, args):
 
 
 def _creative_held_gpu_missing(editor, runtime_endpoint: str | None = None) -> bool:
-    held_fn = getattr(editor, "_held_gpu_sessions", None)
-    held = held_fn() if callable(held_fn) else []
+    held = editor.held_gpu_sessions()
     held_endpoints = {item["endpoint"] for item in held if isinstance(item, dict) and item.get("endpoint")}
     if not held_endpoints:
         return True

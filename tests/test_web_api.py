@@ -505,7 +505,8 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(history(key, timeline=False), [])
                 self.assertIn("HOLD_ACTIVE_TURN", row["user"])
                 self.assertEqual(history(other_img), [])
-                self.assertIn(row["instructions"], host.requests[-1][-1]["content"])
+                self.assertEqual(row["instructions"], host.turn_instructions[-1])
+                self.assertNotIn(row["instructions"], host.requests[-1][-1]["content"])
                 read_history = workflow_api.recent_exchanges
 
                 def complete_during_read(root, conversation):
@@ -666,9 +667,11 @@ class WebTests(unittest.TestCase):
             self.assertGreater(after_stop["count"], independent["count"])
             history = self.req("GET", "/api/workflows/agent/conversations/"+run_id).json()["exchanges"]
             self.assertEqual([row["user"] for row in history], ["first message", "second message", "continue after stopping"])
+            call_id = history[-1]["tools"][0]["call_id"]
+            self.assertRegex(call_id, r"^call_[0-9a-f]{32}$")
             self.assertEqual(
                 history[-1]["tools"],
-                [{"name": "test_counter", "op": "inspect", "ok": True, "call_id": None, "code": None, "summary": None, "error": None}],
+                [{"name": "test_counter", "op": "inspect", "ok": True, "call_id": call_id, "code": None, "summary": None, "error": None}],
             )
 
             self.req("DELETE", "/api/workflows/runs/" + run_id)
@@ -1326,8 +1329,8 @@ class WebTests(unittest.TestCase):
                                "workflow": "fl2va", "has_image": False, "has_last_image": True}).json()
             self.assertIn("L2VA", rewrite["format"])
             self.assertEqual(rewrite["images_used"], 1)
-            self.assertIn("Task: MiniMax-H3 L2VA", str(backend.requests[-1]))
-            self.assertNotIn("Task: MiniMax-H3 FL2VA", str(backend.requests[-1]))
+            self.assertIn("Task: MiniMax-H3 L2VA", backend.turn_instructions[-1])
+            self.assertNotIn("Task: MiniMax-H3 FL2VA", backend.turn_instructions[-1])
         with patch.object(self.s.colab, "has_credentials", return_value=True), patch.object(self.s.studio, "_run_loop"):
             data = {"mode": "video", "workflow": "fl2va", "last_frame_round_id": rid, "prompt": "approach"}
             job = self.req("POST", "/api/generate", json=data, expected=202).json()["jobs"][0]

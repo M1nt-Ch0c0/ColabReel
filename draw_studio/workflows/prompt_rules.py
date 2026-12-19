@@ -52,28 +52,33 @@ def normalize_h3_prompt(
         return text
 
     _, duration_s = _h3_timing(num_frames)
+    # Shot labels belong to cuts inside this clip, independent of the DAG's
+    # storyboard position. Never count a stale alignment header as a cut.
+    body_match = re.search(r"(?:^|\n)\s*(integrated_multimodal_description\s*:)", text, re.IGNORECASE)
+    description = text[body_match.end():] if body_match else text
+    cuts = re.findall(r"\[Shot\s+([1-9][0-9]{0,3})\]", description, flags=re.IGNORECASE)
+    last_shot = cuts[-1] if cuts else "1"
     if has_first_image and has_last_image:
         header = (
             "How the reference pictures align with the target video — "
             f"Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; "
-            f"Picture 2 (from Shot 1) aligns with the {duration_s:.2f}-second mark of the target video."
+            f"Picture 2 (from Shot {last_shot}) aligns with the {duration_s:.2f}-second mark of the target video."
         )
         valid_re = _FL2VA_HEADER_RE
     elif has_last_image:
         header = (
             "How the reference pictures align with the target video — "
-            f"<Picture 1> (from [Shot 1]) aligns with the {duration_s:.2f}-second mark of the target video."
+            f"<Picture 1> (from [Shot {last_shot}]) aligns with the {duration_s:.2f}-second mark of the target video."
         )
         valid_re = _L2VA_HEADER_RE
     else:
         header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
         valid_re = _I2VA_HEADER_RE
 
-    body_match = re.search(r"(?:^|\n)\s*(integrated_multimodal_description\s*:)", text, re.IGNORECASE)
     if body_match:
         preamble = text[: body_match.start()].strip()
         body = text[body_match.start() :].lstrip("\r\n ")
-        if preamble and valid_re.fullmatch(preamble):
+        if preamble and valid_re.fullmatch(preamble) and not (has_last_image and cuts):
             return f"{preamble}\n\n{body}"
         return f"{header}\n\n{body}"
 
@@ -171,11 +176,10 @@ def build_rewrite_prompt(
                     "The clip itself is not attached to this rewrite. Use the user's description of it. "
                     "Only label pictures that are provided."
                 )
-            user_text = (
+            system_prompt += "\n\n" + (
                 "Task: MiniMax-H3 Ref2VA (Full-Reference Video + Audio)\n"
                 f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
                 f"{pic_note}\n"
-                f"User request:\n{text}"
             )
             fmt_label = f"H3 六段式 (Ref2VA · 看 {len(attached)} 张图)" if attached else "H3 六段式 (Ref2VA)"
         else:
@@ -221,10 +225,9 @@ def build_rewrite_prompt(
                 "- When keyframe image(s) are attached, ground the visual style, appearance, clothing, lighting, and spatial layout accurately in those images.\n"
                 "- Do NOT output explanations, markdown code fences, extra headings, or negative prompts."
             )
-            user_text = (
+            system_prompt += "\n\n" + (
                 f"Task: MiniMax-H3 {subtask}\n"
                 f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
-                f"User request:\n{text}"
             )
     else:
         system_prompt = (
@@ -236,16 +239,15 @@ def build_rewrite_prompt(
         )
         if attached:
             labels = "、".join(lbl for lbl, _ in attached)
-            user_text = f"（已附带 {len(attached)} 张参考图：{labels}，请仔细看图后改写为完整出图提示词）\n用户需求：{text}"
+            system_prompt += f"\n\n（已附带 {len(attached)} 张参考图：{labels}，请仔细看图后改写为完整出图提示词）"
             fmt_label = f"多模态改图 ({len(attached)} 张图)"
         elif editing:
             if eff_refs > 1:
-                user_text = f"（这是结合 {eff_refs} 张参考图的融合/编辑指令，可用图1、图2等明确各参考元素）\n{text}"
+                system_prompt += f"\n\n（这是结合 {eff_refs} 张参考图的融合/编辑指令，可用图1、图2等明确各参考元素）"
             else:
-                user_text = f"（这是对一张已有参考图的修改指令）\n{text}"
+                system_prompt += "\n\n（这是对一张已有参考图的修改指令）"
             fmt_label = "参考图编辑提示词"
         else:
-            user_text = text
             fmt_label = "文生图提示词"
 
     if enhanced_rewrite:
@@ -254,4 +256,4 @@ def build_rewrite_prompt(
             "where the source supports them. Keep the requested section order and output only the final prompt."
         )
         fmt_label = f"{fmt_label} · 增强改写"
-    return system_prompt, user_text, fmt_label
+    return system_prompt, text, fmt_label

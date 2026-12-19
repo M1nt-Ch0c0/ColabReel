@@ -118,7 +118,7 @@ stateDiagram-v2
 
 ### 协议与事件
 
-| 接口或事件 | 当前生产契约（v0.14.0 / 插件建议 v1.6.0） | 恢复与一致性语义 |
+| 接口或事件 | 候选版契约（插件建议 v1.7.0） | 恢复与一致性语义 |
 |---|---|---|
 | `GET /api/events` | 全站单一重负载 SSE 总线（`draw_studio/events.py` + `web/src/api/events.ts`），推送 `studio` / `round` / `run` / `operation` / `proposal` / `question` / `exchange` / `composer` / `host` 9 大域，带单调 `seq` 与 `Last-Event-ID`（`?since=`）环回。 | 唯一助手对话与状态流通道（覆盖工作台提问、`/goal` 多轮自动续跑、离线补录 `synced` 与宿主桌面端双向同步）；环缓冲溢出或服务端重启发 `event: reset`，前端触发一次全量快照校准。 |
 | `POST /api/workflows/agent/turn` | 发送消息、显式 `target: SessionTarget`（或兼容字段 `workspace`/`run_id`/`draft_id`）、可选编辑器快照、选中步骤/镜头、持久化结构化 `command` 与附件，同步完成校验与租约登记（含 `TurnLease.target_run_id`）后立即返回 `202 Accepted`（`AgentTurnAccepted`）。首轮对 `target=none` 会话原子自动钉住目标并推送 `session_updated`；已钉住会话严格沿用持久化目标执行（绝不随浏览器翻页静默漂移）。 | 所有轮次过程事件（`started`、`session`、`thinking_delta`、`thinking`、`text_delta`、`assistant_segment`、`plan`、`host_approval`、`tool`、`question`、`question_resolved`、`done`、`error`、`session_updated`）均经 `GET /api/events` `exchange` 主题统一推送。 |

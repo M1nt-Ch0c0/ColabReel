@@ -20,11 +20,11 @@ ColabReel 使用 Python、FastAPI 和 Uvicorn。React 和 API 由同一个服务
 
 | 项目 | 实现及验收入口 |
 |---|---|
-| G1 纯助手端模型路由 | 所有提示词改写（`POST /api/prompt`）、工作流 LLM 节点与对话助手统一经已连接的助手端（`DshBridge` 反向 WebSocket，建议插件版本 `min_plugin_version = 1.6.0`，`1.5.0` 仍可平滑连接并自动降级省略离线补录）路由模型与能力，已永久移除 `draw_studio/llm.py` 及 `/api/llm*`。 |
+| G1 纯助手端模型路由 | 所有提示词改写（`POST /api/prompt`）、工作流 LLM 节点与对话助手统一经已连接的助手端（`DshBridge` 反向 WebSocket，建议插件版本 `min_plugin_version = 1.7.0`，`1.5.0` 仍可平滑连接并自动降级省略离线补录）路由模型与能力，已永久移除 `draw_studio/llm.py` 及 `/api/llm*`。 |
 | G2 静态页面 | `GET /` 公开提供 `web/dist/index.html`，HTML 使用 `no-store`，`/assets/` 下的指纹资源可缓存一年。静态目录限定在构建产物内。旧兼容页面（`/legacy`、`/login`、`/logout`）与 `legacy_ui.py` 已永久移除，全部返回 404。 |
 | G3 JSON 会话与 SSE | 首页请求受保护配置得到 401 后显示 `#login`（保留 `?monitor=` 深链）。React 调用 `POST /api/login` 和 `POST /api/logout`，每 IP 10 分钟 8 次失败触发 429 限流；登录后通过单一 `GET /api/events` 接收实时状态推送。 |
 | G4 暂停可见 | `GET /api/status` 的 `workflow_active` 优先显示执行中的实例，然后显示最近更新的暂停实例。顶栏显示“待审核”和完成步数。`/healthz` 的 `busy` 覆盖运行中任务、队列、工作流、释放中的算力与活跃助手回合。 |
-| G5 动态提示词与技能下发 | 插件握手 `hello_ack` 动态下发工具列表（含 `TOOL_META`）、主系统提示词与打包技能（`workflows/workbench_prompt.py`），每轮仅附紧凑动态上下文；旧插件自动回退注入静态技能正文。 |
+| G5 动态提示词与技能下发 | 插件握手 `hello_ack` 动态下发工具列表（含 `TOOL_META`）、主系统提示词与打包技能（`workflows/workbench_prompt.py`），每轮仅附紧凑动态上下文；声明 `native_context` 的插件通过宿主原生消息通道接收独立写作指令，旧插件经 `context_note` 接收。 |
 | G6 素材缩略图 | 工作流素材格和网页选图结果请求原地址加 `?thumb=1`。服务端首次读取时生成最长边 480px 的 JPEG，返回私有缓存和 ETag。旧运行的图片也可按需生成。 |
 | G7 草稿素材 | 选模板、改步骤和选本地图都留在浏览器。点运行后创建草稿记录、上传图片，全部成功才启动。上传失败可移除有问题的文件，直接重试同一份草稿。 |
 

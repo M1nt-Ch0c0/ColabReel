@@ -29,6 +29,7 @@ def editor(*steps, run=False, status="draft"):
     snapshot = {"topic": "Moon", "workflow": workflow}
     record = {**snapshot, "status": status, "step_states": {}}
     runtime = SimpleNamespace(
+        agent_settings=lambda: {},
         workflows=SimpleNamespace(get_run=lambda id: record),
         store=SimpleNamespace(list=lambda **kw: {"rounds": [{"id": "007", "kind": "image", "prompt": "Moon"}]}),
     )

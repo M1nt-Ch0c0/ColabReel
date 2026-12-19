@@ -242,16 +242,16 @@ def test_ws_reconnect_grace_reattaches_and_legacy_timeout_queues_stop(tmp_path):
         token = rt.dsh.bridge_token
         editor = EditorTools(rt, {"topic": "", "workflow": _wf()}, scope="wr_" + "8" * 32)
         emitted: list[dict] = []
-        stop_received: list[str] = []
+        stop_received: list[dict] = []
 
         with serving(_ws_app_for(rt.dsh)) as base:
             ws_uri = _ws_url(base)
 
             async def host_blip_and_resume():
                 async with websockets.connect(ws_uri) as ws1:
-                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.6.0"}))
+                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.7.0"}))
                     ack1 = json.loads(await ws1.recv())
-                    assert ack1["ok"] is True and ack1["min_plugin_version"] == "1.6.0"
+                    assert ack1["ok"] is True and ack1["min_plugin_version"] == "1.7.0"
                     req = json.loads(await ws1.recv())
                     req_id = req["req_id"]
                     await ws1.send(json.dumps({"type": "stream", "req_id": req_id, "event": {"type": "text_delta", "text": "前半段"}}))
@@ -289,7 +289,7 @@ def test_ws_reconnect_grace_reattaches_and_legacy_timeout_queues_stop(tmp_path):
                     await ws2.recv()
                     msg = json.loads(await asyncio.wait_for(ws2.recv(), timeout=2.0))
                     if msg.get("op") == "stop":
-                        stop_received.append(msg["payload"]["session_id"])
+                        stop_received.append(msg["payload"])
 
             async def run_scenario_2():
                 cancel = threading.Event()
@@ -311,7 +311,7 @@ def test_ws_reconnect_grace_reattaches_and_legacy_timeout_queues_stop(tmp_path):
                 await host_task
 
             asyncio.run(run_scenario_2())
-            assert stop_received == ["sess-cancel-1"]
+            assert stop_received == [{"session_id": "sess-cancel-1", "turn_id": "2" * 32}]
 
 
 def test_ws_pending_question_fails_cleanly_and_rotate_blocks_reattach(tmp_path):
@@ -412,8 +412,8 @@ def test_ws_already_succeeded_turn_survives_socket_replacement(tmp_path):
 
 
 def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplog):
-    assert dsh_daemon.is_plugin_outdated("") and dsh_daemon.is_plugin_outdated("1.4.0") and dsh_daemon.is_plugin_outdated("1.5.0") and dsh_daemon.is_plugin_outdated("1.6.0-rc.1")
-    assert not dsh_daemon.is_plugin_outdated("1.6.0") and not dsh_daemon.is_plugin_outdated("2.0.0")
+    assert dsh_daemon.is_plugin_outdated("") and dsh_daemon.is_plugin_outdated("1.4.0") and dsh_daemon.is_plugin_outdated("1.5.0") and dsh_daemon.is_plugin_outdated("1.7.0-rc.1")
+    assert not dsh_daemon.is_plugin_outdated("1.7.0") and not dsh_daemon.is_plugin_outdated("2.0.0")
     assert not dsh_daemon.is_plugin_outdated("9" * 10000 + ".0.0")
     err_conn = dsh_daemon._turn_error("host_disconnected")
     assert err_conn.details["reason"] == "mid_turn_disconnect" and "没连上" not in err_conn.message
@@ -424,8 +424,8 @@ def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplo
         with caplog.at_level("WARNING"), stateful_model(tmp_path, runtime=rt, plugin_version="1.5.0") as _:
             st = rt.dsh.status(wait=False)
             assert st["connected"] is True and st["ready"] is True
-            assert st["plugin_outdated"] is True and st["min_plugin_version"] == "1.6.0"
-            assert any("1.6.0" in rec.message for rec in caplog.records)
+            assert st["plugin_outdated"] is True and st["min_plugin_version"] == "1.7.0"
+            assert any("1.7.0" in rec.message for rec in caplog.records)
         # #111-be: Aborted turn preserves recoverable staged workflow edits + base_revision on AgentEventError & timeline.
         run = rt.workflows.create_run({"topic": "原题", "workflow": _wf("原名")})
         stale_rev = editor_revision(run)

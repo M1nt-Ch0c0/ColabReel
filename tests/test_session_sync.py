@@ -22,7 +22,7 @@ from draw_studio.workflows.session_sync import (
     deterministic_sync_turn_id,
     merge_synced_turns,
     redact_sync_text,
-    strip_studio_prompt_wrappers,
+    sanitize_projected_turn,
 )
 from draw_studio.workflows.workbench_prompt import build_context_note, workbench_system_prompt
 from tests.harness_fixture import local_runtime, patch_env, stateful_model
@@ -214,12 +214,6 @@ def test_merge_synced_turns_all_five_cases_and_redaction():
     assert "ghp_1234" not in redacted
     assert bridge_secret not in redacted
     assert "base64," not in redacted
-
-    # Wrapper stripper unwraps context note + legacy history + skill invocation cleanly.
-    wrapped = "[当前界面上下文] 工作区=workflow\n\n请使用技能 h3-prompt-writing 处理以下请求：\n镜头缓推"
-    clean_u, inferred_cmd = strip_studio_prompt_wrappers(wrapped, rpc_id="a" * 32)
-    assert clean_u == "/h3-prompt-writing 镜头缓推"
-    assert inferred_cmd == {"name": "h3-prompt-writing", "args": "镜头缓推", "source": "skill"}
 
     # Case 1 + Case 2 + Case 3 on bootstrapped session (session_last_dsh_seq=5):
     existing = [
@@ -874,13 +868,13 @@ def test_context_note_three_transitions_system_prompt_editor_stripping_and_paral
         ed_vid = EditorTools(rt, {"topic": "", "workflow": {"name": "", "steps": []}}, workspace="video")
         ed_r2 = EditorTools(rt, {"topic": "B", "workflow": r2["workflow"]}, run_id=r2["id"], workspace="workflow")
 
-        note_iv = build_context_note(ed_vid, prior_workspace="image", dynamic_system_prompt=True)
+        note_iv = build_context_note(ed_vid, prior_workspace="image")
         assert "工作区切换：已切至视频创作台" in note_iv
-        note_vi = build_context_note(ed_img, prior_workspace="video", dynamic_system_prompt=True)
+        note_vi = build_context_note(ed_img, prior_workspace="video")
         assert "工作区切换：已切至图片创作台" in note_vi
-        note_cw = build_context_note(ed_r2, prior_workspace="image", dynamic_system_prompt=True)
+        note_cw = build_context_note(ed_r2, prior_workspace="image")
         assert "工作区切换：已切至工作流画布" in note_cw
-        note_ab = build_context_note(ed_r2, prior_workspace="workflow", prior_run_id=r1["id"], dynamic_system_prompt=True)
+        note_ab = build_context_note(ed_r2, prior_workspace="workflow", prior_run_id=r1["id"])
         assert f"目标切换：已从运行 {r1['id']} 切至运行 {r2['id']}" in note_ab
 
         # 2. RECENT_EXCHANGES_CAP = 60 + superseded editor snapshot stripping (preserving unresolved failures!).
@@ -1213,18 +1207,16 @@ def test_empty_log_epoch_reset_preserves_subsequent_epoch2_turns_and_middle_inse
     assert mid_res.latest_preview == "最新第三轮答复"
 
 
-def test_strip_prompt_rubric_guard_and_truncated_case_insensitive_base64_scrub():
-    """#58 Finding #3: Never strip user-typed 写作要求 on normal chat; strip on prompt-writing turns; scrub short/uppercase data URIs."""
-    # Normal chat turn (header already stripped by plugin, has 32-hex rpc_id) containing literal 写作要求 -> preserved!
-    normal_msg = "请帮我写一段台词\n\n写作要求\n保持克制，不要夸张"
-    cleaned_normal, cmd_normal = strip_studio_prompt_wrappers(normal_msg, rpc_id="a" * 32)
-    assert cleaned_normal == normal_msg
-    assert cmd_normal is None
-
-    # Prompt-writing turn WITH [当前界面上下文] 当前是提示词写作回合 header -> rubric stripped cleanly!
-    writing_msg = "[当前界面上下文] 当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。\n\n脚本步骤\n\n霓虹雨夜\n\n写作要求\n输出 JSON"
-    cleaned_writing, _ = strip_studio_prompt_wrappers(writing_msg, rpc_id="b" * 32)
-    assert cleaned_writing == "脚本步骤\n\n霓虹雨夜"
+def test_already_projected_user_content_is_not_reinterpreted_as_a_command():
+    for message in (
+        "请帮我写一段台词\n\n写作要求\n保持克制，不要夸张",
+        "[当前界面上下文] 工作区=workflow\n\n请使用技能 h3-prompt-writing 处理以下请求：\n镜头缓推",
+        "[当前界面上下文] 当前是提示词写作回合。\n\n脚本步骤\n\n写作要求\n输出 JSON",
+    ):
+        turn = sanitize_projected_turn({"user": message, "rpc_id": "a"*32, "dsh_end_seq": 8},
+                                       default_created_at=42)
+        assert turn["user"] == message
+        assert turn["command"] is None
 
     # Truncated and uppercase data:image/...;base64 URI (<64 chars) is scrubbed!
     short_uri = 'tool failed: {"preview":"DATA:IMAGE/PNG;base64,iVBORw0KGgoAAAANSUhEUg"}'

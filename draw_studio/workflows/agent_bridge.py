@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import logging
 import secrets
 import threading
 from collections import Counter, OrderedDict
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 
 from .agent_tools import (
     TOOLS,
+    TOOL_CALL_LIMIT,
     EditorTools,
     editor_revision,
     tool_flushes_workflow_edits,
@@ -26,13 +30,14 @@ from .composer_sessions import (
 )
 from .harness_errors import HarnessError, invalid_argument
 from ..logs import redact_secrets
+from .tool_trace import call_identity
 
 EPHEMERAL_CAP = 32
 log = logging.getLogger(__name__)
 
 
 def tool_event(name, args, call_id, ok):
-    event = {"type": "tool", "name": name, "call_id": call_id, "ok": ok}
+    event = {"type": "tool", "name": name, "call_id": call_identity(call_id), "ok": ok}
     if isinstance(args, dict) and "op" in args:
         event["op"] = args["op"] if isinstance(args["op"], str) else None
     return event
@@ -52,6 +57,42 @@ def _summarize_tool_result(value) -> str:
     return ""
 
 
+class _ToolTurn:
+    """A bound editor and its receipts live exactly as long as one turn."""
+
+    def __init__(self, turn_id, editor, emit, cancel):
+        self.turn_id, self.editor, self.emit, self.cancel = turn_id, editor, emit, cancel
+        self._receipts: dict[str, tuple[bytes, Future]] = {}
+        self._lock = threading.Lock()
+
+    def execute(self, body, invoke):
+        raw_id = body.get("call_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return invoke()
+        key = call_identity(raw_id)
+        spec = json.dumps([body.get("name"), body.get("args")], sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(spec.encode()).digest()
+        with self._lock:
+            prior = self._receipts.get(key)
+            if prior is None:
+                if len(self._receipts) >= TOOL_CALL_LIMIT:
+                    raise HarnessError("tool_limit_reached")
+                result = Future()
+                self._receipts[key] = (digest, result)
+        if prior is not None:
+            fingerprint, receipt = prior
+            if fingerprint != digest:
+                raise HarnessError("invalid_argument", details={"reason": "同一次工具调用不能更改参数"})
+            return copy.deepcopy(receipt.result())
+        try:
+            reply = invoke()
+            result.set_result(copy.deepcopy(reply))
+            return reply
+        except BaseException as error:
+            result.set_exception(error)
+            raise
+
+
 class ToolBridge:
     def __init__(self, *, runtime=None, allow_rebind=False, on_ready=None):
         del allow_rebind, on_ready
@@ -66,7 +107,7 @@ class ToolBridge:
         self.lock = threading.Lock()
 
     @contextmanager
-    def bind(self, editor, emit, cancel, session_id=None):
+    def bind(self, editor, emit, cancel, session_id=None, *, turn_id=None):
         with editor.lock:
             workspace = editor.workspace
             composer = copy.deepcopy(editor.composer) if isinstance(editor.composer, dict) else None
@@ -88,19 +129,22 @@ class ToolBridge:
             )
             if synced.get("patch"):
                 raise HarnessError("revision_conflict", details={"reason": "创作台还有待接收的助手修改，请在页面同步后重试"})
+        binding = _ToolTurn(turn_id, editor, emit, cancel)
         with self.lock:
             if session_id:
-                self.active_turns[session_id] = (editor, emit, cancel)
+                if session_id in self.active_turns:
+                    raise HarnessError("busy")
+                self.active_turns[session_id] = binding
             else:
-                self.active = editor, emit, cancel
+                self.active = binding
         try:
             yield
         finally:
             with self.lock:
                 if session_id:
-                    if self.active_turns.get(session_id) == (editor, emit, cancel):
+                    if self.active_turns.get(session_id) is binding:
                         self.active_turns.pop(session_id, None)
-                elif self.active == (editor, emit, cancel):
+                elif self.active is binding:
                     self.active = None
 
     def forget_ephemeral(self, session_id: str) -> None:
@@ -206,15 +250,27 @@ class ToolBridge:
                 wait_ready(session_id, cancel=cancel, timeout=20.0)
             if cancel is not None and cancel.is_set():
                 raise HarnessError("turn_stopped")
-        ephemeral = False
-        ephemeral_gate = None
-        tracked_ephemeral_key = ""
         with self.lock:
             active = self.active_turns.get(session_id) if session_id else self.active
-            if not active:
-                if self.runtime is None:
-                    raise HarnessError("busy")
-                ephemeral = True
+        # Identified calls may never fall back to an unrelated ephemeral editor.
+        if "turn_id" in body and (not active or not body["turn_id"] or body["turn_id"] != active.turn_id):
+            raise HarnessError("turn_stopped")
+        if active and active.cancel.is_set():
+            raise HarnessError("busy")
+
+        def invoke():
+            return self._dispatch(path, body, session_id, active, cancel)
+
+        return active.execute(body, invoke) if active and path == "/tool" else invoke()
+
+    def _dispatch(self, path, body, session_id, active, cancel):
+        ephemeral = active is None
+        ephemeral_gate = None
+        tracked_ephemeral_key = ""
+        if ephemeral:
+            if self.runtime is None:
+                raise HarnessError("busy")
+            with self.lock:
                 if session_id:
                     gate = self._ephemeral_gates.get(session_id)
                     if gate is None:
@@ -273,9 +329,7 @@ class ToolBridge:
                         raise HarnessError("busy")
                     emit = lambda _event: None  # noqa: E731
                 else:
-                    if active[2].is_set():
-                        raise HarnessError("busy")
-                    editor, emit, _ = active
+                    editor, emit = active.editor, active.emit
 
                 eff_session_key = session["key"] if session else session_id
                 missing_composer = bool(getattr(editor, "missing_composer", False))
@@ -301,7 +355,11 @@ class ToolBridge:
                 if not isinstance(name, str) or name not in TOOLS:
                     raise HarnessError("invalid_argument")
                 meta = tool_meta(name)
-                call_id = secrets.token_hex(8)
+                # Older peers have no tool identity. Generate one only for their
+                # live start/result pair; never replace an actual host call id.
+                call_id = body.get("call_id")
+                if not isinstance(call_id, str) or not call_id.strip():
+                    call_id = secrets.token_hex(8)
                 emit(tool_event(name, args, call_id, None))
                 ok, code, err_summary, res_summary, proposal_id, updates = False, "internal_error", "", "", None, {}
                 needs_mut = tool_needs_mutation_lock(name, args)

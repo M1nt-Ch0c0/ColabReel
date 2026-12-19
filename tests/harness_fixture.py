@@ -57,7 +57,7 @@ def stateful_model(
     runtime=None,
     url: str | None = None,
     turn_reply=None,
-    plugin_version: str = "1.6.0",
+    plugin_version: str = "1.7.0",
     capabilities: dict[str, bool] | None = None,
 ):
     """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""
@@ -65,6 +65,7 @@ def stateful_model(
     eff_capabilities = (
         {
             "dynamic_system_prompt": True,
+            "native_context": True,
             "thinking_stream": True,
             "assistant_segments": True,
             "plan_events": True,
@@ -81,6 +82,7 @@ def stateful_model(
         connected=threading.Event(),
         requests=[],
         turn_notes=[],
+        turn_instructions=[],
         hello_ack=None,
         registered_tools=[],
         tools=[],
@@ -208,6 +210,8 @@ def stateful_model(
             async def handle_turn(sock, req_id: str, payload: dict) -> None:
                 session_id = str(payload.get("session_id") or "")
                 message = str(payload.get("message") or "")
+                instructions = payload.get("turn_instructions", "")
+                state.turn_instructions.append(instructions)
                 state.turn_notes.append(payload.get("context_note", ""))
                 model = str(payload.get("model") or (state.default_model or {}).get("model") or "test")
                 command = payload.get("command")
@@ -339,9 +343,9 @@ def stateful_model(
                             })
                         answer = json.dumps(rpc_res, ensure_ascii=False)
                         await emit({"type": "usage", "hit": 8, "miss": 6})
-                    elif "\n\n写作要求\n" in message:
+                    elif instructions:
                         answer = ('{"scenes":[{"keyframe_prompt":"空舞台的全景","audio_notes":"风声"}]}'
-                                  if '"scenes"' in message else "The camera tracks low through warm evening light.")
+                                  if '"scenes"' in instructions else "The camera tracks low through warm evening light.")
                     else:
                         ctx = await rpc_to_studio(sock, "/context", {"session_id": session_id})
                         call_id = "call_" + uuid.uuid4().hex

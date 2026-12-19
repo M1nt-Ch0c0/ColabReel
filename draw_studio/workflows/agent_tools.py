@@ -61,6 +61,9 @@ __all__ = [
 ]
 
 
+TOOL_CALL_LIMIT = 32
+
+
 class EditorTools:
     """Thin façade executing agent tool calls against the active workflow/creative editor."""
 
@@ -165,7 +168,7 @@ class EditorTools:
         with self.lock:
             return run if run is not None and self.editor == self.original else copy.deepcopy(self.editor)
 
-    def _held_gpu_sessions(self) -> list[dict[str, str]]:
+    def held_gpu_sessions(self) -> list[dict[str, str]]:
         colab = getattr(self.runtime, "colab", None)
         if colab is None or not callable(getattr(colab, "status_report", None)):
             return []
@@ -180,7 +183,7 @@ class EditorTools:
         ]
 
     def _align_held_gpus(self, steps: list[dict], touched_ids: set[str] | None = None) -> None:
-        held = self._held_gpu_sessions()
+        held = self.held_gpu_sessions()
         if not held:
             return
         by_endpoint = {item["endpoint"]: item["gpu"] for item in held}
@@ -384,7 +387,7 @@ class EditorTools:
                 raise HarnessError("invalid_argument", message="请直接在本轮回复中写成稿。", details={"reason": "当前回合仅用于撰写候选稿"})
             if name not in TOOLS:
                 raise ValueError("未知工具")
-            if len(self.calls) >= 32:
+            if len(self.calls) >= TOOL_CALL_LIMIT:
                 raise HarnessError("tool_limit_reached")
             self.calls.append(name)
             spec = TOOLS[name][1]

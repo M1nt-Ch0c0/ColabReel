@@ -1,6 +1,6 @@
 """Tests for PR 2 Global First-Class Immutable Sessions, SessionTarget lifecycle,
 PATCH /target fail-closed offline rebind, draft->run promotion (zero fork),
-DELETE /runs/{id} run_deletion_guard & detach-on-delete, and advisory v1.6.0 compat."""
+DELETE /runs/{id} run_deletion_guard & detach-on-delete, and advisory v1.7.0 compat."""
 from __future__ import annotations
 
 import asyncio
@@ -516,7 +516,7 @@ class GlobalSessionDecouplingTests(unittest.TestCase):
                 ) as (_, host15):
                     st = requests.get(f"{base}/api/workflows/agent/dsh", headers=headers, timeout=5).json()
                     self.assertTrue(st["connected"] and st["ready"] and st["plugin_outdated"])
-                    self.assertEqual(st["min_plugin_version"], "1.6.0")
+                    self.assertEqual(st["min_plugin_version"], "1.7.0")
                     sync_res = requests.post(f"{base}/api/workflows/agent/sessions/{ekey}/sync", headers=headers, timeout=5).json()
                     self.assertEqual(sync_res["status"], "unsupported")
                     host15.armed_goals.add(ekey)
