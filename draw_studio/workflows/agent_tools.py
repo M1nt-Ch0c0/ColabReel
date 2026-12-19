@@ -165,7 +165,7 @@ class EditorTools:
         with self.lock:
             return run if run is not None and self.editor == self.original else copy.deepcopy(self.editor)
 
-    def _held_gpu_sessions(self) -> list[dict[str, str]]:
+    def held_gpu_sessions(self) -> list[dict[str, str]]:
         colab = getattr(self.runtime, "colab", None)
         if colab is None or not callable(getattr(colab, "status_report", None)):
             return []
@@ -180,7 +180,7 @@ class EditorTools:
         ]
 
     def _align_held_gpus(self, steps: list[dict], touched_ids: set[str] | None = None) -> None:
-        held = self._held_gpu_sessions()
+        held = self.held_gpu_sessions()
         if not held:
             return
         by_endpoint = {item["endpoint"]: item["gpu"] for item in held}

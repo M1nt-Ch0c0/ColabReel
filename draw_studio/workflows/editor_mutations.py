@@ -624,7 +624,7 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
         editor_snap = copy.deepcopy(editor_tools.editor)
         deleted_run_id = getattr(editor_tools, "deleted_run_id", None)
     refs = runtime.studio.refs_report()
-    held_gpus = editor_tools._held_gpu_sessions()
+    held_gpus = editor_tools.held_gpu_sessions()
     target = editor_tools.current_target() if hasattr(editor_tools, "current_target") else {"kind": "none"}
     view = editor_tools._view(run)
     steps = view["workflow"]["steps"]
@@ -974,7 +974,7 @@ def _held_gpu_check_failed(editor_tools: Any, run: dict | None, sid: str, single
     gpu_steps = editor_tools._auto_confirm_needs_gpu(run, sid, single_step, steps=steps)
     if not gpu_steps:
         return False
-    held_endpoints = {item["endpoint"] for item in editor_tools._held_gpu_sessions()}
+    held_endpoints = {item["endpoint"] for item in editor_tools.held_gpu_sessions()}
     return not held_endpoints or any(
         (ep := str((st.get("config") or {}).get("runtime_endpoint") or "").strip()) and ep not in held_endpoints
         for st in gpu_steps

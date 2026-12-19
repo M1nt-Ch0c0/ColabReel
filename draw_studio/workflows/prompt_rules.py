@@ -7,8 +7,7 @@ from pathlib import Path
 import re
 from threading import Event
 
-from ..generation.catalog import DEFAULTS, LIMITS, VIDEO_WORKFLOWS
-from ..generation.parameters import clamp
+from ..generation.catalog import DEFAULTS, VIDEO_FPS, VIDEO_WORKFLOWS, align_h3_frames
 from ..generation.video_reference import VIDEO_TASKS
 
 H3_SKILL_DIR = Path(__file__).resolve().parent / "prompts" / "h3"
@@ -33,9 +32,16 @@ _LOCALIZED_ALIGN_PREFIX_RE = re.compile(
 
 
 def _h3_timing(num_frames: int) -> tuple[int, float]:
-    frames = int(clamp(num_frames or DEFAULTS["video"]["num_frames"], LIMITS["frames_min"], LIMITS["frames_max"]))
-    frames += (5 - frames) % 17
-    return frames, round(frames / 24.0, 2)
+    frames = align_h3_frames(num_frames or DEFAULTS["video"]["num_frames"])
+    return frames, round(frames / VIDEO_FPS, 2)
+
+
+def _final_shot_index(body: str, full_text: str = "") -> int:
+    bracketed = [int(n) for n in re.findall(r"\[Shot\s+(\d+)\]", body, re.IGNORECASE) if int(n) >= 1]
+    if bracketed:
+        return max(bracketed)
+    bare = [int(n) for n in re.findall(r"\bShot\s+(\d+)\b", full_text or body, re.IGNORECASE) if int(n) >= 1]
+    return max(bare) if bare else 1
 
 
 def normalize_h3_prompt(
@@ -52,24 +58,28 @@ def normalize_h3_prompt(
         return text
 
     _, duration_s = _h3_timing(num_frames)
+    body_match = re.search(r"(?:^|\n)\s*(integrated_multimodal_description\s*:)", text, re.IGNORECASE)
+    prefix_match = None if body_match else _LOCALIZED_ALIGN_PREFIX_RE.match(text)
+    body_for_shots = text[body_match.start() :] if body_match else (text[prefix_match.end() :] if prefix_match else text)
+    final_shot = _final_shot_index(body_for_shots, text)
+
     if has_first_image and has_last_image:
         header = (
             "How the reference pictures align with the target video — "
             f"Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; "
-            f"Picture 2 (from Shot 1) aligns with the {duration_s:.2f}-second mark of the target video."
+            f"Picture 2 (from Shot {final_shot}) aligns with the {duration_s:.2f}-second mark of the target video."
         )
         valid_re = _FL2VA_HEADER_RE
     elif has_last_image:
         header = (
             "How the reference pictures align with the target video — "
-            f"<Picture 1> (from [Shot 1]) aligns with the {duration_s:.2f}-second mark of the target video."
+            f"<Picture 1> (from [Shot {final_shot}]) aligns with the {duration_s:.2f}-second mark of the target video."
         )
         valid_re = _L2VA_HEADER_RE
     else:
         header = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
         valid_re = _I2VA_HEADER_RE
 
-    body_match = re.search(r"(?:^|\n)\s*(integrated_multimodal_description\s*:)", text, re.IGNORECASE)
     if body_match:
         preamble = text[: body_match.start()].strip()
         body = text[body_match.start() :].lstrip("\r\n ")
@@ -77,7 +87,6 @@ def normalize_h3_prompt(
             return f"{preamble}\n\n{body}"
         return f"{header}\n\n{body}"
 
-    prefix_match = _LOCALIZED_ALIGN_PREFIX_RE.match(text)
     if prefix_match:
         rest = text[prefix_match.end() :].lstrip("\r\n ")
         return f"{header}\n\n{rest}" if rest else header
@@ -173,7 +182,7 @@ def build_rewrite_prompt(
                 )
             user_text = (
                 "Task: MiniMax-H3 Ref2VA (Full-Reference Video + Audio)\n"
-                f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
+                f"Target duration: {duration_s:.2f} seconds ({frames} frames at {VIDEO_FPS} fps)\n"
                 f"{pic_note}\n"
                 f"User request:\n{text}"
             )
@@ -223,7 +232,7 @@ def build_rewrite_prompt(
             )
             user_text = (
                 f"Task: MiniMax-H3 {subtask}\n"
-                f"Target duration: {duration_s:.2f} seconds ({frames} frames at 24 fps)\n"
+                f"Target duration: {duration_s:.2f} seconds ({frames} frames at {VIDEO_FPS} fps)\n"
                 f"User request:\n{text}"
             )
     else:

@@ -40,14 +40,6 @@ _GH_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|\bgithub_
 _DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]*", re.IGNORECASE)
 _WS_COLLAPSE_RE = re.compile(r"\s+")
 
-_SKILL_USE_PREFIX = "\n\n请使用技能 "
-_SKILL_USE_MID = " 处理以下请求：\n"
-_SKILL_RUN_PREFIX = "\n\n请按技能 "
-_SKILL_RUN_SUFFIX = " 执行。"
-_LEGACY_HISTORY_PREFIX = "本编辑器先前的对话记录：\n"
-_LEGACY_HISTORY_SEP = "\n用户当前请求：\n"
-_PROMPT_GUIDE_MARKER = "\n\n写作要求\n"
-
 _SAFE_TOOL_KEYS = ("name", "op", "ok", "call_id", "code", "summary", "error")
 _VALID_ORIGINS = frozenset({"studio", "host", "goal", "retry"})
 _VALID_STATES = frozenset({"done", "error", "stopped"})
@@ -78,67 +70,6 @@ def redact_sync_text(text: str | None, *, extra_secrets: Iterable[str] = ()) -> 
         if isinstance(secret, str) and len(secret) >= 8 and secret in s:
             s = s.replace(secret, "***")
     return s
-
-
-def strip_studio_prompt_wrappers(
-    text: str,
-    *,
-    rpc_id: str | None = None,
-) -> tuple[str, dict[str, str] | None]:
-    """Deterministically strip Studio-injected prompt wrappers when replaying DSH turns."""
-    s = str(text or "")
-    has_studio_rpc = isinstance(rpc_id, str) and bool(_STUDIO_RPC_ID_RE.fullmatch(rpc_id))
-    has_known_wrapper = (
-        s.startswith("[当前界面上下文] ")
-        or s.startswith(_LEGACY_HISTORY_PREFIX)
-        or _SKILL_USE_PREFIX in s
-        or (_SKILL_RUN_PREFIX in s and s.rstrip().endswith(_SKILL_RUN_SUFFIX))
-    )
-    if not (has_studio_rpc or has_known_wrapper):
-        return s.strip(), None
-
-    # 1. Strip [当前界面上下文] ... prefix (with or without legacy <skill_content> block).
-    is_prompt_writing_turn = False
-    if s.startswith("[当前界面上下文] "):
-        if '<skill_content name="colabreel-workbench">' in s and "</skill_content>" in s:
-            end_idx = s.find("</skill_content>") + len("</skill_content>")
-            header = s[:end_idx]
-            is_prompt_writing_turn = "当前是提示词写作回合" in header
-            s = s[end_idx:].lstrip("\r\n")
-        elif "\n\n" in s:
-            header, s = s.split("\n\n", 1)
-            is_prompt_writing_turn = "当前是提示词写作回合" in header
-
-    # 2. Strip legacy local history envelope.
-    if s.startswith(_LEGACY_HISTORY_PREFIX) and _LEGACY_HISTORY_SEP in s:
-        s = s.split(_LEGACY_HISTORY_SEP, 1)[1]
-
-    # 3. Unwrap Studio skill invocation body back into `/<name> <args>`.
-    inferred_cmd: dict[str, str] | None = None
-    skill_use_bare = _SKILL_USE_PREFIX.lstrip("\n")
-    skill_run_bare = _SKILL_RUN_PREFIX.lstrip("\n")
-    if (_SKILL_USE_PREFIX in s or s.startswith(skill_use_bare)) and _SKILL_USE_MID in s:
-        after = s.split(_SKILL_USE_PREFIX, 1)[1] if _SKILL_USE_PREFIX in s else s[len(skill_use_bare):]
-        if _SKILL_USE_MID in after:
-            skill_name, req_body = after.split(_SKILL_USE_MID, 1)
-            skill_name = skill_name.strip()[:120]
-            req_args = req_body.strip()[:2000]
-            if skill_name:
-                inferred_cmd = {"name": skill_name, "args": req_args, "source": "skill"}
-                s = f"/{skill_name} {req_args}".strip()
-    elif (_SKILL_RUN_PREFIX in s or s.startswith(skill_run_bare)) and s.rstrip().endswith(_SKILL_RUN_SUFFIX):
-        stripped_r = s.rstrip()
-        after = stripped_r.split(_SKILL_RUN_PREFIX, 1)[1] if _SKILL_RUN_PREFIX in stripped_r else stripped_r[len(skill_run_bare):]
-        skill_name = after[: -len(_SKILL_RUN_SUFFIX)].strip()[:120]
-        if skill_name:
-            inferred_cmd = {"name": skill_name, "args": "", "source": "skill"}
-            s = f"/{skill_name}"
-
-    # 4. Strip trailing prompt-writing rubric only when the stripped context header marked a prompt-writing turn.
-    if is_prompt_writing_turn and _PROMPT_GUIDE_MARKER in s:
-        s = s.split(_PROMPT_GUIDE_MARKER, 1)[0]
-
-    return s.strip(), inferred_cmd
 
 
 def deterministic_sync_turn_id(
@@ -259,9 +190,7 @@ def sanitize_projected_turn(
     raw_rpc = raw.get("rpc_id")
     rpc_id = raw_rpc.strip() if isinstance(raw_rpc, str) and raw_rpc.strip() else None
 
-    raw_user = redact_sync_text(raw.get("user"), extra_secrets=extra_secrets)
-    clean_user, inferred_cmd = strip_studio_prompt_wrappers(raw_user, rpc_id=rpc_id)
-    user = clean_user[:4000] or "继续对话"
+    user = redact_sync_text(raw.get("user"), extra_secrets=extra_secrets).strip()[:4000] or "继续对话"
 
     raw_cmd = raw.get("command")
     command: dict[str, str] | None = None
@@ -271,8 +200,6 @@ def sanitize_projected_turn(
             "args": redact_sync_text(raw_cmd.get("args") or "", extra_secrets=extra_secrets)[:2000],
             "source": str(raw_cmd.get("source") or "command")[:80],
         }
-    elif inferred_cmd is not None:
-        command = inferred_cmd
 
     raw_state = raw.get("state")
     state = raw_state if raw_state in _VALID_STATES else "done"
@@ -295,6 +222,7 @@ def sanitize_projected_turn(
                 blocks.append(sanitized_block)
 
     answer = redact_sync_text(raw.get("answer") or "", extra_secrets=extra_secrets)[:64_000]
+    synthetic_tool_answer = False
     if state == "done" and not answer.strip():
         prior_text = "\n\n".join(
             str(b["text"]).strip()
@@ -310,6 +238,7 @@ def sanitize_projected_turn(
             ok_count = sum(1 for t in tools if t.get("ok"))
             answer = f"已完成 {ok_count or len(tools)} 项工具调用。"
             blocks.append({"type": "text", "text": answer})
+            synthetic_tool_answer = True
     elif answer.strip() and not any(b.get("type") == "text" for b in blocks):
         blocks.append({"type": "text", "text": answer})
 
@@ -327,7 +256,7 @@ def sanitize_projected_turn(
         if isinstance(raw_reason, str) and raw_reason in PERSISTED_ERROR_REASONS:
             error_reason = raw_reason
 
-    return {
+    result: dict[str, Any] = {
         "rpc_id": rpc_id,
         "user": user,
         "answer": answer,
@@ -342,6 +271,9 @@ def sanitize_projected_turn(
         "dsh_start_seq": start_seq,
         "dsh_end_seq": end_seq,
     }
+    if synthetic_tool_answer:
+        result["_synthetic_tool_answer"] = True
+    return result
 
 
 def _build_new_exchange_row(
@@ -411,6 +343,14 @@ def _merge_tools_lossless(existing_tools: list[dict[str, Any]], synced_tools: li
         if isinstance(cid, str) and cid and cid in by_call_id:
             base = {k: v for k, v in by_call_id[cid].items() if k in _SAFE_TOOL_KEYS}
             combined = {**base, **tool}
+            if (
+                base.get("ok") is False
+                and isinstance(base.get("code"), str)
+                and base["code"]
+                and base["code"] != "internal_error"
+                and combined.get("code") == "internal_error"
+            ):
+                combined["code"] = base["code"]
             merged.append(combined)
             seen_call_ids.add(cid)
         else:
@@ -563,17 +503,19 @@ def _legacy_turn_matches_row(row: dict[str, Any], turn: dict[str, Any]) -> bool:
     if r_ans and t_ans and r_ans[:300] == t_ans[:300]:
         return True
 
-    # Tool-only fallback parity: Studio may have stored "已完成 N 项工具调用。" while DSH stored empty/same summary.
+    # Tool-only fallback parity: match when tools/state agree and row has no conflicting authored text block.
     r_tools = _tool_names(row.get("tools"))
     t_tools = _tool_names(turn.get("tools"))
     if row.get("state") == turn["state"] and r_tools == t_tools:
-        if r_tools and (
-            (r_ans.startswith("已完成 ") and (not t_ans or t_ans.startswith("已完成 ")))
-            or (t_ans.startswith("已完成 ") and (not r_ans or r_ans.startswith("已完成 ")))
-        ):
-            return True
         if not r_ans and not t_ans:
             return True
+        if r_tools and (not r_ans or not t_ans or turn.get("_synthetic_tool_answer")):
+            r_has_authored_text = any(
+                b.get("type") == "text" and bool(b.get("block_id")) and str(b.get("text") or "").strip()
+                for b in (row.get("blocks") or ())
+            )
+            if not r_has_authored_text:
+                return True
     return False
 
 

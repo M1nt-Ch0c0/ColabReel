@@ -62,25 +62,51 @@ class HarnessRuntimeTests(unittest.TestCase):
             self.assertEqual(events[-1]["type"], "done", events[-1])
 
         folder = Path(copilot.__file__).with_name("skills") / "colabreel-workbench"
-        common = (folder / "SKILL.md").read_text(encoding="utf-8")
-        with local_runtime(self.root) as runtime, stateful_model(self.root, runtime=runtime, capabilities={}) as (_, host):
-            snapshot = {"workflow": {"name": "Cut", "steps": []}, "topic": "Moon"}
-            for workspace, key in (("workflow", KEY), ("image", "cr_" + "b" * 32),
-                                   ("video", "cr_" + "c" * 32), ("workflow", KEY)):
-                ed = EditorTools(runtime, snapshot, workspace=workspace, scope=key)
-                asyncio.run(chat(ed, key))
-                name = "workflow.md" if workspace == "workflow" else "composer.md"
-                note = host.turn_notes[-1]
-                self.assertIn(f"工作区={workspace}", note)
-                self.assertIn(common, note)
-                self.assertIn((folder / name).read_text(encoding="utf-8"), note)
-                self.assertEqual(note.count('<skill_content name="colabreel-workbench">'), 1)
-                self.assertEqual(copilot.recent_exchanges(self.root, key)[-1]["user"], "看一下当前页面")
-            self.assertEqual(host.turn_notes[0], host.turn_notes[3])
-            conversation = prompt_rules.PromptConversation.composer("image")
-            copilot.run_prompt_turn(runtime, conversation, "直接写稿", "画一盏灯", [], "test", timeout=10)
-            self.assertNotIn("<skill_content", host.turn_notes[-1])
-            self.assertIn("直接回复成稿", host.turn_notes[-1])
+        with local_runtime(self.root) as runtime:
+            with stateful_model(self.root, runtime=runtime) as (_, host):
+                sys_prompt = host.hello_ack["system_prompt"]
+                self.assertIn((folder / "workflow.md").read_text(encoding="utf-8").strip(), sys_prompt)
+                self.assertIn((folder / "composer.md").read_text(encoding="utf-8").strip(), sys_prompt)
+                self.assertNotIn("与当区护栏", sys_prompt)
+
+                snapshot = {"workflow": {"name": "Cut", "steps": []}, "topic": "Moon"}
+                for workspace, key in (("workflow", KEY), ("image", "cr_" + "b" * 32),
+                                       ("video", "cr_" + "c" * 32), ("workflow", KEY)):
+                    ed = EditorTools(runtime, snapshot, workspace=workspace, scope=key)
+                    asyncio.run(chat(ed, key))
+                    note = host.turn_notes[-1]
+                    self.assertIn(f"工作区={workspace}", note)
+                    self.assertNotIn("<skill_content", note)
+                    self.assertNotIn("护栏1", note)
+                    self.assertNotIn("护栏2", note)
+                    self.assertEqual(copilot.recent_exchanges(self.root, key)[-1]["user"], "看一下当前页面")
+                self.assertEqual(host.turn_notes[0], host.turn_notes[3])
+
+                # v1.7.0 native_context=True: prompt-writing turns send pure message + separate turn_instructions.
+                conversation = prompt_rules.PromptConversation.composer("image")
+                copilot.run_prompt_turn(runtime, conversation, "直接写稿", "画一盏灯", [], "test", timeout=10)
+                last_payload = host.turn_payloads[-1]
+                self.assertEqual(last_payload["message"], "改写图片提示词\n\n画一盏灯")
+                self.assertNotIn("写作要求", last_payload["message"])
+                self.assertNotIn("context_note", last_payload)
+                self.assertIn("直接回复成稿", last_payload["turn_instructions"])
+                self.assertIn("直接写稿", last_payload["turn_instructions"])
+
+            # v1.6.0 native_context=False: prompt-writing turns fold instructions into message for compat.
+            with stateful_model(
+                self.root,
+                runtime=runtime,
+                plugin_version="1.6.0",
+                capabilities={"dynamic_system_prompt": True, "session_sync": True},
+            ) as (_, host16):
+                conversation16 = prompt_rules.PromptConversation.composer("image")
+                copilot.run_prompt_turn(runtime, conversation16, "直接写稿", "画一盏灯", [], "test", timeout=10)
+                p16 = host16.turn_payloads[-1]
+                self.assertNotIn("turn_instructions", p16)
+                self.assertNotIn("context_note", p16)
+                self.assertIn("画一盏灯", p16["message"])
+                self.assertIn("直接回复成稿", p16["message"])
+                self.assertIn("直接写稿", p16["message"])
 
     def test_empty_model_reply_after_rewrite_materials_explains_the_missing_card(self):
         async def request(ed):
